@@ -249,6 +249,14 @@ pub struct EditorApp {
     pub(crate) sign_tracker: sign_tracker_host::SignTrackerHostState,
     pub(crate) wake_ctx: Option<egui::Context>,
     global_hotkeys: GlobalHotkeysState,
+    color_eyedropper_owner: ColorEyedropperOwner,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ColorEyedropperOwner {
+    #[default]
+    None,
+    SelectColorDialog,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -350,6 +358,7 @@ impl EditorApp {
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
             global_hotkeys: GlobalHotkeysState::Disabled,
+            color_eyedropper_owner: ColorEyedropperOwner::None,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -428,6 +437,7 @@ impl EditorApp {
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
             global_hotkeys: GlobalHotkeysState::Disabled,
+            color_eyedropper_owner: ColorEyedropperOwner::None,
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -3211,8 +3221,7 @@ impl EditorApp {
             "edit/style/bold"
             | "edit/style/italic"
             | "edit/style/underline"
-            | "edit/style/strikeout"
-            | "edit/font" => {
+            | "edit/style/strikeout" => {
                 let sel_start = self.shell.editbox.last_sel_start_byte;
                 let sel_end = self.shell.editbox.last_sel_end_byte;
                 if second_sub_bridge::edit_target_is_second(self) {
@@ -3256,54 +3265,37 @@ impl EditorApp {
                     self.shell.editbox.set_cursor_char_index(Some(after_char));
                 }
             }
+            "edit/font" => {
+                if second_sub_bridge::edit_target_is_second(self) {
+                    if let Some(ref mut sec) = self.second_sub {
+                        self.shell.editbox.open_font_dialog_for_doc(&mut sec.doc);
+                    }
+                } else {
+                    self.shell
+                        .editbox
+                        .open_font_dialog_for_doc(&mut self.shell.doc);
+                }
+            }
             "edit/color/primary"
             | "edit/color/secondary"
             | "edit/color/outline"
             | "edit/color/shadow" => {
-                let sel_start = self.shell.editbox.last_sel_start_byte;
-                let sel_end = self.shell.editbox.last_sel_end_byte;
-                let swatches = self.shell.editbox.colour_swatches;
+                let channel = match cmd_id {
+                    "edit/color/primary" => 1u8,
+                    "edit/color/secondary" => 2u8,
+                    "edit/color/outline" => 3u8,
+                    _ => 4u8,
+                };
                 if second_sub_bridge::edit_target_is_second(self) {
-                    if let Some(ref mut sec) = self.second_sub
-                        && let Some(sec_active) = sec.doc.active_line()
-                        && let Some((cmd, new_start, new_end, after_char)) =
-                            ui_shell::build_inline_color_tag_edit(
-                                sec.doc.script(),
-                                sec_active,
-                                cmd_id,
-                                swatches,
-                                sel_start,
-                                sel_end,
-                            )
-                    {
-                        sec.commit_edit(cmd, CommitType::TEXT, "colour override")
-                            .map_err(|e| AppError::Edit(e.to_string()))?;
-                        self.shell.editbox.last_sel_start_byte = new_start;
-                        self.shell.editbox.last_sel_end_byte = new_end;
-                        self.shell.editbox.last_cursor_byte = new_end;
-                        self.shell.editbox.set_cursor_char_index(Some(after_char));
-                        self.shell.editbox.invalidate_cache();
-                        self.spell_sync.reset_keys();
-                        if second_sub_bridge::video_target_is_second(self) {
-                            self.transport.invalidate();
-                        }
+                    if let Some(ref mut sec) = self.second_sub {
+                        self.shell
+                            .editbox
+                            .open_color_dialog_for_doc(&mut sec.doc, channel);
                     }
-                } else if let Some(act) = self.shell.doc.active_line()
-                    && let Some((cmd, new_start, new_end, after_char)) =
-                        ui_shell::build_inline_color_tag_edit(
-                            self.shell.doc.script(),
-                            act,
-                            cmd_id,
-                            swatches,
-                            sel_start,
-                            sel_end,
-                        )
-                {
-                    self.commit_and_sync("colour override", cmd, CommitType::TEXT)?;
-                    self.shell.editbox.last_sel_start_byte = new_start;
-                    self.shell.editbox.last_sel_end_byte = new_end;
-                    self.shell.editbox.last_cursor_byte = new_end;
-                    self.shell.editbox.set_cursor_char_index(Some(after_char));
+                } else {
+                    self.shell
+                        .editbox
+                        .open_color_dialog_for_doc(&mut self.shell.doc, channel);
                 }
             }
             "time/length/decrease"
@@ -4421,8 +4413,10 @@ impl EditorApp {
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
+        self.sync_editbox_dialogs_pre_show();
         self.show_shell_with_bridges(ui, clock);
         self.shell.external_modal_open = false;
+        self.process_editbox_dialogs_post_show(ui.ctx());
         second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
@@ -4457,6 +4451,82 @@ impl EditorApp {
         self.show_modal_prompts(&ctx);
         if let Some(ref mut pending) = self.pending_post_open {
             pending.frame_rendered = true;
+            ctx.request_repaint();
+        }
+    }
+
+    fn sync_editbox_dialogs_pre_show(&mut self) {
+        self.shell.editbox.external_help_open = self.shell.dialogs.open_help.is_some();
+        if self.shell.editbox.color_dialog_eyedropper_active() {
+            self.shell.video.eyedropper_active = true;
+            self.color_eyedropper_owner = ColorEyedropperOwner::SelectColorDialog;
+        } else if self.color_eyedropper_owner == ColorEyedropperOwner::SelectColorDialog {
+            self.shell.video.eyedropper_active = false;
+            self.color_eyedropper_owner = ColorEyedropperOwner::None;
+        }
+    }
+
+    fn process_editbox_dialogs_post_show(&mut self, ctx: &egui::Context) {
+        if self.shell.editbox.take_open_help_request() {
+            self.shell.dialogs.open_help = Some(ui_dialogs::HelpTopic::Overview);
+        }
+        let owned = self.color_eyedropper_owner == ColorEyedropperOwner::SelectColorDialog;
+        if !self.shell.editbox.color_dialog_eyedropper_active() {
+            if owned {
+                self.shell.video.eyedropper_active = false;
+                self.color_eyedropper_owner = ColorEyedropperOwner::None;
+            }
+            return;
+        }
+        let Some(pick) = self.shell.video.last_eyedropper_pick.take() else {
+            if owned && !self.shell.video.eyedropper_active {
+                self.shell.editbox.set_color_dialog_eyedropper_active(false);
+                self.color_eyedropper_owner = ColorEyedropperOwner::None;
+            }
+            return;
+        };
+        let rgb = [pick.rgba[0], pick.rgba[1], pick.rgba[2]];
+        let edit_sec = second_sub_bridge::edit_target_is_second(self);
+        let applied = if edit_sec {
+            self.second_sub.as_mut().is_some_and(|sec| {
+                self.shell
+                    .editbox
+                    .apply_color_dialog_eyedropper_rgba(rgb, &mut sec.doc)
+            })
+        } else {
+            self.shell
+                .editbox
+                .apply_color_dialog_eyedropper_rgba(rgb, &mut self.shell.doc)
+        };
+        self.shell.video.eyedropper_active = false;
+        self.color_eyedropper_owner = ColorEyedropperOwner::None;
+        if applied {
+            self.shell.editbox.invalidate_cache();
+            self.spell_sync.reset_keys();
+            if edit_sec {
+                if let Some(ref mut sec) = self.second_sub
+                    && let Some(row) = sec.doc.active_line()
+                {
+                    sec.update_second_row(row);
+                }
+                if second_sub_bridge::video_target_is_second(self) {
+                    self.transport.invalidate();
+                }
+            } else if let Some(act) = self.shell.doc.active_line()
+                && let Some(ev) = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(act))
+            {
+                let txt = self
+                    .shell
+                    .doc
+                    .effective_event_text(act)
+                    .unwrap_or_else(|| ev.text());
+                self.shell.grid.sync_row_text_only(act, ev, txt);
+            }
             ctx.request_repaint();
         }
     }
