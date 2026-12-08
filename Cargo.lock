@@ -5268,6 +5268,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "i18n-catalog",
+ "rfd",
  "settings",
  "tempfile",
  "theme",
