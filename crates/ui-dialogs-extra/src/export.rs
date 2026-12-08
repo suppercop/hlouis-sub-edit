@@ -299,6 +299,9 @@ const ESSENTIAL_INFO_KEYS: &[&str] = &[
     "ScaledBorderAndShadow",
     "YCbCr Matrix",
     "Kerning",
+    "Collisions",
+    "Language",
+    "Timer",
 ];
 
 const NTSC_RATES: [(u64, u64); 4] = [
@@ -334,13 +337,19 @@ fn fps_to_timecodes(fps: f64) -> Option<Timecodes> {
 
 /// Cleans empty `{}` override blocks, merges adjacent `}{` override blocks, and removes
 /// redundant empty `\` markers inside override blocks (matching Aegisub's Clean Tags filter).
+///
+/// Preserves any leading `{=N}` extradata prefix verbatim and never merges non-override comment
+/// blocks (`{note}`) into adjacent override blocks or with each other.
 #[must_use]
 pub fn clean_tags_text(text: &str) -> String {
-    if !text.as_bytes().contains(&b'{') {
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let prefix = &text[..prefix_len];
+    let mut rest = &text[prefix_len..];
+    if !rest.as_bytes().contains(&b'{') {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    out.push_str(prefix);
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
@@ -349,15 +358,31 @@ pub fn clean_tags_text(text: &str) -> String {
             out.push_str(after_open);
             return out;
         };
-        let mut block = String::from(&after_open[..close]);
+        let first_body = &after_open[..close];
         rest = &after_open[close + 1..];
 
-        // Merge any immediately adjacent `{...}` blocks.
+        if !first_body.trim_start().starts_with('\\') {
+            // Comment or empty `{}` block: never merge with adjacent blocks.
+            if !first_body.is_empty() {
+                out.push('{');
+                out.push_str(first_body);
+                out.push('}');
+            }
+            continue;
+        }
+
+        let mut block = String::from(first_body);
+        // Merge immediately adjacent `{...}` blocks ONLY when both bodies are override blocks
+        // (trimmed start begins with `\`).
         while let Some(next_after_open) = rest.strip_prefix('{') {
             let Some(next_close) = next_after_open.find('}') else {
                 break;
             };
-            block.push_str(&next_after_open[..next_close]);
+            let next_body = &next_after_open[..next_close];
+            if !next_body.trim_start().starts_with('\\') {
+                break;
+            }
+            block.push_str(next_body);
             rest = &next_after_open[next_close + 1..];
         }
 
@@ -868,6 +893,28 @@ fn build_exported_script_inner_localized(
     (out, summary, transform_err)
 }
 
+/// One Automation 4 export filter registered with the Export dialog (`Opus #27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportAutomationFilterEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub priority: i32,
+    pub enabled: bool,
+}
+
+/// Host callbacks allowing the Export pipeline to invoke real Automation 4 / Lua runners
+/// instead of fallback heuristics (`Opus #23` / `Opus #27`).
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+pub struct ExportFilterRunners<'a> {
+    /// Overrides the built-in heuristic Karaoke Template runner when provided.
+    pub run_karaoke_template: Option<&'a mut dyn FnMut(&mut ScriptFile) -> Result<(), String>>,
+    /// Invokes a registered Automation 4 export filter by its [`ExportAutomationFilterEntry::id`].
+    pub run_automation_filter:
+        Option<&'a mut dyn FnMut(&str, &mut ScriptFile) -> Result<(), String>>,
+}
+
 /// Applies the ordered Aegisub export filter pipeline (`filters`) plus `opts` to `script`.
 ///
 /// # Errors
@@ -879,15 +926,41 @@ pub fn apply_export_filters(
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
 ) -> Result<(ScriptFile, ExportSummary), String> {
-    apply_export_filters_inner(script, filters, opts, timecodes, None)
+    let mut runners = ExportFilterRunners::default();
+    apply_export_filters_inner(script, filters, &[], opts, timecodes, None, &mut runners)
+}
+
+/// Applies built-in and registered Automation 4 Export filters using host-supplied `runners`.
+///
+/// # Errors
+/// Propagates any error from framerate transformation, `run_karaoke_template`, or `run_automation_filter`.
+pub fn apply_export_filters_with_runners(
+    script: &ScriptFile,
+    filters: &[ExportFilterItem],
+    automation_filters: &[ExportAutomationFilterEntry],
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+    mut runners: ExportFilterRunners<'_>,
+) -> Result<(ScriptFile, ExportSummary), String> {
+    apply_export_filters_inner(
+        script,
+        filters,
+        automation_filters,
+        opts,
+        timecodes,
+        None,
+        &mut runners,
+    )
 }
 
 fn apply_export_filters_inner(
     script: &ScriptFile,
     filters: &[ExportFilterItem],
+    automation_filters: &[ExportAutomationFilterEntry],
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
     catalog: Option<&Catalog>,
+    runners: &mut ExportFilterRunners<'_>,
 ) -> Result<(ScriptFile, ExportSummary), String> {
     let mut effective_opts = opts.clone();
     let fps_pos = filters
@@ -920,12 +993,16 @@ fn apply_export_filters_inner(
                 let _ = fix_styles_in_place(&mut out);
             }
             ExportFilterKind::KaraokeTemplate => {
-                let templater =
-                    kara_templater::KaraTemplater::new(kara_templater::EngineConfig::default());
-                let extents = karaskel::FontTextExtents::new();
-                templater
-                    .apply(&mut out, &extents)
-                    .map_err(|e| e.to_string())?;
+                if let Some(runner) = runners.run_karaoke_template.as_deref_mut() {
+                    runner(&mut out)?;
+                } else {
+                    let templater =
+                        kara_templater::KaraTemplater::new(kara_templater::EngineConfig::default());
+                    let extents = karaskel::FontTextExtents::new();
+                    templater
+                        .apply(&mut out, &extents)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             ExportFilterKind::TransformFramerate => {
                 if any_earlier_filter {
@@ -943,6 +1020,10 @@ fn apply_export_filters_inner(
         }
     }
 
+    if let Some(runner) = runners.run_automation_filter.as_deref_mut() {
+        run_automation_filters_in_order(automation_filters, &mut out, runner)?;
+    }
+
     summary.output_events = out
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
@@ -951,6 +1032,37 @@ fn apply_export_filters_inner(
         .map_or(0, ass_core::StylesSection::style_count);
 
     Ok((out, summary))
+}
+
+fn run_automation_filters_in_order<
+    F: FnMut(&str, &mut ScriptFile) -> Result<(), String> + ?Sized,
+>(
+    automation_filters: &[ExportAutomationFilterEntry],
+    out: &mut ScriptFile,
+    runner: &mut F,
+) -> Result<(), String> {
+    if automation_filters.is_empty() {
+        return Ok(());
+    }
+    if automation_filters.is_sorted_by(|a, b| a.priority >= b.priority) {
+        for entry in automation_filters {
+            if entry.enabled {
+                runner(&entry.id, out)?;
+            }
+        }
+    } else {
+        let mut ordered: Vec<(usize, i32)> = automation_filters
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.enabled)
+            .map(|(i, e)| (i, e.priority))
+            .collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, _) in ordered {
+            runner(&automation_filters[idx].id, out)?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_export_encoding_label(encoding_label: &str) -> &str {
@@ -1191,6 +1303,8 @@ pub struct PendingMicroDvdExport {
 #[derive(Debug, Clone)]
 pub struct ExportDialogState {
     pub filters: Vec<ExportFilterItem>,
+    /// Registered Automation 4 export filters, sorted by descending `priority` (matching Aegisub).
+    pub automation_filters: Vec<ExportAutomationFilterEntry>,
     pub selected_filter: usize,
     pub text_encoding: String,
     pub options: ExportOptions,
@@ -1222,6 +1336,7 @@ impl Default for ExportDialogState {
                     enabled: false,
                 },
             ],
+            automation_filters: Vec::new(),
             selected_filter: 0,
             text_encoding: "Unicode (UTF-8)".to_owned(),
             options: ExportOptions::default(),
@@ -1229,6 +1344,106 @@ impl Default for ExportDialogState {
             pending_microdvd: None,
             headless_no_rfd: false,
         }
+    }
+}
+
+impl ExportDialogState {
+    /// Stably sorts [`Self::automation_filters`] by descending `priority`, preserving
+    /// registration order on equal priorities.
+    pub fn sort_automation_filters(&mut self) {
+        self.automation_filters
+            .sort_by_key(|entry| std::cmp::Reverse(entry.priority));
+    }
+
+    /// Replaces [`Self::automation_filters`] and sorts them by descending `priority`.
+    pub fn set_automation_filters(&mut self, mut entries: Vec<ExportAutomationFilterEntry>) {
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
+        self.automation_filters = entries;
+    }
+
+    /// Registers or updates one [`ExportAutomationFilterEntry`] and maintains descending
+    /// `priority` order.
+    pub fn register_automation_filter(&mut self, entry: ExportAutomationFilterEntry) {
+        if let Some(existing) = self
+            .automation_filters
+            .iter_mut()
+            .find(|existing| existing.id == entry.id)
+        {
+            *existing = entry;
+        } else {
+            self.automation_filters.push(entry);
+        }
+        self.sort_automation_filters();
+    }
+
+    /// Executes export to `dest` using the current built-in and Automation 4 filter selections
+    /// with default built-in fallback runners.
+    ///
+    /// # Errors
+    /// Propagates filter evaluation, serialization, or atomic file write failures.
+    pub fn execute_export(
+        &mut self,
+        script: &ScriptFile,
+        dest: &Path,
+        timecodes: Option<&Timecodes>,
+        catalog: &Catalog,
+    ) -> Result<ExportSummary, String> {
+        self.execute_export_with_runners(
+            script,
+            dest,
+            timecodes,
+            catalog,
+            ExportFilterRunners::default(),
+        )
+    }
+
+    /// Executes export to `dest` using `runners` for Automation 4 / Karaoke Template hooks.
+    ///
+    /// # Errors
+    /// Propagates filter evaluation, serialization, or atomic file write failures.
+    pub fn execute_export_with_runners(
+        &mut self,
+        script: &ScriptFile,
+        dest: &Path,
+        timecodes: Option<&Timecodes>,
+        catalog: &Catalog,
+        mut runners: ExportFilterRunners<'_>,
+    ) -> Result<ExportSummary, String> {
+        let fmt = format_from_path(dest, self.options.format);
+        self.options.format = fmt;
+        let (transformed, summary) = match apply_export_filters_inner(
+            script,
+            &self.filters,
+            &self.automation_filters,
+            &self.options,
+            timecodes,
+            Some(catalog),
+            &mut runners,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.status_message = Some(err.clone());
+                return Err(err);
+            }
+        };
+        let fps = if fmt == ExportFormat::MicroDvd {
+            timecodes.map_or(self.options.framerate.output_fps, estimate_video_fps)
+        } else {
+            self.options.framerate.output_fps
+        };
+        write_exported_bytes_result(
+            &mut self.status_message,
+            &transformed,
+            summary.output_events,
+            ExportWriteTarget {
+                fmt,
+                fps,
+                encoding_label: &self.text_encoding,
+                dest,
+            },
+            catalog,
+        )?;
+        Ok(summary)
     }
 }
 
@@ -1276,13 +1491,13 @@ struct ExportWriteTarget<'a> {
     dest: &'a Path,
 }
 
-fn write_exported_bytes(
+fn write_exported_bytes_result(
     status_message: &mut Option<String>,
     transformed: &ScriptFile,
     output_events: usize,
     target: ExportWriteTarget<'_>,
     catalog: &Catalog,
-) -> ExportDialogAction {
+) -> Result<ExportDialogAction, String> {
     match serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label) {
         Ok(bytes) => match crate::write_bytes_atomic(target.dest, &bytes) {
             Ok(()) => {
@@ -1297,10 +1512,10 @@ fn write_exported_bytes(
                     msg = format!("Exported {output_events} line(s) to {disp}");
                 }
                 *status_message = Some(msg);
-                ExportDialogAction::Exported {
+                Ok(ExportDialogAction::Exported {
                     path_display: disp,
                     lines: output_events,
-                }
+                })
             }
             Err(err_str) => {
                 let disp = target.dest.display().to_string();
@@ -1312,15 +1527,26 @@ fn write_exported_bytes(
                 ) {
                     msg = format!("failed to write {disp}: {err_str}");
                 }
-                *status_message = Some(msg);
-                ExportDialogAction::None
+                *status_message = Some(msg.clone());
+                Err(msg)
             }
         },
         Err(err) => {
-            *status_message = Some(err);
-            ExportDialogAction::None
+            *status_message = Some(err.clone());
+            Err(err)
         }
     }
+}
+
+fn write_exported_bytes(
+    status_message: &mut Option<String>,
+    transformed: &ScriptFile,
+    output_events: usize,
+    target: ExportWriteTarget<'_>,
+    catalog: &Catalog,
+) -> ExportDialogAction {
+    write_exported_bytes_result(status_message, transformed, output_events, target, catalog)
+        .unwrap_or(ExportDialogAction::None)
 }
 
 /// Finishes a pending `MicroDVD` (`.sub`) export once the user confirms FPS in the 12-choice modal.
@@ -1356,6 +1582,7 @@ fn trigger_native_export(
     script: &ScriptFile,
     timecodes: Option<&Timecodes>,
     catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
 ) -> ExportDialogAction {
     if state.headless_no_rfd {
         return ExportDialogAction::None;
@@ -1391,9 +1618,11 @@ fn trigger_native_export(
         match apply_export_filters_inner(
             script,
             &state.filters,
+            &state.automation_filters,
             &state.options,
             timecodes,
             Some(catalog),
+            runners,
         ) {
             Ok((transformed, summary)) => {
                 if fmt == ExportFormat::MicroDvd {
@@ -1827,6 +2056,7 @@ fn show_export_filter_rows(
     box_w: f32,
     just_opened: bool,
 ) {
+    let base_len = state.filters.len();
     let filters = &mut state.filters;
     let selected_filter = &mut state.selected_filter;
     let fps_enabled = &mut state.options.framerate.enabled;
@@ -1853,6 +2083,28 @@ fn show_export_filter_rows(
             *selected_filter = idx;
         }
     }
+    if !state.automation_filters.is_empty() {
+        let body_font = TextStyle::Body.resolve(ui.style());
+        for (offset, entry) in state.automation_filters.iter_mut().enumerate() {
+            let idx = base_len + offset;
+            let is_sel = *selected_filter == idx;
+            let galley = ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap(entry.name.clone(), body_font.clone(), Color32::PLACEHOLDER)
+            });
+            let (toggled, lbl_clicked) = fast_export_filter_row(
+                ui,
+                idx,
+                &mut entry.enabled,
+                is_sel,
+                &galley,
+                box_w,
+                just_opened && idx == 0,
+            );
+            if toggled || lbl_clicked {
+                *selected_filter = idx;
+            }
+        }
+    }
 }
 
 fn show_export_filters_box(
@@ -1864,7 +2116,8 @@ fn show_export_filters_box(
     let avail_w = ui.available_width();
     let sunken_bg = ui.visuals().extreme_bg_color;
     let sunken_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    if state.filters.len() <= 5 {
+    let total_len = state.filters.len() + state.automation_filters.len();
+    if total_len <= 5 {
         let bg_slot = ui.painter().add(Shape::Noop);
         let top = ui.cursor().min;
         ui.add_space(4.0);
@@ -1908,8 +2161,9 @@ fn show_export_filter_buttons(
     state: &mut ExportDialogState,
     st: &StaticExportGalleys,
 ) {
-    let can_up = state.selected_filter > 0 && state.selected_filter < state.filters.len();
-    let can_down = !state.filters.is_empty() && state.selected_filter + 1 < state.filters.len();
+    let builtin_len = state.filters.len();
+    let can_up = state.selected_filter > 0 && state.selected_filter < builtin_len;
+    let can_down = builtin_len > 0 && state.selected_filter + 1 < builtin_len;
     let gap = ui.spacing().item_spacing.x;
     let col_w = ((ui.available_width() - gap * 3.0) * 0.25).max(40.0);
     let size = Vec2::new(col_w, 24.0);
@@ -1930,11 +2184,17 @@ fn show_export_filter_buttons(
             for item in &mut state.filters {
                 item.enabled = true;
             }
+            for entry in &mut state.automation_filters {
+                entry.enabled = true;
+            }
             state.options.framerate.enabled = true;
         }
         if fast_fixed_button(ui, size, true, &st.btn_select_none) {
             for item in &mut state.filters {
                 item.enabled = false;
+            }
+            for entry in &mut state.automation_filters {
+                entry.enabled = false;
             }
             state.options.framerate.enabled = false;
         }
@@ -1947,10 +2207,28 @@ fn show_export_desc_box(
     st: &StaticExportGalleys,
     text_color: Color32,
 ) {
-    let desc_galley = state
-        .filters
-        .get(state.selected_filter)
-        .map(|sel| &st.filter_descs[sel.kind.cache_index()]);
+    let dynamic_desc = if let Some(auto_idx) =
+        state.selected_filter.checked_sub(state.filters.len())
+        && let Some(auto) = state.automation_filters.get(auto_idx)
+    {
+        let body_font = TextStyle::Body.resolve(ui.style());
+        Some(ui.ctx().fonts_mut(|f| {
+            f.layout(
+                auto.description.clone(),
+                body_font,
+                text_color,
+                EXPORT_DESC_WRAP_WIDTH,
+            )
+        }))
+    } else {
+        None
+    };
+    let desc_galley = dynamic_desc.as_ref().or_else(|| {
+        state
+            .filters
+            .get(state.selected_filter)
+            .map(|sel| &st.filter_descs[sel.kind.cache_index()])
+    });
     let avail_w = ui.available_width();
     if let Some(g) = desc_galley
         && g.size().y <= 68.0
@@ -2191,13 +2469,32 @@ fn handle_microdvd_footer_and_keys(
 ///
 /// Layout keeps its top-left fixed and grows to the right when Transform Framerate is ticked,
 /// with fixed-height description and status slots so buttons never shift under the cursor.
-#[allow(clippy::too_many_lines)]
 pub fn show_export_dialog(
     ui: &mut Ui,
     state: &mut ExportDialogState,
     script: &ScriptFile,
     timecodes: Option<&Timecodes>,
     catalog: &Catalog,
+) -> ExportDialogAction {
+    show_export_dialog_with_runners(
+        ui,
+        state,
+        script,
+        timecodes,
+        catalog,
+        ExportFilterRunners::default(),
+    )
+}
+
+/// Renders the Export Subtitles dialog with custom Automation 4 / Karaoke Template runner hooks.
+#[allow(clippy::too_many_lines)]
+pub fn show_export_dialog_with_runners(
+    ui: &mut Ui,
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    mut runners: ExportFilterRunners<'_>,
 ) -> ExportDialogAction {
     let mut action = ExportDialogAction::None;
     let has_submodal = state.pending_microdvd.is_some();
@@ -2212,8 +2509,16 @@ pub fn show_export_dialog(
     };
     let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
 
-    if !state.filters.is_empty() && state.selected_filter >= state.filters.len() {
-        state.selected_filter = state.filters.len() - 1;
+    if !state.automation_filters.is_empty()
+        && !state
+            .automation_filters
+            .is_sorted_by(|a, b| a.priority >= b.priority)
+    {
+        state.sort_automation_filters();
+    }
+    let total_filters = state.filters.len() + state.automation_filters.len();
+    if total_filters > 0 && state.selected_filter >= total_filters {
+        state.selected_filter = total_filters - 1;
     }
 
     let show_fps = state
@@ -2277,7 +2582,13 @@ pub fn show_export_dialog(
                             if ui_theme::fast_dialog_button(ui, true, &st.btn_export, true)
                                 .clicked()
                             {
-                                action = trigger_native_export(state, script, timecodes, catalog);
+                                action = trigger_native_export(
+                                    state,
+                                    script,
+                                    timecodes,
+                                    catalog,
+                                    &mut runners,
+                                );
                             }
                             if ui_theme::fast_dialog_button(ui, true, &st.btn_cancel, false)
                                 .clicked()
@@ -2325,7 +2636,7 @@ pub fn show_export_dialog(
                 && !non_text_focused
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
-                action = trigger_native_export(state, script, timecodes, catalog);
+                action = trigger_native_export(state, script, timecodes, catalog, &mut runners);
             } else if esc_pressed
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
@@ -2921,5 +3232,242 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
 
         let (_lossy, u3) = encode_ass_for_save("Tiếng 日本語", "Windows-1252", false);
         assert!(u3);
+    }
+
+    #[test]
+    fn clean_tags_preserves_extradata_prefix() {
+        assert_eq!(clean_tags_text("{=1}Hello"), "{=1}Hello");
+        assert_eq!(
+            clean_tags_text("{=42}{\\b1}{\\i1}Hello{}"),
+            "{=42}{\\b1\\i1}Hello"
+        );
+        assert_eq!(
+            clean_tags_text("{=1=2=3}{note}{\\b1}{\\i1}Hi"),
+            "{=1=2=3}{note}{\\b1\\i1}Hi"
+        );
+    }
+
+    #[test]
+    fn clean_tags_does_not_merge_comment_into_override() {
+        assert_eq!(
+            clean_tags_text("{ghi chú}{\\b1}Text"),
+            "{ghi chú}{\\b1}Text"
+        );
+        assert_eq!(clean_tags_text("{\\b1}{note}Text"), "{\\b1}{note}Text");
+        assert_eq!(
+            clean_tags_text("{ghi chú}{note}Text"),
+            "{ghi chú}{note}Text"
+        );
+        assert_eq!(
+            clean_tags_text("{\\b1}{\\i1}{note}{\\fs40}{\\fnArial}Text"),
+            "{\\b1\\i1}{note}{\\fs40\\fnArial}Text"
+        );
+    }
+
+    #[test]
+    fn clean_script_info_keeps_render_affecting_keys() {
+        let script = ass_core::parse_ass(
+            "[Script Info]\n\
+             Title: Show\n\
+             ScriptType: v4.00+\n\
+             Collisions: Reverse\n\
+             Language: vi\n\
+             Timer: 100.0000\n\
+             Kerning: yes\n\
+             ScaledBorderAndShadow: yes\n\
+             PlayResX: 1920\n\
+             PlayResY: 1080\n\
+             CustomJunkKey: remove-me\n\n\
+             [Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n",
+        )
+        .value;
+
+        let (exported, _summary) = build_exported_script(&script, &ExportOptions::default());
+        let out_text = ass_core::serialize_ass(&exported);
+        assert!(
+            out_text.contains("Collisions: Reverse"),
+            "must keep Collisions"
+        );
+        assert!(out_text.contains("Language: vi"), "must keep Language");
+        assert!(out_text.contains("Timer: 100.0000"), "must keep Timer");
+        assert!(out_text.contains("Kerning: yes"), "must keep Kerning");
+        assert!(
+            !out_text.contains("CustomJunkKey"),
+            "must strip non-essential keys"
+        );
+    }
+
+    fn auto_filter(
+        id: &str,
+        name: &str,
+        description: &str,
+        priority: i32,
+        enabled: bool,
+    ) -> ExportAutomationFilterEntry {
+        ExportAutomationFilterEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            priority,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn export_runners_invoke_custom_karaoke_template_and_priority_sorted_automation_filters() {
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Comment: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,template line,fx\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Hel{\\k50}lo\n",
+        )
+        .value;
+
+        let mut state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        // Enable Karaoke template built-in filter.
+        state.filters[0].enabled = true;
+        // Register Automation 4 filters out of priority order (including one disabled filter).
+        state.set_automation_filters(vec![
+            auto_filter("filter.low", "Low Priority", "Runs last", 10, true),
+            auto_filter("filter.high", "High Priority", "Runs first", 100, true),
+            auto_filter(
+                "filter.disabled",
+                "Disabled Filter",
+                "Should not run",
+                500,
+                false,
+            ),
+            auto_filter("filter.mid", "Mid Priority", "Runs second", 50, true),
+        ]);
+        let sorted_ids: Vec<&str> = state
+            .automation_filters
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            sorted_ids,
+            vec!["filter.disabled", "filter.high", "filter.mid", "filter.low"]
+        );
+
+        let dest = std::env::temp_dir().join("hlouis_export_runners_test.ass");
+        let _ = fs::remove_file(&dest);
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut karaoke_called = false;
+        let mut auto_calls: Vec<String> = Vec::new();
+        let mut run_karaoke = |s: &mut ScriptFile| -> Result<(), String> {
+            karaoke_called = true;
+            // Prove custom runner handles script directly instead of fallback heuristic.
+            s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+                AssTime::from_cs(400),
+                AssTime::from_cs(500),
+                "CustomKaraokeLine",
+            ));
+            Ok(())
+        };
+        let mut run_auto = |id: &str, s: &mut ScriptFile| -> Result<(), String> {
+            auto_calls.push(id.to_owned());
+            s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+                AssTime::from_cs(600),
+                AssTime::from_cs(700),
+                format!("Auto:{id}"),
+            ));
+            Ok(())
+        };
+
+        let summary = state
+            .execute_export_with_runners(
+                &script,
+                &dest,
+                None,
+                &cat,
+                ExportFilterRunners {
+                    run_karaoke_template: Some(&mut run_karaoke),
+                    run_automation_filter: Some(&mut run_auto),
+                },
+            )
+            .expect("execute export with runners");
+
+        assert!(
+            karaoke_called,
+            "custom run_karaoke_template must be invoked"
+        );
+        assert_eq!(auto_calls, vec!["filter.high", "filter.mid", "filter.low"]);
+        assert_eq!(summary.output_events, 6);
+        let written = fs::read_to_string(&dest).expect("read exported file");
+        let _ = fs::remove_file(&dest);
+        assert!(written.contains("CustomKaraokeLine"));
+        assert!(written.contains("Auto:filter.high"));
+        assert!(!written.contains("Auto:filter.disabled"));
+
+        // Verify fallback execute_export works without custom runners too.
+        let dest_fb = std::env::temp_dir().join("hlouis_export_fallback_test.ass");
+        let _ = fs::remove_file(&dest_fb);
+        state.filters[0].enabled = false;
+        let fb_sum = state
+            .execute_export(&script, &dest_fb, None, &cat)
+            .expect("fallback execute_export");
+        let _ = fs::remove_file(&dest_fb);
+        assert_eq!(fb_sum.output_events, 2);
+    }
+
+    #[test]
+    fn export_dialog_lists_and_describes_automation_filters() {
+        use egui::Vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        state.set_automation_filters(vec![
+            ExportAutomationFilterEntry {
+                id: "filter.low".to_owned(),
+                name: "Low Priority".to_owned(),
+                description: "Runs last".to_owned(),
+                priority: 10,
+                enabled: true,
+            },
+            ExportAutomationFilterEntry {
+                id: "filter.high".to_owned(),
+                name: "High Priority".to_owned(),
+                description: "Runs first".to_owned(),
+                priority: 100,
+                enabled: false,
+            },
+        ]);
+        state.selected_filter = 4; // First automation filter ("High Priority").
+        let shared = Rc::new(RefCell::new(state));
+        let shared_ui = Rc::clone(&shared);
+        let cat_c = cat.clone();
+        let script_c = script;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let _ = show_export_dialog(ui, &mut g, &script_c, None, &cat_c);
+            });
+        harness.run();
+        assert!(
+            harness.query_by_label("High Priority").is_some(),
+            "registered automation filter name must appear in Export filter list"
+        );
+        assert!(
+            harness.query_by_label("Runs first").is_some(),
+            "selected automation filter description must render in Export description box"
+        );
     }
 }

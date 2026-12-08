@@ -63,6 +63,8 @@ edit/line/join/keep_first
 edit/line/paste
 edit/line/paste/over
 edit/line/recombine
+edit/line/split/after
+edit/line/split/before
 edit/line/split/by_karaoke
 edit/line/split/estimate
 edit/line/split/preserve

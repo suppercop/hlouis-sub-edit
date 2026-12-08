@@ -34,13 +34,15 @@ pub use encoding::{
     decode_with_encoding, inspect_charset, show_choose_encoding,
 };
 pub use export::{
-    CleanScriptInfoConfig, EXPORT_ENCODINGS, ExportDialogAction, ExportDialogState,
-    ExportFilterItem, ExportFilterKind, ExportFormat, ExportOptions, ExportSummary,
-    FramerateTransformConfig, FramerateTransformMode, apply_export_filters, build_exported_script,
+    CleanScriptInfoConfig, EXPORT_ENCODINGS, ExportAutomationFilterEntry, ExportDialogAction,
+    ExportDialogState, ExportFilterItem, ExportFilterKind, ExportFilterRunners, ExportFormat,
+    ExportOptions, ExportSummary, FramerateTransformConfig, FramerateTransformMode,
+    apply_export_filters, apply_export_filters_with_runners, build_exported_script,
     build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text,
     encode_ass_for_save, encode_export_text, export_script_to_path,
     export_script_to_path_with_timecodes, export_script_to_string,
     export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
+    show_export_dialog_with_runners,
 };
 pub use fonts_check::{
     FontAvailability, FontsCheckAction, FontsCheckState, FontsCollectorMode, FontsLogLine,
