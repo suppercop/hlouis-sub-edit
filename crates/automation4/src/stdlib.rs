@@ -431,17 +431,103 @@ fn parse_re_flags(args: &[Value]) -> i64 {
     flags
 }
 
-fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<regex::Regex> {
-    RegexBuilder::new(pattern)
+fn map_fancy_err(err: &fancy_regex::Error) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("aegisub.re execution error: {err}"))
+}
+
+trait CaptureLike {
+    fn group_len(&self) -> usize;
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)>;
+}
+
+impl CaptureLike for regex::Captures<'_> {
+    #[inline]
+    fn group_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+}
+
+impl CaptureLike for fancy_regex::Captures<'_, str> {
+    #[inline]
+    fn group_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+}
+
+const MAX_RE_CACHE: usize = 64;
+const FANCY_BACKTRACK_LIMIT: usize = 250_000;
+const FANCY_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+enum CompiledRegexKind {
+    Linear(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+thread_local! {
+    static RE_CACHE: RefCell<Vec<(String, i64, CompiledRegexKind)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<CompiledRegexKind> {
+    if pattern.len() <= 4096
+        && let Some(cached) = RE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(p, f, _)| *f == flags && p == pattern)
+                .map(|(_, _, rx)| rx.clone())
+        })
+    {
+        return Ok(cached);
+    }
+
+    let compiled = match RegexBuilder::new(pattern)
         .case_insensitive((flags & RE_FLAG_ICASE) != 0)
         .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
         .build()
-        .map_err(|e| mlua::Error::RuntimeError(format!("aegisub.re invalid regex: {e}")))
+    {
+        Ok(rx) => CompiledRegexKind::Linear(rx),
+        Err(regex::Error::Syntax(_)) => fancy_regex::RegexBuilder::new(pattern)
+            .case_insensitive((flags & RE_FLAG_ICASE) != 0)
+            .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
+            .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+            .delegate_size_limit(FANCY_SIZE_LIMIT)
+            .build()
+            .map(CompiledRegexKind::Fancy)
+            .map_err(|e| mlua::Error::RuntimeError(format!("aegisub.re invalid regex: {e}")))?,
+        Err(err) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "aegisub.re invalid regex: {err}"
+            )));
+        }
+    };
+
+    if pattern.len() <= 4096 {
+        RE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_RE_CACHE {
+                cache.remove(0);
+            }
+            cache.push((pattern.to_owned(), flags, compiled.clone()));
+        });
+    }
+
+    Ok(compiled)
 }
 
 #[derive(Clone)]
 struct CompiledRegex {
-    rx: regex::Regex,
+    rx: CompiledRegexKind,
     nosub: bool,
 }
 
@@ -458,7 +544,7 @@ fn make_match_entry(lua: &Lua, text: &str, start: usize, end: usize) -> mlua::Re
     Ok(tbl)
 }
 
-fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Value> {
+fn regex_find_lua(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Value> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.find input exceeds {} MiB limit",
@@ -466,13 +552,27 @@ fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Valu
         )));
     }
     let mut results = Vec::new();
-    for m in rx.find_iter(text) {
+    let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         if results.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.find match count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        results.push(make_match_entry(lua, text, m.start(), m.end())?);
+        results.push(make_match_entry(lua, text, start, end)?);
+        Ok(())
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                push_span(m.start(), m.end())?;
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                push_span(m.start(), m.end())?;
+            }
+        }
     }
     if results.is_empty() {
         return Ok(Value::Nil);
@@ -484,27 +584,53 @@ fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Valu
     Ok(Value::Table(out))
 }
 
-fn regex_match_lua(
+fn captures_to_lua_table(
     lua: &Lua,
-    rx: &regex::Regex,
-    nosub: bool,
     text: &str,
-    start_pos: Option<usize>,
-) -> mlua::Result<Value> {
-    let byte_start = start_pos.map_or(0, |p| p.saturating_sub(1)).min(text.len());
-    let Some(caps) = rx.captures_at(text, byte_start) else {
-        return Ok(Value::Nil);
-    };
-    let count = if nosub { 1 } else { caps.len() };
+    caps: &impl CaptureLike,
+    nosub: bool,
+) -> mlua::Result<Table> {
+    let count = if nosub { 1 } else { caps.group_len() };
     let out = lua.create_table_with_capacity(count, 0)?;
     for idx in 0..count {
-        if let Some(m) = caps.get(idx) {
-            out.raw_set(idx + 1, make_match_entry(lua, text, m.start(), m.end())?)?;
+        if let Some((start, end)) = caps.group_span(idx) {
+            out.raw_set(idx + 1, make_match_entry(lua, text, start, end)?)?;
         } else {
             out.raw_set(idx + 1, false)?;
         }
     }
-    Ok(Value::Table(out))
+    Ok(out)
+}
+
+fn regex_match_lua(
+    lua: &Lua,
+    rx: &CompiledRegexKind,
+    nosub: bool,
+    text: &str,
+    start_pos: Option<usize>,
+) -> mlua::Result<Value> {
+    let mut byte_start = start_pos.map_or(0, |p| p.saturating_sub(1)).min(text.len());
+    while byte_start > 0 && !text.is_char_boundary(byte_start) {
+        byte_start -= 1;
+    }
+    let tbl = match rx {
+        CompiledRegexKind::Linear(r) => {
+            let Some(caps) = r.captures_at(text, byte_start) else {
+                return Ok(Value::Nil);
+            };
+            captures_to_lua_table(lua, text, &caps, nosub)?
+        }
+        CompiledRegexKind::Fancy(r) => {
+            let Some(caps) = r
+                .captures_from_pos(text, byte_start)
+                .map_err(|e| map_fancy_err(&e))?
+            else {
+                return Ok(Value::Nil);
+            };
+            captures_to_lua_table(lua, text, &caps, nosub)?
+        }
+    };
+    Ok(Value::Table(tbl))
 }
 
 #[inline]
@@ -521,7 +647,8 @@ fn push_re_checked(out: &mut String, s: &str) -> mlua::Result<()> {
 
 fn expand_re_replacement(
     repl_tpl: &str,
-    caps: &regex::Captures<'_>,
+    text: &str,
+    caps: &impl CaptureLike,
     out: &mut String,
 ) -> mlua::Result<()> {
     let bytes = repl_tpl.as_bytes();
@@ -536,15 +663,15 @@ fn expand_re_replacement(
             }
             if next.is_ascii_digit() {
                 let grp = usize::from(next - b'0');
-                if let Some(m) = caps.get(grp) {
-                    push_re_checked(out, m.as_str())?;
+                if let Some((start, end)) = caps.group_span(grp) {
+                    push_re_checked(out, &text[start..end])?;
                 }
                 i += 2;
                 continue;
             }
         } else if bytes[i] == b'&' {
-            if let Some(m) = caps.get(0) {
-                push_re_checked(out, m.as_str())?;
+            if let Some((start, end)) = caps.group_span(0) {
+                push_re_checked(out, &text[start..end])?;
             }
             i += 1;
             continue;
@@ -556,9 +683,75 @@ fn expand_re_replacement(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_re_sub_step(
+    lua: &Lua,
+    text: &str,
+    caps: &impl CaptureLike,
+    repl: &Value,
+    limit: usize,
+    out: &mut String,
+    last_end: &mut usize,
+    count: &mut usize,
+) -> mlua::Result<bool> {
+    if *count >= limit {
+        return Ok(false);
+    }
+    if *count >= MAX_RE_MATCHES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
+        )));
+    }
+    let Some((m0_start, m0_end)) = caps.group_span(0) else {
+        return Ok(false);
+    };
+    let whole_match = &text[m0_start..m0_end];
+    push_re_checked(out, &text[*last_end..m0_start])?;
+    match repl {
+        Value::String(s) => expand_re_replacement(&s.to_str()?, text, caps, out)?,
+        Value::Function(f) => {
+            let mut mv = MultiValue::new();
+            let grp_len = caps.group_len();
+            if grp_len > 1 {
+                for idx in 1..grp_len {
+                    match caps.group_span(idx) {
+                        Some((gs, ge)) => {
+                            mv.push_back(Value::String(lua.create_string(&text[gs..ge])?));
+                        }
+                        None => mv.push_back(Value::Nil),
+                    }
+                }
+            } else {
+                mv.push_back(Value::String(lua.create_string(whole_match)?));
+            }
+            let res: Value = f.call(mv)?;
+            match res {
+                Value::String(s) => push_re_checked(out, &s.to_str()?)?,
+                Value::Integer(i) => {
+                    let tmp = i.to_string();
+                    push_re_checked(out, &tmp)?;
+                }
+                Value::Number(n) => {
+                    let tmp = n.to_string();
+                    push_re_checked(out, &tmp)?;
+                }
+                _ => push_re_checked(out, whole_match)?,
+            }
+        }
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "aegisub.re.sub replacement must be string or function".to_owned(),
+            ));
+        }
+    }
+    *last_end = m0_end;
+    *count += 1;
+    Ok(true)
+}
+
 fn regex_sub_lua(
     lua: &Lua,
-    rx: &regex::Regex,
+    rx: &CompiledRegexKind,
     text: &str,
     repl: &Value,
     max_count: Option<usize>,
@@ -574,55 +767,40 @@ fn regex_sub_lua(
     let mut last_end = 0usize;
     let mut count = 0usize;
 
-    for caps in rx.captures_iter(text) {
-        if count >= limit {
-            break;
-        }
-        if count >= MAX_RE_MATCHES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
-            )));
-        }
-        let Some(m0) = caps.get(0) else {
-            break;
-        };
-        push_re_checked(&mut out, &text[last_end..m0.start()])?;
-        match repl {
-            Value::String(s) => expand_re_replacement(&s.to_str()?, &caps, &mut out)?,
-            Value::Function(f) => {
-                let mut mv = MultiValue::new();
-                if caps.len() > 1 {
-                    for idx in 1..caps.len() {
-                        match caps.get(idx) {
-                            Some(g) => mv.push_back(Value::String(lua.create_string(g.as_str())?)),
-                            None => mv.push_back(Value::Nil),
-                        }
-                    }
-                } else {
-                    mv.push_back(Value::String(lua.create_string(m0.as_str())?));
-                }
-                let res: Value = f.call(mv)?;
-                match res {
-                    Value::String(s) => push_re_checked(&mut out, &s.to_str()?)?,
-                    Value::Integer(i) => {
-                        let tmp = i.to_string();
-                        push_re_checked(&mut out, &tmp)?;
-                    }
-                    Value::Number(n) => {
-                        let tmp = n.to_string();
-                        push_re_checked(&mut out, &tmp)?;
-                    }
-                    _ => push_re_checked(&mut out, m0.as_str())?,
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for caps in r.captures_iter(text) {
+                if !apply_re_sub_step(
+                    lua,
+                    text,
+                    &caps,
+                    repl,
+                    limit,
+                    &mut out,
+                    &mut last_end,
+                    &mut count,
+                )? {
+                    break;
                 }
             }
-            _ => {
-                return Err(mlua::Error::RuntimeError(
-                    "aegisub.re.sub replacement must be string or function".to_owned(),
-                ));
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.captures_iter(text) {
+                let caps = res.map_err(|e| map_fancy_err(&e))?;
+                if !apply_re_sub_step(
+                    lua,
+                    text,
+                    &caps,
+                    repl,
+                    limit,
+                    &mut out,
+                    &mut last_end,
+                    &mut count,
+                )? {
+                    break;
+                }
             }
         }
-        last_end = m0.end();
-        count += 1;
     }
     push_re_checked(&mut out, &text[last_end..])?;
     Ok((out, count))
@@ -630,7 +808,7 @@ fn regex_sub_lua(
 
 fn regex_split_lua(
     lua: &Lua,
-    rx: &regex::Regex,
+    rx: &CompiledRegexKind,
     text: &str,
     skip_empty: bool,
     max_split: Option<usize>,
@@ -644,20 +822,38 @@ fn regex_split_lua(
     let mut parts = Vec::new();
     let mut last = 0usize;
     let limit = max_split.unwrap_or(usize::MAX);
-    for m in rx.find_iter(text) {
+    let mut push_match = |m_start: usize, m_end: usize| -> mlua::Result<bool> {
         if parts.len() >= limit {
-            break;
+            return Ok(false);
         }
         if parts.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.split segment count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        let seg = &text[last..m.start()];
+        let seg = &text[last..m_start];
         if !skip_empty || !seg.is_empty() {
             parts.push(seg);
         }
-        last = m.end();
+        last = m_end;
+        Ok(true)
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                if !push_match(m.start(), m.end())? {
+                    break;
+                }
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                if !push_match(m.start(), m.end())? {
+                    break;
+                }
+            }
+        }
     }
     let tail = &text[last..];
     if !skip_empty || !tail.is_empty() {
@@ -675,7 +871,7 @@ fn regex_split_lua(
     Ok(out)
 }
 
-fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Function> {
+fn regex_gfind_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gfind input exceeds {} MiB limit",
@@ -684,13 +880,13 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
     }
     let mut spans: Vec<(String, usize, usize)> = Vec::new();
     let mut total_bytes = 0usize;
-    for m in rx.find_iter(text) {
+    let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         if spans.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.gfind match count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        let s = m.as_str();
+        let s = &text[start..end];
         total_bytes = total_bytes.saturating_add(s.len());
         if total_bytes > MAX_RE_BYTES {
             return Err(mlua::Error::RuntimeError(format!(
@@ -698,7 +894,21 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
                 MAX_RE_BYTES / (1024 * 1024)
             )));
         }
-        spans.push((s.to_owned(), m.start() + 1, m.end()));
+        spans.push((s.to_owned(), start + 1, end));
+        Ok(())
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                push_span(m.start(), m.end())?;
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                push_span(m.start(), m.end())?;
+            }
+        }
     }
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
@@ -718,7 +928,46 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
     })
 }
 
-fn regex_gmatch_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Function> {
+fn push_gmatch_row(
+    rows: &mut Vec<Vec<Option<String>>>,
+    total_bytes: &mut usize,
+    text: &str,
+    caps: &impl CaptureLike,
+) -> mlua::Result<()> {
+    if rows.len() >= MAX_RE_MATCHES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.gmatch match count exceeds {MAX_RE_MATCHES} limit"
+        )));
+    }
+    let grp_len = caps.group_len();
+    let row: Vec<Option<String>> = if grp_len > 1 {
+        (1..grp_len)
+            .map(|idx| {
+                caps.group_span(idx).map(|(gs, ge)| {
+                    let s = &text[gs..ge];
+                    *total_bytes = total_bytes.saturating_add(s.len());
+                    s.to_owned()
+                })
+            })
+            .collect()
+    } else {
+        vec![caps.group_span(0).map(|(gs, ge)| {
+            let s = &text[gs..ge];
+            *total_bytes = total_bytes.saturating_add(s.len());
+            s.to_owned()
+        })]
+    };
+    if *total_bytes > MAX_RE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.gmatch collected bytes exceed {} MiB limit",
+            MAX_RE_BYTES / (1024 * 1024)
+        )));
+    }
+    rows.push(row);
+    Ok(())
+}
+
+fn regex_gmatch_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gmatch input exceeds {} MiB limit",
@@ -727,36 +976,18 @@ fn regex_gmatch_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<F
     }
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes = 0usize;
-    for caps in rx.captures_iter(text) {
-        if rows.len() >= MAX_RE_MATCHES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.gmatch match count exceeds {MAX_RE_MATCHES} limit"
-            )));
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for caps in r.captures_iter(text) {
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+            }
         }
-        let row: Vec<Option<String>> = if caps.len() > 1 {
-            (1..caps.len())
-                .map(|idx| {
-                    caps.get(idx).map(|m| {
-                        let s = m.as_str();
-                        total_bytes = total_bytes.saturating_add(s.len());
-                        s.to_owned()
-                    })
-                })
-                .collect()
-        } else {
-            vec![caps.get(0).map(|m| {
-                let s = m.as_str();
-                total_bytes = total_bytes.saturating_add(s.len());
-                s.to_owned()
-            })]
-        };
-        if total_bytes > MAX_RE_BYTES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.gmatch collected bytes exceed {} MiB limit",
-                MAX_RE_BYTES / (1024 * 1024)
-            )));
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.captures_iter(text) {
+                let caps = res.map_err(|e| map_fancy_err(&e))?;
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+            }
         }
-        rows.push(row);
     }
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
@@ -1091,11 +1322,11 @@ function string.trim(s)
 end
 
 function string.headtail(s)
-    local head, tail = _match(s, "^(%S+)%s+(.*)$")
+    local head, tail = _match(s, "^%s*(%S+)%s*(.*)$")
     if head then
         return head, tail
     end
-    return s, ""
+    return "", ""
 end
 
 function string.words(s)
@@ -1132,8 +1363,16 @@ function clamp(val, min_v, max_v)
     return val
 end
 
-function interpolate(pct, a, b)
-    return a + (b - a) * pct
+math.trim = clamp
+
+function interpolate(pct, min_v, max_v)
+    if pct <= 0 then
+        return min_v
+    elseif pct >= 1 then
+        return max_v
+    else
+        return min_v + (max_v - min_v) * pct
+    end
 end
 
 function ass_color(r, g, b)
@@ -1145,12 +1384,13 @@ function ass_alpha(a)
 end
 
 function ass_style_color(r, g, b, a)
-    return _format("&H%02X%02X%02X%02X", clamp(_floor(a + 0.5), 0, 255), clamp(_floor(b + 0.5), 0, 255), clamp(_floor(g + 0.5), 0, 255), clamp(_floor(r + 0.5), 0, 255))
+    a = a or 0
+    return _format("&H%02X%02X%02X%02X&", clamp(_floor(a + 0.5), 0, 255), clamp(_floor(b + 0.5), 0, 255), clamp(_floor(g + 0.5), 0, 255), clamp(_floor(r + 0.5), 0, 255))
 end
 
 function extract_color(c)
     if _type(c) ~= "string" then return nil end
-    local a, b, g, r = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)(%x%x)")
+    local a, b, g, r = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)(%x%x)&?")
     if r then
         return _tonumber(r, 16), _tonumber(g, 16), _tonumber(b, 16), _tonumber(a, 16)
     end
@@ -1160,7 +1400,7 @@ function extract_color(c)
     end
     local aa = _match(c, "&[Hh](%x%x)&?")
     if aa then
-        return nil, nil, nil, _tonumber(aa, 16)
+        return 0, 0, 0, _tonumber(aa, 16)
     end
     local hr, hg, hb, ha = _match(c, "#(%x%x)(%x%x)(%x%x)(%x%x)")
     if hr then

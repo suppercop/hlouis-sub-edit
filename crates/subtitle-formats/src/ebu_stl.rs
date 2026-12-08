@@ -8,8 +8,9 @@
 //! - Unused bytes in the 112-byte text field padded with `0x8F`
 
 use crate::SubtitleFormatError;
+use crate::non_ass::recombine_dialogues;
 use crate::txt::strip_ass_tags_into;
-use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use std::fmt::Write as _;
 
 const GSI_LEN: usize = 1024;
@@ -649,12 +650,9 @@ pub(crate) fn write_ebu_stl_inner(
     let is_25 = opts.fps < 27.5;
     let fps_int: u64 = if is_25 { 25 } else { 30 };
 
-    let dialogue_count = script
-        .events()
-        .filter(|ev| ev.kind() == EventKind::Dialogue)
-        .count();
+    let cues = recombine_dialogues(script);
 
-    let mut out = Vec::with_capacity(GSI_LEN + dialogue_count.max(1) * TTI_LEN);
+    let mut out = Vec::with_capacity(GSI_LEN + cues.len().max(1) * TTI_LEN);
     out.resize(GSI_LEN, b' ');
 
     let mut stripped = String::with_capacity(128);
@@ -662,16 +660,13 @@ pub(crate) fn write_ebu_stl_inner(
     let mut total_subs: usize = 0;
     let mut total_tti: usize = 0;
 
-    for ev in script.events() {
-        if ev.kind() != EventKind::Dialogue {
-            continue;
-        }
+    for ev in cues.iter() {
         total_subs += 1;
         let sn = u16::try_from(total_subs).unwrap_or(u16::MAX);
-        let tci = time_to_smpte_parts(ev.start(), fps_int);
-        let tco = time_to_smpte_parts(ev.end(), fps_int);
+        let tci = time_to_smpte_parts(ev.start, fps_int);
+        let tco = time_to_smpte_parts(ev.end, fps_int);
 
-        strip_ass_tags_into(ev.text(), &mut stripped);
+        strip_ass_tags_into(ev.text, &mut stripped);
         encode_ass_text_to_stl(&stripped, &mut encoded, allow_lossy)?;
 
         if encoded.is_empty() {

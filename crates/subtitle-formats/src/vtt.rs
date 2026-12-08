@@ -524,15 +524,10 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
-    let est_events = script
-        .events_section()
-        .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(est_events * 64 + 16);
+    let dialogues = crate::non_ass::order_dialogues(script);
+    let mut out = String::with_capacity(dialogues.len() * 64 + 16);
     out.push_str("WEBVTT\n\n");
-    for ev in script.events() {
-        if ev.kind() != ass_core::EventKind::Dialogue {
-            continue;
-        }
+    for ev in dialogues.iter() {
         format_vtt_time(ev.start(), &mut out);
         out.push_str(" --> ");
         format_vtt_time(ev.end(), &mut out);

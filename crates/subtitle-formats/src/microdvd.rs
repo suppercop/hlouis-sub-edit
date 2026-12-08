@@ -6,7 +6,8 @@
 //! `{F:font}`, `{S:size}`).
 
 use crate::SubtitleFormatError;
-use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
+use crate::non_ass::order_dialogues;
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use std::fmt::Write as _;
 
 /// Default fallback framerate when a `MicroDVD` file has no `{1}{1}fps` header and none is supplied.
@@ -483,16 +484,11 @@ pub fn write_microdvd(script: &ScriptFile, fps: f64) -> Result<String, SubtitleF
             "invalid MicroDVD framerate: {fps}"
         )));
     }
-    let event_count = script
-        .events_section()
-        .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(32 + event_count * 48);
+    let dialogues = order_dialogues(script);
+    let mut out = String::with_capacity(32 + dialogues.len() * 48);
     let _ = writeln!(out, "{{1}}{{1}}{fps:.6}");
 
-    for ev in script.events() {
-        if ev.kind() != EventKind::Dialogue {
-            continue;
-        }
+    for ev in dialogues.iter() {
         let start_f = ass_time_to_frame(ev.start(), fps);
         let end_f = if ev.end() <= ev.start() {
             start_f

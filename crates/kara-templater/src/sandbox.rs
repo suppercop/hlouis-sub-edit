@@ -156,7 +156,7 @@ local function extract_color(c)
     end
     local aa = _match(c, "&[Hh](%x%x)&?")
     if aa then
-        return nil, nil, nil, _tonumber(aa, 16)
+        return 0, 0, 0, _tonumber(aa, 16)
     end
     local hr, hg, hb, ha = _match(c, "#(%x%x)(%x%x)(%x%x)(%x%x)")
     if hr then

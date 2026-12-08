@@ -8,6 +8,7 @@ pub mod ebu_stl;
 pub mod encore;
 mod ext_encodings;
 pub mod microdvd;
+mod non_ass;
 pub mod srt;
 pub mod ssa;
 pub mod transtation;
@@ -646,8 +647,10 @@ pub fn write_subtitle_text(
         SubtitleFormat::PlainText => Ok(txt::write_txt(script)),
         SubtitleFormat::Ttxt => Ok(ttxt::write_ttxt(script)),
         SubtitleFormat::WebVtt => Ok(vtt::write_vtt(script)),
-        SubtitleFormat::Encore => Ok(encore::write_encore(script)),
-        SubtitleFormat::TranStation => Ok(transtation::write_transtation(script)),
+        SubtitleFormat::Encore => encore::write_encore_with_fps(script, opts.microdvd_fps),
+        SubtitleFormat::TranStation => {
+            transtation::write_transtation_with_fps(script, opts.microdvd_fps)
+        }
         SubtitleFormat::EbuStl => Err(SubtitleFormatError::UnsupportedFormat(
             "EBU STL is a binary format; use write_subtitle_bytes or ebu_stl::write_ebu_stl"
                 .to_owned(),

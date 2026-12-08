@@ -2030,3 +2030,402 @@ aegisub.register_macro("PlayRes/Check", "", run)
         assert_eq!(out.script.events().next().expect("ev0").text(), expected);
     }
 }
+
+#[test]
+fn re_lookbehind_and_backref_match_like_aegisub() {
+    let mut script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "re_fancy.lua",
+        r#"
+script_name = "RE Fancy"
+local function run(subs, sel)
+    local re = require("aegisub.re")
+
+    -- Lookbehind after \N
+    local sub1, n1 = re.sub("a\\N   b\\N\t c", "(?<=\\\\N)\\s+", "")
+    assert(sub1 == "a\\Nb\\Nc" and n1 == 2, "lookbehind \\N sub failed: " .. tostring(sub1))
+
+    -- Simple lookbehind
+    local lb = re.find("xxab yy", "(?<=a)b")
+    assert(lb and #lb == 1 and lb[1].str == "b" and lb[1].first == 4 and lb[1].last == 4)
+
+    -- Backreference
+    local br = re.match("hello bookkeeper", "(\\w)\\1")
+    assert(br and br[1].str == "ll" and br[2].str == "l")
+
+    -- Negative lookahead + compiled methods (gfind, gmatch, split)
+    local compiled = re.compile("(?![x]).")
+    local neg = compiled:match("xa")
+    assert(neg and neg[1].str == "a" and neg[1].first == 2)
+
+    local gf = {}
+    for s, a, b in re.gfind("a1 b2 c3", "(?<=\\w)\\d") do
+        gf[#gf + 1] = s .. ":" .. a .. "-" .. b
+    end
+    assert(table.concat(gf, ",") == "1:2-2,2:5-5,3:8-8")
+
+    local gm = {}
+    for w in re.gmatch("foo bbar", "(\\w)\\1") do
+        gm[#gm + 1] = w
+    end
+    assert(table.concat(gm, ",") == "o,b")
+
+    local sp = re.split("one,two,,three", "(?<=,)")
+    assert(#sp == 4 and sp[1] == "one," and sp[2] == "two," and sp[3] == "," and sp[4] == "three")
+
+    local l = subs[sel[1]]
+    l.text = "FANCY_RE_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/FancyRE", "", run)
+"#,
+    )
+    .expect("load fancy re script");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start fancy re")
+        .step_initial()
+        .expect("run fancy re");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    script = out.script;
+    assert_eq!(script.events().next().expect("ev0").text(), "FANCY_RE_OK");
+}
+
+#[test]
+fn re_fancy_fallback_backtrack_limit_errors_not_hangs() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "re_backtrack.lua",
+        r#"
+script_name = "RE Backtrack"
+local function run(subs, sel)
+    local re = require("aegisub.re")
+    local evil = string.rep("a", 40) .. "b"
+
+    -- Standard linear pattern still stays fast on regex crate
+    local lin = re.find(evil, "(a+)+$")
+    assert(lin == nil)
+
+    -- Force fancy-regex VM backtracking via alternation + backreference + anchor; must fail via backtrack_limit cleanly
+    local ok, err = pcall(re.find, evil, "^(a|aa)+([a])\\2c$")
+    assert(not ok, "backtrack_limit must raise runtime error")
+    assert(tostring(err):lower():find("backtrack"), "unexpected err: " .. tostring(err))
+
+    local l = subs[sel[1]]
+    l.text = "BOUNDED_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/REBacktrack", "", run)
+"#,
+    )
+    .expect("load backtrack script");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let started = std::time::Instant::now();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start backtrack")
+        .step_initial()
+        .expect("run backtrack");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "backtrack limit check took {:?}",
+        started.elapsed()
+    );
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(
+        out.script.events().next().expect("ev0").text(),
+        "BOUNDED_OK"
+    );
+}
+
+#[test]
+fn auto4_interpolate_clamps_pct() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "interp_clamp.lua",
+        r#"
+script_name = "Interp Clamp"
+include("utils.lua")
+local function run(subs, sel)
+    assert(utils.interpolate(-0.5, 10, 20) == 10)
+    assert(utils.interpolate(1.5, 10, 20) == 20)
+    assert(utils.interpolate(0.5, 10, 20) == 15)
+    assert(utils.interpolate_color(-1, "&H102030&", "&H405060&") == "&H102030&")
+    assert(utils.interpolate_color(2, "&H102030&", "&H405060&") == "&H405060&")
+    assert(utils.interpolate_alpha(-1, "&H20&", "&H80&") == "&H20&")
+    assert(utils.interpolate_alpha(2, "&H20&", "&H80&") == "&H80&")
+    local l = subs[sel[1]]
+    l.text = "CLAMP_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/InterpClamp", "", run)
+"#,
+    )
+    .expect("load clamp script");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start clamp")
+        .step_initial()
+        .expect("run clamp");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(out.script.events().next().expect("ev0").text(), "CLAMP_OK");
+}
+
+#[test]
+fn extract_color_alpha_override_returns_zero_rgb() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "extract_alpha.lua",
+        r#"
+script_name = "Extract Alpha"
+include("utils.lua")
+local function run(subs, sel)
+    local r, g, b, a = utils.extract_color("&H80&")
+    assert(r == 0 and g == 0 and b == 0 and a == 128)
+    assert(utils.ass_color(r, g, b) == "&H000000&")
+    local l = subs[sel[1]]
+    l.text = "ALPHA_ZERO_RGB_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/ExtractAlpha", "", run)
+"#,
+    )
+    .expect("load extract alpha");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start extract alpha")
+        .step_initial()
+        .expect("run extract alpha");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(
+        out.script.events().next().expect("ev0").text(),
+        "ALPHA_ZERO_RGB_OK"
+    );
+}
+
+#[test]
+fn utils_lua_parity_auto4_vs_templater() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "utils_parity.lua",
+        r#"
+script_name = "Utils Parity"
+include("utils.lua")
+local function run(subs, sel)
+    assert(utils.ass_style_color(255, 16, 32, 128) == "&H802010FF&")
+    assert(utils.ass_style_color(255, 16, 32) == "&H002010FF&")
+    local r, g, b, a = utils.extract_color("&H802010FF&")
+    assert(r == 255 and g == 16 and b == 32 and a == 128)
+    assert(utils.color_from_style("&H802010FF&") == "&H2010FF&")
+    assert(utils.alpha_from_style("&H802010FF&") == "&H80&")
+    assert(math.trim(15, 0, 10) == 10)
+    local h, t = string.headtail("  one   two three")
+    assert(h == "one" and t == "two three")
+    local h2, t2 = string.headtail("   ")
+    assert(h2 == "" and t2 == "")
+    local l = subs[sel[1]]
+    l.text = "UTILS_PARITY_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/UtilsParity", "", run)
+"#,
+    )
+    .expect("load parity");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start parity")
+        .step_initial()
+        .expect("run parity");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(
+        out.script.events().next().expect("ev0").text(),
+        "UTILS_PARITY_OK"
+    );
+}
+
+struct MockExtents;
+
+impl karaskel::TextExtents for MockExtents {
+    fn extents(&self, _style: &ass_core::AssStyle, text: &str) -> karaskel::TextMetric {
+        karaskel::TextMetric {
+            width: 42.5 * (text.chars().count() as f64),
+            height: 36.0,
+            descent: 8.0,
+            ext_lead: 2.0,
+        }
+    }
+}
+
+#[test]
+fn filter_with_context_uses_real_video_and_text_extents() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "filter_ctx.lua",
+        r#"
+script_name = "Context Filter"
+local function process(subs, config)
+    local w, h, ar, art = aegisub.video_size()
+    assert(w == 1920 and h == 1080)
+    local ms = aegisub.ms_from_frame(24)
+    local style, dlg_idx
+    for i = 1, #subs do
+        if subs[i].class == "style" and not style then
+            style = subs[i]
+        elseif subs[i].class == "dialogue" and not dlg_idx then
+            dlg_idx = i
+        end
+    end
+    local tw, th, td, te = aegisub.text_extents(style, "AB")
+    local l = subs[dlg_idx]
+    l.text = string.format("%dx%d|ms=%d|w=%.1f|tag=%s", w, h, ms, tw, tostring(config.tag))
+    subs[dlg_idx] = l
+end
+aegisub.register_filter("Ctx Filter", "Uses real context", 0, process)
+"#,
+    )
+    .expect("load context filter");
+    let filter_id = host.filters()[0].filter_id.clone();
+    let video = AutomationVideoContext {
+        width: 1920,
+        height: 1080,
+        aspect_ratio: 16.0 / 9.0,
+        aspect_ratio_type: 0,
+        fps_num: 24,
+        fps_den: 1,
+        frame_times_ms: (0..=48).map(|f| f * 1000 / 24).collect(),
+        keyframes: vec![0, 24],
+    };
+    let mut settings = HashMap::new();
+    settings.insert(
+        "tag".to_owned(),
+        LuaDialogValue::Text("real_ctx".to_owned()),
+    );
+    let outcome = host
+        .run_filter_with_context(
+            &filter_id,
+            &script,
+            Some(&settings),
+            MacroRunContext {
+                video: Some(&video),
+                text_extents: Some(std::rc::Rc::new(MockExtents)),
+                ..MacroRunContext::default()
+            },
+        )
+        .expect("run filter with context");
+    assert_eq!(
+        outcome.script.events().next().expect("ev0").text(),
+        "1920x1080|ms=1000|w=85.0|tag=real_ctx"
+    );
+}
+
+#[test]
+fn dropdown_without_value_returns_empty_string() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "dropdown_default.lua",
+        r#"
+script_name = "Dropdown Default"
+local function run(subs, sel)
+    local btn, res = aegisub.dialog.display({
+        { class = "dropdown", name = "no_val", items = {"Alpha", "Beta"} },
+        { class = "dropdown", name = "with_val", items = {"Alpha", "Beta"}, value = "Beta" },
+    })
+    assert(btn == true)
+    assert(res.no_val == "", "expected empty string for dropdown without value, got: " .. tostring(res.no_val))
+    assert(res.with_val == "Beta")
+    local l = subs[sel[1]]
+    l.text = "DROPDOWN_EMPTY_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/DropdownDefault", "", run)
+"#,
+    )
+    .expect("load dropdown script");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (session, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start dropdown")
+        .step_initial()
+        .expect("yield dropdown");
+    let MacroStep::ShowDialog(spec) = step else {
+        panic!("expected ShowDialog, got {step:?}");
+    };
+    assert_eq!(spec.controls[0].class, LuaControlClass::Dropdown);
+    assert_eq!(spec.controls[0].value, LuaDialogValue::Text(String::new()));
+    assert_eq!(
+        spec.controls[1].value,
+        LuaDialogValue::Text("Beta".to_owned())
+    );
+    let dialog_res = LuaDialogResult {
+        pressed_button: Some("OK".to_owned()),
+        values: HashMap::new(),
+    };
+    let (_, step2) = session
+        .expect("dialog session")
+        .resume_dialog(Some(&dialog_res))
+        .expect("resume dropdown");
+    let MacroStep::Finished(out) = step2 else {
+        panic!("expected Finished, got {step2:?}");
+    };
+    assert_eq!(
+        out.script.events().next().expect("ev0").text(),
+        "DROPDOWN_EMPTY_OK"
+    );
+}

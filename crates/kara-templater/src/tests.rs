@@ -1654,3 +1654,19 @@ fn kara_pattern_methods_work_and_survive_lazy_string_ext() {
     assert_eq!(report.generated_fx_lines, 1);
     assert_eq!(fx_lines(&script)[0].text(), "7:hi:a[1]b[2]:onetwo:ya");
 }
+
+#[test]
+fn extract_color_alpha_override_returns_zero_rgb() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local r, g, b, a = utils.extract_color(\"&H80&\"); \
+         assert(r == 0 and g == 0 and b == 0 and a == 128); \
+         g_res = utils.ass_color(r, g, b)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank notext,!g_res!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "&H000000&");
+}
