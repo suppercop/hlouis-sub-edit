@@ -2,8 +2,8 @@
 //! Cyber-HUD vector icons on File / Edit / Subtitle, cached locale titles, and zero per-frame
 //! allocations when dropdowns are closed.
 
-use crate::AppShell;
 use crate::file_menu_state::FileMenuState;
+use crate::{AppShell, VideoSplit};
 use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
 use egui::{
     Align, Color32, CornerRadius, FocusDirection, Frame, Galley, Layout, PointerButton, Popup,
@@ -13,13 +13,70 @@ use egui::{
 use i18n_catalog::{Catalog, Locale};
 use second_sub::{EditTarget, SecondSubController, SecondSubMode};
 use settings::{DeinterlaceMode, HdrDisplayMode, ThemeMode};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use syntax_highlight::TagDisplayMode;
 use theme::{BaseTheme, ThemeSpec};
 use ui_dialogs::{ActiveDialog, HelpTopic};
 use ui_theme::MenuIcon;
 use ui_video::AspectRatioMode;
+
+#[inline]
+pub(crate) fn menu_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+    #[inline]
+    fn channel(v: u8) -> f64 {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let l1 = 0.2126 * channel(fg.r()) + 0.7152 * channel(fg.g()) + 0.0722 * channel(fg.b());
+    let l2 = 0.2126 * channel(bg.r()) + 0.7152 * channel(bg.g()) + 0.0722 * channel(bg.b());
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[inline]
+fn mix_c32(a: Color32, b: Color32, num: u16, den: u16) -> Color32 {
+    let inv = den - num;
+    Color32::from_rgb(
+        ((u16::from(a.r()) * inv + u16::from(b.r()) * num) / den) as u8,
+        ((u16::from(a.g()) * inv + u16::from(b.g()) * num) / den) as u8,
+        ((u16::from(a.b()) * inv + u16::from(b.b()) * num) / den) as u8,
+    )
+}
+
+#[inline]
+pub(crate) fn checked_checkbox_tick_color(fill: Color32, visuals: &egui::Visuals) -> Color32 {
+    let pref = visuals.selection.stroke.color;
+    if menu_contrast_ratio(pref, fill) >= 4.5 {
+        return pref;
+    }
+    let primary = visuals.text_color();
+    if menu_contrast_ratio(primary, fill) >= 4.5 {
+        return primary;
+    }
+    if menu_contrast_ratio(Color32::WHITE, fill) >= menu_contrast_ratio(Color32::BLACK, fill) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+#[inline]
+pub(crate) fn checked_icon_row_tick_color(visuals: &egui::Visuals) -> Color32 {
+    let menu_bg = visuals.widgets.open.bg_fill;
+    let focus = visuals.hyperlink_color;
+    if menu_contrast_ratio(focus, menu_bg) >= 4.5 {
+        focus
+    } else {
+        visuals.text_color()
+    }
+}
 
 const MENU_KEYS: [(&str, &str); 9] = [
     ("menu-file", "File"),
@@ -105,7 +162,106 @@ impl CachedMenuLabels {
     }
 }
 
-fn elide_label_to_width(
+fn str_sig(s: &str) -> (u64, u64, usize) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in s.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b);
+    }
+    (h1, h2, s.len())
+}
+
+fn font_sig(font: &egui::FontId) -> (u32, u64) {
+    let fam = match &font.family {
+        egui::FontFamily::Proportional => 1,
+        egui::FontFamily::Monospace => 2,
+        egui::FontFamily::Name(n) => str_sig(n.as_ref()).0 | 4,
+    };
+    (font.size.to_bits(), fam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MenuRowCacheKey {
+    ppp_bits: u32,
+    epoch: u64,
+    font_size_bits: u32,
+    font_fam: u64,
+    color_rgba: [u8; 4],
+    max_w_bits: u32,
+    text_sig: (u64, u64, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SubmenuWidthCacheKey {
+    ppp_bits: u32,
+    epoch: u64,
+    font_size_bits: u32,
+    font_fam: u64,
+    inline_checkbox: bool,
+    labels_sig: (u64, u64, usize),
+}
+
+struct MenuLayoutCache {
+    epoch: ui_theme::GalleyEpoch,
+    last_epoch: u64,
+    last_ppp_bits: u32,
+    row_galleys: HashMap<MenuRowCacheKey, (Arc<Galley>, bool)>,
+    submenu_widths: HashMap<SubmenuWidthCacheKey, f32>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl MenuLayoutCache {
+    fn new() -> Self {
+        Self {
+            epoch: ui_theme::GalleyEpoch::default(),
+            last_epoch: 0,
+            last_ppp_bits: 0,
+            row_galleys: HashMap::with_capacity(256),
+            submenu_widths: HashMap::with_capacity(64),
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn sync(&mut self, ctx: &egui::Context) -> (u64, u32) {
+        let ep = self.epoch.sync(ctx);
+        let ppp = ctx.pixels_per_point().to_bits();
+        if ep != self.last_epoch || ppp != self.last_ppp_bits {
+            self.row_galleys.clear();
+            self.submenu_widths.clear();
+            self.last_epoch = ep;
+            self.last_ppp_bits = ppp;
+        }
+        (ep, ppp)
+    }
+}
+
+fn with_menu_layout_cache<R>(
+    ctx: &egui::Context,
+    f: impl FnOnce(&mut MenuLayoutCache, u64, u32) -> R,
+) -> R {
+    let cache_id = egui::Id::unique("hlouis_menu_layout_cache");
+    let arc =
+        if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<MenuLayoutCache>>>(cache_id)) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(MenuLayoutCache::new()));
+            ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&created)));
+            created
+        };
+    let Ok(mut guard) = arc.lock() else {
+        let mut fallback = MenuLayoutCache::new();
+        let (ep, ppp) = fallback.sync(ctx);
+        return f(&mut fallback, ep, ppp);
+    };
+    let (ep, ppp) = guard.sync(ctx);
+    f(&mut guard, ep, ppp)
+}
+
+fn elide_label_to_width_uncached(
     painter: &egui::Painter,
     label: &str,
     font_id: &egui::FontId,
@@ -146,6 +302,110 @@ fn elide_label_to_width(
     buf.push_str(&label[..best_end]);
     buf.push('…');
     (painter.layout_no_wrap(buf, font_id.clone(), color), true)
+}
+
+fn cached_elide_label_to_width(
+    ui: &Ui,
+    label: &str,
+    font_id: &egui::FontId,
+    color: Color32,
+    max_width: Option<f32>,
+) -> (Arc<Galley>, bool) {
+    let (font_size_bits, font_fam) = font_sig(font_id);
+    let max_w_bits = max_width.map_or(0, f32::to_bits);
+    let text_sig = str_sig(label);
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits,
+            text_sig,
+        };
+        cache.row_galleys.get(&key).cloned()
+    }) {
+        return hit;
+    }
+
+    let computed = if let Some(cap) = max_width {
+        elide_label_to_width_uncached(ui.painter(), label, font_id, color, cap)
+    } else {
+        (
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font_id.clone(), color),
+            false,
+        )
+    };
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.row_galleys.len() >= 1024 {
+            cache.row_galleys.clear();
+        }
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits,
+            text_sig,
+        };
+        cache.row_galleys.insert(key, computed.clone());
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    computed
+}
+
+fn cached_shortcut_galley(
+    ui: &Ui,
+    shortcut: &str,
+    font_id: &egui::FontId,
+    color: Color32,
+) -> Option<Arc<Galley>> {
+    if shortcut.is_empty() {
+        return None;
+    }
+    let (font_size_bits, font_fam) = font_sig(font_id);
+    let text_sig = str_sig(shortcut);
+    if let Some((hit, _)) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits: u32::MAX,
+            text_sig,
+        };
+        cache.row_galleys.get(&key).cloned()
+    }) {
+        return Some(hit);
+    }
+    let built = ui.fonts_mut(|f| f.layout_no_wrap(shortcut.to_owned(), font_id.clone(), color));
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.row_galleys.len() >= 1024 {
+            cache.row_galleys.clear();
+        }
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits: u32::MAX,
+            text_sig,
+        };
+        cache.row_galleys.insert(key, (Arc::clone(&built), false));
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    Some(built)
 }
 
 /// Restores theme borders and backgrounds for inputs/buttons embedded inside an egui menu.
@@ -216,10 +476,7 @@ fn paint_menu_row_constrained(
         MENU_TEXT_LEFT
     };
 
-    let shortcut_galley = ui.fonts_mut(|f| {
-        (!shortcut.is_empty())
-            .then(|| f.layout_no_wrap(shortcut.to_owned(), font_id.clone(), shortcut_col))
-    });
+    let shortcut_galley = cached_shortcut_galley(ui, shortcut, &font_id, shortcut_col);
 
     let trailing_w = if is_submenu {
         12.0
@@ -238,13 +495,9 @@ fn paint_menu_row_constrained(
 
     let (label_galley, was_elided) = if let Some(cap_w) = max_width {
         let max_lbl_w = (cap_w - text_left - trailing_gap - trailing_w - MENU_RIGHT_PAD).max(16.0);
-        elide_label_to_width(ui.painter(), label, &font_id, text_col, max_lbl_w)
+        cached_elide_label_to_width(ui, label, &font_id, text_col, Some(max_lbl_w))
     } else {
-        (
-            ui.painter()
-                .layout_no_wrap(label.to_owned(), font_id.clone(), text_col),
-            false,
-        )
+        cached_elide_label_to_width(ui, label, &font_id, text_col, None)
     };
 
     let alloc_w = if let Some(cap_w) = max_width {
@@ -313,22 +566,14 @@ fn paint_menu_row_constrained(
             if pressed_chk {
                 box_rect = box_rect.shrink(0.6);
             }
-            let is_light = ui.visuals().window_fill.r() > 128;
-            let accent = if is_light {
-                Color32::from_rgb(0, 108, 218)
-            } else {
-                Color32::from_rgb(46, 134, 246)
-            };
-            let hover_accent = if is_light {
-                Color32::from_rgb(24, 132, 242)
-            } else {
-                Color32::from_rgb(82, 166, 255)
-            };
+            let accent = ui.visuals().selection.bg_fill;
+            let focus = ui.visuals().hyperlink_color;
+            let hover_accent = mix_c32(accent, focus, 1, 3);
             if hovered_chk {
                 painter.rect_filled(
                     box_rect.expand(2.5),
                     CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45),
+                    Color32::from_rgba_unmultiplied(focus.r(), focus.g(), focus.b(), 45),
                 );
             }
             if chk {
@@ -341,18 +586,14 @@ fn paint_menu_row_constrained(
                 };
                 painter.rect_filled(box_rect, CornerRadius::same(2), fill);
                 if hovered_chk {
-                    let contrast_border = if is_light {
-                        Color32::from_rgb(0, 62, 140)
-                    } else {
-                        Color32::from_rgb(205, 228, 255)
-                    };
                     painter.rect_stroke(
                         box_rect,
                         CornerRadius::same(2),
-                        Stroke::new(1.25, contrast_border),
+                        Stroke::new(1.25, focus),
                         egui::StrokeKind::Inside,
                     );
                 }
+                let tick_base = checked_checkbox_tick_color(fill, ui.visuals());
                 let tick_alpha = if !enabled {
                     150
                 } else if hovered_chk {
@@ -362,7 +603,12 @@ fn paint_menu_row_constrained(
                 };
                 let tick_stroke = Stroke::new(
                     1.75,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, tick_alpha),
+                    Color32::from_rgba_unmultiplied(
+                        tick_base.r(),
+                        tick_base.g(),
+                        tick_base.b(),
+                        tick_alpha,
+                    ),
                 );
                 painter.line_segment(
                     [
@@ -379,11 +625,7 @@ fn paint_menu_row_constrained(
                     tick_stroke,
                 );
             } else {
-                let base_fill = if is_light {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgb(28, 32, 40)
-                };
+                let base_fill = ui.visuals().extreme_bg_color;
                 let fill = if !enabled {
                     Color32::from_rgba_unmultiplied(
                         base_fill.r(),
@@ -392,21 +634,13 @@ fn paint_menu_row_constrained(
                         140,
                     )
                 } else if hovered_chk {
-                    if is_light {
-                        Color32::from_rgb(232, 243, 255)
-                    } else {
-                        Color32::from_rgb(38, 60, 88)
-                    }
+                    ui.visuals().widgets.hovered.bg_fill
                 } else {
                     base_fill
                 };
-                let base_border = if is_light {
-                    Color32::from_rgb(85, 96, 112)
-                } else {
-                    Color32::from_rgb(170, 180, 196)
-                };
+                let base_border = ui.visuals().widgets.noninteractive.bg_stroke.color;
                 let (border_w, border_col) = if hovered_chk {
-                    (1.5, accent)
+                    (1.5, focus)
                 } else if enabled {
                     (1.3, base_border)
                 } else {
@@ -430,7 +664,7 @@ fn paint_menu_row_constrained(
                 if hovered_chk {
                     let ghost_stroke = Stroke::new(
                         1.55,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95),
+                        Color32::from_rgba_unmultiplied(focus.r(), focus.g(), focus.b(), 95),
                     );
                     painter.line_segment(
                         [
@@ -469,7 +703,7 @@ fn paint_menu_row_constrained(
         } else if checked == Some(true) && has_icon {
             let cx = rect.right() - MENU_RIGHT_PAD - 6.0;
             let cy = rect.center().y;
-            let tick_col = ui.visuals().selection.bg_fill;
+            let tick_col = checked_icon_row_tick_color(ui.visuals());
             painter.line_segment(
                 [Pos2::new(cx - 4.0, cy), Pos2::new(cx - 1.2, cy + 3.2)],
                 Stroke::new(1.65, tick_col),
@@ -841,6 +1075,29 @@ fn flush_submenu_inner_w(ui: &Ui, target_right_x: f32, min_outer_w: f32) -> f32 
 /// Tight content-fit submenu inner width with symmetric left/right margins (`pad_right == pad_left`).
 fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32 {
     let font_id = TextStyle::Button.resolve(ui.style());
+    let (font_size_bits, font_fam) = font_sig(&font_id);
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (labels.len() as u64);
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ (labels.len() as u64);
+    for &lbl in labels {
+        let (a, b, len) = str_sig(lbl);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (len as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+    }
+    let labels_sig = (h1, h2, labels.len());
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            inline_checkbox,
+            labels_sig,
+        };
+        cache.submenu_widths.get(&key).copied()
+    }) {
+        return hit;
+    }
+
     let color = ui.visuals().widgets.inactive.text_color();
     let mut max_label_w = 0.0_f32;
     ui.fonts_mut(|f| {
@@ -860,9 +1117,33 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
         MENU_TEXT_LEFT
     };
     let equal_right_pad = MENU_TEXT_LEFT;
-    (text_left_pad + max_label_w + equal_right_pad)
+    let width = (text_left_pad + max_label_w + equal_right_pad)
         .ceil()
-        .max(120.0)
+        .max(120.0);
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.submenu_widths.len() >= 256 {
+            cache.submenu_widths.clear();
+        }
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            inline_checkbox,
+            labels_sig,
+        };
+        cache.submenu_widths.insert(key, width);
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    width
+}
+
+#[cfg(test)]
+pub(crate) fn menu_cache_misses(ctx: &egui::Context) -> usize {
+    with_menu_layout_cache(ctx, |cache, _, _| cache.misses)
 }
 
 #[derive(Clone, Copy)]
@@ -918,8 +1199,10 @@ impl AppShell {
         ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
         egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
+            let mut sort_second_clicked = false;
             let mut chosen_auto_macro: Option<String> = None;
             let mut auto_menu_open = false;
+            let mut recent_submenu_open = false;
             let mut recent_clicked: Option<(RecentMenuKind, PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
             let btn_rects = self.menu_bar_btn_rects;
@@ -1114,22 +1397,24 @@ impl AppShell {
                         true,
                         Some(file_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let def_right_x = self
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
                             let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
-                            let entries = self.file_menu.build_recent_entries();
                             let empty_lbl = self
                                 .catalog
                                 .get("menu-file-recent-empty")
                                 .unwrap_or("(No recent files)");
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Subtitle,
-                                &entries,
-                                empty_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(0, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Subtitle,
+                                    entries,
+                                    empty_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -1364,7 +1649,7 @@ impl AppShell {
                         .catalog
                         .get("menu-edit-spellcheck")
                         .unwrap_or("Spell Check");
-                    let _ = styled_menu_checkbox_w(
+                    if styled_menu_checkbox_w(
                         ui,
                         tex_id,
                         None,
@@ -1372,7 +1657,12 @@ impl AppShell {
                         spell_lbl,
                         true,
                         Some(edit_inner_w),
-                    );
+                    )
+                    .0
+                    {
+                        self.sync_spellcheck_enabled();
+                        ui.close();
+                    }
                     let norm_all_lbl = self
                         .catalog
                         .get("menu-edit-normalize-tones")
@@ -1856,6 +2146,7 @@ impl AppShell {
                     )
                     .clicked()
                     {
+                        sort_second_clicked = true;
                         cmd_to_run = Some("subtitle/sort/dialog");
                         ui.close();
                     }
@@ -2270,18 +2561,20 @@ impl AppShell {
                         true,
                         Some(video_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let def_right_x = self
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
                             let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
-                            let entries = self.file_menu.build_recent_video_entries();
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Video,
-                                &entries,
-                                empty_recent_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(1, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Video,
+                                    entries,
+                                    empty_recent_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -2501,16 +2794,18 @@ impl AppShell {
                                 true,
                                 Some(sub_w),
                                 |ui| {
+                                    recent_submenu_open = true;
                                     let tc_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                                    let entries = self.file_menu.build_recent_timecodes_entries();
-                                    if let Some(hit) = render_recent_entries_list(
-                                        ui,
-                                        RecentMenuKind::Timecodes,
-                                        &entries,
-                                        empty_recent_lbl,
-                                        tc_rec_w,
-                                    ) {
+                                    if let Some(hit) = self.file_menu.with_recent_kind(2, |entries| {
+                                        render_recent_entries_list(
+                                            ui,
+                                            RecentMenuKind::Timecodes,
+                                            entries,
+                                            empty_recent_lbl,
+                                            tc_rec_w,
+                                        )
+                                    }) {
                                         recent_clicked = Some(hit);
                                     }
                                 },
@@ -2599,16 +2894,18 @@ impl AppShell {
                                 true,
                                 Some(sub_w),
                                 |ui| {
+                                    recent_submenu_open = true;
                                     let kf_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                                    let entries = self.file_menu.build_recent_keyframes_entries();
-                                    if let Some(hit) = render_recent_entries_list(
-                                        ui,
-                                        RecentMenuKind::Keyframes,
-                                        &entries,
-                                        empty_recent_lbl,
-                                        kf_rec_w,
-                                    ) {
+                                    if let Some(hit) = self.file_menu.with_recent_kind(3, |entries| {
+                                        render_recent_entries_list(
+                                            ui,
+                                            RecentMenuKind::Keyframes,
+                                            entries,
+                                            empty_recent_lbl,
+                                            kf_rec_w,
+                                        )
+                                    }) {
                                         recent_clicked = Some(hit);
                                     }
                                 },
@@ -3036,16 +3333,18 @@ impl AppShell {
                         true,
                         Some(audio_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let recent_w =
                                 flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                            let entries = self.file_menu.build_recent_audio_entries();
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Audio,
-                                &entries,
-                                empty_recent_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(4, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Audio,
+                                    entries,
+                                    empty_recent_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -3800,9 +4099,20 @@ impl AppShell {
                                     if styled_menu_item_w(ui, None, None, disp, "", true, sub_w)
                                         .clicked()
                                     {
-                                        let _ = self
+                                        if self
                                             .layout_presets
-                                            .apply_preset(&raw_name, &mut self.layout_state);
+                                            .apply_preset(&raw_name, &mut self.layout_state)
+                                        {
+                                            if raw_name == crate::layout_presets::BUILTIN_CLASSIC {
+                                                self.video_split = VideoSplit::Auto;
+                                                self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                                            } else {
+                                                self.video_split = VideoSplit::Manual;
+                                            }
+                                            self.layout_state.video_aspect = None;
+                                            self.layout_state.preferred_video_size = None;
+                                            self.cached_layout = None;
+                                        }
                                         ui.close();
                                     }
                                 } else {
@@ -3819,9 +4129,15 @@ impl AppShell {
                                         )
                                         .clicked()
                                         {
-                                            let _ = self
+                                            if self
                                                 .layout_presets
-                                                .apply_preset(&raw_name, &mut self.layout_state);
+                                                .apply_preset(&raw_name, &mut self.layout_state)
+                                            {
+                                                self.video_split = VideoSplit::Manual;
+                                                self.layout_state.video_aspect = None;
+                                                self.layout_state.preferred_video_size = None;
+                                                self.cached_layout = None;
+                                            }
                                             ui.close();
                                         }
                                         ui.scope(|ui| {
@@ -3831,9 +4147,9 @@ impl AppShell {
                                             if ui
                                                 .add(egui::Button::new(del_lbl).stroke(btn_stroke))
                                                 .clicked()
+                                                && self.layout_presets.delete_preset(&raw_name)
                                             {
-                                                let _ =
-                                                    self.layout_presets.delete_preset(&raw_name);
+                                                self.sync_layout_presets_to_settings();
                                             }
                                         });
                                     });
@@ -3863,6 +4179,7 @@ impl AppShell {
                                         let n = self.layout_presets.new_preset_name.clone();
                                         if self.layout_presets.save_preset(&n, self.layout_state) {
                                             self.layout_presets.new_preset_name.clear();
+                                            self.sync_layout_presets_to_settings();
                                         }
                                     }
                                 });
@@ -4232,6 +4549,9 @@ impl AppShell {
             .rect,
         );
 
+            if !recent_submenu_open {
+                self.file_menu.invalidate_recent_exists_cache();
+            }
             if let Some(topic) = next_help {
                 self.dialogs.open = Some(ActiveDialog::Help(topic));
             }
@@ -4256,10 +4576,16 @@ impl AppShell {
                             self.pending_commands.push("video/open/recent".to_owned());
                         }
                         RecentMenuKind::Timecodes => {
-                            let _ = self.open_timecodes_from_path(&path);
+                            if let Err(err) = self.open_timecodes_from_path(&path) {
+                                self.status_message.clone_from(&err);
+                                self.pending_error = Some(err);
+                            }
                         }
                         RecentMenuKind::Keyframes => {
-                            let _ = self.open_keyframes_from_path(&path);
+                            if let Err(err) = self.open_keyframes_from_path(&path) {
+                                self.status_message.clone_from(&err);
+                                self.pending_error = Some(err);
+                            }
                         }
                         RecentMenuKind::Audio => {
                             self.file_menu.pending_recent_audio_open = Some(path);
@@ -4286,6 +4612,9 @@ impl AppShell {
                     self.status_message = msg;
                 }
             }
+            if sort_second_clicked {
+                self.sort_from_second_menu = true;
+            }
             if let Some(cmd) = cmd_to_run
                 && !self.try_handle_file_menu_command(cmd)
             {
@@ -4299,43 +4628,82 @@ impl AppShell {
     }
 }
 
+const MAX_AUTO_MENU_DEPTH: usize = 8;
+
 enum AutoMenuNode<'a> {
     Submenu {
         label: &'a str,
         children: Vec<AutoMenuNode<'a>>,
     },
     Leaf {
-        label: &'a str,
+        label: Cow<'a, str>,
         entry: &'a crate::AutomationMenuEntry,
     },
 }
 
 fn insert_auto_menu_path<'a>(
-    nodes: &mut Vec<AutoMenuNode<'a>>,
-    segments: &[&'a str],
+    mut cur: &mut Vec<AutoMenuNode<'a>>,
+    menu_path: &'a str,
     entry: &'a crate::AutomationMenuEntry,
 ) {
-    let Some((&head, rest)) = segments.split_first() else {
-        return;
-    };
-    if rest.is_empty() {
-        nodes.push(AutoMenuNode::Leaf { label: head, entry });
-        return;
+    let mut depth = 0usize;
+    let mut rest = menu_path.trim_matches('/');
+    loop {
+        if rest.is_empty() {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(menu_path),
+                entry,
+            });
+            return;
+        }
+        if depth >= MAX_AUTO_MENU_DEPTH {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(rest),
+                entry,
+            });
+            return;
+        }
+        let Some(slash) = rest.find('/') else {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(rest.trim()),
+                entry,
+            });
+            return;
+        };
+        let head = rest[..slash].trim();
+        let after = rest[slash + 1..].trim_start_matches('/');
+        if after.is_empty() {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(if head.is_empty() { menu_path } else { head }),
+                entry,
+            });
+            return;
+        }
+        if head.is_empty() {
+            rest = after;
+            continue;
+        }
+        let pos = if let Some(existing) = cur
+            .iter()
+            .position(|n| matches!(n, AutoMenuNode::Submenu { label, .. } if *label == head))
+        {
+            existing
+        } else {
+            cur.push(AutoMenuNode::Submenu {
+                label: head,
+                children: Vec::new(),
+            });
+            cur.len() - 1
+        };
+        match &mut cur[pos] {
+            AutoMenuNode::Submenu { children, .. } => {
+                cur = children;
+                rest = after;
+                depth += 1;
+            }
+            AutoMenuNode::Leaf { .. } => return,
+        }
     }
-    if let Some(pos) = nodes
-        .iter()
-        .position(|n| matches!(n, AutoMenuNode::Submenu { label, .. } if *label == head))
-        && let AutoMenuNode::Submenu { children, .. } = &mut nodes[pos]
-    {
-        insert_auto_menu_path(children, rest, entry);
-        return;
-    }
-    let mut children = Vec::new();
-    insert_auto_menu_path(&mut children, rest, entry);
-    nodes.push(AutoMenuNode::Submenu {
-        label: head,
-        children,
-    });
 }
 
 fn render_auto_menu_nodes(ui: &mut Ui, nodes: &[AutoMenuNode<'_>], chosen: &mut Option<String>) {
@@ -4349,7 +4717,7 @@ fn render_auto_menu_nodes(ui: &mut Ui, nodes: &[AutoMenuNode<'_>], chosen: &mut 
                 });
             }
             AutoMenuNode::Leaf { label, entry } => {
-                let mut resp = styled_menu_item(ui, None, None, label, "", entry.enabled);
+                let mut resp = styled_menu_item(ui, None, None, label.as_ref(), "", entry.enabled);
                 if !entry.description.is_empty() {
                     resp = resp.on_hover_text(&entry.description);
                 }
@@ -4368,20 +4736,8 @@ fn render_automation_macro_menu_tree(
     chosen: &mut Option<String>,
 ) {
     let mut roots = Vec::with_capacity(entries.len());
-    let mut segs: Vec<&str> = Vec::with_capacity(6);
     for entry in entries.iter().filter(|e| !e.is_bundled) {
-        segs.clear();
-        segs.extend(
-            entry
-                .menu_path
-                .split('/')
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        );
-        if segs.is_empty() {
-            segs.push(entry.menu_path.as_str());
-        }
-        insert_auto_menu_path(&mut roots, &segs, entry);
+        insert_auto_menu_path(&mut roots, &entry.menu_path, entry);
     }
     render_auto_menu_nodes(ui, &roots, chosen);
 }

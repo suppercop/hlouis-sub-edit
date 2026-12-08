@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 egui = { workspace = true, features = ["default_fonts"] }
+i18n-catalog = { path = "../i18n-catalog" }
 settings = { path = "../settings" }
 theme = { path = "../theme" }
 

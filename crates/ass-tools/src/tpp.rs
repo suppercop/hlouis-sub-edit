@@ -55,13 +55,57 @@ pub struct TppOptions<'a> {
 
 #[derive(Debug, Clone, Copy)]
 struct TppItem {
-    index: u32,
+    index_and_sel: u32,
     start_cs: u32,
     end_cs: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<TppItem>() == 12);
+
+impl TppItem {
+    const SELECTED_BIT: u32 = 1 << 31;
+    const INDEX_MASK: u32 = !Self::SELECTED_BIT;
+
+    #[inline]
+    const fn new_for<const ALL_SELECTED: bool>(
+        index: u32,
+        start_cs: u32,
+        end_cs: u32,
+        selected: bool,
+    ) -> Self {
+        if ALL_SELECTED {
+            Self {
+                index_and_sel: index,
+                start_cs,
+                end_cs,
+            }
+        } else {
+            Self {
+                index_and_sel: (index & Self::INDEX_MASK)
+                    | if selected { Self::SELECTED_BIT } else { 0 },
+                start_cs,
+                end_cs,
+            }
+        }
+    }
+
+    #[inline]
+    const fn index_for<const ALL_SELECTED: bool>(self) -> u32 {
+        if ALL_SELECTED {
+            self.index_and_sel
+        } else {
+            self.index_and_sel & Self::INDEX_MASK
+        }
+    }
+
+    #[inline]
+    const fn is_selected(self) -> bool {
+        (self.index_and_sel & Self::SELECTED_BIT) != 0
+    }
+}
+
 #[inline]
-fn link_pair(
+fn link_pair<const ALL_SELECTED: bool>(
     items: &mut [TppItem],
     prev: usize,
     curr: usize,
@@ -69,6 +113,11 @@ fn link_pair(
     bias_mode: BiasMode,
     prevent_overlap: bool,
 ) {
+    let prev_sel = ALL_SELECTED || items[prev].is_selected();
+    let curr_sel = ALL_SELECTED || items[curr].is_selected();
+    if !ALL_SELECTED && !prev_sel && !curr_sel {
+        return;
+    }
     let prev_end = items[prev].end_cs;
     let next_start = items[curr].start_cs;
 
@@ -77,18 +126,37 @@ fn link_pair(
         if gap <= thresh_cs {
             let shift = compute_biased_shift(gap, bias_mode);
             let meet = prev_end.saturating_add(shift).min(next_start);
-            items[prev].end_cs = meet;
-            items[curr].start_cs = meet;
+            if prev_sel {
+                items[prev].end_cs = meet;
+            }
+            if curr_sel {
+                items[curr].start_cs = meet;
+            }
         }
     } else if prevent_overlap && prev_end > next_start {
         let overlap = prev_end - next_start;
         if overlap <= thresh_cs {
-            let shift = compute_biased_shift(overlap, bias_mode);
-            let meet = next_start.saturating_add(shift).min(prev_end);
-            // Never invert a line (keep end >= start).
-            if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
-                items[prev].end_cs = meet;
-                items[curr].start_cs = meet;
+            match (prev_sel, curr_sel) {
+                (true, true) => {
+                    let shift = compute_biased_shift(overlap, bias_mode);
+                    let meet = next_start.saturating_add(shift).min(prev_end);
+                    // Never invert a line (keep end >= start).
+                    if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
+                        items[prev].end_cs = meet;
+                        items[curr].start_cs = meet;
+                    }
+                }
+                (true, false) => {
+                    if next_start >= items[prev].start_cs {
+                        items[prev].end_cs = next_start;
+                    }
+                }
+                (false, true) => {
+                    if prev_end <= items[curr].end_cs {
+                        items[curr].start_cs = prev_end;
+                    }
+                }
+                (false, false) => {}
             }
         }
     }
@@ -112,8 +180,31 @@ fn advance_kf_pos(kfs: &[u32], mut pos: usize, target: u32) -> usize {
 
 /// Runs the Timing Post-Processor over `script` and returns one atomic [`EditCommand::ModifyEventTimes`].
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCommand {
+    timing_post_process_impl::<true>(script, opts, None)
+}
+
+/// Runs the Timing Post-Processor, optionally restricting modified rows to `selected` logical
+/// event indices while preserving neighbor overlap and continuity checks against unselected lines.
+#[must_use]
+pub fn timing_post_process_selected(
+    script: &ScriptFile,
+    opts: TppOptions<'_>,
+    selected: Option<&std::collections::BTreeSet<usize>>,
+) -> EditCommand {
+    if let Some(sel) = selected {
+        timing_post_process_impl::<false>(script, opts, Some(sel))
+    } else {
+        timing_post_process_impl::<true>(script, opts, None)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn timing_post_process_impl<const ALL_SELECTED: bool>(
+    script: &ScriptFile,
+    opts: TppOptions<'_>,
+    selected: Option<&std::collections::BTreeSet<usize>>,
+) -> EditCommand {
     let Some(events_sec) = script.events_section() else {
         return EditCommand::ModifyEventTimes(Vec::new());
     };
@@ -136,14 +227,19 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         let Ok(index) = u32::try_from(idx) else {
             continue;
         };
-        items.push(TppItem {
+        if !ALL_SELECTED && (index & TppItem::SELECTED_BIT) != 0 {
+            continue;
+        }
+        let sel = ALL_SELECTED || selected.is_none_or(|s| s.contains(&idx));
+        items.push(TppItem::new_for::<ALL_SELECTED>(
             index,
-            start_cs: ev.start().as_cs(),
-            end_cs: ev.end().as_cs(),
-        });
+            ev.start().as_cs(),
+            ev.end().as_cs(),
+            sel,
+        ));
     }
 
-    if items.is_empty() {
+    if items.is_empty() || (!ALL_SELECTED && !items.iter().any(|it| it.is_selected())) {
         return EditCommand::ModifyEventTimes(Vec::new());
     }
 
@@ -152,6 +248,9 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
     let lead_out_cs = opts.lead_out_ms.map_or(0, ms_to_cs);
     if lead_in_cs > 0 || lead_out_cs > 0 {
         for item in &mut items {
+            if !ALL_SELECTED && !item.is_selected() {
+                continue;
+            }
             item.start_cs = item.start_cs.saturating_sub(lead_in_cs);
             item.end_cs = item.end_cs.saturating_add(lead_out_cs);
         }
@@ -178,7 +277,13 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         };
 
         let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by_key(|&i| (items[i].start_cs, items[i].end_cs, items[i].index));
+        order.sort_by_key(|&i| {
+            (
+                items[i].start_cs,
+                items[i].end_cs,
+                items[i].index_for::<ALL_SELECTED>(),
+            )
+        });
 
         let mut prev = order[0];
         let mut inner_prev: Option<usize> = None;
@@ -189,7 +294,7 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
             if items[curr].end_cs <= items[prev].end_cs {
                 if let Some(ip) = inner_prev {
                     if items[curr].end_cs > items[ip].end_cs {
-                        link_pair(
+                        link_pair::<ALL_SELECTED>(
                             &mut items,
                             ip,
                             curr,
@@ -205,7 +310,7 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
                 continue;
             }
 
-            link_pair(
+            link_pair::<ALL_SELECTED>(
                 &mut items,
                 prev,
                 curr,
@@ -241,6 +346,9 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         let mut kf_pos = 0usize;
         let mut prev_start = 0u32;
         for item in &mut items {
+            if !ALL_SELECTED && !item.is_selected() {
+                continue;
+            }
             if item.start_cs < prev_start {
                 kf_pos = kfs.partition_point(|&t| t < item.start_cs);
             } else {
@@ -277,12 +385,16 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
     // Emit compact timestamp changes only for lines whose timestamps actually changed.
     let mut changes = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(ev) = events_sec.get_event(item.index as usize) {
+        if !ALL_SELECTED && !item.is_selected() {
+            continue;
+        }
+        let row_idx = item.index_for::<ALL_SELECTED>() as usize;
+        if let Some(ev) = events_sec.get_event(row_idx) {
             let new_start = AssTime::from_cs(item.start_cs);
             let new_end = AssTime::from_cs(item.end_cs);
             if new_start != ev.start() || new_end != ev.end() {
                 changes.push(EventTimeChange {
-                    index: item.index as usize,
+                    index: row_idx,
                     before_start: ev.start(),
                     before_end: ev.end(),
                     after_start: new_start,
@@ -564,5 +676,104 @@ mod tests {
         let ev = script.events().next().unwrap();
         assert!(ev.start() <= ev.end());
         assert_eq!(ev.start(), AssTime::from_cs(110));
+    }
+
+    #[test]
+    fn w14_6b_ui_69_selected_only_preserves_unselected_neighbor_overlap_checks() {
+        use std::collections::BTreeSet;
+
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "Selected 0",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(110),
+                AssTime::from_cs(200),
+                "Unselected neighbor 1",
+            )),
+        ]);
+        let selected: BTreeSet<usize> = [0].into_iter().collect();
+        let cmd = timing_post_process_selected(
+            &script,
+            TppOptions {
+                lead_in_ms: None,
+                lead_out_ms: Some(300),
+                adjacent: Some(AdjacentLinkConfig {
+                    threshold_ms: 500,
+                    bias: 0.5,
+                    prevent_overlap: true,
+                }),
+                keyframes: None,
+                skip_comments: true,
+                styles_filter: None,
+            },
+            Some(&selected),
+        );
+        cmd.apply(&mut script).expect("apply");
+        let times: Vec<(u32, u32)> = script
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(times, vec![(0, 110), (110, 200)]);
+    }
+
+    #[test]
+    fn tpp_item_stays_12_bytes_and_all_selected_matches_full_set() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(std::mem::size_of::<TppItem>(), 12);
+        let item_all = TppItem::new_for::<true>(42, 10, 20, true);
+        assert_eq!(item_all.index_for::<true>(), 42);
+        let item_sel = TppItem::new_for::<false>(42, 10, 20, true);
+        let item_unsel = TppItem::new_for::<false>(42, 10, 20, false);
+        assert_eq!(item_sel.index_for::<false>(), 42);
+        assert!(item_sel.is_selected());
+        assert_eq!(item_unsel.index_for::<false>(), 42);
+        assert!(!item_unsel.is_selected());
+
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "A",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(230),
+                AssTime::from_cs(300),
+                "B",
+            )),
+        ]);
+        let opts = TppOptions {
+            lead_in_ms: Some(100),
+            lead_out_ms: Some(100),
+            adjacent: Some(AdjacentLinkConfig {
+                threshold_ms: 500,
+                bias: 0.5,
+                prevent_overlap: true,
+            }),
+            keyframes: Some(KeyframeSnapConfig {
+                keyframes_cs: &[90, 310],
+                start_before_ms: 150,
+                start_after_ms: 150,
+                end_before_ms: 150,
+                end_after_ms: 150,
+            }),
+            skip_comments: true,
+            styles_filter: None,
+        };
+        let all: BTreeSet<usize> = [0, 1].into_iter().collect();
+        let cmd_none = timing_post_process(&script, opts);
+        let cmd_sel_all = timing_post_process_selected(&script, opts, Some(&all));
+        let mut s1 = script.clone();
+        let mut s2 = script;
+        cmd_none.apply(&mut s1).expect("apply all");
+        cmd_sel_all.apply(&mut s2).expect("apply sel all");
+        let t1: Vec<_> = s1.events().map(|e| (e.start(), e.end())).collect();
+        let t2: Vec<_> = s2.events().map(|e| (e.start(), e.end())).collect();
+        assert_eq!(t1, t2);
     }
 }

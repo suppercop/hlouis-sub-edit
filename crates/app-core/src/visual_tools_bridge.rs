@@ -3,13 +3,16 @@
 //! amend per drag (both single-line and multi-line selections).
 
 use crate::EditorApp;
-use ass_core::AssEvent;
+use ass_core::tags::RawOverrideItem;
+use ass_core::{AssEvent, EditCommand, scan_override_block};
 use document::CommitType;
 use edit_ops::visual::{
-    MoveDragTarget, Point2, RectClipSpec, ScriptCoords, VisualEditOp, apply_perspective_tags_into,
-    apply_vector_clip_tag_into, apply_visual_op_into, build_visual_edit_command,
-    evaluate_visual_state_with_text, solve_perspective_quad, upsert_tag_replacing_into,
+    MoveDragTarget, PerspectiveTags, Point2, RectClipSpec, ScriptCoords, VisualEditOp,
+    apply_perspective_tags_into, apply_vector_clip_tag_into, apply_visual_op_into,
+    build_visual_edit_command, evaluate_visual_state_with_text, is_valid_perspective_quad,
+    libass_screen_z, project_perspective_point, solve_perspective_quad, upsert_tag_replacing_into,
 };
+use std::fmt::Write as _;
 use ui_video::{
     ActiveVisualTool, EyedropperTarget, OverlayMoveTarget, VectorClipMode, VectorClipPath,
     VisualOverlayEvent,
@@ -26,7 +29,8 @@ type SyncedOverlayKey = (Option<usize>, u64, u64, u32, u64, u64, u64);
 pub struct VisualDragSession {
     active_drag: bool,
     baselines: Vec<(usize, String)>,
-    multi_committed: bool,
+    multi_preview: Vec<(usize, String)>,
+    multi_preview_desc: String,
     tag_scratch: String,
     text_scratch: String,
     persp_scratch: String,
@@ -48,7 +52,8 @@ impl Default for VisualDragSession {
         Self {
             active_drag: false,
             baselines: Vec::with_capacity(16),
-            multi_committed: false,
+            multi_preview: Vec::with_capacity(16),
+            multi_preview_desc: String::with_capacity(64),
             tag_scratch: String::with_capacity(128),
             text_scratch: String::with_capacity(8192),
             persp_scratch: String::with_capacity(256),
@@ -66,8 +71,9 @@ impl VisualDragSession {
     /// session (must be called whenever the active script is replaced).
     pub fn invalidate(&mut self) {
         self.active_drag = false;
-        self.multi_committed = false;
         self.baselines.clear();
+        self.multi_preview.clear();
+        self.multi_preview_desc.clear();
         self.cached_coords = None;
         self.cached_active_event = None;
         self.last_fast_key = None;
@@ -82,49 +88,47 @@ impl VisualDragSession {
 /// Handles `tool/visual/*` command IDs from the command registry / hotkeys (including
 /// Perspective and all hotkey-bindable Vector Clip sub-modes).
 pub fn try_run_visual_command(app: &mut EditorApp, cmd_id: &str) -> bool {
-    match cmd_id {
-        "tool/visual/cross" => app.shell.video.active_tool = ActiveVisualTool::Cross,
-        "tool/visual/drag" => app.shell.video.active_tool = ActiveVisualTool::Drag,
-        "tool/visual/rotatez" => app.shell.video.active_tool = ActiveVisualTool::RotateZ,
-        "tool/visual/rotatexy" => app.shell.video.active_tool = ActiveVisualTool::RotateXY,
-        "tool/visual/scale" => app.shell.video.active_tool = ActiveVisualTool::Scale,
-        "tool/visual/clip" => app.shell.video.active_tool = ActiveVisualTool::RectClip,
-        "tool/visual/vector_clip" => app.shell.video.active_tool = ActiveVisualTool::VectorClip,
-        "tool/visual/perspective" => app.shell.video.active_tool = ActiveVisualTool::Perspective,
+    let (tool, vclip_mode) = match cmd_id {
+        "tool/visual/cross" => (ActiveVisualTool::Cross, None),
+        "tool/visual/drag" => (ActiveVisualTool::Drag, None),
+        "tool/visual/rotatez" => (ActiveVisualTool::RotateZ, None),
+        "tool/visual/rotatexy" => (ActiveVisualTool::RotateXY, None),
+        "tool/visual/scale" => (ActiveVisualTool::Scale, None),
+        "tool/visual/clip" => (ActiveVisualTool::RectClip, None),
+        "tool/visual/vector_clip" => (ActiveVisualTool::VectorClip, None),
+        "tool/visual/perspective" => (ActiveVisualTool::Perspective, None),
         "tool/visual/vector_clip/drag" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Drag;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Drag))
         }
         "tool/visual/vector_clip/line" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Line;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Line))
         }
         "tool/visual/vector_clip/bezier" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Bicubic;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Bicubic))
         }
         "tool/visual/vector_clip/convert" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Convert;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Convert))
         }
         "tool/visual/vector_clip/insert" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Insert;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Insert))
         }
         "tool/visual/vector_clip/delete" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Remove;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Remove))
         }
         "tool/visual/vector_clip/freehand" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::Freehand;
+            (ActiveVisualTool::VectorClip, Some(VectorClipMode::Freehand))
         }
-        "tool/visual/vector_clip/freehand_smooth" => {
-            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
-            app.shell.video.vclip_mode = VectorClipMode::FreehandSmooth;
-        }
+        "tool/visual/vector_clip/freehand_smooth" => (
+            ActiveVisualTool::VectorClip,
+            Some(VectorClipMode::FreehandSmooth),
+        ),
         _ => return false,
+    };
+    app.shell.video.set_active_tool(tool);
+    if let Some(mode) = vclip_mode {
+        app.shell.video.vclip_mode = mode;
     }
+    end_drag_session(app);
     true
 }
 
@@ -345,6 +349,130 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
         app.shell.video.overlay.vclip_inverted = false;
         app.shell.video.vclip_path = VectorClipPath::default();
     }
+
+    let (fax, fay) = parse_leading_shear(eff_text);
+    let [hw, hh] =
+        compute_perspective_ref_half(app.shell.doc.script(), cached_ev, eff_text, &coords);
+    app.shell.video.perspective_ref_half = [hw, hh];
+    let ptags = PerspectiveTags {
+        pos: eff.pos,
+        org: eff.org,
+        frx: eff.frx,
+        fry: eff.fry,
+        frz: eff.frz,
+        fscx: eff.fscx,
+        fscy: eff.fscy,
+        fax,
+        fay,
+    };
+    let screen_z = libass_screen_z(coords.play_res_y);
+    let local_corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+    let pos_org_delta = (eff.pos.x - eff.org.x).hypot(eff.pos.y - eff.org.y);
+    let mut quad_pts = [Point2::new(0.0, 0.0); 4];
+    let mut all_ok = true;
+    for (i, &(lx, ly)) in local_corners.iter().enumerate() {
+        let projected = if pos_org_delta <= 1e-4 {
+            project_perspective_point(&ptags, lx, ly, screen_z)
+        } else {
+            // When \pos != \org, keep planar center anchored near eff.pos with orientation tags.
+            let mut local_tags = ptags;
+            local_tags.org = eff.pos;
+            project_perspective_point(&local_tags, lx, ly, screen_z)
+        };
+        if let Some(pt) = projected {
+            quad_pts[i] = pt;
+        } else {
+            all_ok = false;
+            break;
+        }
+    }
+    if all_ok && is_valid_perspective_quad(quad_pts) {
+        for i in 0..4 {
+            app.shell.video.perspective_quad[i] = [quad_pts[i].x, quad_pts[i].y];
+        }
+    } else {
+        app.shell.video.perspective_quad = [
+            [eff.pos.x - hw, eff.pos.y - hh],
+            [eff.pos.x + hw, eff.pos.y - hh],
+            [eff.pos.x + hw, eff.pos.y + hh],
+            [eff.pos.x - hw, eff.pos.y + hh],
+        ];
+    }
+}
+
+fn parse_leading_shear(text: &str) -> (f64, f64) {
+    let mut fax = 0.0;
+    let mut fay = 0.0;
+    if text.as_bytes().first() != Some(&b'{') {
+        return (fax, fay);
+    }
+    let _ = scan_override_block(text, 1, |item| {
+        if let RawOverrideItem::Tag { name, raw_args } = item {
+            if name == "fax"
+                && let Ok(v) = raw_args.trim().parse::<f64>()
+                && v.is_finite()
+            {
+                fax = v;
+            } else if name == "fay"
+                && let Ok(v) = raw_args.trim().parse::<f64>()
+                && v.is_finite()
+            {
+                fay = v;
+            }
+        }
+    });
+    (fax, fay)
+}
+
+fn compute_perspective_ref_half(
+    script: &ass_core::ScriptFile,
+    ev: &AssEvent,
+    eff_text: &str,
+    coords: &ScriptCoords,
+) -> [f64; 2] {
+    let font_size = script
+        .styles_section()
+        .and_then(|s| {
+            s.styles()
+                .find(|st| ev.style_matches_ignore_ascii_case(st.name().trim_start_matches('*')))
+        })
+        .map_or(
+            (coords.play_res_y * 0.05).max(16.0),
+            ass_core::AssStyle::fontsize,
+        )
+        .max(8.0);
+    let mut max_line_chars = 0usize;
+    let mut cur_line_chars = 0usize;
+    let mut line_count = 1usize;
+    let bytes = eff_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(close) = bytes[i + 1..].iter().position(|&b| b == b'}')
+        {
+            i += close + 2;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
+            max_line_chars = max_line_chars.max(cur_line_chars);
+            cur_line_chars = 0;
+            line_count += 1;
+            i += 2;
+            continue;
+        }
+        let ch = eff_text[i..].chars().next();
+        let step = ch.map_or(1, char::len_utf8);
+        cur_line_chars += 1;
+        i += step;
+    }
+    max_line_chars = max_line_chars.max(cur_line_chars);
+    #[allow(clippy::cast_precision_loss)]
+    let approx_w = (max_line_chars.max(4) as f64) * font_size * 0.55;
+    #[allow(clippy::cast_precision_loss)]
+    let approx_h = (line_count.max(1) as f64) * font_size * 1.1;
+    let hw = (approx_w * 0.5).clamp(16.0, (coords.play_res_x * 0.45).max(16.0));
+    let hh = (approx_h * 0.5).clamp(12.0, (coords.play_res_y * 0.45).max(12.0));
+    [hw, hh]
 }
 
 /// Drains pending visual overlay events emitted during `AppShell::show_with_providers` and
@@ -375,6 +503,11 @@ pub fn process_pending_visual_events(app: &mut EditorApp) {
                     time_ms,
                     &VisualEditOp::SetPos(Point2::new(x, y)),
                 );
+            }
+            VisualOverlayEvent::SetMoveTimes { t1, t2 } => {
+                app.shell.video.overlay.move_t1 = t1;
+                app.shell.video.overlay.move_t2 = t2;
+                commit_move_times(app, &coords, time_ms, t1, t2);
             }
             VisualOverlayEvent::ToggleMoveMode => {
                 let p1 = Point2::new(app.shell.video.drag_pos[0], app.shell.video.drag_pos[1]);
@@ -633,25 +766,158 @@ fn begin_drag_session(app: &mut EditorApp) {
     let mut baselines = std::mem::take(&mut app.visual_drag.baselines);
     let _ = collect_target_baselines(app, &mut baselines);
     app.visual_drag.baselines = baselines;
+    app.visual_drag.multi_preview.clear();
+    app.visual_drag.multi_preview_desc.clear();
     app.visual_drag.active_drag = true;
-    app.visual_drag.multi_committed = false;
 }
 
 fn end_drag_session(app: &mut EditorApp) {
     if !app.visual_drag.active_drag {
         return;
     }
-    if app.visual_drag.baselines.len() <= 1
-        && let Err(err) = app.shell.doc.flush_amend()
-    {
-        app.notify_error(format!("Visual edit flush failed: {err}"));
+    if app.visual_drag.baselines.len() <= 1 {
+        if let Err(err) = app.shell.doc.flush_amend() {
+            app.notify_error(format!("Visual edit flush failed: {err}"));
+        }
+        app.visual_drag.active_drag = false;
+        app.visual_drag.baselines.clear();
+        app.visual_drag.multi_preview.clear();
+        app.visual_drag.last_fast_key = None;
+        app.visual_drag.last_synced_key = None;
+        app.sync_ui_from_doc();
+        return;
     }
+
+    let baselines = std::mem::take(&mut app.visual_drag.baselines);
+    let preview = std::mem::take(&mut app.visual_drag.multi_preview);
+    let desc = std::mem::take(&mut app.visual_drag.multi_preview_desc);
     app.visual_drag.active_drag = false;
-    app.visual_drag.multi_committed = false;
-    app.visual_drag.baselines.clear();
     app.visual_drag.last_fast_key = None;
     app.visual_drag.last_synced_key = None;
-    app.sync_ui_from_doc();
+
+    let mut edits = Vec::with_capacity(baselines.len().min(preview.len()));
+    for ((b_idx, before), (p_idx, after)) in baselines.into_iter().zip(preview) {
+        if b_idx == p_idx && before != after {
+            edits.push(EditCommand::ModifyEventText {
+                index: b_idx,
+                before,
+                after,
+            });
+        }
+    }
+    if edits.is_empty() {
+        app.sync_ui_from_doc();
+        return;
+    }
+    let cmd = if edits.len() == 1 {
+        edits.swap_remove(0)
+    } else {
+        EditCommand::Batch(edits)
+    };
+    let label = if desc.is_empty() {
+        "visual multi-line edit"
+    } else {
+        desc.as_str()
+    };
+    if let Err(err) = app.commit_and_sync(label, cmd, CommitType::TEXT) {
+        app.notify_error(format!("Visual edit failed: {err}"));
+        app.sync_ui_from_doc();
+    }
+}
+
+fn commit_move_times(
+    app: &mut EditorApp,
+    coords: &ScriptCoords,
+    time_ms: i64,
+    t1: Option<i64>,
+    t2: Option<i64>,
+) {
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
+        return;
+    }
+    let mut baselines = Vec::new();
+    let Some(_active) = collect_target_baselines(app, &mut baselines) else {
+        return;
+    };
+    let round2 = |v: f64| -> f64 { (v * 100.0).round() / 100.0 };
+    let mut cmds = Vec::with_capacity(baselines.len());
+    for (idx, base_text) in baselines {
+        let Some(ev) = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(idx))
+        else {
+            continue;
+        };
+        let eff = evaluate_visual_state_with_text(
+            app.shell.doc.script(),
+            ev,
+            &base_text,
+            coords,
+            time_ms,
+        );
+        let (p1, p2) = eff.move_tag.map_or_else(
+            || {
+                (
+                    eff.pos,
+                    Point2::new((eff.pos.x + 120.0).min(coords.play_res_x), eff.pos.y),
+                )
+            },
+            |mv| (mv.p1, mv.p2),
+        );
+        app.visual_drag.tag_scratch.clear();
+        if let (Some(a), Some(b)) = (t1, t2) {
+            let _ = write!(
+                app.visual_drag.tag_scratch,
+                "\\move({},{},{},{},{a},{b})",
+                round2(p1.x),
+                round2(p1.y),
+                round2(p2.x),
+                round2(p2.y),
+            );
+        } else {
+            let _ = write!(
+                app.visual_drag.tag_scratch,
+                "\\move({},{},{},{})",
+                round2(p1.x),
+                round2(p1.y),
+                round2(p2.x),
+                round2(p2.y),
+            );
+        }
+        upsert_tag_replacing_into(
+            &base_text,
+            "move",
+            Some("pos"),
+            &app.visual_drag.tag_scratch,
+            None,
+            &mut app.visual_drag.text_scratch,
+        );
+        if app.visual_drag.text_scratch != base_text {
+            cmds.push(EditCommand::ModifyEventText {
+                index: idx,
+                before: base_text,
+                after: app.visual_drag.text_scratch.clone(),
+            });
+        }
+    }
+    let cmd = match cmds.len() {
+        0 => return,
+        1 => match cmds.pop() {
+            Some(c) => c,
+            None => return,
+        },
+        _ => EditCommand::Batch(cmds),
+    };
+    if let Err(err) = app.commit_and_sync("visual move times", cmd, CommitType::TEXT) {
+        app.notify_error(format!("Visual edit failed: {err}"));
+        return;
+    }
+    app.visual_drag.last_fast_key = None;
+    app.visual_drag.last_synced_key = None;
 }
 
 fn commit_discrete_op(
@@ -732,34 +998,55 @@ fn apply_live_drag_op(
     }
 
     if app.visual_drag.baselines.len() > 1 {
-        if app.visual_drag.multi_committed {
-            if let Err(err) = app.shell.doc.undo() {
-                app.notify_error(format!("Visual edit undo failed: {err}"));
-                return;
-            }
-            app.visual_drag.multi_committed = false;
+        app.visual_drag.multi_preview_desc.clear();
+        app.visual_drag.multi_preview_desc.push_str(desc);
+        let baseline_count = app.visual_drag.baselines.len();
+        if app.visual_drag.multi_preview.len() != baseline_count {
+            app.visual_drag.multi_preview.clear();
+            app.visual_drag.multi_preview.extend(
+                app.visual_drag
+                    .baselines
+                    .iter()
+                    .map(|(i, t)| (*i, t.clone())),
+            );
         }
-        if let Some(cmd) = build_visual_edit_command(
-            app.shell.doc.script(),
-            &app.visual_drag.baselines,
-            active,
-            coords,
-            time_ms,
-            op,
-        ) {
-            match app.shell.doc.commit(desc, cmd, CommitType::TEXT) {
-                Ok(_) => {
-                    app.visual_drag.multi_committed = true;
-                    app.sync_ui_from_doc();
-                }
-                Err(err) => {
-                    app.notify_error(format!("Visual edit failed: {err}"));
-                    app.sync_ui_from_doc();
-                }
+        let baselines = std::mem::take(&mut app.visual_drag.baselines);
+        let mut preview = std::mem::take(&mut app.visual_drag.multi_preview);
+        for (pos, (idx, base_text)) in baselines.iter().enumerate() {
+            let Some(ev) = app
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(*idx))
+            else {
+                continue;
+            };
+            apply_visual_op_into(
+                app.shell.doc.script(),
+                ev,
+                base_text,
+                *idx == active,
+                coords,
+                time_ms,
+                op,
+                &mut app.visual_drag.tag_scratch,
+                &mut app.visual_drag.text_scratch,
+            );
+            preview[pos].0 = *idx;
+            preview[pos].1.clone_from(&app.visual_drag.text_scratch);
+            if *idx == active {
+                app.shell
+                    .editbox
+                    .text_buf
+                    .clone_from(&app.visual_drag.text_scratch);
             }
-        } else {
-            app.sync_ui_from_doc();
+            app.shell
+                .grid
+                .sync_row_text_only(*idx, ev, &app.visual_drag.text_scratch);
         }
+        app.visual_drag.baselines = baselines;
+        app.visual_drag.multi_preview = preview;
     }
 }
 
@@ -872,4 +1159,131 @@ fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::Perspect
         .editbox
         .text_buf
         .clone_from(&app.visual_drag.text_scratch);
+}
+
+#[cfg(test)]
+mod w14_6b_unit_tests {
+    use super::*;
+    use ass_core::parse_ass;
+
+    #[test]
+    fn w14_multiedit_drag_updates_preview_without_commit_then_batches_on_release() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(100,200)}A\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(300,400)}B\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.grid.display_cfg.mode = syntax_highlight::TagDisplayMode::Show;
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        app.sync_ui_from_doc();
+        let commit_before = app.shell.doc.commit_id();
+        let undo_before = app.shell.doc.undo_len();
+
+        begin_drag_session(&mut app);
+        let coords = current_script_coords_cached(&mut app);
+        for step in 1..=3 {
+            apply_live_drag_op(
+                &mut app,
+                "visual drag",
+                &coords,
+                1500,
+                &VisualEditOp::DragDelta {
+                    dx: f64::from(step) * 10.0,
+                    dy: 0.0,
+                    move_target: MoveDragTarget::Both,
+                },
+            );
+            assert_eq!(
+                app.shell.doc.commit_id(),
+                commit_before,
+                "multi-line visual drag must NOT commit/sync full doc on intermediate frames"
+            );
+        }
+        assert!(app.shell.editbox.text_buf.contains("130"));
+        let grid_row1 = app.shell.grid.row_display_text(1).expect("row 1");
+        assert!(
+            grid_row1.contains("330"),
+            "grid preview updated in-place: {grid_row1}"
+        );
+
+        end_drag_session(&mut app);
+        assert_ne!(app.shell.doc.commit_id(), commit_before);
+        assert_eq!(
+            app.shell.doc.undo_len(),
+            undo_before + 1,
+            "drag release must produce one atomic undoable Batch"
+        );
+        let ev0 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .text()
+            .to_owned();
+        let ev1 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .nth(1)
+            .expect("ev1")
+            .text()
+            .to_owned();
+        assert!(ev0.contains("130") && ev1.contains("330"));
+
+        app.execute_command("edit/undo").expect("single undo");
+        let u0 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("u0")
+            .text()
+            .to_owned();
+        let u1 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .nth(1)
+            .expect("u1")
+            .text()
+            .to_owned();
+        assert!(u0.contains("100") && u1.contains("300"));
+    }
+
+    #[test]
+    fn w14_try_run_visual_command_and_perspective_quad_sync() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,5,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(640,360)\\frx10\\fry-5}Persp\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        begin_drag_session(&mut app);
+        assert!(app.visual_drag.active_drag);
+
+        assert!(try_run_visual_command(&mut app, "tool/visual/perspective"));
+        assert!(!app.visual_drag.active_drag);
+        assert_eq!(app.shell.video.active_tool, ActiveVisualTool::Perspective);
+
+        sync_video_overlay_from_doc(&mut app);
+        assert!(app.shell.video.perspective_ref_half[0] > 0.0);
+        assert!(app.shell.video.perspective_ref_half[1] > 0.0);
+        assert!(is_valid_perspective_quad([
+            Point2::new(
+                app.shell.video.perspective_quad[0][0],
+                app.shell.video.perspective_quad[0][1]
+            ),
+            Point2::new(
+                app.shell.video.perspective_quad[1][0],
+                app.shell.video.perspective_quad[1][1]
+            ),
+            Point2::new(
+                app.shell.video.perspective_quad[2][0],
+                app.shell.video.perspective_quad[2][1]
+            ),
+            Point2::new(
+                app.shell.video.perspective_quad[3][0],
+                app.shell.video.perspective_quad[3][1]
+            ),
+        ]));
+    }
 }

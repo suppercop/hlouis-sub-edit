@@ -646,6 +646,15 @@ fn w12_save_selected_line_audio_multiline_and_stereo_24bit_and_32f_lossless_expo
         "Line 2".to_owned(),
     ));
 
+    let wait_export = |app: &mut EditorApp| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.is_wav_export_in_progress() && std::time::Instant::now() < deadline {
+            app.media_pre_show(&ZeroClock);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.is_wav_export_in_progress());
+    };
+
     // 1. Multi-line selection (lines 0 & 1 -> [100ms..800ms]) exports 700ms Stereo 48kHz 24-bit WAV.
     let mut app = EditorApp::new_without_demo_media(script);
     app.open_wav_audio(&src_24).expect("open 24bit wav");
@@ -654,6 +663,7 @@ fn w12_save_selected_line_audio_multiline_and_stereo_24bit_and_32f_lossless_expo
     app.file_dialogs = Some(Box::new(MockSaveDialogs(Some(out_24.clone()))));
     app.execute_command("audio/save/clip")
         .expect("export 24bit clip");
+    wait_export(&mut app);
 
     let mut r24 = hound::WavReader::open(&out_24).expect("read out_24");
     assert_eq!(r24.spec().channels, 2);
@@ -674,6 +684,7 @@ fn w12_save_selected_line_audio_multiline_and_stereo_24bit_and_32f_lossless_expo
     app.file_dialogs = Some(Box::new(MockSaveDialogs(Some(out_32f.clone()))));
     app.execute_command("audio/save/clip")
         .expect("export 32f clip");
+    wait_export(&mut app);
 
     let mut r32f = hound::WavReader::open(&out_32f).expect("read out_32f");
     assert_eq!(r32f.spec().channels, 2);
@@ -692,6 +703,7 @@ fn w12_save_selected_line_audio_multiline_and_stereo_24bit_and_32f_lossless_expo
     app.file_dialogs = Some(Box::new(MockSaveDialogs(Some(out_blank.clone()))));
     app.execute_command("audio/save/clip")
         .expect("export blank fallback clip");
+    wait_export(&mut app);
     let rb = hound::WavReader::open(&out_blank).expect("read out_blank");
     assert_eq!(rb.spec().channels, 1);
     assert_eq!(rb.spec().bits_per_sample, 16);

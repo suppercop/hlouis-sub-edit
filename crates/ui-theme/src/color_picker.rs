@@ -3,9 +3,11 @@
 
 use egui::{
     Color32, ColorImage, CornerRadius, Id, Popup, PopupCloseBehavior, Pos2, Rect, Response, Role,
-    Sense, Shape, Stroke, StrokeKind, TextureOptions, Ui, Vec2, Widget as _, WidgetInfo, pos2,
-    vec2,
+    Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, Widget as _,
+    WidgetInfo, pos2, vec2,
 };
+use i18n_catalog::Catalog;
+use std::fmt::Write as _;
 
 /// Fixed logical dimensions for the exact sRGB colour picker SV square and Hue bar.
 pub const PICKER_SV_SIZE: f32 = 200.0;
@@ -111,18 +113,28 @@ fn contrast_for_rgb([r, g, b]: [u8; 3]) -> Color32 {
     }
 }
 
-fn paint_picker_gradient(
+#[derive(Clone, Default)]
+struct ExactPickerHexCache {
+    last_rgb: [u8; 3],
+    hex: String,
+    initialized: bool,
+}
+
+#[derive(Clone)]
+struct ExactPickerSvCache {
+    h_bits: u64,
+    texture: TextureHandle,
+}
+
+fn paint_picker_texture(
     ui: &Ui,
-    id: Id,
+    texture: &TextureHandle,
+    dims: [usize; 2],
     rect: Rect,
     corner_radius: CornerRadius,
     outline: Stroke,
-    image: ColorImage,
 ) {
-    let [width, height] = image.size;
-    let texture =
-        ui.ctx()
-            .load_texture_cached("exact_color_gradient", id, image, TextureOptions::LINEAR);
+    let [width, height] = dims;
     #[allow(clippy::cast_precision_loss)]
     let inset = vec2(0.5 / width as f32, 0.5 / height as f32);
     let uv = Rect::from_min_max(inset.to_pos2(), pos2(1.0 - inset.x, 1.0 - inset.y));
@@ -132,6 +144,33 @@ fn paint_picker_gradient(
     );
     ui.painter()
         .rect_stroke(rect, corner_radius, outline, StrokeKind::Inside);
+}
+
+fn build_sv_image(h: f64) -> ColorImage {
+    let width = GRADIENT_N as usize + 1;
+    let mut pixels = Vec::with_capacity(width * width);
+    let inv_n = 1.0 / f64::from(GRADIENT_N);
+    for yi in 0..=GRADIENT_N {
+        let vt = 1.0 - f64::from(yi) * inv_n;
+        for xi in 0..=GRADIENT_N {
+            let st = f64::from(xi) * inv_n;
+            let [r, g, b] = hsv_to_srgb(h, st, vt);
+            pixels.push(Color32::from_rgb(r, g, b));
+        }
+    }
+    ColorImage::new([width, width], pixels)
+}
+
+fn build_hue_image() -> ColorImage {
+    let width = GRADIENT_N as usize + 1;
+    let inv_n = 1.0 / f64::from(GRADIENT_N);
+    let pixels: Vec<Color32> = (0..=GRADIENT_N)
+        .map(|i| {
+            let [r, g, b] = hsv_to_srgb(f64::from(i) * inv_n, 1.0, 1.0);
+            Color32::from_rgb(r, g, b)
+        })
+        .collect();
+    ColorImage::new([width, 1], pixels)
 }
 
 fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
@@ -156,6 +195,53 @@ fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
 /// DPI-independent pointer mapping across 100% / 125% / 150% / 200% and DPI transitions.
 #[allow(clippy::too_many_lines)]
 pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 3]) -> Response {
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, None)
+}
+
+/// Localized variant of [`exact_color_edit_button_srgb`] pulling labels and AccessKit metadata
+/// from `catalog`.
+#[allow(clippy::too_many_lines)]
+pub fn exact_color_edit_button_srgb_localized(
+    ui: &mut Ui,
+    id_salt: &str,
+    srgb: &mut [u8; 3],
+    catalog: &Catalog,
+) -> Response {
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, Some(catalog))
+}
+
+#[allow(clippy::too_many_lines)]
+fn exact_color_edit_button_srgb_inner(
+    ui: &mut Ui,
+    id_salt: &str,
+    srgb: &mut [u8; 3],
+    catalog: Option<&Catalog>,
+) -> Response {
+    let color_lbl = catalog
+        .and_then(|c| c.get("color-picker-color"))
+        .unwrap_or("Color");
+    let hover_lbl = catalog
+        .and_then(|c| c.get("color-picker-hover-edit"))
+        .unwrap_or("Click to edit color");
+    let red_lbl = catalog
+        .and_then(|c| c.get("color-picker-red"))
+        .unwrap_or("Red");
+    let green_lbl = catalog
+        .and_then(|c| c.get("color-picker-green"))
+        .unwrap_or("Green");
+    let blue_lbl = catalog
+        .and_then(|c| c.get("color-picker-blue"))
+        .unwrap_or("Blue");
+    let hex_lbl = catalog
+        .and_then(|c| c.get("color-picker-hex"))
+        .unwrap_or("Hex:");
+    let sv_lbl = catalog
+        .and_then(|c| c.get("color-picker-sv"))
+        .unwrap_or("Saturation and Value");
+    let hue_lbl = catalog
+        .and_then(|c| c.get("color-picker-hue"))
+        .unwrap_or("Hue");
+
     let popup_id = ui.make_persistent_id(("hlouis_exact_color_picker", id_salt));
     let open = Popup::is_id_open(ui.ctx(), popup_id);
 
@@ -165,7 +251,11 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
         let mut info = WidgetInfo::labeled(
             Role::ColorWell,
             ui.is_enabled(),
-            if id_salt.is_empty() { "Color" } else { id_salt },
+            if id_salt.is_empty() {
+                color_lbl
+            } else {
+                id_salt
+            },
         );
         let [r, g, b] = *srgb;
         info.current_text_value = Some(format!("#{r:02x}{g:02x}{b:02x}ff"));
@@ -195,7 +285,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
     }
 
     if ui.style().explanation_tooltips {
-        button_response = button_response.on_hover_text("Click to edit color");
+        button_response = button_response.on_hover_text(hover_lbl);
     }
 
     Popup::menu(&button_response)
@@ -233,8 +323,9 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .speed(0.5)
                     .prefix("R ")
                     .ui(ui);
-                r_resp
-                    .widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[0]), "Red"));
+                r_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[0]), red_lbl)
+                });
                 changed |= r_resp.changed();
 
                 let g_resp = egui::DragValue::new(&mut srgb[1])
@@ -242,7 +333,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .prefix("G ")
                     .ui(ui);
                 g_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[1]), "Green")
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[1]), green_lbl)
                 });
                 changed |= g_resp.changed();
 
@@ -250,8 +341,9 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .speed(0.5)
                     .prefix("B ")
                     .ui(ui);
-                b_resp
-                    .widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[2]), "Blue"));
+                b_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[2]), blue_lbl)
+                });
                 changed |= b_resp.changed();
             });
             if changed {
@@ -264,32 +356,39 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                 mem.last_rgb = *srgb;
             }
 
-            // 2. Direct #RRGGBB hex input.
+            // 2. Direct #RRGGBB hex input (zero allocations on steady frames).
             let hex_id = popup_id.with("hex_buf");
-            let mut hex_str = ui
+            let mut hex_cache = ui
                 .ctx()
-                .data_mut(|d| d.get_temp::<String>(hex_id))
-                .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", srgb[0], srgb[1], srgb[2]));
-            let expected_hex = format!("#{:02X}{:02X}{:02X}", srgb[0], srgb[1], srgb[2]);
+                .data_mut(|d| d.get_temp::<ExactPickerHexCache>(hex_id))
+                .unwrap_or_default();
             let hex_widget_id = popup_id.with("hex_edit");
             let hex_has_focus = ui.ctx().memory(|m| m.has_focus(hex_widget_id));
-            if !hex_has_focus && hex_str != expected_hex {
-                hex_str = expected_hex;
+            if !hex_cache.initialized || (!hex_has_focus && hex_cache.last_rgb != *srgb) {
+                hex_cache.hex.clear();
+                let _ = write!(
+                    &mut hex_cache.hex,
+                    "#{:02X}{:02X}{:02X}",
+                    srgb[0], srgb[1], srgb[2]
+                );
+                hex_cache.last_rgb = *srgb;
+                hex_cache.initialized = true;
             }
             ui.horizontal(|ui| {
-                let lbl = ui.label("Hex:");
+                let lbl = ui.label(hex_lbl);
                 let resp = ui
                     .add(
-                        egui::TextEdit::singleline(&mut hex_str)
+                        egui::TextEdit::singleline(&mut hex_cache.hex)
                             .id(hex_widget_id)
                             .desired_width(84.0),
                     )
                     .labelled_by(lbl.id);
                 if resp.changed()
-                    && let Some(parsed) = parse_hex_rgb(&hex_str)
+                    && let Some(parsed) = parse_hex_rgb(&hex_cache.hex)
                     && parsed != *srgb
                 {
                     *srgb = parsed;
+                    hex_cache.last_rgb = parsed;
                     let (h, s, v) = srgb_to_hsv(*srgb);
                     if s > 0.0 && v > 0.0 {
                         mem.h = h;
@@ -300,7 +399,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     changed = true;
                 }
             });
-            ui.ctx().data_mut(|d| d.insert_temp(hex_id, hex_str));
+            ui.ctx().data_mut(|d| d.insert_temp(hex_id, hex_cache));
 
             // 3. Selected colour swatch bar.
             let (bar_rect, _) =
@@ -308,12 +407,10 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
             ui.painter()
                 .rect_filled(bar_rect, 2.0, Color32::from_rgb(srgb[0], srgb[1], srgb[2]));
 
-            // 4. 2D Saturation/Value square (exact logical size -> DPI-invariant mapping).
+            // 4. 2D Saturation/Value square (exact logical size -> DPI-invariant mapping, texture cached per hue).
             let (sv_rect, sv_resp) =
                 ui.allocate_exact_size(Vec2::splat(PICKER_SV_SIZE), Sense::click_and_drag());
-            sv_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Slider, ui.is_enabled(), "Saturation and Value")
-            });
+            sv_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), sv_lbl));
             if let Some(mpos) = sv_resp.interact_pointer_pos() {
                 let (new_rgb, new_s, new_v) = sv_pointer_to_srgb(mem.h, mpos, sv_rect);
                 mem.s = new_s;
@@ -327,24 +424,41 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
             if ui.is_rect_visible(sv_rect) {
                 let visuals = ui.style().interact(&sv_resp);
                 let width = GRADIENT_N as usize + 1;
-                let mut pixels = Vec::with_capacity(width * width);
-                let inv_n = 1.0 / f64::from(GRADIENT_N);
-                for yi in 0..=GRADIENT_N {
-                    let vt = 1.0 - f64::from(yi) * inv_n;
-                    for xi in 0..=GRADIENT_N {
-                        let st = f64::from(xi) * inv_n;
-                        let [r, g, b] = hsv_to_srgb(mem.h, st, vt);
-                        pixels.push(Color32::from_rgb(r, g, b));
+                let h_bits = mem.h.to_bits();
+                let sv_cache_id = sv_resp.id.with("sv_tex_cache");
+                let mut sv_cache = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<ExactPickerSvCache>(sv_cache_id));
+                let sv_tex = if let Some(entry) = &mut sv_cache {
+                    if entry.h_bits != h_bits {
+                        entry
+                            .texture
+                            .set(build_sv_image(mem.h), TextureOptions::LINEAR);
+                        entry.h_bits = h_bits;
                     }
+                    entry.texture.clone()
+                } else {
+                    let texture = ui.ctx().load_texture(
+                        "exact_color_sv",
+                        build_sv_image(mem.h),
+                        TextureOptions::LINEAR,
+                    );
+                    sv_cache = Some(ExactPickerSvCache {
+                        h_bits,
+                        texture: texture.clone(),
+                    });
+                    texture
+                };
+                if let Some(entry) = sv_cache {
+                    ui.ctx().data_mut(|d| d.insert_temp(sv_cache_id, entry));
                 }
-                let image = ColorImage::new([width, width], pixels);
-                paint_picker_gradient(
+                paint_picker_texture(
                     ui,
-                    sv_resp.id.with(("sv", mem.h.to_bits())),
+                    &sv_tex,
+                    [width, width],
                     sv_rect,
                     visuals.corner_radius,
                     visuals.bg_stroke,
-                    image,
                 );
                 #[allow(clippy::cast_possible_truncation)]
                 let cx = sv_rect.left() + (mem.s as f32) * sv_rect.width();
@@ -359,12 +473,12 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                 });
             }
 
-            // 5. 1D Hue slider (exact logical size -> DPI-invariant mapping).
+            // 5. 1D Hue slider (constant 37x1 texture cached once across all frames).
             let (hue_rect, hue_resp) = ui.allocate_exact_size(
                 vec2(PICKER_SV_SIZE, PICKER_HUE_HEIGHT),
                 Sense::click_and_drag(),
             );
-            hue_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), "Hue"));
+            hue_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), hue_lbl));
             if let Some(mpos) = hue_resp.interact_pointer_pos() {
                 let new_h = hue_pointer_to_h(mpos, hue_rect);
                 mem.h = new_h;
@@ -378,21 +492,27 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
             if ui.is_rect_visible(hue_rect) {
                 let visuals = ui.style().interact(&hue_resp);
                 let width = GRADIENT_N as usize + 1;
-                let inv_n = 1.0 / f64::from(GRADIENT_N);
-                let pixels: Vec<Color32> = (0..=GRADIENT_N)
-                    .map(|i| {
-                        let [r, g, b] = hsv_to_srgb(f64::from(i) * inv_n, 1.0, 1.0);
-                        Color32::from_rgb(r, g, b)
-                    })
-                    .collect();
-                let image = ColorImage::new([width, 1], pixels);
-                paint_picker_gradient(
+                let hue_cache_id = Id::unique("exact_color_picker_hue_tex");
+                let hue_tex = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<TextureHandle>(hue_cache_id))
+                    .unwrap_or_else(|| {
+                        let t = ui.ctx().load_texture(
+                            "exact_color_hue",
+                            build_hue_image(),
+                            TextureOptions::LINEAR,
+                        );
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(hue_cache_id, t.clone()));
+                        t
+                    });
+                paint_picker_texture(
                     ui,
-                    hue_resp.id.with("hue"),
+                    &hue_tex,
+                    [width, 1],
                     hue_rect,
                     visuals.corner_radius,
                     visuals.bg_stroke,
-                    image,
                 );
                 #[allow(clippy::cast_possible_truncation)]
                 let hx = hue_rect.left() + (mem.h as f32) * hue_rect.width();

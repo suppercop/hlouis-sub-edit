@@ -639,7 +639,7 @@ fn write_i32_ascii(out: &mut String, val: i32) {
 }
 
 #[inline]
-fn has_csv_forbidden(bytes: &[u8]) -> bool {
+pub(crate) fn has_csv_forbidden(bytes: &[u8]) -> bool {
     let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut acc = 0u64;
     for chunk in chunks {
@@ -663,7 +663,7 @@ fn has_csv_forbidden(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn has_crlf(bytes: &[u8]) -> bool {
+pub(crate) fn has_crlf(bytes: &[u8]) -> bool {
     let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut acc = 0u64;
     for chunk in chunks {
@@ -748,6 +748,28 @@ fn write_standard_event(out: &mut String, ev: &AssEvent) {
 }
 
 #[inline]
+fn ev_csv_clean<'a>(
+    ev: &'a AssEvent,
+    last_clean_style: &mut &'a str,
+    last_clean_name: &mut &'a str,
+) -> bool {
+    if (ev.clean_flags & CLEAN_CSV_FIELDS) != 0 {
+        return true;
+    }
+    let style_s = ev.style.as_str();
+    let name_s = ev.name.as_str();
+    if style_s == *last_clean_style && name_s == *last_clean_name {
+        return true;
+    }
+    if !has_csv_forbidden(style_s.as_bytes()) && !has_csv_forbidden(name_s.as_bytes()) {
+        *last_clean_style = style_s;
+        *last_clean_name = name_s;
+        return true;
+    }
+    false
+}
+
+#[inline]
 fn write_standard_event_with_nl<'a>(
     out: &mut String,
     ev: &'a AssEvent,
@@ -758,11 +780,10 @@ fn write_standard_event_with_nl<'a>(
     // Fast single-buffer write for `\r\nDialogue: 0,H:MM:SS.cc,H:MM:SS.cc,<style>,<name>,0,0,0,,`
     // reducing 8+ `out.push_str` calls to just 2 (prefix + text).
     if ev.layer == 0 && ev.start.as_cs() < 3_600_000 && ev.end.as_cs() < 3_600_000 {
-        let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
         let zero_margins_empty_eff =
             ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty();
-        if csv_clean
-            && zero_margins_empty_eff
+        if zero_margins_empty_eff
+            && ev_csv_clean(ev, last_clean_style, last_clean_name)
             && let (
                 crate::model::SmallStr::Inline { len: sl, buf: sb },
                 crate::model::SmallStr::Inline {

@@ -7,11 +7,11 @@ use crate::media::PickKind;
 use crate::{AppError, EditorApp};
 use ass_core::{AssEvent, AssStyle, AssTime, EditCommand, EventKind};
 use ass_tools::{
-    AspectRatioMode, ResampleOptions, SearchScope, find_and_replace_filtering, shift_times,
+    AspectRatioMode, ResampleOptions, SearchScope, find_next_matching_event, shift_times,
 };
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
-use edit_ops::delete_selected;
+use edit_ops::{delete_selected, stable_sort};
 use hlouis_tools::{
     apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
     find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
@@ -142,18 +142,30 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
 /// Returns `Ok(true)` if `cmd_id` was handled, `Ok(false)` otherwise.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool, AppError> {
+    try_run_dialog_command_with_ctx(app, cmd_id, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn try_run_dialog_command_with_ctx(
+    app: &mut EditorApp,
+    cmd_id: &str,
+    ctx: Option<&egui::Context>,
+) -> Result<bool, AppError> {
     let _ = app.shell.doc.flush_amend();
     match cmd_id {
         "dialog/shift_times/apply" => {
             apply_shift_times_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/tpp/apply" => {
             apply_tpp_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/kanji_timer/apply" => {
             apply_kanji_timer_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/hlouis_clean/apply" => {
@@ -172,6 +184,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             } else {
                 rep.message_en
             };
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/template_doctor/fix_all_safe" => {
@@ -188,14 +201,15 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/transform_framerate/apply" => {
             crate::tools_host::apply_transform_framerate_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/frame_check/run" => {
-            crate::tools_host::start_background_frame_check(app);
+            crate::tools_host::start_background_frame_check(app, ctx.cloned());
             Ok(true)
         }
         "dialog/check_updates/run" => {
-            crate::tools_host::start_background_update_check(app);
+            crate::tools_host::start_background_update_check(app, ctx.cloned());
             Ok(true)
         }
         "dialog/find/next" => {
@@ -210,7 +224,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             apply_replace_all_dialog(app)?;
             Ok(true)
         }
-        "dialog/select_lines/apply" => {
+        "dialog/select_lines/apply" | "dialog/select_lines/apply_and_close" => {
             let model = app.shell.dialogs.models.select_lines.clone();
             let opts = model
                 .to_select_lines_options()
@@ -224,6 +238,9 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             } else {
                 "Select Lines: no matching lines".to_owned()
             };
+            if cmd_id == "dialog/select_lines/apply_and_close" {
+                app.shell.dialogs.open = None;
+            }
             Ok(true)
         }
         "dialog/resample/apply" => {
@@ -234,16 +251,19 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
                 .resample
                 .to_resample_options()
                 .map_err(|e| AppError::Edit(e.to_string()))?;
-            let re = &app.shell.dialogs.resample_extra;
-            if re.source_override_active && re.source_x > 0 && re.source_y > 0 {
-                opts.source_override = Some((re.source_x, re.source_y));
-            }
-            if re.manual_ar {
-                opts.ar_mode = AspectRatioMode::Manual;
-            }
-            let (dx, dy) = (opts.dest_x, opts.dest_y);
-            app.apply_resample(&opts)?;
+            let (source_ycbcr_matrix, dx, dy) = {
+                let re = &app.shell.dialogs.resample_extra;
+                if re.source_override_active && re.source_x > 0 && re.source_y > 0 {
+                    opts.source_override = Some((re.source_x, re.source_y));
+                }
+                if re.manual_ar {
+                    opts.ar_mode = AspectRatioMode::Manual;
+                }
+                (re.source_ycbcr_matrix.clone(), opts.dest_x, opts.dest_y)
+            };
+            app.apply_resample_with_source_matrix(&opts, Some(&source_ycbcr_matrix))?;
             app.shell.status_message = format!("Resampled script to {dx}x{dy}");
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/properties/apply" => {
@@ -254,10 +274,12 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             } else {
                 "Script properties unchanged.".clone_into(&mut app.shell.status_message);
             }
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/jump_to/apply" => {
             apply_jump_to_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/recovery/recover" => {
@@ -266,15 +288,40 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
                     "no recovery candidates available".to_owned(),
                 ));
             }
-            app.recover_candidate(0)?;
+            let idx = app
+                .shell
+                .dialogs
+                .recovery_selected_idx
+                .min(app.recovery_candidates.len() - 1);
+            app.recover_candidate(idx)?;
             Ok(true)
         }
         "dialog/recovery/discard" => {
+            let mut remaining = Vec::new();
+            let mut failed = Vec::new();
             for cand in app.recovery_candidates.drain(..) {
-                let _ = std::fs::remove_file(&cand.path);
+                match std::fs::remove_file(&cand.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        failed.push(format!("{}: {err}", cand.path.display()));
+                        remaining.push(cand);
+                    }
+                }
             }
-            app.shell.dialogs.recovery_files.clear();
-            "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
+            app.recovery_candidates = remaining;
+            app.sync_recovery_dialog_list();
+            if failed.is_empty() {
+                app.shell.dialogs.recovery_status = None;
+                app.shell.dialogs.recovery_selected_idx = 0;
+                app.shell.dialogs.open = None;
+                "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
+            } else {
+                let msg = format!("Failed to discard recovery file(s): {}", failed.join("; "));
+                app.shell.dialogs.recovery_status = Some(msg.clone());
+                app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::CrashRecovery);
+                app.notify_error(msg);
+            }
             Ok(true)
         }
         "dialog/mismatch/resample" => {
@@ -292,6 +339,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             app.apply_resample(&opts)?;
             app.shell.status_message =
                 format!("Resampled script to {}x{}", opts.dest_x, opts.dest_y);
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/mismatch/header_only" => {
@@ -310,10 +358,17 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
                 )?;
             }
             "Updated script header to match video.".clone_into(&mut app.shell.status_message);
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/hlouis_select_by_style/apply" => {
             apply_hlouis_select_by_style(app);
+            app.shell.dialogs.open = None;
+            Ok(true)
+        }
+        "dialog/sort/apply" => {
+            apply_sort_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/style_editor/apply" => {
@@ -351,6 +406,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         "automation/manager"
         | "automation/reload"
         | "automation/run_macro"
+        | "automation/cancel_running"
         | "dialog/automation/add"
         | "dialog/automation/remove"
         | "dialog/automation/reload_one"
@@ -359,6 +415,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         | "dialog/automation_lua/cancel" => crate::automation_bridge::try_run_command(app, cmd_id),
         "dialog/automation/fadeworks" => {
             apply_fadeworks_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/sample_blur" => {
@@ -367,6 +424,7 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/automation/blur_glow" => {
             apply_blur_glow_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/run_sign_tracker" => {
@@ -403,10 +461,18 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/automation/clip_shape" => {
             apply_clip_shape_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/svg_import" => {
-            apply_svg_import_dialog(app)?;
+            if let Err(err) = apply_svg_import_dialog(app) {
+                let msg = err.to_string();
+                app.shell.dialogs.svg_import.status_msg = Some(msg.clone());
+                app.shell.status_message.clone_from(&msg);
+                return Err(AppError::Edit(msg));
+            }
+            app.shell.dialogs.svg_import.status_msg = None;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/browse_svg" => {
@@ -653,31 +719,6 @@ fn count_cmd_events(cmd: &EditCommand) -> usize {
     }
 }
 
-fn filter_cmd_to_selected(cmd: EditCommand, selected: &BTreeSet<usize>) -> EditCommand {
-    match cmd {
-        EditCommand::ModifyEventTimes(v) => EditCommand::ModifyEventTimes(
-            v.into_iter()
-                .filter(|c| selected.contains(&c.index))
-                .collect(),
-        ),
-        EditCommand::ModifyEventTime(c) => {
-            if selected.contains(&c.index) {
-                EditCommand::ModifyEventTime(c)
-            } else {
-                EditCommand::Batch(Vec::new())
-            }
-        }
-        EditCommand::Batch(items) => EditCommand::Batch(
-            items
-                .into_iter()
-                .map(|it| filter_cmd_to_selected(it, selected))
-                .filter(|it| !matches!(it, EditCommand::Batch(v) if v.is_empty()))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let tc = app.active_video_timecodes();
     let keyframes_cs: Vec<u32> = app
@@ -693,26 +734,8 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         opts.styles_filter = Some(&[]);
     }
     let rev_before = app.shell.doc.revision();
-    if app.shell.dialogs.tpp_selected_only {
-        let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
-        if !sel_set.is_empty() {
-            let raw_cmd = ass_tools::timing_post_process(app.shell.doc.script(), opts);
-            let cmd = filter_cmd_to_selected(raw_cmd, &sel_set);
-            if count_cmd_events(&cmd) > 0 {
-                let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
-                    crate::reconcile::TimingProvenance::AudioOrTyped
-                });
-                app.commit_and_sync_tracked(
-                    "timing post-processor",
-                    cmd,
-                    CommitType::TIMES,
-                    &tracked,
-                )?;
-            }
-        }
-    } else {
-        app.apply_tpp(opts)?;
-    }
+    let selected_only = app.shell.dialogs.tpp_selected_only;
+    app.apply_tpp_selected(opts, selected_only)?;
     if app.shell.doc.revision() == rev_before {
         "Timing Post-Processor: no lines changed.".clone_into(&mut app.shell.status_message);
     } else {
@@ -721,7 +744,106 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-fn collect_matching_indices(app: &EditorApp) -> Result<Vec<usize>, AppError> {
+fn apply_sort_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let (key, reverse, selected_only, target_second) =
+        app.shell.pending_sort_request.take().unwrap_or((
+            app.shell.sort_dialog.key,
+            app.shell.sort_dialog.reverse,
+            app.shell.sort_dialog.selected_only,
+            app.shell.sort_targets_second,
+        ));
+    app.shell.sort_targets_second = false;
+    if target_second {
+        let Some(ref mut sec) = app.second_sub else {
+            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        };
+        if sec.mode != second_sub::SecondSubMode::Editable {
+            return Err(AppError::Document(
+                "second subtitle is read-only (enable Editable mode first)".to_owned(),
+            ));
+        }
+        sec.doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let sel: Vec<usize> = sec.doc.selection().to_vec();
+        let scope = selected_only.then_some(sel.as_slice());
+        let cmd = stable_sort(sec.doc.script(), key, reverse, scope)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            let active_sid = sec.doc.active_line().and_then(|idx| {
+                sec.doc
+                    .script()
+                    .events_section()?
+                    .get_event(idx)
+                    .map(AssEvent::stable_id)
+            });
+            let mut sel_sids = Vec::with_capacity(sel.len());
+            if let Some(ev_sec) = sec.doc.script().events_section() {
+                for &idx in &sel {
+                    if let Some(ev) = ev_sec.get_event(idx) {
+                        sel_sids.push(ev.stable_id());
+                    }
+                }
+            }
+            let wrapped = ass_core::wrap_permute_command_preserving_folds(sec.doc.script(), cmd);
+            sec.commit_edit(wrapped, CommitType::ORDER, "sort second subtitle lines")
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            let mut new_active = None;
+            let mut new_sel = Vec::with_capacity(sel_sids.len());
+            if let Some(ev_sec) = sec.doc.script().events_section() {
+                for (i, ev) in ev_sec.events().enumerate() {
+                    let sid = ev.stable_id();
+                    if active_sid == Some(sid) {
+                        new_active = Some(i);
+                    }
+                    if sel_sids.contains(&sid) {
+                        new_sel.push(i);
+                    }
+                }
+            }
+            if new_active.is_some() || !new_sel.is_empty() {
+                sec.doc.set_selection_presorted(new_active, new_sel);
+            }
+            if crate::second_sub_bridge::video_target_is_second(app) {
+                app.transport.invalidate();
+            }
+        }
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+    } else {
+        app.shell
+            .doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let sel: Vec<usize> = app.shell.doc.selection().to_vec();
+        let scope = selected_only.then_some(sel.as_slice());
+        let cmd = stable_sort(app.shell.doc.script(), key, reverse, scope)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        app.apply_sort_preserving_folds_and_selection("sort lines", cmd, &sel)?;
+    }
+    app.shell.status_message = app
+        .shell
+        .catalog
+        .get("status-sorted-lines")
+        .unwrap_or("Sorted subtitle lines.")
+        .to_owned();
+    Ok(())
+}
+
+fn filtered_search_scope(app: &EditorApp, base_scope: SearchScope<'_>) -> Option<BTreeSet<usize>> {
+    app.shell
+        .grid
+        .model
+        .visible_slice()
+        .map(|vis| match base_scope {
+            SearchScope::All => vis.iter().copied().collect(),
+            SearchScope::Selected(sel) => vis.iter().copied().filter(|r| sel.contains(r)).collect(),
+        })
+}
+
+fn find_next_match_with_filter(
+    app: &EditorApp,
+    after_index: Option<usize>,
+) -> Result<Option<usize>, AppError> {
     let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
     let mut opts = app
         .shell
@@ -730,69 +852,22 @@ fn collect_matching_indices(app: &EditorApp) -> Result<Vec<usize>, AppError> {
         .find_replace
         .to_find_replace_options(&sel_set)
         .map_err(|e| AppError::Edit(e.to_string()))?;
-    // Probe with a sentinel replacement guaranteed not to equal `query` so every matched row
-    // produces a ModifyEvent entry even when `query == replacement`.
-    let probe = if opts.query == "\u{1}" {
-        "\u{2}"
-    } else {
-        "\u{1}"
-    };
-    opts.replacement = probe;
-
-    let filtered_scope: Option<BTreeSet<usize>> =
-        app.shell
-            .grid
-            .model
-            .visible_slice()
-            .map(|vis| match opts.scope {
-                SearchScope::All => vis.iter().copied().collect(),
-                SearchScope::Selected(sel) => {
-                    vis.iter().copied().filter(|r| sel.contains(r)).collect()
-                }
-            });
+    let filtered_scope = filtered_search_scope(app, opts.scope);
     if let Some(ref set) = filtered_scope {
         opts.scope = SearchScope::Selected(set);
     }
-
-    let (cmd, count) = find_and_replace_filtering(
+    find_next_matching_event(
         app.shell.doc.script(),
         opts,
+        after_index,
         app.shell.dialogs.find_skip_comments,
     )
-    .map_err(|e| AppError::Edit(e.to_string()))?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut indices = Vec::new();
-    collect_cmd_indices(&cmd, &mut indices);
-    indices.sort_unstable();
-    indices.dedup();
-    Ok(indices)
-}
-
-fn collect_cmd_indices(cmd: &EditCommand, out: &mut Vec<usize>) {
-    match cmd {
-        EditCommand::ModifyEvent { index, .. } | EditCommand::ModifyEventText { index, .. } => {
-            out.push(*index);
-        }
-        EditCommand::ModifyEventTimes(changes) => {
-            out.extend(changes.iter().map(|c| c.index));
-        }
-        EditCommand::ModifyEventTime(change) => {
-            out.push(change.index);
-        }
-        EditCommand::Batch(items) => {
-            for item in items {
-                collect_cmd_indices(item, out);
-            }
-        }
-        _ => {}
-    }
+    .map_err(|e| AppError::Edit(e.to_string()))
 }
 
 fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let matches = collect_matching_indices(app)?;
-    if matches.is_empty() {
+    let active = app.shell.doc.active_line();
+    let Some(target) = find_next_match_with_filter(app, active)? else {
         let msg = app
             .shell
             .catalog
@@ -802,11 +877,7 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
         return Ok(());
-    }
-    let active = app.shell.doc.active_line();
-    let target = active
-        .and_then(|cur| matches.iter().copied().find(|&idx| idx > cur))
-        .unwrap_or(matches[0]);
+    };
     app.select_line(target);
     app.shell.grid.scroll_to_active();
     let line_str = (target + 1).to_string();
@@ -824,8 +895,42 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 }
 
 fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let matches = collect_matching_indices(app)?;
-    if matches.is_empty() {
+    let active = app.shell.doc.active_line();
+    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+    let active_target = if let Some(cur) = active {
+        let model = &app.shell.dialogs.models.find_replace;
+        let in_selection = !model.selected_only || sel_set.contains(&cur);
+        let in_visible = app
+            .shell
+            .grid
+            .model
+            .visible_slice()
+            .is_none_or(|vis| vis.contains(&cur));
+        if in_selection && in_visible {
+            let single = BTreeSet::from([cur]);
+            let mut probe_opts = model
+                .to_find_replace_options(&single)
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            probe_opts.scope = SearchScope::Selected(&single);
+            find_next_matching_event(
+                app.shell.doc.script(),
+                probe_opts,
+                None,
+                app.shell.dialogs.find_skip_comments,
+            )
+            .map_err(|e| AppError::Edit(e.to_string()))?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let target = match active_target {
+        Some(idx) => Some(idx),
+        None => find_next_match_with_filter(app, active)?,
+    };
+    let Some(target) = target else {
         let msg = app
             .shell
             .catalog
@@ -835,16 +940,6 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
         return Ok(());
-    }
-    let active = app.shell.doc.active_line();
-    let target = if let Some(cur) = active
-        && matches.binary_search(&cur).is_ok()
-    {
-        cur
-    } else {
-        active
-            .and_then(|cur| matches.iter().copied().find(|&idx| idx > cur))
-            .unwrap_or(matches[0])
     };
     let single = BTreeSet::from([target]);
     let model = app.shell.dialogs.models.find_replace.clone();
@@ -854,11 +949,10 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     opts.scope = SearchScope::Selected(&single);
     let count = app.apply_find_replace(opts)?;
     if count > 0 {
-        if let Some(next_idx) = matches.iter().copied().find(|&idx| idx > target) {
-            app.select_line(next_idx);
-        } else {
-            app.select_line(target);
-        }
+        let next_idx = find_next_match_with_filter(app, Some(target))?
+            .filter(|&idx| idx > target)
+            .unwrap_or(target);
+        app.select_line(next_idx);
         app.shell.grid.scroll_to_active();
         let cnt_str = count.to_string();
         let mut msg = String::new();
@@ -920,8 +1014,8 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 
 fn select_row_synced(app: &mut EditorApp, row: usize) {
     app.select_line(row);
-    app.shell.editbox.active_line = None;
-    app.transport.last_active_line = Some(row);
+    app.shell.editbox.invalidate_cache();
+    app.sync_transport_active_line_marker(Some(row));
     app.sync_audio_selection_from_active_line();
 }
 
@@ -943,8 +1037,10 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     app.shell.audio.video_marker_ms = Some(target_ms);
     if let Some(pb) = app.shell.playback.as_mut() {
         pb.seek_frame(target_frame);
+        app.stop_audio_only();
         app.shell.status_message = format!("Jumped to frame {target_frame}");
     } else {
+        app.stop_audio_only();
         "Jump To: no video loaded.".clone_into(&mut app.shell.status_message);
     }
     let matching_row = app.shell.doc.script().events().position(|ev| {
@@ -1433,7 +1529,7 @@ pub(crate) fn execute_select_overlaps(app: &mut EditorApp) {
     if let Some(&first) = sel.first() {
         app.shell.doc.set_selection(Some(first), &sel);
         app.shell.grid.model.set_selection(Some(first), &sel);
-        app.shell.editbox.active_line = None;
+        app.shell.editbox.invalidate_cache();
         let msg = format_auto_count(
             app,
             "status-auto-overlaps-found",

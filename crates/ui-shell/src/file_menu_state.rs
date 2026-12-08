@@ -5,6 +5,8 @@
 use crate::AppShell;
 use egui::{Rect, TextureHandle, TextureId, TextureOptions, Ui, Vec2};
 use recovery::{OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_dialog};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
     ("From video (VFR)", None),
@@ -100,6 +102,8 @@ impl MenuIconAtlasCache {
     }
 }
 
+type CachedRecentList = Option<(u64, Vec<RecentMenuEntry>)>;
+
 /// Shell-side state for the Aegisub 3.5.1 + owner File & Video menu reworks.
 #[allow(clippy::struct_excessive_bools)]
 pub struct FileMenuState {
@@ -127,6 +131,10 @@ pub struct FileMenuState {
     pub video_path_loaded: bool,
     /// Whether the editable second subtitle has unsaved changes (synced by `app-core`).
     pub second_sub_dirty: bool,
+    /// Optional filename/label of the dirty second subtitle shown in Unsaved Changes prompts (`#123-ui`).
+    pub second_sub_dirty_label: Option<String>,
+    /// Maximum Recent items retained per MRU list (synced from `settings.general.max_recent_files`, default 10, max 64).
+    pub max_recent_files: usize,
     /// Whether the non-ASS Save As loss notice is suppressed ("Do not show again").
     pub suppress_non_ass_save_notice: bool,
     /// Configured autosave directory for lazy `Open Autosaved Subtitles...` listing.
@@ -158,6 +166,12 @@ pub struct FileMenuState {
     pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
+    /// Per-menu-session cache of `Path::exists()` checks so open Recent submenus do not hit disk
+    /// synchronously every frame.
+    recent_exists_cache: RefCell<HashMap<PathBuf, bool>>,
+    /// Per-menu-session cache of formatted Recent entry vectors keyed by `(kind, list_len, limit)`
+    /// so steady open-menu frames allocate zero bytes (`#185`).
+    recent_entries_cache: RefCell<[CachedRecentList; 5]>,
 }
 
 impl Default for FileMenuState {
@@ -175,6 +189,8 @@ impl Default for FileMenuState {
             video_has_subtitles: false,
             video_path_loaded: false,
             second_sub_dirty: false,
+            second_sub_dirty_label: None,
+            max_recent_files: MAX_RECENT_FILES,
             suppress_non_ass_save_notice: false,
             autosave_dir: None,
             open_autosave: OpenAutosaveDialogState::default(),
@@ -191,53 +207,138 @@ impl Default for FileMenuState {
             non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
             menu_icon_atlas: MenuIconAtlasCache::default(),
+            recent_exists_cache: RefCell::new(HashMap::new()),
+            recent_entries_cache: RefCell::new([None, None, None, None, None]),
         }
     }
 }
 
-fn record_mru_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+fn mru_list_sig(list: &[PathBuf], limit: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (limit as u64);
+    for p in list.iter().take(limit) {
+        for &b in p.as_os_str().as_encoded_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn record_mru_path(list: &mut Vec<PathBuf>, path: PathBuf, limit: usize) {
+    let cap = limit.clamp(1, 64);
     list.retain(|p| p != &path);
     list.insert(0, path);
-    list.truncate(MAX_RECENT_FILES);
+    list.truncate(cap);
 }
 
 fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
     list.retain(|p| p.as_path() != path);
 }
 
-fn build_mru_entries(list: &[PathBuf]) -> Vec<RecentMenuEntry> {
-    let mut out = Vec::with_capacity(list.len().min(MAX_RECENT_FILES));
-    for (idx, path) in list.iter().take(MAX_RECENT_FILES).enumerate() {
+fn build_mru_entries_cached(
+    list: &[PathBuf],
+    cache: &RefCell<HashMap<PathBuf, bool>>,
+    limit: usize,
+) -> Vec<RecentMenuEntry> {
+    let cap = limit.clamp(1, 64);
+    let mut cache_ref = cache.borrow_mut();
+    let mut out = Vec::with_capacity(list.len().min(cap));
+    for (idx, path) in list.iter().take(cap).enumerate() {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
         let num = idx + 1;
+        let exists = *cache_ref
+            .entry(path.clone())
+            .or_insert_with(|| path.exists());
         out.push(RecentMenuEntry {
             label: format!("{num}. {name}"),
             path: path.clone(),
-            exists: path.exists(),
+            exists,
         });
     }
     out
 }
 
 impl FileMenuState {
+    #[inline]
+    fn effective_limit(&self) -> usize {
+        self.max_recent_files.clamp(1, 64)
+    }
+
+    /// Clears cached `Path::exists()` results when menus close or recent lists mutate so the next
+    /// menu open refreshes disk status without blocking every frame while open.
+    pub fn invalidate_recent_exists_cache(&self) {
+        let mut c = self.recent_exists_cache.borrow_mut();
+        if !c.is_empty() {
+            c.clear();
+        }
+        let mut entries = self.recent_entries_cache.borrow_mut();
+        for slot in entries.iter_mut() {
+            *slot = None;
+        }
+    }
+
+    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without allocating on steady frames.
+    pub(crate) fn with_recent_kind<R>(
+        &self,
+        slot_idx: usize,
+        f: impl FnOnce(&[RecentMenuEntry]) -> R,
+    ) -> R {
+        let list = match slot_idx {
+            0 => &self.recent_files,
+            1 => &self.recent_videos,
+            2 => &self.recent_timecodes,
+            3 => &self.recent_keyframes,
+            _ => &self.recent_audios,
+        };
+        self.with_cached_recent_entries(slot_idx, list, f)
+    }
+
+    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without allocating on steady frames.
+    pub(crate) fn with_cached_recent_entries<R>(
+        &self,
+        slot_idx: usize,
+        list: &[PathBuf],
+        f: impl FnOnce(&[RecentMenuEntry]) -> R,
+    ) -> R {
+        let limit = self.effective_limit();
+        let sig = mru_list_sig(list, limit);
+        let mut slots = self.recent_entries_cache.borrow_mut();
+        let slot = &mut slots[slot_idx.min(4)];
+        if !matches!(slot, Some((s, _)) if *s == sig) {
+            let built = build_mru_entries_cached(list, &self.recent_exists_cache, limit);
+            *slot = Some((sig, built));
+        }
+        let entries = slot.as_ref().map_or(&[][..], |(_, v)| v.as_slice());
+        f(entries)
+    }
+
     /// Records `path` as the most recently opened subtitle file (deduplicated, newest first,
-    /// capped at [`MAX_RECENT_FILES`] = 10).
+    /// capped at `self.max_recent_files`).
     pub fn record_recent(&mut self, path: PathBuf) {
-        record_mru_path(&mut self.recent_files, path);
+        self.invalidate_recent_exists_cache();
+        let limit = self.effective_limit();
+        record_mru_path(&mut self.recent_files, path, limit);
     }
 
     /// Removes `path` from the subtitle Recent list (e.g. when a missing file is clicked).
     pub fn remove_recent(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_files, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent subtitle submenu entries.
+    /// Builds up to `self.max_recent_files` Recent subtitle submenu entries.
     #[must_use]
     pub fn build_recent_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_files)
+        build_mru_entries_cached(
+            &self.recent_files,
+            &self.recent_exists_cache,
+            self.effective_limit(),
+        )
     }
 
     /// Records `path` in `Video -> Recent >` (ignoring synthetic `?dummy:` URIs).
@@ -245,66 +346,94 @@ impl FileMenuState {
         if path.to_string_lossy().starts_with("?dummy:") {
             return;
         }
-        record_mru_path(&mut self.recent_videos, path);
+        self.invalidate_recent_exists_cache();
+        let limit = self.effective_limit();
+        record_mru_path(&mut self.recent_videos, path, limit);
     }
 
     /// Removes `path` from `Video -> Recent >`.
     pub fn remove_recent_video(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_videos, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent video entries.
+    /// Builds up to `self.max_recent_files` Recent video entries.
     #[must_use]
     pub fn build_recent_video_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_videos)
+        build_mru_entries_cached(
+            &self.recent_videos,
+            &self.recent_exists_cache,
+            self.effective_limit(),
+        )
     }
 
     /// Records `path` in `Video -> Timecodes -> Recent >`.
     pub fn record_recent_timecodes(&mut self, path: PathBuf) {
-        record_mru_path(&mut self.recent_timecodes, path);
+        self.invalidate_recent_exists_cache();
+        let limit = self.effective_limit();
+        record_mru_path(&mut self.recent_timecodes, path, limit);
     }
 
     /// Removes `path` from `Video -> Timecodes -> Recent >`.
     pub fn remove_recent_timecodes(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_timecodes, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent timecode entries.
+    /// Builds up to `self.max_recent_files` Recent timecode entries.
     #[must_use]
     pub fn build_recent_timecodes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_timecodes)
+        build_mru_entries_cached(
+            &self.recent_timecodes,
+            &self.recent_exists_cache,
+            self.effective_limit(),
+        )
     }
 
     /// Records `path` in `Video -> Keyframes -> Recent >`.
     pub fn record_recent_keyframes(&mut self, path: PathBuf) {
-        record_mru_path(&mut self.recent_keyframes, path);
+        self.invalidate_recent_exists_cache();
+        let limit = self.effective_limit();
+        record_mru_path(&mut self.recent_keyframes, path, limit);
     }
 
     /// Removes `path` from `Video -> Keyframes -> Recent >`.
     pub fn remove_recent_keyframes(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_keyframes, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent keyframe entries.
+    /// Builds up to `self.max_recent_files` Recent keyframe entries.
     #[must_use]
     pub fn build_recent_keyframes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_keyframes)
+        build_mru_entries_cached(
+            &self.recent_keyframes,
+            &self.recent_exists_cache,
+            self.effective_limit(),
+        )
     }
 
     /// Records `path` in `Audio -> Recent >`.
     pub fn record_recent_audio(&mut self, path: PathBuf) {
-        record_mru_path(&mut self.recent_audios, path);
+        self.invalidate_recent_exists_cache();
+        let limit = self.effective_limit();
+        record_mru_path(&mut self.recent_audios, path, limit);
     }
 
     /// Removes `path` from `Audio -> Recent >`.
     pub fn remove_recent_audio(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_audios, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent audio entries.
+    /// Builds up to `self.max_recent_files` Recent audio entries.
     #[must_use]
     pub fn build_recent_audio_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_audios)
+        build_mru_entries_cached(
+            &self.recent_audios,
+            &self.recent_exists_cache,
+            self.effective_limit(),
+        )
     }
 
     /// Lazily ensures the unified File/Edit/Subtitle Cyber-HUD icon atlas is uploaded for the
@@ -506,11 +635,12 @@ impl AppShell {
                 true
             }
             "app/exit" => {
-                let must_prompt = any_dirty
-                    && (!self.settings.autosave.enabled
-                        || !self.settings.general.save_on_close
-                        || self.doc.path().is_none()
-                        || self.file_menu.second_sub_dirty);
+                let main_dirty = self.doc.is_dirty();
+                let sec_dirty = self.file_menu.second_sub_dirty;
+                let auto_saved_main = self.settings.autosave.enabled
+                    && self.settings.general.save_on_close
+                    && self.doc.path().is_some();
+                let must_prompt = (main_dirty && !auto_saved_main) || sec_dirty;
                 if must_prompt {
                     self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::Exit);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
@@ -527,14 +657,35 @@ impl AppShell {
         }
     }
 
-    /// Renders `ActiveDialog::UnsavedChangesPrompt` with the active document's path/name.
+    /// Renders `ActiveDialog::UnsavedChangesPrompt` with the dirty main and/or second subtitle name.
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
-        let file_label = self
+        let main_dirty = self.doc.is_dirty();
+        let sec_dirty = self.file_menu.second_sub_dirty;
+        let main_label = self
             .doc
             .path()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or(&self.script_name);
+        let sec_fallback = self
+            .catalog
+            .get("second-sub-untitled")
+            .unwrap_or("Second Subtitles");
+        let sec_label = self
+            .file_menu
+            .second_sub_dirty_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sec_fallback);
+        let combined;
+        let file_label = if !main_dirty && sec_dirty {
+            sec_label
+        } else if main_dirty && sec_dirty {
+            combined = format!("{main_label} & {sec_label}");
+            &combined
+        } else {
+            main_label
+        };
         let msg = self
             .catalog
             .get("dlg-unsaved-body")
@@ -545,8 +696,6 @@ impl AppShell {
         let save_lbl = self.catalog.get("btn-save").unwrap_or("Save");
         let dont_save_lbl = self.catalog.get("btn-dont-save").unwrap_or("Don't Save");
         let cancel_lbl = self.catalog.get("btn-cancel").unwrap_or("Cancel");
-        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let [save_c, dont_save_c, cancel_c] = ui_theme::dialog_footer_buttons(
             ui,
             [
@@ -555,12 +704,24 @@ impl AppShell {
                 (cancel_lbl, true, false),
             ],
         );
-        if save_c || enter {
+        if save_c {
             Some(DialogAction::UnsavedSave)
         } else if dont_save_c {
             Some(DialogAction::UnsavedDontSave)
-        } else if cancel_c || esc {
+        } else if cancel_c {
             Some(DialogAction::UnsavedCancel)
+        } else if ui.is_enabled() {
+            let allow_enter =
+                ui.ctx().memory(|m| m.focused().is_none()) || ui.ctx().egui_wants_keyboard_input();
+            if allow_enter
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                Some(DialogAction::UnsavedSave)
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                Some(DialogAction::UnsavedCancel)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -711,11 +872,20 @@ impl AppShell {
             |ui| match &modal {
                 FileModal::ErrorLoading { message, .. } => {
                     ui.label(message);
-                    let esc = ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    });
-                    if ui_theme::dialog_footer_buttons(ui, [(&ok_lbl, true, true)])[0] || esc {
+                    let ok_clicked =
+                        ui_theme::dialog_footer_buttons(ui, [(&ok_lbl, true, true)])[0];
+                    let key_close = ui.is_enabled() && {
+                        let allow_enter = ui.ctx().memory(|m| m.focused().is_none())
+                            || ui.ctx().egui_wants_keyboard_input();
+                        (allow_enter
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            }))
+                            || ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            })
+                    };
+                    if ok_clicked || key_close {
                         close_modal = true;
                     }
                 }
@@ -734,28 +904,33 @@ impl AppShell {
                         .min(count.saturating_sub(1));
                     let mut next = cur;
                     let mut moved_by_key = false;
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-                    {
-                        next = (cur + 1).min(count - 1);
-                        moved_by_key = true;
-                    } else if ui
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                    {
-                        next = cur.saturating_sub(1);
-                        moved_by_key = true;
-                    } else if ui
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
-                    {
-                        next = 0;
-                        moved_by_key = true;
-                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
-                    {
-                        next = count - 1;
-                        moved_by_key = true;
+                    if ui.is_enabled() {
+                        if ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        }) {
+                            next = (cur + 1).min(count - 1);
+                            moved_by_key = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                        {
+                            next = cur.saturating_sub(1);
+                            moved_by_key = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
+                        {
+                            next = 0;
+                            moved_by_key = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
+                        {
+                            next = count - 1;
+                            moved_by_key = true;
+                        }
                     }
                     self.file_menu.microdvd_fps_index = next;
 
                     let mut confirm = false;
+                    let mut list_row_focused = false;
                     ui_theme::sunken_list_frame(ui).show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("microdvd_fps_list")
@@ -774,6 +949,9 @@ impl AppShell {
                                     if just_opened && selected {
                                         resp.request_focus();
                                     }
+                                    if resp.has_focus() {
+                                        list_row_focused = true;
+                                    }
                                     if moved_by_key && selected {
                                         resp.scroll_to_me(Some(egui::Align::Center));
                                     }
@@ -787,15 +965,28 @@ impl AppShell {
                                 }
                             });
                     });
-                    let enter =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    let esc =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                     let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
                         ui,
                         [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
                     );
-                    if ok_clicked || confirm || enter {
+                    let mut cancel = false;
+                    if !ok_clicked && !cancel_clicked && ui.is_enabled() {
+                        let allow_enter = list_row_focused
+                            || ui.ctx().memory(|m| m.focused().is_none())
+                            || ui.ctx().egui_wants_keyboard_input();
+                        if allow_enter
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            })
+                        {
+                            confirm = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        {
+                            cancel = true;
+                        }
+                    }
+                    if ok_clicked || confirm {
                         let fps = AEGISUB_FPS_CHOICES
                             .get(self.file_menu.microdvd_fps_index)
                             .and_then(|c| c.1);
@@ -804,7 +995,7 @@ impl AppShell {
                         self.pending_commands
                             .push("file/microdvd_fps_confirmed".to_owned());
                         close_modal = true;
-                    } else if cancel_clicked || esc {
+                    } else if cancel_clicked || cancel {
                         close_modal = true;
                     }
                 }
@@ -826,15 +1017,27 @@ impl AppShell {
                         });
                     ui.add_space(4.0);
                     ui.checkbox(&mut self.file_menu.txt_include_blank_lines, &txt_blank_lbl);
-                    let enter =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    let esc =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                     let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
                         ui,
                         [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
                     );
-                    if ok_clicked || enter {
+                    let (mut key_confirm, mut key_cancel) = (false, false);
+                    if !ok_clicked && !cancel_clicked && ui.is_enabled() {
+                        let allow_enter = ui.ctx().memory(|m| m.focused().is_none())
+                            || ui.ctx().egui_wants_keyboard_input();
+                        if allow_enter
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            })
+                        {
+                            key_confirm = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        {
+                            key_cancel = true;
+                        }
+                    }
+                    if ok_clicked || key_confirm {
                         self.file_menu.confirmed_txt_import = Some((
                             path.clone(),
                             encoding.clone(),
@@ -845,7 +1048,7 @@ impl AppShell {
                         self.pending_commands
                             .push("file/txt_import_confirmed".to_owned());
                         close_modal = true;
-                    } else if cancel_clicked || esc {
+                    } else if cancel_clicked || key_cancel {
                         close_modal = true;
                     }
                 }
@@ -861,15 +1064,27 @@ impl AppShell {
                         &mut self.file_menu.non_ass_dont_show_again,
                         &non_ass_dont_show,
                     );
-                    let enter =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    let esc =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                     let [save_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
                         ui,
                         [(&save_lbl, true, true), (&cancel_lbl, true, false)],
                     );
-                    if save_clicked || enter {
+                    let (mut key_save, mut key_cancel) = (false, false);
+                    if !save_clicked && !cancel_clicked && ui.is_enabled() {
+                        let allow_enter = ui.ctx().memory(|m| m.focused().is_none())
+                            || ui.ctx().egui_wants_keyboard_input();
+                        if allow_enter
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            })
+                        {
+                            key_save = true;
+                        } else if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        {
+                            key_cancel = true;
+                        }
+                    }
+                    if save_clicked || key_save {
                         if self.file_menu.non_ass_dont_show_again {
                             self.file_menu.suppress_non_ass_save_notice = true;
                         }
@@ -878,14 +1093,14 @@ impl AppShell {
                         self.pending_commands
                             .push("file/non_ass_save_confirmed".to_owned());
                         close_modal = true;
-                    } else if cancel_clicked || esc {
+                    } else if cancel_clicked || key_cancel {
                         close_modal = true;
                     }
                 }
             },
         );
 
-        if closed_x || close_modal {
+        if (closed_x || close_modal) && !self.external_modal_open {
             self.file_menu.modal = None;
         }
     }

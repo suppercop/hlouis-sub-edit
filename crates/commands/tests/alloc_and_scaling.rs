@@ -49,6 +49,7 @@ fn hot_path_hotkey_lookup_and_get_zero_alloc() {
         );
         assert_eq!(reg.lookup(HotkeyContext::Video, space), Some("video/play"));
         assert!(reg.get("time/snap/scene").is_some());
+        let _ = std::hint::black_box(reg.custom_bindings_hash());
     }
     COUNTING.with(|c| c.set(false));
     let after = allocs();

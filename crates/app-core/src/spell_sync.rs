@@ -8,8 +8,8 @@
 
 use crate::EditorApp;
 use spellcheck::{MisspelledSpan, SpanKind, SpellLanguage, ToneStyle, to_nfc};
-use std::ops::Range;
 use std::time::{Duration, Instant};
+use syntax_highlight::TagDisplayMode;
 use ui_editbox::{SpellContextAction, SpellErrorInfo};
 use ui_grid::SpellSpan;
 
@@ -50,6 +50,16 @@ impl SpellStamp {
             Self::Wall(start) => start.elapsed() >= dur,
         }
     }
+
+    fn remaining_wait(self, clock_ns: u64, ns: u64, dur: Duration) -> Duration {
+        match self {
+            Self::NextFrame => Duration::ZERO,
+            Self::ClockNs(start) => {
+                Duration::from_nanos(ns.saturating_sub(clock_ns.saturating_sub(start)))
+            }
+            Self::Wall(start) => dur.saturating_sub(start.elapsed()),
+        }
+    }
 }
 
 /// Language + tone style resolved from settings / `[Script Info]`, cached without per-keystroke
@@ -72,12 +82,15 @@ pub(crate) struct SpellSync {
     active_last_idx: Option<usize>,
     active_dirty_since: Option<SpellStamp>,
     active_grid_pending: bool,
-    grid_key: Option<(Range<usize>, u64)>,
-    grid_pending_vis: Option<(Range<usize>, SpellStamp)>,
+    grid_key: Option<(u64, u64)>,
+    grid_pending_vis: Option<(u64, Vec<usize>, SpellStamp)>,
+    grid_vis_scratch: Vec<usize>,
     cfg: Option<ResolvedCfg>,
     updated: Vec<usize>,
     dirty: Vec<usize>,
     span_buf: Vec<SpellSpan>,
+    text_scratch: String,
+    pub(crate) wakeup_registered: bool,
 }
 
 impl SpellSync {
@@ -90,6 +103,39 @@ impl SpellSync {
         self.grid_pending_vis = None;
         self.cfg = None;
     }
+
+    /// Returns the shortest remaining debounce wait so the UI schedules a single wakeup repaint
+    /// without busy-looping (`#74`).
+    pub(crate) fn next_debounce_wait(&self, now_ns: u64) -> Option<Duration> {
+        let a = self
+            .active_dirty_since
+            .map(|s| s.remaining_wait(now_ns, ACTIVE_TYPING_DEBOUNCE_NS, ACTIVE_TYPING_DEBOUNCE))
+            .filter(|d| !d.is_zero());
+        let g = self
+            .grid_pending_vis
+            .as_ref()
+            .map(|(_, _, s)| {
+                s.remaining_wait(now_ns, GRID_SCROLL_DEBOUNCE_NS, GRID_SCROLL_DEBOUNCE)
+            })
+            .filter(|d| !d.is_zero());
+        match (a, g) {
+            (Some(da), Some(dg)) => Some(da.min(dg)),
+            (Some(d), None) | (None, Some(d)) => Some(d),
+            (None, None) => None,
+        }
+    }
+}
+
+#[inline]
+fn hash_visible_rows(rows: &[usize]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    h ^= rows.len() as u64;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &r in rows {
+        h ^= r as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 pub(crate) fn to_info(s: &MisspelledSpan) -> SpellErrorInfo {
@@ -169,11 +215,6 @@ fn has_karaoke_override_tag(text: &str) -> bool {
     false
 }
 
-#[inline]
-fn is_spell_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '\'' || ch == '-'
-}
-
 impl EditorApp {
     /// Resolves the active spell-check language (Script Info `Spellcheck Language` overrides
     /// `settings.spellcheck.language`).
@@ -196,7 +237,7 @@ impl EditorApp {
     }
 
     fn should_skip_row_spellcheck(&self, row: usize, raw: &str) -> bool {
-        if has_karaoke_override_tag(raw) {
+        if raw.trim().is_empty() || has_karaoke_override_tag(raw) {
             return true;
         }
         if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(row) {
@@ -288,89 +329,126 @@ impl EditorApp {
         self.spell_sync.reset_keys();
     }
 
-    /// Maps raw-ASS misspelled word spans onto the grid's stripped `display_text` on word
-    /// boundaries so edit box and grid always share the exact same single source of truth (never
-    /// checking override tags, drawings, or escape sequences, and never highlighting a substring
-    /// inside a longer valid word).
-    fn map_spans_to_display(display: &str, spans: &[MisspelledSpan], out: &mut Vec<SpellSpan>) {
+    /// Maps raw-ASS misspelled word spans onto the grid's `display` string using byte offsets
+    /// from [`MisspelledSpan`]:
+    /// - In [`TagDisplayMode::Show`], `display` matches `raw` verbatim (possibly truncated), so
+    ///   `s.start..s.end` maps directly without scanning into override `{...}` blocks.
+    /// - In [`TagDisplayMode::Simplify`] / [`TagDisplayMode::Hide`], walks `raw` skipping closed
+    ///   `{...}` override blocks and recognizing `\N`/`\n`/`\h` escapes so each span aligns cleanly
+    ///   even across repeated words inside tags or linebreaks.
+    fn map_spans_to_display(
+        raw: &str,
+        display: &str,
+        mode: TagDisplayMode,
+        spans: &[MisspelledSpan],
+        out: &mut Vec<SpellSpan>,
+    ) {
         out.clear();
         if spans.is_empty() || display.is_empty() {
             return;
         }
-        let mut cursor = 0usize;
-        for s in spans {
-            if s.word.is_empty() {
-                continue;
-            }
-            let mut search = cursor;
-            while search < display.len() {
-                let Some(rel) = display[search..].find(&s.word) else {
-                    break;
-                };
-                let start = search + rel;
-                let end = start + s.word.len();
-                let before_ok = display[..start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !is_spell_word_char(c));
-                let after_ok = display[end..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !is_spell_word_char(c));
-                if before_ok && after_ok {
+        if mode == TagDisplayMode::Show {
+            for s in spans {
+                if s.word.is_empty() || s.start >= s.end {
+                    continue;
+                }
+                if s.end <= display.len()
+                    && display.is_char_boundary(s.start)
+                    && display.is_char_boundary(s.end)
+                    && display.get(s.start..s.end) == Some(s.word.as_str())
+                {
                     out.push(SpellSpan {
-                        range: start..end,
+                        range: s.start..s.end,
                         soft: s.kind == SpanKind::ToneStyle,
                     });
-                    cursor = end;
-                    break;
                 }
-                let step = display[start..].chars().next().map_or(1, char::len_utf8);
-                search = start + step;
+            }
+            return;
+        }
+
+        let bytes = raw.as_bytes();
+        let len = bytes.len();
+        let mut raw_pos = 0usize;
+        let mut stripped_tags = 0usize;
+        for s in spans {
+            if s.word.is_empty() || s.start >= s.end || s.end > len {
+                continue;
+            }
+            while raw_pos < s.start && raw_pos < len {
+                if bytes[raw_pos] == b'{'
+                    && let Some(rel_close) = bytes[raw_pos + 1..].iter().position(|&c| c == b'}')
+                    && raw_pos + rel_close + 2 <= s.start
+                {
+                    let block_len = rel_close + 2;
+                    stripped_tags += block_len;
+                    raw_pos += block_len;
+                    continue;
+                }
+                if bytes[raw_pos] == b'\\'
+                    && raw_pos + 1 < s.start
+                    && matches!(bytes[raw_pos + 1], b'N' | b'n' | b'h')
+                {
+                    raw_pos += 2;
+                    continue;
+                }
+                raw_pos += 1;
+            }
+            let cand_start = s.start.saturating_sub(stripped_tags);
+            let cand_end = cand_start + s.word.len();
+            if cand_end <= display.len()
+                && display.is_char_boundary(cand_start)
+                && display.is_char_boundary(cand_end)
+                && display.get(cand_start..cand_end) == Some(s.word.as_str())
+            {
+                out.push(SpellSpan {
+                    range: cand_start..cand_end,
+                    soft: s.kind == SpanKind::ToneStyle,
+                });
             }
         }
     }
 
     /// Requests / applies the spans of one grid row (keeps the previous spans while pending).
     fn refresh_grid_row(&mut self, row: usize, lang: &SpellLanguage) {
-        let Some(raw) = self.shell.doc.effective_event_text(row) else {
+        let Some(raw_ref) = self.shell.doc.effective_event_text(row) else {
             return;
         };
-        if self.should_skip_row_spellcheck(row, raw) {
+        if self.should_skip_row_spellcheck(row, raw_ref) {
             self.shell.grid.spell.set_row(row, &[]);
             return;
         }
-        let Some(spans) = self
+        let mut raw = std::mem::take(&mut self.spell_sync.text_scratch);
+        raw.clear();
+        raw.push_str(raw_ref);
+        if let Some(spans) = self
             .spellcheck
-            .get_or_queue_ready(GRID_KEY_BASE + row, raw, lang, 0)
-        else {
-            return;
-        };
-        let Some(disp) = self.shell.grid.row_display_text(row) else {
-            return;
-        };
-        let buf = &mut self.spell_sync.span_buf;
-        Self::map_spans_to_display(disp, spans, buf);
-        self.shell.grid.spell.set_row(row, buf);
+            .get_or_queue_ready(GRID_KEY_BASE + row, &raw, lang, 0)
+            && let Some(disp) = self.shell.grid.row_display_text(row)
+        {
+            let mode = self.shell.grid.display_cfg.mode;
+            let buf = &mut self.spell_sync.span_buf;
+            Self::map_spans_to_display(&raw, disp, mode, spans, buf);
+            self.shell.grid.spell.set_row(row, buf);
+        }
+        self.spell_sync.text_scratch = raw;
     }
 
-    fn active_spell_target(&self, active_idx: usize) -> (bool, usize, usize, Option<String>) {
+    fn active_spell_target(&self, active_idx: usize) -> (bool, usize, usize, Option<&str>) {
         let edit_second = crate::second_sub_bridge::edit_target_is_second(self);
         if edit_second && let Some(ref sec) = self.second_sub {
             let s_idx = sec.doc.active_line().unwrap_or(0);
-            let raw = sec.doc.effective_event_text(s_idx).map(str::to_owned);
+            let raw = sec.doc.effective_event_text(s_idx);
             (true, s_idx, SECOND_KEY_BASE + s_idx, raw)
         } else {
-            let raw = self
-                .shell
-                .doc
-                .effective_event_text(active_idx)
-                .map(str::to_owned);
+            let raw = self.shell.doc.effective_event_text(active_idx);
             (false, active_idx, active_idx, raw)
         }
     }
 
     fn should_skip_spell_for_target(&self, edit_second: bool, idx: usize, raw: &str) -> bool {
+        if raw.trim().is_empty() {
+            return true;
+        }
         if !edit_second {
             return self.should_skip_row_spellcheck(idx, raw);
         }
@@ -387,6 +465,21 @@ impl EditorApp {
                         )
                     })
             })
+    }
+
+    fn clear_active_spell_underlines(
+        &mut self,
+        edit_second: bool,
+        target_idx: usize,
+        key_hash: Option<u64>,
+    ) {
+        if !self.shell.editbox.spell_errors.is_empty() {
+            self.shell.editbox.spell_errors.clear();
+        }
+        self.shell.editbox.spell_errors_key = key_hash.map(|h| (target_idx, h));
+        if !edit_second && key_hash.is_some() {
+            self.shell.grid.spell.set_row(target_idx, &[]);
+        }
     }
 
     fn sync_active_line_spell(&mut self, active_idx: usize, active_arrived: bool, now_ns: u64) {
@@ -408,15 +501,26 @@ impl EditorApp {
 
         // Defer spellcheck work on rapid typing AND on immediate line-switch frame 0 so
         // selection clicks/arrows pay 0 us for spellcheck (stale underlines are cleared at once
-        // and the background check runs on the next frame).
+        // and the background check runs on the next frame). Empty / skipped lines settle
+        // immediately without arming a repaint timer or waking the background worker.
         if !active_arrived && key_changed {
+            let skipped = match self.active_spell_target(active_idx).3 {
+                None => Some(None),
+                Some(raw) if self.should_skip_spell_for_target(edit_second, target_idx, raw) => {
+                    Some(Some(ui_editbox::spell_text_hash(raw)))
+                }
+                Some(_) => None,
+            };
             self.spell_sync.active_key = Some(key);
             self.spell_sync.active_last_idx = Some(spell_key);
-            self.spell_sync.active_grid_pending = !edit_second;
-            if !self.shell.editbox.spell_errors.is_empty() {
-                self.shell.editbox.spell_errors.clear();
+            if let Some(key_hash) = skipped {
+                self.spell_sync.active_grid_pending = false;
+                self.spell_sync.active_dirty_since = None;
+                self.clear_active_spell_underlines(edit_second, target_idx, key_hash);
+                return;
             }
-            self.shell.editbox.spell_errors_key = None;
+            self.spell_sync.active_grid_pending = !edit_second;
+            self.clear_active_spell_underlines(edit_second, target_idx, None);
             self.spell_sync.active_dirty_since = Some(if switched_line {
                 SpellStamp::NextFrame
             } else {
@@ -440,22 +544,21 @@ impl EditorApp {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        let (_, _, _, target_raw) = self.active_spell_target(active_idx);
-        let Some(raw_text) = target_raw else {
-            self.shell.editbox.spell_errors.clear();
-            self.shell.editbox.spell_errors_key = None;
+        let mut raw_text = std::mem::take(&mut self.spell_sync.text_scratch);
+        raw_text.clear();
+        if let Some(raw_ref) = self.active_spell_target(active_idx).3 {
+            raw_text.push_str(raw_ref);
+        } else {
+            self.clear_active_spell_underlines(edit_second, target_idx, None);
+            self.spell_sync.text_scratch = raw_text;
             self.spell_sync.cfg = Some(cfg);
             self.spell_sync.active_key = Some(key);
             self.spell_sync.active_last_idx = Some(spell_key);
             return;
-        };
+        }
         let text_hash = ui_editbox::spell_text_hash(&raw_text);
         if self.should_skip_spell_for_target(edit_second, target_idx, &raw_text) {
-            self.shell.editbox.spell_errors.clear();
-            self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
-            if !edit_second {
-                self.shell.grid.spell.set_row(target_idx, &[]);
-            }
+            self.clear_active_spell_underlines(edit_second, target_idx, Some(text_hash));
         } else {
             let spans = self
                 .spellcheck
@@ -466,11 +569,13 @@ impl EditorApp {
             self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
             // Mirror the exact same checked spans into the active grid row so edit box & grid never disagree.
             if !edit_second && let Some(disp) = self.shell.grid.row_display_text(target_idx) {
+                let mode = self.shell.grid.display_cfg.mode;
                 let buf = &mut self.spell_sync.span_buf;
-                Self::map_spans_to_display(disp, spans, buf);
+                Self::map_spans_to_display(&raw_text, disp, mode, spans, buf);
                 self.shell.grid.spell.set_row(target_idx, buf);
             }
         }
+        self.spell_sync.text_scratch = raw_text;
         self.spell_sync.cfg = Some(cfg);
         self.spell_sync.active_key = Some(key);
         self.spell_sync.active_last_idx = Some(spell_key);
@@ -484,14 +589,25 @@ impl EditorApp {
         self.spell_sync.cfg = Some(cfg);
     }
 
+    fn collect_visible_rows_into(&self, out: &mut Vec<usize>) {
+        out.clear();
+        if !self.shell.grid.spell.visible_rows.is_empty() {
+            out.extend_from_slice(&self.shell.grid.spell.visible_rows);
+        } else if !self.shell.grid.spell.last_visible_range.is_empty() {
+            out.extend(self.shell.grid.spell.last_visible_range.clone());
+        }
+    }
+
     fn sync_grid_spell_with(&mut self, lang: &SpellLanguage, active_idx: usize, now_ns: u64) {
-        let vis = self.shell.grid.spell.last_visible_range.clone();
+        let mut vis = std::mem::take(&mut self.spell_sync.grid_vis_scratch);
+        self.collect_visible_rows_into(&mut vis);
         let all_dirty = self.shell.grid.spell.take_all_dirty();
         let mut dirty = std::mem::take(&mut self.spell_sync.dirty);
         dirty.clear();
         self.shell.grid.spell.take_dirty_rows(&mut dirty);
         if vis.is_empty() {
             self.spell_sync.dirty = dirty;
+            self.spell_sync.grid_vis_scratch = vis;
             return;
         }
         let defer_active = self.spell_sync.active_dirty_since.is_some();
@@ -501,11 +617,12 @@ impl EditorApp {
                 self.refresh_grid_row(active_idx, lang);
             }
         }
-        let grid_key = (vis.clone(), self.spellcheck.dict_rev());
-        let viewport_changed = self.spell_sync.grid_key.as_ref() != Some(&grid_key);
+        let vis_hash = hash_visible_rows(&vis);
+        let grid_key = (vis_hash, self.spellcheck.dict_rev());
+        let viewport_changed = self.spell_sync.grid_key != Some(grid_key);
         if all_dirty || (viewport_changed && self.spell_sync.grid_key.is_none()) {
             self.spell_sync.grid_pending_vis = None;
-            for row in vis.clone() {
+            for &row in &vis {
                 if defer_active && row == active_idx {
                     continue;
                 }
@@ -515,17 +632,20 @@ impl EditorApp {
         } else if viewport_changed {
             // Debounce scroll viewport changes so rapid scrolling / jumps do not flood the worker.
             let ready = match &self.spell_sync.grid_pending_vis {
-                Some((pending_vis, since)) if *pending_vis == vis => {
+                Some((pending_hash, pending_rows, since))
+                    if *pending_hash == vis_hash && *pending_rows == vis =>
+                {
                     since.elapsed_at_least(now_ns, GRID_SCROLL_DEBOUNCE_NS, GRID_SCROLL_DEBOUNCE)
                 }
                 _ => {
-                    self.spell_sync.grid_pending_vis = Some((vis.clone(), SpellStamp::now(now_ns)));
+                    self.spell_sync.grid_pending_vis =
+                        Some((vis_hash, vis.clone(), SpellStamp::now(now_ns)));
                     false
                 }
             };
             if ready {
                 self.spell_sync.grid_pending_vis = None;
-                for row in vis.clone() {
+                for &row in &vis {
                     if defer_active && row == active_idx {
                         continue;
                     }
@@ -550,6 +670,7 @@ impl EditorApp {
             self.spell_sync.updated = updated;
         }
         self.spell_sync.dirty = dirty;
+        self.spell_sync.grid_vis_scratch = vis;
     }
 
     /// Per-frame spell-check synchronisation (toggle, context-menu actions, results, requests).
@@ -573,8 +694,8 @@ impl EditorApp {
         let mut updated = std::mem::take(&mut self.spell_sync.updated);
         updated.clear();
         let arrived = self.spellcheck.poll_results_collect(&mut updated);
-        let active_arrived = arrived
-            && (updated.contains(&active_idx) || updated.contains(&(SECOND_KEY_BASE + active_idx)));
+        let (_, _, active_spell_key, _) = self.active_spell_target(active_idx);
+        let active_arrived = arrived && updated.contains(&active_spell_key);
         self.spell_sync.updated = updated;
         self.sync_active_line_spell(active_idx, active_arrived, now_ns);
         self.sync_grid_spell(active_idx, now_ns);
@@ -595,36 +716,41 @@ impl EditorApp {
             return;
         };
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
-        if let Some(raw_text) = self
-            .shell
-            .doc
-            .effective_event_text(active_idx)
-            .map(str::to_owned)
-        {
+        let (edit_second, target_idx, spell_key, raw_opt) = self.active_spell_target(active_idx);
+        let raw_owned = raw_opt.map(str::to_owned);
+        let target_commit_id = if edit_second && let Some(ref sec) = self.second_sub {
+            sec.doc.commit_id()
+        } else {
+            self.shell.doc.commit_id()
+        };
+        if let Some(raw_text) = raw_owned {
             let text_hash = ui_editbox::spell_text_hash(&raw_text);
-            if self.should_skip_row_spellcheck(active_idx, &raw_text) {
+            if self.should_skip_spell_for_target(edit_second, target_idx, &raw_text) {
                 self.shell.editbox.spell_errors.clear();
-                self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
-                self.shell.grid.spell.set_row(active_idx, &[]);
+                self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
+                if !edit_second {
+                    self.shell.grid.spell.set_row(target_idx, &[]);
+                }
             } else {
                 let spans = self
                     .spellcheck
-                    .check_sync_cached(active_idx, &raw_text, &lang, 5);
+                    .check_sync_cached(spell_key, &raw_text, &lang, 5);
                 self.shell.editbox.spell_errors = spans.iter().map(to_info).collect();
-                self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+                self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
             }
         } else {
             self.shell.editbox.spell_errors.clear();
             self.shell.editbox.spell_errors_key = None;
         }
 
-        let vis = self.shell.grid.spell.last_visible_range.clone();
-        let range = if vis.is_empty() {
-            0..self.shell.grid.model.row_count().min(32)
-        } else {
-            vis
-        };
-        for row in range.clone() {
+        let mut vis = std::mem::take(&mut self.spell_sync.grid_vis_scratch);
+        self.collect_visible_rows_into(&mut vis);
+        if vis.is_empty() {
+            vis.extend(0..self.shell.grid.model.row_count().min(32));
+        }
+        let vis_hash = hash_visible_rows(&vis);
+        let mode = self.shell.grid.display_cfg.mode;
+        for &row in &vis {
             let Some(raw) = self.shell.doc.effective_event_text(row).map(str::to_owned) else {
                 continue;
             };
@@ -639,18 +765,173 @@ impl EditorApp {
                 .spellcheck
                 .check_sync_cached(GRID_KEY_BASE + row, &raw, &lang, 0);
             let buf = &mut self.spell_sync.span_buf;
-            Self::map_spans_to_display(&disp, row_spans, buf);
+            Self::map_spans_to_display(&raw, &disp, mode, row_spans, buf);
             self.shell.grid.spell.set_row(row, buf);
         }
-        self.spell_sync.active_key = Some((
-            active_idx,
-            self.shell.doc.commit_id(),
-            self.spellcheck.dict_rev(),
-        ));
-        self.spell_sync.active_last_idx = Some(active_idx);
+        self.spell_sync.grid_vis_scratch = vis;
+        self.spell_sync.active_key =
+            Some((spell_key, target_commit_id, self.spellcheck.dict_rev()));
+        self.spell_sync.active_last_idx = Some(spell_key);
         self.spell_sync.active_dirty_since = None;
         self.spell_sync.active_grid_pending = false;
         self.spell_sync.grid_pending_vis = None;
-        self.spell_sync.grid_key = Some((range, self.spellcheck.dict_rev()));
+        self.spell_sync.grid_key = Some((vis_hash, self.spellcheck.dict_rev()));
+    }
+}
+
+#[cfg(test)]
+mod w14_6b_spell_tests {
+    use super::*;
+    use ass_core::{ScriptFile, parse_ass};
+    use std::path::PathBuf;
+
+    #[test]
+    fn w14_mode_b_spell_sync_tracks_second_sub_active_line_key_and_debounce_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sec_path = dir.path().join("sec.ass");
+        let main_raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Main zero\n";
+        let sec_raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Sec zero\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Sec one\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Sec two wrdd\n";
+        std::fs::write(&sec_path, sec_raw).expect("write sec");
+        let mut app = EditorApp::new_without_demo_media(parse_ass(main_raw).value);
+        app.open_second_subtitle(&sec_path).expect("open sec");
+        app.shell.second_sub_ui.editable = true;
+        if let Some(ref mut sec) = app.second_sub {
+            sec.set_mode(second_sub::SecondSubMode::Editable);
+            sec.set_edit_target(second_sub::EditTarget::Second);
+            sec.doc.set_selection(Some(2), &[2]);
+        }
+
+        let (edit_second, target_idx, spell_key, raw) = app.active_spell_target(0);
+        assert!(edit_second);
+        assert_eq!(target_idx, 2);
+        assert_eq!(spell_key, SECOND_KEY_BASE + 2);
+        assert_eq!(raw, Some("Sec two wrdd"));
+
+        // #74: next_debounce_wait returns Some(dur) while pending and None once elapsed.
+        app.spell_sync.active_dirty_since = Some(SpellStamp::now(1_000_000));
+        let wait = app.spell_sync.next_debounce_wait(1_000_000 + 10_000_000);
+        assert!(wait.is_some());
+        assert!(
+            app.spell_sync
+                .next_debounce_wait(1_000_000 + ACTIVE_TYPING_DEBOUNCE_NS + 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn w14_map_spans_to_display_show_vs_simplify_and_hide_plus_visible_rows() {
+        let raw = "{\\pos(10,20)}word wrap wrdd\\Nnext";
+        let pos = raw.find("wrdd").expect("wrdd offset");
+        let spans = vec![MisspelledSpan {
+            start: pos,
+            end: pos + 4,
+            word: "wrdd".to_owned(),
+            suggestions: Vec::new(),
+            kind: spellcheck::SpanKind::Spelling,
+        }];
+        let mut out = Vec::new();
+        EditorApp::map_spans_to_display(raw, raw, TagDisplayMode::Show, &spans, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(&raw[out[0].range.start..out[0].range.end], "wrdd");
+
+        let mut disp_simplify = String::new();
+        let mut simplify_markers = Vec::new();
+        ui_grid::format_grid_row_text(
+            raw,
+            &syntax_highlight::GridDisplayConfig {
+                mode: TagDisplayMode::Simplify,
+                ..syntax_highlight::GridDisplayConfig::default()
+            },
+            ui_grid::HiddenTagMarker::AegisubCircle,
+            false,
+            &mut disp_simplify,
+            &mut simplify_markers,
+        );
+        assert_eq!(simplify_markers, vec![0]);
+        let mut disp_hide = String::new();
+        let mut hide_markers = Vec::new();
+        ui_grid::format_grid_row_text(
+            raw,
+            &syntax_highlight::GridDisplayConfig {
+                mode: TagDisplayMode::Hide,
+                ..syntax_highlight::GridDisplayConfig::default()
+            },
+            ui_grid::HiddenTagMarker::None,
+            false,
+            &mut disp_hide,
+            &mut hide_markers,
+        );
+        EditorApp::map_spans_to_display(
+            raw,
+            &disp_simplify,
+            TagDisplayMode::Simplify,
+            &spans,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(&disp_simplify[out[0].range.start..out[0].range.end], "wrdd");
+        EditorApp::map_spans_to_display(raw, &disp_hide, TagDisplayMode::Hide, &spans, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(&disp_hide[out[0].range.start..out[0].range.end], "wrdd");
+
+        // #129: collect_visible_rows_into reads last_visible_range directly.
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.shell.grid.spell.visible_rows.clear();
+        app.shell.grid.spell.last_visible_range = 10..15;
+        let mut vis = Vec::new();
+        app.collect_visible_rows_into(&mut vis);
+        assert_eq!(vis, vec![10, 11, 12, 13, 14]);
+        let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn w14_empty_and_whitespace_lines_skip_spell_queue_and_debounce() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 0-event script (ScriptFile::new_default) also skips without arming debounce.
+        let mut empty_app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        empty_app.sync_spellcheck(0, 0);
+        assert!(empty_app.spell_sync.active_dirty_since.is_none());
+        assert!(empty_app.spell_sync.next_debounce_wait(0).is_none());
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        app.spellcheck = spellcheck::AsyncSpellChecker::new_with_wakeup(
+            spellcheck::SpellChecker::empty(),
+            Arc::new(move || {
+                woke_cb.store(true, Ordering::Release);
+            }),
+        );
+
+        // Blank default line with ZeroClock (now_ns == 0) must not arm a repaint timer or queue work.
+        app.shell.grid.spell.visible_rows = vec![0];
+        app.sync_spellcheck(0, 0);
+        assert!(app.spell_sync.active_dirty_since.is_none());
+        assert!(app.spell_sync.next_debounce_wait(0).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!app.spellcheck.poll_results());
+        assert!(!woke.load(Ordering::Acquire));
+
+        // Whitespace-only edit also skips spellcheck queueing and timers.
+        app.shell
+            .doc
+            .commit(
+                "whitespace line",
+                ass_core::EditCommand::ModifyEventText {
+                    index: 0,
+                    before: String::new(),
+                    after: "   \t  ".to_owned(),
+                },
+                document::CommitType::TEXT,
+            )
+            .expect("commit");
+        app.sync_spellcheck(0, 0);
+        assert!(app.spell_sync.active_dirty_since.is_none());
+        assert!(app.spell_sync.next_debounce_wait(0).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!app.spellcheck.poll_results());
+        assert!(!woke.load(Ordering::Acquire));
     }
 }

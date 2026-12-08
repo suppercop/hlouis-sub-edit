@@ -24,7 +24,6 @@ commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
-frame-cache = { path = "../frame-cache" }
 frame-check = { path = "../frame-check" }
 frame-tools = { path = "../frame-tools" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"], optional = true }
@@ -45,6 +44,7 @@ perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 png = "0.18"
 project = { path = "../project" }
+recovery = { path = "../recovery" }
 scene-detect = { path = "../scene-detect" }
 script-props = { path = "../script-props" }
 second-sub = { path = "../second-sub" }
@@ -54,6 +54,7 @@ spellcheck = { path = "../spellcheck" }
 style-editor = { path = "../style-editor" }
 styles-catalog = { path = "../styles-catalog" }
 subtitle-formats = { path = "../subtitle-formats" }
+syntax-highlight = { path = "../syntax-highlight" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
 thiserror = { workspace = true }

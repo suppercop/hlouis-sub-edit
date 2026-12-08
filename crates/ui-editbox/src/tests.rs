@@ -1460,6 +1460,74 @@ fn build_highlighted_layout_job_with_spell_parity_and_utf8_edge_cases() {
 }
 
 #[test]
+fn build_highlighted_layout_job_with_spell_fast_path_and_merging_parity() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let font = FontId::monospace(14.0);
+    let tok = |start, end, kind| TokenSpan {
+        start,
+        end,
+        kind,
+        drawing_after: false,
+    };
+    let err = |start, end, soft| SpellErrorInfo {
+        start,
+        end,
+        word: String::new(),
+        suggestions: Vec::new(),
+        soft,
+    };
+
+    // Single error inside plain span (leading + soft error + trailing), exact-span error,
+    // adjacent plain spans with no spell error, and error followed by invalid entry.
+    let text = r"{\b1}Typeset hello wrld  end";
+    let spans = vec![
+        tok(0, 1, TokenKind::OverrideBrace),
+        tok(1, 3, TokenKind::TagName),
+        tok(3, 4, TokenKind::TagValue),
+        tok(4, 5, TokenKind::OverrideBrace),
+        tok(5, 13, TokenKind::PlainText), // "Typeset " -> err(5..12)
+        tok(13, 24, TokenKind::PlainText), // "hello wrld " -> err(19..23) inside span
+        tok(24, 25, TokenKind::PlainText), // " " -> merged with next PlainText
+        tok(25, 28, TokenKind::PlainText), // "end" -> valid err then invalid zero-len err
+    ];
+    let errs = vec![
+        err(5, 12, false),
+        err(19, 23, true),
+        err(25, 28, false),
+        err(29, 29, false), // invalid empty out-of-bounds following err(25..28)
+    ];
+
+    let job = build_highlighted_layout_job_with_spell(text, &spans, &errs, &pal, &font, 640.0);
+    assert_eq!(job.text, text);
+
+    let ranges: Vec<(usize, usize, bool)> = job
+        .sections
+        .iter()
+        .map(|s| {
+            (
+                s.byte_range.start.0,
+                s.byte_range.end.0,
+                s.format.underline != Stroke::NONE,
+            )
+        })
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (0, 1, false),   // {
+            (1, 3, false),   // \b
+            (3, 4, false),   // 1
+            (4, 5, false),   // }
+            (5, 12, true),   // Typeset (hard underline)
+            (12, 19, false), // " hello " merged across spans 13..24!
+            (19, 23, true),  // wrld (soft underline)
+            (23, 25, false), // "  " merged across 23..24 + 24..25!
+            (25, 28, true),  // end (hard underline)
+        ]
+    );
+}
+
+#[test]
 fn sync_active_line_tracks_doc_identity_at_matching_index_and_revision() {
     let mut s1 = ScriptFile::new_default();
     s1.ensure_events_section_mut()

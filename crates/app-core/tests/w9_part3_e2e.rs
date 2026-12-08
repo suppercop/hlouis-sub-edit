@@ -113,6 +113,12 @@ fn w9_p3_blank_noise_2h30m_audio_and_save_clip_wav_work_in_sub_50ms() {
     }));
     app.execute_command("audio/save/clip")
         .expect("save audio clip");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.is_wav_export_in_progress() && Instant::now() < deadline {
+        app.media_pre_show(&ZeroClock);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.is_wav_export_in_progress());
     let bytes = std::fs::read(&wav_path).expect("read exported wav");
     assert!(bytes.starts_with(b"RIFF"));
     let reader = hound::WavReader::open(&wav_path).expect("parse wav");

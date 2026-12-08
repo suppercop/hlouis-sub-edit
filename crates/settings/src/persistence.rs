@@ -1,4 +1,4 @@
-use crate::{AppSettings, SettingsError};
+use crate::{AppSettings, AutomationPrefs, SettingsError};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
@@ -42,20 +42,43 @@ pub fn merge_settings_file(
                 return Ok(());
             }
             let mut sanitized = current.clone();
-            sanitized.validate_and_clamp();
+            sanitized.validate_and_clamp_for_merge();
             let mut disk: Value = serde_json::from_str(clean)?;
-            let old = serde_json::to_value(baseline)?;
-            let new = serde_json::to_value(&sanitized)?;
+            let mut old = serde_json::to_value(baseline)?;
+            let mut new = serde_json::to_value(&sanitized)?;
+            let default_auto = serde_json::to_value(AutomationPrefs::default())?;
+            let touches_auto = disk.get("automation").is_some()
+                || old.get("automation").is_some()
+                || new.get("automation").is_some();
+            if touches_auto {
+                if let Some(m) = old.as_object_mut() {
+                    m.entry("automation").or_insert_with(|| {
+                        serde_json::to_value(&baseline.automation).unwrap_or(Value::Null)
+                    });
+                }
+                if let Some(m) = new.as_object_mut() {
+                    m.entry("automation").or_insert_with(|| {
+                        serde_json::to_value(&sanitized.automation).unwrap_or(Value::Null)
+                    });
+                }
+            }
             merge_fields(&mut disk, &old, &new);
+            if touches_auto
+                && let Some(disk_map) = disk.as_object_mut()
+                && disk_map.get("automation") == Some(&default_auto)
+            {
+                disk_map.remove("automation");
+            }
             cap_recent_sub_maps(&mut disk, &old, &new);
             serde_json::to_string_pretty(&disk)?
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut sanitized = current.clone();
-            sanitized.validate_and_clamp();
+            sanitized.validate_and_clamp_for_merge();
             let json = sanitized.save_json()?;
             if sanitized.ui_state.recent_video_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
                 || sanitized.ui_state.recent_line_filter_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
+                || sanitized.ui_state.second_sub_per_file.len() > MAX_RECENT_VIDEO_FOR_SUB
             {
                 let mut disk: Value = serde_json::to_value(&sanitized)?;
                 let snapshot = disk.clone();
@@ -120,6 +143,12 @@ fn merge_fields_with_key(field_key: Option<&str>, disk: &mut Value, old: &Value,
                                 disk_map.insert(key.clone(), value.clone());
                             }
                         }
+                    } else if let (Some(existing), Value::Object(_)) =
+                        (disk_map.get_mut(key), value)
+                        && existing.is_object()
+                    {
+                        let empty = Value::Object(serde_json::Map::new());
+                        merge_fields_with_key(Some(key.as_str()), existing, &empty, value);
                     } else {
                         disk_map.insert(key.clone(), value.clone());
                     }
@@ -216,6 +245,7 @@ fn cap_recent_sub_maps(disk: &mut Value, old: &Value, new: &Value) {
             "recent_line_filter_for_sub",
             "_recent_line_filter_for_sub_mru",
         ),
+        ("second_sub_per_file", "_second_sub_per_file_mru"),
     ] {
         let touched = collect_touched_sub_keys(old, new, field);
         let Some(ui_state) = disk.get_mut("ui_state").and_then(Value::as_object_mut) else {
@@ -453,6 +483,90 @@ mod tests {
                 .get("A_newest.ass")
                 .map(String::as_str),
             Some("A_vid.mkv")
+        );
+    }
+
+    #[test]
+    fn three_way_merge_preserves_automation_reset_to_default_and_sibling_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        base.automation.trace_level = 1;
+        fs::write(&path, base.save_json().unwrap()).unwrap();
+
+        // Instance A concurrently adds an autoload dir while leaving trace_level = 1.
+        let mut inst_a = base.clone();
+        inst_a.automation.autoload_dirs = vec!["/opt/lua/shared".to_owned()];
+        merge_settings_file(&path, &base, &inst_a).unwrap();
+
+        // Instance B resets trace_level back to default (3), making inst_b.automation.is_default() == true!
+        let mut inst_b = base.clone();
+        inst_b.automation.trace_level = 3;
+        assert!(inst_b.automation.is_default());
+        merge_settings_file(&path, &base, &inst_b).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            loaded.automation.trace_level, 3,
+            "3-way merge must propagate reset to default when sibling autoload_dirs was added"
+        );
+        assert_eq!(
+            loaded.automation.autoload_dirs,
+            vec!["/opt/lua/shared".to_owned()],
+            "concurrent autoload_dirs edit must survive trace_level reset"
+        );
+    }
+
+    #[test]
+    fn w14_6b_ui_157_two_window_concurrent_second_sub_per_file_preserves_both_keys() {
+        use crate::SecondSubFilePrefs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // Shared initial baseline with empty second_sub_per_file (key omitted on disk).
+        let base = AppSettings::default();
+        fs::write(&path, base.save_json().unwrap()).unwrap();
+
+        let mut win_a = base.clone();
+        win_a.ui_state.second_sub_per_file.insert(
+            "c:/work/a.ass".to_owned(),
+            SecondSubFilePrefs {
+                path: Some("c:/work/a.en.srt".to_owned()),
+                editable: false,
+                show_column: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        merge_settings_file(&path, &base, &win_a).unwrap();
+
+        let mut win_b = base.clone();
+        win_b.ui_state.second_sub_per_file.insert(
+            "c:/work/b.ass".to_owned(),
+            SecondSubFilePrefs {
+                mkv_path: Some("c:/work/b.mkv".to_owned()),
+                mkv_track: Some(2),
+                editable: true,
+                show_column: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        merge_settings_file(&path, &base, &win_b).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.ui_state.second_sub_per_file.len(), 2);
+        assert!(
+            loaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key("c:/work/a.ass")
+        );
+        assert!(
+            loaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key("c:/work/b.ass")
         );
     }
 }

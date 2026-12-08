@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 #[derive(Default)]
 pub struct NativeFactory {
     index_preferences: Option<(bool, u64)>,
+    audio_cache_ram_mb: Option<u32>,
     gpu: Option<egui_wgpu::RenderState>,
     audio_control: NativeAudioControl,
 }
@@ -94,6 +95,10 @@ impl MediaFactory for NativeFactory {
         self.index_preferences = Some((preindex, max_mb));
     }
 
+    fn set_audio_cache_ram_mb(&mut self, ram_mb: u32) {
+        self.audio_cache_ram_mb = Some(ram_mb);
+    }
+
     fn list_video_tracks(&self, path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
         let tracks = media::list_video_tracks(path).map_err(|e| e.to_string())?;
         Ok(to_video_track_entries(tracks))
@@ -138,10 +143,11 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_with_control(
+        Ok(Box::new(NativeAudio::stream_with_control_and_cache(
             path,
             ctx,
             self.audio_control.clone(),
+            self.audio_cache_ram_mb.unwrap_or(160),
         )?))
     }
 
@@ -160,11 +166,12 @@ impl MediaFactory for NativeFactory {
         track: i32,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_control(
+        Ok(Box::new(NativeAudio::stream_track_with_control_and_cache(
             path,
             track,
             ctx,
             self.audio_control.clone(),
+            self.audio_cache_ram_mb.unwrap_or(160),
         )?))
     }
 }

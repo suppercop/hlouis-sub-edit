@@ -3,8 +3,7 @@
 //! and zero-alloc `&str` field setters).
 
 use crate::model::{
-    AssEvent, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, HAS_EXTRADATA_PREFIX, SmallStr,
-    extradata_prefix_flag,
+    AssEvent, CLEAN_TEXT_NO_CRLF, CsvField, HAS_EXTRADATA_PREFIX, SmallStr, extradata_prefix_flag,
 };
 
 #[inline]
@@ -42,8 +41,9 @@ impl AssEvent {
     /// inline style names (<= 22 UTF-8 bytes).
     #[inline]
     pub fn set_style_str(&mut self, value: &str) {
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
         self.style = SmallStr::from_str_slice(value);
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.update_csv_clean_after(dirty, CsvField::Style);
         if self.raw_line.is_some() {
             self.raw_line = None;
         }
@@ -53,8 +53,9 @@ impl AssEvent {
     /// short inline names (<= 22 UTF-8 bytes).
     #[inline]
     pub fn set_name_str(&mut self, value: &str) {
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
         self.name = SmallStr::from_str_slice(value);
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.update_csv_clean_after(dirty, CsvField::Name);
         if self.raw_line.is_some() {
             self.raw_line = None;
         }
@@ -64,8 +65,9 @@ impl AssEvent {
     /// inline effects (<= 22 UTF-8 bytes).
     #[inline]
     pub fn set_effect_str(&mut self, value: &str) {
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
         self.effect = SmallStr::from_str_slice(value);
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.update_csv_clean_after(dirty, CsvField::Effect);
         if self.raw_line.is_some() {
             self.raw_line = None;
         }

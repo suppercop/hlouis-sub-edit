@@ -990,6 +990,15 @@ fn serialize_bytes_in_format(
     write_subtitle_bytes(script, format.to_subtitle_format(), &opts).map_err(|e| e.to_string())
 }
 
+/// Encodes ASS text for saving using `encoding_label` while honoring `has_bom`.
+///
+/// Returns `(bytes, had_unmappable)`.
+#[must_use]
+pub fn encode_ass_for_save(text: &str, encoding_label: &str, has_bom: bool) -> (Vec<u8>, bool) {
+    let resolved = resolve_export_encoding_label(encoding_label);
+    subtitle_formats::encode_text_for_save(text, resolved, has_bom)
+}
+
 /// Encodes `text` using the selected Export dialog encoding display label.
 #[must_use]
 pub fn encode_export_text(text: &str, encoding_label: &str) -> Vec<u8> {
@@ -2894,5 +2903,23 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             "Enter on focused Cancel must NOT confirm export; got {:?}",
             g.1
         );
+    }
+
+    #[test]
+    fn w14_6b_ui_57_encode_ass_for_save_honors_bom_and_unmappable() {
+        let (no_bom, u0) = encode_ass_for_save("Hello", "Unicode (UTF-8)", false);
+        assert!(!u0);
+        assert!(!no_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let (with_bom, u1) = encode_ass_for_save("Hello", "UTF-8", true);
+        assert!(!u1);
+        assert!(with_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let (u16_no_bom, u2) = encode_ass_for_save("Hi", "Unicode (UTF-16LE)", false);
+        assert!(!u2);
+        assert_eq!(u16_no_bom, b"H\0i\0");
+
+        let (_lossy, u3) = encode_ass_for_save("Tiếng 日本語", "Windows-1252", false);
+        assert!(u3);
     }
 }

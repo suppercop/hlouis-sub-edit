@@ -314,6 +314,7 @@ struct EditorShell {
     last_modal_caption_state: Option<(bool, bool)>,
     last_fast_play_control_hwnd: isize,
     last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
+    pending_numpad_chords: Vec<u32>,
     title_scratch: String,
     #[cfg(windows)]
     caption_galley_epoch: ui_theme::GalleyEpoch,
@@ -398,6 +399,7 @@ impl EditorShell {
             last_modal_caption_state: None,
             last_fast_play_control_hwnd: 0,
             last_fast_play_target: None,
+            pending_numpad_chords: Vec::new(),
             title_scratch: String::with_capacity(64),
             #[cfg(windows)]
             caption_galley_epoch: ui_theme::GalleyEpoch::default(),
@@ -696,6 +698,10 @@ impl EditorShell {
                     }
                 }
                 self.startup_phase = if self.app.current_path.is_some() {
+                    let unclean = self.app.begin_session_sentinel();
+                    if unclean {
+                        let _ = self.app.check_crash_recovery();
+                    }
                     StartupPhase::RecoveryChecked
                 } else {
                     StartupPhase::FirstFrameRendered
@@ -704,6 +710,7 @@ impl EditorShell {
             }
             StartupPhase::FirstFrameRendered => {
                 self.startup_phase = StartupPhase::RecoveryChecked;
+                let _ = self.app.begin_session_sentinel();
                 let _ = self.app.check_crash_recovery();
             }
             StartupPhase::RecoveryChecked => {}
@@ -732,6 +739,13 @@ impl EditorShell {
                 self.app.shell.dialogs.motion_tracker.paste_text = clip;
                 ctx.request_repaint();
             }
+        }
+    }
+
+    fn capture_win32_numpad_chords(&mut self) {
+        let chords = win32_window::drain_win32_numpad_chords();
+        if !chords.is_empty() {
+            self.pending_numpad_chords.extend(chords);
         }
     }
 
@@ -878,6 +892,12 @@ impl EditorShell {
         }
         self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
+        self.capture_win32_numpad_chords();
+        if !self.pending_numpad_chords.is_empty() {
+            self.app
+                .push_packed_win32_numpad_chords(&self.pending_numpad_chords);
+            self.pending_numpad_chords.clear();
+        }
         self.app.show(ui, &self.clock);
         self.fulfill_pending_editbox_clipboard(&ctx);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
@@ -889,6 +909,7 @@ impl EditorShell {
     fn on_exit_inner(&mut self) {
         if !self.crashed {
             self.app.flush_ui_state_save();
+            self.app.mark_clean_shutdown();
         }
         // Teardown order (#102): disarm fast-play before stopping & dropping audio before video/HWND.
         self.last_fast_play_target = None;

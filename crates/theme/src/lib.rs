@@ -429,8 +429,8 @@ const fn base_dark() -> Palette {
         focus_ring: Rgba8::rgb(106, 174, 238),
 
         text_primary: Rgba8::rgb(212, 214, 218),
-        text_secondary: Rgba8::rgb(162, 166, 174),
-        text_disabled: Rgba8::rgb(122, 126, 134),
+        text_secondary: Rgba8::rgb(168, 172, 180),
+        text_disabled: Rgba8::rgb(138, 142, 150),
         text_inverse: Rgba8::rgb(26, 28, 32),
 
         selection_bg: Rgba8::rgb(42, 74, 64),
@@ -440,8 +440,8 @@ const fn base_dark() -> Palette {
         grid_bg: Rgba8::rgb(30, 32, 36),
         grid_zebra_bg: Rgba8::rgb(37, 39, 44),
         grid_comment_bg: Rgba8::rgb(44, 48, 68),
-        grid_selected_bg: Rgba8::rgb(42, 74, 64),
-        grid_active_bg: Rgba8::rgb(44, 56, 72),
+        grid_selected_bg: Rgba8::rgb(34, 60, 52),
+        grid_active_bg: Rgba8::rgb(36, 46, 60),
 
         grid_cps_ok: Rgba8::rgb(108, 214, 168),
         grid_cps_warn: Rgba8::rgb(238, 186, 86),
@@ -490,7 +490,7 @@ const fn base_dark() -> Palette {
 const fn base_aqua_splash() -> Palette {
     Palette {
         window_bg: Rgba8::rgb(245, 249, 247),
-        panel_bg: Rgba8::rgb(249, 250, 246),
+        panel_bg: Rgba8::rgb(252, 251, 246),
         menu_bg: Rgba8::rgb(233, 241, 240),
         toolbar_bg: Rgba8::rgb(236, 243, 242),
         dialog_bg: Rgba8::rgb(246, 249, 247),
@@ -501,13 +501,13 @@ const fn base_aqua_splash() -> Palette {
         text_primary: Rgba8::rgb(22, 44, 45),
         text_secondary: Rgba8::rgb(64, 96, 98),
         text_disabled: Rgba8::rgb(112, 134, 134),
-        text_inverse: Rgba8::rgb(255, 254, 249),
+        text_inverse: Rgba8::rgb(252, 251, 246),
 
         selection_bg: Rgba8::rgb(34, 126, 132),
-        selection_text: Rgba8::rgb(255, 254, 249),
+        selection_text: Rgba8::rgb(252, 251, 246),
         active_line_bg: Rgba8::rgb(220, 242, 243),
 
-        grid_bg: Rgba8::rgb(250, 249, 244),
+        grid_bg: Rgba8::rgb(252, 251, 246),
         grid_zebra_bg: Rgba8::rgb(241, 245, 243),
         grid_comment_bg: Rgba8::rgb(226, 234, 244),
         grid_selected_bg: Rgba8::rgb(206, 236, 238),
@@ -651,8 +651,26 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     p.text_primary = nudge_contrast(p.text_primary, p.window_bg, 7.2, body_max);
     p.text_primary = nudge_contrast(p.text_primary, p.grid_bg, 7.1, body_max);
     p.syntax_plain = p.text_primary;
-    p.text_secondary = nudge_contrast(p.text_secondary, p.window_bg, 4.7, 7.5);
-    p.text_disabled = nudge_contrast(p.text_disabled, p.window_bg, 3.2, 4.4);
+    let (sec_bg, dis_bg, sec_max, dis_max) = if base == BaseTheme::Dark {
+        // Dark second-sub columns (`text_secondary`/`text_disabled`) sit above dark backgrounds;
+        // passing WCAG contrast against the single brightest dark surface among `window_bg`,
+        // `grid_selected_bg`, and `grid_active_bg` satisfies all three in one nudge pass.
+        let lw = relative_luminance(p.window_bg);
+        let ls = relative_luminance(p.grid_selected_bg);
+        let la = relative_luminance(p.grid_active_bg);
+        let brightest = if ls >= lw && ls >= la {
+            p.grid_selected_bg
+        } else if la >= lw {
+            p.grid_active_bg
+        } else {
+            p.window_bg
+        };
+        (brightest, brightest, 9.5, 7.0)
+    } else {
+        (p.window_bg, p.window_bg, 7.5, 4.4)
+    };
+    p.text_secondary = nudge_contrast(p.text_secondary, sec_bg, 4.7, sec_max);
+    p.text_disabled = nudge_contrast(p.text_disabled, dis_bg, 3.2, dis_max);
     if base == BaseTheme::AquaSplash {
         // Aqua Splash pairs light `#FFFEF9` selection text on mid-teal `#227E84`, while light
         // `grid_selected_bg` (`#CEECEE`) renders grid text with `text_primary`.
@@ -769,14 +787,16 @@ mod tests {
 
     fn assert_palette_rules(spec: ThemeSpec, eye_comfort: bool) {
         let p = palette(spec);
+        assert_palette_contrast(spec, &p, eye_comfort);
+        assert_palette_chroma_and_cvd(spec, &p);
+    }
 
-        // No pure white / pure black surfaces or body text
+    fn assert_palette_contrast(spec: ThemeSpec, p: &Palette, eye_comfort: bool) {
         assert_ne!(p.window_bg, Rgba8::rgb(255, 255, 255));
         assert_ne!(p.window_bg, Rgba8::rgb(0, 0, 0));
         assert_ne!(p.text_primary, Rgba8::rgb(0, 0, 0));
         assert_ne!(p.text_primary, Rgba8::rgb(255, 255, 255));
 
-        // WCAG contrast rules
         let body_c = contrast(p.text_primary, p.window_bg);
         let body_hi = if eye_comfort { 10.0 } else { 13.0 };
         assert!(
@@ -790,6 +810,28 @@ mod tests {
         );
         let dis_c = contrast(p.text_disabled, p.window_bg);
         assert!(dis_c >= 3.0, "{spec:?}: disabled contrast {dis_c:.2} < 3.0");
+        if spec.base_theme() == BaseTheme::Dark {
+            for (bg_name, bg) in [
+                ("grid_selected_bg", p.grid_selected_bg),
+                ("grid_active_bg", p.grid_active_bg),
+            ] {
+                let c_sec = contrast(p.text_secondary, bg);
+                assert!(
+                    c_sec >= 4.5,
+                    "{spec:?}: text_secondary on {bg_name} contrast {c_sec:.2} < 4.5"
+                );
+                let c_dis = contrast(p.text_disabled, bg);
+                assert!(
+                    c_dis >= 3.0,
+                    "{spec:?}: text_disabled on {bg_name} contrast {c_dis:.2} < 3.0"
+                );
+            }
+        }
+        if spec.base_theme() == BaseTheme::AquaSplash && !eye_comfort {
+            assert_eq!(p.panel_bg, Rgba8::rgb(252, 251, 246));
+            assert_ne!(p.text_inverse.r, 255);
+            assert_ne!(p.selection_text.r, 255);
+        }
         let selection_contrast = contrast(p.selection_text, p.selection_bg);
         let selection_min = if spec.base_theme() == BaseTheme::AquaSplash {
             4.5
@@ -821,7 +863,9 @@ mod tests {
             let c = contrast(tok, p.panel_bg);
             assert!(c >= 3.0, "{spec:?}: {name} contrast {c:.2} < 3.0");
         }
+    }
 
+    fn assert_palette_chroma_and_cvd(spec: ThemeSpec, p: &Palette) {
         // Large surface chroma cap C* <= 12
         for (name, surf) in [
             ("window_bg", p.window_bg),
@@ -985,6 +1029,59 @@ mod tests {
                     "now={now}, from={from}, to={to}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dark_and_eye_comfort_secondary_disabled_satisfy_all_dark_surfaces_with_zero_nudge() {
+        for strength in 0..=100u8 {
+            let p = palette(ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength,
+            });
+            let mut raw = base_dark();
+            if strength > 0 {
+                let warm_tf = color::WarmTransform::new(strength);
+                raw.window_bg = warm_tf.apply(raw.window_bg);
+                raw.grid_selected_bg = warm_tf.apply(raw.grid_selected_bg);
+                raw.grid_active_bg = warm_tf.apply(raw.grid_active_bg);
+                raw.text_secondary = warm_tf.apply(raw.text_secondary);
+                raw.text_disabled = warm_tf.apply(raw.text_disabled);
+            }
+            for bg in [p.window_bg, p.grid_selected_bg, p.grid_active_bg] {
+                let sec_c = contrast(p.text_secondary, bg);
+                let dis_c = contrast(p.text_disabled, bg);
+                assert!(
+                    (4.5..=9.8).contains(&sec_c),
+                    "strength={strength}: text_secondary contrast {sec_c:.2} out of bounds"
+                );
+                assert!(
+                    (3.0..=7.2).contains(&dis_c),
+                    "strength={strength}: text_disabled contrast {dis_c:.2} out of bounds"
+                );
+            }
+            // Verify raw base_dark() / warmed base_dark() hits nudge_contrast's 0-iteration path
+            // on the brightest dark surface too (`enforce_rules` pays 0 search iterations).
+            let lw = relative_luminance(raw.window_bg);
+            let ls = relative_luminance(raw.grid_selected_bg);
+            let la = relative_luminance(raw.grid_active_bg);
+            let brightest = if ls >= lw && ls >= la {
+                raw.grid_selected_bg
+            } else if la >= lw {
+                raw.grid_active_bg
+            } else {
+                raw.window_bg
+            };
+            let raw_sec = contrast(raw.text_secondary, brightest);
+            let raw_dis = contrast(raw.text_disabled, brightest);
+            assert!(
+                (4.7..=9.5).contains(&raw_sec),
+                "strength={strength}: raw text_secondary contrast {raw_sec:.2} triggers nudge"
+            );
+            assert!(
+                (3.2..=7.0).contains(&raw_dis),
+                "strength={strength}: raw text_disabled contrast {raw_dis:.2} triggers nudge"
+            );
         }
     }
 }

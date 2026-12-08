@@ -12,7 +12,6 @@
 use aegisub_config::ImportedSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use thiserror::Error;
 
 mod fast_load;
@@ -586,6 +585,38 @@ impl Default for AdvancedPrefs {
     }
 }
 
+/// Persisted custom workspace layout preset under [`UiStatePrefs::layout_presets`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedLayoutPreset {
+    pub name: String,
+    #[serde(default = "default_preset_mode")]
+    pub mode: String,
+    #[serde(default = "default_top_ratio")]
+    pub top_height_ratio: f32,
+    #[serde(default = "default_video_ratio")]
+    pub video_width_ratio: f32,
+    #[serde(default = "default_audio_ratio")]
+    pub audio_height_ratio: f32,
+    #[serde(default)]
+    pub detached_video: bool,
+}
+
+fn default_preset_mode() -> String {
+    "Full".to_owned()
+}
+
+const fn default_top_ratio() -> f32 {
+    0.62
+}
+
+const fn default_video_ratio() -> f32 {
+    0.52
+}
+
+const fn default_audio_ratio() -> f32 {
+    0.52
+}
+
 /// Persisted UI workspace state (restored on start, debounced on change).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -649,6 +680,28 @@ pub struct UiStatePrefs {
     /// Most recently opened audio files (MRU, max 10, newest first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_audios: Vec<String>,
+    /// User-saved custom layout presets (`View -> Layout Presets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_presets: Vec<SavedLayoutPreset>,
+    /// Remembered secondary subtitle state keyed by normalized primary subtitle path (`#157`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub second_sub_per_file: std::collections::BTreeMap<String, SecondSubFilePrefs>,
+}
+
+/// Remembered secondary-subtitle configuration associated with a primary subtitle file (`#157`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecondSubFilePrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkv_track: Option<u64>,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub show_column: bool,
 }
 
 #[inline]
@@ -664,7 +717,7 @@ const fn is_true(v: &bool) -> bool {
 
 impl UiStatePrefs {
     /// Clamps the persisted audio zoom, grid column widths and layout view mode to valid values.
-    fn clamp_view_prefs(&mut self) {
+    fn clamp_view_prefs_with_limit(&mut self, cap_recent_maps: bool, max_recent_files: usize) {
         if let Some(hz) = self.audio_h_zoom {
             self.audio_h_zoom = if hz.is_finite() {
                 Some(hz.clamp(0.25, 8.0))
@@ -694,22 +747,73 @@ impl UiStatePrefs {
             &mut self.recent_keyframes,
             &mut self.recent_audios,
         ] {
-            sanitize_recent_mru(recent);
+            sanitize_recent_mru(recent, max_recent_files);
+        }
+        if cap_recent_maps {
+            while self.recent_video_for_sub.len() > 64 {
+                self.recent_video_for_sub.pop_first();
+            }
+            while self.recent_line_filter_for_sub.len() > 64 {
+                self.recent_line_filter_for_sub.pop_first();
+            }
+            while self.second_sub_per_file.len() > 64 {
+                self.second_sub_per_file.pop_first();
+            }
+        }
+        if !self.layout_presets.is_empty() {
+            let mut clean = Vec::with_capacity(self.layout_presets.len().min(64));
+            for mut preset in self.layout_presets.drain(..) {
+                let end_trimmed = preset.name.trim_end().len();
+                preset.name.truncate(end_trimmed);
+                let start_trimmed = preset.name.len() - preset.name.trim_start().len();
+                if start_trimmed > 0 {
+                    preset.name.drain(..start_trimmed);
+                }
+                if preset.name.is_empty()
+                    || clean
+                        .iter()
+                        .any(|p: &SavedLayoutPreset| p.name == preset.name)
+                {
+                    continue;
+                }
+                if !matches!(
+                    preset.mode.as_str(),
+                    "Full" | "VideoAndSubs" | "AudioAndSubs" | "SubsOnly"
+                ) {
+                    "Full".clone_into(&mut preset.mode);
+                }
+                let clamp_ratio = |v: f32, fallback: f32| {
+                    if v.is_finite() {
+                        v.clamp(0.15, 0.88)
+                    } else {
+                        fallback
+                    }
+                };
+                preset.top_height_ratio = clamp_ratio(preset.top_height_ratio, 0.62);
+                preset.video_width_ratio = clamp_ratio(preset.video_width_ratio, 0.52);
+                preset.audio_height_ratio = clamp_ratio(preset.audio_height_ratio, 0.52);
+                clean.push(preset);
+                if clean.len() >= 64 {
+                    break;
+                }
+            }
+            self.layout_presets = clean;
         }
     }
 }
 
-fn sanitize_recent_mru(list: &mut Vec<String>) {
+fn sanitize_recent_mru(list: &mut Vec<String>, max_recent_files: usize) {
     if list.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(list.len().min(10));
+    let cap = max_recent_files.clamp(1, 64);
+    let mut out = Vec::with_capacity(list.len().min(cap));
     for item in list.drain(..) {
         if item.is_empty() || out.contains(&item) {
             continue;
         }
         out.push(item);
-        if out.len() >= 10 {
+        if out.len() >= cap {
             break;
         }
     }
@@ -758,6 +862,8 @@ impl Default for UiStatePrefs {
             recent_timecodes: Vec::new(),
             recent_keyframes: Vec::new(),
             recent_audios: Vec::new(),
+            layout_presets: Vec::new(),
+            second_sub_per_file: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -960,6 +1066,18 @@ fn diff_json(
                 };
                 if let Some(new_val) = new.get(key) {
                     diff_json(&child, old_val, new_val, out);
+                } else {
+                    out.push(format!("{child}: {old_val} -> (default)"));
+                }
+            }
+            for (key, new_val) in new {
+                if !old.contains_key(key) {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    out.push(format!("{child}: (default) -> {new_val}"));
                 }
             }
         }
@@ -1260,10 +1378,28 @@ impl AppSettings {
             self.interface.show_col_cps = true;
             self.schema_version = CURRENT_SCHEMA_VERSION;
         }
+        // Migrate legacy `unknown["second_sub_per_file"]` into typed `ui_state.second_sub_per_file`.
+        if let Some(serde_json::Value::Object(legacy_map)) =
+            self.unknown.remove("second_sub_per_file")
+        {
+            for (k, v) in legacy_map {
+                if let Ok(parsed) = serde_json::from_value::<SecondSubFilePrefs>(v) {
+                    self.ui_state.second_sub_per_file.entry(k).or_insert(parsed);
+                }
+            }
+        }
     }
 
     /// Clamps all numeric settings into safe bounds.
     pub fn validate_and_clamp(&mut self) {
+        self.validate_and_clamp_inner(true);
+    }
+
+    pub(crate) fn validate_and_clamp_for_merge(&mut self) {
+        self.validate_and_clamp_inner(false);
+    }
+
+    fn validate_and_clamp_inner(&mut self, cap_recent_maps: bool) {
         self.general.max_recent_files = self.general.max_recent_files.clamp(1, 64);
         self.general.undo_levels = self.general.undo_levels.clamp(10, 10_000);
         self.general.undo_memory_mb = self.general.undo_memory_mb.clamp(16, 4096);
@@ -1341,7 +1477,8 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(125, 1000);
-        self.ui_state.clamp_view_prefs();
+        self.ui_state
+            .clamp_view_prefs_with_limit(cap_recent_maps, self.general.max_recent_files as usize);
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
         self.playback_speed = snap_playback_speed(self.playback_speed);
@@ -1435,58 +1572,9 @@ impl AppSettings {
     }
 }
 
-/// Callback type invoked when a subscribed preference key changes.
-pub type ChangeListener = Box<dyn FnMut(&AppSettings)>;
-
-/// Live settings holder with key-based change subscriptions.
-#[derive(Default)]
-pub struct SettingsStore {
-    current: AppSettings,
-    listeners: HashMap<String, Vec<ChangeListener>>,
-}
-
-impl SettingsStore {
-    /// Creates a store wrapping `initial`.
-    #[must_use]
-    pub fn new(mut initial: AppSettings) -> Self {
-        initial.validate_and_clamp();
-        Self {
-            current: initial,
-            listeners: HashMap::new(),
-        }
-    }
-
-    /// Borrows the active settings.
-    #[must_use]
-    pub const fn get(&self) -> &AppSettings {
-        &self.current
-    }
-
-    /// Registers a listener for a dot-delimited preference key (e.g. `"appearance.theme_mode"`).
-    pub fn subscribe(&mut self, key: impl Into<String>, listener: ChangeListener) {
-        self.listeners.entry(key.into()).or_default().push(listener);
-    }
-
-    /// Mutates settings, re-validates, and fires listeners registered for `changed_key`.
-    pub fn update<F>(&mut self, changed_key: &str, f: F)
-    where
-        F: FnOnce(&mut AppSettings),
-    {
-        f(&mut self.current);
-        self.current.validate_and_clamp();
-        if let Some(cbs) = self.listeners.get_mut(changed_key) {
-            for cb in cbs {
-                cb(&self.current);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::rc::Rc;
 
     #[test]
     fn owner_defaults_30s_keep_10_14d_recent_10_fresh_and_legacy_load() {
@@ -1556,18 +1644,81 @@ mod tests {
         let clamped_hi =
             AppSettings::load_json(r#"{"video":{"frame_cache_max_mb":99999}}"#).expect("clamp hi");
         assert_eq!(clamped_hi.video.frame_cache_max_mb, 4096);
+    }
 
-        let hits = Rc::new(Cell::new(0u32));
-        let hits_clone = Rc::clone(&hits);
-        let mut store = SettingsStore::new(loaded);
-        store.subscribe(
-            "appearance.theme_mode",
-            Box::new(move |_| hits_clone.set(hits_clone.get() + 1)),
+    #[test]
+    fn diff_json_reports_skip_serializing_resets_and_per_sub_maps_are_capped_to_64() {
+        let mut s = AppSettings::default();
+        s.automation.trace_level = 99;
+        let json = serde_json::to_string(&s).expect("serialize invalid trace_level");
+        let (loaded, changes) = AppSettings::load_json_with_report(&json).expect("load report");
+        assert_eq!(loaded.automation.trace_level, 5);
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.starts_with("automation.trace_level")),
+            "expected diff_json report for clamped automation.trace_level, got {changes:?}"
         );
-        store.update("appearance.theme_mode", |s| {
-            s.appearance.theme_mode = ThemeMode::Light;
+
+        let mut reset_s = AppSettings::default();
+        reset_s.automation.trace_level = 9;
+        reset_s.validate_and_clamp();
+        // Manually test skip_serializing_if reset (automation omitted after reset to default).
+        let raw_with_auto_reset = r#"{"automation":{"autoload_dirs":[],"extra_scripts":[],"trace_level":1,"safe_sandbox":true},"ui_state":{"recent_videos":["bad"]}}"#;
+        let mut parsed = serde_json::from_str::<AppSettings>(raw_with_auto_reset).unwrap();
+        let before = serde_json::to_value(&parsed).unwrap();
+        parsed.ui_state.recent_videos.clear();
+        let after = serde_json::to_value(&parsed).unwrap();
+        let mut rep = Vec::new();
+        diff_json("", &before, &after, &mut rep);
+        assert!(
+            rep.iter().any(|c| c.contains("ui_state.recent_videos")),
+            "diff_json must report fields removed via skip_serializing_if: {rep:?}"
+        );
+
+        let mut capped = AppSettings::default();
+        for i in 0..80 {
+            capped
+                .ui_state
+                .recent_video_for_sub
+                .insert(format!("sub_{i:03}.ass"), format!("vid_{i:03}.mkv"));
+            capped
+                .ui_state
+                .recent_line_filter_for_sub
+                .insert(format!("sub_{i:03}.ass"), "dialogue".to_owned());
+        }
+        capped.validate_and_clamp();
+        assert_eq!(capped.ui_state.recent_video_for_sub.len(), 64);
+        assert_eq!(capped.ui_state.recent_line_filter_for_sub.len(), 64);
+        for i in 0..70 {
+            capped.ui_state.second_sub_per_file.insert(
+                format!("s_{i}.ass"),
+                SecondSubFilePrefs {
+                    path: Some(format!("sec_{i}.srt")),
+                    ..SecondSubFilePrefs::default()
+                },
+            );
+        }
+        capped.validate_and_clamp();
+        assert_eq!(capped.ui_state.second_sub_per_file.len(), 64);
+
+        capped.ui_state.layout_presets.push(SavedLayoutPreset {
+            name: "  Stream Setup  ".to_owned(),
+            mode: "InvalidMode".to_owned(),
+            top_height_ratio: 0.99,
+            video_width_ratio: f32::NAN,
+            audio_height_ratio: 0.55,
+            detached_video: true,
         });
-        assert_eq!(hits.get(), 1);
+        capped.validate_and_clamp();
+        assert_eq!(capped.ui_state.layout_presets.len(), 1);
+        assert_eq!(capped.ui_state.layout_presets[0].name, "Stream Setup");
+        assert_eq!(capped.ui_state.layout_presets[0].mode, "Full");
+        assert!((capped.ui_state.layout_presets[0].top_height_ratio - 0.88).abs() < 1e-6);
+        assert!((capped.ui_state.layout_presets[0].video_width_ratio - 0.52).abs() < 1e-6);
+        let preset_json = capped.save_json().expect("save with preset");
+        let back = AppSettings::load_json(&preset_json).expect("reload preset");
+        assert_eq!(back.ui_state.layout_presets, capped.ui_state.layout_presets);
     }
 
     #[test]
@@ -1689,6 +1840,17 @@ mod tests {
             recent_timecodes: vec!["sample_timecodes.txt".to_owned()],
             recent_keyframes: vec!["sample_keyframes.txt".to_owned()],
             recent_audios: vec!["sample_audio.flac".to_owned()],
+            layout_presets: Vec::new(),
+            second_sub_per_file: std::collections::BTreeMap::from([(
+                "C:/subs/main.ass".to_owned(),
+                SecondSubFilePrefs {
+                    path: Some("C:/subs/ref.srt".to_owned()),
+                    mkv_path: None,
+                    mkv_track: None,
+                    editable: true,
+                    show_column: true,
+                },
+            )]),
         };
         let nondef_json = s.save_json().expect("save non-default");
         assert_eq!(
@@ -2208,6 +2370,14 @@ mod tests {
         dup.validate_and_clamp();
         assert_eq!(dup.ui_state.recent_videos.len(), 10);
         assert_eq!(dup.ui_state.recent_videos[0], "v0.mkv");
+
+        // #136-ui: recent_videos / timecodes / keyframes / audios honor `general.max_recent_files`.
+        let mut custom_max = AppSettings::default();
+        custom_max.general.max_recent_files = 25;
+        custom_max.ui_state.recent_videos = (0..40).map(|i| format!("rv_{i}.mkv")).collect();
+        custom_max.validate_and_clamp();
+        assert_eq!(custom_max.ui_state.recent_videos.len(), 25);
+        assert_eq!(custom_max.ui_state.recent_videos[24], "rv_24.mkv");
     }
 
     #[test]
@@ -2284,5 +2454,45 @@ mod tests {
             let loaded = AppSettings::load_json(&saved).expect("load_json");
             assert_eq!(loaded.appearance.theme_mode, mode);
         }
+    }
+
+    #[test]
+    fn w14_6b_ui_157_legacy_unknown_second_sub_per_file_migrates_to_typed_ui_state() {
+        let raw = r#"{
+  "schema_version": 3,
+  "second_sub_per_file": {
+    "d:/show/ep01.ass": {
+      "path": "d:/show/ep01.en.srt",
+      "editable": true,
+      "show_column": true
+    },
+    "d:/show/ep02.ass": {
+      "mkv_path": "d:/show/ep02.mkv",
+      "mkv_track": 3,
+      "editable": false,
+      "show_column": true
+    }
+  }
+}"#;
+        let loaded = AppSettings::load_json(raw).expect("load legacy second_sub_per_file");
+        assert!(!loaded.unknown.contains_key("second_sub_per_file"));
+        assert_eq!(loaded.ui_state.second_sub_per_file.len(), 2);
+        let ep1 = loaded
+            .ui_state
+            .second_sub_per_file
+            .get("d:/show/ep01.ass")
+            .expect("ep1");
+        assert_eq!(ep1.path.as_deref(), Some("d:/show/ep01.en.srt"));
+        assert!(ep1.editable);
+        assert!(ep1.show_column);
+        let ep2 = loaded
+            .ui_state
+            .second_sub_per_file
+            .get("d:/show/ep02.ass")
+            .expect("ep2");
+        assert_eq!(ep2.mkv_path.as_deref(), Some("d:/show/ep02.mkv"));
+        assert_eq!(ep2.mkv_track, Some(3));
+        let round = AppSettings::load_json(&loaded.save_json().expect("save")).expect("reload");
+        assert_eq!(round, loaded);
     }
 }

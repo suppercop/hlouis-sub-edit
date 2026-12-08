@@ -353,7 +353,7 @@ impl LayoutState {
             let inv_scale = 1.0 / dpi_scale;
             let w = win_w * inv_scale;
             let h = win_h * inv_scale;
-            return self.compute_full_fast_or_slow(w, h);
+            return self.compute_logical(w, h);
         }
         self.compute_slow(win_w, win_h, dpi_scale)
     }

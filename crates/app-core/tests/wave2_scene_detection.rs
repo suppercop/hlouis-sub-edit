@@ -1,4 +1,4 @@
-﻿use app_core::media::{DummyVideoProvider, VideoProvider};
+use app_core::media::{DummyVideoProvider, VideoProvider};
 use app_core::scene_detection::{SceneFrameConsumer, SceneFrameSource};
 use app_core::{EditorApp, dialogs_extra_bridge};
 use ass_core::parse_ass;
@@ -182,6 +182,38 @@ fn scene_detection_prefers_verifier_tap_over_fallback() {
     );
 }
 
+struct CacheBudgetSpyVideo {
+    inner: DummyVideoProvider,
+    calls: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl VideoProvider for CacheBudgetSpyVideo {
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+    fn frame_count(&self) -> u32 {
+        self.inner.frame_count()
+    }
+    fn timecodes(&self) -> &Timecodes {
+        self.inner.timecodes()
+    }
+    fn keyframes(&self) -> &[u32] {
+        self.inner.keyframes()
+    }
+    fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.inner.frame_rgba(frame)
+    }
+    fn request_frame(&mut self, frame: u32) {
+        self.inner.request_frame(frame);
+    }
+    fn set_frame_cache_max_mb(&mut self, max_mb: u64) {
+        self.calls.lock().expect("lock").push(max_mb);
+    }
+}
+
 #[test]
 fn feature_b_wired_apis_jump_end_revert_snap_budget_and_align() {
     let mut app = EditorApp::new(sample_script());
@@ -223,25 +255,23 @@ fn feature_b_wired_apis_jump_end_revert_snap_budget_and_align() {
     assert_eq!(app.shell.audio.active_selection.end_ms, 2000);
     assert_eq!(app.shell.doc.undo_len(), undo_before);
 
-    // 4. frame-cache set_budget via settings + reset on video switch.
+    // 4. VideoProvider::set_frame_cache_max_mb forwarded via settings and provider attach.
+    let cache_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    app.attach_video_provider(
+        Box::new(CacheBudgetSpyVideo {
+            inner: DummyVideoProvider::new(64, 64, 50, 4),
+            calls: Arc::clone(&cache_calls),
+        }),
+        None,
+    );
     app.shell.settings.video.frame_cache_max_mb = 64;
+    app.apply_prefs_to_shell();
+    app.shell.settings.video.frame_cache_max_mb = 512;
     app.apply_settings_to_shell();
-    assert_eq!(app.frame_cache.budget_bytes(), 64 * 1024 * 1024);
-
-    let frame = Arc::new(frame_cache::DecodedFrame {
-        frame_number: 0,
-        width: 16,
-        height: 16,
-        stride: 64,
-        is_keyframe: true,
-        pixels: vec![0xAA; 16 * 64],
-    });
-    assert!(app.frame_cache.insert(frame));
-    assert!(app.frame_cache.current_bytes() > 0);
-
-    // Switching video clears the shared frame cache.
-    app.attach_video_provider(Box::new(DummyVideoProvider::new(64, 64, 50, 4)), None);
-    assert_eq!(app.frame_cache.current_bytes(), 0);
+    assert_eq!(
+        cache_calls.lock().expect("lock").as_slice(),
+        &[256, 64, 512]
+    );
 
     // 5. align-to-video command (video/align) commits undoable \pos(x,y).
     let mut solid_video = DummyVideoProvider::new(100, 100, 20, 4);

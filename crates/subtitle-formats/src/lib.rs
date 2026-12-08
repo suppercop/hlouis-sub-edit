@@ -718,6 +718,129 @@ fn encode_viscii(text: &str, allow_lossy: bool) -> Result<Vec<u8>, SubtitleForma
     Ok(out)
 }
 
+fn encode_text_with_target(
+    text: &str,
+    target: TargetWriteEncoding,
+    has_bom: bool,
+    allow_lossy: bool,
+) -> Result<(Vec<u8>, bool), SubtitleFormatError> {
+    let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    match target {
+        TargetWriteEncoding::Utf32Le => {
+            let bom_len = usize::from(has_bom) * 4;
+            let mut out = Vec::with_capacity(bom_len + stripped.len() * 4);
+            if has_bom {
+                out.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x00]);
+            }
+            for ch in stripped.chars() {
+                out.extend_from_slice(&(ch as u32).to_le_bytes());
+            }
+            Ok((out, false))
+        }
+        TargetWriteEncoding::Utf32Be => {
+            let bom_len = usize::from(has_bom) * 4;
+            let mut out = Vec::with_capacity(bom_len + stripped.len() * 4);
+            if has_bom {
+                out.extend_from_slice(&[0x00, 0x00, 0xFE, 0xFF]);
+            }
+            for ch in stripped.chars() {
+                out.extend_from_slice(&(ch as u32).to_be_bytes());
+            }
+            Ok((out, false))
+        }
+        TargetWriteEncoding::Viscii => match encode_viscii(stripped, false) {
+            Ok(bytes) => Ok((bytes, false)),
+            Err(SubtitleFormatError::UnmappableCharacters { .. }) if allow_lossy => {
+                Ok((encode_viscii(stripped, true)?, true))
+            }
+            Err(e) => Err(e),
+        },
+        TargetWriteEncoding::Extra(extra) => {
+            match ext_encodings::encode_extra(stripped, extra, false) {
+                Ok(bytes) => Ok((bytes, false)),
+                Err(SubtitleFormatError::UnmappableCharacters { .. }) if allow_lossy => {
+                    Ok((ext_encodings::encode_extra(stripped, extra, true)?, true))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        TargetWriteEncoding::Whatwg(enc) => {
+            if enc == UTF_8 {
+                if has_bom {
+                    let mut out = Vec::with_capacity(3 + stripped.len());
+                    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                    out.extend_from_slice(stripped.as_bytes());
+                    return Ok((out, false));
+                }
+                return Ok((stripped.as_bytes().to_vec(), false));
+            }
+            if enc == UTF_16LE {
+                let bom_len = usize::from(has_bom) * 2;
+                let mut out = Vec::with_capacity(bom_len + stripped.len() * 2);
+                if has_bom {
+                    out.extend_from_slice(&[0xFF, 0xFE]);
+                }
+                for unit in stripped.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                return Ok((out, false));
+            }
+            if enc == UTF_16BE {
+                let bom_len = usize::from(has_bom) * 2;
+                let mut out = Vec::with_capacity(bom_len + stripped.len() * 2);
+                if has_bom {
+                    out.extend_from_slice(&[0xFE, 0xFF]);
+                }
+                for unit in stripped.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                return Ok((out, false));
+            }
+
+            let (encoded, actual_enc, had_unmappable) = enc.encode(stripped);
+            if had_unmappable {
+                if enc == WINDOWS_1258 {
+                    let decomposed = decompose_vn_for_windows_1258(stripped);
+                    let (re_encoded, re_enc, still_unmappable) = enc.encode(&decomposed);
+                    if still_unmappable && !allow_lossy {
+                        return Err(SubtitleFormatError::UnmappableCharacters {
+                            encoding: re_enc.name().to_owned(),
+                        });
+                    }
+                    return Ok((re_encoded.into_owned(), still_unmappable));
+                }
+                if !allow_lossy {
+                    return Err(SubtitleFormatError::UnmappableCharacters {
+                        encoding: actual_enc.name().to_owned(),
+                    });
+                }
+            }
+            Ok((encoded.into_owned(), had_unmappable))
+        }
+    }
+}
+
+/// Encodes plain subtitle text for saving while preserving the caller's BOM preference.
+///
+/// Falls back to UTF-8 if `encoding_label` cannot be resolved, returning
+/// `(encoded_bytes, had_unmappable_characters)`.
+#[must_use]
+pub fn encode_text_for_save(text: &str, encoding_label: &str, has_bom: bool) -> (Vec<u8>, bool) {
+    let target =
+        resolve_write_encoding(encoding_label).unwrap_or(TargetWriteEncoding::Whatwg(UTF_8));
+    encode_text_with_target(text, target, has_bom, true).unwrap_or_else(|_| {
+        let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        if has_bom {
+            let mut out = Vec::with_capacity(3 + stripped.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(stripped.as_bytes());
+            (out, true)
+        } else {
+            (stripped.as_bytes().to_vec(), true)
+        }
+    })
+}
+
 fn write_subtitle_bytes_inner(
     script: &ScriptFile,
     format: SubtitleFormat,
@@ -730,79 +853,17 @@ fn write_subtitle_bytes_inner(
 
     let target = resolve_write_encoding(&opts.encoding)?;
     let text = write_subtitle_text(script, format, opts)?;
-
-    match target {
-        TargetWriteEncoding::Utf32Le => {
-            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            let mut out = Vec::with_capacity(4 + stripped.len() * 4);
-            out.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x00]);
-            for ch in stripped.chars() {
-                out.extend_from_slice(&(ch as u32).to_le_bytes());
-            }
-            Ok(out)
-        }
-        TargetWriteEncoding::Utf32Be => {
-            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            let mut out = Vec::with_capacity(4 + stripped.len() * 4);
-            out.extend_from_slice(&[0x00, 0x00, 0xFE, 0xFF]);
-            for ch in stripped.chars() {
-                out.extend_from_slice(&(ch as u32).to_be_bytes());
-            }
-            Ok(out)
-        }
-        TargetWriteEncoding::Viscii => {
-            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            encode_viscii(stripped, allow_lossy)
-        }
-        TargetWriteEncoding::Extra(extra) => {
-            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            ext_encodings::encode_extra(stripped, extra, allow_lossy)
-        }
-        TargetWriteEncoding::Whatwg(enc) => {
-            if enc == UTF_8 {
-                return Ok(text.into_bytes());
-            }
-            if enc == UTF_16LE {
-                let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-                let mut out = Vec::with_capacity(2 + stripped.len() * 2);
-                out.extend_from_slice(&[0xFF, 0xFE]);
-                for unit in stripped.encode_utf16() {
-                    out.extend_from_slice(&unit.to_le_bytes());
-                }
-                return Ok(out);
-            }
-            if enc == UTF_16BE {
-                let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-                let mut out = Vec::with_capacity(2 + stripped.len() * 2);
-                out.extend_from_slice(&[0xFE, 0xFF]);
-                for unit in stripped.encode_utf16() {
-                    out.extend_from_slice(&unit.to_be_bytes());
-                }
-                return Ok(out);
-            }
-
-            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            let (encoded, actual_enc, had_unmappable) = enc.encode(stripped);
-            if had_unmappable {
-                if enc == WINDOWS_1258 {
-                    let decomposed = decompose_vn_for_windows_1258(stripped);
-                    let (re_encoded, re_enc, still_unmappable) = enc.encode(&decomposed);
-                    if still_unmappable && !allow_lossy {
-                        return Err(SubtitleFormatError::UnmappableCharacters {
-                            encoding: re_enc.name().to_owned(),
-                        });
-                    }
-                    return Ok(re_encoded.into_owned());
-                }
-                if !allow_lossy {
-                    return Err(SubtitleFormatError::UnmappableCharacters {
-                        encoding: actual_enc.name().to_owned(),
-                    });
-                }
-            }
-            Ok(encoded.into_owned())
-        }
+    let default_bom = matches!(
+        target,
+        TargetWriteEncoding::Utf32Le | TargetWriteEncoding::Utf32Be
+    ) || matches!(
+        target,
+        TargetWriteEncoding::Whatwg(enc) if enc == UTF_16LE || enc == UTF_16BE
+    );
+    if matches!(target, TargetWriteEncoding::Whatwg(enc) if enc == UTF_8) {
+        return Ok(text.into_bytes());
     }
+    encode_text_with_target(&text, target, default_bom, allow_lossy).map(|(bytes, _)| bytes)
 }
 
 /// Serializes `script` to bytes in the specified [`SubtitleFormat`] and `opts.encoding`.
@@ -1324,5 +1385,33 @@ mod tests {
             assert!(warn.is_none(), "label={label} warn={warn:?}");
             assert!(decoded.contains(text), "label={label} decoded={decoded}");
         }
+    }
+
+    #[test]
+    fn w14_6b_ui_57_encode_text_for_save_honors_bom_and_reports_unmappable() {
+        let sample = "\u{FEFF}Dialogue: Hello 世界";
+        let (utf8_no_bom, u1) = crate::encode_text_for_save(sample, "UTF-8", false);
+        assert!(!u1);
+        assert!(!utf8_no_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(
+            std::str::from_utf8(&utf8_no_bom).expect("valid utf8"),
+            "Dialogue: Hello 世界"
+        );
+
+        let (utf8_bom, u2) = crate::encode_text_for_save("Dialogue: Hello", "UTF-8", true);
+        assert!(!u2);
+        assert!(utf8_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let (u16_no_bom, u3) = crate::encode_text_for_save("Hi", "UTF-16LE", false);
+        assert!(!u3);
+        assert_eq!(u16_no_bom, b"H\0i\0");
+
+        let (u16_bom, u4) = crate::encode_text_for_save("Hi", "UTF-16BE", true);
+        assert!(!u4);
+        assert_eq!(u16_bom, b"\xFE\xFF\0H\0i");
+
+        let (_bytes, had_unmappable) =
+            crate::encode_text_for_save("Hello 日本語", "windows-1252", false);
+        assert!(had_unmappable);
     }
 }

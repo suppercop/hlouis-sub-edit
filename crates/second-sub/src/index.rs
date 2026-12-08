@@ -348,16 +348,6 @@ impl IntervalIndex {
         }
     }
 
-    /// Updates the group of a single row without touching interval geometry.
-    pub fn set_row_group(&mut self, row: usize, group: MatchGroup) {
-        if let Some(entry) = self.entries.get_mut(row)
-            && entry.group != group
-        {
-            entry.group = group;
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
     /// Incrementally updates one row's start/end timing (and optionally group) in O(log n)
     /// search + local `prefix_max_end` repair. Zero heap allocations.
     pub fn update_row(

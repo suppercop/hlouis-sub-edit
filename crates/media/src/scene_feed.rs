@@ -474,6 +474,7 @@ pub struct CachedRgbaSource {
     width: u32,
     height: u32,
     frame_count: u32,
+    cancel: Option<Arc<AtomicBool>>,
     reader: LazyReader,
 }
 
@@ -495,8 +496,22 @@ impl CachedRgbaSource {
             width,
             height,
             frame_count,
+            cancel: None,
             reader: LazyReader::Unopened,
         }
+    }
+
+    /// Attaches a shared cooperative cancellation flag aborted by `cancel_flag`.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns the attached cooperative cancellation flag, if configured.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Option<&Arc<AtomicBool>> {
+        self.cancel.as_ref()
     }
 
     #[must_use]
@@ -516,14 +531,32 @@ impl CachedRgbaSource {
 
     /// Decodes raw unsubtitled tightly-packed RGBA8 pixels (`width * height * 4`) into `out_rgba`.
     pub fn read_rgba_frame(&mut self, frame: u32, out_rgba: &mut Vec<u8>) -> bool {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return false;
+        }
         if frame >= self.frame_count || self.width == 0 || self.height == 0 {
             return false;
         }
         let Ok(expected) = crate::checked_rgba_frame_bytes(self.width, self.height) else {
             return false;
         };
-        self.reader
-            .ensure_open(&self.path, self.store.as_ref(), self.track, None);
+        self.reader.ensure_open(
+            &self.path,
+            self.store.as_ref(),
+            self.track,
+            self.cancel.as_ref(),
+        );
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return false;
+        }
         self.reader.decode_rgba_into(frame as usize, out_rgba) && out_rgba.len() == expected
     }
 }
@@ -951,5 +984,23 @@ mod tests {
                 50, 60, 70, 80, 80, // row 2 padded by duplicating row 1
             ]
         );
+    }
+
+    #[test]
+    fn w14_6b_ui_80_cached_rgba_source_with_cancel_stops_decode() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut src = CachedRgbaSource::new(
+            PathBuf::from("nonexistent_w14_rgba_cancel.mkv"),
+            None,
+            0,
+            64,
+            64,
+            10,
+        );
+        assert!(src.cancel_flag().is_none());
+        src = src.with_cancel(Arc::clone(&cancel));
+        assert!(src.cancel_flag().is_some());
+        let mut out = Vec::new();
+        assert!(!src.read_rgba_frame(0, &mut out));
     }
 }

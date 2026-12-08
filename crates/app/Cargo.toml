@@ -11,6 +11,7 @@ app-core = { path = "../app-core" }
 app-native = { path = "../app-native" }
 ass-core = { path = "../ass-core" }
 playback = { path = "../playback" }
+recovery = { path = "../recovery" }
 dark-light.workspace = true
 eframe.workspace = true
 egui.workspace = true

@@ -279,4 +279,48 @@ mod tests {
         assert_eq!(Locale::from_tag("en-US"), Locale::En);
         assert_eq!(Locale::from_tag("vienna"), Locale::En);
     }
+
+    #[test]
+    fn en_and_vi_ftl_contain_no_unescaped_literal_braces() {
+        for (name, src) in [("en.ftl", EN_FTL), ("vi.ftl", VI_FTL)] {
+            for (line_no, raw) in src.lines().enumerate() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let Some((_, val)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let bytes = val.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'{' {
+                        let close = val[i + 1..].find('}').unwrap_or_else(|| {
+                            panic!("{name}:{}: unclosed '{{' in `{val}`", line_no + 1)
+                        });
+                        let inner = val[i + 1..i + 1 + close].trim();
+                        assert!(
+                            inner.starts_with('$') && inner.len() > 1,
+                            "{name}:{}: raw brace placeholder `{{{inner}}}` violates Fluent syntax",
+                            line_no + 1
+                        );
+                        i += close + 2;
+                    } else {
+                        assert_ne!(
+                            bytes[i],
+                            b'}',
+                            "{name}:{}: stray '}}' in `{val}`",
+                            line_no + 1
+                        );
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let en = Catalog::for_locale(Locale::En);
+        assert_ne!(
+            en.get("cmd-auto-kara-templater"),
+            en.get("cmd-auto-kara-apply")
+        );
+    }
 }

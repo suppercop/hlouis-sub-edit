@@ -135,6 +135,18 @@ fn wait_audio_ready(app: &mut EditorApp, ctx: &egui::Context, min_dur_ms: i64, l
     panic!("{label}: timed out waiting for decode");
 }
 
+fn wait_wav_export(app: &mut EditorApp, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        app.media_pre_show(&ZeroClock);
+        if !app.is_wav_export_in_progress() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{label}: timed out waiting for WAV export");
+}
+
 fn verify_ogg_decode_peaks_spectrum_and_float_export(name: &str, bytes: &[u8]) {
     let dir = TempDir::new().expect("tempdir");
     let ogg_path = dir.path().join(name);
@@ -202,6 +214,7 @@ fn verify_ogg_decode_peaks_spectrum_and_float_export(name: &str, bytes: &[u8]) {
     app.shell.grid.model.set_selection(Some(0), &[0, 1]);
     app.execute_command("audio/save/clip")
         .expect("export ogg clip");
+    wait_wav_export(&mut app, name);
 
     let wav_bytes = std::fs::read(&out_wav).expect("read exported wav");
     let parsed = parse_wav_file(&wav_bytes);
@@ -271,6 +284,7 @@ fn w12_native_stereo_24bit_wav_exports_as_lossless_stereo_24bit() {
     app.shell.audio.active_selection.end_ms = 200;
     app.execute_command("audio/save/clip")
         .expect("export 24bit clip");
+    wait_wav_export(&mut app, "24-bit WAV export");
 
     let wav_bytes = std::fs::read(&out_wav).expect("read exported 24bit wav");
     let parsed = parse_wav_file(&wav_bytes);

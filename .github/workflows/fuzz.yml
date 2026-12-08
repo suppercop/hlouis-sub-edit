@@ -48,6 +48,7 @@ jobs:
           - fuzz_hlouis_tools
           - fuzz_mkv_import
           - fuzz_kara_templater
+          - fuzz_automation4
 
     steps:
       - name: Checkout
@@ -109,6 +110,9 @@ jobs:
               ;;
             fuzz_spellcheck)
               find crates/spellcheck/dicts -type f -size -256k \( -name '*.aff' -o -name '*.dic' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_automation4)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k -name '*.lua' -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
               ;;
           esac
 

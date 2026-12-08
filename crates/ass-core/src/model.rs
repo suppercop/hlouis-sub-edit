@@ -94,6 +94,14 @@ impl SmallStr {
     }
 
     #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::Inline { len: 0, .. })
     }
@@ -1622,8 +1630,40 @@ impl Default for AssEvent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CsvField {
+    Style,
+    Name,
+    Effect,
+}
+
 #[allow(missing_docs)]
 impl AssEvent {
+    #[inline]
+    pub(crate) fn update_csv_clean_after(&mut self, field_dirty: bool, edited: CsvField) {
+        if field_dirty {
+            self.clean_flags &= !CLEAN_CSV_FIELDS;
+        } else if (self.clean_flags & CLEAN_CSV_FIELDS) == 0 {
+            let others_clean = match edited {
+                CsvField::Style => {
+                    !crate::serializer::has_csv_forbidden(self.name.as_bytes())
+                        && !crate::serializer::has_csv_forbidden(self.effect.as_bytes())
+                }
+                CsvField::Name => {
+                    !crate::serializer::has_csv_forbidden(self.style.as_bytes())
+                        && !crate::serializer::has_csv_forbidden(self.effect.as_bytes())
+                }
+                CsvField::Effect => {
+                    !crate::serializer::has_csv_forbidden(self.style.as_bytes())
+                        && !crate::serializer::has_csv_forbidden(self.name.as_bytes())
+                }
+            };
+            if others_clean {
+                self.clean_flags |= CLEAN_CSV_FIELDS;
+            }
+        }
+    }
+
     /// Creates a new `Dialogue` event with the given start, end, and text.
     #[must_use]
     pub fn dialogue(start: AssTime, end: AssTime, text: impl Into<String>) -> Self {
@@ -1656,8 +1696,9 @@ impl AssEvent {
     ) -> Self {
         let is_default_style = style == "Default";
         let is_empty_name = name.is_empty();
-        let dirty_csv = (!is_default_style && style.contains([',', '\r', '\n']))
-            || (!is_empty_name && name.contains([',', '\r', '\n']));
+        let dirty_csv = (!is_default_style
+            && crate::serializer::has_csv_forbidden(style.as_bytes()))
+            || (!is_empty_name && crate::serializer::has_csv_forbidden(name.as_bytes()));
         let clean_flags =
             (if dirty_csv { 0 } else { CLEAN_CSV_FIELDS }) | extradata_prefix_flag(&text);
         Self {
@@ -1752,8 +1793,10 @@ impl AssEvent {
     }
     #[inline]
     pub fn set_style(&mut self, value: impl Into<String>) {
-        self.style = SmallStr::from_string(value.into());
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        let value = value.into();
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
+        self.style = SmallStr::from_string(value);
+        self.update_csv_clean_after(dirty, CsvField::Style);
         self.raw_line = None;
     }
 
@@ -1764,8 +1807,10 @@ impl AssEvent {
     }
     #[inline]
     pub fn set_name(&mut self, value: impl Into<String>) {
-        self.name = SmallStr::from_string(value.into());
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        let value = value.into();
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
+        self.name = SmallStr::from_string(value);
+        self.update_csv_clean_after(dirty, CsvField::Name);
         self.raw_line = None;
     }
 
@@ -1809,8 +1854,10 @@ impl AssEvent {
     }
     #[inline]
     pub fn set_effect(&mut self, value: impl Into<String>) {
-        self.effect = SmallStr::from_string(value.into());
-        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        let value = value.into();
+        let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
+        self.effect = SmallStr::from_string(value);
+        self.update_csv_clean_after(dirty, CsvField::Effect);
         self.raw_line = None;
     }
 
@@ -2029,5 +2076,83 @@ mod event_index_tests {
             .map(AssEvent::text)
             .collect();
         assert_eq!(texts, vec!["SecondSection", "Appended"]);
+    }
+
+    #[test]
+    fn event_clean_flags_preserved_on_clean_edits_and_cleared_on_dirty_values() {
+        let s = AssTime::ZERO;
+        let e = AssTime::from_cs(100);
+
+        let mut ev = AssEvent::dialogue(s, e, "Line 0: Xin chào こんにちは");
+        // CLEAN_TEXT_NO_CRLF is intentionally not eagerly scanned in dialogue()/set_text().
+        assert_eq!(
+            ev.clean_flags & (CLEAN_CSV_FIELDS | CLEAN_TEXT_NO_CRLF),
+            CLEAN_CSV_FIELDS
+        );
+
+        ev.set_name("Speaker");
+        assert_eq!(
+            ev.clean_flags & (CLEAN_CSV_FIELDS | CLEAN_TEXT_NO_CRLF),
+            CLEAN_CSV_FIELDS
+        );
+        ev.set_style("MainStyle");
+        assert_ne!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+        ev.set_effect("fx");
+        assert_ne!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+
+        // Dirty CSV field clears CLEAN_CSV_FIELDS.
+        ev.set_name("bad,name");
+        assert_eq!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+
+        // Fixing name when another CSV field is still dirty keeps CLEAN_CSV_FIELDS clear.
+        ev.set_style("bad\nstyle");
+        ev.set_name("Speaker");
+        assert_eq!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+
+        // Fixing the last dirty CSV field restores CLEAN_CSV_FIELDS.
+        ev.set_style("Default");
+        assert_ne!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+
+        // Dirty newline in text keeps CLEAN_TEXT_NO_CRLF clear; set_text keeps CLEAN_CSV_FIELDS
+        // intact while clearing CLEAN_TEXT_NO_CRLF without eager text scan.
+        let dirty_ctor = AssEvent::dialogue(s, e, "line1\nline2");
+        assert_ne!(dirty_ctor.clean_flags & CLEAN_CSV_FIELDS, 0);
+        assert_eq!(dirty_ctor.clean_flags & CLEAN_TEXT_NO_CRLF, 0);
+
+        ev.set_text("line1\r\nline2");
+        assert_ne!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+        assert_eq!(ev.clean_flags & CLEAN_TEXT_NO_CRLF, 0);
+        ev.set_text("clean line");
+        assert_ne!(ev.clean_flags & CLEAN_CSV_FIELDS, 0);
+        assert_eq!(ev.clean_flags & CLEAN_TEXT_NO_CRLF, 0);
+
+        // Dirty values serialize identically sanitized, including when style/name cache applies.
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let mut cached_style_ev = AssEvent::dialogue(s, e, "ok");
+        cached_style_ev.set_name("Speaker");
+        cached_style_ev.clean_flags &= !CLEAN_CSV_FIELDS; // force serializer cached-clean path
+        sec.push_event(cached_style_ev);
+
+        let mut cached_same_ev = AssEvent::dialogue(s, e, "ok2");
+        cached_same_ev.set_name("Speaker");
+        cached_same_ev.clean_flags &= !CLEAN_CSV_FIELDS;
+        sec.push_event(cached_same_ev);
+
+        let mut dirty_ev = AssEvent::dialogue(s, e, "line1\nline2");
+        dirty_ev.set_name("bad,name");
+        sec.push_event(dirty_ev);
+
+        let mut dirty_nl_name = AssEvent::dialogue(s, e, "ok3");
+        dirty_nl_name.set_name("bad\nname");
+        sec.push_event(dirty_nl_name);
+
+        let out = serialize_ass(&script);
+        assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:01.00,Default,Speaker,0,0,0,,ok"));
+        assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:01.00,Default,Speaker,0,0,0,,ok2"));
+        assert!(
+            out.contains("Dialogue: 0,0:00:00.00,0:00:01.00,Default,badname,0,0,0,,line1\\Nline2")
+        );
+        assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:01.00,Default,badname,0,0,0,,ok3"));
     }
 }

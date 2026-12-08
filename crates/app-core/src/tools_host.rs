@@ -14,8 +14,10 @@ use frame_tools::transform_framerate;
 use keyframes::{TimeType, Timecodes};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use ui_dialogs::FrameCheckRow;
 use version_check::{
@@ -85,7 +87,12 @@ pub(crate) fn apply_transform_framerate_dialog(app: &mut EditorApp) -> Result<()
     let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
         crate::reconcile::TimingProvenance::AudioOrTyped
     });
-    app.commit_and_sync_tracked("transform framerate", cmd, CommitType::TIMES, &tracked)?;
+    app.commit_and_sync_tracked(
+        "transform framerate",
+        cmd,
+        CommitType::TIMES.union(CommitType::TEXT),
+        &tracked,
+    )?;
 
     let src_str = format!("{:.3}", tf.input_fps);
     let dst_str = format!("{:.3}", tf.output_fps);
@@ -109,7 +116,7 @@ pub(crate) fn open_procedural_audio(app: &mut EditorApp, kind: ProceduralAudioKi
     let dur_ms = provider.duration_ms();
     app.stop_audio_only();
     let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
-    app.shell.attach_audio(dur_ms, markers);
+    app.attach_audio_preserving_view_prefs(dur_ms, markers);
     app.audio = Some(Box::new(provider));
     app.audio_path = None;
     app.shell.audio_tracks.clear();
@@ -234,6 +241,26 @@ where
     Ok(())
 }
 
+/// Maximum PCM payload bytes representable inside a standard 4 GiB RIFF WAV chunk.
+pub const MAX_WAV_PAYLOAD_BYTES: u64 = (u32::MAX - 68) as u64;
+
+/// Rejects audio payloads exceeding `MAX_WAV_PAYLOAD_BYTES` before creating temporary files (`#35`).
+pub fn check_wav_payload_limit(payload_bytes: u64) -> Result<(), String> {
+    if payload_bytes > MAX_WAV_PAYLOAD_BYTES {
+        return Err(format!(
+            "WAV audio clip payload ({payload_bytes} bytes) exceeds 4 GiB RIFF WAV limit ({MAX_WAV_PAYLOAD_BYTES} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+/// Active background audio-clip WAV export job handle owned by `TransportState` (`#35`).
+pub(crate) struct WavExportJob {
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) rx: mpsc::Receiver<Result<PathBuf, AppError>>,
+    pub(crate) join_handle: Option<JoinHandle<()>>,
+}
+
 /// Writes `[start_ms..end_ms]` mono PCM samples from `audio` into a 16-bit WAV file atomically.
 pub fn write_audio_clip_wav(
     path: &Path,
@@ -250,12 +277,18 @@ pub fn write_audio_clip_wav(
     }
     let clamped_start = start_ms.clamp(0, dur_ms - 1);
     let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let start_sample =
-        ((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000) as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let end_sample = ((u128::try_from(clamped_end).unwrap_or(0) * u128::from(sr)) / 1_000) as usize;
-    let total = end_sample.saturating_sub(start_sample).max(1);
+        u64::try_from((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(0);
+    let end_sample =
+        u64::try_from((u128::try_from(clamped_end).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(0);
+    let total_u64 = end_sample.saturating_sub(start_sample).max(1);
+    check_wav_payload_limit(total_u64.saturating_mul(2)).map_err(AppError::Audio)?;
+    let total = usize::try_from(total_u64)
+        .map_err(|_| AppError::Audio("audio clip length overflows address space".to_owned()))?;
+    let start_idx = usize::try_from(start_sample)
+        .map_err(|_| AppError::Audio("audio clip start overflows address space".to_owned()))?;
 
     let spec = hound::WavSpec {
         channels: 1,
@@ -268,7 +301,7 @@ pub fn write_audio_clip_wav(
         let mut offset = 0usize;
         while offset < total {
             let chunk = (total - offset).min(16_384);
-            audio.read_mono_i16(start_sample.saturating_add(offset), chunk, &mut buf);
+            audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut buf);
             if buf.is_empty() {
                 for _ in 0..chunk {
                     writer
@@ -295,12 +328,47 @@ pub fn write_audio_clip_wav(
     })
 }
 
+fn write_mono_samples_wav(
+    path: &Path,
+    sample_rate: u32,
+    samples: &[i16],
+    cancel: &AtomicBool,
+) -> Result<(), AppError> {
+    let payload_bytes = u64::try_from(samples.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    check_wav_payload_limit(payload_bytes).map_err(AppError::Audio)?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sample_rate.max(1),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    write_wav_atomic(path, spec, |writer| {
+        for (i, &s) in samples.iter().enumerate() {
+            if i.trailing_zeros() >= 14 && cancel.load(Ordering::Relaxed) {
+                return Err("WAV export cancelled.".to_owned());
+            }
+            writer
+                .write_sample(s)
+                .map_err(|e| format!("WAV write error: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
 fn write_native_samples_to_wav(
     writer: &mut hound::WavWriter<&mut BufWriter<File>>,
     bytes: &[u8],
     spec: crate::media::ClipSourceSpec,
 ) -> Result<(), String> {
     let bps = spec.bytes_per_sample as usize;
+    if bps == 0 || !bytes.len().is_multiple_of(bps) {
+        return Err(format!(
+            "invalid native sample buffer length {} for sample width {bps}",
+            bytes.len()
+        ));
+    }
     if spec.is_float || bps == 8 {
         match bps {
             4 => {
@@ -384,11 +452,12 @@ fn write_native_samples_to_wav(
     Ok(())
 }
 
-fn write_clip_reader_wav(
+fn write_clip_reader_wav_cancellable(
     path: &Path,
     reader: &mut dyn crate::media::ClipFrameReader,
     start_ms: i64,
     end_ms: i64,
+    cancel: &AtomicBool,
 ) -> Result<(), AppError> {
     let src = reader.spec();
     let sr = src.sample_rate.max(1);
@@ -424,6 +493,10 @@ fn write_clip_reader_wav(
     } else {
         (32, hound::SampleFormat::Int)
     };
+    let payload_bytes = total
+        .saturating_mul(u64::from(ch))
+        .saturating_mul(u64::from(bits_per_sample / 8));
+    check_wav_payload_limit(payload_bytes).map_err(AppError::Audio)?;
     let wav_spec = hound::WavSpec {
         channels: ch,
         sample_rate: sr,
@@ -435,6 +508,9 @@ fn write_clip_reader_wav(
         let mut raw = Vec::new();
         let mut remaining = total;
         while remaining > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("WAV export cancelled.".to_owned());
+            }
             let chunk = usize::try_from(remaining.min(16_384)).unwrap_or(16_384);
             let got = reader.read_frames(chunk, &mut raw)?;
             if got == 0 {
@@ -447,6 +523,16 @@ fn write_clip_reader_wav(
         }
         Ok(())
     })
+}
+
+fn write_clip_reader_wav(
+    path: &Path,
+    reader: &mut dyn crate::media::ClipFrameReader,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), AppError> {
+    let cancel = AtomicBool::new(false);
+    write_clip_reader_wav_cancellable(path, reader, start_ms, end_ms, &cancel)
 }
 
 /// Exports `[start_ms..end_ms]` from `audio` to `dest` with full source fidelity when available,
@@ -556,7 +642,10 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
     Ok(())
 }
 
-pub(crate) fn save_audio_clip_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+pub(crate) fn save_audio_clip_dialog(
+    app: &mut EditorApp,
+    ctx: Option<&egui::Context>,
+) -> Result<(), AppError> {
     if app.audio.is_none() {
         return Err(AppError::Audio("no audio source is loaded".to_owned()));
     }
@@ -599,22 +688,226 @@ pub(crate) fn save_audio_clip_dialog(app: &mut EditorApp) -> Result<(), AppError
     else {
         return Ok(());
     };
+    start_background_wav_export(app, &dest, start_ms, end_ms, ctx.cloned())
+}
+
+enum ExportJobWork {
+    Prepared(crate::media::DirectWavClipWriter),
+    ClipFactory(crate::media::ClipReaderFactory),
+    MonoPcm { sr: u32, samples: Vec<i16> },
+}
+
+fn prepare_export_job_work(
+    audio: &dyn AudioProvider,
+    dest: &Path,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Option<ExportJobWork>, AppError> {
+    if let Some(prepared) = audio.prepare_wav_export(dest, start_ms, end_ms) {
+        return Ok(Some(ExportJobWork::Prepared(prepared)));
+    }
+    if let Some(clip_factory) = audio.prepare_clip_reader() {
+        let sr = audio.sample_rate().max(1);
+        let ch = audio.channels().max(1);
+        let dur_ms = audio.duration_ms().max(0);
+        if dur_ms > 0 && start_ms < dur_ms {
+            let cs = start_ms.clamp(0, dur_ms - 1);
+            let ce = end_ms.clamp(cs.saturating_add(1), dur_ms);
+            let start_sample =
+                u64::try_from((u128::try_from(cs).unwrap_or(0) * u128::from(sr)) / 1_000)
+                    .unwrap_or(0);
+            let end_sample =
+                u64::try_from((u128::try_from(ce).unwrap_or(0) * u128::from(sr)) / 1_000)
+                    .unwrap_or(0);
+            let total_u64 = end_sample.saturating_sub(start_sample).max(1);
+            check_wav_payload_limit(total_u64.saturating_mul(u64::from(ch)).saturating_mul(2))
+                .map_err(AppError::Audio)?;
+        }
+        return Ok(Some(ExportJobWork::ClipFactory(clip_factory)));
+    }
+    if audio.open_clip_reader().is_some() {
+        return Ok(None);
+    }
+    let sr = audio.sample_rate().max(1);
+    let dur_ms = audio.duration_ms().max(0);
+    if dur_ms <= 0 || start_ms >= dur_ms {
+        return Err(AppError::Audio(format!(
+            "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+        )));
+    }
+    let clamped_start = start_ms.clamp(0, dur_ms - 1);
+    let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms);
+    let start_sample =
+        u64::try_from((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(0);
+    let end_sample =
+        u64::try_from((u128::try_from(clamped_end).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(0);
+    let total_u64 = end_sample.saturating_sub(start_sample).max(1);
+    check_wav_payload_limit(total_u64.saturating_mul(2)).map_err(AppError::Audio)?;
+    let total = usize::try_from(total_u64)
+        .map_err(|_| AppError::Audio("audio clip length overflows address space".to_owned()))?;
+    let start_idx = usize::try_from(start_sample)
+        .map_err(|_| AppError::Audio("audio clip start overflows address space".to_owned()))?;
+    let mut samples = Vec::with_capacity(total);
+    let mut chunk_buf = Vec::with_capacity(16_384);
+    let mut offset = 0usize;
+    while offset < total {
+        let chunk = (total - offset).min(16_384);
+        audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut chunk_buf);
+        if chunk_buf.is_empty() {
+            samples.resize(samples.len().saturating_add(chunk), 0);
+        } else {
+            let copy_len = chunk_buf.len().min(chunk);
+            samples.extend_from_slice(&chunk_buf[..copy_len]);
+            if copy_len < chunk {
+                samples.resize(samples.len().saturating_add(chunk - copy_len), 0);
+            }
+        }
+        offset = offset.saturating_add(chunk);
+    }
+    Ok(Some(ExportJobWork::MonoPcm { sr, samples }))
+}
+
+pub(crate) fn start_background_wav_export(
+    app: &mut EditorApp,
+    dest: &Path,
+    start_ms: i64,
+    end_ms: i64,
+    wake: Option<egui::Context>,
+) -> Result<(), AppError> {
+    if let Some(mut prev) = app.transport.wav_export_job.take() {
+        prev.cancel.store(true, Ordering::Relaxed);
+        if let Some(h) = prev.join_handle.take() {
+            app.transport
+                .retired_wav_handles
+                .retain(|j| !j.is_finished());
+            app.transport.retired_wav_handles.push(h);
+        }
+    }
     let audio = app
         .audio
         .as_deref()
         .ok_or_else(|| AppError::Audio("no audio source is loaded".to_owned()))?;
-    export_audio_clip_to_wav(&dest, audio, start_ms, end_ms)?;
-    let path_str = dest.display().to_string();
-    let mut msg = String::new();
-    if !app
-        .shell
-        .catalog
-        .format_into("status-audio-clip-saved", &[("path", &path_str)], &mut msg)
-    {
-        msg = format!("Saved audio clip to {path_str}");
-    }
-    app.notify_status(msg);
+    let Some(work) = prepare_export_job_work(audio, dest, start_ms, end_ms)? else {
+        let dur_ms = audio.duration_ms().max(0);
+        if dur_ms <= 0 || start_ms >= dur_ms {
+            return Err(AppError::Audio(format!(
+                "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+            )));
+        }
+        export_audio_clip_to_wav(dest, audio, start_ms, end_ms)?;
+        let path_str = dest.display().to_string();
+        app.notify_status(format!("Saved audio clip to {path_str}"));
+        return Ok(());
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+    let dest_job = dest.to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("hlouis-wav-export".to_owned())
+        .spawn(move || {
+            let res = match work {
+                ExportJobWork::Prepared(f) => f(&worker_cancel).map_err(AppError::Audio),
+                ExportJobWork::ClipFactory(factory) => {
+                    factory().map_err(AppError::Audio).and_then(|mut r| {
+                        write_clip_reader_wav_cancellable(
+                            &dest_job,
+                            &mut *r,
+                            start_ms,
+                            end_ms,
+                            &worker_cancel,
+                        )
+                    })
+                }
+                ExportJobWork::MonoPcm { sr, samples } => {
+                    write_mono_samples_wav(&dest_job, sr, &samples, &worker_cancel)
+                }
+            };
+            let _ = tx.send(res.map(|()| dest_job));
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        })
+        .map_err(AppError::Io)?;
+
+    app.notify_status(format!("Exporting audio clip to {}...", dest.display()));
+    app.transport.wav_export_job = Some(WavExportJob {
+        cancel,
+        rx,
+        join_handle: Some(handle),
+    });
     Ok(())
+}
+
+pub(crate) fn poll_wav_export(app: &mut EditorApp) {
+    let Some(mut job) = app.transport.wav_export_job.take() else {
+        return;
+    };
+    match job.rx.try_recv() {
+        Ok(res) => {
+            let cancelled = job.cancel.load(Ordering::Relaxed);
+            if let Some(h) = job.join_handle.take() {
+                app.transport
+                    .retired_wav_handles
+                    .retain(|j| !j.is_finished());
+                app.transport.retired_wav_handles.push(h);
+            }
+            if !cancelled {
+                match res {
+                    Ok(dest) => {
+                        let path_str = dest.display().to_string();
+                        let mut msg = String::new();
+                        if !app.shell.catalog.format_into(
+                            "status-audio-clip-saved",
+                            &[("path", &path_str)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Saved audio clip to {path_str}");
+                        }
+                        app.notify_status(msg);
+                    }
+                    Err(e) => {
+                        app.notify_error(format!("Save audio clip failed: {e}"));
+                    }
+                }
+            }
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            app.transport.wav_export_job = Some(job);
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            if let Some(h) = job.join_handle.take() {
+                app.transport
+                    .retired_wav_handles
+                    .retain(|j| !j.is_finished());
+                app.transport.retired_wav_handles.push(h);
+            }
+        }
+    }
+}
+
+/// Blocks until any active background WAV export job finishes (for deterministic tests).
+pub fn wait_for_wav_export(app: &mut EditorApp) {
+    let Some(mut job) = app.transport.wav_export_job.take() else {
+        return;
+    };
+    if let Some(h) = job.join_handle.take() {
+        let _ = h.join();
+    }
+    if let Ok(res) = job.rx.try_recv()
+        && !job.cancel.load(Ordering::Relaxed)
+    {
+        match res {
+            Ok(dest) => {
+                let path_str = dest.display().to_string();
+                app.notify_status(format!("Saved audio clip to {path_str}"));
+            }
+            Err(e) => app.notify_error(format!("Save audio clip failed: {e}")),
+        }
+    }
 }
 
 /// Converts a [`FrameCheckReport`] into UI mismatch rows for [`ActiveDialog::FrameCheck`].
@@ -644,7 +937,7 @@ pub fn report_to_frame_check_rows(report: &FrameCheckReport) -> Vec<FrameCheckRo
     rows
 }
 
-pub(crate) fn start_background_frame_check(app: &mut EditorApp) {
+pub(crate) fn start_background_frame_check(app: &mut EditorApp, wake: Option<egui::Context>) {
     if app.shell.playback.is_none() {
         app.shell.dialogs.frame_check.video_loaded = false;
         app.shell.dialogs.frame_check.checking = false;
@@ -658,21 +951,34 @@ pub(crate) fn start_background_frame_check(app: &mut EditorApp) {
         .map(|f| tc.frame_to_time_ms(f, TimeType::Exact))
         .collect();
     let script = app.shell.doc.script().clone();
+    let doc_inst = app.shell.doc.instance_id();
+    let doc_rev = app.shell.doc.revision();
+    let video_gen = app.transport.video_gen;
     app.shell.dialogs.frame_check.video_loaded = true;
     app.shell.dialogs.frame_check.checking = true;
     app.shell.dialogs.frame_check.error = None;
     let (tx, rx) = mpsc::channel();
-    app.transport.frame_check_rx = Some(rx);
+    app.transport.frame_check_rx = Some((doc_inst, doc_rev, video_gen, rx));
     std::thread::spawn(move || {
         let res = check_script(&script, &pts_ms, &tc, w, h).map_err(|e| e.to_string());
         let _ = tx.send(res);
+        if let Some(ctx) = wake {
+            ctx.request_repaint();
+        }
     });
 }
 
 pub(crate) fn poll_background_frame_check(app: &mut EditorApp) {
-    let Some(rx) = app.transport.frame_check_rx.take() else {
+    let Some((inst, rev, vgen, rx)) = app.transport.frame_check_rx.take() else {
         return;
     };
+    let still_current = inst == app.shell.doc.instance_id()
+        && rev == app.shell.doc.revision()
+        && vgen == app.transport.video_gen;
+    if !still_current {
+        app.shell.dialogs.frame_check.checking = false;
+        return;
+    }
     match rx.try_recv() {
         Ok(Ok(report)) => {
             let fc = &mut app.shell.dialogs.frame_check;
@@ -692,7 +998,7 @@ pub(crate) fn poll_background_frame_check(app: &mut EditorApp) {
             app.notify_error(format!("Frame check failed: {err}"));
         }
         Err(mpsc::TryRecvError::Empty) => {
-            app.transport.frame_check_rx = Some(rx);
+            app.transport.frame_check_rx = Some((inst, rev, vgen, rx));
         }
         Err(mpsc::TryRecvError::Disconnected) => {
             app.shell.dialogs.frame_check.checking = false;
@@ -785,9 +1091,9 @@ fn check_updates_with_transport(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn start_background_update_check(app: &mut EditorApp) {
+pub(crate) fn start_background_update_check(app: &mut EditorApp, wake: Option<egui::Context>) {
     let uc = &mut app.shell.dialogs.update_checker;
-    if !uc.dialog.opt_in {
+    if !uc.dialog.opt_in || !app.shell.settings.general.check_for_updates {
         uc.checking = false;
         uc.dialog.status = Some(Err(UpdateError::OptInDisabled.to_string()));
         return;
@@ -800,6 +1106,9 @@ pub(crate) fn start_background_update_check(app: &mut EditorApp) {
     std::thread::spawn(move || {
         let res = check_updates_with_transport(current, &CurlReleaseTransport);
         let _ = tx.send(res);
+        if let Some(ctx) = wake {
+            ctx.request_repaint();
+        }
     });
 }
 
@@ -842,5 +1151,68 @@ mod tests {
         );
         let status = check_updates_with_transport(pre, &transport).expect("update status");
         assert!(matches!(status, UpdateStatus::UpdateAvailable { .. }));
+    }
+
+    #[test]
+    fn w14_wav_export_limits_odd_bytes_and_frame_check_stale_video_gen() {
+        // #35: reject oversize RIFF WAV payloads and odd trailing sample bytes cleanly.
+        assert!(check_wav_payload_limit(MAX_WAV_PAYLOAD_BYTES).is_ok());
+        assert!(check_wav_payload_limit(MAX_WAV_PAYLOAD_BYTES + 1).is_err());
+
+        let tmp = tempfile::NamedTempFile::new().expect("tmp");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut bw = BufWriter::new(File::create(tmp.path()).expect("create"));
+        let mut writer = hound::WavWriter::new(&mut bw, spec).expect("wav writer");
+        let err = write_native_samples_to_wav(
+            &mut writer,
+            &[1u8, 2, 3], // 3 bytes for 2-byte PCM16 sample width
+            crate::media::ClipSourceSpec {
+                sample_rate: 48_000,
+                channels: 1,
+                bytes_per_sample: 2,
+                bits_per_sample: 16,
+                num_samples: 100,
+                is_float: false,
+            },
+        )
+        .expect_err("odd trailing byte must error cleanly");
+        assert!(err.contains("invalid native sample buffer length"));
+
+        // #122: frame_check ignores stale video_gen reports after transport.invalidate().
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let (tx, rx) = mpsc::channel();
+        app.shell.dialogs.frame_check.checking = true;
+        let stale_gen = app.transport.video_gen;
+        app.transport.frame_check_rx = Some((
+            app.shell.doc.instance_id(),
+            app.shell.doc.revision(),
+            stale_gen,
+            rx,
+        ));
+        app.transport.invalidate();
+        assert_ne!(app.transport.video_gen, stale_gen);
+        let _ = tx.send(Ok(frame_check::FrameCheckReport {
+            results: Vec::new(),
+            frames: 0,
+        }));
+        poll_background_frame_check(&mut app);
+        assert!(!app.shell.dialogs.frame_check.has_run);
+        assert_eq!(app.shell.dialogs.frame_check.mismatches.len(), 0);
+        assert!(!app.shell.dialogs.frame_check.checking);
+
+        // #136-app: start_background_update_check honours check_for_updates=false.
+        app.shell.dialogs.update_checker.dialog.opt_in = true;
+        app.shell.settings.general.check_for_updates = false;
+        start_background_update_check(&mut app, None);
+        assert!(!app.shell.dialogs.update_checker.checking);
+        assert!(matches!(
+            app.shell.dialogs.update_checker.dialog.status,
+            Some(Err(_))
+        ));
     }
 }

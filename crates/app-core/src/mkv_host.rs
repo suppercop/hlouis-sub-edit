@@ -1,0 +1,683 @@
+//! Non-blocking, cancellable Matroska (`MKV`/`MKA`/`MKS`) scan, preview, and import workers
+//! (`#50` & `#53`) connecting `mkv-import` / `ui-mkv-import` to `EditorApp`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+
+use document::DocumentController;
+use mkv_import::{
+    ImportError, ImportOutput, MultiTrackMode, TrackPickerModel,
+    import_tracks_with_warnings_cancellable,
+};
+use mkv_subs::{MkvError, list_tracks_cancellable};
+use ui_dialogs::ActiveDialog;
+use ui_mkv_import::MkvImportDialogState;
+
+use crate::{AppError, EditorApp};
+
+pub(crate) enum MkvScanResult {
+    AutoImported {
+        path: PathBuf,
+        output: ImportOutput,
+        warnings: Vec<String>,
+    },
+    ShowPicker {
+        path: PathBuf,
+        picker: TrackPickerModel,
+    },
+    Cancelled,
+    Err(String),
+}
+
+pub(crate) struct MkvScanJob {
+    pub doc_instance_id: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub progress_bits: Arc<AtomicU32>,
+    pub rx: mpsc::Receiver<MkvScanResult>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(crate) struct MkvPreviewResult {
+    pub path: PathBuf,
+    pub track_number: u64,
+    pub picker: TrackPickerModel,
+    pub error: Option<String>,
+}
+
+pub(crate) struct MkvPreviewJob {
+    pub track_number: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: mpsc::Receiver<MkvPreviewResult>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(crate) struct MkvImportJob {
+    pub doc_instance_id: u64,
+    pub path: PathBuf,
+    pub cancel: Arc<AtomicBool>,
+    pub progress_bits: Arc<AtomicU32>,
+    pub rx: mpsc::Receiver<Result<(ImportOutput, Vec<String>), ImportError>>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[inline]
+fn request_wake(wake: Option<&egui::Context>) {
+    if let Some(ctx) = wake {
+        ctx.request_repaint();
+    }
+}
+
+fn retire_handle(app: &mut EditorApp, handle: Option<std::thread::JoinHandle<()>>) {
+    app.transport
+        .retired_mkv_handles
+        .retain(|h| !h.is_finished());
+    if let Some(h) = handle
+        && !h.is_finished()
+    {
+        app.transport.retired_mkv_handles.push(h);
+    }
+}
+
+fn is_import_cancelled(err: &ImportError) -> bool {
+    matches!(err, ImportError::Mkv(MkvError::Cancelled))
+}
+
+fn update_atomic_progress(bits: &AtomicU32, done: u64, total: u64, wake: Option<&egui::Context>) {
+    #[allow(clippy::cast_possible_truncation)]
+    let frac = if total > 0 {
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    bits.store(frac.to_bits(), Ordering::Relaxed);
+    request_wake(wake);
+}
+
+fn run_mkv_scan_worker(
+    path: PathBuf,
+    cancel: &AtomicBool,
+    progress_bits: &Arc<AtomicU32>,
+    wake: Option<&egui::Context>,
+) -> MkvScanResult {
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) => return MkvScanResult::Err(e.to_string()),
+    };
+    let mut reader = BufReader::new(file);
+    let tracks = match list_tracks_cancellable(&mut reader, Some(cancel)) {
+        Ok(t) => t,
+        Err(MkvError::Cancelled) => return MkvScanResult::Cancelled,
+        Err(e) => return MkvScanResult::Err(e.to_string()),
+    };
+    let mut picker = TrackPickerModel::from_tracks(&tracks);
+    let selectable: Vec<u64> = picker
+        .rows()
+        .iter()
+        .filter(|r| r.selectable)
+        .map(|r| r.track_number)
+        .collect();
+
+    if selectable.len() == 1 {
+        if let Err(e) = reader.seek(SeekFrom::Start(0)) {
+            return MkvScanResult::Err(e.to_string());
+        }
+        let wake_cb = wake.cloned();
+        let prog_cb = Arc::clone(progress_bits);
+        return match import_tracks_with_warnings_cancellable(
+            reader,
+            &selectable,
+            MultiTrackMode::MergeSeparateStyles,
+            Some(cancel),
+            move |done, total| {
+                update_atomic_progress(&prog_cb, done, total, wake_cb.as_ref());
+            },
+        ) {
+            Ok((output, warnings)) => MkvScanResult::AutoImported {
+                path,
+                output,
+                warnings,
+            },
+            Err(ref e) if is_import_cancelled(e) => MkvScanResult::Cancelled,
+            Err(e) => MkvScanResult::Err(e.to_string()),
+        };
+    }
+
+    if let Some(first_num) = selectable.first().copied()
+        && let Ok(file2) = File::open(&path)
+        && let Err(ref e) =
+            picker.load_preview_cancellable(BufReader::new(file2), first_num, 5, Some(cancel))
+        && is_import_cancelled(e)
+    {
+        return MkvScanResult::Cancelled;
+    }
+    MkvScanResult::ShowPicker { path, picker }
+}
+
+/// Starts a background MKV subtitle scan (and auto-import if 1 selectable track exists).
+pub fn start_mkv_scan_job(app: &mut EditorApp, path: &Path) {
+    cancel_scan_and_preview_jobs(app);
+    if let Some(mut job) = app.transport.mkv_import_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, job.handle.take());
+    }
+
+    let path_owned = path.to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let progress_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    app.shell.mkv_dialog = MkvImportDialogState::default();
+    app.shell.mkv_dialog.in_progress = true;
+    app.shell.mkv_dialog.progress = 0.0;
+    app.shell.mkv_dialog.cancel_flag = Arc::clone(&cancel);
+    app.mkv_source_path = Some(path_owned.clone());
+    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+    app.last_open_dialog = app.shell.dialogs.open;
+
+    let doc_instance_id = app.shell.doc.instance_id();
+    let wake = app.wake_ctx.clone();
+    let cancel_t = Arc::clone(&cancel);
+    let progress_t = Arc::clone(&progress_bits);
+    let path_t = path_owned;
+    let (tx, rx) = mpsc::channel();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("hlouis-mkv-scan".to_owned())
+        .spawn(move || {
+            let outcome = run_mkv_scan_worker(path_t, &cancel_t, &progress_t, wake.as_ref());
+            let _ = tx.send(outcome);
+            request_wake(wake.as_ref());
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            app.transport.mkv_scan_job = Some(MkvScanJob {
+                doc_instance_id,
+                cancel,
+                progress_bits,
+                rx,
+                handle: Some(handle),
+            });
+        }
+        Err(err) => {
+            app.shell.mkv_dialog.in_progress = false;
+            app.shell.mkv_dialog.status_warning = Some(err.to_string());
+            app.notify_error(format!("MKV scan failed: {err}"));
+        }
+    }
+}
+
+/// Starts a background track preview load (`load_preview_cancellable`) for `track_num`.
+pub fn start_mkv_preview_job(app: &mut EditorApp, track_num: u64) {
+    if let Some(mut old) = app.transport.mkv_preview_job.take() {
+        old.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, old.handle.take());
+    }
+    let Some(path) = app.mkv_source_path.clone() else {
+        return;
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut worker_picker = app.shell.mkv_dialog.picker.clone();
+    let wake = app.wake_ctx.clone();
+    let cancel_t = Arc::clone(&cancel);
+    let path_t = path.clone();
+    let (tx, rx) = mpsc::channel();
+
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("hlouis-mkv-preview".to_owned())
+        .spawn(move || {
+            let error = match File::open(&path_t) {
+                Ok(file) => match worker_picker.load_preview_cancellable(
+                    BufReader::new(file),
+                    track_num,
+                    5,
+                    Some(&cancel_t),
+                ) {
+                    Ok(_) => None,
+                    Err(ref e) if is_import_cancelled(e) => return,
+                    Err(e) => Some(e.to_string()),
+                },
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = tx.send(MkvPreviewResult {
+                path: path_t,
+                track_number: track_num,
+                picker: worker_picker,
+                error,
+            });
+            request_wake(wake.as_ref());
+        })
+    {
+        app.transport.mkv_preview_job = Some(MkvPreviewJob {
+            track_number: track_num,
+            cancel,
+            rx,
+            handle: Some(handle),
+        });
+    }
+}
+
+/// Starts a non-blocking cancellable MKV track import worker for `mkv/import` (`#50` & `#53`).
+pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
+    let mkv_path = app
+        .mkv_source_path
+        .clone()
+        .ok_or_else(|| AppError::Mkv("no MKV source path set".to_owned()))?;
+    let (selected, mode) =
+        if let Some((pending_sel, pending_mode)) = app.shell.pending_mkv_import.take() {
+            (pending_sel, pending_mode)
+        } else {
+            (
+                app.shell.mkv_dialog.selected_track_numbers(),
+                app.shell.mkv_dialog.multi_mode,
+            )
+        };
+    if selected.is_empty() {
+        return Err(AppError::Mkv(
+            "no selectable MKV tracks selected".to_owned(),
+        ));
+    }
+
+    if let Some(mut old) = app.transport.mkv_import_job.take() {
+        old.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, old.handle.take());
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let progress_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    app.shell.mkv_dialog.cancel_flag = Arc::clone(&cancel);
+    app.shell.mkv_dialog.in_progress = true;
+    app.shell.mkv_dialog.progress = 0.0;
+    app.shell.mkv_dialog.status_warning = None;
+    app.shell.mkv_dialog.import_warnings.clear();
+    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+    app.last_open_dialog = app.shell.dialogs.open;
+
+    let doc_instance_id = app.shell.doc.instance_id();
+    let wake = app.wake_ctx.clone();
+    let cancel_t = Arc::clone(&cancel);
+    let progress_t = Arc::clone(&progress_bits);
+    let path_t = mkv_path.clone();
+    let (tx, rx) = mpsc::channel();
+
+    let handle = std::thread::Builder::new()
+        .name("hlouis-mkv-import".to_owned())
+        .spawn(move || {
+            let res = match File::open(&path_t) {
+                Ok(file) => {
+                    let wake_cb = wake.clone();
+                    let prog_cb = Arc::clone(&progress_t);
+                    import_tracks_with_warnings_cancellable(
+                        BufReader::new(file),
+                        &selected,
+                        mode,
+                        Some(&cancel_t),
+                        move |done, total| {
+                            update_atomic_progress(&prog_cb, done, total, wake_cb.as_ref());
+                        },
+                    )
+                }
+                Err(e) => Err(ImportError::Mkv(MkvError::Io(e))),
+            };
+            let _ = tx.send(res);
+            request_wake(wake.as_ref());
+        })
+        .map_err(|e| AppError::Mkv(e.to_string()))?;
+
+    app.transport.mkv_import_job = Some(MkvImportJob {
+        doc_instance_id,
+        path: mkv_path,
+        cancel,
+        progress_bits,
+        rx,
+        handle: Some(handle),
+    });
+    Ok(())
+}
+
+/// Cancels any active MKV scan/preview/import job cleanly (`mkv/cancel_reading`).
+pub fn cancel_mkv_jobs(app: &mut EditorApp) {
+    app.shell
+        .mkv_dialog
+        .cancel_flag
+        .store(true, Ordering::Relaxed);
+    let was_initial_scan =
+        app.transport.mkv_scan_job.is_some() && app.shell.mkv_dialog.picker.rows().is_empty();
+    cancel_scan_and_preview_jobs(app);
+    if let Some(mut job) = app.transport.mkv_import_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, job.handle.take());
+    }
+    app.shell.mkv_dialog.in_progress = false;
+    if was_initial_scan && app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
+        app.shell.dialogs.open = None;
+        app.last_open_dialog = None;
+        app.notify_status("MKV scan cancelled");
+    }
+}
+
+pub(crate) fn cancel_scan_and_preview_jobs(app: &mut EditorApp) {
+    if let Some(mut job) = app.transport.mkv_scan_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, job.handle.take());
+    }
+    if let Some(mut job) = app.transport.mkv_preview_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+        retire_handle(app, job.handle.take());
+    }
+}
+
+fn attach_extra_separate_mkv_tracks(
+    app: &mut EditorApp,
+    mkv_path: &Path,
+    stem: &str,
+    mut extra_tracks: Vec<(mkv_subs::TrackInfo, ass_core::ScriptFile)>,
+) {
+    if extra_tracks.is_empty() {
+        return;
+    }
+    let (sec_info, sec_script) = extra_tracks.remove(0);
+    let sec_label_path = mkv_path.with_file_name(format!("{stem}.track{}.ass", sec_info.number));
+    app.open_second_subtitle_script(
+        sec_script,
+        Some(sec_label_path),
+        second_sub::SecondSubFormat::Ass,
+    );
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+    crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+    if !extra_tracks.is_empty() {
+        let skipped: Vec<String> = extra_tracks
+            .iter()
+            .map(|(t, _)| format!("#{}", t.number))
+            .collect();
+        let note = format!(
+            "Loaded first track in main editor and track #{} in Secondary Subtitle; {} additional track(s) skipped: {}",
+            sec_info.number,
+            skipped.len(),
+            skipped.join(", ")
+        );
+        app.shell.dialogs.log_lines.push(format!("WARN  {note}"));
+        match app.shell.mkv_dialog.status_warning {
+            Some(ref mut existing) => {
+                existing.push_str("; ");
+                existing.push_str(&note);
+            }
+            None => app.shell.mkv_dialog.status_warning = Some(note),
+        }
+    }
+}
+
+/// Applies extracted MKV subtitle script(s) and extraction warnings onto `EditorApp`.
+pub(crate) fn apply_imported_mkv_output(
+    app: &mut EditorApp,
+    mkv_path: &Path,
+    out: ImportOutput,
+    warnings: &[String],
+) -> Result<usize, AppError> {
+    app.shell
+        .mkv_dialog
+        .record_import_result_with_warnings(Ok(&out), warnings, &app.shell.catalog);
+    for warn in warnings {
+        let trimmed = warn.trim();
+        if !trimmed.is_empty() {
+            app.shell.dialogs.log_lines.push(format!("WARN  {trimmed}"));
+        }
+    }
+
+    let no_tracks_msg = app
+        .shell
+        .catalog
+        .get("err-mkv-no-tracks-imported")
+        .unwrap_or("no tracks imported")
+        .to_owned();
+
+    let (primary_script, extra_tracks) = match out {
+        ImportOutput::Merged(s) => (s, Vec::new()),
+        ImportOutput::Separate(mut list) => {
+            if list.is_empty() {
+                return Err(AppError::Mkv(no_tracks_msg));
+            }
+            let (_, first) = list.remove(0);
+            (first, list)
+        }
+    };
+
+    let imported_lines = primary_script.events().count();
+    app.shell.doc = DocumentController::new(primary_script);
+    app.on_new_subtitle_doc_loaded();
+    app.transport.invalidate();
+    app.visual_drag.invalidate();
+    app.shell.video.overlay.pending_events.clear();
+    app.spell_sync.reset_keys();
+    app.close_confirmed = false;
+    app.stage1_tracker.reset_lines();
+    app.pending_reconcile = None;
+    app.pending_post_open = None;
+    app.current_path = None;
+    let stem = mkv_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mkv_subtitles");
+    app.shell.script_name = format!("{stem}.ass");
+    app.acquire_session_lock_inner(false);
+    app.sync_ui_from_doc();
+    app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
+
+    attach_extra_separate_mkv_tracks(app, mkv_path, stem, extra_tracks);
+
+    let lines_str = imported_lines.to_string();
+    let path_disp = mkv_path.display().to_string();
+    let mut msg = String::new();
+    if !app.shell.catalog.format_into(
+        "status-imported-lines",
+        &[("lines", &lines_str), ("path", &path_disp)],
+        &mut msg,
+    ) {
+        msg = format!("Imported {imported_lines} subtitle line(s) from '{path_disp}'");
+    }
+    if !app.shell.mkv_dialog.import_warnings.is_empty() {
+        let w_len = app.shell.mkv_dialog.import_warnings.len();
+        let _ = write!(msg, " ({w_len} warning(s))");
+    }
+    app.notify_status(msg);
+
+    if app.shell.mkv_dialog.status_warning.is_none()
+        && app.shell.dialogs.open == Some(ActiveDialog::MkvImport)
+    {
+        app.shell.dialogs.open = None;
+        app.last_open_dialog = None;
+    }
+
+    Ok(imported_lines)
+}
+
+/// Polls active background MKV scan, preview, and import jobs without blocking the UI thread.
+pub fn poll_mkv_jobs(app: &mut EditorApp) {
+    poll_scan_job(app);
+    poll_preview_job(app);
+    poll_import_job(app);
+}
+
+fn poll_scan_job(app: &mut EditorApp) {
+    let Some(ref job) = app.transport.mkv_scan_job else {
+        return;
+    };
+    if job.doc_instance_id != app.shell.doc.instance_id() {
+        let mut stale = app.transport.mkv_scan_job.take();
+        if let Some(ref mut j) = stale {
+            j.cancel.store(true, Ordering::Relaxed);
+            retire_handle(app, j.handle.take());
+        }
+        return;
+    }
+    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    app.shell.mkv_dialog.progress =
+        f32::from_bits(job.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+
+    match job.rx.try_recv() {
+        Ok(res) => {
+            if let Some(mut done_job) = app.transport.mkv_scan_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+            app.shell.mkv_dialog.in_progress = false;
+            app.shell.mkv_dialog.progress = 1.0;
+            match res {
+                MkvScanResult::AutoImported {
+                    path,
+                    output,
+                    warnings,
+                } => {
+                    if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings) {
+                        app.notify_error(format!("MKV import failed: {err}"));
+                    }
+                }
+                MkvScanResult::ShowPicker { path, picker } => {
+                    let cancel = Arc::clone(&app.shell.mkv_dialog.cancel_flag);
+                    cancel.store(false, Ordering::Relaxed);
+                    app.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
+                    app.shell.mkv_dialog.cancel_flag = cancel;
+                    app.mkv_source_path = Some(path);
+                    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+                    app.last_open_dialog = app.shell.dialogs.open;
+                }
+                MkvScanResult::Cancelled => {
+                    if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
+                        app.shell.dialogs.open = None;
+                        app.last_open_dialog = None;
+                    }
+                    app.notify_status("MKV scan cancelled");
+                }
+                MkvScanResult::Err(err) => {
+                    if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
+                        app.shell.dialogs.open = None;
+                        app.last_open_dialog = None;
+                    }
+                    crate::file_menu::show_error_loading_modal(app, &err);
+                }
+            }
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            if let Some(mut done_job) = app.transport.mkv_scan_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+            app.shell.mkv_dialog.in_progress = false;
+        }
+    }
+}
+
+fn poll_preview_job(app: &mut EditorApp) {
+    let Some(ref job) = app.transport.mkv_preview_job else {
+        return;
+    };
+    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    match job.rx.try_recv() {
+        Ok(res) => {
+            let expected_track = job.track_number;
+            if let Some(mut done_job) = app.transport.mkv_preview_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+            if app.mkv_source_path.as_ref() != Some(&res.path) || res.track_number != expected_track
+            {
+                return;
+            }
+            if let Some(err) = res.error {
+                app.shell
+                    .dialogs
+                    .log_lines
+                    .push(format!("WARN  MKV preview #{expected_track}: {err}"));
+                return;
+            }
+            // Preserve user's current checkbox selection state across preview worker update.
+            let sel_map: HashMap<u64, bool> = app
+                .shell
+                .mkv_dialog
+                .picker
+                .rows()
+                .iter()
+                .map(|r| (r.track_number, r.selected))
+                .collect();
+            let mut updated = res.picker;
+            for row in updated.rows_mut() {
+                if let Some(&sel) = sel_map.get(&row.track_number) {
+                    row.selected = sel;
+                }
+            }
+            app.shell.mkv_dialog.picker = updated;
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            if let Some(mut done_job) = app.transport.mkv_preview_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+        }
+    }
+}
+
+fn poll_import_job(app: &mut EditorApp) {
+    let Some(ref job) = app.transport.mkv_import_job else {
+        return;
+    };
+    if job.doc_instance_id != app.shell.doc.instance_id() {
+        let mut stale = app.transport.mkv_import_job.take();
+        if let Some(ref mut j) = stale {
+            j.cancel.store(true, Ordering::Relaxed);
+            retire_handle(app, j.handle.take());
+        }
+        app.shell.mkv_dialog.in_progress = false;
+        return;
+    }
+    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    app.shell.mkv_dialog.progress =
+        f32::from_bits(job.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+
+    match job.rx.try_recv() {
+        Ok(res) => {
+            let path = job.path.clone();
+            if let Some(mut done_job) = app.transport.mkv_import_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+            app.shell.mkv_dialog.in_progress = false;
+            app.shell.mkv_dialog.progress = 1.0;
+            match res {
+                Ok((out, warnings)) => {
+                    if let Err(err) = apply_imported_mkv_output(app, &path, out, &warnings) {
+                        app.notify_error(format!("mkv/import: {err}"));
+                    }
+                    app.transport.invalidate();
+                }
+                Err(ref err) if is_import_cancelled(err) => {
+                    app.notify_status("MKV import cancelled");
+                }
+                Err(err) => {
+                    app.shell.mkv_dialog.record_import_result_with_warnings(
+                        Err(&err),
+                        &[],
+                        &app.shell.catalog,
+                    );
+                    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+                    app.last_open_dialog = app.shell.dialogs.open;
+                    app.notify_error(format!("mkv/import: {err}"));
+                }
+            }
+        }
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            if let Some(mut done_job) = app.transport.mkv_import_job.take() {
+                retire_handle(app, done_job.handle.take());
+            }
+            app.shell.mkv_dialog.in_progress = false;
+        }
+    }
+}

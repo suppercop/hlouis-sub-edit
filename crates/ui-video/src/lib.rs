@@ -78,12 +78,95 @@ pub struct RgbaFrameRef<'a> {
     pub rgba: &'a [u8],
 }
 
+fn clamped_scaled_dims(w: usize, h: usize, max_side: usize) -> Option<(usize, usize)> {
+    if max_side == 0 || (w <= max_side && h <= max_side) {
+        return None;
+    }
+    let w128 = u128::try_from(w).ok()?;
+    let h128 = u128::try_from(h).ok()?;
+    let m128 = u128::try_from(max_side).ok()?;
+    let long = w128.max(h128);
+    let nw = usize::try_from(((w128 * m128) / long).max(1).min(m128)).ok()?;
+    let nh = usize::try_from(((h128 * m128) / long).max(1).min(m128)).ok()?;
+    Some((nw, nh))
+}
+
+fn downscale_src_x_map(src_w: usize, dst_w: usize) -> Option<Vec<usize>> {
+    let sw = u128::try_from(src_w).ok()?;
+    let dw = u128::try_from(dst_w.max(1)).ok()?;
+    let mut map = Vec::with_capacity(dst_w);
+    for x in 0..dst_w {
+        let sx = usize::try_from((u128::try_from(x).ok()? * sw) / dw)
+            .ok()?
+            .min(src_w.saturating_sub(1));
+        map.push(sx);
+    }
+    Some(map)
+}
+
+fn downscale_rgba_frame(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<std::sync::Arc<ColorImage>> {
+    let x_map = downscale_src_x_map(src_w, dst_w)?;
+    let sh = u128::try_from(src_h).ok()?;
+    let dh = u128::try_from(dst_h.max(1)).ok()?;
+    let mut out = vec![0u8; dst_w.checked_mul(dst_h)?.checked_mul(4)?];
+    for (y, dst_row) in out.chunks_exact_mut(dst_w * 4).enumerate() {
+        let sy = usize::try_from((u128::try_from(y).ok()? * sh) / dh)
+            .ok()?
+            .min(src_h.saturating_sub(1));
+        let src_row = &rgba[(sy * src_w * 4)..((sy + 1) * src_w * 4)];
+        for (dst_px, &sx) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_map.iter()) {
+            let off = sx * 4;
+            dst_px.copy_from_slice(&src_row[off..off + 4]);
+        }
+    }
+    Some(std::sync::Arc::new(ColorImage::from_rgba_unmultiplied(
+        [dst_w, dst_h],
+        &out,
+    )))
+}
+
+fn downscale_color_image(
+    img: &ColorImage,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<std::sync::Arc<ColorImage>> {
+    let [src_w, src_h] = img.size;
+    if src_w == 0 || src_h == 0 || img.pixels.len() != src_w.checked_mul(src_h)? {
+        return None;
+    }
+    let x_map = downscale_src_x_map(src_w, dst_w)?;
+    let sh = u128::try_from(src_h).ok()?;
+    let dh = u128::try_from(dst_h.max(1)).ok()?;
+    let mut pixels = Vec::with_capacity(dst_w.checked_mul(dst_h)?);
+    for y in 0..dst_h {
+        let sy = usize::try_from((u128::try_from(y).ok()? * sh) / dh)
+            .ok()?
+            .min(src_h.saturating_sub(1));
+        let row_off = sy * src_w;
+        for &sx in &x_map {
+            pixels.push(img.pixels[row_off + sx]);
+        }
+    }
+    Some(std::sync::Arc::new(ColorImage::new([dst_w, dst_h], pixels)))
+}
+
 fn prepare_frame_image(
     supplier: &dyn VideoFrameSupplier,
     frame: u32,
+    max_texture_side: usize,
 ) -> Option<std::sync::Arc<ColorImage>> {
     let _trace = perf_metrics::frame_trace::span("ui.rgba_prepare");
     if let Some(image) = supplier.frame_image(frame) {
+        if let Some((nw, nh)) = clamped_scaled_dims(image.size[0], image.size[1], max_texture_side)
+        {
+            return downscale_color_image(image, nw, nh);
+        }
         return Some(std::sync::Arc::clone(image));
     }
     let raw = supplier.frame_rgba(frame)?;
@@ -92,6 +175,9 @@ fn prepare_frame_image(
     let expected_len = w.checked_mul(h)?.checked_mul(4)?;
     if w == 0 || h == 0 || raw.rgba.len() != expected_len {
         return None;
+    }
+    if let Some((nw, nh)) = clamped_scaled_dims(w, h, max_texture_side) {
+        return downscale_rgba_frame(raw.rgba, w, h, nw, nh);
     }
     Some(std::sync::Arc::new(ColorImage::from_rgba_unmultiplied(
         [w, h],
@@ -121,6 +207,21 @@ pub trait VideoFrameSupplier {
     }
     /// Borrows the RGBA8 pixels for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>>;
+    /// Preferred per-pixel sampler at normalized video UV `(u, v)` in `[0.0, 1.0)` when software
+    /// RGBA frames are absent (e.g. hardware-decoded native textures).
+    fn sample_uv_rgba(&self, _u: f32, _v: f32) -> Option<[u8; 4]> {
+        None
+    }
+    /// Optional 9x9 neighborhood sampler centered at normalized video UV `(u, v)` in `[0.0, 1.0)`,
+    /// returning row-major `81` RGBA pixels (`y * 9 + x`) for the 8x loupe.
+    fn sample_uv_patch_9x9(&self, _u: f32, _v: f32) -> Option<[[u8; 4]; 81]> {
+        None
+    }
+    /// Fallback per-pixel sampler at normalized video UV `(u, v)` in `[0.0, 1.0)` for GPU/zero-copy
+    /// backends where [`Self::frame_rgba`] and [`Self::frame_image`] return `None`.
+    fn sample_pixel_uv_rgba(&self, _frame: u32, _u: f64, _v: f64) -> Option<[u8; 4]> {
+        None
+    }
 }
 
 /// Action emitted by the video panel controls or visual tool drag.
@@ -130,7 +231,11 @@ pub enum VideoPanelAction {
     PlayLine,
     Stop,
     StepFrame(i32),
+    WheelStep(i32),
     SeekFrame(u32),
+    SeekDragStart,
+    SeekDrag(i64),
+    SeekDragEnd(i64),
     SeekKeyframe(bool),
     VisualOverlayEdited,
     SignTrackerQuadEdited,
@@ -980,6 +1085,16 @@ fn sample_screen_uv_rgba(
     {
         return Some((px, img.size[0], img.size[1]));
     }
+    if let Some(px) = supplier
+        .sample_uv_rgba(vu, vv)
+        .or_else(|| supplier.sample_pixel_uv_rgba(frame, f64::from(vu), f64::from(vv)))
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fw = display.video_w.round().max(1.0) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fh = display.video_h.round().max(1.0) as usize;
+        return Some((px, fw, fh));
+    }
     None
 }
 
@@ -1095,18 +1210,35 @@ fn paint_eyedropper_loupe(
         .frame_image(frame)
         .map(std::sync::Arc::as_ref)
         .or(state.last_sampled_image.as_deref());
+    let patch_9x9 = if raw_opt.is_none()
+        && img_opt.is_none()
+        && state.display.rotation == Rotation::Deg0
+        && !state.display.flip_h
+        && !state.display.flip_v
+    {
+        let (tex_u, tex_v) = screen_uv_to_video_uv(&state.display, u_c, v_c);
+        supplier.sample_uv_patch_9x9(tex_u, tex_v)
+    } else {
+        None
+    };
 
     for gy in 0..GRID {
         for gx in 0..GRID {
             let su = (u_c + (gx - half) as f32 * du).clamp(0.0, 0.999_999);
             let sv = (v_c + (gy - half) as f32 * dv).clamp(0.0, 0.999_999);
             let (vu, vv) = screen_uv_to_video_uv(&state.display, su, sv);
-            let rgba_cell = if let Some(ref raw) = raw_opt {
+            let rgba_cell = if let Some(ref patch) = patch_9x9 {
+                let py = usize::try_from(gy).unwrap_or(0);
+                let px = usize::try_from(gx).unwrap_or(0);
+                Some(patch[py * 9 + px])
+            } else if let Some(ref raw) = raw_opt {
                 sample_frame_pixel_at_uv(raw.rgba, raw.width as usize, raw.height as usize, vu, vv)
             } else if let Some(img) = img_opt {
                 sample_color_image_at_uv(img, vu, vv)
             } else {
-                None
+                supplier
+                    .sample_uv_rgba(vu, vv)
+                    .or_else(|| supplier.sample_pixel_uv_rgba(frame, f64::from(vu), f64::from(vv)))
             }
             .unwrap_or(center_rgba);
             let cell_r = Rect::from_min_size(
@@ -1524,8 +1656,8 @@ pub fn show_video_panel(
                     } else {
                         frame.saturating_add(delta.unsigned_abs()).min(total - 1)
                     };
-                    pb.scrub_to_frame(target);
-                    action = Some(VideoPanelAction::StepFrame(delta));
+                    pb.scrub_to_frame_paused(target);
+                    action = Some(VideoPanelAction::WheelStep(delta));
                 }
             }
         }
@@ -1556,9 +1688,10 @@ pub fn show_video_panel(
                 state.uploaded_key = Some((frame, rev));
             }
         }
+        let max_side = ui.ctx().input(|i| i.max_texture_side);
         if native.is_none()
             && state.uploaded_key != Some((frame, rev))
-            && let Some(img) = prepare_frame_image(supplier, frame)
+            && let Some(img) = prepare_frame_image(supplier, frame, max_side)
         {
             let _trace = perf_metrics::frame_trace::span("ui.rgba_upload");
             state.last_sampled_image = Some(std::sync::Arc::clone(&img));
@@ -1642,8 +1775,6 @@ pub fn show_video_panel(
                     format_ass_color_tag_into(target, &ass_bgr, &mut ass_tag);
                     if target == EyedropperTarget::Clipboard {
                         ui.ctx().copy_text(ass_bgr.clone());
-                    } else {
-                        state.overlay.staged_eyedropper_tag.clone_from(&ass_tag);
                     }
                     state.last_eyedropper_pick = Some(EyedropperPick {
                         target,
@@ -1678,7 +1809,9 @@ pub fn show_video_panel(
     });
 
     // Sub-toolbar for Drag / RectClip / VectorClip modes.
-    overlay::show_tool_sub_toolbar(ui, state, catalog);
+    if let Some(sub_act) = overlay::show_tool_sub_toolbar(ui, state, catalog) {
+        action = action.or(Some(sub_act));
+    }
 
     // Row 1 below video: seek track + keyframe ticks + vertical handle thumb.
     let seek_w = (ui.available_width() - 4.0).max(80.0);
@@ -1758,15 +1891,39 @@ pub fn show_video_panel(
         egui::StrokeKind::Inside,
     );
     let max_valid_frame = raw_total.saturating_sub(1);
-    if raw_total > 0
-        && (seek_resp.clicked() || seek_resp.dragged())
-        && let Some(pos) = seek_resp.interact_pointer_pos()
-    {
+    let seek_pos_target = |pos: Pos2| -> u32 {
         let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
         #[allow(clippy::cast_sign_loss)]
         let target = ((frac * (max_valid_frame as f32)).round() as u32).min(max_valid_frame);
-        pb.scrub_to_frame(target);
-        action = Some(VideoPanelAction::SeekFrame(target));
+        target
+    };
+    if raw_total > 0 {
+        if seek_resp.drag_started() {
+            pb.pause();
+            if let Some(pos) = seek_resp.interact_pointer_pos() {
+                pb.scrub_to_frame(seek_pos_target(pos));
+            }
+            action = Some(VideoPanelAction::SeekDragStart);
+        } else if seek_resp.drag_stopped() {
+            let target = seek_resp
+                .interact_pointer_pos()
+                .or_else(|| seek_resp.hover_pos())
+                .map_or_else(|| pb.current_frame().min(max_valid_frame), seek_pos_target);
+            pb.scrub_to_frame(target);
+            action = Some(VideoPanelAction::SeekDragEnd(i64::from(target)));
+        } else if seek_resp.dragged() {
+            if let Some(pos) = seek_resp.interact_pointer_pos() {
+                let target = seek_pos_target(pos);
+                pb.scrub_to_frame_paused(target);
+                action = Some(VideoPanelAction::SeekDrag(i64::from(target)));
+            }
+        } else if seek_resp.clicked()
+            && let Some(pos) = seek_resp.interact_pointer_pos()
+        {
+            let target = seek_pos_target(pos);
+            pb.scrub_to_frame(target);
+            action = Some(VideoPanelAction::SeekFrame(target));
+        }
     }
 
     // Row 2 below seek bar (Aegisub exact order):
@@ -2510,7 +2667,7 @@ mod tests {
             rgba: vec![0u8; 10],
             total: 1,
         };
-        assert!(prepare_frame_image(&short, 0).is_none());
+        assert!(prepare_frame_image(&short, 0, 8192).is_none());
 
         let zero_dim = BadRgbaSupplier {
             width: 0,
@@ -2518,7 +2675,7 @@ mod tests {
             rgba: Vec::new(),
             total: 1,
         };
-        assert!(prepare_frame_image(&zero_dim, 0).is_none());
+        assert!(prepare_frame_image(&zero_dim, 0, 8192).is_none());
 
         let valid = BadRgbaSupplier {
             width: 4,
@@ -2526,7 +2683,22 @@ mod tests {
             rgba: vec![255u8; 4 * 2 * 4],
             total: 1,
         };
-        assert!(prepare_frame_image(&valid, 0).is_some());
+        assert!(prepare_frame_image(&valid, 0, 8192).is_some());
+
+        let oversized = BadRgbaSupplier {
+            width: 8194,
+            height: 64,
+            rgba: vec![180u8; 8194 * 64 * 4],
+            total: 1,
+        };
+        let clamped = prepare_frame_image(&oversized, 0, 8192).expect("clamped image");
+        assert!(
+            clamped.size[0] <= 8192 && clamped.size[1] <= 8192,
+            "oversized RGBA frame must downscale within max_texture_side=8192, got {:?}",
+            clamped.size
+        );
+        assert_eq!(clamped.size[0], 8192);
+        assert_eq!(clamped.size[1], 63);
     }
 
     #[test]
@@ -2967,7 +3139,75 @@ mod tests {
         assert_eq!(pick.hex_rgb, "#1234AB");
         assert_eq!(pick.ass_bgr, "&HAB3412&");
         assert_eq!(pick.ass_tag, r"\3c&HAB3412&");
-        assert_eq!(state.overlay.staged_eyedropper_tag, r"\3c&HAB3412&");
+    }
+
+    #[test]
+    fn gpu_uv_sampler_fallback_drives_eyedropper_without_frame_rgba_or_image() {
+        struct GpuOnlySupplier;
+        impl VideoFrameSupplier for GpuOnlySupplier {
+            fn total_frames(&self) -> u32 {
+                10
+            }
+            fn is_keyframe(&self, _f: u32) -> bool {
+                true
+            }
+            fn frame_revision(&self, _f: u32) -> u64 {
+                1
+            }
+            fn frame_rgba(&self, _f: u32) -> Option<RgbaFrameRef<'_>> {
+                None
+            }
+            fn sample_pixel_uv_rgba(&self, _frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some([
+                    (u.clamp(0.0, 1.0) * 200.0).round() as u8,
+                    (v.clamp(0.0, 1.0) * 150.0).round() as u8,
+                    77,
+                    255,
+                ])
+            }
+        }
+        let mut display = VideoDisplayState::new(1280.0, 720.0, 1280.0, 720.0);
+        display.rotation = Rotation::Deg90;
+        let (px, fw, fh) = sample_screen_uv_rgba(&GpuOnlySupplier, 0, None, &display, 0.5, 0.25)
+            .expect("GPU UV fallback must resolve pixel");
+        assert_eq!((fw, fh), (1280, 720));
+        assert_eq!(px[2], 77);
+    }
+
+    #[test]
+    fn rotate_z_drag_and_arm_stay_consistent_under_flip_and_rotation() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::RotateZ;
+        state.overlay.origin_pos = [640.0, 360.0];
+        state.overlay.rot_z = 90.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        for (rot, fh, fv) in [
+            (Rotation::Deg0, false, false),
+            (Rotation::Deg0, true, false),
+            (Rotation::Deg0, false, true),
+            (Rotation::Deg90, false, false),
+            (Rotation::Deg180, true, true),
+            (Rotation::Deg270, true, false),
+        ] {
+            state.display.rotation = rot;
+            state.display.flip_h = fh;
+            state.display.flip_v = fv;
+            let (orig, ex, ey) =
+                overlay::rotate_z_screen_basis(&state.overlay, &state.display, rect);
+            let theta = (state.overlay.rot_z as f32).to_radians();
+            let arm = orig + (ex * theta.cos() - ey * theta.sin()) * 48.0;
+            let d = arm - orig;
+            let computed = visual_tools::compute_frz_deg(
+                visual_tools::Vec2::new(0.0, 0.0),
+                visual_tools::Vec2::new(f64::from(d.dot(ex)), f64::from(d.dot(ey))),
+                visual_tools::Modifiers::default(),
+            );
+            assert!(
+                (computed - 90.0).abs() < 0.01,
+                "RotateZ handle/drag mismatch for {rot:?} flip=({fh},{fv}): {computed}"
+            );
+        }
     }
 
     #[test]
@@ -3180,8 +3420,23 @@ mod tests {
             state_cell
                 .borrow()
                 .overlay
-                .staged_move_tag
-                .contains(r"\move(")
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::SetMoveTimes { t1: Some(_), .. })),
+            "clicking t1 must emit VisualOverlayEvent::SetMoveTimes"
+        );
+        state_cell.borrow_mut().overlay.pending_events.clear();
+        harness.get_by_label("×t").click();
+        harness.run();
+        assert!(state_cell.borrow().overlay.move_t1.is_none());
+        assert!(
+            state_cell
+                .borrow()
+                .overlay
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::SetMoveTimes { t1: None, t2: None })),
+            "clicking ×t must emit VisualOverlayEvent::SetMoveTimes(None, None)"
         );
 
         // Perspective overlay renders 3x3 homography grid + Z-rotation ring + rejects degenerate quad drag cleanly.
@@ -3343,7 +3598,13 @@ mod tests {
             },
         );
         o4.textures_delta.clear();
-        assert!(p_state.overlay.staged_perspective_tags.is_some());
+        assert!(
+            p_state
+                .overlay
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::Perspective { .. }))
+        );
         let w = p_state.perspective_quad[1][0] - p_state.perspective_quad[0][0];
         let h = p_state.perspective_quad[2][1] - p_state.perspective_quad[1][1];
         assert!(
@@ -3508,5 +3769,200 @@ mod tests {
             "dragged corner should move rightward/downward in video coords: {:?}",
             ov.quad[0]
         );
+    }
+
+    struct NativeUvSupplier {
+        total: u32,
+        patch_calls: std::cell::Cell<usize>,
+        uv_calls: std::cell::Cell<usize>,
+    }
+
+    impl VideoFrameSupplier for NativeUvSupplier {
+        fn total_frames(&self) -> u32 {
+            self.total
+        }
+        fn is_keyframe(&self, _frame: u32) -> bool {
+            true
+        }
+        fn frame_revision(&self, _frame: u32) -> u64 {
+            1
+        }
+        fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+            Some(egui::TextureId::Managed(1))
+        }
+        fn frame_rgba(&self, _frame: u32) -> Option<RgbaFrameRef<'_>> {
+            None
+        }
+        fn sample_uv_rgba(&self, _u: f32, _v: f32) -> Option<[u8; 4]> {
+            self.uv_calls.set(self.uv_calls.get() + 1);
+            Some([0x12, 0x34, 0x56, 0xFF])
+        }
+        fn sample_uv_patch_9x9(&self, _u: f32, _v: f32) -> Option<[[u8; 4]; 81]> {
+            self.patch_calls.set(self.patch_calls.get() + 1);
+            Some([[0xAB, 0xCD, 0xEF, 0xFF]; 81])
+        }
+    }
+
+    #[test]
+    fn w14_6b_ui_93_sample_screen_uv_and_loupe_use_native_uv_hooks() {
+        let sup = NativeUvSupplier {
+            total: 10,
+            patch_calls: std::cell::Cell::new(0),
+            uv_calls: std::cell::Cell::new(0),
+        };
+        let mut state = VideoPanelState::new(640, 360);
+        let sampled = sample_screen_uv_rgba(&sup, 0, None, &state.display, 0.5, 0.5);
+        assert_eq!(sampled, Some(([0x12, 0x34, 0x56, 0xFF], 640, 360)));
+        assert_eq!(sup.uv_calls.get(), 1);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let pal = theme::palette(ThemeSpec::Dark);
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(canvas),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter_at(canvas);
+                paint_eyedropper_loupe(
+                    &painter,
+                    canvas,
+                    canvas,
+                    Pos2::new(320.0, 180.0),
+                    &sup,
+                    0,
+                    &mut state,
+                    &pal,
+                    1.0,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            sup.patch_calls.get(),
+            1,
+            "8x loupe must batch 9x9 read through sample_uv_patch_9x9 once"
+        );
+        assert_eq!(
+            sup.uv_calls.get(),
+            2,
+            "loupe center read + 0 fallback cell reads when patch succeeds"
+        );
+    }
+
+    #[test]
+    fn w14_6b_ui_94_wheel_step_and_seek_drag_emit_dedicated_actions_and_pause() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let mut state = VideoPanelState::new(320, 180);
+        let sup = BadRgbaSupplier {
+            width: 320,
+            height: 180,
+            rgba: vec![0u8; 320 * 180 * 4],
+            total: 100,
+        };
+        let tc = Timecodes::from_cfr(24, 1).expect("cfr tc");
+        let mut pb = PlaybackController::new(tc, 100, vec![0], PlaybackConfig::default());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
+
+        // Initial layout frame to record canvas + seekbar geometry.
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                });
+            },
+        );
+        out0.textures_delta.clear();
+
+        pb.play(&ZeroClock);
+        assert!(pb.is_playing());
+
+        // Mouse wheel scroll over canvas must pause playback and emit WheelStep.
+        let mut wheel_in = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        wheel_in
+            .events
+            .push(egui::Event::PointerMoved(state.last_canvas_rect.center()));
+        wheel_in.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut wheel_act = None;
+        let mut out_w = ctx.run_ui(wheel_in, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                wheel_act = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            });
+        });
+        out_w.textures_delta.clear();
+        assert_eq!(wheel_act, Some(VideoPanelAction::WheelStep(1)));
+        assert!(!pb.is_playing(), "wheel scroll must pause active playback");
+
+        // Seekbar drag lifecycle: SeekDragStart -> SeekDrag -> SeekDragEnd.
+        pb.play(&ZeroClock);
+        assert!(pb.is_playing());
+        let drag_start_pos = Pos2::new(
+            state.last_canvas_rect.left() + 80.0,
+            state.last_canvas_rect.bottom() + 10.0,
+        );
+        let drag_mid_pos = Pos2::new(drag_start_pos.x + 60.0, drag_start_pos.y);
+        let drag_end_pos = Pos2::new(drag_start_pos.x + 120.0, drag_start_pos.y);
+
+        let mut actions = Vec::new();
+        for (pos, pressed_opt) in [
+            (drag_start_pos, Some(true)),
+            (drag_mid_pos, None),
+            (drag_end_pos, Some(false)),
+        ] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed_opt {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Some(a) =
+                        show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat)
+                    {
+                        actions.push(a);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            matches!(actions.first(), Some(VideoPanelAction::SeekDragStart)),
+            "expected SeekDragStart first, got {actions:?}"
+        );
+        assert!(
+            matches!(actions.last(), Some(VideoPanelAction::SeekDragEnd(_))),
+            "expected SeekDragEnd last, got {actions:?}"
+        );
+        assert!(!pb.is_playing(), "seekbar drag must pause active playback");
     }
 }

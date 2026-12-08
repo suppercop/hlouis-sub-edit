@@ -5,6 +5,7 @@
 //! settings never blocks the UI thread or adds measurable per-frame overhead.
 
 use crate::EditorApp;
+use audio_view::TimelineMarkerIndex;
 use dialogs_model::DialogsState;
 use edit_ops::SortKey;
 use layout::ViewMode;
@@ -343,35 +344,80 @@ fn view_mode_from_str(s: &str) -> ViewMode {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
+struct AudioViewPrefsSnapshot {
+    ms_per_px: f64,
+    h_zoom: f32,
+    v_zoom: f32,
+    volume: f32,
+    link_zoom_volume: bool,
+    spectrum_mode: bool,
+    spectrum_freq_scale: ui_audio::SpectrumFreqScale,
+    spectrum_cutoff_hz: f32,
+    use_gpu_spectrum: bool,
+    auto_commit: bool,
+    auto_snap_keyframes: bool,
+    snap_to_lines: bool,
+    snap_distance_px: f32,
+}
+
+impl AudioViewPrefsSnapshot {
+    #[inline]
+    fn capture(audio: &ui_audio::AudioPanelState) -> Self {
+        Self {
+            ms_per_px: audio.viewport.ms_per_px,
+            h_zoom: audio.h_zoom,
+            v_zoom: audio.v_zoom,
+            volume: audio.volume,
+            link_zoom_volume: audio.link_zoom_volume,
+            spectrum_mode: audio.spectrum_mode,
+            spectrum_freq_scale: audio.spectrum_freq_scale,
+            spectrum_cutoff_hz: audio.spectrum_cutoff_hz,
+            use_gpu_spectrum: audio.use_gpu_spectrum,
+            auto_commit: audio.auto_commit,
+            auto_snap_keyframes: audio.auto_snap_keyframes,
+            snap_to_lines: audio.snap_to_lines,
+            snap_distance_px: audio.snap_distance_px,
+        }
+    }
+
+    #[inline]
+    fn restore(self, audio: &mut ui_audio::AudioPanelState) {
+        audio.viewport.ms_per_px = self.ms_per_px;
+        audio.h_zoom = self.h_zoom;
+        audio.v_zoom = self.v_zoom;
+        audio.volume = self.volume;
+        audio.link_zoom_volume = self.link_zoom_volume;
+        audio.spectrum_mode = self.spectrum_mode;
+        audio.spectrum_freq_scale = self.spectrum_freq_scale;
+        audio.spectrum_cutoff_hz = self.spectrum_cutoff_hz;
+        audio.use_gpu_spectrum = self.use_gpu_spectrum;
+        audio.auto_commit = self.auto_commit;
+        audio.auto_snap_keyframes = self.auto_snap_keyframes;
+        audio.snap_to_lines = self.snap_to_lines;
+        audio.snap_distance_px = self.snap_distance_px;
+    }
+}
+
 impl EditorApp {
     /// Detaches the active audio source without resetting the user's audio zoom sliders,
     /// volume, spectrum/waveform mode, GPU spectrum flag, or snap preferences.
     pub(crate) fn detach_audio_preserving_view_prefs(&mut self) {
-        let prev_ms_per_px = self.shell.audio.viewport.ms_per_px;
-        let prev_horiz_zoom = self.shell.audio.h_zoom;
-        let prev_vert_zoom = self.shell.audio.v_zoom;
-        let prev_volume = self.shell.audio.volume;
-        let prev_link = self.shell.audio.link_zoom_volume;
-        let prev_spectrum = self.shell.audio.spectrum_mode;
-        let prev_gpu_spectrum = self.shell.audio.use_gpu_spectrum;
-        let prev_gpu_target_format = self.shell.audio.gpu_target_format;
-        let prev_auto_commit = self.shell.audio.auto_commit;
-        let prev_auto_snap = self.shell.audio.auto_snap_keyframes;
-        let prev_snap_lines = self.shell.audio.snap_to_lines;
-        let prev_snap_px = self.shell.audio.snap_distance_px;
+        let snap = AudioViewPrefsSnapshot::capture(&self.shell.audio);
         self.shell.detach_audio();
-        self.shell.audio.viewport.ms_per_px = prev_ms_per_px;
-        self.shell.audio.h_zoom = prev_horiz_zoom;
-        self.shell.audio.v_zoom = prev_vert_zoom;
-        self.shell.audio.volume = prev_volume;
-        self.shell.audio.link_zoom_volume = prev_link;
-        self.shell.audio.spectrum_mode = prev_spectrum;
-        self.shell.audio.use_gpu_spectrum = prev_gpu_spectrum;
-        self.shell.audio.gpu_target_format = prev_gpu_target_format;
-        self.shell.audio.auto_commit = prev_auto_commit;
-        self.shell.audio.auto_snap_keyframes = prev_auto_snap;
-        self.shell.audio.snap_to_lines = prev_snap_lines;
-        self.shell.audio.snap_distance_px = prev_snap_px;
+        snap.restore(&mut self.shell.audio);
+    }
+
+    /// Attaches an audio source without resetting the user's audio zoom sliders, volume,
+    /// spectrum/waveform mode, GPU spectrum flag, or snap preferences.
+    pub(crate) fn attach_audio_preserving_view_prefs(
+        &mut self,
+        duration_ms: i64,
+        markers: TimelineMarkerIndex,
+    ) {
+        let snap = AudioViewPrefsSnapshot::capture(&self.shell.audio);
+        self.shell.attach_audio(duration_ms, markers);
+        snap.restore(&mut self.shell.audio);
     }
 
     /// Initializes the baseline UI-state fingerprint right after constructing [`EditorApp`].
@@ -423,8 +469,16 @@ impl EditorApp {
     }
 
     /// Computes a zero-allocation FNV-1a fingerprint of all persisted UI state fields.
-    fn compute_ui_state_fingerprint(&self) -> u64 {
+    pub(crate) fn compute_ui_state_fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = self.hash_audio_video_layout_fingerprint(h);
+        h = self.hash_preferences_fingerprint(h);
+        h = self.hash_ui_and_paths_fingerprint(h);
+        h = self.hash_dialog_and_export_state(h);
+        h
+    }
+
+    fn hash_audio_video_layout_fingerprint(&self, mut h: u64) -> u64 {
         let aud = &self.shell.audio;
         h = hash_u64(h, aud.viewport.ms_per_px.to_bits());
         h = hash_f32(h, aud.h_zoom);
@@ -432,6 +486,12 @@ impl EditorApp {
         h = hash_f32(h, aud.volume);
         h = hash_u64(h, u64::from(aud.link_zoom_volume));
         h = hash_u64(h, u64::from(aud.spectrum_mode));
+        h = hash_u64(h, u64::from(aud.spectrum_freq_scale.as_u8()));
+        h = hash_u64(h, u64::from(aud.auto_commit));
+        h = hash_u64(h, u64::from(aud.auto_snap_keyframes));
+        h = hash_u64(h, u64::from(aud.snap_to_lines));
+        h = hash_f32(h, aud.snap_distance_px);
+        h = hash_u64(h, u64::from(aud.auto_scroll));
         h = hash_u64(h, u64::from(self.shell.editbox.auto_save));
 
         let lay = &self.shell.layout_state;
@@ -446,15 +506,82 @@ impl EditorApp {
         let vid = &self.shell.video;
         h = hash_u64(h, u64::from(vid.zoom_mode == ZoomMode::Fit));
         h = hash_u64(h, u64::from(vid.zoom_tenths));
+        h = hash_u64(h, vid.playback_speed.to_bits());
+        h
+    }
+
+    fn hash_preferences_fingerprint(&self, mut h: u64) -> u64 {
         let app_s = &self.shell.settings;
+        h = hash_u64(h, app_s.playback_speed.to_bits());
         h = hash_u64(h, app_s.appearance.theme_mode as u64);
         h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_strength));
+        h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_schedule_enabled));
+        h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_from_min));
+        h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_to_min));
+        h = hash_u64(h, u64::from(app_s.appearance.show_performance_overlay));
+        h = hash_u64(h, u64::from(app_s.appearance.grid_font_size));
+        h = hash_u64(h, u64::from(app_s.appearance.edit_box_font_size));
+        h = hash_str(h, &app_s.appearance.grid_font_face);
+        h = hash_str(h, &app_s.appearance.edit_box_font_face);
+        h = hash_u64(h, u64::from(app_s.audio_eq_enabled));
+        h = hash_str(h, &app_s.audio_eq_active_preset);
+        for &band in &app_s.audio_eq_bands_db {
+            h = hash_f32(h, band);
+        }
+        h = hash_u64(h, app_s.audio_eq_profiles.len() as u64);
+        for prof in &app_s.audio_eq_profiles {
+            h = hash_str(h, &prof.name);
+            for &band in &prof.bands_db {
+                h = hash_f32(h, band);
+            }
+        }
         h = hash_u64(h, app_s.audio.spatial_mode as u64);
         h = hash_u64(h, u64::from(app_s.audio.spatial_audio));
+        h = hash_u64(h, u64::from(app_s.audio.auto_commit));
+        h = hash_u64(h, u64::from(app_s.audio.auto_focus));
+        h = hash_u64(h, u64::from(app_s.audio.smart_timing));
+        h = hash_u64(h, u64::from(app_s.audio.spectrum_freq_scale));
+        h = hash_u64(h, u64::from(app_s.audio.spectrum_quality));
+        h = hash_u64(h, app_s.audio.spectrum_cutoff.cast_unsigned());
+        h = hash_u64(h, u64::from(app_s.audio.auto_snap_keyframes));
+        h = hash_u64(h, u64::from(app_s.audio.snap_to_lines));
+        h = hash_u64(h, u64::from(app_s.audio.snap_distance_px));
         h = hash_u64(h, app_s.video.hdr_mode as u64);
         h = hash_u64(h, app_s.video.deinterlace_mode as u64);
+        h = hash_u64(h, u64::from(app_s.video.default_zoom_idx));
+        h = hash_u64(h, app_s.video.fast_jump_step.cast_unsigned());
+        h = hash_u64(h, u64::from(app_s.video.check_script_res));
+        h = hash_u64(h, u64::from(app_s.video.idle_preindex_siblings));
+        h = hash_u64(h, app_s.video.index_cache_max_mb);
+        h = hash_u64(h, app_s.video.frame_cache_max_mb);
+        h = hash_u64(h, u64::from(app_s.video.detached_video));
+        h = hash_u64(h, u64::from(app_s.video.detached_video_x.cast_unsigned()));
+        h = hash_u64(h, u64::from(app_s.video.detached_video_y.cast_unsigned()));
+        h = hash_u64(h, u64::from(app_s.video.detached_video_w));
+        h = hash_u64(h, u64::from(app_s.video.detached_video_h));
+        h = hash_u64(h, app_s.timing.default_duration_ms.cast_unsigned());
+        h = hash_u64(h, u64::from(app_s.timing.enable_lead_in));
+        h = hash_u64(h, u64::from(app_s.timing.enable_lead_out));
+        h = hash_u64(h, u64::from(app_s.timing.enable_adjacent));
+        h = hash_u64(h, u64::from(app_s.timing.enable_keyframe));
+        h = hash_u64(h, app_s.timing.adjacent_threshold_ms.cast_unsigned());
+        h = hash_u64(h, app_s.timing.adjacent_bias.to_bits());
+        h = hash_u64(h, app_s.timing.key_start_before.cast_unsigned());
+        h = hash_u64(h, app_s.timing.key_start_after.cast_unsigned());
+        h = hash_u64(h, app_s.timing.key_end_before.cast_unsigned());
+        h = hash_u64(h, app_s.timing.key_end_after.cast_unsigned());
+        h = hash_u64(h, u64::from(app_s.general.max_recent_files));
+        h = hash_u64(h, u64::from(app_s.general.save_on_close));
+        h = hash_u64(h, u64::from(app_s.general.check_for_updates));
+        h = hash_u64(h, u64::from(app_s.advanced.worker_threads));
+        h = hash_u64(h, u64::from(app_s.advanced.hardware_decode));
+        h = hash_u64(h, app_s.advanced.log_max_entries as u64);
+        h
+    }
 
-        let ui_st = &self.shell.settings.ui_state;
+    fn hash_ui_and_paths_fingerprint(&self, mut h: u64) -> u64 {
+        let app_s = &self.shell.settings;
+        let ui_st = &app_s.ui_state;
         h = hash_opt_f32(h, ui_st.window_width);
         h = hash_opt_f32(h, ui_st.window_height);
         h = hash_opt_f32(h, ui_st.window_x);
@@ -465,13 +592,17 @@ impl EditorApp {
             h = hash_str(h, k);
             h = hash_str(h, v);
         }
+        h = hash_u64(h, ui_st.recent_line_filter_for_sub.len() as u64);
+        for (k, v) in &ui_st.recent_line_filter_for_sub {
+            h = hash_str(h, k);
+            h = hash_str(h, v);
+        }
         h = hash_u64(h, self.shell.settings.unknown.len() as u64);
         for (k, v) in &self.shell.settings.unknown {
             h = hash_str(h, k);
             h = hash_json_value(h, v);
         }
 
-        h = self.hash_dialog_and_export_state(h);
         h = hash_u64(
             h,
             u64::from(self.shell.file_menu.suppress_non_ass_save_notice),
@@ -514,13 +645,24 @@ impl EditorApp {
         h = hash_u64(h, u64::from(app_s.interface.hide_karaoke_only_markers));
         h = hash_str(h, &app_s.paths.autosave_dir);
         h = hash_str(h, &app_s.paths.autobackup_dir);
+        h = hash_str(h, &app_s.paths.styles_catalog_dir);
+        h = hash_u64(h, u64::from(app_s.autosave.on_every_change));
+        h = hash_u64(h, u64::from(app_s.autosave.backup_enabled));
+        h = hash_u64(h, ui_st.layout_presets.len() as u64);
+        for p in &ui_st.layout_presets {
+            h = hash_str(h, &p.name);
+            h = hash_str(h, &p.mode);
+            h = hash_f32(h, p.top_height_ratio);
+            h = hash_f32(h, p.video_width_ratio);
+            h = hash_f32(h, p.audio_height_ratio);
+            h = hash_u64(h, u64::from(p.detached_video));
+        }
         h = hash_u64(h, self.shell.commands.custom_bindings_hash());
         let auto = &self.shell.settings.autosave;
         h = hash_u64(h, u64::from(auto.enabled));
         h = hash_u64(h, auto.interval_seconds);
         h = hash_u64(h, auto.keep_count as u64);
         h = hash_u64(h, u64::from(auto.max_age_days));
-
         h
     }
 
@@ -627,6 +769,24 @@ impl EditorApp {
         self.shell.sort_dialog.key = sort_key_from_str(&u.sort_key);
         self.shell.sort_dialog.reverse = u.sort_reverse;
         self.shell.sort_dialog.selected_only = u.sort_selected_only;
+        self.shell.video.playback_speed = self.shell.settings.playback_speed;
+        self.shell.apply_layout_presets_from_settings();
+
+        {
+            let v = &self.shell.settings.video;
+            let dv = &mut self.shell.layout_state.detached_video;
+            dv.detached = v.detached_video;
+            let raw_x = v.detached_video_x as f32;
+            let raw_y = v.detached_video_y as f32;
+            if raw_x.is_finite() && raw_x > -30_000.0 {
+                dv.x = raw_x;
+            }
+            if raw_y.is_finite() && raw_y > -30_000.0 {
+                dv.y = raw_y;
+            }
+            dv.w = (v.detached_video_w as f32).max(240.0);
+            dv.h = (v.detached_video_h as f32).max(180.0);
+        }
 
         self.restore_recent_and_hotkey_overrides();
         self.restore_export_options();
@@ -636,30 +796,32 @@ impl EditorApp {
     }
 
     fn restore_recent_and_hotkey_overrides(&mut self) {
+        let max_recent = usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
+            .unwrap_or(10);
         let u = &self.shell.settings.ui_state;
         self.shell.file_menu.recent_videos = u
             .recent_videos
             .iter()
             .filter(|s| !s.starts_with("?dummy:"))
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_timecodes = u
             .recent_timecodes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_keyframes = u
             .recent_keyframes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_audios = u
             .recent_audios
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         if let Some(arr) = self
@@ -672,7 +834,7 @@ impl EditorApp {
             self.shell.file_menu.recent_files = arr
                 .iter()
                 .filter_map(|v| v.as_str().map(PathBuf::from))
-                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .take(max_recent)
                 .collect();
         }
         if let Some(sup) = self
@@ -700,8 +862,23 @@ impl EditorApp {
         }
     }
 
+    /// Flushes active custom hotkey overrides from `shell.commands` into
+    /// `shell.settings.unknown["custom_hotkeys_json"]` (removing the key when all defaults).
+    pub fn sync_custom_hotkeys_into_settings(&mut self) {
+        if self.shell.commands.has_custom_bindings() {
+            let hk_json = self.shell.commands.export_aegisub_hotkeys_json();
+            self.shell.settings.unknown.insert(
+                "custom_hotkeys_json".to_owned(),
+                serde_json::Value::String(hk_json),
+            );
+        } else {
+            self.shell.settings.unknown.remove("custom_hotkeys_json");
+        }
+    }
+
     /// Snapshots live UI state into `self.shell.settings.ui_state`.
     pub fn snapshot_ui_state_into_settings(&mut self) {
+        self.shell.sync_layout_presets_to_settings();
         let dialogs_val = self.shell.dialogs.models.save_json().ok();
         let default_col_widths = ui_grid::SubtitleGridState::default().column_widths;
         let u = &mut self.shell.settings.ui_state;
@@ -712,7 +889,18 @@ impl EditorApp {
         u.audio_link_zoom_volume = self.shell.audio.link_zoom_volume;
         u.audio_spectrum_mode = self.shell.audio.spectrum_mode;
         self.shell.settings.audio.spectrum = self.shell.audio.spectrum_mode;
+        self.shell.settings.audio.spectrum_freq_scale =
+            self.shell.audio.spectrum_freq_scale.as_u8();
+        self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
+        self.shell.settings.audio.auto_snap_keyframes = self.shell.audio.auto_snap_keyframes;
+        self.shell.settings.audio.snap_to_lines = self.shell.audio.snap_to_lines;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.shell.settings.audio.snap_distance_px =
+                self.shell.audio.snap_distance_px.round().max(0.0) as u32;
+        }
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
+        self.shell.settings.playback_speed = self.shell.video.playback_speed;
 
         u.top_height_ratio = self.shell.layout_state.top_height_ratio;
         u.video_width_ratio = self.shell.layout_state.video_width_ratio;
@@ -727,6 +915,27 @@ impl EditorApp {
 
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
         u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(125, 1000);
+
+        let dv = self.shell.layout_state.detached_video;
+        self.shell.settings.video.detached_video = dv.detached;
+        if dv.x.is_finite() && dv.x > -30_000.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.shell.settings.video.detached_video_x = dv.x.round() as i32;
+            }
+        }
+        if dv.y.is_finite() && dv.y > -30_000.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.shell.settings.video.detached_video_y = dv.y.round() as i32;
+            }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.shell.settings.video.detached_video_w = dv.w.round().max(240.0) as u32;
+            self.shell.settings.video.detached_video_h = dv.h.round().max(180.0) as u32;
+        }
+        let u = &mut self.shell.settings.ui_state;
 
         // Keep `dialogs_json` as `None` on fresh default instances that never changed dialog state,
         // so exiting without opening dialogs never clobbers another instance's saved dialog state.
@@ -769,31 +978,34 @@ impl EditorApp {
     }
 
     fn snapshot_recent_and_hotkey_overrides(&mut self) {
+        let max_recent = usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
+            .unwrap_or(10);
+        self.shell.file_menu.max_recent_files = max_recent;
         let fm = &self.shell.file_menu;
         let u = &mut self.shell.settings.ui_state;
         u.recent_videos = fm
             .recent_videos
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|s| !s.starts_with("?dummy:"))
             .collect();
         u.recent_timecodes = fm
             .recent_timecodes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         u.recent_keyframes = fm
             .recent_keyframes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         u.recent_audios = fm
             .recent_audios
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         if self.shell.file_menu.recent_files.is_empty() {
@@ -804,7 +1016,7 @@ impl EditorApp {
                 .file_menu
                 .recent_files
                 .iter()
-                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .take(max_recent)
                 .map(|p| serde_json::Value::String(p.to_string_lossy().into_owned()))
                 .collect();
             self.shell.settings.unknown.insert(
@@ -823,15 +1035,7 @@ impl EditorApp {
                 .unknown
                 .remove("suppress_non_ass_save_notice");
         }
-        if self.shell.commands.has_custom_bindings() {
-            let hk_json = self.shell.commands.export_aegisub_hotkeys_json();
-            self.shell.settings.unknown.insert(
-                "custom_hotkeys_json".to_owned(),
-                serde_json::Value::String(hk_json),
-            );
-        } else {
-            self.shell.settings.unknown.remove("custom_hotkeys_json");
-        }
+        self.sync_custom_hotkeys_into_settings();
     }
 
     /// Records the OS window geometry into `settings.ui_state` (for host apps / `eframe`).

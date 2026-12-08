@@ -1,6 +1,27 @@
 //! Named workspace layout presets for the four-panel layout.
 
 use layout::{DetachedVideoState, LayoutState, ViewMode};
+use settings::SavedLayoutPreset;
+
+#[inline]
+const fn view_mode_to_str(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Full => "Full",
+        ViewMode::VideoAndSubs => "VideoAndSubs",
+        ViewMode::AudioAndSubs => "AudioAndSubs",
+        ViewMode::SubsOnly => "SubsOnly",
+    }
+}
+
+#[inline]
+fn str_to_view_mode(s: &str) -> ViewMode {
+    match s {
+        "VideoAndSubs" => ViewMode::VideoAndSubs,
+        "AudioAndSubs" => ViewMode::AudioAndSubs,
+        "SubsOnly" => ViewMode::SubsOnly,
+        _ => ViewMode::Full,
+    }
+}
 
 /// Canonical built-in preset name identifiers.
 pub const BUILTIN_CLASSIC: &str = "Classic";
@@ -141,6 +162,47 @@ impl LayoutPresetManager {
         }
         removed
     }
+
+    /// Exports all custom (non-built-in) presets into persisted [`SavedLayoutPreset`] records.
+    #[must_use]
+    pub fn to_saved_presets(&self) -> Vec<SavedLayoutPreset> {
+        self.presets
+            .iter()
+            .filter(|p| !p.builtin)
+            .map(|p| SavedLayoutPreset {
+                name: p.name.clone(),
+                mode: view_mode_to_str(p.state.mode).to_owned(),
+                top_height_ratio: p.state.top_height_ratio,
+                video_width_ratio: p.state.video_width_ratio,
+                audio_height_ratio: p.state.audio_height_ratio,
+                detached_video: p.state.detached_video.detached,
+            })
+            .collect()
+    }
+
+    /// Replaces custom (non-built-in) presets from persisted [`SavedLayoutPreset`] records.
+    pub fn load_custom_presets(&mut self, saved: &[SavedLayoutPreset]) {
+        self.presets.retain(|p| p.builtin);
+        for item in saved {
+            let trimmed = item.name.trim();
+            if trimmed.is_empty() || self.presets.iter().any(|p| p.name == trimmed) {
+                continue;
+            }
+            let mut st = LayoutState {
+                mode: str_to_view_mode(&item.mode),
+                top_height_ratio: item.top_height_ratio.clamp(0.15, 0.88),
+                video_width_ratio: item.video_width_ratio.clamp(0.15, 0.88),
+                audio_height_ratio: item.audio_height_ratio.clamp(0.15, 0.88),
+                ..LayoutState::default()
+            };
+            st.detached_video.detached = item.detached_video;
+            self.presets.push(LayoutPreset {
+                name: trimmed.to_owned(),
+                builtin: false,
+                state: st,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +234,25 @@ mod tests {
         assert!(!mgr.presets[4].builtin);
         assert!(mgr.delete_preset("My Custom"));
         assert_eq!(mgr.active_preset, "Classic");
+
+        let mut st_custom = LayoutState {
+            mode: ViewMode::VideoAndSubs,
+            top_height_ratio: 0.71,
+            video_width_ratio: 0.44,
+            audio_height_ratio: 0.58,
+            ..LayoutState::default()
+        };
+        st_custom.detached_video.detached = true;
+        assert!(mgr.save_preset("Streamer", st_custom));
+        let exported = mgr.to_saved_presets();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].name, "Streamer");
+        let mut mgr2 = LayoutPresetManager::new_with_builtins();
+        mgr2.load_custom_presets(&exported);
+        let mut restored = LayoutState::default();
+        assert!(mgr2.apply_preset("Streamer", &mut restored));
+        assert_eq!(restored.mode, ViewMode::VideoAndSubs);
+        assert!(restored.detached_video.detached);
+        assert!((restored.top_height_ratio - 0.71).abs() < 1e-4);
     }
 }

@@ -549,3 +549,135 @@ fn vietnamese_locale_localizes_properties_warning_jump_to_and_export_help() {
             .is_some()
     );
 }
+
+#[test]
+fn w14_6b_ui_160_zero_layout_res_passes_some_zero_to_clear_stale_header() {
+    let mut script = ass_core::parse_ass(
+        "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nLayoutResX: 1280\nLayoutResY: 720\n",
+    )
+    .value;
+    let mut props = dialogs_model::PropertiesDialog::default();
+    let mut extra = PropertiesExtraState::default();
+    extra.load_from_script(&mut props, &script);
+    extra.layout_res_x = 0;
+    extra.layout_res_y = 0;
+    let sp = extra.to_script_properties(&props).expect("valid props");
+    assert_eq!(sp.layout_res_x, Some(0));
+    assert_eq!(sp.layout_res_y, Some(0));
+
+    let edit = sp.build_edit(&script).expect("build script info edit");
+    edit.apply(&mut script).expect("apply edit");
+    let reloaded = script_props::ScriptProperties::from_script(&script);
+    assert_eq!(reloaded.layout_res_x, None);
+    assert_eq!(reloaded.layout_res_y, None);
+}
+
+#[test]
+fn w14_6b_ui_64_resample_dest_ycbcr_none_stores_some_none() {
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::Resample);
+        g.0.models.resample.ycbcr_matrix = Some("TV.709".to_owned());
+    }
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let pal_c = pal.clone();
+    let cmds_c = cmds.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 520.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s) = *g;
+            let _ = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c);
+        });
+    harness.run();
+    harness
+        .query_all_by_value("TV.709")
+        .last()
+        .expect("Dest YCbCr combo")
+        .click();
+    harness.run();
+    harness
+        .query_all_by_label("None")
+        .last()
+        .expect("Dest YCbCr None option")
+        .click();
+    harness.run();
+
+    assert_eq!(
+        state.borrow().0.models.resample.ycbcr_matrix.as_deref(),
+        Some("None"),
+        "selecting Dest YCbCr Matrix 'None' must keep Some(\"None\") rather than None"
+    );
+}
+
+#[test]
+fn w14_6b_ui_184_svg_import_renders_inline_status_msg() {
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::SvgImport);
+        g.0.svg_import.status_msg = Some("SVG parse error: invalid path".to_owned());
+    }
+    let state_ui = Rc::clone(&state);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(560.0, 480.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s) = *g;
+            let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+        });
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("SVG parse error: invalid path")
+            .is_some(),
+        "SvgImport dialog must render inline st.status_msg"
+    );
+}
+
+#[test]
+fn w14_6b_ui_31_auto_macro_progress_modal_emits_cancel_on_button() {
+    let cat = Catalog::for_locale(Locale::En);
+    let prog = Rc::new(RefCell::new((
+        ui_dialogs::AutoMacroProgress {
+            title: "Running macro".to_owned(),
+            task: "Step 1/4".to_owned(),
+            progress: Some(0.25),
+            cancel_requested: false,
+        },
+        false,
+    )));
+    let prog_ui = Rc::clone(&prog);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(480.0, 320.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = prog_ui.borrow_mut();
+            if ui_dialogs::show_auto_macro_progress_modal(ui.ctx(), &mut g.0, &cat) {
+                g.1 = true;
+            }
+        });
+    harness.run();
+    assert!(harness.query_by_label("Step 1/4").is_some());
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    let g = prog.borrow();
+    assert!(g.1, "Cancel button must trigger cancel return value");
+    assert!(g.0.cancel_requested);
+}

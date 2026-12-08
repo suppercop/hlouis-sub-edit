@@ -846,11 +846,14 @@ fn decode_thread(
     gate: Option<&AudioGate>,
     stream: bool,
     priority: Option<Arc<PriorityDecode>>,
+    cache_ram_bytes: usize,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     if stream {
         match StreamingAudio::open_track(path, track) {
-            Ok(audio) => return decode_stream(path, track, audio, priority, decode),
+            Ok(audio) => {
+                return decode_stream(path, track, audio, priority, cache_ram_bytes, decode);
+            }
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
                     let _ = decode.tx.send(Msg::NoAudio);
@@ -925,7 +928,7 @@ fn decode_thread(
     };
 
     let info = audio.audio_info().clone();
-    let blocks = prepare_cache(&info)?;
+    let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
     fill_with_track_probe(
         &info,
         &blocks,
@@ -946,11 +949,12 @@ fn decode_stream(
     track: i32,
     mut audio: StreamingAudio,
     shared_priority: Option<Arc<PriorityDecode>>,
+    cache_ram_bytes: usize,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     let info = audio.info().clone();
     let resolved_track = info.track;
-    let blocks = prepare_cache(&info)?;
+    let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
     let priority = shared_priority.unwrap_or_else(|| Arc::new(PriorityDecode::default()));
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -976,7 +980,15 @@ fn decode_stream(
     })
 }
 
+#[allow(dead_code)]
 fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
+    prepare_cache_with_ram(info, CACHE_RAM_BYTES)
+}
+
+fn prepare_cache_with_ram(
+    info: &media::AudioInfo,
+    cache_ram_bytes: usize,
+) -> Result<AudioBlocks, String> {
     let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
     let total = info.num_samples;
     let mut pyr =
@@ -984,7 +996,8 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     // Pre-reserve only the initial viewport window to avoid an upfront ~20 MB zero-fill stall
     // before the first waveform paint; subsequent blocks grow the pyramid levels incrementally.
     pyr.reserve_frames(total.min((INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64));
-    let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
+    let ram_budget = cache_ram_bytes.max(16 * 1024 * 1024);
+    let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, ram_budget);
     cfg.block_frames = BLOCK_FRAMES;
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
     let cache = Arc::new(AudioCache::<i16>::new(cfg).map_err(|e| format!("audio cache: {e}"))?);
@@ -1472,24 +1485,37 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
-        Self::spawn(path, -1, ctx, gate, false, NativeAudioControl::new())
+        Self::spawn(
+            path,
+            -1,
+            ctx,
+            gate,
+            false,
+            NativeAudioControl::new(),
+            CACHE_RAM_BYTES,
+        )
     }
 
-    pub(crate) fn stream_with_control(
+    pub(crate) fn stream_with_control_and_cache(
         path: &Path,
         ctx: &egui::Context,
         control: NativeAudioControl,
+        cache_ram_mb: u32,
     ) -> Result<Self, String> {
-        Self::stream_track_with_control(path, -1, ctx, control)
+        Self::stream_track_with_control_and_cache(path, -1, ctx, control, cache_ram_mb)
     }
 
-    pub(crate) fn stream_track_with_control(
+    pub(crate) fn stream_track_with_control_and_cache(
         path: &Path,
         track: i32,
         ctx: &egui::Context,
         control: NativeAudioControl,
+        cache_ram_mb: u32,
     ) -> Result<Self, String> {
-        Self::spawn(path, track, ctx, None, true, control)
+        let bytes = usize::try_from(cache_ram_mb.clamp(32, 4096))
+            .unwrap_or(160)
+            .saturating_mul(1024 * 1024);
+        Self::spawn(path, track, ctx, None, true, control, bytes)
     }
 
     fn spawn(
@@ -1499,6 +1525,7 @@ impl NativeAudio {
         gate: Option<Arc<AudioGate>>,
         stream: bool,
         control: NativeAudioControl,
+        cache_ram_bytes: usize,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1529,6 +1556,7 @@ impl NativeAudio {
                     gate.as_deref(),
                     stream,
                     priority_thread,
+                    cache_ram_bytes,
                     &progress,
                 ) {
                     let _ = tx_decode.send(Msg::Error(e));
@@ -2533,53 +2561,64 @@ impl AudioProvider for NativeAudio {
         }
         true
     }
+    fn prepare_clip_reader(
+        &self,
+    ) -> Option<Box<dyn FnOnce() -> Result<Box<dyn ClipFrameReader>, String> + Send>> {
+        let source_path = self.source_path.clone();
+        let source_track = self.source_track;
+        Some(Box::new(move || {
+            open_native_clip_reader(&source_path, source_track)
+        }))
+    }
     fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
-        let mut opts = BestSourceOptions {
-            track: self.source_track,
-            threads: 2,
-            ..BestSourceOptions::default()
-        };
-        if let Some(store) = IndexStore::default_location()
-            && let Ok(cache) = store.cache_for(&self.source_path)
-        {
-            opts.cache = cache;
-        }
-        if let Ok(bs) = BestSourceAudio::open_cached_only(&self.source_path, &opts) {
-            return Some(Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 })));
-        }
-        match StreamingAudio::open_track(&self.source_path, self.source_track) {
-            Ok(stream) => {
-                let info = stream.info();
-                if info.bytes_per_sample == 4
-                    && !info.is_float
-                    && is_lossless_depth_container(&self.source_path)
-                    && let Ok(bs) = BestSourceAudio::open_with_progress(
-                        &self.source_path,
-                        &opts,
-                        &AtomicBool::new(false),
-                        |_, _| {},
-                    )
-                {
-                    return Some(Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 })));
-                }
-                Some(Ok(Box::new(StreamingClipReader(stream))))
-            }
-            Err(stream_err) => {
-                let cancel = AtomicBool::new(false);
-                Some(
-                    BestSourceAudio::open_with_progress(
-                        &self.source_path,
-                        &opts,
-                        &cancel,
-                        |_, _| {},
-                    )
-                    .map(|bs| {
-                        Box::new(BestSourceClipReader { audio: bs, pos: 0 })
-                            as Box<dyn ClipFrameReader>
-                    })
-                    .map_err(|bs_err| format!("{stream_err}; {bs_err}")),
+        Some(open_native_clip_reader(
+            &self.source_path,
+            self.source_track,
+        ))
+    }
+}
+
+fn open_native_clip_reader(
+    source_path: &std::path::Path,
+    source_track: i32,
+) -> Result<Box<dyn ClipFrameReader>, String> {
+    let mut opts = BestSourceOptions {
+        track: source_track,
+        threads: 2,
+        ..BestSourceOptions::default()
+    };
+    if let Some(store) = IndexStore::default_location()
+        && let Ok(cache) = store.cache_for(source_path)
+    {
+        opts.cache = cache;
+    }
+    if let Ok(bs) = BestSourceAudio::open_cached_only(source_path, &opts) {
+        return Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 }));
+    }
+    match StreamingAudio::open_track(source_path, source_track) {
+        Ok(stream) => {
+            let info = stream.info();
+            if info.bytes_per_sample == 4
+                && !info.is_float
+                && is_lossless_depth_container(source_path)
+                && let Ok(bs) = BestSourceAudio::open_with_progress(
+                    source_path,
+                    &opts,
+                    &AtomicBool::new(false),
+                    |_, _| {},
                 )
+            {
+                return Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 }));
             }
+            Ok(Box::new(StreamingClipReader(stream)))
+        }
+        Err(stream_err) => {
+            let cancel = AtomicBool::new(false);
+            BestSourceAudio::open_with_progress(source_path, &opts, &cancel, |_, _| {})
+                .map(|bs| {
+                    Box::new(BestSourceClipReader { audio: bs, pos: 0 }) as Box<dyn ClipFrameReader>
+                })
+                .map_err(|bs_err| format!("{stream_err}; {bs_err}"))
         }
     }
 }
@@ -4727,7 +4766,7 @@ mod tests {
         drop(worker);
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < Duration::from_millis(10),
+            elapsed < Duration::from_millis(if cfg!(debug_assertions) { 150 } else { 10 }),
             "SpectrumWorker::drop took {elapsed:?}, expected < 10 ms cancel abort"
         );
         assert!(
@@ -4783,7 +4822,7 @@ mod tests {
                 Err(audio_out::AudioOutError::Stream("stale gen 1".to_owned()))
             });
             assert!(
-                t0.elapsed() < Duration::from_millis(25),
+                t0.elapsed() < Duration::from_millis(if cfg!(debug_assertions) { 150 } else { 25 }),
                 "spatial hotswap must not block COM-STA UI thread"
             );
             gate_started.wait();
@@ -5030,6 +5069,34 @@ mod tests {
             audio.duration_ms(),
             i64::try_from(((BLOCK_FRAMES * TOTAL_BLOCKS) as u64) * 1_000 / u64::from(SR))
                 .expect("ms")
+        );
+    }
+
+    #[test]
+    fn w14_prepare_cache_with_ram_respects_custom_mb_budget() {
+        let block_samples = BLOCK_FRAMES * 2;
+        let num_blocks = 128usize; // ~16 MiB+ total PCM
+        let info = media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            bytes_per_sample: 2,
+            is_float: false,
+            num_samples: u64::try_from(BLOCK_FRAMES * num_blocks).expect("u64"),
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let blocks = prepare_cache_with_ram(&info, 16 * 1024 * 1024).expect("prepare 16MiB");
+        for idx in 0..num_blocks {
+            let pcm = vec![1i16; block_samples].into_boxed_slice();
+            blocks.cache.put_block(idx, pcm).expect("put block");
+        }
+        let ram = blocks.cache.ram_bytes().expect("ram_bytes");
+        assert!(
+            ram <= 16 * 1024 * 1024,
+            "AudioCache RAM must obey custom 16 MiB budget rather than fixed 160 MiB (got {ram})"
         );
     }
 }

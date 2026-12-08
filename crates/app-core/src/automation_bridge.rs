@@ -4,30 +4,39 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ass_core::{EditCommand, EventsSection, KeyValueEntry, ScriptFile};
+use ass_core::{AssEvent, EditCommand, EventsSection, KeyValueEntry, ScriptFile};
 use automation4::{
     AutomationHost, AutomationPathContext, AutomationSandboxPolicy, AutomationScriptInfo,
-    AutomationVideoContext, MacroLogEntry, MacroLogLevel, MacroOutcome, MacroRunContext,
-    MacroSession, MacroStep, default_exe_automation_dir, default_user_automation_dir,
+    AutomationVideoContext, BackgroundMacroEvent, BackgroundMacroRunner, MacroLogEntry,
+    MacroLogLevel, MacroOutcome, TextExtentsFactory, default_exe_automation_dir,
+    default_user_automation_dir,
 };
 use document::CommitType;
 use log_window::{LogLevel, LogRecord, RingLogBuffer};
 use settings::AutomationPrefs;
-use ui_dialogs::ActiveDialog;
+use ui_dialogs::{ActiveDialog, AutoMacroProgress};
 use ui_shell::AutomationMenuEntry;
 
 use crate::media::PickKind;
 use crate::{AppError, EditorApp, text_extents};
 
-/// Lazy-initialized Automation 4 runtime & coroutine session owned by [`EditorApp`].
+/// Lazy-initialized Automation 4 runtime & background macro runner owned by [`EditorApp`].
 #[derive(Default)]
 pub struct AutomationState {
     pub host: AutomationHost,
     pub initialized: bool,
-    pub active_session: Option<MacroSession>,
+    pub active_runner: Option<BackgroundMacroRunner>,
+    pub active_macro_cancel: Option<Arc<AtomicBool>>,
+    pub active_macro_title: String,
+    pub active_doc_instance_id: Option<u64>,
+    pub wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     pub last_validation_key: Option<(u64, Option<usize>, u64)>,
+    cached_script: Option<(u64, u64, Arc<ScriptFile>)>,
     config_fingerprint: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -43,6 +52,7 @@ impl AutomationState {
         if self.config_fingerprint.as_ref() != Some(&fp) {
             self.initialized = false;
             self.last_validation_key = None;
+            self.cached_script = None;
         }
     }
 }
@@ -171,16 +181,26 @@ pub fn sync_ui_state(app: &mut EditorApp) {
 /// Called strictly on frames where the Automation menu popup is open (`lazy init + cached validation`).
 pub fn on_automation_menu_open(app: &mut EditorApp) {
     ensure_loaded(app);
+    let commit_id = app.shell.doc.commit_id();
+    let instance_id = app.shell.doc.instance_id();
     let key = (
-        app.shell.doc.commit_id(),
+        commit_id,
         app.shell.doc.active_line(),
         hash_selection(app.shell.doc.selection()),
     );
     if app.automation.last_validation_key == Some(key) {
         return;
     }
-    let flags = app.automation.host.validate_all_macros(
-        app.shell.doc.script(),
+    let script_arc = match &app.automation.cached_script {
+        Some((inst, cid, arc)) if *inst == instance_id && *cid == commit_id => Arc::clone(arc),
+        _ => {
+            let arc = Arc::new(app.shell.doc.script().clone());
+            app.automation.cached_script = Some((instance_id, commit_id, Arc::clone(&arc)));
+            arc
+        }
+    };
+    let flags = app.automation.host.validate_all_macros_shared(
+        script_arc,
         app.shell.doc.selection(),
         app.shell.doc.active_line(),
     );
@@ -203,6 +223,8 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
         }
         "automation/reload" => {
             app.automation.initialized = false;
+            app.automation.last_validation_key = None;
+            app.automation.cached_script = None;
             ensure_loaded(app);
             let count_s = app.automation.host.scripts().len().to_string();
             let mut msg = String::new();
@@ -251,13 +273,11 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
         "dialog/automation/reload_one" => {
             ensure_loaded(app);
             if let Some(script_id) = app.shell.automation_script_action_id.take() {
-                app.automation
-                    .host
-                    .reload_script(&script_id)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                let res = app.automation.host.reload_script(&script_id);
                 log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
                 sync_ui_state(app);
                 app.automation.last_validation_key = None;
+                res.map_err(|e| AppError::Edit(e.to_string()))?;
             }
             Ok(true)
         }
@@ -268,25 +288,16 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
             }
             Ok(true)
         }
+        "automation/cancel_running" => {
+            request_cancel_running_macro(app);
+            Ok(true)
+        }
         "dialog/automation_lua/submit" => {
-            let pressed = app.shell.pending_automation_lua_submit.take();
-            if let Some(session) = app.automation.active_session.take() {
-                let res = app.shell.dialogs.lua_dialog.to_result(pressed);
-                let (next_session, step) = session
-                    .resume_dialog(Some(&res))
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                handle_macro_step(app, next_session, step)?;
-            }
+            resume_lua_dialog(app, true)?;
             Ok(true)
         }
         "dialog/automation_lua/cancel" => {
-            app.shell.pending_automation_lua_submit = None;
-            if let Some(session) = app.automation.active_session.take() {
-                let (next_session, step) = session
-                    .resume_dialog(None)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                handle_macro_step(app, next_session, step)?;
-            }
+            resume_lua_dialog(app, false)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -351,56 +362,209 @@ pub fn remove_script_by_id(app: &mut EditorApp, script_id: &str) {
     }
 }
 
-/// Starts running macro `macro_id`, opening `AutomationLuaDialog` or committing atomically.
+/// Registers the egui repaint wakeup callback for background Automation 4 macros (`#31`).
+pub fn ensure_wakeup(app: &mut EditorApp, ctx: &egui::Context) {
+    if app.automation.wakeup.is_none() {
+        let wake = ctx.clone();
+        app.automation.wakeup = Some(Arc::new(move || wake.request_repaint()));
+    }
+}
+
+/// Requests cooperative cancellation of any currently running background Automation 4 macro.
+pub fn request_cancel_running_macro(app: &mut EditorApp) {
+    if let Some(ref runner) = app.automation.active_runner {
+        runner.request_cancel();
+    }
+    if let Some(ref flag) = app.automation.active_macro_cancel {
+        flag.store(true, Ordering::Relaxed);
+    }
+    if let Some(ref mut prog) = app.shell.auto_running_macro {
+        prog.cancel_requested = true;
+    }
+}
+
+/// Cancels and detaches any running background macro when loading a new subtitle document.
+pub fn cancel_running_macro(app: &mut EditorApp) {
+    request_cancel_running_macro(app);
+    app.automation.active_runner = None;
+    app.automation.active_macro_cancel = None;
+    app.automation.active_doc_instance_id = None;
+    app.automation.active_macro_title.clear();
+    app.shell.auto_running_macro = None;
+}
+
+fn restore_progress_overlay(app: &mut EditorApp) {
+    let Some(ref runner) = app.automation.active_runner else {
+        app.shell.auto_running_macro = None;
+        return;
+    };
+    let snap = runner.progress_snapshot();
+    let title = snap
+        .title
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| app.automation.active_macro_title.clone());
+    app.shell.auto_running_macro = Some(AutoMacroProgress {
+        title,
+        task: snap.task.unwrap_or_default(),
+        progress: snap.progress,
+        cancel_requested: false,
+    });
+}
+
+/// Starts running macro `macro_id` on a dedicated background worker thread without blocking UI.
 pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppError> {
     ensure_loaded(app);
+    let _ = poll_running_macro(app);
+    if app.automation.active_runner.is_some() {
+        return Err(AppError::Edit(
+            "Another Automation macro is already running".to_owned(),
+        ));
+    }
+    if app.automation.wakeup.is_none()
+        && let Some(wake) = app.wake_ctx.clone()
+    {
+        app.automation.wakeup = Some(Arc::new(move || wake.request_repaint()));
+    }
     let video_ctx = build_video_context(app);
     let paths = path_context_for_app(
         app.current_path.as_ref(),
         app.video_path.as_ref(),
         app.audio_path.as_ref(),
     );
-    let text_extents = Rc::new(text_extents::app_text_extents(app.shell.doc.script()));
-    let ctx = MacroRunContext {
-        video: video_ctx.as_ref(),
-        text_extents: Some(text_extents),
-        paths: Some(paths),
-        cancel_flag: None,
-    };
-
-    let session = app
+    let extents_script = app.shell.doc.script().clone();
+    let extents_factory: TextExtentsFactory =
+        Box::new(move || Some(Rc::new(text_extents::app_text_extents(&extents_script))));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let runner = app
         .automation
         .host
-        .start_macro(
+        .start_macro_background(
             macro_id,
             app.shell.doc.script(),
             app.shell.doc.selection(),
             app.shell.doc.active_line(),
-            ctx,
+            video_ctx,
+            Some(paths),
+            Some(Arc::clone(&cancel)),
+            app.automation.wakeup.clone(),
+            Some(extents_factory),
         )
         .map_err(|e| AppError::Edit(e.to_string()))?;
-    let (next_session, step) = session
-        .step_initial()
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-    handle_macro_step(app, next_session, step)
+
+    let snap = runner.progress_snapshot();
+    let title = snap.title.unwrap_or_else(|| macro_id.to_owned());
+    app.automation.active_macro_title.clone_from(&title);
+    app.automation.active_macro_cancel = Some(cancel);
+    app.automation.active_doc_instance_id = Some(app.shell.doc.instance_id());
+    app.shell.auto_running_macro = Some(AutoMacroProgress {
+        title,
+        task: snap.task.unwrap_or_default(),
+        progress: snap.progress,
+        cancel_requested: false,
+    });
+    app.automation.active_runner = Some(runner);
+    poll_running_macro(app)
 }
 
-fn handle_macro_step(
+fn resume_lua_dialog(app: &mut EditorApp, submit: bool) -> Result<(), AppError> {
+    let pressed = app.shell.pending_automation_lua_submit.take();
+    let reply = submit.then(|| app.shell.dialogs.lua_dialog.to_result(pressed));
+    if let Some(ref runner) = app.automation.active_runner {
+        runner
+            .send_dialog_result(reply)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        restore_progress_overlay(app);
+        poll_running_macro(app)?;
+    }
+    Ok(())
+}
+
+fn clear_running_macro_state(app: &mut EditorApp) {
+    app.automation.active_runner = None;
+    app.automation.active_macro_cancel = None;
+    app.automation.active_doc_instance_id = None;
+    app.automation.active_macro_title.clear();
+    app.shell.auto_running_macro = None;
+    if app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog) {
+        app.shell.dialogs.open = None;
+        app.last_open_dialog = None;
+    }
+}
+
+fn sync_auto_macro_progress_overlay(
     app: &mut EditorApp,
-    session: Option<MacroSession>,
-    step: MacroStep,
-) -> Result<(), AppError> {
-    match step {
-        MacroStep::ShowDialog(spec) => {
-            app.automation.active_session = session;
+    snap: &automation4::MacroProgressSnapshot,
+) {
+    if let Some(ref mut prog) = app.shell.auto_running_macro {
+        if let Some(ref title) = snap.title
+            && prog.title != *title
+        {
+            prog.title.clone_from(title);
+        }
+        match snap.task {
+            Some(ref task) => {
+                if prog.task != *task {
+                    prog.task.clone_from(task);
+                }
+            }
+            None => prog.task.clear(),
+        }
+        prog.progress = snap.progress;
+    }
+}
+
+/// Polls the active background Automation 4 macro runner without blocking the UI thread (`#31`).
+pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
+    enum PollOutcome {
+        Pending,
+        ShowDialog(automation4::LuaDialogSpec),
+        Finished(Box<MacroOutcome>),
+        Cancelled(Vec<MacroLogEntry>),
+        Error(String),
+        Disconnected,
+    }
+
+    let Some(doc_id) = app.automation.active_doc_instance_id else {
+        return Ok(());
+    };
+    if doc_id != app.shell.doc.instance_id() {
+        cancel_running_macro(app);
+        return Ok(());
+    }
+
+    let (snap, outcome) = {
+        let Some(ref runner) = app.automation.active_runner else {
+            return Ok(());
+        };
+        let snap = runner.progress_snapshot();
+        let outcome = match runner.try_recv() {
+            Ok(BackgroundMacroEvent::ShowDialog(spec)) => PollOutcome::ShowDialog(spec),
+            Ok(BackgroundMacroEvent::Finished(out)) => PollOutcome::Finished(out),
+            Ok(BackgroundMacroEvent::Cancelled { logs }) => PollOutcome::Cancelled(logs),
+            Ok(BackgroundMacroEvent::Error(err)) => PollOutcome::Error(err),
+            Err(TryRecvError::Empty) => PollOutcome::Pending,
+            Err(TryRecvError::Disconnected) => PollOutcome::Disconnected,
+        };
+        (snap, outcome)
+    };
+
+    sync_auto_macro_progress_overlay(app, &snap);
+
+    match outcome {
+        PollOutcome::Pending => Ok(()),
+        PollOutcome::ShowDialog(spec) => {
+            app.shell.auto_running_macro = None;
             app.shell.dialogs.lua_dialog.open(spec);
             app.shell.dialogs.open = Some(ActiveDialog::AutomationLuaDialog);
             app.last_open_dialog = app.shell.dialogs.open;
             Ok(())
         }
-        MacroStep::Finished(outcome) => apply_macro_outcome(app, *outcome),
-        MacroStep::Cancelled { logs } => {
-            app.automation.active_session = None;
+        PollOutcome::Finished(outcome) => {
+            clear_running_macro_state(app);
+            apply_macro_outcome(app, *outcome)
+        }
+        PollOutcome::Cancelled(logs) => {
+            clear_running_macro_state(app);
             emit_logs(&app.shell.ring_log, "automation", &logs);
             let msg = app
                 .shell
@@ -411,18 +575,27 @@ fn handle_macro_step(
             app.notify_status(msg);
             Ok(())
         }
+        PollOutcome::Error(err) => {
+            clear_running_macro_state(app);
+            Err(AppError::Edit(err))
+        }
+        PollOutcome::Disconnected => {
+            clear_running_macro_state(app);
+            Ok(())
+        }
     }
 }
 
 fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(), AppError> {
-    app.automation.active_session = None;
     let log_target = format!("automation/{}", outcome.macro_name);
     emit_logs(&app.shell.ring_log, &log_target, &outcome.logs);
 
     let before = app.shell.doc.script();
+    let mut did_full_sync = false;
     if let Some((cmd, commit_type)) = diff_script_to_edit_command(before, &outcome.script) {
         let desc = format!("Automation: {}", outcome.macro_name);
         app.commit_and_sync(&desc, cmd, commit_type)?;
+        did_full_sync = commit_type != CommitType::TIMES && commit_type != CommitType::TEXT;
     }
 
     if outcome.selected_events.is_some() || outcome.active_event.is_some() {
@@ -444,7 +617,12 @@ fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(),
             .or_else(|| sel.first().copied());
         app.shell.doc.set_selection(active, &sel);
         app.shell.grid.model.set_selection(active, &sel);
-        app.sync_ui_from_doc();
+        if did_full_sync {
+            app.shell.editbox.invalidate_cache();
+            app.sync_audio_selection_from_active_line();
+        } else {
+            app.sync_ui_from_doc();
+        }
         app.shell.grid.scroll_to_active();
     }
 
@@ -574,9 +752,24 @@ fn diff_events(
 ) {
     let b_events: Vec<_> = before.events().collect();
     let a_events: Vec<_> = after.events().collect();
-    let common = b_events.len().min(a_events.len());
+    let b_len = b_events.len();
+    let a_len = a_events.len();
+    let mut prefix = 0usize;
+    while prefix < b_len && prefix < a_len && b_events[prefix] == a_events[prefix] {
+        prefix += 1;
+    }
+    let mut b_end = b_len;
+    let mut a_end = a_len;
+    while b_end > prefix && a_end > prefix && b_events[b_end - 1] == a_events[a_end - 1] {
+        b_end -= 1;
+        a_end -= 1;
+    }
+    let b_mid = b_end - prefix;
+    let a_mid = a_end - prefix;
+    let common_mid = b_mid.min(a_mid);
 
-    for i in 0..common {
+    for offset in 0..common_mid {
+        let i = prefix + offset;
         let old = b_events[i];
         let new = a_events[i];
         if old != new {
@@ -605,36 +798,43 @@ fn diff_events(
             });
         }
     }
-    if a_events.len() < b_events.len() {
-        let items: Vec<_> = (a_events.len()..b_events.len())
+    if b_mid > a_mid {
+        let items: Vec<_> = (prefix + common_mid..b_end)
             .map(|i| (i, b_events[i].clone()))
             .collect();
         cmds.push(EditCommand::DeleteEvents(items));
         *commit_type = commit_type.union(CommitType::ORDER);
-    } else if a_events.len() > b_events.len() {
-        for (i, ev) in a_events.iter().enumerate().skip(b_events.len()) {
-            cmds.push(EditCommand::InsertEvent {
-                index: i,
-                event: (*ev).clone(),
-            });
-            *commit_type = commit_type.union(CommitType::ORDER);
-        }
+    } else if a_mid > b_mid {
+        let items: Vec<(usize, AssEvent)> = (prefix + common_mid..a_end)
+            .map(|i| (i, a_events[i].clone()))
+            .collect();
+        cmds.push(EditCommand::InsertEvents(items));
+        *commit_type = commit_type.union(CommitType::ORDER);
     }
 }
 
-fn build_video_context(app: &EditorApp) -> Option<AutomationVideoContext> {
+pub(crate) fn build_video_context(app: &mut EditorApp) -> Option<AutomationVideoContext> {
     app.shell.playback.as_ref()?;
     let width = app.video.width().max(1);
     let height = app.video.height().max(1);
     let tc = app.active_video_timecodes();
-    let (fps_num_u64, fps_den_u64) = tc.cfr_rational().unwrap_or((24_000, 1_001));
-    let fps_num = u32::try_from(fps_num_u64).unwrap_or(24_000);
-    let fps_den = u32::try_from(fps_den_u64).unwrap_or(1_001);
-    let keyframes = app
-        .shell
-        .loaded_keyframes
-        .iter()
-        .map(|&f| i64::from(f))
+    let (fps_num, fps_den, frame_times_ms) =
+        if let Some((fps_num_u64, fps_den_u64)) = tc.cfr_rational() {
+            (
+                u32::try_from(fps_num_u64).unwrap_or(24_000),
+                u32::try_from(fps_den_u64).unwrap_or(1_001),
+                Vec::new(),
+            )
+        } else {
+            let frame_count = app.video.frame_count().max(1);
+            let cs = app.cached_video_frame_times_cs(&tc, frame_count);
+            let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
+            (24_000, 1_001, ms)
+        };
+    let keyframes: Vec<i64> = app
+        .active_video_keyframes()
+        .into_iter()
+        .map(i64::from)
         .collect();
     Some(AutomationVideoContext {
         width,
@@ -643,7 +843,7 @@ fn build_video_context(app: &EditorApp) -> Option<AutomationVideoContext> {
         aspect_ratio_type: 0,
         fps_num,
         fps_den,
-        frame_times_ms: Vec::new(),
+        frame_times_ms,
         keyframes,
     })
 }
@@ -710,4 +910,93 @@ fn hash_selection(sel: &[usize]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod w14_6b_unit_tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime, parse_ass};
+    use std::fmt::Write as _;
+
+    #[test]
+    fn w14_on_automation_menu_open_caches_arc_script_across_selection_changes() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,One\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Two\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        on_automation_menu_open(&mut app);
+        let ptr1 = Arc::as_ptr(
+            &app.automation
+                .cached_script
+                .as_ref()
+                .expect("cached script after first open")
+                .2,
+        );
+
+        app.shell.doc.set_selection(Some(1), &[1]);
+        on_automation_menu_open(&mut app);
+        let ptr2 = Arc::as_ptr(&app.automation.cached_script.as_ref().expect("cached 2").2);
+        assert_eq!(
+            ptr1, ptr2,
+            "unchanged doc commit_id must reuse cached Arc<ScriptFile> across selection validation"
+        );
+
+        app.commit_and_sync(
+            "edit",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "One".to_owned(),
+                after: "One!".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit");
+        on_automation_menu_open(&mut app);
+        let (inst3, cid3, _) = app.automation.cached_script.as_ref().expect("cached 3");
+        assert_eq!(*inst3, app.shell.doc.instance_id());
+        assert_eq!(*cid3, app.shell.doc.commit_id());
+    }
+
+    #[test]
+    fn w14_diff_events_trims_matching_prefix_and_suffix() {
+        let mut raw = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for i in 0..200 {
+            let _ = writeln!(
+                raw,
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line {i}"
+            );
+        }
+        let before = parse_ass(&raw).value;
+        let mut after = before.clone();
+        if let Some(ev) = after
+            .events_section_mut()
+            .and_then(|s| s.get_event_mut(100))
+        {
+            ev.set_text("Line 100 modified".to_owned());
+        }
+        after
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(300),
+                "Appended".to_owned(),
+            ));
+
+        let mut cmds = Vec::new();
+        let mut ct = CommitType::NONE;
+        diff_events(&before, &after, &mut cmds, &mut ct);
+        assert_eq!(
+            cmds.len(),
+            2,
+            "expected only 1 ModifyEvent + 1 InsertEvents, got {cmds:?}"
+        );
+        assert!(matches!(
+            cmds[0],
+            EditCommand::ModifyEvent { index: 100, .. }
+        ));
+        assert!(
+            matches!(cmds[1], EditCommand::InsertEvents(ref v) if v.len() == 1 && v[0].0 == 200)
+        );
+        assert!(ct.contains(CommitType::TEXT) && ct.contains(CommitType::ORDER));
+    }
 }

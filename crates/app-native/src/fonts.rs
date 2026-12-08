@@ -74,6 +74,18 @@ impl FontProvider for NativeFontProvider {
         self.has_font_with_style(family, 400, false)
     }
 
+    fn has_font_styled(&self, family: &str, weight: u16, italic: bool) -> bool {
+        self.has_font_with_style(family, weight, italic)
+    }
+
+    fn worker_factory(&self) -> Option<Box<dyn FnOnce() -> Option<Box<dyn FontProvider>> + Send>> {
+        Some(Box::new(|| {
+            Self::new()
+                .ok()
+                .map(|p| Box::new(p) as Box<dyn FontProvider>)
+        }))
+    }
+
     fn available_fonts(&self) -> Vec<String> {
         self.with_provider(DWriteFontProvider::family_names)
             .unwrap_or_default()
