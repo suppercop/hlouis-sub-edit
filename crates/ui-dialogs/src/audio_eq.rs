@@ -893,13 +893,20 @@ mod tests {
         assert_eq!(state.borrow().0.models.audio_eq.bands_db, [0.0; 10]);
         assert_eq!(state.borrow().0.models.audio_eq.active_preset, "flat");
 
-        // 5. Help button emits DialogAction::OpenHelp(HelpTopic::AudioEqualizer) and stays open for host
+        // 5. Help button opens stacked HelpTopic::AudioEqualizer overlay without closing AudioEqualizer
         harness.get_by_label("Help").click();
         harness.run();
         assert_eq!(
             state.borrow().2.last(),
             Some(&DialogAction::OpenHelp(HelpTopic::AudioEqualizer))
         );
+        assert_eq!(state.borrow().0.open, Some(ActiveDialog::AudioEqualizer));
+        assert_eq!(state.borrow().0.open_help, Some(HelpTopic::AudioEqualizer));
+        // Dismiss stacked Help overlay via Esc; AudioEqualizer remains open underneath
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert_eq!(state.borrow().0.open_help, None);
+        assert_eq!(state.borrow().0.open, Some(ActiveDialog::AudioEqualizer));
 
         // 6. Close button emits DialogAction::Close and closes the dialog
         harness.get_by_label("Close").click();

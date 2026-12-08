@@ -1,11 +1,13 @@
-//! Full 7-page Aegisub-style Preferences dialog (`egui 0.37`) bound to [`settings::AppSettings`]
-//! and [`aegisub_config`], featuring injectable `%APPDATA%\Aegisub\config.json` import and live
-//! theme / Eye Comfort preview.
+//! Full 6-page non-scrolling Aegisub-style Preferences dialog (`egui 0.37`) bound to
+//! [`settings::AppSettings`] and [`aegisub_config`], featuring smart Aegisub conflict scanning
+//! (`config.json` + sibling `hotkey.json`) and live theme / Eye Comfort preview.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod conflict;
 pub mod hotkeys_editor;
+mod pages;
 
 use aegisub_config::import_config_json;
 use commands::CommandRegistry;
@@ -13,7 +15,7 @@ use egui::{Color32, Galley, Popup, PopupCloseBehavior, Sense, TextStyle, Ui, Vec
 use i18n_catalog::{Catalog, Locale};
 use settings::{
     AppSettings, AppearancePrefs, AudioPrefs, AutomationPrefs, AutosavePrefs, GeneralPrefs,
-    HiddenTagMarker, PathsPrefs, SpellcheckPrefs, ThemeMode, TimingPrefs, VideoPrefs,
+    LinkedFilesMode, PathsPrefs, SpellcheckPrefs, TimingPrefs, VideoPrefs,
 };
 use std::fs;
 use std::ops::RangeInclusive;
@@ -68,7 +70,7 @@ impl PrefsPage {
 /// Cached text galleys for the Preferences shell & General page so steady-state frames avoid
 /// re-allocating `String` / `LayoutJob` for static labels, numeric values, and sidebar buttons.
 #[derive(Clone, Default)]
-struct ChromeGalleyCache {
+pub(crate) struct ChromeGalleyCache {
     epoch: GalleyEpoch,
     last_pass: u64,
     generation: u64,
@@ -79,7 +81,10 @@ struct ChromeGalleyCache {
     undo_label: Option<Arc<Galley>>,
     undo_memory_label: Option<Arc<Galley>>,
     max_recent_label: Option<Arc<Galley>>,
+    autoload_linked_label: Option<Arc<Galley>>,
+    linked_galleys: Option<[Arc<Galley>; 3]>,
     update_check: Option<Arc<Galley>>,
+    save_ui_state: Option<Arc<Galley>>,
     autosave_heading: Option<Arc<Galley>>,
     autosave_enabled: Option<Arc<Galley>>,
     autosave_interval_label: Option<Arc<Galley>>,
@@ -87,172 +92,19 @@ struct ChromeGalleyCache {
     autosave_max_age_label: Option<Arc<Galley>>,
     autosave_on_every_change: Option<Arc<Galley>>,
     autosave_backup_enabled: Option<Arc<Galley>>,
-    autosave_retention_info: Option<Arc<Galley>>,
     import_btn: Option<Arc<Galley>>,
     reset_page_btn: Option<Arc<Galley>>,
     ok_btn: Option<Arc<Galley>>,
     apply_btn: Option<Arc<Galley>>,
     cancel_btn: Option<Arc<Galley>>,
+    help_btn: Option<Arc<Galley>>,
     /// Cached numeric display galleys across zero-alloc cached slots:
     /// - 0..=5 General: `[undo_levels, undo_memory_mb, max_recent_files, interval_s, keep_count, max_age_days]`
     /// - 6..=9 Interface HH:MM: `[from_h, from_m, to_h, to_m]` (2-digit zero-padded)
-    /// - 10..=11 Interface typography: `[grid_font_size, edit_box_font_size]`
-    num_galleys: [Option<(u64, Arc<Galley>)>; 12],
-    /// Lazily populated galleys for the `Interface / Colours` page (`None` until visited).
-    interface: Option<InterfaceGalleyCache>,
-}
-
-#[derive(Clone)]
-struct InterfaceGalleyCache {
-    heading: Arc<Galley>,
-    follow_system: Arc<Galley>,
-    eye_schedule: Arc<Galley>,
-    eye_from: Arc<Galley>,
-    eye_to: Arc<Galley>,
-    colon: Arc<Galley>,
-    perf_overlay: Arc<Galley>,
-    grid_heading: Arc<Galley>,
-    hidden_marker_lbl: Arc<Galley>,
-    marker_labels: [&'static str; 4],
-    hide_karaoke_markers: Arc<Galley>,
-    columns_lbl: Arc<Galley>,
-    col_checks: [Arc<Galley>; 5],
-    header_tint_lbl: Arc<Galley>,
-    linenum_tint_lbl: Arc<Galley>,
-    reset_btn: Arc<Galley>,
-    grid_font_lbl: Arc<Galley>,
-    editbox_font_lbl: Arc<Galley>,
-}
-
-impl InterfaceGalleyCache {
-    // Declarative table building all cached Interface/Colours label galleys once per epoch.
-    #[allow(clippy::too_many_lines)]
-    fn build(ui: &Ui, catalog: &Catalog) -> Self {
-        let style = ui.style();
-        let body_font = TextStyle::Body.resolve(style);
-        let button_font = TextStyle::Button.resolve(style);
-        let heading_font = TextStyle::Heading.resolve(style);
-        let strong_font = egui::FontId::new(body_font.size, egui::FontFamily::Proportional);
-        ui.ctx().fonts_mut(|f| {
-            let mut layout = |text: &str, font: &egui::FontId| {
-                f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-            };
-            Self {
-                heading: layout(
-                    catalog
-                        .get("prefs-page-interface")
-                        .unwrap_or("Interface / Colours"),
-                    &heading_font,
-                ),
-                follow_system: layout(
-                    catalog
-                        .get("prefs-theme-follow-system")
-                        .unwrap_or("Follow Windows System theme (Light / Dark)"),
-                    &body_font,
-                ),
-                eye_schedule: layout(
-                    catalog
-                        .get("prefs-eye-comfort-schedule")
-                        .unwrap_or("Schedule Eye Comfort automatically"),
-                    &body_font,
-                ),
-                eye_from: layout(
-                    catalog.get("prefs-eye-comfort-from").unwrap_or("From:"),
-                    &body_font,
-                ),
-                eye_to: layout(
-                    catalog.get("prefs-eye-comfort-to").unwrap_or("To:"),
-                    &body_font,
-                ),
-                colon: layout(":", &button_font),
-                perf_overlay: layout(
-                    catalog
-                        .get("prefs-iface-perf-overlay")
-                        .unwrap_or("Show performance overlay in status bar"),
-                    &body_font,
-                ),
-                grid_heading: layout(
-                    catalog.get("prefs-iface-grid").unwrap_or("Grid"),
-                    &strong_font,
-                ),
-                hidden_marker_lbl: layout(
-                    catalog
-                        .get("prefs-iface-hidden-marker")
-                        .unwrap_or("Hidden tag marker:"),
-                    &body_font,
-                ),
-                marker_labels: [
-                    catalog
-                        .get("prefs-iface-marker-circle")
-                        .unwrap_or("Aegisub circle"),
-                    catalog.get("prefs-iface-marker-dot").unwrap_or("Small dot"),
-                    catalog
-                        .get("prefs-iface-marker-sun")
-                        .unwrap_or("Aegisub sun"),
-                    catalog.get("prefs-iface-marker-none").unwrap_or("None"),
-                ],
-                hide_karaoke_markers: layout(
-                    catalog.get("prefs-iface-hide-karaoke-markers").unwrap_or(
-                        r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
-                    ),
-                    &body_font,
-                ),
-                columns_lbl: layout(
-                    catalog
-                        .get("prefs-iface-columns")
-                        .unwrap_or("Default visible columns:"),
-                    &body_font,
-                ),
-                col_checks: [
-                    layout(
-                        catalog.get("prefs-col-layer").unwrap_or("Layer"),
-                        &body_font,
-                    ),
-                    layout(
-                        catalog.get("prefs-col-actor").unwrap_or("Actor"),
-                        &body_font,
-                    ),
-                    layout(
-                        catalog.get("prefs-col-effect").unwrap_or("Effect"),
-                        &body_font,
-                    ),
-                    layout(
-                        catalog.get("prefs-col-margins").unwrap_or("Margins"),
-                        &body_font,
-                    ),
-                    layout(catalog.get("prefs-col-cps").unwrap_or("CPS"), &body_font),
-                ],
-                header_tint_lbl: layout(
-                    catalog
-                        .get("prefs-iface-header-tint")
-                        .unwrap_or("Grid header tint:"),
-                    &body_font,
-                ),
-                linenum_tint_lbl: layout(
-                    catalog
-                        .get("prefs-iface-linenum-tint")
-                        .unwrap_or("Line-number column tint:"),
-                    &body_font,
-                ),
-                reset_btn: layout(
-                    catalog.get("btn-reset-plain").unwrap_or("Reset"),
-                    &button_font,
-                ),
-                grid_font_lbl: layout(
-                    catalog
-                        .get("prefs-iface-grid-font-size")
-                        .unwrap_or("Grid font size (pt):"),
-                    &body_font,
-                ),
-                editbox_font_lbl: layout(
-                    catalog
-                        .get("prefs-iface-editbox-font-size")
-                        .unwrap_or("Edit Box font size (pt):"),
-                    &body_font,
-                ),
-            }
-        })
-    }
+    /// - 10..=14 Interface typography/edit: `[grid_font_size, edit_box_font_size, max_chars_per_line, cps_warn_threshold, cps_error_threshold]`
+    num_galleys: [Option<(u64, Arc<Galley>)>; 15],
+    /// Lazily populated galleys for the `Interface` page (`None` until visited).
+    pub(crate) interface: Option<pages::InterfaceGalleyCache>,
 }
 
 impl std::fmt::Debug for ChromeGalleyCache {
@@ -274,6 +126,7 @@ impl ChromeGalleyCache {
         let body_font = TextStyle::Body.resolve(style);
         let button_font = TextStyle::Button.resolve(style);
         let heading_font = TextStyle::Heading.resolve(style);
+        let strong_font = egui::FontId::new(body_font.size, egui::FontFamily::Proportional);
         let sizes = (
             body_font.size.to_bits(),
             button_font.size.to_bits(),
@@ -287,6 +140,12 @@ impl ChromeGalleyCache {
             return;
         }
 
+        let linked_static: [&str; 3] = [
+            pages::localized_fallback(catalog, "prefs-gen-linked-ask", "Ask", "Hỏi"),
+            pages::localized_fallback(catalog, "prefs-gen-linked-always", "Always", "Luôn tải"),
+            pages::localized_fallback(catalog, "prefs-gen-linked-never", "Never", "Không tải"),
+        ];
+
         ui.ctx().fonts_mut(|f| {
             let mut layout = |text: &str, font: &egui::FontId| {
                 f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
@@ -297,7 +156,7 @@ impl ChromeGalleyCache {
             }));
             self.general_heading = Some(layout(
                 catalog.get("prefs-page-general").unwrap_or("General"),
-                &heading_font,
+                &strong_font,
             ));
             self.undo_label = Some(layout(
                 catalog.get("prefs-undo-levels").unwrap_or("Undo levels:"),
@@ -315,15 +174,34 @@ impl ChromeGalleyCache {
                     .unwrap_or("Max recent files:"),
                 &body_font,
             ));
+            self.autoload_linked_label = Some(layout(
+                catalog
+                    .get("prefs-gen-autoload-linked")
+                    .unwrap_or("Autoload linked files:"),
+                &body_font,
+            ));
+            self.linked_galleys = Some([
+                layout(linked_static[0], &button_font),
+                layout(linked_static[1], &button_font),
+                layout(linked_static[2], &button_font),
+            ]);
             self.update_check = Some(layout(
                 catalog
                     .get("prefs-update-check")
                     .unwrap_or("Opt-in update check"),
                 &body_font,
             ));
+            self.save_ui_state = Some(layout(
+                catalog
+                    .get("prefs-gen-save-ui-state")
+                    .unwrap_or("Save UI state in subtitle script"),
+                &body_font,
+            ));
             self.autosave_heading = Some(layout(
-                catalog.get("prefs-autosave-heading").unwrap_or("Autosave"),
-                &heading_font,
+                catalog
+                    .get("prefs-autosave-heading")
+                    .unwrap_or("Recovery & Backup"),
+                &strong_font,
             ));
             self.autosave_enabled = Some(layout(
                 catalog
@@ -361,12 +239,6 @@ impl ChromeGalleyCache {
                     .unwrap_or("Create automatic backup (.AUTOBACK) on open/save"),
                 &body_font,
             ));
-            self.autosave_retention_info = Some(layout(
-                catalog.get("prefs-autosave-retention").unwrap_or(
-                    "Snapshots are kept per file up to keep count (File > Open Autosaved Subtitles).",
-                ),
-                &body_font,
-            ));
             self.import_btn = Some(layout(
                 catalog
                     .get("prefs-import-aegisub")
@@ -386,6 +258,10 @@ impl ChromeGalleyCache {
                 catalog.get("btn-cancel").unwrap_or("Cancel"),
                 &button_font,
             ));
+            self.help_btn = Some(layout(
+                catalog.get("btn-help").unwrap_or("Help"),
+                &button_font,
+            ));
         });
         self.num_galleys = Default::default();
         self.interface = None;
@@ -395,7 +271,7 @@ impl ChromeGalleyCache {
     }
 
     /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
-    fn numeric_galley_fmt(
+    pub(crate) fn numeric_galley_fmt(
         &mut self,
         ui: &Ui,
         slot: usize,
@@ -422,7 +298,7 @@ impl ChromeGalleyCache {
 
     /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
     #[inline]
-    fn numeric_galley(&mut self, ui: &Ui, slot: usize, value: u64) -> Arc<Galley> {
+    pub(crate) fn numeric_galley(&mut self, ui: &Ui, slot: usize, value: u64) -> Arc<Galley> {
         self.numeric_galley_fmt(ui, slot, value, false)
     }
 }
@@ -441,10 +317,16 @@ pub struct PreferencesDialogState {
     /// Current local minutes since midnight (`0..=1439`) injected by the host for Eye Comfort
     /// schedule live preview (`None` falls back to UTC/system clock minutes).
     pub now_minutes: Option<u16>,
-    new_autoload_dir: String,
-    active_drag_slot: Option<usize>,
-    pending_drag_focus_slot: Option<usize>,
-    chrome_cache: ChromeGalleyCache,
+    /// Pending Aegisub `config.json` + `hotkey.json` conflict payload when the conflict modal is open.
+    pub pending_aegisub_import: Option<conflict::PendingAegisubImport>,
+    /// Test hook overriding native folder-picker dialogs (`None` opens `rfd::FileDialog`).
+    #[doc(hidden)]
+    pub folder_picker_override: Option<fn(&str) -> Option<PathBuf>>,
+    pub(crate) new_autoload_dir: String,
+    pub(crate) dict_word_input: String,
+    pub(crate) active_drag_slot: Option<usize>,
+    pub(crate) pending_drag_focus_slot: Option<usize>,
+    pub(crate) chrome_cache: ChromeGalleyCache,
     session_snapshot: Option<(AppSettings, CommandRegistry)>,
 }
 
@@ -458,7 +340,10 @@ impl Default for PreferencesDialogState {
             import_status: None,
             system_is_dark: None,
             now_minutes: None,
+            pending_aegisub_import: None,
+            folder_picker_override: None,
             new_autoload_dir: String::new(),
+            dict_word_input: String::new(),
             active_drag_slot: None,
             pending_drag_focus_slot: None,
             chrome_cache: ChromeGalleyCache::default(),
@@ -476,7 +361,9 @@ impl PreferencesDialogState {
             self.hotkey_filter.clear();
             self.hotkey_editor.status_message = None;
             self.import_status = None;
+            self.pending_aegisub_import = None;
             self.new_autoload_dir.clear();
+            self.dict_word_input.clear();
         }
     }
 
@@ -484,6 +371,7 @@ impl PreferencesDialogState {
     pub fn commit_session(&mut self) {
         self.session_snapshot = None;
         self.hotkey_editor.capturing = false;
+        self.pending_aegisub_import = None;
     }
 
     /// Snapshots current validated settings/hotkeys as the new rollback baseline after clicking
@@ -505,7 +393,9 @@ impl PreferencesDialogState {
         self.hotkey_editor.capturing = false;
         self.hotkey_editor.status_message = None;
         self.import_status = None;
+        self.pending_aegisub_import = None;
         self.new_autoload_dir.clear();
+        self.dict_word_input.clear();
         if let Some((saved_settings, saved_commands)) = self.session_snapshot.take() {
             *settings = saved_settings;
             *commands = saved_commands;
@@ -514,6 +404,13 @@ impl PreferencesDialogState {
             false
         }
     }
+}
+
+pub(crate) fn pick_folder(state: &PreferencesDialogState, title: &str) -> Option<PathBuf> {
+    if let Some(hook) = state.folder_picker_override {
+        return hook(title);
+    }
+    rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
 /// Resolves the default Aegisub `config.json` path (`%APPDATA%\Aegisub\config.json` on Windows,
@@ -599,6 +496,7 @@ pub enum PrefsDialogAction {
     Apply,
     ApplyAndClose,
     Cancel,
+    OpenHelp(PrefsPage),
 }
 
 /// Renders the 6-item sidebar strip as one widget when AccessKit is off, or individual
@@ -805,15 +703,15 @@ fn show_sidebar_strip(
 }
 
 struct FooterButtonsLayout {
-    xs: [f32; 4],
-    widths: [f32; 4],
+    xs: [f32; 5],
+    widths: [f32; 5],
     top: f32,
     btn_h: f32,
 }
 
 fn paint_prefs_footer_buttons(
     ui: &Ui,
-    galleys: [&Arc<Galley>; 4],
+    galleys: [&Arc<Galley>; 5],
     layout: &FooterButtonsLayout,
     hovered_idx: Option<usize>,
     down: bool,
@@ -865,26 +763,14 @@ fn paint_prefs_footer_buttons(
     }
 }
 
-/// Renders the right-aligned `[Reset Page] [OK] [Apply] [Cancel]` footer strip with zero child
-/// `Ui` scopes and one batched interaction when AccessKit is inactive.
+/// Renders the footer strip with `[Reset Page]` anchored far-left and `[OK] [Apply] [Cancel] [Help]`
+/// anchored far-right, using one batched interaction when AccessKit is inactive.
+#[allow(clippy::too_many_lines)]
 fn show_prefs_footer_strip(
     ui: &mut Ui,
     has_accesskit: bool,
-    galleys: [&Arc<Galley>; 4],
-) -> [bool; 4] {
-    if has_accesskit {
-        return ui_theme::fast_dialog_footer_buttons_a11y(
-            ui,
-            true,
-            [
-                (galleys[0], true, false),
-                (galleys[1], true, true),
-                (galleys[2], true, false),
-                (galleys[3], true, false),
-            ],
-        );
-    }
-
+    galleys: [&Arc<Galley>; 5],
+) -> [bool; 5] {
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
@@ -892,44 +778,88 @@ fn show_prefs_footer_strip(
     let pad_x = spacing.button_padding.x * 2.0;
     let pad_y = spacing.button_padding.y * 2.0;
     let gap = spacing.item_spacing.x;
-    let mut widths = [0.0_f32; 4];
-    let mut strip_w = 0.0_f32;
+    let mut widths = [0.0_f32; 5];
     let mut btn_h = 25.0_f32;
     for (idx, galley) in galleys.iter().enumerate() {
-        if idx > 0 {
-            strip_w += gap;
-        }
-        let bw = (galley.size().x + pad_x).max(78.0);
+        let bw = (galley.size().x + pad_x).max(74.0);
         widths[idx] = bw;
-        strip_w += bw;
         btn_h = btn_h.max(galley.size().y + pad_y);
     }
+    let right_w = widths[1] + widths[2] + widths[3] + widths[4] + gap * 3.0;
+    let min_strip_w = widths[0] + gap + right_w;
     let row_h = btn_h.max(27.0);
     let avail = if ui.is_sizing_pass() {
-        strip_w
+        min_strip_w
     } else {
-        ui.available_width().max(strip_w)
+        ui.available_width().max(min_strip_w)
     };
-    let (strip_rect, strip_resp) = ui.allocate_exact_size(Vec2::new(avail, row_h), Sense::click());
-    let start_x = (strip_rect.right() - strip_w).max(strip_rect.left());
+    let (strip_rect, strip_resp) = ui.allocate_exact_size(
+        Vec2::new(avail, row_h),
+        if has_accesskit {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
+    );
     let top = strip_rect.center().y - btn_h * 0.5;
-    let mut xs = [0.0_f32; 4];
-    let mut cur_x = start_x;
-    for i in 0..4 {
+    let reset_x = strip_rect.left();
+    let right_start = (strip_rect.right() - right_w).max(reset_x + widths[0] + gap);
+    let mut xs = [0.0_f32; 5];
+    xs[0] = reset_x;
+    let mut cur_x = right_start;
+    for i in 1..5 {
         xs[i] = cur_x;
         cur_x += widths[i] + gap;
     }
 
+    if has_accesskit {
+        let mut clicked = [false; 5];
+        let mut hovered_idx = None;
+        let mut down = false;
+        let enabled = ui.is_enabled();
+        for (i, galley) in galleys.iter().enumerate() {
+            let btn_rect =
+                egui::Rect::from_min_size(egui::pos2(xs[i], top), Vec2::new(widths[i], btn_h));
+            let resp = ui.interact(
+                btn_rect,
+                strip_resp.id.with(("prefs_footer_btn", i)),
+                Sense::click(),
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, galley.text())
+            });
+            if resp.hovered() {
+                hovered_idx = Some(i);
+            }
+            if resp.is_pointer_button_down_on() {
+                down = true;
+            }
+            if resp.clicked() {
+                clicked[i] = true;
+            }
+        }
+        if ui.is_rect_visible(strip_rect) {
+            let layout = FooterButtonsLayout {
+                xs,
+                widths,
+                top,
+                btn_h,
+            };
+            paint_prefs_footer_buttons(ui, galleys, &layout, hovered_idx, down);
+        }
+        return clicked;
+    }
+
     let hit_idx = |pos: egui::Pos2| -> Option<usize> {
-        if pos.y < top || pos.y > top + btn_h || pos.x < start_x {
+        if pos.y < top || pos.y > top + btn_h {
             return None;
         }
-        (0..4).find(|&i| pos.x >= xs[i] && pos.x <= xs[i] + widths[i])
+        (0..5).find(|&i| pos.x >= xs[i] && pos.x <= xs[i] + widths[i])
     };
 
     let hovered_idx = strip_resp.hover_pos().and_then(hit_idx);
     let down = strip_resp.is_pointer_button_down_on();
-    let mut clicked = [false; 4];
+    let mut clicked = [false; 5];
     if strip_resp.clicked()
         && let Some(idx) =
             hovered_idx.or_else(|| strip_resp.interact_pointer_pos().and_then(hit_idx))
@@ -969,8 +899,9 @@ pub(crate) fn fast_checkbox_a11y(
         icon_w + icon_gap + galley.size().x,
         galley.size().y.max(icon_w).max(spacing.interact_size.y),
     );
+    let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *checked = !*checked;
     }
     if has_accesskit || resp.clicked() || resp.gained_focus() {
@@ -1085,7 +1016,7 @@ fn fallback_now_minutes() -> u16 {
 }
 
 #[inline]
-fn apply_live_theme(
+pub(crate) fn apply_live_theme(
     state: &PreferencesDialogState,
     ui: &Ui,
     settings: &AppSettings,
@@ -1113,7 +1044,9 @@ fn reset_active_page_to_defaults(
             settings.general.undo_levels = def_gen.undo_levels;
             settings.general.undo_memory_mb = def_gen.undo_memory_mb;
             settings.general.max_recent_files = def_gen.max_recent_files;
+            settings.general.autoload_linked_files = def_gen.autoload_linked_files;
             settings.general.check_for_updates = def_gen.check_for_updates;
+            settings.general.save_ui_state_in_script = def_gen.save_ui_state_in_script;
             settings.autosave = AutosavePrefs::default();
         }
         PrefsPage::Audio => {
@@ -1126,37 +1059,45 @@ fn reset_active_page_to_defaults(
                 cache_ram_mb: keep_ram,
                 ..AudioPrefs::default()
             };
-            settings.timing = TimingPrefs::default();
+            settings.timing.default_duration_ms = TimingPrefs::default().default_duration_ms;
         }
         PrefsPage::Video => {
             let def_vid = VideoPrefs::default();
-            settings.video.fast_jump_step = def_vid.fast_jump_step;
-            settings.video.frame_cache_max_mb = def_vid.frame_cache_max_mb;
             settings.video.default_zoom_idx = def_vid.default_zoom_idx;
+            settings.video.fast_jump_step = def_vid.fast_jump_step;
+            settings.video.auto_open_audio = def_vid.auto_open_audio;
+            settings.video.show_keyframes_slider = def_vid.show_keyframes_slider;
+            settings.video.visual_tools_on_hover_only = def_vid.visual_tools_on_hover_only;
+            settings.video.screenshot_path = def_vid.screenshot_path;
+            settings.video.use_first_video_res = def_vid.use_first_video_res;
+            settings.video.default_res_x = def_vid.default_res_x;
+            settings.video.default_res_y = def_vid.default_res_y;
             settings.video.check_script_res = def_vid.check_script_res;
-            settings.video.index_cache_max_mb = def_vid.index_cache_max_mb;
-            settings.video.idle_preindex_siblings = def_vid.idle_preindex_siblings;
         }
         PrefsPage::InterfaceColours => {
             let def_app = AppearancePrefs::default();
-            if settings.appearance.theme_mode == ThemeMode::System {
-                settings.appearance.theme_mode = def_app.theme_mode;
-            }
             settings.appearance.eye_comfort_schedule_enabled = def_app.eye_comfort_schedule_enabled;
             settings.appearance.eye_comfort_from_min = def_app.eye_comfort_from_min;
             settings.appearance.eye_comfort_to_min = def_app.eye_comfort_to_min;
-            settings.appearance.show_performance_overlay = def_app.show_performance_overlay;
+            settings.appearance.grid_font_face = def_app.grid_font_face;
             settings.appearance.grid_font_size = def_app.grid_font_size;
+            settings.appearance.edit_box_font_face = def_app.edit_box_font_face;
             settings.appearance.edit_box_font_size = def_app.edit_box_font_size;
 
             let def_iface = settings::InterfacePrefs::default();
-            settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
+            settings.interface.enable_call_tips = def_iface.enable_call_tips;
+            settings.interface.overwrite_time_boxes = def_iface.overwrite_time_boxes;
+            settings.interface.shift_enter_adds_soft_break = def_iface.shift_enter_adds_soft_break;
+            settings.interface.enable_syntax_highlighting = def_iface.enable_syntax_highlighting;
+            settings.interface.skip_whitespace_translation = def_iface.skip_whitespace_translation;
+            settings.interface.max_chars_per_line = def_iface.max_chars_per_line;
+            settings.interface.cps_warn_threshold = def_iface.cps_warn_threshold;
+            settings.interface.cps_error_threshold = def_iface.cps_error_threshold;
+            settings.interface.ignore_whitespace = def_iface.ignore_whitespace;
+            settings.interface.ignore_punctuation = def_iface.ignore_punctuation;
+            settings.interface.highlight_visible_subtitles = def_iface.highlight_visible_subtitles;
             settings.interface.hide_karaoke_only_markers = def_iface.hide_karaoke_only_markers;
-            settings.interface.show_col_layer = def_iface.show_col_layer;
-            settings.interface.show_col_actor = def_iface.show_col_actor;
-            settings.interface.show_col_effect = def_iface.show_col_effect;
-            settings.interface.show_col_margins = def_iface.show_col_margins;
-            settings.interface.show_col_cps = def_iface.show_col_cps;
+            settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
             settings.interface.grid_header_color = def_iface.grid_header_color;
             settings.interface.grid_line_num_color = def_iface.grid_line_num_color;
 
@@ -1167,25 +1108,28 @@ fn reset_active_page_to_defaults(
             state.hotkey_editor.invalidate_cache();
         }
         PrefsPage::Spelling => {
-            let keep_enabled = settings.spellcheck.enabled;
-            settings.spellcheck = SpellcheckPrefs {
-                enabled: keep_enabled,
-                ..SpellcheckPrefs::default()
-            };
+            settings.spellcheck = SpellcheckPrefs::default();
         }
         PrefsPage::Advanced => {
+            let def_vid = VideoPrefs::default();
+            settings.video.frame_cache_max_mb = def_vid.frame_cache_max_mb;
+            settings.video.index_cache_max_mb = def_vid.index_cache_max_mb;
+            settings.video.idle_preindex_siblings = def_vid.idle_preindex_siblings;
+            settings.audio.cache_ram_mb = AudioPrefs::default().cache_ram_mb;
+            settings.advanced = settings::AdvancedPrefs::default();
+            settings.appearance.show_performance_overlay =
+                AppearancePrefs::default().show_performance_overlay;
             let def_auto = AutomationPrefs::default();
             settings.automation.safe_sandbox = def_auto.safe_sandbox;
             settings.automation.trace_level = def_auto.trace_level;
             settings.automation.autoload_dirs = def_auto.autoload_dirs;
             settings.paths = PathsPrefs::default();
-            settings.audio.cache_ram_mb = AudioPrefs::default().cache_ram_mb;
-            settings.advanced = settings::AdvancedPrefs::default();
         }
     }
 }
 
 /// Renders the 6-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
+#[allow(clippy::too_many_lines)]
 pub fn show_preferences_dialog(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
@@ -1201,71 +1145,141 @@ pub fn show_preferences_dialog(
     state.chrome_cache.last_pass = cur_pass;
     state.chrome_cache.sync(ui, catalog);
     let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
-
-    ui.horizontal(|ui| {
-        if let Some(sidebar) = state.chrome_cache.sidebar.take() {
-            show_sidebar_strip(
-                ui,
-                &sidebar,
-                &mut state.active_page,
-                just_opened,
-                has_accesskit,
-            );
-            state.chrome_cache.sidebar = Some(sidebar);
-        }
-
-        ui.separator();
-
-        ui.vertical(|ui| {
-            ui.set_min_width(430.0);
-            match state.active_page {
-                PrefsPage::General => {
-                    show_general_page(ui, state, settings, catalog, has_accesskit);
-                }
-                PrefsPage::Audio => show_audio_page(ui, settings, catalog),
-                PrefsPage::Video => show_video_page(ui, settings, catalog),
-                PrefsPage::InterfaceColours => {
-                    show_interface_page(ui, state, settings, theme_ctl, catalog);
-                }
-                PrefsPage::Hotkeys => {
-                    hotkeys_editor::show_hotkeys_editor_page(
-                        ui,
-                        &mut state.hotkey_filter,
-                        &mut state.hotkey_editor,
-                        commands,
-                        catalog,
-                    );
-                }
-                PrefsPage::Spelling => show_spelling_page(ui, settings, catalog),
-                PrefsPage::Advanced => show_advanced_page(ui, state, settings, catalog),
-            }
-        });
-    });
+    let conflict_open = state.pending_aegisub_import.is_some();
 
     let mut reset_page_clicked = false;
-    if let (Some(reset_g), Some(ok_g), Some(apply_g), Some(cancel_g)) = (
-        state.chrome_cache.reset_page_btn.as_ref(),
-        state.chrome_cache.ok_btn.as_ref(),
-        state.chrome_cache.apply_btn.as_ref(),
-        state.chrome_cache.cancel_btn.as_ref(),
-    ) {
-        let [reset_c, ok_c, apply_c, cancel_c] =
-            show_prefs_footer_strip(ui, has_accesskit, [reset_g, ok_g, apply_g, cancel_g]);
-        if reset_c {
-            reset_page_clicked = true;
+    let render_body = |ui: &mut Ui,
+                       state: &mut PreferencesDialogState,
+                       settings: &mut AppSettings,
+                       theme_ctl: &mut ThemeController,
+                       commands: &mut CommandRegistry,
+                       action: &mut PrefsDialogAction,
+                       reset_page_clicked: &mut bool| {
+        ui.horizontal(|ui| {
+            if let Some(sidebar) = state.chrome_cache.sidebar.take() {
+                show_sidebar_strip(
+                    ui,
+                    &sidebar,
+                    &mut state.active_page,
+                    just_opened,
+                    has_accesskit,
+                );
+                state.chrome_cache.sidebar = Some(sidebar);
+            }
+
+            ui.separator();
+
+            ui.vertical(|ui| {
+                ui.set_min_width(480.0);
+                match state.active_page {
+                    PrefsPage::General => {
+                        show_general_page(ui, state, settings, commands, catalog, has_accesskit);
+                    }
+                    PrefsPage::Audio => pages::show_audio_page(ui, settings, catalog),
+                    PrefsPage::Video => pages::show_video_page(ui, settings, catalog),
+                    PrefsPage::InterfaceColours => {
+                        pages::show_interface_page(ui, state, settings, theme_ctl, catalog);
+                    }
+                    PrefsPage::Hotkeys => {
+                        hotkeys_editor::show_hotkeys_editor_page(
+                            ui,
+                            &mut state.hotkey_filter,
+                            &mut state.hotkey_editor,
+                            commands,
+                            catalog,
+                        );
+                    }
+                    PrefsPage::Spelling => pages::show_spelling_page(ui, state, settings, catalog),
+                    PrefsPage::Advanced => pages::show_advanced_page(ui, state, settings, catalog),
+                }
+            });
+        });
+
+        if let (Some(reset_g), Some(ok_g), Some(apply_g), Some(cancel_g), Some(help_g)) = (
+            state.chrome_cache.reset_page_btn.as_ref(),
+            state.chrome_cache.ok_btn.as_ref(),
+            state.chrome_cache.apply_btn.as_ref(),
+            state.chrome_cache.cancel_btn.as_ref(),
+            state.chrome_cache.help_btn.as_ref(),
+        ) {
+            let [reset_c, ok_c, apply_c, cancel_c, help_c] = show_prefs_footer_strip(
+                ui,
+                has_accesskit,
+                [reset_g, ok_g, apply_g, cancel_g, help_g],
+            );
+            if reset_c {
+                *reset_page_clicked = true;
+            }
+            if ok_c {
+                settings.validate_and_clamp();
+                *action = PrefsDialogAction::ApplyAndClose;
+            }
+            if apply_c {
+                settings.validate_and_clamp();
+                *action = PrefsDialogAction::Apply;
+            }
+            if cancel_c {
+                *action = PrefsDialogAction::Cancel;
+            }
+            if help_c {
+                *action = PrefsDialogAction::OpenHelp(state.active_page);
+            }
         }
-        if ok_c {
-            settings.validate_and_clamp();
-            action = PrefsDialogAction::ApplyAndClose;
-        }
-        if apply_c {
-            settings.validate_and_clamp();
-            action = PrefsDialogAction::Apply;
-        }
-        if cancel_c {
-            action = PrefsDialogAction::Cancel;
+    };
+
+    if conflict_open {
+        ui.add_enabled_ui(false, |ui| {
+            render_body(
+                ui,
+                state,
+                settings,
+                theme_ctl,
+                commands,
+                &mut action,
+                &mut reset_page_clicked,
+            );
+        });
+    } else {
+        render_body(
+            ui,
+            state,
+            settings,
+            theme_ctl,
+            commands,
+            &mut action,
+            &mut reset_page_clicked,
+        );
+    }
+
+    if let Some(pending) = state.pending_aegisub_import.take() {
+        match conflict::show_aegisub_conflict_modal(ui, &pending, catalog) {
+            Some(conflict::ConflictResolution::KeepHlouis) => {
+                match conflict::apply_pending_aegisub_import(
+                    &pending, true, settings, commands, catalog,
+                ) {
+                    Ok(msg) => state.import_status = Some(msg),
+                    Err(err) => state.import_status = Some(err),
+                }
+                state.hotkey_editor.invalidate_cache();
+                apply_live_theme(state, ui, settings, theme_ctl);
+            }
+            Some(conflict::ConflictResolution::OverwriteAll) => {
+                match conflict::apply_pending_aegisub_import(
+                    &pending, false, settings, commands, catalog,
+                ) {
+                    Ok(msg) => state.import_status = Some(msg),
+                    Err(err) => state.import_status = Some(err),
+                }
+                state.hotkey_editor.invalidate_cache();
+                apply_live_theme(state, ui, settings, theme_ctl);
+            }
+            Some(conflict::ConflictResolution::Cancel) => {}
+            None => {
+                state.pending_aegisub_import = Some(pending);
+            }
         }
     }
+
     if reset_page_clicked {
         reset_active_page_to_defaults(state.active_page, state, settings, commands, theme_ctl, ui);
     }
@@ -1277,7 +1291,7 @@ pub fn show_preferences_dialog(
                 apply_live_theme(state, ui, settings, theme_ctl);
             }
         }
-        PrefsDialogAction::None => {}
+        PrefsDialogAction::OpenHelp(_) | PrefsDialogAction::None => {}
     }
 
     action
@@ -1287,7 +1301,7 @@ pub fn show_preferences_dialog(
 /// number formatting or text shaping while idle; seamlessly hands off to native `egui::DragValue`
 /// on hover, click, drag, or focus.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn show_labeled_cached_drag<T: egui::emath::Numeric>(
+pub(crate) fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     ui: &mut Ui,
     cache: &mut ChromeGalleyCache,
     active_slot: &mut Option<usize>,
@@ -1396,8 +1410,13 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
 
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
+        let lbl_col = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().widgets.noninteractive.fg_stroke.color
+        };
         if let Some(lbl) = label_galley {
-            painter.galley(lbl_rect.min, Arc::clone(lbl), ui.visuals().text_color());
+            painter.galley(lbl_rect.min, Arc::clone(lbl), lbl_col);
         }
         let visuals = ui.style().interact(&box_resp);
         painter.rect(
@@ -1510,10 +1529,32 @@ impl NumericTarget<'_> {
             Self::U64(v) => **v = clamped as u64,
         }
     }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn show_drag(&mut self, ui: &mut Ui, min: f64, max: f64) -> egui::Response {
+        match self {
+            Self::Usize(v) => ui.add(
+                egui::DragValue::new(*v)
+                    .range((min as usize)..=(max as usize))
+                    .speed(1.0),
+            ),
+            Self::U32(v) => ui.add(
+                egui::DragValue::new(*v)
+                    .range((min as u32)..=(max as u32))
+                    .speed(1.0),
+            ),
+            Self::U64(v) => ui.add(
+                egui::DragValue::new(*v)
+                    .range((min as u64)..=(max as u64))
+                    .speed(1.0),
+            ),
+        }
+    }
 }
 
-enum FastPrefRow<'a> {
+enum GenCell<'a> {
     Check {
+        id_salt: &'static str,
         label: Option<&'a Arc<Galley>>,
         checked: &'a mut bool,
         enabled: bool,
@@ -1527,364 +1568,904 @@ enum FastPrefRow<'a> {
         max_f64: f64,
         enabled: bool,
     },
+    LinkedCombo {
+        label: Option<&'a Arc<Galley>>,
+        selected_galley: Option<&'a Arc<Galley>>,
+        options: [&'a str; 3],
+        mode: &'a mut LinkedFilesMode,
+        popup_id: egui::Id,
+        max_opt_w: f32,
+        opt_h: f32,
+    },
 }
 
-/// Batches a vertical stack of cached checkboxes and idle numeric `DragValue` rows into a single
-/// `ui.allocate_exact_size(..., Sense::click_and_drag())` interaction, handing off cleanly to native
-/// `egui::DragValue` on hover/click/drag.
-#[allow(clippy::too_many_lines)]
-fn show_fast_pref_rows<const N: usize>(
+const LINKED_MODES: [LinkedFilesMode; 3] = [
+    LinkedFilesMode::Ask,
+    LinkedFilesMode::Always,
+    LinkedFilesMode::Never,
+];
+
+fn linked_mode_idx(mode: LinkedFilesMode) -> usize {
+    match mode {
+        LinkedFilesMode::Ask => 0,
+        LinkedFilesMode::Always => 1,
+        LinkedFilesMode::Never => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_gen_check(
+    painter: &egui::Painter,
+    wv: &egui::style::WidgetVisuals,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    icon_w: f32,
+    icon_gap: f32,
+    checked: bool,
+    label: Option<&Arc<Galley>>,
+) {
+    let cy = cell_min.y + row_h * 0.5;
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(cell_min.x + icon_w * 0.5, cy),
+        Vec2::splat(icon_w),
+    );
+    painter.rect(
+        box_rect,
+        wv.corner_radius,
+        wv.bg_fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        let s = box_rect.shrink(3.0);
+        painter.line_segment(
+            [
+                egui::pos2(s.min.x, s.center().y),
+                egui::pos2(s.center().x - 1.0, s.max.y),
+            ],
+            wv.fg_stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(s.center().x - 1.0, s.max.y),
+                egui::pos2(s.max.x, s.min.y),
+            ],
+            wv.fg_stroke,
+        );
+    }
+    if let Some(g) = label {
+        let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, cy - g.size().y * 0.5);
+        painter.galley(text_pos, Arc::clone(g), wv.text_color());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_gen_drag(
+    painter: &egui::Painter,
+    wv: &egui::style::WidgetVisuals,
+    lbl_col: Color32,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    interact_y: f32,
+    gap_x: f32,
+    box_sz: Vec2,
+    label: Option<&Arc<Galley>>,
+    num_galley: &Arc<Galley>,
+) {
+    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+    if let Some(lbl) = label {
+        let lbl_y = cell_min.y + ((interact_y.max(lbl_sz.y) - lbl_sz.y) * 0.5).floor();
+        painter.galley(egui::pos2(cell_min.x, lbl_y), Arc::clone(lbl), lbl_col);
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            cell_min.x + lbl_sz.x + gap_x,
+            cell_min.y + (row_h - box_sz.y) * 0.5,
+        ),
+        box_sz,
+    );
+    painter.rect(
+        box_rect,
+        wv.corner_radius,
+        wv.weak_bg_fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = egui::pos2(
+        box_rect.center().x - num_galley.size().x * 0.5,
+        box_rect.center().y - num_galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, Arc::clone(num_galley), wv.text_color());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gen_combo(
+    painter: &egui::Painter,
+    wv: &egui::style::WidgetVisuals,
+    lbl_col: Color32,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    gap_x: f32,
+    pad_x: f32,
+    box_sz: Vec2,
+    label: Option<&Arc<Galley>>,
+    selected_galley: Option<&Arc<Galley>>,
+) {
+    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+    if let Some(lbl) = label {
+        let lbl_y = cell_min.y + (row_h - lbl_sz.y) * 0.5;
+        painter.galley(egui::pos2(cell_min.x, lbl_y), Arc::clone(lbl), lbl_col);
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            cell_min.x + lbl_sz.x + gap_x,
+            cell_min.y + (row_h - box_sz.y) * 0.5,
+        ),
+        box_sz,
+    );
+    painter.rect(
+        box_rect,
+        wv.corner_radius,
+        wv.weak_bg_fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if let Some(sel) = selected_galley {
+        let pos = egui::pos2(
+            box_rect.left() + pad_x,
+            box_rect.center().y - sel.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(sel), wv.text_color());
+    }
+    let cx = box_rect.right() - 10.0;
+    let cy = box_rect.center().y;
+    let chevron_stroke = egui::Stroke::new(1.25, wv.text_color());
+    painter.line_segment(
+        [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
+        chevron_stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
+        chevron_stroke,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn show_two_col_general_group<const ROWS: usize>(
     ui: &mut Ui,
+    title_galley: Option<&Arc<Galley>>,
     active_drag_slot: &mut Option<usize>,
     pending_focus_slot: &mut Option<usize>,
-    mut rows: [FastPrefRow<'_>; N],
+    has_accesskit: bool,
+    focused_id: Option<egui::Id>,
+    popup_open: bool,
+    mut grid: [[GenCell<'_>; 2]; ROWS],
 ) {
     let spacing = ui.spacing();
     let pad = spacing.button_padding;
     let gap_x = spacing.item_spacing.x;
     let gap_y = spacing.item_spacing.y;
+    let col_gap = 14.0_f32;
     let interact_sz = spacing.interact_size;
     let icon_w = spacing.icon_width;
     let icon_gap = spacing.icon_spacing;
     let outer_enabled = ui.is_enabled();
 
-    let mut row_sizes = [Vec2::ZERO; N];
-    let mut y_offsets = [0.0_f32; N];
-    let mut box_sizes = [Vec2::ZERO; N];
-    let mut max_w = 0.0_f32;
-    let mut total_h = 0.0_f32;
+    let mut cell_sizes = [[Vec2::ZERO; 2]; ROWS];
+    let mut box_sizes = [[Vec2::ZERO; 2]; ROWS];
+    let mut row_hs = [0.0_f32; ROWS];
+    let mut col0_nat = 0.0_f32;
+    let mut col1_nat = 0.0_f32;
 
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            total_h += gap_y;
-        }
-        y_offsets[i] = total_h;
-        match row {
-            FastPrefRow::Check { label, .. } => {
-                let g_sz = label.map_or(Vec2::ZERO, |g| g.size());
-                let sz = Vec2::new(
-                    icon_w + icon_gap + g_sz.x,
-                    g_sz.y.max(icon_w).max(interact_sz.y),
-                );
-                row_sizes[i] = sz;
-                max_w = max_w.max(sz.x);
-                total_h += sz.y;
-            }
-            FastPrefRow::Drag {
-                label, num_galley, ..
-            } => {
-                let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
-                let bsz = Vec2::new(
-                    (num_galley.size().x + pad.x * 2.0).max(interact_sz.x),
-                    (num_galley.size().y + pad.y * 2.0).max(interact_sz.y),
-                );
-                let sz = Vec2::new(lbl_sz.x + gap_x + bsz.x, bsz.y.max(lbl_sz.y));
-                box_sizes[i] = bsz;
-                row_sizes[i] = sz;
-                max_w = max_w.max(sz.x);
-                total_h += sz.y;
-            }
-        }
-    }
-
-    let (strip_rect, strip_resp) =
-        ui.allocate_exact_size(Vec2::new(max_w, total_h), Sense::click_and_drag());
-    let hover_pos = strip_resp.hover_pos();
-    let pointer_pos = strip_resp.interact_pointer_pos();
-    let clicked = strip_resp.clicked();
-    let dragging = strip_resp.dragged() || strip_resp.is_pointer_button_down_on();
-    let drag_delta = if dragging {
-        strip_resp.drag_delta()
-    } else {
-        Vec2::ZERO
-    };
-
-    let hit_row = |pos: egui::Pos2| -> Option<usize> {
-        let local_y = pos.y - strip_rect.min.y;
-        if local_y < 0.0 || local_y > total_h {
-            return None;
-        }
-        let idx = y_offsets
-            .partition_point(|&y| y <= local_y)
-            .saturating_sub(1);
-        (idx < N && local_y <= y_offsets[idx] + row_sizes[idx].y).then_some(idx)
-    };
-
-    let hovered_row = hover_pos.and_then(|pos| {
-        let idx = hit_row(pos)?;
-        let rx = strip_rect.min.x;
-        let ry = strip_rect.min.y + y_offsets[idx];
-        match &rows[idx] {
-            FastPrefRow::Check { enabled, .. } => {
-                (*enabled && outer_enabled && pos.x >= rx && pos.x <= rx + row_sizes[idx].x)
-                    .then_some(idx)
-            }
-            FastPrefRow::Drag { label, enabled, .. } => {
-                let lbl_w = label.map_or(0.0, |g| g.size().x);
-                let bx = rx + lbl_w + gap_x;
-                let by = ry + (row_sizes[idx].y - box_sizes[idx].y) * 0.5;
-                let box_rect = egui::Rect::from_min_size(egui::pos2(bx, by), box_sizes[idx]);
-                (*enabled && outer_enabled && box_rect.contains(pos)).then_some(idx)
-            }
-        }
-    });
-
-    if let Some(idx) = hovered_row
-        && let FastPrefRow::Drag { slot, .. } = &rows[idx]
-    {
-        *active_drag_slot = Some(*slot);
-        ui.ctx().request_repaint();
-    }
-
-    if clicked || dragging {
-        let act_pos = hover_pos.or(pointer_pos);
-        if let Some(pos) = act_pos
-            && let Some(idx) = hit_row(pos)
-        {
-            let rx = strip_rect.min.x;
-            let ry = strip_rect.min.y + y_offsets[idx];
-            match &mut rows[idx] {
-                FastPrefRow::Check {
-                    checked, enabled, ..
-                } => {
-                    if clicked
-                        && *enabled
-                        && outer_enabled
-                        && pos.x >= rx
-                        && pos.x <= rx + row_sizes[idx].x
-                    {
-                        **checked = !**checked;
-                    }
+    for (r, row) in grid.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let (sz, bsz) = match cell {
+                GenCell::Check { label, .. } => {
+                    let g_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                    (
+                        Vec2::new(
+                            icon_w + icon_gap + g_sz.x,
+                            g_sz.y.max(icon_w).max(interact_sz.y),
+                        ),
+                        Vec2::ZERO,
+                    )
                 }
-                FastPrefRow::Drag {
-                    slot,
+                GenCell::Drag {
+                    label, num_galley, ..
+                } => {
+                    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                    let bsz = Vec2::new(
+                        (num_galley.size().x + pad.x * 2.0).max(interact_sz.x),
+                        (num_galley.size().y + pad.y * 2.0).max(interact_sz.y),
+                    );
+                    (
+                        Vec2::new(lbl_sz.x + gap_x + bsz.x, bsz.y.max(lbl_sz.y)),
+                        bsz,
+                    )
+                }
+                GenCell::LinkedCombo {
                     label,
-                    target,
-                    min_f64,
-                    max_f64,
-                    enabled,
+                    max_opt_w,
+                    opt_h,
                     ..
                 } => {
-                    let lbl_w = label.map_or(0.0, |g| g.size().x);
-                    let bx = rx + lbl_w + gap_x;
-                    let by = ry + (row_sizes[idx].y - box_sizes[idx].y) * 0.5;
-                    let box_rect = egui::Rect::from_min_size(egui::pos2(bx, by), box_sizes[idx]);
-                    if *enabled && outer_enabled && box_rect.contains(pos) {
-                        *active_drag_slot = Some(*slot);
-                        if clicked {
-                            *pending_focus_slot = Some(*slot);
-                        }
-                        if dragging {
-                            let delta = f64::from(drag_delta.x - drag_delta.y);
-                            if delta != 0.0 {
-                                let box_id = ui.scope_id().with(("pref_drag_box", *slot));
-                                let base = target.as_u64() as f64;
-                                let precise =
-                                    ui.data_mut(|d| d.get_temp::<f64>(box_id)).unwrap_or(base)
-                                        + delta;
-                                ui.data_mut(|d| d.insert_temp::<f64>(box_id, precise));
-                                target.set_clamped(precise, *min_f64, *max_f64);
-                            }
-                        }
-                        ui.ctx().request_repaint();
-                    }
+                    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                    let bw = (*max_opt_w + pad.x * 2.0 + 18.0).max(96.0);
+                    let bh = (*opt_h + pad.y * 2.0).max(interact_sz.y);
+                    let bsz = Vec2::new(bw, bh);
+                    (
+                        Vec2::new(lbl_sz.x + gap_x + bsz.x, bsz.y.max(lbl_sz.y)),
+                        bsz,
+                    )
                 }
+            };
+            cell_sizes[r][c] = sz;
+            box_sizes[r][c] = bsz;
+            row_hs[r] = row_hs[r].max(sz.y);
+            if c == 0 {
+                col0_nat = col0_nat.max(sz.x);
+            } else {
+                col1_nat = col1_nat.max(sz.x);
             }
         }
     }
 
-    if ui.is_rect_visible(strip_rect) {
-        let visuals = ui.visuals();
-        let painter = ui.painter();
-        let text_enabled = visuals.text_color();
-        let w_inactive = &visuals.widgets.inactive;
-        let w_hovered = &visuals.widgets.hovered;
-        let w_disabled = &visuals.widgets.noninteractive;
-        let text_disabled = w_disabled.fg_stroke.color;
+    let title_w = title_galley.map_or(0.0, |g| g.size().x);
+    let title_h = title_galley.map_or(14.0, |g| g.size().y.clamp(12.0, 32.0));
+    let top_pad = (title_h + 4.0).ceil();
 
-        for (i, row) in rows.iter().enumerate() {
-            let rx = strip_rect.min.x;
-            let ry = strip_rect.min.y + y_offsets[i];
-            let rh = row_sizes[i].y;
-            let is_hov = hovered_row == Some(i);
-            match row {
-                FastPrefRow::Check {
+    let mut row_ys_rel = [0.0_f32; ROWS];
+    let mut inner_h = 0.0_f32;
+    for r in 0..ROWS {
+        if r > 0 {
+            inner_h += gap_y;
+        }
+        row_ys_rel[r] = inner_h;
+        inner_h += row_hs[r];
+    }
+
+    let avail = ui.available_rect_before_wrap();
+    let min_inner_w = title_w.max(col0_nat + col_gap + col1_nat);
+    let outer_w = if ui.is_sizing_pass() || !avail.right().is_finite() {
+        min_inner_w + 16.0
+    } else {
+        avail.width().max(min_inner_w + 16.0)
+    };
+    let inner_w = outer_w - 16.0;
+    let half_w = (inner_w - col_gap) * 0.5;
+    let col0_w = if col1_nat > half_w && col0_nat + col_gap + col1_nat <= inner_w {
+        col0_nat.max(inner_w - col_gap - col1_nat).min(half_w)
+    } else {
+        half_w.max(col0_nat)
+    };
+    let outer_size = Vec2::new(outer_w, top_pad + inner_h + 8.0);
+    let col0_off = 8.0_f32;
+    let col1_off = 8.0 + col0_w + col_gap;
+
+    let cell_origin = |outer_min: egui::Pos2, r: usize, c: usize| -> egui::Pos2 {
+        egui::pos2(
+            outer_min.x + if c == 0 { col0_off } else { col1_off },
+            outer_min.y + top_pad + row_ys_rel[r],
+        )
+    };
+
+    if !has_accesskit && active_drag_slot.is_none() && !popup_open {
+        let (outer_rect, group_resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
+        let hover_pos = group_resp.hover_pos();
+        let pointer_pos = group_resp.interact_pointer_pos();
+        let clicked = group_resp.clicked();
+        let dragging = group_resp.dragged() || group_resp.is_pointer_button_down_on();
+        let drag_delta = if dragging {
+            group_resp.drag_delta()
+        } else {
+            Vec2::ZERO
+        };
+
+        let mut hovered_rc: Option<(usize, usize)> = None;
+        if let Some(pos) = hover_pos {
+            for r in 0..ROWS {
+                let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
+                if pos.y < ry || pos.y > ry + row_hs[r] {
+                    continue;
+                }
+                for c in 0..2 {
+                    let origin = cell_origin(outer_rect.min, r, c);
+                    let rh = row_hs[r];
+                    let bsz = box_sizes[r][c];
+                    let hit = match &grid[r][c] {
+                        GenCell::Check { enabled, .. } => {
+                            *enabled
+                                && outer_enabled
+                                && pos.x >= origin.x
+                                && pos.x <= origin.x + cell_sizes[r][c].x
+                        }
+                        GenCell::Drag { label, enabled, .. } => {
+                            let lbl_w = label.map_or(0.0, |g| g.size().x);
+                            let box_rect = egui::Rect::from_min_size(
+                                egui::pos2(origin.x + lbl_w + gap_x, origin.y + (rh - bsz.y) * 0.5),
+                                bsz,
+                            );
+                            *enabled && outer_enabled && box_rect.contains(pos)
+                        }
+                        GenCell::LinkedCombo { label, .. } => {
+                            let lbl_w = label.map_or(0.0, |g| g.size().x);
+                            let box_rect = egui::Rect::from_min_size(
+                                egui::pos2(origin.x + lbl_w + gap_x, origin.y + (rh - bsz.y) * 0.5),
+                                bsz,
+                            );
+                            outer_enabled && box_rect.contains(pos)
+                        }
+                    };
+                    if hit {
+                        hovered_rc = Some((r, c));
+                        break;
+                    }
+                }
+                if hovered_rc.is_some() {
+                    break;
+                }
+            }
+        }
+
+        if let Some((hr, hc)) = hovered_rc
+            && let GenCell::Drag { slot, .. } = &grid[hr][hc]
+        {
+            *active_drag_slot = Some(*slot);
+            ui.ctx().request_repaint();
+        }
+
+        if clicked || dragging {
+            let act_pos = hover_pos.or(pointer_pos);
+            if let Some(pos) = act_pos {
+                for r in 0..ROWS {
+                    let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
+                    if pos.y < ry || pos.y > ry + row_hs[r] {
+                        continue;
+                    }
+                    for c in 0..2 {
+                        let origin = cell_origin(outer_rect.min, r, c);
+                        let rh = row_hs[r];
+                        let bsz = box_sizes[r][c];
+                        let sz_c = cell_sizes[r][c];
+                        match &mut grid[r][c] {
+                            GenCell::Check {
+                                checked, enabled, ..
+                            } => {
+                                if clicked
+                                    && *enabled
+                                    && outer_enabled
+                                    && pos.x >= origin.x
+                                    && pos.x <= origin.x + sz_c.x
+                                {
+                                    **checked = !**checked;
+                                }
+                            }
+                            GenCell::Drag {
+                                slot,
+                                label,
+                                target,
+                                min_f64,
+                                max_f64,
+                                enabled,
+                                ..
+                            } => {
+                                let lbl_w = label.map_or(0.0, |g| g.size().x);
+                                let box_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        origin.x + lbl_w + gap_x,
+                                        origin.y + (rh - bsz.y) * 0.5,
+                                    ),
+                                    bsz,
+                                );
+                                if *enabled && outer_enabled && box_rect.contains(pos) {
+                                    *active_drag_slot = Some(*slot);
+                                    if clicked {
+                                        *pending_focus_slot = Some(*slot);
+                                    }
+                                    if dragging {
+                                        let delta = f64::from(drag_delta.x - drag_delta.y);
+                                        if delta != 0.0 {
+                                            let box_id =
+                                                ui.scope_id().with(("pref_drag_box", *slot));
+                                            let base = target.as_u64() as f64;
+                                            let precise = ui
+                                                .data_mut(|d| d.get_temp::<f64>(box_id))
+                                                .unwrap_or(base)
+                                                + delta;
+                                            ui.data_mut(|d| d.insert_temp::<f64>(box_id, precise));
+                                            target.set_clamped(precise, *min_f64, *max_f64);
+                                        }
+                                    }
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            GenCell::LinkedCombo {
+                                label, popup_id, ..
+                            } => {
+                                let lbl_w = label.map_or(0.0, |g| g.size().x);
+                                let box_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        origin.x + lbl_w + gap_x,
+                                        origin.y + (rh - bsz.y) * 0.5,
+                                    ),
+                                    bsz,
+                                );
+                                if clicked && outer_enabled && box_rect.contains(pos) {
+                                    Popup::toggle_id(ui.ctx(), *popup_id);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ui.is_rect_visible(outer_rect) {
+            let visuals = ui.visuals();
+            let painter = ui.painter();
+            let text_enabled = visuals.text_color();
+            let w_inactive = &visuals.widgets.inactive;
+            let w_hovered = &visuals.widgets.hovered;
+            let w_disabled = &visuals.widgets.noninteractive;
+            let text_disabled = w_disabled.fg_stroke.color;
+
+            for (r, row) in grid.iter().enumerate() {
+                for (c, cell) in row.iter().enumerate() {
+                    let origin = cell_origin(outer_rect.min, r, c);
+                    let rh = row_hs[r];
+                    let bsz = box_sizes[r][c];
+                    let is_hov = hovered_rc == Some((r, c));
+                    match cell {
+                        GenCell::Check {
+                            label,
+                            checked,
+                            enabled,
+                            ..
+                        } => {
+                            let eff_en = *enabled && outer_enabled;
+                            let wv = if !eff_en {
+                                w_disabled
+                            } else if is_hov {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            };
+                            paint_gen_check(
+                                painter, wv, origin, rh, icon_w, icon_gap, **checked, *label,
+                            );
+                        }
+                        GenCell::Drag {
+                            label,
+                            num_galley,
+                            enabled,
+                            ..
+                        } => {
+                            let eff_en = *enabled && outer_enabled;
+                            let wv = if !eff_en {
+                                w_disabled
+                            } else if is_hov {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            };
+                            paint_gen_drag(
+                                painter,
+                                wv,
+                                if eff_en { text_enabled } else { text_disabled },
+                                origin,
+                                rh,
+                                interact_sz.y,
+                                gap_x,
+                                bsz,
+                                *label,
+                                num_galley,
+                            );
+                        }
+                        GenCell::LinkedCombo {
+                            label,
+                            selected_galley,
+                            ..
+                        } => {
+                            let wv = if !outer_enabled {
+                                w_disabled
+                            } else if is_hov {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            };
+                            paint_gen_combo(
+                                painter,
+                                wv,
+                                if outer_enabled {
+                                    text_enabled
+                                } else {
+                                    text_disabled
+                                },
+                                origin,
+                                rh,
+                                gap_x,
+                                pad.x,
+                                bsz,
+                                *label,
+                                *selected_galley,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(title_g) = title_galley {
+                ui_theme::paint_titled_group_frame(ui, outer_rect, title_g, text_enabled, false);
+            }
+        }
+        return;
+    }
+
+    // AccessKit / interactive handoff path: identical coordinates and painted shapes in steady state.
+    let (_, outer_rect) = ui.allocate_space(outer_size);
+    for (r, row) in grid.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            let origin = cell_origin(outer_rect.min, r, c);
+            let rh = row_hs[r];
+            let bsz = box_sizes[r][c];
+            let sz_c = cell_sizes[r][c];
+            match cell {
+                GenCell::Check {
+                    id_salt,
                     label,
                     checked,
                     enabled,
                 } => {
                     let eff_en = *enabled && outer_enabled;
-                    let wv = if !eff_en {
-                        w_disabled
-                    } else if is_hov {
-                        w_hovered
-                    } else {
-                        w_inactive
-                    };
-                    let cy = ry + rh * 0.5;
-                    let box_rect = egui::Rect::from_center_size(
-                        egui::pos2(rx + icon_w * 0.5, cy),
-                        Vec2::splat(icon_w),
-                    );
-                    painter.rect(
-                        box_rect,
-                        wv.corner_radius,
-                        wv.bg_fill,
-                        wv.bg_stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    if **checked {
-                        let s = box_rect.shrink(3.0);
-                        painter.line_segment(
-                            [
-                                egui::pos2(s.min.x, s.center().y),
-                                egui::pos2(s.center().x - 1.0, s.max.y),
-                            ],
-                            wv.fg_stroke,
-                        );
-                        painter.line_segment(
-                            [
-                                egui::pos2(s.center().x - 1.0, s.max.y),
-                                egui::pos2(s.max.x, s.min.y),
-                            ],
-                            wv.fg_stroke,
-                        );
+                    let rect = egui::Rect::from_min_size(origin, sz_c);
+                    let id = ui.scope_id().with(("pref_gen_chk", *id_salt));
+                    let resp = ui.interact(rect, id, Sense::click());
+                    if eff_en && resp.clicked() {
+                        **checked = !**checked;
                     }
-                    if let Some(g) = label {
-                        let text_pos = egui::pos2(rx + icon_w + icon_gap, cy - g.size().y * 0.5);
-                        painter.galley(text_pos, Arc::clone(g), wv.text_color());
+                    if let Some(g) = label
+                        && (has_accesskit || resp.clicked() || resp.gained_focus())
+                    {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                eff_en,
+                                **checked,
+                                g.text(),
+                            )
+                        });
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let wv = if eff_en {
+                            ui.style().interact(&resp)
+                        } else {
+                            &ui.visuals().widgets.noninteractive
+                        };
+                        paint_gen_check(
+                            ui.painter(),
+                            wv,
+                            origin,
+                            rh,
+                            icon_w,
+                            icon_gap,
+                            **checked,
+                            *label,
+                        );
                     }
                 }
-                FastPrefRow::Drag {
+                GenCell::Drag {
+                    slot,
                     label,
                     num_galley,
+                    target,
+                    min_f64,
+                    max_f64,
                     enabled,
-                    ..
                 } => {
                     let eff_en = *enabled && outer_enabled;
-                    let wv = if !eff_en {
-                        w_disabled
-                    } else if is_hov {
-                        w_hovered
-                    } else {
-                        w_inactive
-                    };
                     let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
-                    if let Some(lbl) = label {
-                        let lbl_y = ry + ((interact_sz.y.max(lbl_sz.y) - lbl_sz.y) * 0.5).floor();
-                        painter.galley(
-                            egui::pos2(rx, lbl_y),
-                            Arc::clone(lbl),
-                            if eff_en { text_enabled } else { text_disabled },
+                    let lbl_y = origin.y + ((interact_sz.y.max(lbl_sz.y) - lbl_sz.y) * 0.5).floor();
+                    let lbl_rect = egui::Rect::from_min_size(egui::pos2(origin.x, lbl_y), lbl_sz);
+                    let box_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + lbl_sz.x + gap_x, origin.y + (rh - bsz.y) * 0.5),
+                        bsz,
+                    );
+
+                    if *active_drag_slot == Some(*slot) && eff_en {
+                        if let Some(lbl) = label {
+                            ui.painter().galley(
+                                lbl_rect.min,
+                                Arc::clone(lbl),
+                                ui.visuals().text_color(),
+                            );
+                        }
+                        let mut edit_rect = box_rect;
+                        edit_rect.max.x = (box_rect.min.x + 80.0).max(box_rect.max.x);
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(edit_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        let mut resp = target.show_drag(&mut child, *min_f64, *max_f64);
+                        if has_accesskit && let Some(lbl) = label {
+                            let lbl_id = ui.scope_id().with(("pref_drag_lbl", *slot));
+                            let lbl_r = ui.interact(lbl_rect, lbl_id, Sense::hover());
+                            lbl_r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Label, eff_en, lbl.text())
+                            });
+                            resp = resp.labelled_by(lbl_id);
+                        }
+                        if *pending_focus_slot == Some(*slot) {
+                            *pending_focus_slot = None;
+                            resp.request_focus();
+                            ui.ctx().request_repaint();
+                        }
+                        let has_focus = resp.has_focus()
+                            || resp.gained_focus()
+                            || ui.memory(|mem| mem.has_focus(resp.id));
+                        let pointer_over = resp.hovered() || ui.rect_contains_pointer(resp.rect);
+                        if !pointer_over
+                            && !resp.dragged()
+                            && !resp.clicked()
+                            && !has_focus
+                            && *active_drag_slot == Some(*slot)
+                        {
+                            *active_drag_slot = None;
+                        }
+                        continue;
+                    }
+
+                    let box_id = ui.scope_id().with(("pref_drag_box", *slot));
+                    let box_resp = ui.interact(box_rect, box_id, Sense::click_and_drag());
+                    let val_f64 = target.as_u64() as f64;
+                    if has_accesskit || box_resp.clicked() || box_resp.gained_focus() {
+                        box_resp.widget_info(|| egui::WidgetInfo::drag_value(eff_en, val_f64));
+                    }
+                    if has_accesskit {
+                        let lbl_id = label.map(|lbl| {
+                            let id = ui.scope_id().with(("pref_drag_lbl", *slot));
+                            let lbl_resp = ui.interact(lbl_rect, id, Sense::hover());
+                            lbl_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Label, eff_en, lbl.text())
+                            });
+                            id
+                        });
+                        ui.ctx().accesskit_node_builder(box_id, |builder| {
+                            use egui::accesskit::Action;
+                            if let Some(id) = lbl_id {
+                                builder.clear_label();
+                                builder.push_labelled_by(id.accesskit_id());
+                            }
+                            builder.set_min_numeric_value(*min_f64);
+                            builder.set_max_numeric_value(*max_f64);
+                            builder.set_numeric_value_step(1.0);
+                            builder.add_action(Action::SetValue);
+                            if val_f64 < *max_f64 {
+                                builder.add_action(Action::Increment);
+                            }
+                            if val_f64 > *min_f64 {
+                                builder.add_action(Action::Decrement);
+                            }
+                            builder.set_value(num_galley.text());
+                        });
+                    }
+
+                    if ui.is_rect_visible(box_rect.union(lbl_rect)) {
+                        let wv = if eff_en {
+                            ui.style().interact(&box_resp)
+                        } else {
+                            &ui.visuals().widgets.noninteractive
+                        };
+                        let lbl_col = if eff_en {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().widgets.noninteractive.fg_stroke.color
+                        };
+                        paint_gen_drag(
+                            ui.painter(),
+                            wv,
+                            lbl_col,
+                            origin,
+                            rh,
+                            interact_sz.y,
+                            gap_x,
+                            bsz,
+                            *label,
+                            num_galley,
                         );
                     }
+
+                    if eff_en {
+                        let box_has_focus = focused_id == Some(box_id);
+                        if has_accesskit || box_has_focus {
+                            let mut next_val = val_f64;
+                            let mut changed = false;
+                            ui.input_mut(|input| {
+                                if has_accesskit {
+                                    use egui::accesskit::{Action, ActionData};
+                                    let delta = input
+                                        .num_accesskit_action_requests(box_id, Action::Increment)
+                                        as f64
+                                        - input.num_accesskit_action_requests(
+                                            box_id,
+                                            Action::Decrement,
+                                        ) as f64;
+                                    if delta != 0.0 {
+                                        next_val += delta;
+                                        changed = true;
+                                    }
+                                    for req in
+                                        input.accesskit_action_requests(box_id, Action::SetValue)
+                                    {
+                                        if let Some(ActionData::NumericValue(v)) = req.data {
+                                            next_val = v;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if box_has_focus {
+                                    let key_delta = input.count_and_consume_key(
+                                        egui::Modifiers::NONE,
+                                        egui::Key::ArrowUp,
+                                    ) as f64
+                                        - input.count_and_consume_key(
+                                            egui::Modifiers::NONE,
+                                            egui::Key::ArrowDown,
+                                        ) as f64;
+                                    if key_delta != 0.0 {
+                                        next_val += key_delta;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            if changed {
+                                target.set_clamped(next_val, *min_f64, *max_f64);
+                            }
+                        }
+
+                        if box_resp.dragged() || box_resp.is_pointer_button_down_on() {
+                            let mdelta = box_resp.drag_delta();
+                            let delta = f64::from(mdelta.x - mdelta.y);
+                            if delta != 0.0 {
+                                let precise = ui
+                                    .data_mut(|d| d.get_temp::<f64>(box_id))
+                                    .unwrap_or(val_f64)
+                                    + delta;
+                                ui.data_mut(|d| d.insert_temp::<f64>(box_id, precise));
+                                target.set_clamped(precise, *min_f64, *max_f64);
+                            }
+                        } else {
+                            if box_resp.drag_stopped() {
+                                ui.data_mut(|d| d.remove::<f64>(box_id));
+                            }
+                            if box_resp.clicked() || box_has_focus {
+                                *active_drag_slot = Some(*slot);
+                                *pending_focus_slot = Some(*slot);
+                                ui.ctx().request_repaint();
+                            } else if box_resp.hovered() {
+                                *active_drag_slot = Some(*slot);
+                            }
+                        }
+                    }
+                }
+                GenCell::LinkedCombo {
+                    label,
+                    selected_galley,
+                    options,
+                    mode,
+                    popup_id,
+                    ..
+                } => {
+                    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                    let lbl_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, origin.y + (rh - lbl_sz.y) * 0.5),
+                        lbl_sz,
+                    );
                     let box_rect = egui::Rect::from_min_size(
-                        egui::pos2(rx + lbl_sz.x + gap_x, ry + (rh - box_sizes[i].y) * 0.5),
-                        box_sizes[i],
+                        egui::pos2(origin.x + lbl_sz.x + gap_x, origin.y + (rh - bsz.y) * 0.5),
+                        bsz,
                     );
-                    painter.rect(
-                        box_rect,
-                        wv.corner_radius,
-                        wv.weak_bg_fill,
-                        wv.bg_stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    let text_pos = egui::pos2(
-                        box_rect.center().x - num_galley.size().x * 0.5,
-                        box_rect.center().y - num_galley.size().y * 0.5,
-                    );
-                    painter.galley(text_pos, Arc::clone(num_galley), wv.text_color());
+                    let combo_id = ui.scope_id().with("pref_linked_combo");
+                    let combo_resp = ui.interact(box_rect, combo_id, Sense::click());
+                    let cur_txt = selected_galley.map_or("", |g| g.text());
+                    if has_accesskit || combo_resp.clicked() || combo_resp.gained_focus() {
+                        combo_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::ComboBox, outer_enabled, cur_txt)
+                        });
+                    }
+                    if has_accesskit {
+                        let lbl_id = label.map(|lbl| {
+                            let id = ui.scope_id().with("pref_linked_lbl");
+                            let r = ui.interact(lbl_rect, id, Sense::hover());
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Label,
+                                    outer_enabled,
+                                    lbl.text(),
+                                )
+                            });
+                            id
+                        });
+                        ui.ctx().accesskit_node_builder(combo_id, |builder| {
+                            if let Some(id) = lbl_id {
+                                builder.clear_label();
+                                builder.push_labelled_by(id.accesskit_id());
+                            }
+                            builder.set_value(cur_txt);
+                        });
+                    }
+
+                    if outer_enabled && combo_resp.clicked() {
+                        Popup::toggle_id(ui.ctx(), *popup_id);
+                    }
+                    if ui.is_rect_visible(box_rect.union(lbl_rect)) {
+                        let wv = if outer_enabled {
+                            ui.style().interact(&combo_resp)
+                        } else {
+                            &ui.visuals().widgets.noninteractive
+                        };
+                        let lbl_col = if outer_enabled {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().widgets.noninteractive.fg_stroke.color
+                        };
+                        paint_gen_combo(
+                            ui.painter(),
+                            wv,
+                            lbl_col,
+                            origin,
+                            rh,
+                            gap_x,
+                            pad.x,
+                            bsz,
+                            *label,
+                            *selected_galley,
+                        );
+                    }
+                    if outer_enabled && Popup::is_id_open(ui.ctx(), *popup_id) {
+                        Popup::menu(&combo_resp)
+                            .id(*popup_id)
+                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                for (opt_idx, opt_txt) in options.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(**mode == LINKED_MODES[opt_idx], *opt_txt)
+                                        .clicked()
+                                    {
+                                        **mode = LINKED_MODES[opt_idx];
+                                        Popup::close_id(ui.ctx(), *popup_id);
+                                    }
+                                }
+                            });
+                    }
                 }
             }
         }
     }
+    if let Some(title_g) = title_galley {
+        ui_theme::paint_titled_group_frame(
+            ui,
+            outer_rect,
+            title_g,
+            ui.visuals().text_color(),
+            has_accesskit,
+        );
+    }
 }
 
-fn show_autosave_fields(
+#[allow(clippy::too_many_lines)]
+fn show_general_page(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
+    commands: &mut CommandRegistry,
+    catalog: &Catalog,
     has_accesskit: bool,
-    focused_id: Option<egui::Id>,
 ) {
-    let v_int = settings.autosave.interval_seconds;
-    let interval_lbl = state.chrome_cache.autosave_interval_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        3,
-        interval_lbl.as_ref(),
-        &mut settings.autosave.interval_seconds,
-        v_int,
-        10..=3600,
-    );
-    state.chrome_cache.autosave_interval_label = interval_lbl;
+    let focused_id = ui.memory(egui::Memory::focused);
+    let linked_popup_id = ui.make_persistent_id("prefs_gen_linked_popup");
+    let linked_popup_open = Popup::is_id_open(ui.ctx(), linked_popup_id);
 
-    let v_keep = settings.autosave.keep_count as u64;
-    let keep_lbl = state.chrome_cache.autosave_keep_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        4,
-        keep_lbl.as_ref(),
-        &mut settings.autosave.keep_count,
-        v_keep,
-        1..=100,
-    );
-    state.chrome_cache.autosave_keep_label = keep_lbl;
-
-    let v_age = u64::from(settings.autosave.max_age_days);
-    let age_lbl = state.chrome_cache.autosave_max_age_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        5,
-        age_lbl.as_ref(),
-        &mut settings.autosave.max_age_days,
-        v_age,
-        0..=365,
-    );
-    state.chrome_cache.autosave_max_age_label = age_lbl;
-
-    if let Some(ref chk) = state.chrome_cache.autosave_on_every_change {
-        fast_checkbox_a11y(
-            ui,
-            &mut settings.autosave.on_every_change,
-            chk,
-            has_accesskit,
-        );
-    }
-    if let Some(ref chk) = state.chrome_cache.autosave_backup_enabled {
-        fast_checkbox_a11y(
-            ui,
-            &mut settings.autosave.backup_enabled,
-            chk,
-            has_accesskit,
-        );
-    }
-
-    if let Some(ref info) = state.chrome_cache.autosave_retention_info {
-        paint_galley(ui, info);
-    }
-}
-
-fn show_general_top_fast(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-) {
     let g_undo = state
         .chrome_cache
         .numeric_galley(ui, 0, u64::from(settings.general.undo_levels));
@@ -1896,58 +2477,6 @@ fn show_general_top_fast(
         state
             .chrome_cache
             .numeric_galley(ui, 2, u64::from(settings.general.max_recent_files));
-    let top_rows = [
-        FastPrefRow::Drag {
-            slot: 0,
-            label: state.chrome_cache.undo_label.as_ref(),
-            num_galley: g_undo,
-            target: NumericTarget::U32(&mut settings.general.undo_levels),
-            min_f64: 10.0,
-            max_f64: 10_000.0,
-            enabled: true,
-        },
-        FastPrefRow::Drag {
-            slot: 1,
-            label: state.chrome_cache.undo_memory_label.as_ref(),
-            num_galley: g_mem,
-            target: NumericTarget::U32(&mut settings.general.undo_memory_mb),
-            min_f64: 16.0,
-            max_f64: 4096.0,
-            enabled: true,
-        },
-        FastPrefRow::Drag {
-            slot: 2,
-            label: state.chrome_cache.max_recent_label.as_ref(),
-            num_galley: g_rec,
-            target: NumericTarget::U32(&mut settings.general.max_recent_files),
-            min_f64: 1.0,
-            max_f64: 64.0,
-            enabled: true,
-        },
-        FastPrefRow::Check {
-            label: state.chrome_cache.update_check.as_ref(),
-            checked: &mut settings.general.check_for_updates,
-            enabled: true,
-        },
-    ];
-    show_fast_pref_rows(
-        ui,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        top_rows,
-    );
-}
-
-fn show_general_autosave_fast(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-) {
-    if let Some(ref heading) = state.chrome_cache.autosave_heading {
-        paint_galley(ui, heading);
-    }
-
-    let as_en = settings.autosave.enabled;
     let g_int = state
         .chrome_cache
         .numeric_galley(ui, 3, settings.autosave.interval_seconds);
@@ -1957,186 +2486,183 @@ fn show_general_autosave_fast(
     let g_age = state
         .chrome_cache
         .numeric_galley(ui, 5, u64::from(settings.autosave.max_age_days));
-    let as_rows = [
-        FastPrefRow::Check {
-            label: state.chrome_cache.autosave_enabled.as_ref(),
-            checked: &mut settings.autosave.enabled,
-            enabled: true,
-        },
-        FastPrefRow::Drag {
-            slot: 3,
-            label: state.chrome_cache.autosave_interval_label.as_ref(),
-            num_galley: g_int,
-            target: NumericTarget::U64(&mut settings.autosave.interval_seconds),
-            min_f64: 10.0,
-            max_f64: 3600.0,
-            enabled: as_en,
-        },
-        FastPrefRow::Drag {
-            slot: 4,
-            label: state.chrome_cache.autosave_keep_label.as_ref(),
-            num_galley: g_keep,
-            target: NumericTarget::Usize(&mut settings.autosave.keep_count),
-            min_f64: 1.0,
-            max_f64: 100.0,
-            enabled: as_en,
-        },
-        FastPrefRow::Drag {
-            slot: 5,
-            label: state.chrome_cache.autosave_max_age_label.as_ref(),
-            num_galley: g_age,
-            target: NumericTarget::U32(&mut settings.autosave.max_age_days),
-            min_f64: 0.0,
-            max_f64: 365.0,
-            enabled: as_en,
-        },
-        FastPrefRow::Check {
-            label: state.chrome_cache.autosave_on_every_change.as_ref(),
-            checked: &mut settings.autosave.on_every_change,
-            enabled: as_en,
-        },
-        FastPrefRow::Check {
-            label: state.chrome_cache.autosave_backup_enabled.as_ref(),
-            checked: &mut settings.autosave.backup_enabled,
-            enabled: as_en,
-        },
-    ];
-    show_fast_pref_rows(
-        ui,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        as_rows,
-    );
-    if let Some(ref info) = state.chrome_cache.autosave_retention_info {
-        paint_galley(ui, info);
-    }
-}
 
-fn show_general_page_fast(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-) {
-    show_general_top_fast(ui, state, settings);
-    ui.separator();
-    show_general_autosave_fast(ui, state, settings);
-}
-
-fn show_general_page_a11y(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-    has_accesskit: bool,
-) {
-    let focused_id = ui.memory(egui::Memory::focused);
-
-    let v_undo = u64::from(settings.general.undo_levels);
-    let undo_lbl = state.chrome_cache.undo_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        0,
-        undo_lbl.as_ref(),
-        &mut settings.general.undo_levels,
-        v_undo,
-        10..=10_000,
-    );
-    state.chrome_cache.undo_label = undo_lbl;
-
-    let v_mem = u64::from(settings.general.undo_memory_mb);
-    let mem_lbl = state.chrome_cache.undo_memory_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        1,
-        mem_lbl.as_ref(),
-        &mut settings.general.undo_memory_mb,
-        v_mem,
-        16..=4096,
-    );
-    state.chrome_cache.undo_memory_label = mem_lbl;
-
-    let v_recent = u64::from(settings.general.max_recent_files);
-    let recent_lbl = state.chrome_cache.max_recent_label.take();
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        2,
-        recent_lbl.as_ref(),
-        &mut settings.general.max_recent_files,
-        v_recent,
-        1..=64,
-    );
-    state.chrome_cache.max_recent_label = recent_lbl;
-
-    if let Some(ref chk) = state.chrome_cache.update_check {
-        fast_checkbox_a11y(
-            ui,
-            &mut settings.general.check_for_updates,
-            chk,
-            has_accesskit,
+    let linked_idx = linked_mode_idx(settings.general.autoload_linked_files);
+    let (linked_sel_g, linked_opts, linked_max_w, linked_opt_h) =
+        state.chrome_cache.linked_galleys.as_ref().map_or(
+            (None, ["Ask", "Always", "Never"], 48.0_f32, 18.0_f32),
+            |gs| {
+                let max_w = gs[0].size().x.max(gs[1].size().x).max(gs[2].size().x);
+                let max_h = gs[0].size().y.max(gs[1].size().y).max(gs[2].size().y);
+                (
+                    Some(&gs[linked_idx]),
+                    [gs[0].text(), gs[1].text(), gs[2].text()],
+                    max_w,
+                    max_h,
+                )
+            },
         );
-    }
 
-    ui.separator();
-    if let Some(ref heading) = state.chrome_cache.autosave_heading {
-        paint_galley(ui, heading);
-    }
-    if let Some(ref chk) = state.chrome_cache.autosave_enabled {
-        fast_checkbox_a11y(ui, &mut settings.autosave.enabled, chk, has_accesskit);
-    }
-    if settings.autosave.enabled {
-        show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
-    } else {
-        ui.add_enabled_ui(false, |ui| {
-            show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
-        });
-    }
-}
+    let group1 = [
+        [
+            GenCell::Drag {
+                slot: 0,
+                label: state.chrome_cache.undo_label.as_ref(),
+                num_galley: g_undo,
+                target: NumericTarget::U32(&mut settings.general.undo_levels),
+                min_f64: 10.0,
+                max_f64: 10_000.0,
+                enabled: true,
+            },
+            GenCell::Drag {
+                slot: 1,
+                label: state.chrome_cache.undo_memory_label.as_ref(),
+                num_galley: g_mem,
+                target: NumericTarget::U32(&mut settings.general.undo_memory_mb),
+                min_f64: 16.0,
+                max_f64: 4096.0,
+                enabled: true,
+            },
+        ],
+        [
+            GenCell::Drag {
+                slot: 2,
+                label: state.chrome_cache.max_recent_label.as_ref(),
+                num_galley: g_rec,
+                target: NumericTarget::U32(&mut settings.general.max_recent_files),
+                min_f64: 1.0,
+                max_f64: 64.0,
+                enabled: true,
+            },
+            GenCell::LinkedCombo {
+                label: state.chrome_cache.autoload_linked_label.as_ref(),
+                selected_galley: linked_sel_g,
+                options: linked_opts,
+                mode: &mut settings.general.autoload_linked_files,
+                popup_id: linked_popup_id,
+                max_opt_w: linked_max_w,
+                opt_h: linked_opt_h,
+            },
+        ],
+        [
+            GenCell::Check {
+                id_salt: "update_chk",
+                label: state.chrome_cache.update_check.as_ref(),
+                checked: &mut settings.general.check_for_updates,
+                enabled: true,
+            },
+            GenCell::Check {
+                id_salt: "save_ui_state",
+                label: state.chrome_cache.save_ui_state.as_ref(),
+                checked: &mut settings.general.save_ui_state_in_script,
+                enabled: true,
+            },
+        ],
+    ];
 
-fn show_general_page(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-    catalog: &Catalog,
-    has_accesskit: bool,
-) {
-    if let Some(ref heading) = state.chrome_cache.general_heading {
-        paint_galley(ui, heading);
-    }
+    show_two_col_general_group(
+        ui,
+        state.chrome_cache.general_heading.as_ref(),
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
+        linked_popup_open,
+        group1,
+    );
 
-    if !has_accesskit && state.active_drag_slot.is_none() {
-        show_general_page_fast(ui, state, settings);
-    } else {
-        show_general_page_a11y(ui, state, settings, has_accesskit);
-    }
+    ui.add_space(6.0);
 
-    ui.separator();
+    let as_en = settings.autosave.enabled;
+    let interval_en = as_en && !settings.autosave.on_every_change;
+    let group2 = [
+        [
+            GenCell::Check {
+                id_salt: "autosave_en",
+                label: state.chrome_cache.autosave_enabled.as_ref(),
+                checked: &mut settings.autosave.enabled,
+                enabled: true,
+            },
+            GenCell::Drag {
+                slot: 3,
+                label: state.chrome_cache.autosave_interval_label.as_ref(),
+                num_galley: g_int,
+                target: NumericTarget::U64(&mut settings.autosave.interval_seconds),
+                min_f64: 10.0,
+                max_f64: 3600.0,
+                enabled: interval_en,
+            },
+        ],
+        [
+            GenCell::Drag {
+                slot: 4,
+                label: state.chrome_cache.autosave_keep_label.as_ref(),
+                num_galley: g_keep,
+                target: NumericTarget::Usize(&mut settings.autosave.keep_count),
+                min_f64: 1.0,
+                max_f64: 100.0,
+                enabled: as_en,
+            },
+            GenCell::Drag {
+                slot: 5,
+                label: state.chrome_cache.autosave_max_age_label.as_ref(),
+                num_galley: g_age,
+                target: NumericTarget::U32(&mut settings.autosave.max_age_days),
+                min_f64: 0.0,
+                max_f64: 365.0,
+                enabled: as_en,
+            },
+        ],
+        [
+            GenCell::Check {
+                id_salt: "autosave_every",
+                label: state.chrome_cache.autosave_on_every_change.as_ref(),
+                checked: &mut settings.autosave.on_every_change,
+                enabled: as_en,
+            },
+            GenCell::Check {
+                id_salt: "autosave_backup",
+                label: state.chrome_cache.autosave_backup_enabled.as_ref(),
+                checked: &mut settings.autosave.backup_enabled,
+                enabled: true,
+            },
+        ],
+    ];
+
+    show_two_col_general_group(
+        ui,
+        state.chrome_cache.autosave_heading.as_ref(),
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
+        false,
+        group2,
+    );
+
+    ui.add_space(6.0);
     let import_clicked = state
         .chrome_cache
         .import_btn
         .as_ref()
         .is_some_and(|g| fast_button_a11y(ui, g, has_accesskit));
     if import_clicked {
-        match import_aegisub_settings_from_path_with_catalog(
+        match conflict::scan_and_prepare_aegisub_import(
             &state.aegisub_config_path,
             settings,
+            commands,
             catalog,
         ) {
-            Ok(msg) => state.import_status = Some(msg),
-            Err(err) => state.import_status = Some(err),
+            Ok((Some(pending), _)) => {
+                state.pending_aegisub_import = Some(pending);
+            }
+            Ok((None, msg)) => {
+                state.hotkey_editor.invalidate_cache();
+                state.import_status = Some(msg);
+            }
+            Err(err) => {
+                state.import_status = Some(err);
+            }
         }
     }
     if let Some(ref st) = state.import_status {
@@ -2144,397 +2670,8 @@ fn show_general_page(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
-    ui.heading(catalog.get("prefs-page-audio").unwrap_or("Audio"));
-    egui::ScrollArea::vertical()
-        .id_salt("prefs_audio_scroll")
-        .max_height(390.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-lead-in")
-                        .unwrap_or("Lead-in (ms):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000))
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-lead-out")
-                        .unwrap_or("Lead-out (ms):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000))
-                    .labelled_by(lbl.id);
-            });
-            ui.checkbox(
-                &mut settings.audio.spectrum,
-                catalog
-                    .get("prefs-audio-spectrum")
-                    .unwrap_or("Default to Spectrum mode"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-freq-scale")
-                        .unwrap_or("Spectrum frequency scale:"),
-                );
-                let scales = [
-                    (
-                        0u8,
-                        catalog.get("prefs-audio-freq-linear").unwrap_or("Linear"),
-                    ),
-                    (
-                        1u8,
-                        catalog.get("prefs-audio-freq-log").unwrap_or("Logarithmic"),
-                    ),
-                    (2u8, catalog.get("prefs-audio-freq-mel").unwrap_or("Mel")),
-                ];
-                let sel_lbl = scales
-                    .iter()
-                    .find(|(v, _)| *v == settings.audio.spectrum_freq_scale)
-                    .map_or(scales[0].1, |(_, l)| *l);
-                egui::ComboBox::from_id_salt("prefs_audio_freq_scale")
-                    .selected_text(sel_lbl)
-                    .show_ui(ui, |ui| {
-                        for (val, text) in scales {
-                            ui.selectable_value(&mut settings.audio.spectrum_freq_scale, val, text);
-                        }
-                    })
-                    .response
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-cutoff")
-                        .unwrap_or("Spectrum cutoff (Hz, 0 = full):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.audio.spectrum_cutoff).range(0..=24_000))
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-quality")
-                        .unwrap_or("Spectrum render quality:"),
-                );
-                let quals = [
-                    (
-                        0u8,
-                        catalog.get("prefs-audio-quality-fast").unwrap_or("Fast"),
-                    ),
-                    (
-                        1u8,
-                        catalog
-                            .get("prefs-audio-quality-normal")
-                            .unwrap_or("Normal"),
-                    ),
-                    (
-                        2u8,
-                        catalog.get("prefs-audio-quality-high").unwrap_or("High"),
-                    ),
-                    (
-                        3u8,
-                        catalog.get("prefs-audio-quality-ultra").unwrap_or("Ultra"),
-                    ),
-                ];
-                let sel_lbl = quals
-                    .iter()
-                    .find(|(v, _)| *v == settings.audio.spectrum_quality)
-                    .map_or(quals[1].1, |(_, l)| *l);
-                egui::ComboBox::from_id_salt("prefs_audio_spectrum_quality")
-                    .selected_text(sel_lbl)
-                    .show_ui(ui, |ui| {
-                        for (val, text) in quals {
-                            ui.selectable_value(&mut settings.audio.spectrum_quality, val, text);
-                        }
-                    })
-                    .response
-                    .labelled_by(lbl.id);
-            });
-            ui.checkbox(
-                &mut settings.audio.medusa_hotkeys,
-                catalog
-                    .get("prefs-audio-medusa")
-                    .unwrap_or("Enable Medusa numpad hotkeys"),
-            );
-            ui.checkbox(
-                &mut settings.audio.auto_focus,
-                catalog
-                    .get("prefs-audio-auto-focus")
-                    .unwrap_or("Auto-scroll audio view to active line"),
-            );
-            ui.checkbox(
-                &mut settings.audio.auto_commit,
-                catalog
-                    .get("prefs-audio-auto-commit")
-                    .unwrap_or("Auto-commit timing changes"),
-            );
-            ui.checkbox(
-                &mut settings.audio.smart_timing,
-                catalog
-                    .get("prefs-audio-smart-timing")
-                    .unwrap_or("Smart timing (snap new/untimed lines to speech)"),
-            );
-            ui.separator();
-            ui.checkbox(
-                &mut settings.audio.auto_snap_keyframes,
-                catalog
-                    .get("prefs-audio-snap-keyframes")
-                    .unwrap_or("Auto-snap to keyframes"),
-            );
-            ui.checkbox(
-                &mut settings.audio.snap_to_lines,
-                catalog
-                    .get("prefs-audio-snap-lines")
-                    .unwrap_or("Auto-snap to neighbouring line boundaries"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-audio-snap-dist")
-                        .unwrap_or("Snap distance (px):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64))
-                    .labelled_by(lbl.id);
-            });
-            ui.separator();
-            ui.strong(
-                catalog
-                    .get("prefs-timing-heading")
-                    .unwrap_or("Timing & Post-Processor Defaults"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-default-dur")
-                        .unwrap_or("Default new line duration (ms):"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut settings.timing.default_duration_ms)
-                        .range(100..=60_000),
-                )
-                .labelled_by(lbl.id);
-            });
-            ui.checkbox(
-                &mut settings.timing.enable_lead_in,
-                catalog
-                    .get("prefs-timing-enable-lead-in")
-                    .unwrap_or("Enable default lead-in"),
-            );
-            ui.checkbox(
-                &mut settings.timing.enable_lead_out,
-                catalog
-                    .get("prefs-timing-enable-lead-out")
-                    .unwrap_or("Enable default lead-out"),
-            );
-            ui.checkbox(
-                &mut settings.timing.enable_adjacent,
-                catalog
-                    .get("prefs-timing-enable-adjacent")
-                    .unwrap_or("Enable adjacent line snapping"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-adj-threshold")
-                        .unwrap_or("Adjacent snap threshold (ms):"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut settings.timing.adjacent_threshold_ms)
-                        .range(0..=5_000),
-                )
-                .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-adj-bias")
-                        .unwrap_or("Adjacent gap bias:"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut settings.timing.adjacent_bias)
-                        .range(0.0..=1.0)
-                        .speed(0.02),
-                )
-                .labelled_by(lbl.id);
-            });
-            ui.checkbox(
-                &mut settings.timing.enable_keyframe,
-                catalog
-                    .get("prefs-timing-enable-keyframe")
-                    .unwrap_or("Enable keyframe snapping"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-kf-start-before")
-                        .unwrap_or("Keyframe start before (ms):"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut settings.timing.key_start_before).range(0..=1_000),
-                )
-                .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-kf-start-after")
-                        .unwrap_or("Keyframe start after (ms):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.timing.key_start_after).range(0..=1_000))
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-kf-end-before")
-                        .unwrap_or("Keyframe end before (ms):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.timing.key_end_before).range(0..=1_000))
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-timing-kf-end-after")
-                        .unwrap_or("Keyframe end after (ms):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.timing.key_end_after).range(0..=1_000))
-                    .labelled_by(lbl.id);
-            });
-        });
-}
-
-fn show_video_res_check_combo(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-video-check-res")
-                .unwrap_or("When script & video resolution differ:"),
-        );
-        let res_choices = [
-            (
-                0u8,
-                catalog
-                    .get("prefs-video-res-never")
-                    .unwrap_or("Never check"),
-            ),
-            (
-                1u8,
-                catalog
-                    .get("prefs-video-res-ask")
-                    .unwrap_or("Ask to match or resample"),
-            ),
-            (
-                2u8,
-                catalog
-                    .get("prefs-video-res-auto")
-                    .unwrap_or("Auto-set on blank script, ask otherwise"),
-            ),
-            (
-                3u8,
-                catalog
-                    .get("prefs-video-res-resample")
-                    .unwrap_or("Auto-resample to video resolution"),
-            ),
-        ];
-        let sel_lbl = res_choices
-            .iter()
-            .find(|(v, _)| *v == settings.video.check_script_res)
-            .map_or(res_choices[2].1, |(_, t)| *t);
-        egui::ComboBox::from_id_salt("prefs_video_check_res")
-            .selected_text(sel_lbl)
-            .show_ui(ui, |ui| {
-                for (val, text) in res_choices {
-                    ui.selectable_value(&mut settings.video.check_script_res, val, text);
-                }
-            })
-            .response
-            .labelled_by(lbl.id);
-    });
-}
-
-fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
-    ui.heading(catalog.get("prefs-page-video").unwrap_or("Video"));
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-video-fast-jump")
-                .unwrap_or("Fast jump step (frames):"),
-        );
-        ui.add(egui::DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000))
-            .labelled_by(lbl.id);
-    });
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-video-frame-cache")
-                .unwrap_or("Video frame cache (MiB):"),
-        );
-        ui.add(egui::DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
-            .labelled_by(lbl.id);
-    });
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-video-default-zoom")
-                .unwrap_or("Default video zoom on open:"),
-        );
-        let fit_lbl = catalog.get("prefs-video-zoom-fit").unwrap_or("Fit to pane");
-        let zoom_choices: [(u8, &str); 9] = [
-            (8, fit_lbl),
-            (0, "12.5%"),
-            (1, "25%"),
-            (2, "37.5%"),
-            (3, "50%"),
-            (4, "62.5%"),
-            (5, "75%"),
-            (6, "87.5%"),
-            (7, "100%"),
-        ];
-        let cur_idx = if settings.video.default_zoom_idx > 8 {
-            7
-        } else {
-            settings.video.default_zoom_idx
-        };
-        let sel_lbl = zoom_choices
-            .iter()
-            .find(|(idx, _)| *idx == cur_idx)
-            .map_or("100%", |(_, t)| *t);
-        egui::ComboBox::from_id_salt("prefs_video_default_zoom")
-            .selected_text(sel_lbl)
-            .show_ui(ui, |ui| {
-                for (idx, text) in zoom_choices {
-                    ui.selectable_value(&mut settings.video.default_zoom_idx, idx, text);
-                }
-            })
-            .response
-            .labelled_by(lbl.id);
-    });
-    show_video_res_check_combo(ui, settings, catalog);
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-video-index-cache")
-                .unwrap_or("Persistent video index cache cap (MiB):"),
-        );
-        ui.add(egui::DragValue::new(&mut settings.video.index_cache_max_mb).range(128..=32_768))
-            .labelled_by(lbl.id);
-    });
-    ui.checkbox(
-        &mut settings.video.idle_preindex_siblings,
-        catalog
-            .get("prefs-video-preindex-siblings")
-            .unwrap_or("Pre-index sibling videos in folder while idle"),
-    );
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn show_cached_hh_mm_row(
+pub(crate) fn show_cached_hh_mm_row(
     ui: &mut Ui,
     cache: &mut ChromeGalleyCache,
     active_slot: &mut Option<usize>,
@@ -2550,8 +2687,9 @@ fn show_cached_hh_mm_row(
     let before = *minutes;
     let mut hh = (before / 60).min(23);
     let mut mm = (before % 60).min(59);
+    let enabled = ui.is_enabled();
 
-    if *active_slot == Some(slot_h) || *active_slot == Some(slot_m) {
+    if enabled && (*active_slot == Some(slot_h) || *active_slot == Some(slot_m)) {
         let edit_slot = (*active_slot).unwrap_or(slot_h);
         let mut keep_native = false;
         ui.horizontal(|ui| {
@@ -2619,9 +2757,10 @@ fn show_cached_hh_mm_row(
     let m_id = ui.scope_id().with(("pref_time_box", slot_m));
     let h_resp = ui.interact(h_rect, h_id, Sense::click_and_drag());
     let m_resp = ui.interact(m_rect, m_id, Sense::click_and_drag());
-    let enabled = ui.is_enabled();
-    h_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, f64::from(hh)));
-    m_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, f64::from(mm)));
+    if has_accesskit || h_resp.clicked() || m_resp.clicked() {
+        h_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, f64::from(hh)));
+        m_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, f64::from(mm)));
+    }
 
     if has_accesskit {
         let lbl_id = ui.scope_id().with(("pref_time_lbl", slot_h));
@@ -2635,8 +2774,17 @@ fn show_cached_hh_mm_row(
 
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
-        painter.galley(lbl_pos, Arc::clone(label), ui.visuals().text_color());
-        let hv = ui.style().interact(&h_resp);
+        let lbl_col = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().widgets.noninteractive.fg_stroke.color
+        };
+        painter.galley(lbl_pos, Arc::clone(label), lbl_col);
+        let hv = if enabled {
+            ui.style().interact(&h_resp)
+        } else {
+            &ui.visuals().widgets.noninteractive
+        };
         painter.rect(
             h_rect,
             hv.corner_radius,
@@ -2652,8 +2800,12 @@ fn show_cached_hh_mm_row(
             gh,
             hv.text_color(),
         );
-        painter.galley(colon_pos, Arc::clone(colon), ui.visuals().text_color());
-        let mv = ui.style().interact(&m_resp);
+        painter.galley(colon_pos, Arc::clone(colon), lbl_col);
+        let mv = if enabled {
+            ui.style().interact(&m_resp)
+        } else {
+            &ui.visuals().widgets.noninteractive
+        };
         painter.rect(
             m_rect,
             mv.corner_radius,
@@ -2671,110 +2823,41 @@ fn show_cached_hh_mm_row(
         );
     }
 
-    for (resp, id, slot, val, max_v) in [
-        (&h_resp, h_id, slot_h, &mut hh, 23u16),
-        (&m_resp, m_id, slot_m, &mut mm, 59u16),
-    ] {
-        if resp.dragged() || resp.is_pointer_button_down_on() {
-            let delta = f64::from(resp.drag_delta().x - resp.drag_delta().y);
-            if delta != 0.0 {
-                let p = ui
-                    .data_mut(|d| d.get_temp::<f64>(id))
-                    .unwrap_or(f64::from(*val))
-                    + delta;
-                ui.data_mut(|d| d.insert_temp::<f64>(id, p));
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    *val = p.round().clamp(0.0, f64::from(max_v)) as u16;
+    if enabled {
+        for (resp, id, slot, val, max_v) in [
+            (&h_resp, h_id, slot_h, &mut hh, 23u16),
+            (&m_resp, m_id, slot_m, &mut mm, 59u16),
+        ] {
+            if resp.dragged() || resp.is_pointer_button_down_on() {
+                let delta = f64::from(resp.drag_delta().x - resp.drag_delta().y);
+                if delta != 0.0 {
+                    let p = ui
+                        .data_mut(|d| d.get_temp::<f64>(id))
+                        .unwrap_or(f64::from(*val))
+                        + delta;
+                    ui.data_mut(|d| d.insert_temp::<f64>(id, p));
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        *val = p.round().clamp(0.0, f64::from(max_v)) as u16;
+                    }
                 }
-            }
-        } else {
-            if resp.drag_stopped() {
-                ui.data_mut(|d| d.remove::<f64>(id));
-            }
-            if resp.clicked() || focused_id == Some(id) {
-                *active_slot = Some(slot);
-                *pending_focus_slot = Some(slot);
-                ui.ctx().request_repaint();
-            } else if resp.hovered() {
-                *active_slot = Some(slot);
+            } else {
+                if resp.drag_stopped() {
+                    ui.data_mut(|d| d.remove::<f64>(id));
+                }
+                if resp.clicked() || focused_id == Some(id) {
+                    *active_slot = Some(slot);
+                    *pending_focus_slot = Some(slot);
+                    ui.ctx().request_repaint();
+                } else if resp.hovered() {
+                    *active_slot = Some(slot);
+                }
             }
         }
     }
 
     *minutes = (hh.min(23) * 60 + mm.min(59)).min(1_439);
     *minutes != before
-}
-
-fn fast_checkbox_row(ui: &mut Ui, label: &Arc<Galley>, items: &mut [(&mut bool, &Arc<Galley>); 5]) {
-    let icon_sz = ui.spacing().icon_width;
-    let icon_gap = ui.spacing().icon_spacing;
-    let gap = ui.spacing().item_spacing.x;
-    let item_h = icon_sz
-        .max(label.size().y)
-        .max(ui.spacing().interact_size.y);
-    let mut total_w = label.size().x + gap;
-    for (idx, (_, g)) in items.iter().enumerate() {
-        if idx > 0 {
-            total_w += gap;
-        }
-        total_w += icon_sz + icon_gap + g.size().x;
-    }
-    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, item_h));
-    let mut x = row_rect.min.x;
-    let lbl_pos = egui::pos2(x, row_rect.center().y - label.size().y * 0.5);
-    if ui.is_rect_visible(row_rect) {
-        ui.painter()
-            .galley(lbl_pos, Arc::clone(label), ui.visuals().text_color());
-    }
-    x += label.size().x + gap;
-
-    let enabled = ui.is_enabled();
-    for (checked, g) in items.iter_mut() {
-        let w = icon_sz + icon_gap + g.size().x;
-        let item_rect =
-            egui::Rect::from_min_size(egui::pos2(x, row_rect.min.y), Vec2::new(w, item_h));
-        x += w + gap;
-        let id = ui.scope_id().with(("pref_col_chk", g.text()));
-        let resp = ui.interact(item_rect, id, Sense::click());
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, **checked, g.text())
-        });
-        if resp.clicked() {
-            **checked = !**checked;
-        }
-        if ui.is_rect_visible(item_rect) {
-            let v = ui.style().interact(&resp);
-            let box_rect = egui::Rect::from_center_size(
-                egui::pos2(item_rect.min.x + icon_sz * 0.5, item_rect.center().y),
-                Vec2::splat(icon_sz),
-            );
-            let painter = ui.painter();
-            painter.rect(
-                box_rect,
-                v.corner_radius,
-                v.bg_fill,
-                v.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-            if **checked {
-                let s = box_rect.shrink(3.0);
-                let p1 = egui::pos2(s.left(), s.center().y);
-                let p2 = egui::pos2(
-                    s.center().x - s.width() * 0.1,
-                    s.bottom() - s.height() * 0.15,
-                );
-                let p3 = egui::pos2(s.right(), s.top() + s.height() * 0.15);
-                painter.line_segment([p1, p2], v.fg_stroke);
-                painter.line_segment([p2, p3], v.fg_stroke);
-            }
-            let text_pos = egui::pos2(
-                item_rect.min.x + icon_sz + icon_gap,
-                item_rect.center().y - g.size().y * 0.5,
-            );
-            painter.galley(text_pos, Arc::clone(g), v.text_color());
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2862,7 +2945,7 @@ fn paint_cached_tint_row(
     );
 }
 
-fn show_cached_tint_row(
+pub(crate) fn show_cached_tint_row(
     ui: &mut Ui,
     id_salt: &str,
     label: &Arc<Galley>,
@@ -2968,632 +3051,11 @@ fn show_cached_tint_row(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn show_interface_page(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-    theme_ctl: &mut ThemeController,
-    catalog: &Catalog,
-) {
-    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
-    let focused_id = ui.memory(egui::Memory::focused);
-    let iface_cache = state
-        .chrome_cache
-        .interface
-        .take()
-        .unwrap_or_else(|| InterfaceGalleyCache::build(ui, catalog));
-
-    paint_galley(ui, &iface_cache.heading);
-    let mut theme_changed = false;
-
-    let mut follow_sys = settings.appearance.theme_mode == ThemeMode::System;
-    let prev_follow = follow_sys;
-    fast_checkbox(ui, &mut follow_sys, &iface_cache.follow_system);
-    if follow_sys != prev_follow {
-        if follow_sys {
-            settings.appearance.theme_mode = ThemeMode::System;
-        } else {
-            let sys_dark = state
-                .system_is_dark
-                .unwrap_or_else(|| ui.visuals().dark_mode);
-            settings.appearance.theme_mode = if sys_dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-        }
-        theme_changed = true;
-    }
-
-    let prev_sched = settings.appearance.eye_comfort_schedule_enabled;
-    fast_checkbox(
-        ui,
-        &mut settings.appearance.eye_comfort_schedule_enabled,
-        &iface_cache.eye_schedule,
-    );
-    if settings.appearance.eye_comfort_schedule_enabled != prev_sched {
-        theme_changed = true;
-    }
-
-    if settings.appearance.eye_comfort_schedule_enabled {
-        if show_cached_hh_mm_row(
-            ui,
-            &mut state.chrome_cache,
-            &mut state.active_drag_slot,
-            &mut state.pending_drag_focus_slot,
-            has_accesskit,
-            focused_id,
-            6,
-            7,
-            &iface_cache.eye_from,
-            &iface_cache.colon,
-            &mut settings.appearance.eye_comfort_from_min,
-        ) {
-            theme_changed = true;
-        }
-        if show_cached_hh_mm_row(
-            ui,
-            &mut state.chrome_cache,
-            &mut state.active_drag_slot,
-            &mut state.pending_drag_focus_slot,
-            has_accesskit,
-            focused_id,
-            8,
-            9,
-            &iface_cache.eye_to,
-            &iface_cache.colon,
-            &mut settings.appearance.eye_comfort_to_min,
-        ) {
-            theme_changed = true;
-        }
-    }
-
-    if theme_changed {
-        apply_live_theme(state, ui, settings, theme_ctl);
-    }
-
-    fast_checkbox(
-        ui,
-        &mut settings.appearance.show_performance_overlay,
-        &iface_cache.perf_overlay,
-    );
-
-    show_interface_grid_section(
-        ui,
-        state,
-        &iface_cache,
-        settings,
-        catalog,
-        has_accesskit,
-        focused_id,
-    );
-
-    state.chrome_cache.interface = Some(iface_cache);
-}
-
-fn show_interface_grid_section(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    cache: &InterfaceGalleyCache,
-    settings: &mut AppSettings,
-    catalog: &Catalog,
-    has_accesskit: bool,
-    focused_id: Option<egui::Id>,
-) {
-    ui.separator();
-    paint_galley(ui, &cache.grid_heading);
-    ui.horizontal(|ui| {
-        let (lbl_rect, lbl_resp) =
-            ui.allocate_exact_size(cache.hidden_marker_lbl.size(), Sense::hover());
-        lbl_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Label,
-                ui.is_enabled(),
-                cache.hidden_marker_lbl.text(),
-            )
-        });
-        if ui.is_rect_visible(lbl_rect) {
-            ui.painter().galley(
-                lbl_rect.min,
-                Arc::clone(&cache.hidden_marker_lbl),
-                ui.visuals().text_color(),
-            );
-        }
-        let marker_lbl_id = lbl_resp.id;
-        let marker_text = |m: HiddenTagMarker| match m {
-            HiddenTagMarker::AegisubCircle => cache.marker_labels[0],
-            HiddenTagMarker::SmallDot => cache.marker_labels[1],
-            HiddenTagMarker::AegisubSun => cache.marker_labels[2],
-            HiddenTagMarker::None => cache.marker_labels[3],
-        };
-        let current_label = marker_text(settings.interface.hidden_tag_marker);
-        egui::ComboBox::from_id_salt("prefs_hidden_tag_marker")
-            .selected_text(current_label)
-            .show_ui(ui, |ui| {
-                for m in [
-                    HiddenTagMarker::AegisubCircle,
-                    HiddenTagMarker::SmallDot,
-                    HiddenTagMarker::AegisubSun,
-                    HiddenTagMarker::None,
-                ] {
-                    ui.selectable_value(
-                        &mut settings.interface.hidden_tag_marker,
-                        m,
-                        marker_text(m),
-                    );
-                }
-            })
-            .response
-            .labelled_by(marker_lbl_id);
-    });
-    fast_checkbox(
-        ui,
-        &mut settings.interface.hide_karaoke_only_markers,
-        &cache.hide_karaoke_markers,
-    );
-
-    let mut col_items = [
-        (&mut settings.interface.show_col_layer, &cache.col_checks[0]),
-        (&mut settings.interface.show_col_actor, &cache.col_checks[1]),
-        (
-            &mut settings.interface.show_col_effect,
-            &cache.col_checks[2],
-        ),
-        (
-            &mut settings.interface.show_col_margins,
-            &cache.col_checks[3],
-        ),
-        (&mut settings.interface.show_col_cps, &cache.col_checks[4]),
-    ];
-    fast_checkbox_row(ui, &cache.columns_lbl, &mut col_items);
-
-    show_cached_tint_row(
-        ui,
-        "grid_hdr",
-        &cache.header_tint_lbl,
-        &cache.reset_btn,
-        [165, 207, 231, 255],
-        &mut settings.interface.grid_header_color,
-        catalog,
-    );
-    show_cached_tint_row(
-        ui,
-        "grid_linenum",
-        &cache.linenum_tint_lbl,
-        &cache.reset_btn,
-        [196, 236, 201, 255],
-        &mut settings.interface.grid_line_num_color,
-        catalog,
-    );
-
-    show_interface_grid_fonts(ui, state, cache, settings, has_accesskit, focused_id);
-}
-
-fn show_interface_grid_fonts(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    cache: &InterfaceGalleyCache,
-    settings: &mut AppSettings,
-    has_accesskit: bool,
-    focused_id: Option<egui::Id>,
-) {
-    let v_grid_pt = u64::from(settings.appearance.grid_font_size);
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        10,
-        Some(&cache.grid_font_lbl),
-        &mut settings.appearance.grid_font_size,
-        v_grid_pt,
-        7..=24,
-    );
-    let v_edit_pt = u64::from(settings.appearance.edit_box_font_size);
-    show_labeled_cached_drag(
-        ui,
-        &mut state.chrome_cache,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
-        has_accesskit,
-        focused_id,
-        11,
-        Some(&cache.editbox_font_lbl),
-        &mut settings.appearance.edit_box_font_size,
-        v_edit_pt,
-        8..=28,
-    );
-}
-
-/// Language choices of the Spelling page: persisted code, FTL key, and EN fallback.
-const SPELL_LANGUAGES: [(&str, &str, &str); 3] = [
-    (
-        "auto",
-        "prefs-spell-lang-auto",
-        "Automatic (Vietnamese / English)",
-    ),
-    ("vi", "prefs-spell-lang-vi", "Vietnamese"),
-    ("en", "prefs-spell-lang-en", "English"),
-];
-
-/// Tone-mark style choices of the Spelling page: persisted code, FTL key, and EN fallback.
-const TONE_STYLES: [(&str, &str, &str); 3] = [
-    (
-        "traditional",
-        "prefs-spell-tone-trad",
-        "Traditional (hòa, hóa, khỏe, thủy, tùy)",
-    ),
-    (
-        "modern",
-        "prefs-spell-tone-modern",
-        "Modern (hoà, hoá, khoẻ, thuỷ, tuỳ)",
-    ),
-    ("both", "prefs-spell-tone-both", "Accept both"),
-];
-
-fn code_combo(
-    ui: &mut Ui,
-    id: &str,
-    label_id: egui::Id,
-    value: &mut String,
-    choices: &[(&str, &str, &str)],
-    catalog: &Catalog,
-) {
-    let selected = choices
-        .iter()
-        .find(|(code, _, _)| code.eq_ignore_ascii_case(value))
-        .map_or(value.as_str(), |&(_, key, fallback)| {
-            catalog.get(key).unwrap_or(fallback)
-        });
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(selected)
-        .width(300.0)
-        .show_ui(ui, |ui| {
-            for &(code, key, fallback) in choices {
-                let label = catalog.get(key).unwrap_or(fallback);
-                if ui
-                    .selectable_label(code.eq_ignore_ascii_case(value), label)
-                    .clicked()
-                {
-                    code.clone_into(value);
-                }
-            }
-        })
-        .response
-        .labelled_by(label_id);
-}
-
-fn show_spelling_user_dict(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
-    let count_str = settings.spellcheck.user_dictionary.len().to_string();
-    let mut dict_hdr = String::new();
-    if !catalog.format_into(
-        "prefs-spell-user-dict-count",
-        &[("count", &count_str)],
-        &mut dict_hdr,
-    ) {
-        dict_hdr = format!(
-            "Personal dictionary ({} words)",
-            settings.spellcheck.user_dictionary.len()
-        );
-    }
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(dict_hdr).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clear_lbl = catalog
-                .get("prefs-spell-user-dict-clear")
-                .unwrap_or("Clear All");
-            if ui
-                .add_enabled(
-                    !settings.spellcheck.user_dictionary.is_empty(),
-                    egui::Button::new(clear_lbl),
-                )
-                .clicked()
-            {
-                settings.spellcheck.user_dictionary.clear();
-            }
-        });
-    });
-    if settings.spellcheck.user_dictionary.is_empty() {
-        ui.label(
-            egui::RichText::new(
-                catalog.get("prefs-spell-user-dict-empty").unwrap_or(
-                    "No custom words saved yet. Right-click a highlighted word in the Edit Box to add it.",
-                ),
-            )
-            .small()
-            .weak(),
-        );
-        return;
-    }
-    let remove_lbl = catalog
-        .get("prefs-spell-user-dict-remove")
-        .unwrap_or("Remove");
-    let mut remove_idx: Option<usize> = None;
-    egui::ScrollArea::vertical()
-        .id_salt("prefs_spell_user_dict_scroll")
-        .max_height(130.0)
-        .show(ui, |ui| {
-            for (idx, word) in settings.spellcheck.user_dictionary.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(word);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(remove_lbl).clicked() {
-                            remove_idx = Some(idx);
-                        }
-                    });
-                });
-            }
-        });
-    if let Some(idx) = remove_idx {
-        settings.spellcheck.user_dictionary.remove(idx);
-    }
-}
-
-fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
-    ui.heading(catalog.get("prefs-page-spelling").unwrap_or("Spelling"));
-    ui.horizontal(|ui| {
-        let lbl = ui.label(catalog.get("prefs-spell-language").unwrap_or("Language:"));
-        code_combo(
-            ui,
-            "prefs_spell_language",
-            lbl.id,
-            &mut settings.spellcheck.language,
-            &SPELL_LANGUAGES,
-            catalog,
-        );
-    });
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-spell-tone-style")
-                .unwrap_or("Vietnamese tone mark style:"),
-        );
-        code_combo(
-            ui,
-            "prefs_spell_tone_style",
-            lbl.id,
-            &mut settings.spellcheck.tone_style,
-            &TONE_STYLES,
-            catalog,
-        );
-    });
-    ui.horizontal(|ui| {
-        let lbl = ui.label(
-            catalog
-                .get("prefs-spell-dict-dir")
-                .unwrap_or("Custom Hunspell dictionary folder (.aff/.dic):"),
-        );
-        let mut buf = settings.spellcheck.dict_dir.clone().unwrap_or_default();
-        let resp = ui
-            .add(egui::TextEdit::singleline(&mut buf).desired_width(220.0))
-            .labelled_by(lbl.id);
-        if resp.changed() {
-            let trimmed = buf.trim();
-            settings.spellcheck.dict_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        let clear_lbl = catalog.get("btn-clear").unwrap_or("Clear");
-        if ui
-            .add_enabled(
-                settings.spellcheck.dict_dir.is_some(),
-                egui::Button::new(clear_lbl),
-            )
-            .clicked()
-        {
-            settings.spellcheck.dict_dir = None;
-        }
-    });
-    ui.label(
-        catalog.get("prefs-spell-note-1").unwrap_or(
-            "Words written in the other style (oa / oe / uy syllables) get a soft amber underline; Edit > Normalize tone marks converts them.",
-        ),
-    );
-    ui.separator();
-    ui.label(
-        catalog.get("prefs-spell-note-2").unwrap_or(
-            "Per script, [Script Info] keys \"Spellcheck Language\" and \"Spellcheck Tone Style\" (traditional / modern / both) override these defaults.",
-        ),
-    );
-    ui.separator();
-    show_spelling_user_dict(ui, settings, catalog);
-}
-
-#[allow(clippy::too_many_lines)]
-fn show_advanced_page(
-    ui: &mut Ui,
-    state: &mut PreferencesDialogState,
-    settings: &mut AppSettings,
-    catalog: &Catalog,
-) {
-    ui.heading(catalog.get("prefs-page-advanced").unwrap_or("Advanced"));
-    egui::ScrollArea::vertical()
-        .id_salt("prefs_advanced_scroll")
-        .max_height(390.0)
-        .show(ui, |ui| {
-            ui.strong(
-                catalog
-                    .get("prefs-adv-auto-heading")
-                    .unwrap_or("Automation 4 (.lua)"),
-            );
-            ui.checkbox(
-                &mut settings.automation.safe_sandbox,
-                catalog
-                    .get("prefs-adv-safe-sandbox")
-                    .unwrap_or("Safe Lua sandbox (block os.execute, raw io, external include)"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-adv-trace-level")
-                        .unwrap_or("Automation log trace level:"),
-                );
-                let trace_levels = [
-                    (0u8, catalog.get("prefs-adv-trace-0").unwrap_or("0 - Fatal")),
-                    (1u8, catalog.get("prefs-adv-trace-1").unwrap_or("1 - Error")),
-                    (
-                        2u8,
-                        catalog.get("prefs-adv-trace-2").unwrap_or("2 - Warning"),
-                    ),
-                    (3u8, catalog.get("prefs-adv-trace-3").unwrap_or("3 - Info")),
-                    (4u8, catalog.get("prefs-adv-trace-4").unwrap_or("4 - Debug")),
-                    (5u8, catalog.get("prefs-adv-trace-5").unwrap_or("5 - Trace")),
-                ];
-                let sel_lbl = trace_levels
-                    .iter()
-                    .find(|(v, _)| *v == settings.automation.trace_level)
-                    .map_or(trace_levels[3].1, |(_, l)| *l);
-                egui::ComboBox::from_id_salt("prefs_adv_trace_level")
-                    .selected_text(sel_lbl)
-                    .show_ui(ui, |ui| {
-                        for (val, text) in trace_levels {
-                            ui.selectable_value(&mut settings.automation.trace_level, val, text);
-                        }
-                    })
-                    .response
-                    .labelled_by(lbl.id);
-            });
-            ui.label(
-                catalog
-                    .get("prefs-adv-autoload-dirs")
-                    .unwrap_or("Extra .lua autoload folders:"),
-            );
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.new_autoload_dir)
-                        .hint_text(
-                            catalog
-                                .get("prefs-adv-autoload-hint")
-                                .unwrap_or("Folder path..."),
-                        )
-                        .desired_width(240.0),
-                );
-                let add_lbl = catalog.get("btn-add").unwrap_or("Add");
-                let trimmed = state.new_autoload_dir.trim();
-                if ui
-                    .add_enabled(!trimmed.is_empty(), egui::Button::new(add_lbl))
-                    .clicked()
-                {
-                    let dir_str = trimmed.to_owned();
-                    if !settings.automation.autoload_dirs.contains(&dir_str) {
-                        settings.automation.autoload_dirs.push(dir_str);
-                    }
-                    state.new_autoload_dir.clear();
-                }
-            });
-            let remove_lbl = catalog
-                .get("prefs-spell-user-dict-remove")
-                .unwrap_or("Remove");
-            let mut remove_dir_idx = None;
-            for (idx, dir) in settings.automation.autoload_dirs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(dir);
-                    if ui.small_button(remove_lbl).clicked() {
-                        remove_dir_idx = Some(idx);
-                    }
-                });
-            }
-            if let Some(idx) = remove_dir_idx {
-                settings.automation.autoload_dirs.remove(idx);
-            }
-
-            ui.separator();
-            ui.strong(
-                catalog
-                    .get("prefs-adv-paths-heading")
-                    .unwrap_or("Storage Directories"),
-            );
-            for (salt, key, fb, field) in [
-                (
-                    "autosave_dir",
-                    "prefs-adv-autosave-dir",
-                    "Autosave folder:",
-                    &mut settings.paths.autosave_dir,
-                ),
-                (
-                    "autobackup_dir",
-                    "prefs-adv-autobackup-dir",
-                    "Autobackup folder:",
-                    &mut settings.paths.autobackup_dir,
-                ),
-                (
-                    "styles_dir",
-                    "prefs-adv-styles-dir",
-                    "Styles catalog folder:",
-                    &mut settings.paths.styles_catalog_dir,
-                ),
-            ] {
-                ui.horizontal(|ui| {
-                    let lbl = ui.label(catalog.get(key).unwrap_or(fb));
-                    ui.add(
-                        egui::TextEdit::singleline(field)
-                            .id_salt(salt)
-                            .desired_width(240.0),
-                    )
-                    .labelled_by(lbl.id);
-                });
-            }
-            if ui
-                .button(
-                    catalog
-                        .get("prefs-adv-reset-paths")
-                        .unwrap_or("Reset Paths"),
-                )
-                .clicked()
-            {
-                settings.paths = PathsPrefs::default();
-            }
-
-            ui.separator();
-            ui.strong(
-                catalog
-                    .get("prefs-adv-engine-heading")
-                    .unwrap_or("Engine, Memory & Diagnostics"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-adv-audio-ram")
-                        .unwrap_or("Audio cache RAM (MiB):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.audio.cache_ram_mb).range(32..=4096))
-                    .labelled_by(lbl.id);
-            });
-            ui.checkbox(
-                &mut settings.advanced.hardware_decode,
-                catalog
-                    .get("prefs-adv-hw-decode")
-                    .unwrap_or("Enable hardware video decoding (D3D11VA / DXVA2)"),
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-adv-worker-threads")
-                        .unwrap_or("Worker threads (0 = Auto):"),
-                );
-                ui.add(egui::DragValue::new(&mut settings.advanced.worker_threads).range(0..=64))
-                    .labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(
-                    catalog
-                        .get("prefs-adv-log-max")
-                        .unwrap_or("Max retained event log entries:"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut settings.advanced.log_max_entries)
-                        .range(500..=100_000),
-                )
-                .labelled_by(lbl.id);
-            });
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+    use settings::{HiddenTagMarker, ThemeMode};
     use theme::ThemeSpec;
     use ui_theme::FontConfig;
 
@@ -4272,19 +3734,24 @@ mod tests {
         assert!(harness.query_by_label("alpha").is_some());
         assert!(harness.query_by_label("beta").is_some());
 
-        // Switch to Interface / Colours and toggle Follow Windows System theme (system_is_dark = Some(false) -> ThemeSpec::Light),
-        // then hit Cancel -> ThemeSpec::Dark must restore.
-        state.borrow_mut().active_page = PrefsPage::InterfaceColours;
+        // Switch to Interface, enable scheduled Eye Comfort (now_minutes = 21:30 inside 20:00..06:00),
+        // then hit Cancel -> Eye Comfort & ThemeSpec::Dark must restore while Spellcheck dict stays intact.
+        {
+            let mut st = state.borrow_mut();
+            st.active_page = PrefsPage::InterfaceColours;
+            st.now_minutes = Some(21 * 60 + 30);
+        }
         harness.run();
         harness
-            .get_by_label("Follow Windows System theme (Light / Dark)")
+            .get_by_label("Schedule Eye Comfort automatically")
             .click();
         harness.run();
-        assert_eq!(settings.borrow().appearance.theme_mode, ThemeMode::System);
-        assert_eq!(theme.borrow().spec(), ThemeSpec::Light);
+        assert!(settings.borrow().appearance.eye_comfort_schedule_enabled);
+        assert!(theme.borrow().spec().is_eye_comfort());
 
         harness.get_by_label("Cancel").click();
         harness.run();
+        assert!(!settings.borrow().appearance.eye_comfort_schedule_enabled);
         assert_eq!(settings.borrow().appearance.theme_mode, ThemeMode::Dark);
         assert_eq!(theme.borrow().spec(), ThemeSpec::Dark);
         assert_eq!(
@@ -4347,11 +3814,11 @@ mod tests {
         harness.run();
         assert_eq!(*last_action.borrow(), PrefsDialogAction::Apply);
 
-        // Edit Video again, then click Reset Page while on Video -> resets Video ONLY, preserving General.
+        // Edit Video again, then click Reset Page while on Video -> resets Video ONLY (default fast_jump_step = 6), preserving General.
         settings.borrow_mut().video.fast_jump_step = 333;
         harness.get_by_label("Reset Page").click();
         harness.run();
-        assert_eq!(settings.borrow().video.fast_jump_step, 10);
+        assert_eq!(settings.borrow().video.fast_jump_step, 6);
         assert_eq!(settings.borrow().general.undo_levels, 999);
 
         // Now Cancel reverts back to the post-Apply snapshot (fast_jump_step = 77, undo_levels = 999).
@@ -4406,20 +3873,24 @@ mod tests {
             });
         harness.run();
 
-        // Top-menu duplicates removed from Interface & Spelling & Video & General.
+        // Top-menu & column duplicates removed from Interface (no Eye Comfort strength / Aqua Splash / Layer checkbox).
         assert!(harness.query_by_label("Eye Comfort strength").is_none());
         assert!(harness.query_by_label("Aqua Splash").is_none());
-        assert!(harness.query_by_label("Layer").is_some());
+        assert!(harness.query_by_label("Layer").is_none());
         harness
             .get_by_label("Schedule Eye Comfort automatically")
             .click();
         harness.run();
         assert!(theme.borrow().spec().is_eye_comfort());
 
-        // Toggle Layer column off via Preferences -> Interface.
-        harness.get_by_label("Layer").click();
+        // Toggle syntax highlighting on Interface -> updates interface setting live.
+        let prev_syntax = settings.borrow().interface.enable_syntax_highlighting;
+        harness.get_by_label("Enable syntax highlighting").click();
         harness.run();
-        assert!(!settings.borrow().interface.show_col_layer);
+        assert_ne!(
+            settings.borrow().interface.enable_syntax_highlighting,
+            prev_syntax
+        );
     }
 
     #[test]
@@ -4467,20 +3938,29 @@ mod tests {
         ctx_fast.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
         let mut fast_dlg = PreferencesDialogState::default();
         let mut fast_cfg = AppSettings::default();
+        let mut fast_cmds = CommandRegistry::new_default();
 
         let ctx_a11y = egui::Context::default();
         ctx_a11y.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
         let mut a11y_dlg = PreferencesDialogState::default();
         let mut a11y_cfg = AppSettings::default();
+        let mut a11y_cmds = CommandRegistry::new_default();
 
         let mut out_fast = ctx_fast.run_ui(raw.clone(), |ui| {
             fast_dlg.chrome_cache.sync(ui, &cat);
-            show_general_page(ui, &mut fast_dlg, &mut fast_cfg, &cat, false);
+            show_general_page(
+                ui,
+                &mut fast_dlg,
+                &mut fast_cfg,
+                &mut fast_cmds,
+                &cat,
+                false,
+            );
         });
         out_fast.textures_delta.clear();
         let mut out_a11y = ctx_a11y.run_ui(raw, |ui| {
             a11y_dlg.chrome_cache.sync(ui, &cat);
-            show_general_page(ui, &mut a11y_dlg, &mut a11y_cfg, &cat, true);
+            show_general_page(ui, &mut a11y_dlg, &mut a11y_cfg, &mut a11y_cmds, &cat, true);
         });
         out_a11y.textures_delta.clear();
 
@@ -4594,5 +4074,543 @@ mod tests {
 
         step_frame(&mut state, &mut settings, click_at(sidebar_audio_pos));
         assert_eq!(state.active_page, PrefsPage::Audio);
+    }
+
+    #[test]
+    fn w16_all_six_pages_zero_scroll_in_en_and_vi() {
+        let win_w = 880.0_f32;
+        let win_h = 520.0_f32;
+        for locale in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(locale);
+            for page in PrefsPage::ALL {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+                let mut state = PreferencesDialogState {
+                    active_page: page,
+                    ..Default::default()
+                };
+                let mut settings = AppSettings::default();
+                settings.spellcheck.user_dictionary =
+                    vec!["kanji".to_owned(), "op".to_owned(), "ed".to_owned()];
+                settings.automation.autoload_dirs = vec!["C:/scripts/extra".to_owned()];
+                let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+                let mut cmds = CommandRegistry::new_default();
+                let mut used_rect = egui::Rect::NOTHING;
+
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::Vec2::new(win_w, win_h),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let _ = show_preferences_dialog(
+                                ui,
+                                &mut state,
+                                &mut settings,
+                                &mut theme_ctl,
+                                &mut cmds,
+                                &cat,
+                            );
+                            used_rect = ui.min_rect();
+                        },
+                    );
+                    out.textures_delta.clear();
+                }
+
+                assert!(
+                    used_rect.height() <= win_h + 1.0,
+                    "Page {page:?} ({locale:?}) vertical overflowed {win_h}px: used height = {}",
+                    used_rect.height()
+                );
+                assert!(
+                    used_rect.width() <= win_w + 1.0,
+                    "Page {page:?} ({locale:?}) horizontal overflowed {win_w}px: used width = {}",
+                    used_rect.width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w16_help_button_emits_open_help_without_closing_or_clobbering_draft() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let settings = Rc::new(RefCell::new(AppSettings::default()));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(PreferencesDialogState {
+            active_page: PrefsPage::Audio,
+            ..Default::default()
+        }));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let act_ui = Rc::clone(&actions);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(880.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = dlg_ui.borrow_mut();
+                let mut s = s_ui.borrow_mut();
+                let mut t = t_ui.borrow_mut();
+                let mut c = c_ui.borrow_mut();
+                let act = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+                if act != PrefsDialogAction::None {
+                    act_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+
+        settings.borrow_mut().audio.lead_in_ms = 444;
+        harness.get_by_label("Help").click();
+        harness.run();
+        assert_eq!(
+            actions.borrow().last().copied(),
+            Some(PrefsDialogAction::OpenHelp(PrefsPage::Audio))
+        );
+        // Draft must remain modified while Help was emitted, AND session_snapshot must still allow Cancel rollback.
+        assert_eq!(settings.borrow().audio.lead_in_ms, 444);
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(
+            settings.borrow().audio.lead_in_ms,
+            AudioPrefs::default().lead_in_ms
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w16_reset_page_isolation_across_all_six_pages() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut state = PreferencesDialogState::default();
+        let mut settings = AppSettings::default();
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut cmds = CommandRegistry::new_default();
+        let _cat = Catalog::for_locale(Locale::En);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(880.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                // Dirty fields across every page
+                settings.general.undo_levels = 777;
+                settings.general.autoload_linked_files = LinkedFilesMode::Never;
+                settings.general.save_ui_state_in_script = false;
+                settings.autosave.interval_seconds = 120;
+                settings.audio.lead_in_ms = 999;
+                settings.audio.cache_ram_mb = 2048; // belongs to Advanced!
+                settings.timing.default_duration_ms = 4500;
+                settings.video.fast_jump_step = 42;
+                settings.video.frame_cache_max_mb = 1024; // belongs to Advanced!
+                settings.appearance.eye_comfort_schedule_enabled = true;
+                settings.appearance.show_performance_overlay = true; // belongs to Advanced!
+                settings.appearance.theme_mode = ThemeMode::Light; // belongs to View menu!
+                settings.interface.max_chars_per_line = 75;
+                settings.spellcheck.enabled = false;
+                settings.spellcheck.language = "vi".to_owned();
+                settings.advanced.worker_threads = 8;
+
+                // Reset General only
+                reset_active_page_to_defaults(
+                    PrefsPage::General,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert_eq!(
+                    settings.general.undo_levels,
+                    GeneralPrefs::default().undo_levels
+                );
+                assert_eq!(settings.general.autoload_linked_files, LinkedFilesMode::Ask);
+                assert!(settings.general.save_ui_state_in_script);
+                assert_eq!(settings.audio.lead_in_ms, 999);
+                assert_eq!(settings.video.fast_jump_step, 42);
+
+                // Reset Audio only (keeps audio.cache_ram_mb = 2048!)
+                reset_active_page_to_defaults(
+                    PrefsPage::Audio,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert_eq!(settings.audio.lead_in_ms, AudioPrefs::default().lead_in_ms);
+                assert_eq!(
+                    settings.timing.default_duration_ms,
+                    TimingPrefs::default().default_duration_ms
+                );
+                assert_eq!(settings.audio.cache_ram_mb, 2048);
+
+                // Reset Video only (keeps video.frame_cache_max_mb = 1024!)
+                reset_active_page_to_defaults(
+                    PrefsPage::Video,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert_eq!(settings.video.fast_jump_step, 6);
+                assert_eq!(settings.video.frame_cache_max_mb, 1024);
+
+                // Reset Interface only (keeps show_performance_overlay = true & theme_mode = Light!)
+                reset_active_page_to_defaults(
+                    PrefsPage::InterfaceColours,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert!(!settings.appearance.eye_comfort_schedule_enabled);
+                assert_eq!(settings.interface.max_chars_per_line, 40);
+                assert!(settings.appearance.show_performance_overlay);
+                assert_eq!(settings.appearance.theme_mode, ThemeMode::Light);
+
+                // Reset Spelling only (keeps advanced.worker_threads = 8!)
+                reset_active_page_to_defaults(
+                    PrefsPage::Spelling,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert!(settings.spellcheck.enabled);
+                assert_eq!(settings.spellcheck.language, "auto");
+                assert_eq!(settings.advanced.worker_threads, 8);
+
+                // Reset Advanced -> restores caches, perf overlay, worker_threads!
+                reset_active_page_to_defaults(
+                    PrefsPage::Advanced,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+                assert_eq!(
+                    settings.audio.cache_ram_mb,
+                    AudioPrefs::default().cache_ram_mb
+                );
+                assert_eq!(
+                    settings.video.frame_cache_max_mb,
+                    VideoPrefs::default().frame_cache_max_mb
+                );
+                assert!(!settings.appearance.show_performance_overlay);
+                assert_eq!(settings.advanced.worker_threads, 0);
+                assert_eq!(settings.appearance.theme_mode, ThemeMode::Light);
+            },
+        );
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w16_aegisub_conflict_scanner_zero_and_modal_resolutions() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("hlouis_w16_prefs_conflict_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let cat = Catalog::for_locale(Locale::En);
+
+        // 1. 0-conflict Aegisub config.json + non-conflicting hotkey.json imports directly.
+        let clean_cfg = dir.join("clean_config.json");
+        std::fs::write(
+            &clean_cfg,
+            r#"{
+                "Audio": { "Provider": "BestSource", "Lead": { "IN": 350, "OUT": 450 } },
+                "Tool": { "Auto Save": { "Every Seconds": 45 } },
+                "Video": { "Provider": "BestSource", "Default Zoom": 8 },
+                "Subtitle": {
+                    "Edit Box": { "Font Face": "HLouis Sans" },
+                    "Grid": { "Font Face": "HLouis Sans" }
+                }
+            }"#,
+        )
+        .expect("write clean config");
+        let clean_hk = dir.join("hotkey.json");
+        std::fs::write(
+            &clean_hk,
+            r#"{ "Always": { "app/about": [ { "modifiers": ["ctrl", "alt", "shift"], "key": "Q" } ] } }"#,
+        )
+        .expect("write clean hotkey");
+
+        let mut s_clean = AppSettings::default();
+        let mut c_clean = CommandRegistry::new_default();
+        let (pending_opt, status) =
+            conflict::scan_and_prepare_aegisub_import(&clean_cfg, &mut s_clean, &mut c_clean, &cat)
+                .expect("0-conflict scan");
+        assert!(pending_opt.is_none(), "0 conflicts must import directly");
+        assert!(status.contains("350"));
+        assert_eq!(s_clean.audio.lead_in_ms, 350);
+        assert_eq!(s_clean.audio.lead_out_ms, 450);
+
+        // 2. Conflicting config.json + conflicting hotkey.json triggers PendingAegisubImport.
+        let conf_cfg = dir.join("conflict_config.json");
+        std::fs::write(
+            &conf_cfg,
+            r#"{
+                "Audio": { "Lead": { "IN": 375 } },
+                "Video": { "Provider": "FFmpegSource", "Default Zoom": 0 },
+                "Subtitle": { "Grid": { "Font Face": "Tahoma" } }
+            }"#,
+        )
+        .expect("write conflict config");
+        std::fs::write(
+            &clean_hk,
+            r#"{ "Always": { "app/exit": [ { "modifiers": ["ctrl"], "key": "S" } ] } }"#,
+        )
+        .expect("write conflict hotkey");
+
+        let mut s_probe = AppSettings::default();
+        let mut c_probe = CommandRegistry::new_default();
+        let (pending_opt, _) =
+            conflict::scan_and_prepare_aegisub_import(&conf_cfg, &mut s_probe, &mut c_probe, &cat)
+                .expect("conflict scan");
+        let pending = pending_opt.expect("conflicts should produce pending payload");
+        assert!(pending.settings_conflict_count >= 1);
+        assert!(pending.hotkey_conflict_count >= 1);
+        assert_ne!(pending.rows, []);
+
+        // 3a. Keep HLouisSub Defaults preserves HLouis upgrades (HLouis Sans / BestSource / zoom != 0) & skips Ctrl+S overwrite.
+        let mut s_keep = AppSettings::default();
+        s_keep.video.provider = "BestSource".to_owned();
+        let mut c_keep = CommandRegistry::new_default();
+        conflict::apply_pending_aegisub_import(&pending, true, &mut s_keep, &mut c_keep, &cat)
+            .expect("apply keep_hlouis");
+        assert_eq!(s_keep.audio.lead_in_ms, 375);
+        assert_eq!(s_keep.appearance.grid_font_face, "HLouis Sans");
+        assert_eq!(s_keep.video.default_zoom_idx, 8);
+        assert_eq!(s_keep.video.provider, "BestSource");
+        let ctrl_s = commands::KeyChord::from_parts(commands::KeyChord::CTRL, "S").expect("Ctrl+S");
+        assert_eq!(
+            c_keep.lookup(commands::HotkeyContext::Always, ctrl_s),
+            Some("subtitle/save")
+        );
+
+        // 3b. Overwrite All overwrites with Aegisub values & hotkeys.
+        let mut s_over = AppSettings::default();
+        let mut c_over = CommandRegistry::new_default();
+        conflict::apply_pending_aegisub_import(&pending, false, &mut s_over, &mut c_over, &cat)
+            .expect("apply overwrite_all");
+        assert_eq!(s_over.audio.lead_in_ms, 375);
+        assert_eq!(s_over.appearance.grid_font_face, "Tahoma");
+        assert_eq!(s_over.video.provider, "FFmpegSource");
+        assert_eq!(
+            c_over.lookup(commands::HotkeyContext::Always, ctrl_s),
+            Some("app/exit")
+        );
+
+        // 4. UI conflict modal test: clicking Keep HLouisSub resolves and clears pending_aegisub_import.
+        {
+            use egui_kittest::kittest::Queryable;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            let settings = Rc::new(RefCell::new(AppSettings::default()));
+            let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+            let state = Rc::new(RefCell::new(PreferencesDialogState {
+                active_page: PrefsPage::General,
+                aegisub_config_path: conf_cfg,
+                ..Default::default()
+            }));
+            let theme = Rc::new(RefCell::new(ThemeController::new(
+                ThemeSpec::Dark,
+                FontConfig::default(),
+            )));
+            let s_ui = Rc::clone(&settings);
+            let c_ui = Rc::clone(&cmds);
+            let dlg_ui = Rc::clone(&state);
+            let t_ui = Rc::clone(&theme);
+            let cat_ui = Catalog::for_locale(Locale::En);
+            let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(880.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = dlg_ui.borrow_mut();
+                    let mut s = s_ui.borrow_mut();
+                    let mut t = t_ui.borrow_mut();
+                    let mut c = c_ui.borrow_mut();
+                    let _ = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat_ui);
+                });
+            harness.run();
+            harness
+                .get_by_label("Import my Aegisub settings...")
+                .click();
+            harness.run();
+            assert!(
+                state.borrow().pending_aegisub_import.is_some(),
+                "Conflict modal should open on conflicting import"
+            );
+            assert!(
+                harness
+                    .query_by_label("Keep HLouisSub Defaults (Recommended)")
+                    .is_some()
+            );
+            harness
+                .get_by_label("Keep HLouisSub Defaults (Recommended)")
+                .click();
+            harness.run();
+            assert!(state.borrow().pending_aegisub_import.is_none());
+            assert_eq!(settings.borrow().audio.lead_in_ms, 375);
+            assert_eq!(settings.borrow().appearance.grid_font_face, "HLouis Sans");
+            assert_eq!(settings.borrow().video.default_zoom_idx, 8);
+        }
+    }
+
+    #[test]
+    fn w16_spelling_personal_dict_add_dedup_remove_clear_and_browse() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[allow(clippy::unnecessary_wraps)]
+        fn fake_picker(_title: &str) -> Option<PathBuf> {
+            Some(PathBuf::from("C:/dicts/vi_custom"))
+        }
+
+        let settings = Rc::new(RefCell::new(AppSettings::default()));
+        settings.borrow_mut().spellcheck.user_dictionary = vec!["Alpha".to_owned()];
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(PreferencesDialogState {
+            active_page: PrefsPage::Spelling,
+            folder_picker_override: Some(fake_picker),
+            ..Default::default()
+        }));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(880.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = dlg_ui.borrow_mut();
+                let mut s = s_ui.borrow_mut();
+                let mut t = t_ui.borrow_mut();
+                let mut c = c_ui.borrow_mut();
+                let _ = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+            });
+        harness.run();
+
+        // Click Browse... for Custom Hunspell dict folder
+        harness.get_by_label("Browse...").click();
+        harness.run();
+        assert_eq!(
+            settings.borrow().spellcheck.dict_dir.as_deref(),
+            Some("C:/dicts/vi_custom")
+        );
+
+        // Add new word from input box
+        state.borrow_mut().dict_word_input = "newword".to_owned();
+        harness.run();
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(
+            settings.borrow().spellcheck.user_dictionary,
+            vec!["Alpha".to_owned(), "newword".to_owned()]
+        );
+
+        // Try case-insensitive duplicate "alpha" -> should NOT duplicate
+        state.borrow_mut().dict_word_input = "alpha".to_owned();
+        harness.run();
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(settings.borrow().spellcheck.user_dictionary.len(), 2);
+
+        // Clear all
+        state.borrow_mut().dict_word_input.clear();
+        harness.run();
+        harness.get_by_label("Clear All").click();
+        harness.run();
+        assert_eq!(
+            settings.borrow().spellcheck.user_dictionary,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn w16_font_families_and_dimmed_controls() {
+        assert_ne!(ui_theme::installed_system_font_families(), &[] as &[String]);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut state = PreferencesDialogState {
+            active_page: PrefsPage::General,
+            ..Default::default()
+        };
+        let mut settings = AppSettings::default();
+        settings.autosave.enabled = false;
+        let mut cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+
+        // Run a frame with autosave disabled & AccessKit enabled to ensure disabled AccessKit nodes work.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(880.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show_general_page(ui, &mut state, &mut settings, &mut cmds, &cat, true);
+            },
+        );
+        out.textures_delta.clear();
     }
 }

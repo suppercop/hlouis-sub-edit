@@ -842,6 +842,84 @@ impl PropertiesDialog {
     }
 }
 
+/// Pure UI-independent settings for Translation Assistant (`skip_whitespace` synced with
+/// [`settings::InterfacePrefs::skip_whitespace_translation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslationAssistantModel {
+    pub skip_whitespace: bool,
+}
+
+impl Default for TranslationAssistantModel {
+    fn default() -> Self {
+        Self {
+            skip_whitespace: true,
+        }
+    }
+}
+
+/// Returns `true` when `raw` has no non-whitespace text outside ASS `{...}` override blocks
+/// (0 heap allocations).
+#[inline]
+#[must_use]
+pub fn is_whitespace_only_outside_tags(mut raw: &str) -> bool {
+    loop {
+        if let Some(open) = raw.find('{') {
+            if !raw[..open].trim().is_empty() {
+                return false;
+            }
+            let after = &raw[open + 1..];
+            if let Some(close) = after.find('}') {
+                raw = &after[close + 1..];
+            } else {
+                return after.trim().is_empty();
+            }
+        } else {
+            return raw.trim().is_empty();
+        }
+    }
+}
+
+/// Finds the next (`forward == true`) or previous (`forward == false`) item index after
+/// `current` in `0..total`, skipping entries whose outside-tag text is whitespace-only when
+/// `skip_whitespace` is `true` (0 heap allocations).
+#[inline]
+pub fn next_translatable_index<'a, F>(
+    total: usize,
+    current: usize,
+    forward: bool,
+    skip_whitespace: bool,
+    mut text_at: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> Option<&'a str>,
+{
+    if total == 0 {
+        return None;
+    }
+    let cur = current.min(total - 1);
+    if forward {
+        for idx in (cur + 1)..total {
+            let Some(txt) = text_at(idx) else {
+                continue;
+            };
+            if !skip_whitespace || !is_whitespace_only_outside_tags(txt) {
+                return Some(idx);
+            }
+        }
+    } else {
+        for idx in (0..cur).rev() {
+            let Some(txt) = text_at(idx) else {
+                continue;
+            };
+            if !skip_whitespace || !is_whitespace_only_outside_tags(txt) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Aggregate remembered dialog state + settings sync
 // ---------------------------------------------------------------------------
@@ -860,6 +938,7 @@ pub struct DialogsState {
     pub jump_to: JumpToDialog,
     pub properties: PropertiesDialog,
     pub audio_eq: AudioEqDialog,
+    pub translation_assistant: TranslationAssistantModel,
 }
 
 #[inline]
@@ -915,10 +994,11 @@ impl DialogsState {
         self.audio_eq
             .profiles
             .clone_from(&settings.audio_eq_profiles);
+        self.translation_assistant.skip_whitespace = settings.interface.skip_whitespace_translation;
     }
 
-    /// Writes updated TPP flags, adjacent threshold/bias, keyframe-snap thresholds, and
-    /// Audio Equalizer settings back to [`AppSettings`].
+    /// Writes updated TPP flags, adjacent threshold/bias, keyframe-snap thresholds,
+    /// Audio Equalizer settings, and Translation Assistant `skip_whitespace` back to [`AppSettings`].
     pub fn sync_to_settings(&self, settings: &mut AppSettings) {
         settings.timing.enable_lead_in = self.tpp.enable_lead_in;
         settings.timing.enable_lead_out = self.tpp.enable_lead_out;
@@ -939,6 +1019,7 @@ impl DialogsState {
         settings
             .audio_eq_profiles
             .clone_from(&self.audio_eq.profiles);
+        settings.interface.skip_whitespace_translation = self.translation_assistant.skip_whitespace;
     }
 }
 
@@ -1058,5 +1139,44 @@ mod tests {
         let bom = "\u{FEFF}{}";
         let loaded = DialogsState::load_json(bom).expect("bom load");
         assert_eq!(loaded.properties.play_res_x, 1920);
+        assert!(loaded.translation_assistant.skip_whitespace);
+    }
+
+    #[test]
+    fn translation_assistant_skip_whitespace_skips_blank_and_tag_only_segments() {
+        assert!(is_whitespace_only_outside_tags(""));
+        assert!(is_whitespace_only_outside_tags("   \t\n "));
+        assert!(is_whitespace_only_outside_tags(
+            r"{\pos(10,20)}   {\i1}  {\i0}"
+        ));
+        assert!(!is_whitespace_only_outside_tags(r"{\pos(10,20)} Hello "));
+        assert!(!is_whitespace_only_outside_tags("{unclosed text"));
+
+        let items = [r"{\pos(1,2)}First", r"{\i1}   {\i0}", "   ", r"{\b1}Second"];
+        assert_eq!(
+            next_translatable_index(items.len(), 0, true, true, |i| items.get(i).copied()),
+            Some(3)
+        );
+        assert_eq!(
+            next_translatable_index(items.len(), 3, false, true, |i| items.get(i).copied()),
+            Some(0)
+        );
+        assert_eq!(
+            next_translatable_index(items.len(), 0, true, false, |i| items.get(i).copied()),
+            Some(1)
+        );
+        assert_eq!(
+            next_translatable_index(items.len(), 3, false, false, |i| items.get(i).copied()),
+            Some(2)
+        );
+
+        let mut st = DialogsState::default();
+        let mut settings = AppSettings::default();
+        settings.interface.skip_whitespace_translation = false;
+        st.sync_from_settings(&settings);
+        assert!(!st.translation_assistant.skip_whitespace);
+        st.translation_assistant.skip_whitespace = true;
+        st.sync_to_settings(&mut settings);
+        assert!(settings.interface.skip_whitespace_translation);
     }
 }
