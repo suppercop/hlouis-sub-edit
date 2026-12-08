@@ -71,6 +71,7 @@ impl UploadWorker {
                         state.completed = Some((pending, id));
                         state.working = false;
                     }
+                    ready.notify_all();
                     ctx.request_repaint();
                 }
             });
@@ -239,6 +240,31 @@ impl GpuPreview {
         if current {
             self.visible = id;
             state.visible = id;
+        }
+        ready.notify_one();
+        Some((frame, current))
+    }
+
+    pub(crate) fn wait_completed(
+        &mut self,
+        min_request: u64,
+        timeout: Duration,
+    ) -> Option<(ReadyFrame, bool)> {
+        let Some(Upload::Worker(worker)) = &self.upload else {
+            return None;
+        };
+        let (state, ready) = &*worker.shared;
+        let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut guard, _) = ready
+            .wait_timeout_while(guard, timeout, |st| {
+                st.completed.is_none() && (st.working || st.pending.is_some()) && !st.stopped
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let ((generation, frame), id) = guard.completed.take()?;
+        let current = generation == self.generation && frame.request >= min_request && id.is_some();
+        if current {
+            self.visible = id;
+            guard.visible = id;
         }
         ready.notify_one();
         Some((frame, current))

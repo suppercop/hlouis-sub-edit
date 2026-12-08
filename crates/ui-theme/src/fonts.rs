@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// Display name for the bundled `HLouis Sans` font family (option 0 in font pickers).
 pub const DEFAULT_UI_FONT_NAME: &str = "HLouis Sans";
@@ -428,7 +428,7 @@ struct SystemFontCatalog {
 
 type CustomFontCacheMap = HashMap<String, Option<(String, Arc<FontData>)>>;
 
-static SYSTEM_FONT_CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
+static SYSTEM_FONT_CATALOG: RwLock<Option<Arc<SystemFontCatalog>>> = RwLock::new(None);
 static CUSTOM_FONT_CACHE: OnceLock<Mutex<CustomFontCacheMap>> = OnceLock::new();
 
 #[inline]
@@ -717,47 +717,94 @@ fn scan_dir_recursive(dir: &Path, depth: u8, entries: &mut Vec<SystemFontEntry>)
     }
 }
 
-fn system_font_catalog() -> &'static SystemFontCatalog {
-    SYSTEM_FONT_CATALOG.get_or_init(|| {
-        let mut raw_entries = Vec::new();
-        for dir in system_font_dirs() {
-            if dir.is_dir() {
-                scan_dir_recursive(&dir, 3, &mut raw_entries);
+fn build_system_font_catalog_from_dirs(dirs: &[PathBuf]) -> SystemFontCatalog {
+    let mut raw_entries = Vec::new();
+    for dir in dirs {
+        if dir.is_dir() {
+            scan_dir_recursive(dir, 3, &mut raw_entries);
+        }
+    }
+
+    let mut by_lower: HashMap<String, SystemFontEntry> = HashMap::new();
+    for entry in raw_entries {
+        if entry.family.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+            continue;
+        }
+        let key = entry.family.to_ascii_lowercase();
+        match by_lower.get(&key) {
+            Some(existing) if existing.score >= entry.score => {}
+            _ => {
+                by_lower.insert(key, entry);
             }
         }
+    }
 
-        let mut by_lower: HashMap<String, SystemFontEntry> = HashMap::new();
-        for entry in raw_entries {
-            if entry.family.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
-                continue;
-            }
-            let key = entry.family.to_ascii_lowercase();
-            match by_lower.get(&key) {
-                Some(existing) if existing.score >= entry.score => {}
-                _ => {
-                    by_lower.insert(key, entry);
-                }
-            }
-        }
+    let mut sorted: BTreeMap<String, String> = BTreeMap::new();
+    for (lower, entry) in &by_lower {
+        sorted.insert(lower.clone(), entry.family.clone());
+    }
 
-        let mut sorted: BTreeMap<String, String> = BTreeMap::new();
-        for (lower, entry) in &by_lower {
-            sorted.insert(lower.clone(), entry.family.clone());
-        }
+    let mut families = Vec::with_capacity(sorted.len() + 1);
+    families.push(DEFAULT_UI_FONT_NAME.to_owned());
+    families.extend(sorted.into_values());
 
-        let mut families = Vec::with_capacity(sorted.len() + 1);
-        families.push(DEFAULT_UI_FONT_NAME.to_owned());
-        families.extend(sorted.into_values());
-
-        SystemFontCatalog { families, by_lower }
-    })
+    SystemFontCatalog { families, by_lower }
 }
 
-/// Returns a cached sorted list of installed system TTF/OTF/TTC font family names, always starting
+fn system_font_catalog_arc() -> Arc<SystemFontCatalog> {
+    if let Some(existing) = SYSTEM_FONT_CATALOG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        return Arc::clone(existing);
+    }
+    let built = Arc::new(build_system_font_catalog_from_dirs(&system_font_dirs()));
+    let mut guard = SYSTEM_FONT_CATALOG
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    *guard = Some(Arc::clone(&built));
+    built
+}
+
+/// Rescans installed system font directories on disk, drops cached custom font byte buffers for
+/// uninstalled fonts, and returns the live sorted list starting with [`DEFAULT_UI_FONT_NAME`].
+pub fn refresh_installed_system_font_families() -> Vec<String> {
+    if let Some(cache) = CUSTOM_FONT_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
+    let built = Arc::new(build_system_font_catalog_from_dirs(&system_font_dirs()));
+    let mut guard = SYSTEM_FONT_CATALOG
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(Arc::clone(&built));
+    built.families.clone()
+}
+
+/// Returns a sorted list of installed system TTF/OTF/TTC font family names, always starting
 /// with [`DEFAULT_UI_FONT_NAME`] (`"HLouis Sans"`) at index `0`.
 #[must_use]
-pub fn installed_system_font_families() -> &'static [String] {
-    &system_font_catalog().families
+pub fn installed_system_font_families() -> Vec<String> {
+    system_font_catalog_arc().families.clone()
+}
+
+/// Returns `true` when `face` is the bundled UI font or resolves to an existing font file on disk.
+#[must_use]
+pub fn is_system_font_installed(face: &str) -> bool {
+    if is_bundled_face_name(face) {
+        return true;
+    }
+    let lower = face.trim().to_ascii_lowercase();
+    let catalog = system_font_catalog_arc();
+    catalog
+        .by_lower
+        .get(&lower)
+        .is_some_and(|entry| entry.path.is_file())
 }
 
 fn is_bundled_face_name(face: &str) -> bool {
@@ -787,6 +834,15 @@ fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
         return None;
     }
     let lower = face.trim().to_ascii_lowercase();
+    let catalog = system_font_catalog_arc();
+    let Some(entry) = catalog.by_lower.get(&lower).filter(|e| e.path.is_file()) else {
+        if let Some(cache) = CUSTOM_FONT_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.remove(&lower);
+        }
+        return None;
+    };
     let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(&lower)
@@ -794,19 +850,19 @@ fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
         return cached.clone();
     }
 
-    let loaded = system_font_catalog()
-        .by_lower
-        .get(&lower)
-        .and_then(|entry| {
-            let bytes = std::fs::read(&entry.path).ok()?;
-            let mut data = FontData::from_owned(bytes);
-            data.index = entry.ttc_index;
-            let key = sanitize_custom_font_key(&lower);
-            Some((key, Arc::new(data)))
-        });
+    let loaded = std::fs::read(&entry.path).ok().map(|bytes| {
+        let mut data = FontData::from_owned(bytes);
+        data.index = entry.ttc_index;
+        let key = sanitize_custom_font_key(&lower);
+        (key, Arc::new(data))
+    });
 
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(lower, loaded.clone());
+        if let Some(ref hit) = loaded {
+            guard.insert(lower, Some(hit.clone()));
+        } else {
+            guard.remove(&lower);
+        }
     }
     loaded
 }

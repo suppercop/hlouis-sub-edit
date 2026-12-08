@@ -102,7 +102,7 @@ impl Default for MinPanelSizes {
             video_h: 180.0,
             audio_w: 280.0,
             audio_h: 120.0,
-            edit_h: 110.0,
+            edit_h: 132.0,
             grid_h: 140.0,
             splitter: 4.0,
         }

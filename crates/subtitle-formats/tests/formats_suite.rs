@@ -371,7 +371,7 @@ fn ssa_golden_conversion_and_roundtrip() {
         ssa_text
             .contains("Dialogue: Marked=0,0:00:01.25,0:00:04.50,Default,,0,0,0,,SSA golden line\n")
     );
-    assert!(ssa_text.contains("Style: TopSign,Arial,48,16777215,"));
+    assert!(ssa_text.contains("Style: TopSign,Arial,68,16777215,"));
 
     let reopened = open_subtitle_text(&ssa_text, SubtitleFormat::Ssa, &OpenOptions::default())
         .expect("reopen SSA");

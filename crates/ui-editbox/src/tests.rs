@@ -1802,19 +1802,35 @@ fn w15_row_heights_match_bar_row_height_and_row3_single_line() {
             let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
         });
 
+    let comment_rect = harness.get_by_label("Comment").rect();
     let start_rect = harness.get_by_label("Start").rect();
     let bold_rect = harness.get_by_label("Bold").rect();
     let show_orig_rect = harness.get_by_label("Show Original").rect();
+    let text_rect = harness.get_by_label("Subtitle Text").rect();
+    // Outer top margin >= 5.0 px above Row 1.
+    assert!(
+        comment_rect.top() >= 5.0 - 0.5,
+        "EditBox top padding should be >= 5.0 px (comment={comment_rect:?})"
+    );
     // Row 3 stays strictly on one horizontal line centered with Bold and Show Original.
     assert!(
         (bold_rect.center().y - show_orig_rect.center().y).abs() < 2.0,
         "Row 3 controls must stay on a single line (bold={bold_rect:?}, show_orig={show_orig_rect:?})"
     );
-    // Row 2 -> Row 3 pitch matches 1.0 * bar_row_height (+ 2.0 spacing).
+    // Vertical gaps between Row 1 -> Row 2 -> Row 3 -> Subtitle Text are >= 5.0 px (EDITBOX_ROW_GAP_Y = 6.0),
+    // and Row 2 -> Row 3 pitch matches bar_h + EDITBOX_ROW_GAP_Y (= 30.0).
+    let gap_1_2 = start_rect.top() - comment_rect.bottom();
+    let gap_2_3 = bold_rect.top() - start_rect.bottom();
+    let gap_3_text = text_rect.top() - bold_rect.bottom();
+    assert!(
+        gap_1_2 >= 5.0 && gap_2_3 >= 5.0 && gap_3_text >= 5.0,
+        "EditBox vertical gaps must be >= 5.0 px (g12={gap_1_2}, g23={gap_2_3}, g3t={gap_3_text})"
+    );
     assert!(
         bold_rect.top() > start_rect.top()
-            && (bold_rect.center().y - start_rect.center().y - 26.0).abs() < 4.0,
-        "Row 2..3 pitch should track 24px bar_row_height (start={start_rect:?}, bold={bold_rect:?})"
+            && (bold_rect.center().y - start_rect.center().y - (24.0 + EDITBOX_ROW_GAP_Y)).abs()
+                < 4.0,
+        "Row 2..3 pitch should track bar_row_height + EDITBOX_ROW_GAP_Y (start={start_rect:?}, bold={bold_rect:?})"
     );
 }
 

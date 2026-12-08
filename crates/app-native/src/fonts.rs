@@ -87,8 +87,13 @@ impl FontProvider for NativeFontProvider {
     }
 
     fn available_fonts(&self) -> Vec<String> {
-        self.with_provider(DWriteFontProvider::family_names)
+        self.with_provider(DWriteFontProvider::list_live_installed_families)
             .unwrap_or_default()
+    }
+
+    fn refresh_fonts(&self) {
+        *self.inner.borrow_mut() = None;
+        let _ = self.with_provider_using(DWriteFontProvider::new_fresh, |_| {});
     }
 
     fn missing_glyphs(

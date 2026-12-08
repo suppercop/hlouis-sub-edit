@@ -405,17 +405,46 @@ impl DWriteFontProvider {
         Self::with_sources(&FontSources::default())
     }
 
+    /// System + user-installed fonts with `checkForUpdates = true` on the DirectWrite system
+    /// font collection so newly installed or uninstalled fonts take effect immediately.
+    ///
+    /// # Errors
+    /// Fails if DirectWrite cannot create the font collection.
+    pub fn new_fresh() -> Result<Self, FontsDwriteError> {
+        Self::with_sources_fresh(&FontSources::default())
+    }
+
     /// Fonts from `sources`.
     ///
     /// # Errors
     /// Fails if DirectWrite cannot create the font collection.
     pub fn with_sources(sources: &FontSources) -> Result<Self, FontsDwriteError> {
+        Self::with_sources_inner(sources, false)
+    }
+
+    /// Fonts from `sources` forcing a fresh DirectWrite system font collection check.
+    ///
+    /// # Errors
+    /// Fails if DirectWrite cannot create the font collection.
+    pub fn with_sources_fresh(sources: &FontSources) -> Result<Self, FontsDwriteError> {
+        Self::with_sources_inner(sources, true)
+    }
+
+    fn with_sources_inner(
+        sources: &FontSources,
+        check_for_updates: bool,
+    ) -> Result<Self, FontsDwriteError> {
         let mut custom_paths = Vec::new();
         for dir in &sources.dirs {
             font_files_in(dir, &mut custom_paths);
         }
         let system = if sources.system {
-            Some(Rc::new(ffi::Collection::system()?))
+            let col = if check_for_updates {
+                ffi::Collection::system_fresh()?
+            } else {
+                ffi::Collection::system()?
+            };
+            Some(Rc::new(col))
         } else {
             None
         };
@@ -473,11 +502,44 @@ impl DWriteFontProvider {
         if let Ok(Some(c)) = self.user() {
             names.extend(c.family_names());
         }
-        let mut keyed: Vec<(String, String)> =
-            names.into_iter().map(|s| (s.to_lowercase(), s)).collect();
-        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        keyed.dedup_by(|a, b| a.0 == b.0);
-        keyed.into_iter().map(|(_, s)| s).collect()
+        dedup_sort_family_names(names)
+    }
+
+    /// Live disk-verified list of currently installed font family names (custom dirs + system +
+    /// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`), excluding `@`-prefixed vertical aliases and
+    /// any family whose backing files no longer exist on disk.
+    #[must_use]
+    pub fn list_live_installed_families(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.custom_paths.is_empty() {
+            let live_custom: Vec<&Path> = self
+                .custom_paths
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|p| p.is_file())
+                .collect();
+            if !live_custom.is_empty()
+                && let Ok((col, _)) = ffi::Collection::from_files(&live_custom)
+            {
+                names.extend(col.installed_family_names_on_disk());
+            }
+        }
+        if let Some(c) = self.system.as_ref() {
+            names.extend(c.installed_family_names_on_disk());
+        }
+        if self.user_fonts
+            && let Some(dir) = self.user_fonts_dir_override.clone().or_else(user_fonts_dir)
+        {
+            let mut live_user = Vec::new();
+            font_files_in(&dir, &mut live_user);
+            if !live_user.is_empty() {
+                let refs: Vec<&Path> = live_user.iter().map(PathBuf::as_path).collect();
+                if let Ok((col, _)) = ffi::Collection::from_files(&refs) {
+                    names.extend(col.installed_family_names_on_disk());
+                }
+            }
+        }
+        dedup_sort_family_names(names)
     }
 
     /// The face `spec` resolves to, or `None` if no font has that family name.
@@ -515,31 +577,26 @@ impl DWriteFontProvider {
         };
         let mut found = None;
         if let Some(c) = self.custom()? {
-            found = find_in(&c, family, spec.weight, slant)?;
+            found = resolve_live_in_collection(&c, family, spec.weight, slant)?;
         }
         if found.is_none()
             && let Some(c) = self.system.as_ref()
         {
-            found = find_in(c, family, spec.weight, slant)?;
+            found = resolve_live_in_collection(c, family, spec.weight, slant)?;
         }
         if found.is_none()
             && let Some(c) = self.user()?
         {
-            found = find_in(&c, family, spec.weight, slant)?;
+            found = resolve_live_in_collection(&c, family, spec.weight, slant)?;
         }
-        let Some(font) = found else {
+        let Some((font, file, face)) = found else {
             return Ok(None);
         };
         let attrs = font.attrs();
-        let (file, coverage) = if let Ok((file, face)) = font.file_key_and_face() {
-            let key = file
-                .as_ref()
-                .map(|(path, idx)| make_coverage_key(path, *idx));
-            let coverage = coverage_for(&face, key.as_ref());
-            (file, coverage)
-        } else {
-            (None, None)
-        };
+        let key = file
+            .as_ref()
+            .map(|(path, idx)| make_coverage_key(path, *idx));
+        let coverage = coverage_for(&face, key.as_ref());
         Ok(Some(Resolved {
             font,
             attrs,
@@ -547,6 +604,65 @@ impl DWriteFontProvider {
             coverage,
         }))
     }
+}
+
+type ResolvedLiveFace = (
+    ffi::Font,
+    Option<(String, u32)>,
+    windows::Win32::Graphics::DirectWrite::IDWriteFontFace,
+);
+
+fn resolve_live_in_collection(
+    collection: &ffi::Collection,
+    family: &str,
+    weight: u16,
+    slant: Slant,
+) -> Result<Option<ResolvedLiveFace>, FontsDwriteError> {
+    let Some(font) = find_in(collection, family, weight, slant)? else {
+        return Ok(None);
+    };
+    let Ok((file, face)) = font.file_key_and_face() else {
+        return Ok(None);
+    };
+    if let Some((ref path, _)) = file
+        && !Path::new(path).is_file()
+    {
+        return Ok(None);
+    }
+    Ok(Some((font, file, face)))
+}
+
+fn dedup_sort_family_names(names: Vec<String>) -> Vec<String> {
+    let mut keyed: Vec<(String, String)> = names
+        .into_iter()
+        .filter(|s| !s.starts_with('@') && !s.trim().is_empty())
+        .map(|s| (s.to_lowercase(), s))
+        .collect();
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    keyed.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Pure helper filtering `(family_name, candidate_paths)` through `exists`, keeping only families
+/// with at least one existing non-`@` file, deduplicated and sorted case-insensitively.
+pub fn filter_existing_font_families<'a, I, P>(
+    entries: I,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, P)>,
+    P: IntoIterator<Item = &'a Path>,
+{
+    let mut names = Vec::new();
+    for (family, paths) in entries {
+        if family.starts_with('@') || family.trim().is_empty() {
+            continue;
+        }
+        if paths.into_iter().any(&mut exists) {
+            names.push(family.to_owned());
+        }
+    }
+    dedup_sort_family_names(names)
 }
 
 /// Looks `family` up as a WWS family, then by GDI family / full / PostScript name, and picks
@@ -718,6 +834,57 @@ mod tests {
             provider.user_paths.get().is_some(),
             "fallback lookup must lazily initialize user_paths"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_or_missing_font_file_is_immediately_excluded_from_live_families() {
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-dwrite-disk-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let present = dir.join("present.ttf");
+        let deleted = dir.join("deleted.ttf");
+        std::fs::write(&present, b"fake").expect("write present");
+        std::fs::write(&deleted, b"fake").expect("write deleted");
+
+        let entries: [(&str, [&Path; 1]); 4] = [
+            ("@Arial", [present.as_path()]),
+            ("PresentFont", [present.as_path()]),
+            ("DeletedFont", [deleted.as_path()]),
+            ("presentfont", [present.as_path()]),
+        ];
+        let before = filter_existing_font_families(entries, Path::is_file);
+        assert_eq!(
+            before,
+            vec!["DeletedFont".to_owned(), "PresentFont".to_owned()]
+        );
+
+        std::fs::remove_file(&deleted).expect("delete font file");
+        let after = filter_existing_font_families(entries, Path::is_file);
+        assert_eq!(after, vec!["PresentFont".to_owned()]);
+
+        // Also test live DWrite Collection verification when a real Windows TTF is available.
+        let win_arial = Path::new(r"C:\Windows\Fonts\arial.ttf");
+        if win_arial.is_file() {
+            let copied = dir.join("arial_copy.ttf");
+            std::fs::copy(win_arial, &copied).expect("copy arial.ttf");
+            let (col, count) = ffi::Collection::from_files(&[copied.as_path()]).expect("col");
+            assert_eq!(count, 1);
+            let live_before = col.installed_family_names_on_disk();
+            assert!(
+                live_before.iter().any(|f| f.eq_ignore_ascii_case("Arial")),
+                "expected Arial while file exists, got {live_before:?}"
+            );
+            std::fs::remove_file(&copied).expect("remove copied font");
+            let live_after = col.installed_family_names_on_disk();
+            assert!(
+                live_after.is_empty(),
+                "deleted font file must be excluded immediately, got {live_after:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

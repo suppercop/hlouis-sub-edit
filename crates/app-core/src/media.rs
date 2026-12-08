@@ -118,6 +118,14 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Captures an exact native source-resolution (`width × height`) RGBA8 snapshot of `frame`.
+    /// When `raw == true`, returns the raw decoded video frame without subtitles.
+    /// When `raw == false`, returns the decoded video frame with native full-resolution subtitles
+    /// composited when handled by the provider, or `None` to fall back to `raw_frame_rgba` /
+    /// `frame_rgba` + host `SubtitleRenderer`.
+    fn capture_snapshot_rgba(&mut self, _frame: u32, _raw: bool) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
     /// Returns raw (uncomposited) RGBA8 pixels (`width * height * 4`) for `frame` when available.
     fn raw_frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
         None
@@ -641,6 +649,8 @@ pub trait FontProvider {
         None
     }
     fn available_fonts(&self) -> Vec<String>;
+    /// Clears any cached font enumeration and forces a fresh live check against installed fonts.
+    fn refresh_fonts(&self) {}
     /// Returns any characters from `glyphs` not covered by the face matching `(family, weight, italic)`.
     fn missing_glyphs(
         &self,

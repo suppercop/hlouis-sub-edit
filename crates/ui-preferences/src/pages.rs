@@ -2320,7 +2320,7 @@ pub(crate) fn show_interface_page(
                     .id_salt("prefs_eb_font_scroll")
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        for fam in families {
+                        for fam in &families {
                             let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
                                 bundled_lbl
                             } else {
@@ -2556,7 +2556,7 @@ pub(crate) fn show_interface_page(
                         .id_salt("prefs_grid_font_scroll")
                         .max_height(240.0)
                         .show(ui, |ui| {
-                            for fam in families {
+                            for fam in &families {
                                 let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
                                     bundled_lbl
                                 } else {

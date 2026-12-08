@@ -159,6 +159,11 @@ impl FontAvailability for FontProviderBridge<'_> {
         self.0
             .missing_glyphs(&spec.family, spec.weight, spec.italic, glyphs)
     }
+
+    fn refresh_available_fonts(&self) -> Option<Vec<String>> {
+        self.0.refresh_fonts();
+        Some(self.0.available_fonts())
+    }
 }
 
 /// Adapter exposing `app_core::media::FontProvider` as [`fonts::collector::FontFileProvider`].

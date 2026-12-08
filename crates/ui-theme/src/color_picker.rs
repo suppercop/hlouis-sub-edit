@@ -195,7 +195,7 @@ fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
 /// DPI-independent pointer mapping across 100% / 125% / 150% / 200% and DPI transitions.
 #[allow(clippy::too_many_lines)]
 pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 3]) -> Response {
-    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, None)
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, None, None)
 }
 
 /// Localized variant of [`exact_color_edit_button_srgb`] pulling labels and AccessKit metadata
@@ -207,7 +207,20 @@ pub fn exact_color_edit_button_srgb_localized(
     srgb: &mut [u8; 3],
     catalog: &Catalog,
 ) -> Response {
-    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, Some(catalog))
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, Some(catalog), None)
+}
+
+/// Sized localized variant of [`exact_color_edit_button_srgb_localized`] rendering a custom
+/// swatch size (e.g., wide rectangular swatches in Style Editor).
+#[allow(clippy::too_many_lines)]
+pub fn exact_color_edit_button_srgb_sized_localized(
+    ui: &mut Ui,
+    id_salt: &str,
+    srgb: &mut [u8; 3],
+    size: Vec2,
+    catalog: &Catalog,
+) -> Response {
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, Some(catalog), Some(size))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -216,6 +229,7 @@ fn exact_color_edit_button_srgb_inner(
     id_salt: &str,
     srgb: &mut [u8; 3],
     catalog: Option<&Catalog>,
+    size_override: Option<Vec2>,
 ) -> Response {
     let color_lbl = catalog
         .and_then(|c| c.get("color-picker-color"))
@@ -245,7 +259,7 @@ fn exact_color_edit_button_srgb_inner(
     let popup_id = ui.make_persistent_id(("hlouis_exact_color_picker", id_salt));
     let open = Popup::is_id_open(ui.ctx(), popup_id);
 
-    let size = ui.spacing().interact_size;
+    let size = size_override.unwrap_or_else(|| ui.spacing().interact_size);
     let (rect, mut button_response) = ui.allocate_exact_size(size, Sense::click());
     button_response.widget_info(|| {
         let mut info = WidgetInfo::labeled(

@@ -56,24 +56,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
     }
     app.last_open_dialog = open;
     match open {
-        Some(ActiveDialog::KaraokeTemplater) => {
-            let mut template_count = 0usize;
-            let mut code_count = 0usize;
-            for ev in app.shell.doc.script().events() {
-                if ev.kind() != EventKind::Comment {
-                    continue;
-                }
-                let eff = ev.effect().trim();
-                let first = eff.split_ascii_whitespace().next().unwrap_or("");
-                if first.eq_ignore_ascii_case("template") || first.eq_ignore_ascii_case("mixin") {
-                    template_count += 1;
-                } else if first.eq_ignore_ascii_case("code") {
-                    code_count += 1;
-                }
-            }
-            app.shell.dialogs.kara_template_count = template_count;
-            app.shell.dialogs.kara_code_count = code_count;
-        }
+        Some(ActiveDialog::KaraokeTemplater) => sync_karaoke_counts_on_open(app),
         Some(ActiveDialog::JumpTo) => {
             app.shell.dialogs.models.jump_to.total_frames = app.video.frame_count();
         }
@@ -97,31 +80,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         Some(ActiveDialog::Find | ActiveDialog::FindReplace) => {
             app.shell.dialogs.find_status_msg = None;
         }
-        Some(ActiveDialog::TransformFramerate) => {
-            let tc = app.active_video_timecodes();
-            let vfps = if app.shell.playback.is_some() {
-                if let Some((num, den)) = tc.cfr_rational() {
-                    Some((num as f64) / (den.max(1) as f64))
-                } else {
-                    let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
-                        - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
-                    .max(1) as f64;
-                    Some(1_000.0 / d)
-                }
-            } else {
-                None
-            };
-            let has_vfr = app.shell.playback.is_some() && tc.cfr_rational().is_none();
-            let tf = &mut app.shell.dialogs.transform_fps;
-            tf.video_fps = vfps;
-            tf.has_video_vfr = has_vfr;
-            if let Some(fps) = vfps
-                && fps.is_finite()
-                && fps > 0.0
-            {
-                tf.input_fps = fps;
-            }
-        }
+        Some(ActiveDialog::TransformFramerate) => sync_transform_fps_on_open(app),
         Some(ActiveDialog::FrameCheck) => {
             app.shell.dialogs.frame_check.video_loaded = app.shell.playback.is_some();
         }
@@ -139,7 +98,67 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             crate::automation_bridge::ensure_loaded(app);
             crate::automation_bridge::sync_ui_state(app);
         }
+        Some(ActiveDialog::StyleEditor) => {
+            app.fonts.refresh_fonts();
+            app.shell.available_fonts = app.fonts.available_fonts();
+            app.shell.clear_style_editor_font_refresh();
+        }
+        Some(ActiveDialog::StyleManager | ActiveDialog::FontsCheck) => {
+            app.fonts.refresh_fonts();
+            app.shell.available_fonts = app.fonts.available_fonts();
+        }
+        Some(ActiveDialog::Preferences) => {
+            app.fonts.refresh_fonts();
+            app.shell.available_fonts = app.fonts.available_fonts();
+            ui_theme::refresh_installed_system_font_families();
+            app.shell.request_custom_font_sync();
+        }
         _ => {}
+    }
+}
+
+fn sync_karaoke_counts_on_open(app: &mut EditorApp) {
+    let mut template_count = 0usize;
+    let mut code_count = 0usize;
+    for ev in app.shell.doc.script().events() {
+        if ev.kind() != EventKind::Comment {
+            continue;
+        }
+        let eff = ev.effect().trim();
+        let first = eff.split_ascii_whitespace().next().unwrap_or("");
+        if first.eq_ignore_ascii_case("template") || first.eq_ignore_ascii_case("mixin") {
+            template_count += 1;
+        } else if first.eq_ignore_ascii_case("code") {
+            code_count += 1;
+        }
+    }
+    app.shell.dialogs.kara_template_count = template_count;
+    app.shell.dialogs.kara_code_count = code_count;
+}
+
+fn sync_transform_fps_on_open(app: &mut EditorApp) {
+    let tc = app.active_video_timecodes();
+    let vfps = if app.shell.playback.is_some() {
+        if let Some((num, den)) = tc.cfr_rational() {
+            Some((num as f64) / (den.max(1) as f64))
+        } else {
+            let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+                - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+            .max(1) as f64;
+            Some(1_000.0 / d)
+        }
+    } else {
+        None
+    };
+    let has_vfr = app.shell.playback.is_some() && tc.cfr_rational().is_none();
+    let tf = &mut app.shell.dialogs.transform_fps;
+    tf.video_fps = vfps;
+    tf.has_video_vfr = has_vfr;
+    if let Some(fps) = vfps
+        && fps.is_finite()
+        && fps > 0.0
+    {
+        tf.input_fps = fps;
     }
 }
 

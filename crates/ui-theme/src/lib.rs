@@ -16,8 +16,9 @@ pub mod menu_icons;
 pub mod modal;
 
 pub use color_picker::{
-    exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized, hsv_to_srgb,
-    hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+    exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized,
+    exact_color_edit_button_srgb_sized_localized, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv,
+    sv_pointer_to_srgb,
 };
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
@@ -31,7 +32,8 @@ pub use fonts::{
     build_fast_font_definitions, build_fast_font_definitions_for_polarity, build_font_definitions,
     build_font_definitions_for_polarity, bundled_ui_font_key, default_cjk_vi_fallback_candidates,
     default_windows_mono_font_candidates, default_windows_ui_font_candidates,
-    install_font_definitions, installed_system_font_families, register_custom_font_families,
+    install_font_definitions, installed_system_font_families, is_system_font_installed,
+    refresh_installed_system_font_families, register_custom_font_families,
     spawn_background_font_loader, spawn_background_font_loader_for_polarity,
     sync_ctx_font_polarity,
 };
@@ -790,6 +792,15 @@ mod tests {
                 );
             });
         }
+
+        // Refreshing live catalog preserves DEFAULT_UI_FONT_NAME at index 0 and reports missing fonts false.
+        let refreshed = refresh_installed_system_font_families();
+        assert_eq!(
+            refreshed.first().map(String::as_str),
+            Some(DEFAULT_UI_FONT_NAME)
+        );
+        assert!(is_system_font_installed(DEFAULT_UI_FONT_NAME));
+        assert!(!is_system_font_installed("NonExistentFaceW16"));
     }
 
     #[test]

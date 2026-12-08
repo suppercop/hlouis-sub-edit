@@ -313,7 +313,7 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
     script.sections.push(Section::ScriptInfo(script_info));
 
     if parsed_styles.is_empty() {
-        parsed_styles.push(AssStyle::default());
+        parsed_styles.push(AssStyle::parser_fallback());
     }
     let styles_sec = script.ensure_styles_section_mut();
     for (idx, st) in parsed_styles.into_iter().enumerate() {
@@ -348,7 +348,7 @@ fn parse_ssa_style(
     line_no: usize,
     warnings: &mut Vec<String>,
 ) -> AssStyle {
-    let mut style = AssStyle::default();
+    let mut style = AssStyle::parser_fallback();
     let cols: &[&str] = if format.is_empty() {
         &[
             "name",

@@ -22,6 +22,11 @@ pub trait FontAvailability {
     fn missing_glyphs(&self, _spec: &FontSpec, _glyphs: &BTreeSet<char>) -> Vec<char> {
         Vec::new()
     }
+
+    /// Forces a fresh live disk scan of installed font families when supported by the provider.
+    fn refresh_available_fonts(&self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 struct FamilyOnlyAdapter<'a>(&'a dyn FontAvailability);

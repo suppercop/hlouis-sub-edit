@@ -258,6 +258,7 @@ pub struct AppShell {
     async_startup_fonts: bool,
     pending_font_defs: Option<std::sync::mpsc::Receiver<egui::FontDefinitions>>,
     needs_custom_font_sync: bool,
+    needs_style_editor_font_refresh: bool,
     last_theme_rev: u64,
     cached_palette: Arc<Palette>,
     cached_is_light: bool,
@@ -515,6 +516,7 @@ impl AppShell {
             async_startup_fonts: false,
             pending_font_defs: None,
             needs_custom_font_sync: false,
+            needs_style_editor_font_refresh: false,
             last_theme_rev: 0,
             cached_palette: p.cached_palette,
             cached_is_light: p.cached_is_light,
@@ -883,6 +885,16 @@ impl AppShell {
         self.prefs_dialog
             .cancel_session(&mut self.settings, &mut self.commands);
         self.sync_runtime_from_prefs();
+    }
+
+    /// Requests a custom Grid/`EditBox` font family re-registration on the next frame.
+    pub fn request_custom_font_sync(&mut self) {
+        self.needs_custom_font_sync = true;
+    }
+
+    /// Clears the pending Style Editor font-list refresh flag once `app-core` has already refreshed.
+    pub fn clear_style_editor_font_refresh(&mut self) {
+        self.needs_style_editor_font_refresh = false;
     }
 
     /// Enables non-blocking background system/CJK font loading on Frame 1 (for interactive GUI
@@ -2143,6 +2155,7 @@ impl AppShell {
                     active_style.as_deref(),
                     false,
                 );
+                self.needs_style_editor_font_refresh = true;
                 self.dialogs.open = Some(ActiveDialog::StyleEditor);
             }
             "subtitle/properties" => self.open_properties_dialog(),
@@ -2386,6 +2399,8 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::JumpTo);
             }
             "app/options" => {
+                ui_theme::refresh_installed_system_font_families();
+                self.needs_custom_font_sync = true;
                 self.prefs_dialog.active_page = PrefsPage::General;
                 self.prefs_dialog.system_is_dark = Some(self.system_is_dark);
                 self.prefs_dialog.now_minutes = Some(self.effective_now_minutes());
@@ -3586,7 +3601,7 @@ impl AppShell {
                             .active_line()
                             .and_then(|r| self.grid.model.next_visible_row(r));
                     }
-                    self.editbox.bar_row_height = self.grid.row_height;
+                    self.editbox.bar_row_height = self.grid.row_height.max(24.0);
                     if edit_second {
                         let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
                         if let Some(ref mut sec) = second_sub
@@ -3789,6 +3804,7 @@ impl AppShell {
                             Some(target_name.as_str()),
                             false,
                         );
+                        self.needs_style_editor_font_refresh = true;
                         self.dialogs.open = Some(ActiveDialog::StyleEditor);
                     }
                 }
@@ -4274,6 +4290,14 @@ impl AppShell {
                                 );
                             }
                             ActiveDialog::StyleEditor => {
+                                if self.needs_style_editor_font_refresh {
+                                    self.needs_style_editor_font_refresh = false;
+                                    if let Some(fresh) = font_provider
+                                        .and_then(FontAvailability::refresh_available_fonts)
+                                    {
+                                        self.available_fonts = fresh;
+                                    }
+                                }
                                 let ed_script = if self.second_sub_ui.style_editor_targets_second
                                     && self.second_sub_ui.open
                                 {
@@ -4592,10 +4616,15 @@ impl AppShell {
                     };
                     self.style_editor
                         .load_from_script(target_script, Some(name.as_str()), true);
+                    self.needs_style_editor_font_refresh = true;
                     self.dialogs.open = Some(ActiveDialog::StyleEditor);
                 }
-                StyleManagerUiAction::OpenStorageStyleEditor { .. }
-                | StyleManagerUiAction::Close => {
+                StyleManagerUiAction::OpenStorageStyleEditor { .. } => {
+                    self.second_sub_ui.style_editor_targets_second = false;
+                    self.needs_style_editor_font_refresh = true;
+                    self.handle_style_manager_action(style_mgr_action);
+                }
+                StyleManagerUiAction::Close => {
                     self.second_sub_ui.style_editor_targets_second = false;
                     self.handle_style_manager_action(style_mgr_action);
                 }
