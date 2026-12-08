@@ -32,7 +32,7 @@ pub use resample::{
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{
     FrameTimeBounds, ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget,
-    shift_times, shift_times_with_frame_bounds,
+    shift_times, shift_times_with_frame_bounds, shift_times_with_timecodes,
 };
 pub use tpp::{
     AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process,

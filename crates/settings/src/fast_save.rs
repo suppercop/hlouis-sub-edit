@@ -58,6 +58,9 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.recent_audios.is_empty()
         && u.layout_presets.is_empty()
         && u.second_sub_per_file.is_empty()
+        && u.recent_video_for_sub_mru.is_empty()
+        && u.recent_line_filter_for_sub_mru.is_empty()
+        && u.second_sub_per_file_mru.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -902,6 +905,21 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             }
             out.push_str("\n    }");
         }
+        push_ui_recent_array(
+            &mut out,
+            "_recent_video_for_sub_mru",
+            &s.ui_state.recent_video_for_sub_mru,
+        );
+        push_ui_recent_array(
+            &mut out,
+            "_recent_line_filter_for_sub_mru",
+            &s.ui_state.recent_line_filter_for_sub_mru,
+        );
+        push_ui_recent_array(
+            &mut out,
+            "_second_sub_per_file_mru",
+            &s.ui_state.second_sub_per_file_mru,
+        );
         out.push_str("\n  }");
     }
 

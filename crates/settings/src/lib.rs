@@ -778,6 +778,27 @@ pub struct UiStatePrefs {
     /// Remembered secondary subtitle state keyed by normalized primary subtitle path (`#157`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub second_sub_per_file: std::collections::BTreeMap<String, SecondSubFilePrefs>,
+    /// Least-to-most recently used order for [`Self::recent_video_for_sub`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_recent_video_for_sub_mru"
+    )]
+    pub recent_video_for_sub_mru: Vec<String>,
+    /// Least-to-most recently used order for [`Self::recent_line_filter_for_sub`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_recent_line_filter_for_sub_mru"
+    )]
+    pub recent_line_filter_for_sub_mru: Vec<String>,
+    /// Least-to-most recently used order for [`Self::second_sub_per_file`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_second_sub_per_file_mru"
+    )]
+    pub second_sub_per_file_mru: Vec<String>,
 }
 
 /// Remembered secondary-subtitle configuration associated with a primary subtitle file (`#157`).
@@ -842,15 +863,21 @@ impl UiStatePrefs {
             sanitize_recent_mru(recent, max_recent_files);
         }
         if cap_recent_maps {
-            while self.recent_video_for_sub.len() > 64 {
-                self.recent_video_for_sub.pop_first();
-            }
-            while self.recent_line_filter_for_sub.len() > 64 {
-                self.recent_line_filter_for_sub.pop_first();
-            }
-            while self.second_sub_per_file.len() > 64 {
-                self.second_sub_per_file.pop_first();
-            }
+            cap_sub_mru_map(
+                &mut self.recent_video_for_sub,
+                &mut self.recent_video_for_sub_mru,
+                64,
+            );
+            cap_sub_mru_map(
+                &mut self.recent_line_filter_for_sub,
+                &mut self.recent_line_filter_for_sub_mru,
+                64,
+            );
+            cap_sub_mru_map(
+                &mut self.second_sub_per_file,
+                &mut self.second_sub_per_file_mru,
+                64,
+            );
         }
         if !self.layout_presets.is_empty() {
             let mut clean = Vec::with_capacity(self.layout_presets.len().min(64));
@@ -956,6 +983,141 @@ impl Default for UiStatePrefs {
             recent_audios: Vec::new(),
             layout_presets: Vec::new(),
             second_sub_per_file: std::collections::BTreeMap::new(),
+            recent_video_for_sub_mru: Vec::new(),
+            recent_line_filter_for_sub_mru: Vec::new(),
+            second_sub_per_file_mru: Vec::new(),
+        }
+    }
+}
+
+impl UiStatePrefs {
+    /// Records `(sub_key, video_path)` in [`Self::recent_video_for_sub`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_video_for_sub(&mut self, sub_key: String, video_path: String) {
+        record_sub_map_entry(
+            &mut self.recent_video_for_sub,
+            &mut self.recent_video_for_sub_mru,
+            sub_key,
+            video_path,
+            64,
+        );
+    }
+
+    /// Records `(sub_key, filter)` in [`Self::recent_line_filter_for_sub`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_line_filter_for_sub(&mut self, sub_key: String, filter: String) {
+        record_sub_map_entry(
+            &mut self.recent_line_filter_for_sub,
+            &mut self.recent_line_filter_for_sub_mru,
+            sub_key,
+            filter,
+            64,
+        );
+    }
+
+    /// Records `(sub_key, entry)` in [`Self::second_sub_per_file`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_second_sub_for_sub(&mut self, sub_key: String, entry: SecondSubFilePrefs) {
+        record_sub_map_entry(
+            &mut self.second_sub_per_file,
+            &mut self.second_sub_per_file_mru,
+            sub_key,
+            entry,
+            64,
+        );
+    }
+
+    /// Marks `sub_key` as most-recently-used across any per-file maps containing it so future
+    /// evictions drop the oldest untouched entry rather than lexicographically smallest keys.
+    pub fn touch_sub_mru(&mut self, sub_key: &str) {
+        touch_sub_map_key(
+            &self.recent_video_for_sub,
+            &mut self.recent_video_for_sub_mru,
+            sub_key,
+        );
+        touch_sub_map_key(
+            &self.recent_line_filter_for_sub,
+            &mut self.recent_line_filter_for_sub_mru,
+            sub_key,
+        );
+        touch_sub_map_key(
+            &self.second_sub_per_file,
+            &mut self.second_sub_per_file_mru,
+            sub_key,
+        );
+    }
+}
+
+fn sync_sub_mru<V>(map: &std::collections::BTreeMap<String, V>, mru: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::with_capacity(map.len());
+    mru.retain(|k| map.contains_key(k) && seen.insert(k.clone()));
+    if seen.len() < map.len() {
+        for k in map.keys() {
+            if !seen.contains(k) {
+                mru.push(k.clone());
+                seen.insert(k.clone());
+            }
+        }
+    }
+}
+
+fn touch_sub_map_key<V>(
+    map: &std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    sub_key: &str,
+) {
+    if !map.contains_key(sub_key) {
+        if !mru.is_empty() {
+            sync_sub_mru(map, mru);
+        }
+        return;
+    }
+    sync_sub_mru(map, mru);
+    if let Some(pos) = mru.iter().position(|existing| existing == sub_key) {
+        mru.remove(pos);
+    }
+    mru.push(sub_key.to_owned());
+}
+
+fn record_sub_map_entry<V>(
+    map: &mut std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    sub_key: String,
+    value: V,
+    max_entries: usize,
+) {
+    let existed = map.contains_key(&sub_key);
+    sync_sub_mru(map, mru);
+    map.insert(sub_key.clone(), value);
+    if existed && let Some(pos) = mru.iter().position(|existing| existing == &sub_key) {
+        mru.remove(pos);
+    }
+    mru.push(sub_key);
+    while map.len() > max_entries {
+        if mru.is_empty() {
+            map.pop_first();
+        } else {
+            let oldest = mru.remove(0);
+            map.remove(&oldest);
+        }
+    }
+}
+
+fn cap_sub_mru_map<V>(
+    map: &mut std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    max_entries: usize,
+) {
+    if mru.is_empty() && map.len() <= max_entries {
+        return;
+    }
+    sync_sub_mru(map, mru);
+    while map.len() > max_entries {
+        if mru.is_empty() {
+            map.pop_first();
+        } else {
+            let oldest = mru.remove(0);
+            map.remove(&oldest);
         }
     }
 }
@@ -2159,6 +2321,9 @@ mod tests {
                     show_column: true,
                 },
             )]),
+            recent_video_for_sub_mru: Vec::new(),
+            recent_line_filter_for_sub_mru: Vec::new(),
+            second_sub_per_file_mru: Vec::new(),
         };
         let nondef_json = s.save_json().expect("save non-default");
         assert_eq!(
@@ -3025,5 +3190,135 @@ mod tests {
         assert_eq!(overwritten.video.default_zoom_idx, 1);
         assert_eq!(overwritten.video.provider, "FFmpegSource");
         assert_eq!(overwritten.audio.provider, "FFmpegSource");
+    }
+
+    #[test]
+    fn per_file_maps_evict_least_recently_used_not_alphabetical() {
+        let mut s = AppSettings::default();
+        let kept_key = r"C:\A\ep01.ass".to_owned();
+
+        // Populate 64 entries starting with `C:\A\ep01.ass` (alphabetically smallest!), then
+        // `C:\B\ep02.ass` through `C:\B\ep64.ass`.
+        s.ui_state
+            .record_video_for_sub(kept_key.clone(), r"C:\A\ep01.mkv".to_owned());
+        s.ui_state
+            .record_line_filter_for_sub(kept_key.clone(), "dialogue".to_owned());
+        s.ui_state.record_second_sub_for_sub(
+            kept_key.clone(),
+            SecondSubFilePrefs {
+                path: Some(r"C:\A\ep01.en.srt".to_owned()),
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        let oldest_untouched = r"C:\B\ep02.ass".to_owned();
+        for idx in 2..=64u32 {
+            let key = format!(r"C:\B\ep{idx:02}.ass");
+            s.ui_state
+                .record_video_for_sub(key.clone(), format!(r"C:\B\ep{idx:02}.mkv"));
+            s.ui_state
+                .record_line_filter_for_sub(key.clone(), "all".to_owned());
+            s.ui_state.record_second_sub_for_sub(
+                key,
+                SecondSubFilePrefs {
+                    show_column: true,
+                    ..SecondSubFilePrefs::default()
+                },
+            );
+        }
+
+        // Touch `C:\A\ep01.ass` so it becomes most-recently-used while `C:\B\ep02.ass` is oldest.
+        s.ui_state.touch_sub_mru(&kept_key);
+
+        // Insert a 65th key (alphabetically after both `kept_key` and `oldest_untouched`), then
+        // validate_and_clamp + save/reload: `kept_key` MUST survive and `oldest_untouched` MUST be
+        // evicted rather than alphabetically first `C:\A\ep01.ass`.
+        let extra_key = r"C:\Z\ep65.ass".to_owned();
+        s.ui_state
+            .record_video_for_sub(extra_key.clone(), r"C:\Z\ep65.mkv".to_owned());
+        s.ui_state
+            .record_line_filter_for_sub(extra_key.clone(), "karaoke".to_owned());
+        s.ui_state.record_second_sub_for_sub(
+            extra_key.clone(),
+            SecondSubFilePrefs {
+                editable: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+
+        s.validate_and_clamp();
+        let saved = s.save_json().expect("save mru settings");
+        let reloaded = AppSettings::load_json(&saved).expect("reload mru settings");
+
+        for map_len in [
+            reloaded.ui_state.recent_video_for_sub.len(),
+            reloaded.ui_state.recent_line_filter_for_sub.len(),
+            reloaded.ui_state.second_sub_per_file.len(),
+        ] {
+            assert_eq!(map_len, 64);
+        }
+        assert!(
+            reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&oldest_untouched)
+        );
+        assert!(
+            reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&extra_key)
+        );
+
+        assert!(
+            reloaded
+                .ui_state
+                .recent_line_filter_for_sub
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .recent_line_filter_for_sub
+                .contains_key(&oldest_untouched)
+        );
+        assert!(
+            reloaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key(&oldest_untouched)
+        );
+    }
+
+    #[test]
+    fn validate_and_clamp_retains_touched_mru_entry_on_direct_map_insert() {
+        let kept_key = r"C:\A\ep01.ass".to_owned();
+        let mut direct = AppSettings::default();
+        direct
+            .ui_state
+            .recent_video_for_sub
+            .insert(kept_key.clone(), r"C:\A\ep01.mkv".to_owned());
+        for idx in 2..=65u32 {
+            let key = format!(r"C:\B\ep{idx:02}.ass");
+            direct
+                .ui_state
+                .recent_video_for_sub
+                .insert(key, format!(r"C:\B\ep{idx:02}.mkv"));
+        }
+        direct.ui_state.touch_sub_mru(&kept_key);
+        direct.validate_and_clamp();
+        assert_eq!(direct.ui_state.recent_video_for_sub.len(), 64);
+        assert!(direct.ui_state.recent_video_for_sub.contains_key(&kept_key));
     }
 }

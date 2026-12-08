@@ -958,6 +958,144 @@ fn split_unc_root(s: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+/// Extracts `(server, share)` from a regular (`\\server\share\...`, `//server/share/...`)
+/// or extended (`\\?\UNC\server\share\...`) UNC path without allocating or hitting I/O.
+#[inline]
+fn extract_unc_root(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    // Match `\\?\UNC\...` or `//?/UNC/...` (case-insensitive for `UNC`).
+    if bytes.len() >= 8
+        && ((bytes[0] == b'\\' && bytes[1] == b'\\' && bytes[3] == b'\\')
+            || (bytes[0] == b'/' && bytes[1] == b'/' && bytes[3] == b'/'))
+        && bytes[2] == b'?'
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && (bytes[7] == b'\\' || bytes[7] == b'/')
+    {
+        let tail = &path[8..];
+        if tail.starts_with(['\\', '/']) {
+            return None;
+        }
+        let (server, share, _) = split_unc_root(tail)?;
+        if server.is_empty() || share.is_empty() || server == "." || server == "?" {
+            return None;
+        }
+        return Some((server, share));
+    }
+
+    // Reject extended local (`\\?\C:\...`) and device (`\\.\...`) namespaces.
+    if path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+        || path.starts_with("//?/")
+        || path.starts_with("//./")
+    {
+        return None;
+    }
+
+    let tail = path
+        .strip_prefix(r"\\")
+        .or_else(|| path.strip_prefix("//"))?;
+    // A 3rd leading slash (e.g. `///tmp/a`) is not a UNC host.
+    if tail.starts_with(['\\', '/']) {
+        return None;
+    }
+    let (server, share, _) = split_unc_root(tail)?;
+    if server.is_empty() || share.is_empty() || server == "." || server == "?" {
+        return None;
+    }
+    Some((server, share))
+}
+
+#[inline]
+fn is_webdav_host_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'@' {
+            continue;
+        }
+        let after = &bytes[idx + 1..];
+        if after.len() >= 3
+            && after[..3].eq_ignore_ascii_case(b"ssl")
+            && (after.len() == 3 || after[3] == b'@')
+        {
+            return true;
+        }
+        let digit_end = after.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digit_end > 0 && (digit_end == after.len() || after[digit_end] == b'@') {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn contains_webdav_indicator(raw: &str) -> bool {
+    let has_drive_prefix = {
+        let b = raw.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    let is_posix_root = raw.starts_with('/') && !raw.starts_with("//");
+    let mut after_scheme = false;
+    for (idx, seg) in raw.split(['\\', '/']).filter(|s| !s.is_empty()).enumerate() {
+        if seg.eq_ignore_ascii_case("DavWWWRoot") {
+            return true;
+        }
+        // Check `@SSL` in any segment (either trailing `@SSL` or `@SSL@...`).
+        if let Some(pos) = seg.as_bytes().iter().position(|&b| b == b'@') {
+            let after = &seg.as_bytes()[pos + 1..];
+            if after.len() >= 3
+                && after[..3].eq_ignore_ascii_case(b"ssl")
+                && (after.len() == 3 || after[3] == b'@')
+            {
+                return true;
+            }
+        }
+        // Check `@<digits>` in a host-like component (leading host, URI authority, or WebDAV host).
+        let is_host_candidate = after_scheme || (!has_drive_prefix && !is_posix_root && idx == 0);
+        if is_host_candidate && is_webdav_host_segment(seg) {
+            return true;
+        }
+        after_scheme = seg.ends_with(':');
+    }
+    false
+}
+
+/// Returns `true` if `path` is a remote UNC path (`\\server\share`, `//server/share`), an
+/// extended/device Windows namespace (`\\?\...`, `\\.\...`), or contains `WebDAV` redirector
+/// indicators (`@SSL`, `@<port>` in a host component, or `DavWWWRoot`, case-insensitive).
+///
+/// Pure string/path classification: performs zero filesystem or network I/O.
+#[must_use]
+pub fn is_remote_or_device_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    contains_webdav_indicator(raw.as_ref())
+}
+
+/// Returns `true` if both `script_path` and `target_path` are UNC paths (regular `\\server\share`
+/// / `//server/share` or extended `\\?\UNC\server\share`) whose non-empty `server` and `share`
+/// match case-insensitively.
+///
+/// Pure string/path classification: performs zero filesystem or network I/O.
+#[must_use]
+pub fn shares_same_unc_root(script_path: &std::path::Path, target_path: &std::path::Path) -> bool {
+    let script_raw = script_path.to_string_lossy();
+    let target_raw = target_path.to_string_lossy();
+    match (
+        extract_unc_root(script_raw.as_ref()),
+        extract_unc_root(target_raw.as_ref()),
+    ) {
+        (Some((s1, h1)), Some((s2, h2))) => {
+            s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2)
+        }
+        _ => false,
+    }
+}
+
 /// Splits an absolute Windows drive (`C:\...`), UNC (`\\server\share\...`), or POSIX (`/...`)
 /// path into `(borrowed_root, normalized_components)`. Returns `None` for relative paths.
 fn split_win_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
@@ -1192,5 +1330,107 @@ Audio URI: ep01.mka
             resolve_project_path("/home/user/subs", "/media/ep01.mkv"),
             "/media/ep01.mkv"
         );
+    }
+
+    #[test]
+    fn remote_and_device_path_classifier_covers_unc_device_webdav_and_local() {
+        use std::path::Path;
+
+        // Remote UNC / forward UNC / extended / device paths -> true.
+        assert!(is_remote_or_device_path(Path::new(r"\\nas\anime\ep01.mkv")));
+        assert!(is_remote_or_device_path(Path::new("//nas/anime/ep01.mkv")));
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\?\UNC\nas\anime\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(r"\\?\C:\subs\ep01.ass")));
+        assert!(is_remote_or_device_path(Path::new(r"\\.\pipe\aegisub")));
+        assert!(is_remote_or_device_path(Path::new(r"\\.\PhysicalDrive0")));
+
+        // WebDAV indicators -> true (case-insensitive).
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\webdav.example.com@SSL\DavWWWRoot\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\webdav.example.com@8080\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"webdav.example.com@ssl\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"webdav.example.com@8443\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"C:\cache\davwwwroot\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            "http://example.com@8080/subs/ep01.mkv"
+        )));
+
+        // Normal local drive, relative, and POSIX paths -> false.
+        assert!(!is_remote_or_device_path(Path::new(r"C:\foo\bar.mkv")));
+        assert!(!is_remote_or_device_path(Path::new(
+            r"D:\Users\alice\ep@60fps.mkv"
+        )));
+        assert!(!is_remote_or_device_path(Path::new(
+            r"D:\Users\dir@2026\bar.mkv"
+        )));
+        assert!(!is_remote_or_device_path(Path::new(r"raws\ep01.mkv")));
+        assert!(!is_remote_or_device_path(Path::new("../video/ep01.mkv")));
+        assert!(!is_remote_or_device_path(Path::new("/tmp/a.mkv")));
+    }
+
+    #[test]
+    fn shares_same_unc_root_matches_regular_and_extended_unc_case_insensitively() {
+        use std::path::Path;
+
+        // Regular & mixed-case & forward UNC & extended `\\?\UNC\` on same server+share.
+        assert!(shares_same_unc_root(
+            Path::new(r"\\NAS\Anime\Subs\ep01.ass"),
+            Path::new(r"\\nas\anime\Raws\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new("//NAS/Anime/Subs/ep01.ass"),
+            Path::new(r"\\nas\ANIME\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new(r"\\?\UNC\Nas\Anime\ep01.ass"),
+            Path::new(r"\\nas\anime\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new(r"\\?\unc\NAS\Anime\a.ass"),
+            Path::new(r"//nas/anime/b.mkv")
+        ));
+
+        // Different share or different server -> false.
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS\Anime\ep01.ass"),
+            Path::new(r"\\NAS\Raws\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS1\Anime\ep01.ass"),
+            Path::new(r"\\NAS2\Anime\ep01.mkv")
+        ));
+
+        // Extended local, device, drive, missing-share UNC, POSIX paths -> false.
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\?\C:\subs\ep01.ass"),
+            Path::new(r"\\?\C:\subs\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\.\pipe\a"),
+            Path::new(r"\\.\pipe\b")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"C:\subs\ep01.ass"),
+            Path::new(r"C:\subs\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS"),
+            Path::new(r"\\NAS\")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new("///local/a"),
+            Path::new("///local/b")
+        ));
     }
 }

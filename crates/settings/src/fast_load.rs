@@ -105,22 +105,6 @@ impl<'a> Scanner<'a> {
         Some(())
     }
 
-    fn skip_string_array(&mut self) -> Option<()> {
-        if !self.eat(b'[') {
-            return None;
-        }
-        if self.eat(b']') {
-            return Some(());
-        }
-        loop {
-            let _ = self.str_slice()?;
-            if self.eat(b',') {
-                continue;
-            }
-            return self.eat(b']').then_some(());
-        }
-    }
-
     #[inline]
     fn bool_val(&mut self) -> Option<bool> {
         self.skip_ws();
@@ -1413,10 +1397,17 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
                 mark_seen_u64(&mut seen, 38)?;
                 s.parse_string_vec(&mut dst.recent_audios)?;
             }
-            "_recent_video_for_sub_mru"
-            | "_recent_line_filter_for_sub_mru"
-            | "_second_sub_per_file_mru" => {
-                s.skip_string_array()?;
+            "_recent_video_for_sub_mru" => {
+                mark_seen_u64(&mut seen, 39)?;
+                s.parse_string_vec(&mut dst.recent_video_for_sub_mru)?;
+            }
+            "_recent_line_filter_for_sub_mru" => {
+                mark_seen_u64(&mut seen, 40)?;
+                s.parse_string_vec(&mut dst.recent_line_filter_for_sub_mru)?;
+            }
+            "_second_sub_per_file_mru" => {
+                mark_seen_u64(&mut seen, 41)?;
+                s.parse_string_vec(&mut dst.second_sub_per_file_mru)?;
             }
             // Delegate unknown fields, `second_sub_per_file`, and `layout_presets` to serde fallback.
             _ => return None,
@@ -1576,6 +1567,9 @@ fn empty_strings_default() -> AppSettings {
             recent_audios: Vec::new(),
             layout_presets: Vec::new(),
             second_sub_per_file: BTreeMap::new(),
+            recent_video_for_sub_mru: Vec::new(),
+            recent_line_filter_for_sub_mru: Vec::new(),
+            second_sub_per_file_mru: Vec::new(),
         },
         unknown: Map::new(),
         playback_speed: 1.0,
@@ -2357,14 +2351,23 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
                 return None;
             }
             s.pos = pos_before_second;
-            for mru_key in [
-                br#""_recent_video_for_sub_mru""#.as_slice(),
-                br#""_recent_line_filter_for_sub_mru""#.as_slice(),
-                br#""_second_sub_per_file_mru""#.as_slice(),
+            for (mru_key, dst_vec) in [
+                (
+                    br#""_recent_video_for_sub_mru""#.as_slice(),
+                    &mut out.ui_state.recent_video_for_sub_mru,
+                ),
+                (
+                    br#""_recent_line_filter_for_sub_mru""#.as_slice(),
+                    &mut out.ui_state.recent_line_filter_for_sub_mru,
+                ),
+                (
+                    br#""_second_sub_per_file_mru""#.as_slice(),
+                    &mut out.ui_state.second_sub_per_file_mru,
+                ),
             ] {
                 let p = s.pos;
                 if s.comma_key_colon(mru_key) {
-                    s.skip_string_array()?;
+                    s.parse_string_vec(dst_vec)?;
                 } else {
                     s.pos = p;
                 }

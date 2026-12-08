@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+keyframes = { path = "../keyframes" }
 regex = "1"
 thiserror.workspace = true
 

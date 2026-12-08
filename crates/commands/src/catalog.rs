@@ -413,6 +413,18 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/edit.cpp",
     ),
     cmd(
+        "edit/line/split/after",
+        "cmd-edit-line-split-after",
+        "cmd-edit-line-split-after-help",
+        "command/edit.cpp",
+    ),
+    cmd(
+        "edit/line/split/before",
+        "cmd-edit-line-split-before",
+        "cmd-edit-line-split-before-help",
+        "command/edit.cpp",
+    ),
+    cmd(
         "edit/line/split/by_karaoke",
         "cmd-edit-line-split-by-karaoke",
         "cmd-edit-line-split-by-karaoke-help",

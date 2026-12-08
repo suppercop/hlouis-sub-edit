@@ -315,6 +315,9 @@ fn encode_key_name(name: &str) -> Option<u16> {
 }
 
 fn canonicalize_aegisub_command(name: &str) -> &str {
+    // Only remap legacy Aegisub names whose catalog ID intentionally differs. Distinct split
+    // variants (`edit/line/split/before`, `edit/line/split/after`, `edit/line/split/video`) map
+    // 1-to-1 to their own registered commands.
     match name {
         "subtitle/save_as" => "subtitle/save/as",
         "tool/style_manager" => "tool/styles_manager",
@@ -2493,5 +2496,45 @@ mod tests {
             ),
             Some("subtitle/insert/after/smart")
         );
+    }
+
+    #[test]
+    fn import_aegisub_split_after_maps_to_after() {
+        let raw = r#"{
+            "Default": {
+                "edit/line/split/before": [{"modifiers": ["Ctrl", "Alt"], "key": "B"}],
+                "edit/line/split/after": [{"modifiers": ["Ctrl", "Alt"], "key": "A"}],
+                "edit/line/split/video": [{"modifiers": ["Ctrl", "Alt"], "key": "V"}]
+            }
+        }"#;
+        let mut reg = CommandRegistry::new_default();
+        let count = reg
+            .import_aegisub_hotkey_json(raw)
+            .expect("import split cmds");
+        assert_eq!(count, 3);
+
+        let k_before = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "B").expect("before");
+        let k_after = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "A").expect("after");
+        let k_video = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "V").expect("video");
+
+        assert_eq!(
+            reg.lookup(HotkeyContext::Default, k_before),
+            Some("edit/line/split/before")
+        );
+        assert_eq!(
+            reg.lookup(HotkeyContext::Default, k_after),
+            Some("edit/line/split/after")
+        );
+        assert_eq!(
+            reg.lookup(HotkeyContext::Default, k_video),
+            Some("edit/line/split/video")
+        );
+
+        let before_meta = reg.get("edit/line/split/before").expect("before meta");
+        let after_meta = reg.get("edit/line/split/after").expect("after meta");
+        assert_eq!(before_meta.ftl_name, "cmd-edit-line-split-before");
+        assert_eq!(after_meta.ftl_name, "cmd-edit-line-split-after");
+        assert!(ftl_get(before_meta.ftl_name, false).is_some());
+        assert!(ftl_get(after_meta.ftl_name, true).is_some());
     }
 }
