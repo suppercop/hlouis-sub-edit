@@ -5,7 +5,7 @@
 //! repeating tile texture and shifting UVs on horizontal scroll requires **0 CPU writes and 0 GPU
 //! texture uploads** during scroll.
 
-use super::{AudioPanelState, align_up_ms, shade_color};
+use super::{AudioPanelState, align_up_ms};
 use audio_view::compute_ruler_ticks;
 use egui::{
     Color32, ColorImage, FontId, Pos2, Rect, Shape, TextureFilter, TextureOptions, TextureWrapMode,
@@ -14,7 +14,15 @@ use egui::{
 use std::fmt::Write as _;
 use std::sync::Arc;
 use theme::Palette;
-use ui_theme::{rgba, snap_px};
+use ui_theme::snap_px;
+
+/// Always-dark acoustic chrome palette for the audio time ruler (Light, Dark, and Eye Comfort).
+const RULER_BG: Color32 = Color32::from_rgb(10, 12, 16);
+const RULER_BORDER: Color32 = Color32::from_rgb(38, 46, 62);
+const RULER_TICK_MINOR: Color32 = Color32::from_rgb(76, 106, 152);
+const RULER_TICK_MEDIUM: Color32 = Color32::from_rgb(108, 154, 224);
+const RULER_TICK_MAJOR: Color32 = Color32::from_rgb(214, 228, 250);
+const RULER_LABEL_COL: Color32 = Color32::from_rgb(214, 228, 250);
 
 /// Baked 1-major-interval repeating ruler tile cache key (independent of `scroll_ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +70,7 @@ fn ensure_ruler_tile_texture(
     ctx: &egui::Context,
     phys_h: usize,
     ppp: f32,
-    palette: &Palette,
+    _palette: &Palette,
     palette_rev: u64,
     spec: audio_view::RulerTickSpec,
 ) {
@@ -94,11 +102,11 @@ fn ensure_ruler_tile_texture(
 
     let tile_h = phys_h.min(max_side).max(1);
 
-    let bg = shade_color(rgba(palette.panel_bg), -8);
-    let border_col = rgba(palette.border);
-    let minor_col = rgba(palette.text_disabled);
-    let medium_col = rgba(palette.text_secondary);
-    let major_col = rgba(palette.text_primary);
+    let bg = RULER_BG;
+    let border_col = RULER_BORDER;
+    let minor_col = RULER_TICK_MINOR;
+    let medium_col = RULER_TICK_MEDIUM;
+    let major_col = RULER_TICK_MAJOR;
 
     let total = tile_w.saturating_mul(tile_h);
     // Unconditionally clear before drawing: `Vec::resize` alone preserves `[0..old_len]` across
@@ -210,12 +218,12 @@ pub(super) fn paint_time_ruler(
             Color32::WHITE,
         );
     } else {
-        rp.rect_filled(ruler_rect, 0.0, shade_color(rgba(palette.panel_bg), -8));
+        rp.rect_filled(ruler_rect, 0.0, RULER_BG);
     }
 
     // Non-overlapping second labels over the repeating tick tile (cached galleys).
     let tick_font = FontId::proportional(9.5);
-    let tick_col = rgba(palette.text_secondary);
+    let tick_col = RULER_LABEL_COL;
     let rkey = RulerLabelKey {
         start_ms,
         end_ms,
@@ -316,7 +324,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = AudioPanelState::new(120_000);
         let pal = theme::palette(theme::ThemeSpec::Dark);
-        let bg = shade_color(rgba(pal.panel_bg), -8);
+        let bg = RULER_BG;
         let phys_h = 16usize;
         let mut distinct_widths = std::collections::HashSet::new();
 
@@ -369,5 +377,22 @@ mod tests {
             state.ruler_pixel_buf[0], sentinel,
             "identical (tile_w, spec) must skip redundant CPU tile rebuild"
         );
+
+        // Light theme must also use dark acoustic chrome for the time ruler.
+        let light_pal = theme::palette(theme::ThemeSpec::Light);
+        let mut light_state = AudioPanelState::new(120_000);
+        let light_spec = compute_ruler_ticks(10.0);
+        ensure_ruler_tile_texture(
+            &mut light_state,
+            &ctx,
+            phys_h,
+            1.0,
+            &light_pal,
+            2,
+            light_spec,
+        );
+        let light_key = light_state.ruler_cache_key.expect("light ruler key");
+        assert_eq!(light_state.ruler_pixel_buf[0], RULER_BG);
+        assert!(light_state.ruler_pixel_buf[..light_key.tile_w].contains(&RULER_BG));
     }
 }

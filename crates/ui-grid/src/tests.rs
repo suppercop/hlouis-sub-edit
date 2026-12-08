@@ -58,11 +58,15 @@ fn virtualised_grid_renders_with_kittest_and_default_hidden_columns() {
     assert!(state.model.columns.actor);
     assert!(state.model.columns.effect);
     assert!(state.model.columns.margin_l);
+    assert!(state.model.columns.margin_r);
+    assert!(state.model.columns.margin_v);
     assert!(state.model.columns.cps);
     assert!(!state.is_column_shown(GridColumn::Actor));
     assert!(!state.is_column_shown(GridColumn::Layer));
-    assert!(!state.is_column_shown(GridColumn::Effect));
-    assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::MarginL));
+    assert!(state.is_column_shown(GridColumn::MarginR));
+    assert!(state.is_column_shown(GridColumn::MarginV));
 
     let pal = theme::palette(ThemeSpec::Light);
     let cat = Catalog::for_locale(Locale::En);
@@ -1447,10 +1451,18 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
         ascii_runs <= 8,
         "overflowing ASCII cells fragmented painter into {ascii_runs} clip runs (expected O(1) <= 8)"
     );
-    let text_col_right = 8.0 + 38.0 + 74.0 + 74.0 + 38.0 + 78.66 + 480.0;
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 1280.0 - 16.0, false, &mut vis);
+    let (_, _, text_x_rel, text_w) = vis[..n]
+        .iter()
+        .copied()
+        .find(|c| c.0 == GridColumn::Text)
+        .expect("Text column visible");
+    let text_col_left = 8.0 + text_x_rel;
+    let text_col_right = text_col_left + text_w;
     let mut checked_ascii_glyphs = 0usize;
     visit_texts(&out_ascii.shapes, &mut |_clip, ts| {
-        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+        if ts.pos.y > 30.0 && ts.pos.x > text_col_left + 1.0 {
             checked_ascii_glyphs += 1;
             assert!(
                 ts.pos.x + ts.galley.size().x <= text_col_right + 1.0,
@@ -1499,7 +1511,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
     );
     let mut checked_non_ascii = 0usize;
     visit_texts(&out_non_ascii.shapes, &mut |clip, ts| {
-        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+        if ts.pos.y > 30.0 && ts.pos.x > text_col_left + 1.0 {
             checked_non_ascii += 1;
             assert!(
                 clip.max.x <= text_col_right + 1.0,
@@ -1724,16 +1736,18 @@ fn typing_and_clearing_actor_or_effect_immediately_auto_hides_columns() {
     let mut state = SubtitleGridState::default();
     state.sync_from_script(&script);
     assert!(!state.is_column_shown(GridColumn::Actor));
-    assert!(!state.is_column_shown(GridColumn::Effect));
     assert!(!state.is_column_shown(GridColumn::Layer));
-    assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::MarginL));
+    assert!(state.is_column_shown(GridColumn::MarginR));
+    assert!(state.is_column_shown(GridColumn::MarginV));
 
-    // Type Actor on row 0 -> Actor appears immediately; Effect stays hidden.
+    // Type Actor on row 0 -> Actor appears immediately; Layer stays auto-hidden.
     let mut ev0 = script.events().next().expect("ev0").clone();
     ev0.set_name("Alice".to_owned());
     state.sync_row(0, &ev0);
     assert!(state.is_column_shown(GridColumn::Actor));
-    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::Layer));
 
     // Add Actor + Effect + Layer + MarginL on row 1 (Actor count 1 -> 2).
     let mut ev1 = script.events().nth(1).expect("ev1").clone();
@@ -1756,16 +1770,74 @@ fn typing_and_clearing_actor_or_effect_immediately_auto_hides_columns() {
     ev1.set_name(String::new());
     state.sync_row(1, &ev1);
     assert!(!state.is_column_shown(GridColumn::Actor));
-    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::Layer));
 
-    // Clear Effect / Layer / MarginL on row 1 (count 1 -> 0): each auto-hides immediately.
+    // Clear Effect / Layer / MarginL on row 1: Layer auto-hides while Effect & MarginL stay shown
+    // by default unless explicitly disabled in ColumnVisibility.
     ev1.set_effect(String::new());
     ev1.set_layer(0);
     ev1.set_margin_l(0);
     state.sync_row(1, &ev1);
-    assert!(!state.is_column_shown(GridColumn::Effect));
     assert!(!state.is_column_shown(GridColumn::Layer));
+    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::MarginL));
+
+    state.model.columns.effect = false;
+    state.model.columns.margin_l = false;
+    assert!(!state.is_column_shown(GridColumn::Effect));
     assert!(!state.is_column_shown(GridColumn::MarginL));
+}
+
+#[test]
+fn grid_header_height_matches_row_height_and_centers_text() {
+    fn collect_galleys(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(ts) => {
+                let rect = Rect::from_min_size(ts.pos, ts.galley.size());
+                out.push((ts.galley.job.text.clone(), rect));
+            }
+            Shape::Vec(v) => {
+                for s in v {
+                    collect_galleys(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let script = sample_script(20);
+    let mut state = SubtitleGridState {
+        row_height: 24.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 320.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    // Header starts at y = 8.0 (CentralPanel default top margin) with height = 1.0 * row_height.
+    let header_top = 8.0_f32;
+    let header_center_y = header_top + state.row_height * 0.5;
+    let mut header_start_rect_y = None;
+    let mut walk_fn = Vec::new();
+    for cs in &out.shapes {
+        collect_galleys(&cs.shape, &mut walk_fn);
+    }
+    for (txt, rect) in &walk_fn {
+        if txt == "Start" && rect.top() < header_top + state.row_height {
+            header_start_rect_y = Some(rect.center().y);
+            break;
+        }
+    }
+    let start_cy = header_start_rect_y.expect("Start column header galley rendered");
+    assert!(
+        (start_cy - header_center_y).abs() < 1.5,
+        "header text center {start_cy} should match 1.0*H header center {header_center_y}"
+    );
 }
 
 fn collect_grid_text_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2)> {

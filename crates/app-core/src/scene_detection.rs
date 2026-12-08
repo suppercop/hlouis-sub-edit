@@ -12,7 +12,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -221,6 +221,7 @@ pub struct DetectorConsumer {
     detector: SceneDetector,
     tx: mpsc::Sender<SceneDetectEvent>,
     cancel: Arc<AtomicBool>,
+    processed_frames: Arc<AtomicU32>,
     pending_batch: Vec<u32>,
     frames_since_flush: u32,
     cache_dir: Option<PathBuf>,
@@ -233,6 +234,7 @@ impl DetectorConsumer {
     fn new(
         tx: mpsc::Sender<SceneDetectEvent>,
         cancel: Arc<AtomicBool>,
+        processed_frames: Arc<AtomicU32>,
         cache_dir: Option<PathBuf>,
         cache_key: Option<String>,
         fps: Option<f64>,
@@ -241,6 +243,7 @@ impl DetectorConsumer {
             detector: SceneDetector::new(SceneDetectConfig::wwxd()),
             tx,
             cancel,
+            processed_frames,
             pending_batch: Vec::new(),
             frames_since_flush: 0,
             cache_dir,
@@ -250,7 +253,9 @@ impl DetectorConsumer {
         }
     }
 
-    fn handle_confirmed(&mut self, confirmed: Option<u32>) -> bool {
+    fn handle_confirmed(&mut self, frame_index: u32, confirmed: Option<u32>) -> bool {
+        self.processed_frames
+            .store(frame_index.saturating_add(1), Ordering::Relaxed);
         if let Some(kf) = confirmed {
             self.pending_batch.push(kf);
         }
@@ -285,7 +290,7 @@ impl SceneFrameConsumer for DetectorConsumer {
             .detector
             .push_downscaled_frame_at(frame_index, y_plane, width, height, stride)
         {
-            Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
+            Ok(m) => self.handle_confirmed(frame_index, m.confirmed_keyframe),
             Err(e) => {
                 let _ = self.tx.send(SceneDetectEvent::Error(e.to_string()));
                 false
@@ -308,7 +313,7 @@ impl SceneFrameConsumer for DetectorConsumer {
             .detector
             .push_frame_at(frame_index, y_plane, width, height, stride)
         {
-            Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
+            Ok(m) => self.handle_confirmed(frame_index, m.confirmed_keyframe),
             Err(e) => {
                 let _ = self.tx.send(SceneDetectEvent::Error(e.to_string()));
                 false
@@ -336,7 +341,7 @@ impl SceneFrameConsumer for DetectorConsumer {
             stride,
             bit_depth,
         ) {
-            Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
+            Ok(m) => self.handle_confirmed(frame_index, m.confirmed_keyframe),
             Err(e) => {
                 let _ = self.tx.send(SceneDetectEvent::Error(e.to_string()));
                 false
@@ -372,6 +377,8 @@ impl SceneFrameConsumer for DetectorConsumer {
 struct ActiveJob {
     cancel: Arc<AtomicBool>,
     source_cancel: Option<Arc<AtomicBool>>,
+    processed_frames: Arc<AtomicU32>,
+    total_frames: u32,
     rx: mpsc::Receiver<SceneDetectEvent>,
     worker: Option<JoinHandle<()>>,
 }
@@ -464,6 +471,28 @@ impl SceneDetectController {
         self.active_key.as_deref()
     }
 
+    /// Percentage progress (`0..=100`) of the active or completed scene detection job.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn progress_pct(&self) -> u8 {
+        if self.completed {
+            return 100;
+        }
+        let Some(ref job) = self.active else {
+            return 0;
+        };
+        if job.total_frames == 0 {
+            return 0;
+        }
+        let done = u64::from(
+            job.processed_frames
+                .load(Ordering::Relaxed)
+                .min(job.total_frames),
+        );
+        let pct = (done * 100) / u64::from(job.total_frames);
+        pct.min(99) as u8
+    }
+
     /// Cancels any in-flight detection job and clears state (zero cost when disabled).
     pub fn cancel(&mut self) {
         if let Some(mut job) = self.active.take() {
@@ -517,14 +546,26 @@ impl SceneDetectController {
         cache_key: Option<String>,
         fps: Option<f64>,
     ) -> Box<dyn SceneFrameConsumer> {
+        self.prepare_verifier_consumer_with_total(cache_key, fps, 0)
+    }
+
+    /// Creates a [`SceneFrameConsumer`] with known total video `total_frames` for progress readout.
+    pub fn prepare_verifier_consumer_with_total(
+        &mut self,
+        cache_key: Option<String>,
+        fps: Option<f64>,
+        total_frames: u32,
+    ) -> Box<dyn SceneFrameConsumer> {
         let preserved_err = self.pending_error.take();
         self.cancel();
         self.pending_error = preserved_err;
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let processed_frames = Arc::new(AtomicU32::new(0));
         let consumer = DetectorConsumer::new(
             tx,
             Arc::clone(&cancel),
+            Arc::clone(&processed_frames),
             self.cache_dir.clone(),
             cache_key.clone(),
             fps,
@@ -532,6 +573,8 @@ impl SceneDetectController {
         self.active = Some(ActiveJob {
             cancel,
             source_cancel: None,
+            processed_frames,
+            total_frames,
             rx,
             worker: None,
         });
@@ -560,9 +603,12 @@ impl SceneDetectController {
         let err_tx = tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let processed_frames = Arc::new(AtomicU32::new(0));
+        let processed_worker = Arc::clone(&processed_frames);
         let activity = Arc::clone(&self.activity_ns);
         let cache_dir = self.cache_dir.clone();
         let key_worker = cache_key.clone();
+        let total = source.frame_count();
 
         let builder = thread::Builder::new().name("scene-detect".to_owned());
         let worker = match builder.spawn(move || {
@@ -577,9 +623,14 @@ impl SceneDetectController {
                 .is_some_and(|lock| lock.other_live_pid().is_some());
 
             let tx_err = tx.clone();
-            let mut consumer =
-                DetectorConsumer::new(tx, Arc::clone(&cancel_worker), cache_dir, key_worker, fps);
-            let total = source.frame_count();
+            let mut consumer = DetectorConsumer::new(
+                tx,
+                Arc::clone(&cancel_worker),
+                processed_worker,
+                cache_dir,
+                key_worker,
+                fps,
+            );
             let w = source.width();
             let h = source.height();
             let mut luma = Vec::with_capacity(w.saturating_mul(h));
@@ -629,6 +680,8 @@ impl SceneDetectController {
         self.active = Some(ActiveJob {
             cancel,
             source_cancel,
+            processed_frames,
+            total_frames: total,
             rx,
             worker,
         });
@@ -828,6 +881,7 @@ mod w14_6b_unit_tests {
         let mut consumer = DetectorConsumer::new(
             tx,
             cancel,
+            Arc::new(AtomicU32::new(0)),
             Some(dir.path().to_path_buf()),
             Some(key.clone()),
             Some(24.0),
@@ -899,5 +953,30 @@ mod w14_6b_unit_tests {
             flag2.load(Ordering::Acquire),
             "SceneDetectController::cancel must trigger source.cancel_flag()"
         );
+    }
+
+    #[test]
+    fn w15_scene_detect_progress_pct_tracks_frames_and_finishes_at_100() {
+        let mut ctrl = SceneDetectController::new(None);
+        assert_eq!(ctrl.progress_pct(), 0);
+
+        let mut verifier = ctrl.prepare_verifier_consumer_with_total(None, Some(24.0), 10);
+        assert_eq!(ctrl.progress_pct(), 0);
+
+        let frame = vec![16u8; 16 * 16];
+        for i in 0..5 {
+            assert!(verifier.on_y8(i, &frame, 16, 16, 16));
+        }
+        assert_eq!(ctrl.progress_pct(), 50);
+
+        for i in 5..10 {
+            assert!(verifier.on_y8(i, &frame, 16, 16, 16));
+        }
+        assert_eq!(ctrl.progress_pct(), 99);
+
+        verifier.finish();
+        let _ = ctrl.poll();
+        assert!(ctrl.is_completed());
+        assert_eq!(ctrl.progress_pct(), 100);
     }
 }

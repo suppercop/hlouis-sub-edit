@@ -131,9 +131,9 @@ impl Default for DetachedVideoState {
     }
 }
 
-/// Width of the video panel taken by the visual-tool toolbar and spacing (logical points); the
-/// canvas is `panel_w - VIDEO_PANEL_CHROME_W` wide.
-pub const VIDEO_PANEL_CHROME_W: f32 = 28.0;
+/// Default width of the video panel taken by the visual-tool toolbar (`20.85`) and spacing
+/// (`3.0`) in logical points; the canvas is `panel_w - video_chrome_w` wide.
+pub const VIDEO_PANEL_CHROME_W: f32 = 23.85;
 /// Height of the video panel taken by the seek bar and transport rows below the canvas.
 pub const VIDEO_PANEL_CHROME_H: f32 = 44.0;
 
@@ -156,6 +156,8 @@ pub struct LayoutState {
     /// (e.g. 25%..200%). When `Some`, the video panel shrinks to the zoomed video size (down to
     /// 25%) so the audio/edit/grid panels get the freed space, like Aegisub. `None` in Fit mode.
     pub preferred_video_size: Option<(f32, f32)>,
+    /// Preferred width of the video left-toolbar chrome + gap (defaults to [`VIDEO_PANEL_CHROME_W`]).
+    pub video_chrome_w: f32,
     pub detached_video: DetachedVideoState,
     pub mins: MinPanelSizes,
 }
@@ -169,6 +171,7 @@ impl Default for LayoutState {
             audio_height_ratio: 0.52,
             video_aspect: None,
             preferred_video_size: None,
+            video_chrome_w: VIDEO_PANEL_CHROME_W,
             detached_video: DetachedVideoState::default(),
             mins: MinPanelSizes::default(),
         }
@@ -279,6 +282,9 @@ impl LayoutState {
         {
             self.preferred_video_size = None;
         }
+        if !self.video_chrome_w.is_finite() || self.video_chrome_w < 0.0 {
+            self.video_chrome_w = VIDEO_PANEL_CHROME_W;
+        }
         let clean_min = |v: f32, fallback: f32| {
             if v.is_finite() { v.max(0.0) } else { fallback }
         };
@@ -371,7 +377,8 @@ impl LayoutState {
             | self.mins.video_w.to_bits()
             | self.mins.audio_w.to_bits()
             | self.mins.audio_h.to_bits()
-            | self.mins.edit_h.to_bits())
+            | self.mins.edit_h.to_bits()
+            | self.video_chrome_w.to_bits())
             & 0x8000_0000)
             == 0;
 
@@ -379,6 +386,7 @@ impl LayoutState {
             && !self.detached_video.detached
             && self.preferred_video_size.is_none()
             && mins_non_neg
+            && self.video_chrome_w <= FAST_PATH_MAX_DIM
             && w >= min_total_w
             && h >= min_total_h
             && w <= FAST_PATH_MAX_DIM
@@ -391,7 +399,7 @@ impl LayoutState {
             let max_vid_w = w - sp - self.mins.audio_w;
             let wanted_w = match self.video_aspect {
                 Some(aspect) if aspect > 0.0 && aspect <= FAST_PATH_MAX_DIM => {
-                    VIDEO_PANEL_CHROME_W + fast_max(top_h - VIDEO_PANEL_CHROME_H, 1.0) * aspect
+                    self.video_chrome_w + fast_max(top_h - VIDEO_PANEL_CHROME_H, 1.0) * aspect
                 }
                 _ => w * self.video_width_ratio,
             };
@@ -542,10 +550,18 @@ impl LayoutState {
                     (pref_w, 160.0f32.min(self.mins.video_w))
                 }
                 _ => match self.video_aspect {
-                    Some(aspect) if aspect.is_finite() && aspect > 0.0 => (
-                        VIDEO_PANEL_CHROME_W + (top_h - VIDEO_PANEL_CHROME_H).max(1.0) * aspect,
-                        self.mins.video_w,
-                    ),
+                    Some(aspect) if aspect.is_finite() && aspect > 0.0 => {
+                        let vid_chrome_w =
+                            if self.video_chrome_w.is_finite() && self.video_chrome_w >= 0.0 {
+                                self.video_chrome_w
+                            } else {
+                                VIDEO_PANEL_CHROME_W
+                            };
+                        (
+                            vid_chrome_w + (top_h - VIDEO_PANEL_CHROME_H).max(1.0) * aspect,
+                            self.mins.video_w,
+                        )
+                    }
                     _ => (w * self.video_width_ratio, self.mins.video_w),
                 },
             };

@@ -3819,13 +3819,13 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
-    /// Canonical display title (`"HLouisSub v0"`) derived from the single app name/version constants.
+    /// Canonical display title (`"HLouisSub Beta 15"`) derived from the single app name/version constants.
     #[must_use]
     pub fn app_display_title() -> String {
         format!(
-            "{} v{}",
+            "{} {}",
             ui_shell::AppShell::APP_NAME,
-            ui_shell::AppShell::APP_VERSION
+            ui_shell::AppShell::APP_VERSION_LABEL
         )
     }
 
@@ -4845,13 +4845,30 @@ impl EditorApp {
         }
     }
 
+    /// Syncs `shell.scene_detect_status` with the active/completed [`SceneDetectController`] state.
+    pub fn sync_scene_detect_ui_status(&mut self) {
+        if self.scene_detect.is_running() {
+            self.shell.scene_detect_status =
+                ui_shell::SceneDetectUiStatus::Running(self.scene_detect.progress_pct());
+        } else if self.scene_detect.is_completed() {
+            self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Completed;
+        }
+    }
+
     /// Enables or disables background scene detection. When off, cancels immediately with zero cost.
     pub fn set_scene_detection_enabled(&mut self, enabled: bool) {
         self.shell.settings.video.scene_detection = enabled;
         if enabled {
             self.maybe_start_scene_detection();
         } else {
+            let was_running = self.scene_detect.is_running();
+            let pct = self.scene_detect.progress_pct();
             self.scene_detect.cancel();
+            self.shell.scene_detect_status = if was_running {
+                ui_shell::SceneDetectUiStatus::Stopped(pct)
+            } else {
+                ui_shell::SceneDetectUiStatus::Hidden
+            };
             if self.shell.keyframes_path.is_none() {
                 let kfs = self.video.keyframes().to_vec();
                 self.apply_detected_keyframes(&kfs);
@@ -4875,6 +4892,7 @@ impl EditorApp {
             && self.scene_detect.active_key() == Some(key.as_str())
             && self.scene_detect.is_active()
         {
+            self.sync_scene_detect_ui_status();
             return;
         }
         // 1. Check on-disk cache first (instant hit, zero decode).
@@ -4883,6 +4901,7 @@ impl EditorApp {
         {
             let kfs = self.scene_detect.keyframes().to_vec();
             self.apply_detected_keyframes(&kfs);
+            self.sync_scene_detect_ui_status();
             return;
         }
         // 2. Preferred source: piggy-back on the provider's index-verifier sequential decode.
@@ -4893,10 +4912,14 @@ impl EditorApp {
             let dt = f1 - f0;
             (dt > 0).then(|| 1_000.0 / (dt as f64))
         };
-        let consumer = self
-            .scene_detect
-            .prepare_verifier_consumer(cache_key.clone(), fps);
+        let total_frames = self.video.frame_count();
+        let consumer = self.scene_detect.prepare_verifier_consumer_with_total(
+            cache_key.clone(),
+            fps,
+            total_frames,
+        );
         if self.video.attach_scene_consumer(consumer) {
+            self.sync_scene_detect_ui_status();
             return;
         }
         // 3. Fallback: low-priority background pass through the scene-detect worker.
@@ -4906,9 +4929,11 @@ impl EditorApp {
                 let kfs = self.scene_detect.keyframes().to_vec();
                 self.apply_detected_keyframes(&kfs);
             }
+            self.sync_scene_detect_ui_status();
         } else {
             self.poll_scene_detection();
             self.scene_detect.cancel();
+            self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         }
     }
 
@@ -4921,13 +4946,25 @@ impl EditorApp {
             }
             return;
         }
+        let prev_pct = self.scene_detect.progress_pct();
         let (updated, err) = self.scene_detect.poll();
+        let had_err = err.is_some();
         if let Some(msg) = err {
             self.notify_error(format!("Scene detection: {msg}"));
         }
         if updated {
             let kfs = self.scene_detect.keyframes().to_vec();
             self.apply_detected_keyframes(&kfs);
+        }
+        if self.scene_detect.is_running() {
+            self.shell.scene_detect_status =
+                ui_shell::SceneDetectUiStatus::Running(self.scene_detect.progress_pct());
+        } else if self.scene_detect.is_completed() {
+            self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Completed;
+        } else if had_err {
+            self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Stopped(prev_pct);
+        } else {
+            self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         }
     }
 
@@ -6890,9 +6927,13 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         // #116-app & #123-app: MediaEvent::Error clears indexing progress and notifies user.
         app.shell.video_indexing_progress = Some("50%".to_owned());
         app.shell.audio_indexing_progress = Some("25%".to_owned());
+        app.shell.video_indexing_ratio = Some(0.5);
+        app.shell.audio_indexing_ratio = Some(0.25);
         app.handle_media_event(media::MediaEvent::Error("decode failure".to_owned()));
         assert!(app.shell.video_indexing_progress.is_none());
         assert!(app.shell.audio_indexing_progress.is_none());
+        assert!(app.shell.video_indexing_ratio.is_none());
+        assert!(app.shell.audio_indexing_ratio.is_none());
         assert!(app.notice.is_some());
 
         // #121: poll_fonts_collector ignores results from stale doc_instance_id.

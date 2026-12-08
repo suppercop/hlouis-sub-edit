@@ -877,7 +877,7 @@ impl EditorShell {
         #[cfg(windows)]
         {
             self.app.shell.window_title_into(&mut self.title_scratch);
-            render_windows_caption_bar(
+            let _ = render_windows_caption_bar(
                 ui,
                 &self.app,
                 self.title_scratch.as_str(),
@@ -1066,7 +1066,7 @@ fn render_windows_caption_bar(
     initial_maximized: bool,
     modal_open: bool,
     is_dark: bool,
-) {
+) -> f32 {
     let ctx = ui.ctx().clone();
     let pal = app.shell.theme.palette();
     let bg = egui::Color32::from_rgba_unmultiplied(
@@ -1126,8 +1126,14 @@ fn render_windows_caption_bar(
     };
     let close_label = if is_vi { "Đóng cửa sổ" } else { "Close" };
 
+    let caption_h = app.shell.grid.row_height.clamp(16.0, 40.0);
+    #[cfg(windows)]
+    if win32_hwnd != 0 {
+        win32_window::set_live_caption_height_logical(caption_h);
+    }
+
     egui::Panel::top("hlouis_caption_bar")
-        .exact_size(win32_window::CAPTION_HEIGHT_LOGICAL)
+        .exact_size(caption_h)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::ZERO))
         .show(ui, |ui| {
@@ -1136,7 +1142,7 @@ fn render_windows_caption_bar(
             let snap = |v: f32| (v * ppp).round() / ppp;
             let snap_half = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
             let btn_w = win32_window::CAPTION_BUTTON_WIDTH_LOGICAL;
-            let btn_h = win32_window::CAPTION_HEIGHT_LOGICAL;
+            let btn_h = caption_h;
             let buttons_left = (bar_rect.right() - 3.0 * btn_w).max(bar_rect.left());
 
             // Paint a crisp 1-physical-pixel bottom hairline separating caption from menu bar.
@@ -1150,7 +1156,7 @@ fn render_windows_caption_bar(
             );
 
             // Left app emblem + window title (dimmed when modal is open).
-            let emblem_size = 14.0_f32;
+            let emblem_size = (caption_h - 6.0).clamp(11.0, 15.0);
             let emblem_rect = egui::Rect::from_center_size(
                 egui::Pos2::new(
                     snap(bar_rect.left() + 10.0 + emblem_size * 0.5),
@@ -1185,7 +1191,8 @@ fn render_windows_caption_bar(
             } else {
                 text_primary
             };
-            let title_font = egui::TextStyle::Body.resolve(ui.style());
+            let mut title_font = egui::TextStyle::Body.resolve(ui.style());
+            title_font.size = title_font.size.min((caption_h - 4.0).max(10.0));
             let title_font_bits = title_font.size.to_bits();
             let epoch = caption_galley_epoch.sync(ui.ctx());
             let title_galley = match caption_title_cache {
@@ -1405,6 +1412,7 @@ fn render_windows_caption_bar(
                 }
             }
         });
+    caption_h
 }
 
 const fn requested_max_texture_dimension_2d(adapter_max: u32) -> u32 {
@@ -1664,8 +1672,9 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
-        let close_center = egui::Pos2::new(1000.0 - 23.0, 15.0);
-        let min_center = egui::Pos2::new(1000.0 - 115.0, 15.0);
+        let mid_y = app.shell.grid.row_height * 0.5;
+        let close_center = egui::Pos2::new(1000.0 - 23.0, mid_y);
+        let min_center = egui::Pos2::new(1000.0 - 115.0, mid_y);
         let normal = win32_window::NormalWindowRect {
             x: 100.0,
             y: 100.0,
@@ -1683,7 +1692,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    render_windows_caption_bar(
+                    let _ = render_windows_caption_bar(
                         ui,
                         &app,
                         "hlouis-sub-edit",
@@ -1831,7 +1840,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    render_windows_caption_bar(
+                    let _ = render_windows_caption_bar(
                         ui,
                         &app,
                         "Untitled - hlouis-sub-edit",
@@ -1854,7 +1863,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                render_windows_caption_bar(
+                let _ = render_windows_caption_bar(
                     ui,
                     &app,
                     "Untitled - hlouis-sub-edit",
@@ -1873,6 +1882,70 @@ mod tests {
         assert!(
             std::sync::Arc::ptr_eq(&g1, g2),
             "steady caption frame must reuse cached title Galley Arc"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_caption_bar_matches_grid_row_height_and_centers_title() {
+        fn find_title_center_y(shape: &egui::epaint::Shape, title: &str) -> Option<f32> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.job.text == title => {
+                    Some(ts.pos.y + ts.galley.size().y * 0.5)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_title_center_y(s, title)),
+                _ => None,
+            }
+        }
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.grid.row_height = 24.0;
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
+        let normal = win32_window::NormalWindowRect {
+            x: 100.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let mut caption_epoch = ui_theme::GalleyEpoch::default();
+        let mut caption_cache = None;
+        let title = "Untitled.ass - HLouisSub Beta 15";
+        let mut rendered_h = 0.0_f32;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                rendered_h = render_windows_caption_bar(
+                    ui,
+                    &app,
+                    title,
+                    &mut caption_epoch,
+                    &mut caption_cache,
+                    0,
+                    normal,
+                    false,
+                    false,
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            (rendered_h - 24.0).abs() < 1e-4,
+            "caption bar height {rendered_h} should track 1.0*H (24.0)"
+        );
+        let center_y = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_title_center_y(&cs.shape, title))
+            .expect("title text rendered in caption bar");
+        assert!(
+            (center_y - 12.0).abs() < 1.5,
+            "title vertical center {center_y} should sit at half caption height 12.0"
         );
     }
 

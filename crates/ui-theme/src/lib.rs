@@ -43,12 +43,19 @@ use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 /// Maximum animation duration (seconds) allowed across the UI (`<= 150 ms`).
 pub const MAX_ANIMATION_SECS: f32 = 0.12;
 
-/// Font family entry name for the bundled Noto Sans UI font (full Vietnamese + Latin coverage).
-pub const BUNDLED_UI_FONT_NAME: &str = "hlouis_noto_sans";
+/// Font family entry name for the bundled `HLouis Sans` UI font (full Vietnamese + Latin coverage).
+pub const BUNDLED_UI_FONT_NAME: &str = "hlouis_sans";
 
-/// Bundled Noto Sans Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-NotoSans.txt`).
+/// Bundled `HLouis Sans` Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-HLouisFonts.txt`).
 pub const BUNDLED_UI_FONT_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/NotoSans-Regular.ttf");
+    include_bytes!("../../../assets/fonts/HLouisSans-Regular.ttf");
+
+/// Font family entry name for the bundled `HLouis Mono` edit-box/syntax font.
+pub const BUNDLED_MONO_FONT_NAME: &str = "hlouis_mono";
+
+/// Bundled `HLouis Mono` Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-HLouisFonts.txt`).
+pub const BUNDLED_MONO_FONT_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/HLouisMono-Regular.ttf");
 
 /// Converts [`theme::Rgba8`] into [`egui::Color32`] with zero allocations.
 #[inline]
@@ -172,23 +179,30 @@ fn insert_first_available_font(
     }
 }
 
-/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled Noto Sans
-/// font (zero disk I/O), so Frame 1 renders immediately with full ASCII and Vietnamese coverage.
+/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled `HLouis Sans`
+/// and `HLouis Mono` fonts (zero disk I/O), so Frame 1 renders immediately with full ASCII,
+/// monospace syntax, and Vietnamese coverage.
 #[must_use]
 pub fn build_fast_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
 
-    // Always install bundled Noto Sans as the primary proportional UI font and as Vietnamese
-    // fallback for monospace so stacked diacritics ("Ầ", "ữ", "ỗ") render identically everywhere.
+    // Always install bundled HLouis Sans as primary proportional UI font and HLouis Mono as
+    // primary monospace font (with HLouis Sans fallback for Vietnamese/UI symbols).
     defs.font_data.insert(
         BUNDLED_UI_FONT_NAME.to_owned(),
         Arc::new(FontData::from_static(BUNDLED_UI_FONT_BYTES)),
+    );
+    defs.font_data.insert(
+        BUNDLED_MONO_FONT_NAME.to_owned(),
+        Arc::new(FontData::from_static(BUNDLED_MONO_FONT_BYTES)),
     );
     if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
         list.insert(0, BUNDLED_UI_FONT_NAME.to_owned());
     }
     if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
-        list.push(BUNDLED_UI_FONT_NAME.to_owned());
+        list.insert(0, BUNDLED_MONO_FONT_NAME.to_owned());
+        let fallback_idx = list.len().min(1);
+        list.insert(fallback_idx, BUNDLED_UI_FONT_NAME.to_owned());
     }
     defs
 }
@@ -207,9 +221,9 @@ pub fn spawn_background_font_loader(cfg: FontConfig) -> std::sync::mpsc::Receive
     rx
 }
 
-/// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
-/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
-/// chain (read once from disk and shared between proportional and monospace families).
+/// Builds [`FontDefinitions`] with bundled `HLouis Sans` (`Proportional` #1) and `HLouis Mono`
+/// (`Monospace` #1), optional proportional/monospace system fallback fonts, and a shared CJK
+/// fallback chain (read once from disk and shared between proportional and monospace families).
 #[must_use]
 pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     let mut defs = build_fast_font_definitions();
@@ -223,10 +237,10 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     );
     insert_first_available_font(
         &mut defs,
-        "hlouis_mono",
+        "hlouis_mono_fallback",
         &cfg.monospace_paths,
         &[FontFamily::Monospace],
-        true,
+        false,
     );
     insert_first_available_font(
         &mut defs,
@@ -578,8 +592,8 @@ impl ThemeController {
         ctx.set_fonts(build_font_definitions(&self.fonts));
     }
 
-    /// Installs bundled Noto Sans synchronously for instant Frame-1 rendering and loads optional
-    /// disk fallback fonts on a background thread.
+    /// Installs bundled `HLouis Sans` and `HLouis Mono` synchronously for instant Frame-1 rendering
+    /// and loads optional disk fallback fonts on a background thread.
     #[must_use]
     pub fn install_fast_startup_fonts(
         &self,
@@ -699,9 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn bundled_noto_sans_is_primary_proportional_and_mono_fallback() {
+    fn bundled_hlouis_fonts_are_primary_proportional_and_mono() {
+        // Both bundled font payloads must be non-empty TrueType SFNT files (0x00010000).
+        assert!(BUNDLED_UI_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+        assert!(BUNDLED_MONO_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+
         let defs = build_font_definitions(&FontConfig::default());
         assert!(defs.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(defs.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert!(
             !defs.font_data.contains_key("hlouis_cjk_vi_p"),
             "fallback font must not be loaded twice"
@@ -715,7 +734,32 @@ mod tests {
             .families
             .get(&FontFamily::Monospace)
             .expect("monospace family");
+        assert_eq!(
+            mono.first().map(String::as_str),
+            Some(BUNDLED_MONO_FONT_NAME)
+        );
         assert!(mono.iter().any(|name| name == BUNDLED_UI_FONT_NAME));
+
+        // Verify egui actually parses and shapes both custom TTFs (ASCII, timecodes, Vietnamese).
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|f| {
+                let g_sans = f.layout_no_wrap(
+                    "0:01:50.50 Xin chào thế giới".to_owned(),
+                    FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+                assert!(g_sans.rect.width() > 10.0);
+                let g_mono = f.layout_no_wrap(
+                    "{\\pos(960,540)}0:00:01.00".to_owned(),
+                    FontId::monospace(13.0),
+                    Color32::WHITE,
+                );
+                assert!(g_mono.rect.width() > 10.0);
+            });
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -993,11 +1037,12 @@ mod tests {
     }
 
     #[test]
-    fn fast_startup_fonts_load_bundled_noto_sans_without_disk_paths() {
+    fn fast_startup_fonts_load_bundled_hlouis_fonts_without_disk_paths() {
         let fast = build_fast_font_definitions();
         assert!(fast.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(fast.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert!(!fast.font_data.contains_key("hlouis_ui_fallback"));
-        assert!(!fast.font_data.contains_key("hlouis_mono"));
+        assert!(!fast.font_data.contains_key("hlouis_mono_fallback"));
         assert!(!fast.font_data.contains_key("hlouis_cjk_vi"));
         assert_eq!(
             fast.families
@@ -1005,6 +1050,13 @@ mod tests {
                 .and_then(|v| v.first())
                 .map(String::as_str),
             Some(BUNDLED_UI_FONT_NAME)
+        );
+        assert_eq!(
+            fast.families
+                .get(&FontFamily::Monospace)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some(BUNDLED_MONO_FONT_NAME)
         );
         assert!(
             fast.families
@@ -1027,6 +1079,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("background font loader must deliver FontDefinitions");
         assert!(full.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(full.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert_eq!(
             build_font_definitions(&controller.fonts).families,
             full.families

@@ -694,9 +694,7 @@ impl ActiveDialog {
             Self::About => ("dlg-about-title", "About HLouis Sub Edit"),
             Self::LogWindow => ("dlg-log-title", "Event Log"),
             Self::HlouisSelectByStyle => ("dlg-hlouis-select-title", "Select Lines by Style"),
-            Self::HlouisCleanWhitespace => {
-                ("dlg-hlouis-clean-title", "Clean Whitespace & Line Break")
-            }
+            Self::HlouisCleanWhitespace => ("dlg-hlouis-clean-title", "Clean Text & Punctuation"),
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
             Self::Attachments => ("dlg-attach-title", "Attachment List"),
@@ -860,6 +858,7 @@ impl ActiveDialog {
             Self::MotionTracker => Vec2::new(620.0, 520.0),
             Self::ClipShape => Vec2::new(450.0, 225.0),
             Self::SvgImport => Vec2::new(510.0, 390.0),
+            Self::HlouisCleanWhitespace => Vec2::new(540.0, 240.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -1162,7 +1161,7 @@ impl DialogHostState {
             hlouis_styles: Vec::new(),
             hlouis_selected_styles: Vec::new(),
             hlouis_include_comments: true,
-            hlouis_clean_opts: CleanOptions::default(),
+            hlouis_clean_opts: CleanOptions::all_checked(),
             hlouis_clean_preview: None,
             kara_template_count: 0,
             kara_code_count: 0,
@@ -3886,30 +3885,44 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::HlouisCleanWhitespace => {
-            ui.checkbox(
-                &mut host.hlouis_clean_opts.selected_only,
-                catalog
-                    .get("dlg-hlouis-clean-selected")
-                    .unwrap_or("Selected lines only"),
-            );
-            ui.checkbox(
-                &mut host.hlouis_clean_opts.include_comments,
-                catalog
-                    .get("dlg-hlouis-clean-comments")
-                    .unwrap_or("Include comments"),
-            );
-            ui.checkbox(
-                &mut host.hlouis_clean_opts.collapse_repeated_newlines,
-                catalog
-                    .get("dlg-hlouis-clean-newlines")
-                    .unwrap_or("Collapse repeated \\N into one"),
-            );
-            ui.checkbox(
-                &mut host.hlouis_clean_opts.collapse_internal_spaces,
-                catalog
-                    .get("dlg-hlouis-clean-spaces")
-                    .unwrap_or("Collapse internal 2+ spaces"),
-            );
+            ui.columns(2, |cols| {
+                cols[0].checkbox(
+                    &mut host.hlouis_clean_opts.selected_only,
+                    catalog
+                        .get("dlg-hlouis-clean-selected")
+                        .unwrap_or("Selected lines only"),
+                );
+                cols[0].checkbox(
+                    &mut host.hlouis_clean_opts.include_comments,
+                    catalog
+                        .get("dlg-hlouis-clean-comments")
+                        .unwrap_or("Include comments"),
+                );
+                cols[0].checkbox(
+                    &mut host.hlouis_clean_opts.collapse_repeated_newlines,
+                    catalog
+                        .get("dlg-hlouis-clean-newlines")
+                        .unwrap_or("Collapse repeated \\N into one"),
+                );
+                cols[0].checkbox(
+                    &mut host.hlouis_clean_opts.collapse_internal_spaces,
+                    catalog
+                        .get("dlg-hlouis-clean-spaces")
+                        .unwrap_or("Collapse internal 2+ spaces"),
+                );
+                cols[1].checkbox(
+                    &mut host.hlouis_clean_opts.fix_ellipsis,
+                    catalog
+                        .get("dlg-hlouis-clean-ellipsis")
+                        .unwrap_or("Fix ellipsis (.. / .... -> ...)"),
+                );
+                cols[1].checkbox(
+                    &mut host.hlouis_clean_opts.normalize_fullwidth_punctuation,
+                    catalog
+                        .get("dlg-hlouis-clean-fullwidth")
+                        .unwrap_or("Normalize fullwidth punctuation"),
+                );
+            });
             if let Some(ref prev) = host.hlouis_clean_preview {
                 let cnt_str = prev.changed_count.to_string();
                 let mut msg = String::new();
@@ -3922,11 +3935,40 @@ pub fn show_active_dialog(
                 }
                 ui.label(msg);
             }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let select_all_lbl = catalog
+                .get("dlg-hlouis-clean-select-all")
+                .unwrap_or("Select All");
+            let deselect_all_lbl = catalog
+                .get("dlg-hlouis-clean-deselect-all")
+                .unwrap_or("Deselect All");
             let clean_lbl = catalog.get("dlg-hlouis-clean-btn").unwrap_or("Clean");
             let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [clean_c, canc_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [(clean_lbl, true, true), (cancel_lbl, true, false)],
+            let avail = ui.available_width();
+            let row_w = if avail.is_finite() {
+                avail.max(420.0)
+            } else {
+                516.0
+            };
+            let mut clean_c = false;
+            let mut canc_c = false;
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 27.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if ui_theme::dialog_button(ui, select_all_lbl, false).clicked() {
+                        host.hlouis_clean_opts = CleanOptions::all_checked();
+                    }
+                    if ui_theme::dialog_button(ui, deselect_all_lbl, false).clicked() {
+                        host.hlouis_clean_opts = CleanOptions::none_checked();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        canc_c = ui_theme::dialog_button(ui, cancel_lbl, false).clicked();
+                        clean_c = ui_theme::dialog_button(ui, clean_lbl, true).clicked();
+                    });
+                },
             );
             if clean_c {
                 out = Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts));
@@ -5412,7 +5454,7 @@ mod tests {
         );
         assert_eq!(
             ActiveDialog::HlouisCleanWhitespace.title(&cat),
-            "Clean Whitespace & Line Break"
+            "Clean Text & Punctuation"
         );
         let mut host = DialogHostState::new();
         host.open = Some(ActiveDialog::Find);
@@ -6252,5 +6294,119 @@ mod tests {
             "disabled CrashRecovery must not handle Escape"
         );
         assert_eq!(g.0.open, Some(ActiveDialog::CrashRecovery));
+    }
+
+    #[test]
+    fn w15_hlouis_clean_dialog_defaults_all_checked_and_select_deselect_all() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        assert_eq!(
+            DialogHostState::new().hlouis_clean_opts,
+            CleanOptions::all_checked()
+        );
+        let sz = ActiveDialog::HlouisCleanWhitespace.default_size();
+        assert!((sz.x - 540.0).abs() < f32::EPSILON);
+        assert!((sz.y - 240.0).abs() < f32::EPSILON);
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::HlouisCleanWhitespace);
+        host.hlouis_clean_preview = Some(CleanPreview {
+            changed_count: 4,
+            diffs: Vec::new(),
+        });
+
+        let state = Rc::new(RefCell::new((
+            host,
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        let st_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(sz)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat) {
+                    *last = Some(act);
+                }
+            });
+        harness.run_steps(2);
+
+        // Verify 2-column layout and single-row footer alignment with zero overlap.
+        let r_sel = harness.get_by_label("Selected lines only").rect();
+        let r_ell = harness
+            .get_by_label("Fix ellipsis (.. / .... -> ...)")
+            .rect();
+        let r_fw = harness
+            .get_by_label("Normalize fullwidth punctuation")
+            .rect();
+        assert!(
+            r_ell.min.x > r_sel.min.x + 120.0 && r_fw.min.x > r_sel.min.x + 120.0,
+            "right column must sit right of left column: sel={r_sel:?} ell={r_ell:?} fw={r_fw:?}"
+        );
+
+        let r_sel_all = harness.get_by_label("Select All").rect();
+        let r_desel_all = harness.get_by_label("Deselect All").rect();
+        let r_clean = harness.get_by_label("Clean").rect();
+        let r_cancel = harness.get_by_label("Cancel").rect();
+        assert!(
+            (r_sel_all.center().y - r_cancel.center().y).abs() < 2.0
+                && (r_desel_all.center().y - r_clean.center().y).abs() < 2.0,
+            "footer buttons must share one row"
+        );
+        assert!(
+            r_sel_all.max.x < r_desel_all.min.x
+                && r_desel_all.max.x < r_clean.min.x
+                && r_clean.max.x < r_cancel.min.x,
+            "footer buttons must not overlap: sel={r_sel_all:?} desel={r_desel_all:?} clean={r_clean:?} cancel={r_cancel:?}"
+        );
+
+        harness.get_by_label("Deselect All").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().0.hlouis_clean_opts,
+            CleanOptions::none_checked()
+        );
+
+        harness.get_by_label("Select All").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().0.hlouis_clean_opts,
+            CleanOptions::all_checked()
+        );
+
+        harness
+            .get_by_label("Fix ellipsis (.. / .... -> ...)")
+            .click();
+        harness.run();
+        harness
+            .get_by_label("Normalize fullwidth punctuation")
+            .click();
+        harness.run();
+        let expected_opts = CleanOptions {
+            fix_ellipsis: false,
+            normalize_fullwidth_punctuation: false,
+            ..CleanOptions::all_checked()
+        };
+        assert_eq!(state.borrow().0.hlouis_clean_opts, expected_opts);
+
+        harness.get_by_label("Clean").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().2,
+            Some(DialogAction::ApplyHlouisClean(expected_opts))
+        );
     }
 }

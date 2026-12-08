@@ -198,6 +198,37 @@ impl AsciiGalleyCache {
         }
     }
 
+    /// Pushes pre-shaped ASCII glyph/pair shape directly for non-negative integers `< 100`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_small_u32(
+        &self,
+        shapes: &mut Vec<Shape>,
+        val: u32,
+        cx: f32,
+        cy: f32,
+        col_w: f32,
+        centered: bool,
+        color: Color32,
+    ) {
+        let dy = cy - self.height * 0.5;
+        let slot = if val < 10 {
+            self.galleys[(b'0' as usize - 0x20) + val as usize].as_ref()
+        } else if val < 100 {
+            self.pair_digits[val as usize].as_ref()
+        } else {
+            None
+        };
+        if let Some((g, adv)) = slot {
+            let dx = if centered {
+                cx + (col_w - *adv) * 0.5
+            } else {
+                cx + CELL_LEFT_PAD
+            };
+            shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), color));
+        }
+    }
+
     /// Pushes shapes for a printable-ASCII text cell (with optional inline hidden-tag markers)
     /// directly from the pre-shaped cache, stopping cleanly at `cx + col_w` so overflowing glyphs
     /// never break the frame's unclipped shape batch.

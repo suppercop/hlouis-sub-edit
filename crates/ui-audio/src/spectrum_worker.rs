@@ -307,6 +307,7 @@ mod tests {
             height_px,
             sample_rate,
             spectrum_mode: true,
+            spectrum_scheme: SpectrumColorScheme::IcyBlue,
             freq_scale: SpectrumFreqScale::Linear,
             cutoff_hz_bits: 0.0_f32.to_bits(),
             v_zoom_bits: 1.0_f32.to_bits(),

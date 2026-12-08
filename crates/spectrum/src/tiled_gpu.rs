@@ -57,7 +57,7 @@ pub struct SpectrumShaderUniforms {
     pub floor_db: f32,
     /// Reciprocal dynamic range (`1.0 / (ceil_db - floor_db).max(1.0)`).
     pub inv_span_db: f32,
-    /// Gamma exponent (default `1.05`).
+    /// Gamma exponent (default `0.92` for vivid mid-band speech visibility with zero silence lift).
     pub gamma: f32,
     /// `0` = Linear, `1` = Log, `2` = Mel.
     pub freq_scale: u32,
@@ -110,7 +110,7 @@ impl SpectrumShaderUniforms {
             boost_db: 20.0 * clean_vzoom.log10(),
             floor_db: clean_floor,
             inv_span_db: 1.0 / (clean_ceil - clean_floor).max(1.0),
-            gamma: 1.05,
+            gamma: 0.92,
             freq_scale: u32::from(freq_scale.as_u8()),
             sample_rate: sr,
             sp_lo_norm: (300.0 / nyquist).clamp(0.0, 1.0),
@@ -1457,6 +1457,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn icy_blue_cpu_and_gpu_lut_keep_black_silence_and_vivid_cyan() {
+        let icy_lut = ColorLut::build(
+            SpectrumColorScheme::IcyBlue,
+            &theme::palette(ThemeSpec::Dark),
+        );
+        assert_eq!(icy_lut.normal[0], Rgba8::rgb(0, 0, 0));
+        assert!(icy_lut.selected[168].b >= 220 && icy_lut.selected[168].g >= 180);
+
+        let key = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        };
+        let u_nan = SpectrumShaderUniforms::from_params(
+            0.0,
+            1.0,
+            f32::NAN,
+            -72.0,
+            -12.0,
+            SpectrumFreqScale::Linear,
+            48_000,
+        );
+        let silence_tile = GpuSpectrumTile {
+            key,
+            revision: 2,
+            cols: 4,
+            bins: 4,
+            rg8: vec![0; 4 * 4 * 2],
+        };
+        let silence_px = eval_spectrum_pixel_cpu(&silence_tile, &icy_lut, 0.5, 0.5, &u_nan);
+        assert_eq!(silence_px, Rgba8::rgb(0, 0, 0));
+
+        let hot_tile = GpuSpectrumTile {
+            key,
+            revision: 3,
+            cols: 4,
+            bins: 4,
+            rg8: [200, 200].repeat(16),
+        };
+        let hot_u = SpectrumShaderUniforms::from_params(
+            0.0,
+            1.0,
+            1.0,
+            -72.0,
+            -12.0,
+            SpectrumFreqScale::Linear,
+            48_000,
+        );
+        let hot_px = eval_spectrum_pixel_cpu(&hot_tile, &icy_lut, 0.5, 0.5, &hot_u);
+        assert!(
+            hot_px.b >= 200 && hot_px.g >= 150,
+            "expected vivid cyan-mint speech pixel in CPU/GPU path, got {hot_px:?}"
+        );
     }
 
     #[test]

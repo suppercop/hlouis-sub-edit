@@ -2184,8 +2184,9 @@ fn play_selection_rect_tracks_visible_toolbar_button_and_resets_when_clipped() {
     );
     out.textures_delta.clear();
     let rect = captured.expect("visible audio toolbar must record PlaySel rect");
-    assert!((rect.width() - 19.0).abs() < 0.1);
-    assert!((rect.height() - 19.0).abs() < 0.1);
+    let expected_side = (state.toolbar_height - 2.0).clamp(14.0, 28.0);
+    assert!((rect.width() - expected_side).abs() < 0.1);
+    assert!((rect.height() - expected_side).abs() < 0.1);
 
     // Clicking inside the recorded rect triggers Play(Selection).
     let pos = rect.center();
@@ -3376,15 +3377,22 @@ fn background_spectrum_uses_five_stop_perceptual_lut() {
     let mut state = AudioPanelState::new(60_000);
     let cat = Catalog::for_locale(Locale::En);
     let markers = TimelineMarkerIndex::default();
-    let expected = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+    let expected = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
+    assert_eq!(state.spectrum_scheme, SpectrumColorScheme::IcyBlue);
 
-    // Ensure background-spectrum path populates the cached Perceptual LUT (never ThemePalette).
+    // Ensure background-spectrum path populates the cached IcyBlue LUT by default.
     state.spectrum_mode = true;
     state.ensure_spectrum_lut(&pal, 1);
     let lut = &state.spectrum_lut.as_ref().expect("spectrum_lut").1;
     for i in 0..=255 {
         assert_eq!(lut.normal[i], expected.normal[i]);
     }
+    assert_eq!(lut.normal[0], Rgba8::rgb(0, 0, 0));
+    assert!(
+        lut.selected[168].b >= 220 && lut.selected[168].g >= 180,
+        "selected mid-energy must stay vivid cyan, got {:?}",
+        lut.selected[168]
+    );
 
     // Exercise show_background_spectrum via show_audio_panel with a background TilePcmReader.
     let provider = BgSpecProvider {
@@ -3407,7 +3415,7 @@ fn background_spectrum_uses_five_stop_perceptual_lut() {
     harness.run();
     let st = state_rc.borrow();
     let active_lut = &st.spectrum_lut.as_ref().expect("populated LUT").1;
-    let expected_pal2 = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+    let expected_pal2 = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
     assert_eq!(active_lut.normal[192], expected_pal2.normal[192]);
 }
 
@@ -3964,5 +3972,199 @@ fn w14_6b_ui_179_frame_layout_key_tracks_markers_generation_against_aba() {
     assert_ne!(
         k1, k2,
         "FrameLayoutCacheKey must invalidate when AudioMarkers generation bumps even with identical len/first/last"
+    );
+}
+
+fn collect_all_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+    if let egui::epaint::Shape::Vec(v) = shape {
+        for s in v {
+            collect_all_shapes(s, out);
+        }
+    } else {
+        out.push(shape.clone());
+    }
+}
+
+#[test]
+fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let mut state = AudioPanelState::new(180_000);
+    state.viewport.scroll_ms = 110_000.0;
+    state.viewport.target_scroll_ms = 110_000.0;
+    state.viewport.ms_per_px = 5.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 110_200,
+        end_ms: 112_000,
+    };
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let run_at = |st: &mut AudioPanelState, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui,
+                        st,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        (out.platform_output.cursor_icon, shapes)
+    };
+
+    let _ = run_at(&mut state, Vec::new());
+    let start_x = state.viewport.ms_to_x(110_200) + 8.0;
+    let body_x = state.viewport.ms_to_x(110_500) + 8.0;
+    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 200);
+    for hx in [start_x, body_x] {
+        let (cursor, shapes) = run_at(
+            &mut state,
+            vec![egui::Event::PointerMoved(Pos2::new(hx, 64.0))],
+        );
+        assert_eq!(cursor, egui::CursorIcon::Default);
+        assert!(shapes.iter().any(|s| {
+            matches!(
+                s,
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == Color32::WHITE
+                        && (points[0].x - points[1].x).abs() < 0.01
+                        && (points[1].y - points[0].y) > 40.0
+            )
+        }));
+        let ts = state.last_hover_timestamp().to_owned();
+        assert!(ts.starts_with("0:01:50."), "unexpected hover ts: {ts}");
+        let collect_text_for = |target_col: Color32| -> String {
+            let mut glyphs: Vec<(f32, &str)> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::epaint::Shape::Text(t)
+                        if t.override_text_color.unwrap_or(t.fallback_color) == target_col =>
+                    {
+                        Some((t.pos.x, t.galley.text()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            glyphs.into_iter().map(|(_, s)| s).collect()
+        };
+        assert_eq!(collect_text_for(Color32::WHITE), ts);
+        assert_eq!(collect_text_for(shadow_col), ts);
+    }
+}
+
+#[test]
+fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
+    let light_pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let mut state = AudioPanelState::new(60_000);
+    assert!((state.toolbar_height - 20.85).abs() < 1e-3);
+    assert_eq!(state.indexing_progress, None);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let run_panel = |st: &mut AudioPanelState| -> Vec<egui::epaint::Shape> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui,
+                        st,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        &light_pal,
+                        1,
+                        &cat,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        shapes
+    };
+
+    // None -> dark scrollbar track (#0E1117), blue thumb (#5294FF), no indexing sweep fill, and compact PlaySel button height matching toolbar_height.
+    let shapes_idle = run_panel(&mut state);
+    assert!(
+        shapes_idle.iter().any(
+            |s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(14, 17, 23))
+        ),
+        "expected dark scrollbar track #0E1117 in Light theme"
+    );
+    assert!(
+        shapes_idle
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(82, 148, 255))),
+        "expected blue scrollbar thumb #5294FF in Light theme"
+    );
+    let sweep_col = Color32::from_rgb(24, 92, 168);
+    assert!(
+        !shapes_idle
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
+        "idle indexing_progress=None must not paint indexing sweep"
+    );
+    let play_r = state
+        .play_selection_rect
+        .expect("visible PlaySel button rect");
+    let expected_btn_side = (state.toolbar_height - 2.0).clamp(14.0, 28.0);
+    assert!(
+        (play_r.height() - expected_btn_side).abs() <= 0.5,
+        "PlaySel button height {} must track toolbar_height ({expected_btn_side})",
+        play_r.height()
+    );
+
+    // Some(0.45) -> renders left-to-right progress fill + bright leading sweep edge.
+    state.indexing_progress = Some(0.45);
+    let shapes_prog = run_panel(&mut state);
+    assert!(
+        shapes_prog
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
+        "indexing_progress=Some(0.45) must paint left-to-right progress fill"
+    );
+    assert!(
+        shapes_prog
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(176, 240, 255))),
+        "indexing_progress=Some(0.45) must paint bright leading-edge sweep"
     );
 }

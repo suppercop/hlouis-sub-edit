@@ -132,7 +132,7 @@ fn try_trigger_fast_play_slot(
     control.is_some_and(|c| c.try_fast_play_ms(target.start_ms, target.end_ms))
 }
 
-/// Logical height (points) of the custom Windows caption strip rendered at the top of the frame.
+/// Logical fallback height (points) of the custom Windows caption strip before first layout sync.
 pub const CAPTION_HEIGHT_LOGICAL: f32 = 30.0;
 /// Logical width (points) of each right-aligned caption button (`—`, `□`/`❐`, `✕`).
 pub const CAPTION_BUTTON_WIDTH_LOGICAL: f32 = 46.0;
@@ -140,6 +140,22 @@ pub const CAPTION_BUTTON_WIDTH_LOGICAL: f32 = 46.0;
 pub const CAPTION_TOP_RESIZE_LOGICAL: f32 = 6.0;
 /// Logical width (points) of the top-left / top-right corner resize grip when not maximized.
 pub const CAPTION_CORNER_WIDTH_LOGICAL: f32 = 8.0;
+
+static LIVE_CAPTION_HEIGHT_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(CAPTION_HEIGHT_LOGICAL.to_bits());
+
+/// Updates the active caption bar logical height used by Win32 `WM_NCHITTEST` hit-testing.
+pub fn set_live_caption_height_logical(height: f32) {
+    if height.is_finite() && height > 0.0 {
+        LIVE_CAPTION_HEIGHT_BITS.store(height.to_bits(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Reads the live caption bar logical height synced from the latest UI frame.
+#[must_use]
+pub fn live_caption_height_logical() -> f32 {
+    f32::from_bits(LIVE_CAPTION_HEIGHT_BITS.load(std::sync::atomic::Ordering::Acquire))
+}
 
 pub const HTNOWHERE: isize = 0;
 pub const HTCLIENT: isize = 1;
@@ -149,8 +165,8 @@ pub const HTTOPLEFT: isize = 13;
 pub const HTTOPRIGHT: isize = 14;
 
 /// Classifies screen coordinates `(x, y)` inside the top caption strip of the main window client
-/// rect, returning `Some(HT*)` for top resize borders, client-owned `—`/`□`/`✕` buttons, and the
-/// draggable caption area, or `None` to delegate to the default window procedure.
+/// rect using [`CAPTION_HEIGHT_LOGICAL`].
+#[cfg(test)]
 #[must_use]
 #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
 pub fn classify_caption_hit(
@@ -164,6 +180,36 @@ pub fn classify_caption_hit(
     is_zoomed: bool,
     modal_blocked: bool,
 ) -> Option<isize> {
+    classify_caption_hit_with_height(
+        x,
+        y,
+        client_left,
+        client_top,
+        client_right,
+        client_bottom,
+        scale,
+        is_zoomed,
+        modal_blocked,
+        CAPTION_HEIGHT_LOGICAL,
+    )
+}
+
+/// Classifies screen coordinates `(x, y)` inside a dynamic `caption_height_logical` caption strip
+/// at the top of the main window client rect, returning `Some(HT*)` or `None` to delegate.
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+pub fn classify_caption_hit_with_height(
+    x: i32,
+    y: i32,
+    client_left: i32,
+    client_top: i32,
+    client_right: i32,
+    client_bottom: i32,
+    scale: f32,
+    is_zoomed: bool,
+    modal_blocked: bool,
+    caption_height_logical: f32,
+) -> Option<isize> {
     if x < client_left || x >= client_right || y < client_top || y >= client_bottom {
         return None;
     }
@@ -172,10 +218,15 @@ pub fn classify_caption_hit(
     } else {
         1.0
     };
+    let caption_h = if caption_height_logical.is_finite() && caption_height_logical > 0.0 {
+        caption_height_logical
+    } else {
+        CAPTION_HEIGHT_LOGICAL
+    };
     let rel_y = y - client_top;
     let top_border_px = (CAPTION_TOP_RESIZE_LOGICAL * scale).round() as i32;
     let corner_w_px = (CAPTION_CORNER_WIDTH_LOGICAL * scale).round() as i32;
-    let caption_h_px = (CAPTION_HEIGHT_LOGICAL * scale).round() as i32;
+    let caption_h_px = (caption_h * scale).round() as i32;
     let btn_w_px = (CAPTION_BUTTON_WIDTH_LOGICAL * scale).round() as i32;
     let buttons_w_px = 3 * btn_w_px;
 
@@ -1523,7 +1574,7 @@ mod native {
                 let scale = dpi as f32 / 96.0;
                 // SAFETY: `IsZoomed` queries maximized state of `hwnd`.
                 let zoomed = unsafe { IsZoomed(hwnd) } != 0;
-                if let Some(hit) = super::classify_caption_hit(
+                if let Some(hit) = super::classify_caption_hit_with_height(
                     x,
                     y,
                     origin.x,
@@ -1533,6 +1584,7 @@ mod native {
                     scale,
                     zoomed,
                     blocked,
+                    super::live_caption_height_logical(),
                 ) {
                     return hit;
                 }
@@ -2375,6 +2427,44 @@ mod tests {
             classify_caption_hit(1080, 118, 100, 100, 1100, 800, 1.0, false, true),
             Some(HTCLIENT)
         );
+    }
+
+    #[test]
+    fn dynamic_caption_height_updates_hit_test_boundary() {
+        let prev = live_caption_height_logical();
+        set_live_caption_height_logical(21.0);
+        assert!((live_caption_height_logical() - 21.0).abs() < f32::EPSILON);
+        assert_eq!(
+            classify_caption_hit_with_height(
+                350,
+                120,
+                100,
+                100,
+                1100,
+                800,
+                1.0,
+                false,
+                false,
+                live_caption_height_logical(),
+            ),
+            Some(HTCAPTION)
+        );
+        assert_eq!(
+            classify_caption_hit_with_height(
+                350,
+                121,
+                100,
+                100,
+                1100,
+                800,
+                1.0,
+                false,
+                false,
+                live_caption_height_logical(),
+            ),
+            None
+        );
+        set_live_caption_height_logical(prev);
     }
 
     #[test]

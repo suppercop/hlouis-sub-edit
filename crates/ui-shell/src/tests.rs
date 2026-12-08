@@ -362,7 +362,16 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub v0"
+        "Demons' Crest - 05.ass - HLouisSub Beta 15"
+    );
+
+    // Indexing progress belongs on viewports, never inside the window title.
+    shell.indexing_progress = Some("Indexing video 42%".to_owned());
+    shell.video_indexing_progress = Some("Indexing video 42%".to_owned());
+    shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
+    assert_eq!(
+        shell.window_title(),
+        "Demons' Crest - 05.ass - HLouisSub Beta 15"
     );
 
     shell
@@ -372,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub v0"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 15"
     );
 }
 
@@ -1124,7 +1133,7 @@ fn assert_edit_menu_w8_structure(
 ) {
     // Edit menu: initial "Nothing to undo" & "Nothing to redo", no Paste Lines Over / Join Lines / Split Line,
     // plus Find / Find Next, Find and Replace..., Spell Check, Normalize tone marks, Select Lines by Style,
-    // Clean Whitespace & Line Break..., and Auto-Save in final group.
+    // Clean Text & Punctuation..., and Auto-Save in final group.
     harness
         .query_all_by_label("Edit")
         .next()
@@ -1140,7 +1149,7 @@ fn assert_edit_menu_w8_structure(
     assert!(harness.query_by_label("Select Lines by Style...").is_some());
     assert!(
         harness
-            .query_by_label("Clean Whitespace & Line Break...")
+            .query_by_label("Clean Text & Punctuation...")
             .is_some()
     );
     assert!(harness.query_by_label("Auto-Save").is_some());
@@ -4593,4 +4602,402 @@ fn w14_pending_font_defs_deferred_while_modal_open_then_applied_after_close() {
             .contains_key("hlouis_deferred_test")),
         "deferred font defs must be applied once modal closes"
     );
+}
+
+#[test]
+fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn collect_galleys(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => {
+                out.push((
+                    ts.galley.job.text.clone(),
+                    Rect::from_min_size(ts.pos, ts.galley.size()),
+                ));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_galleys(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for locale in [Locale::En, Locale::Vi] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.fonts_installed = true;
+        shell.set_locale(locale);
+        shell.grid.row_height = 24.0;
+        shell.status_message = "Ready".to_owned();
+        shell.scene_detect_status = SceneDetectUiStatus::Running(42);
+
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+        let s = shell_rc.borrow();
+        let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
+        let menu_h = s.grid.row_height * (2.0 / 3.0);
+        assert!(
+            file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
+            "menu bar button rect {file_r:?} must fit inside (2/3)*H = {menu_h}"
+        );
+
+        let mut galleys = Vec::new();
+        for cs in &out.shapes {
+            collect_galleys(&cs.shape, &mut galleys);
+        }
+        let menu_needle = match locale {
+            Locale::En => "Subtitle",
+            Locale::Vi => "Phụ đề",
+        };
+        let menu_rect = galleys
+            .iter()
+            .find(|(t, _)| t == menu_needle)
+            .map(|(_, r)| *r)
+            .expect("menu label rendered");
+        assert!(
+            menu_rect.top() >= 0.0 && menu_rect.bottom() <= menu_h + 0.5,
+            "menu text {menu_needle:?} rect {menu_rect:?} clipped in {menu_h}px bar"
+        );
+
+        let status_h = (s.grid.row_height * 0.5).max(10.0);
+        let status_y0 = 800.0 - status_h;
+        let status_rect = galleys
+            .iter()
+            .find(|(t, _)| t == "Ready")
+            .map(|(_, r)| *r)
+            .expect("status bar text rendered");
+        assert!(
+            (status_rect.center().x - 640.0).abs() < 2.0,
+            "status text should center horizontally: {status_rect:?}"
+        );
+        assert!(
+            (status_rect.center().y - (status_y0 + status_h * 0.5)).abs() < 2.0,
+            "status text should center vertically inside 0.5*H bar ({status_y0}..800): {status_rect:?}"
+        );
+
+        let sd_needle = match locale {
+            Locale::En => "Scene Detect: 42%",
+            Locale::Vi => "Nhận diện chuyển cảnh: 42%",
+        };
+        let sd_rect = galleys
+            .iter()
+            .find(|(t, _)| t == sd_needle)
+            .map(|(_, r)| *r)
+            .expect("toolbar scene detect badge rendered");
+        assert!(
+            sd_rect.right() > 1000.0
+                && sd_rect.top() >= menu_h
+                && sd_rect.bottom() <= menu_h + 1.0 + s.grid.row_height + 0.5,
+            "scene detect badge should sit right-aligned on toolbar row: {sd_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn w15_editbox_timing_change_immediately_syncs_audio_video_and_scrolls_viewport() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line 0"),
+    );
+    let mut shell = AppShell::new(script);
+    shell.fonts_installed = true;
+    shell.attach_audio(
+        120_000,
+        audio_view::TimelineMarkerIndex::new(vec![], vec![]),
+    );
+    shell.audio.viewport.width_px = 400.0;
+    shell.audio.viewport.ms_per_px = 10.0; // visible span = 4,000 ms (0..4,000 ms)
+    shell.audio.viewport.scroll_to_ms(0.0, true);
+    let orig_zoom = shell.audio.viewport.ms_per_px;
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    // 1. Live Time edit jumping End to 0:00:50.00 (outside visible 0..4,000 ms window).
+    h.get_by_label("End").focus();
+    h.run();
+    let end_id = h.ctx.memory(egui::Memory::focused).expect("focused End id");
+    if let Some(mut te_state) = egui::TextEdit::load_state(&h.ctx, end_id) {
+        te_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(5),
+            )));
+        te_state.store(&h.ctx, end_id);
+    }
+    // Overwrite "0:00:03.00" second-tens '0' -> '5' => "0:00:53.00" (53,000 ms).
+    h.get_by_label("End").type_text("5");
+    h.step();
+
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.audio.active_selection.end_ms, 53_000);
+        assert_eq!(s.video.active_line_end_ms, 53_000);
+        assert_eq!(s.dialogue_timing.selection_ms().end_ms, 53_000);
+        assert!(
+            (s.audio.viewport.ms_per_px - orig_zoom).abs() < 1e-6,
+            "horizontal zoom must remain preserved"
+        );
+        let vis = s.audio.viewport.visible_range_ms();
+        assert!(
+            s.audio.viewport.scroll_ms > 0.0 && vis.end_ms >= 53_000,
+            "audio viewport must scroll immediately to show newly edited 53,000ms bound: scroll={} vis={vis:?}",
+            s.audio.viewport.scroll_ms
+        );
+    }
+}
+
+#[test]
+fn w15_audio_video_toolbar_proportions_and_indexing_progress_propagate() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.fonts_installed = true;
+    shell.grid.row_height = 24.0;
+    shell.video_indexing_ratio = Some(0.45);
+    shell.audio_indexing_ratio = Some(0.60);
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    {
+        let s = shell_rc.borrow();
+        assert!((s.audio.toolbar_height - 24.0).abs() < f32::EPSILON);
+        assert!((s.video.left_toolbar_width - 24.0).abs() < f32::EPSILON);
+        assert_eq!(s.video.indexing_progress, Some(0.45));
+        assert_eq!(s.audio.indexing_progress, Some(0.60));
+        assert!(!s.window_title().contains("Indexing"));
+    }
+
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.video_indexing_ratio = None;
+        s.audio_indexing_ratio = None;
+    }
+    h.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.video.indexing_progress, None);
+        assert_eq!(s.audio.indexing_progress, None);
+    }
+}
+
+#[test]
+fn w15_clean_text_dialog_live_preview_refreshes_on_toggle_select_and_deselect_all() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "Wait.."),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Hả！？"),
+    );
+
+    let mut shell = AppShell::new(script);
+    shell.doc.set_selection(Some(0), &[0, 1]);
+    shell.execute_command("hlouis/clean_whitespace");
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(2)
+    );
+    assert!(h.query_by_label("Would clean 2 line(s).").is_some());
+
+    h.get_by_label("Fix ellipsis (.. / .... -> ...)").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(1)
+    );
+    assert!(h.query_by_label("Would clean 1 line(s).").is_some());
+
+    h.get_by_label("Normalize fullwidth punctuation").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0)
+    );
+    assert!(h.query_by_label("Would clean 0 line(s).").is_some());
+
+    h.get_by_label("Select All").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(2)
+    );
+    assert!(h.query_by_label("Would clean 2 line(s).").is_some());
+
+    h.get_by_label("Deselect All").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0)
+    );
+    assert!(h.query_by_label("Would clean 0 line(s).").is_some());
+}
+
+#[test]
+fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for use_async_startup in [false, true] {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().insert_event(
+            0,
+            AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "Tớ đi đầux cho nhé.",
+            ),
+        );
+        let mut shell = AppShell::new(script);
+        shell.doc.set_selection(Some(0), &[0]);
+        shell.grid.model.click(0);
+        if use_async_startup {
+            shell.enable_fast_startup_fonts();
+        }
+        let shell_rc = Rc::new(RefCell::new(shell));
+
+        // Context #1: run frames (and drain async startup fonts when enabled), then drop Harness #1.
+        {
+            let shell_ui = Rc::clone(&shell_rc);
+            let mut h1 = Harness::builder()
+                .with_size(Vec2::new(1120.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+                });
+            h1.run();
+            if use_async_startup {
+                for _ in 0..200 {
+                    h1.step();
+                    if shell_rc.borrow().pending_font_defs.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(
+                    shell_rc.borrow().pending_font_defs.is_none(),
+                    "async startup fonts should finish loading on Context #1"
+                );
+            }
+            assert!(
+                h1.ctx.fonts(|f| {
+                    let defs = f.definitions();
+                    defs.font_data.contains_key(ui_theme::BUNDLED_UI_FONT_NAME)
+                        && defs
+                            .font_data
+                            .contains_key(ui_theme::BUNDLED_MONO_FONT_NAME)
+                }),
+                "Context #1 must have bundled HLouis fonts installed"
+            );
+        }
+
+        // Context #2: brand-new egui::Context on the same AppShell must also receive fonts & style.
+        {
+            let shell_ui = Rc::clone(&shell_rc);
+            let mut h2 = Harness::builder()
+                .with_size(Vec2::new(1120.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+                });
+            h2.run();
+            assert!(
+                h2.ctx.fonts(|f| {
+                    let defs = f.definitions();
+                    defs.font_data.contains_key(ui_theme::BUNDLED_UI_FONT_NAME)
+                        && defs
+                            .font_data
+                            .contains_key(ui_theme::BUNDLED_MONO_FONT_NAME)
+                }),
+                "Context #2 must also install bundled HLouis fonts (use_async_startup={use_async_startup})"
+            );
+            let spacing_x = h2.ctx.global_style().spacing.item_spacing.x;
+            assert!(
+                (spacing_x - 3.0).abs() < 0.01,
+                "Context #2 must also receive AppShell theme style item_spacing.x=3.0, got {spacing_x}"
+            );
+        }
+    }
 }

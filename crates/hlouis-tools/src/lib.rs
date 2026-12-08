@@ -353,7 +353,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
 // 2. Clean Whitespace & Redundant Line Breaks ("HLouis · Dọn khoảng trắng")
 // ===========================================================================
 
-/// Options for the whitespace & redundant line-break cleaner.
+/// Options for the text, whitespace & punctuation cleaner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct CleanOptions {
@@ -365,6 +365,38 @@ pub struct CleanOptions {
     pub collapse_repeated_newlines: bool,
     /// Collapse runs of 2+ cleanable spaces inside visible text to one `' '` (default `false`).
     pub collapse_internal_spaces: bool,
+    /// Normalize runs of 2+ dots (`..`, `....`) and precomposed ellipses (`…`, `‥`, `⋯`) to `...`.
+    pub fix_ellipsis: bool,
+    /// Normalize fullwidth ASCII punctuation (excluding `\`, `{`, `}`) and CJK punctuation equivalents.
+    pub normalize_fullwidth_punctuation: bool,
+}
+
+impl CleanOptions {
+    /// Returns options with all 6 checkboxes checked (`true`).
+    #[must_use]
+    pub const fn all_checked() -> Self {
+        Self {
+            selected_only: true,
+            include_comments: true,
+            collapse_repeated_newlines: true,
+            collapse_internal_spaces: true,
+            fix_ellipsis: true,
+            normalize_fullwidth_punctuation: true,
+        }
+    }
+
+    /// Returns options with all 6 checkboxes unchecked (`false`).
+    #[must_use]
+    pub const fn none_checked() -> Self {
+        Self {
+            selected_only: false,
+            include_comments: false,
+            collapse_repeated_newlines: false,
+            collapse_internal_spaces: false,
+            fix_ellipsis: false,
+            normalize_fullwidth_punctuation: false,
+        }
+    }
 }
 
 /// Before/after diff entry for dry-run preview.
@@ -554,6 +586,241 @@ fn has_special_or_double_space_swar(bytes: &[u8]) -> bool {
     false
 }
 
+/// Maps fullwidth ASCII punctuation in `U+FF01..=U+FF5E` to halfwidth ASCII, excluding
+/// alphanumerics and ASS-syntax characters (`\`, `{`, `}`).
+#[inline]
+const fn map_fullwidth_ascii_punct(c: char) -> Option<char> {
+    let cp = c as u32;
+    if matches!(cp, 0xFF01..=0xFF5E)
+        && let Some(ascii) = char::from_u32(cp - 0xFEE0)
+        && !ascii.is_ascii_alphanumeric()
+        && !matches!(ascii, '\\' | '{' | '}')
+    {
+        return Some(ascii);
+    }
+    None
+}
+
+#[inline]
+const fn is_cjk_or_fullwidth_punct(c: char) -> bool {
+    map_fullwidth_ascii_punct(c).is_some()
+        || matches!(
+            c,
+            '\u{3001}'
+                | '\u{3002}'
+                | '\u{301C}'
+                | '\u{203C}'
+                | '\u{2047}'
+                | '\u{2048}'
+                | '\u{2049}'
+                | '\u{2025}'
+                | '\u{2026}'
+                | '\u{22EF}'
+        )
+}
+
+#[inline]
+fn push_normalized_punct_char(c: char, fix_ellipsis: bool, out: &mut String) {
+    if let Some(ascii) = map_fullwidth_ascii_punct(c) {
+        out.push(ascii);
+        return;
+    }
+    match c {
+        '\u{3001}' => out.push(','),
+        '\u{3002}' => out.push('.'),
+        '\u{301C}' => out.push('~'),
+        '\u{203C}' => out.push_str("!!"),
+        '\u{2047}' => out.push_str("??"),
+        '\u{2048}' => out.push_str("?!"),
+        '\u{2049}' => out.push_str("!?"),
+        '\u{2025}' => out.push_str(if fix_ellipsis { "..." } else { ".." }),
+        '\u{2026}' | '\u{22EF}' => out.push_str("..."),
+        _ => out.push(c),
+    }
+}
+
+#[inline]
+fn flush_dot_run(dot_count: &mut usize, has_precomposed: &mut bool, out: &mut String) {
+    if *dot_count == 0 && !*has_precomposed {
+        return;
+    }
+    if *has_precomposed || *dot_count >= 2 {
+        out.push_str("...");
+    } else {
+        out.push('.');
+    }
+    *dot_count = 0;
+    *has_precomposed = false;
+}
+
+#[inline]
+fn clean_visible_text_run_into(run: &str, opts: CleanOptions, out: &mut String) {
+    if !opts.fix_ellipsis && !opts.normalize_fullwidth_punctuation {
+        out.push_str(run);
+        return;
+    }
+    if !opts.fix_ellipsis {
+        if run.is_ascii() {
+            out.push_str(run);
+            return;
+        }
+        for c in run.chars() {
+            push_normalized_punct_char(c, false, out);
+        }
+        return;
+    }
+    if run.is_ascii() && !run.as_bytes().contains(&b'.') {
+        out.push_str(run);
+        return;
+    }
+    let mut dot_count = 0usize;
+    let mut has_precomposed = false;
+    for c in run.chars() {
+        match c {
+            '.' => {
+                dot_count += 1;
+            }
+            '\u{2025}' | '\u{2026}' | '\u{22EF}' => {
+                has_precomposed = true;
+            }
+            '\u{FF0E}' | '\u{3002}' if opts.normalize_fullwidth_punctuation => {
+                dot_count += 1;
+            }
+            _ => {
+                flush_dot_run(&mut dot_count, &mut has_precomposed, out);
+                if opts.normalize_fullwidth_punctuation {
+                    push_normalized_punct_char(c, true, out);
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    flush_dot_run(&mut dot_count, &mut has_precomposed, out);
+}
+
+/// 8-byte SWAR detector when ellipsis fixing or fullwidth punctuation normalization is enabled.
+#[inline]
+fn has_extended_special_swar(
+    bytes: &[u8],
+    check_double_space: bool,
+    check_double_dot: bool,
+) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut hit = 0u64;
+    let mut prev_sp = false;
+    let mut prev_dot = false;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        hit |= has_byte_swar(w, b'{') | has_byte_swar(w, b'\\');
+        if check_double_space {
+            let sp = has_byte_swar(w, b' ') & HI;
+            hit |= has_byte_swar(w, b'\t') | (sp & (sp >> 8));
+            if prev_sp && chunk[0] == b' ' {
+                return true;
+            }
+            prev_sp = chunk[7] == b' ';
+        }
+        if check_double_dot {
+            let dot = has_byte_swar(w, b'.') & HI;
+            hit |= dot & (dot >> 8);
+            if prev_dot && chunk[0] == b'.' {
+                return true;
+            }
+            prev_dot = chunk[7] == b'.';
+        }
+        if (w & HI) != 0 {
+            hit |= has_byte_swar(w, 0xC2)
+                | has_byte_swar(w, 0x9A)
+                | has_byte_swar(w, 0xE2)
+                | has_byte_swar(w, 0xE3)
+                | has_byte_swar(w, 0xEF);
+        }
+    }
+    if (hit & HI) != 0 {
+        return true;
+    }
+    for &b in remainder {
+        if matches!(b, b'{' | b'\\' | 0xC2 | 0x9A | 0xE2 | 0xE3 | 0xEF)
+            || (check_double_space && b == b'\t')
+        {
+            return true;
+        }
+        if check_double_space {
+            let is_sp = b == b' ';
+            if is_sp && prev_sp {
+                return true;
+            }
+            prev_sp = is_sp;
+        }
+        if check_double_dot {
+            let is_dot = b == b'.';
+            if is_dot && prev_dot {
+                return true;
+            }
+            prev_dot = is_dot;
+        }
+    }
+    false
+}
+
+fn line_might_need_cleaning_extended(input: &str, opts: CleanOptions) -> bool {
+    let bytes = input.as_bytes();
+    if !has_extended_special_swar(bytes, opts.collapse_internal_spaces, opts.fix_ellipsis) {
+        return false;
+    }
+    let mut prev_space = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' || (opts.collapse_internal_spaces && b == b'\t') {
+            return true;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
+            return true;
+        }
+        if opts.fix_ellipsis && b == b'.' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if run_len >= 2 && run_len != 3 {
+                return true;
+            }
+            prev_space = false;
+            continue;
+        }
+        if b >= 0x80 && matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) {
+            if cleanable_space_len(bytes, i) > 0 {
+                return true;
+            }
+            if matches!(b, 0xE2 | 0xE3 | 0xEF)
+                && let Some(c) = input[i..].chars().next()
+            {
+                if (opts.fix_ellipsis && matches!(c, '\u{2025}' | '\u{2026}' | '\u{22EF}'))
+                    || (opts.normalize_fullwidth_punctuation && is_cjk_or_fullwidth_punct(c))
+                {
+                    return true;
+                }
+                i += c.len_utf8();
+                prev_space = false;
+                continue;
+            }
+        }
+        if opts.collapse_internal_spaces {
+            let is_sp = b == b' ';
+            if is_sp && prev_space {
+                return true;
+            }
+            prev_space = is_sp;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Fast O(N) zero-allocation check: returns `true` only if `input` might need cleaning.
 #[inline]
 fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
@@ -565,6 +832,9 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
     let last = bytes[bytes.len() - 1];
     if first == b' ' || first == b'\t' || first == b'{' || last == b' ' || last == b'\t' {
         return true;
+    }
+    if opts.fix_ellipsis || opts.normalize_fullwidth_punctuation {
+        return line_might_need_cleaning_extended(input, opts);
     }
     if !opts.collapse_internal_spaces {
         // SWAR 8-byte scan: clean ASCII and Vietnamese lines with no `{`, `\`, or Unicode space
@@ -871,7 +1141,7 @@ fn clean_line_single_pass(
                 &mut pending_sp,
             );
         }
-        out.push_str(&input[start..i]);
+        clean_visible_text_run_into(&input[start..i], opts, out);
         has_content = true;
         prev_was_drawing = false;
         after_newline = false;
@@ -1305,5 +1575,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clean_text_fixes_ellipses_and_fullwidth_punctuation_safely() {
+        assert_eq!(CleanOptions::default(), CleanOptions::none_checked());
+        let all = CleanOptions::all_checked();
+        assert!(
+            all.selected_only
+                && all.include_comments
+                && all.collapse_repeated_newlines
+                && all.collapse_internal_spaces
+                && all.fix_ellipsis
+                && all.normalize_fullwidth_punctuation
+        );
+
+        let ellipsis_only = CleanOptions {
+            fix_ellipsis: true,
+            ..CleanOptions::default()
+        };
+        let fw_only = CleanOptions {
+            normalize_fullwidth_punctuation: true,
+            ..CleanOptions::default()
+        };
+        let both = CleanOptions {
+            fix_ellipsis: true,
+            normalize_fullwidth_punctuation: true,
+            ..CleanOptions::default()
+        };
+
+        // Ellipsis normalization preserves single periods, decimals, and valid 3-dot ellipses.
+        assert_eq!(clean_one("Wait..", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Wait....", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Wait.......", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Sao vậy……", ellipsis_only), "Sao vậy...");
+        assert_eq!(clean_one("Wait….", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Wait.…", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Wait‥", ellipsis_only), "Wait...");
+        assert_eq!(clean_one("Wait⋯", ellipsis_only), "Wait...");
+
+        let mut buf = String::with_capacity(64);
+        for unchanged in ["Wait...", "End.", "3.14", "v1.0", "Wait... now..."] {
+            assert!(
+                !clean_line_into(unchanged, ellipsis_only, &mut buf),
+                "expected fast zero-alloc skip for {unchanged:?}"
+            );
+            assert!(
+                !clean_line_into(unchanged, both, &mut buf),
+                "expected fast zero-alloc skip with both flags for {unchanged:?}"
+            );
+        }
+        assert!(!clean_line_into("Tiếng Việt sạch", both, &mut buf));
+        assert!(!clean_line_into(
+            "Clean “smart quotes” stay untouched",
+            both,
+            &mut buf
+        ));
+
+        // Fullwidth ASCII punctuation (excluding `\`, `{`, `}`, and alphanumerics) + CJK symbols.
+        assert_eq!(
+            clean_one(
+                "！＂＃＄％＆＇（）＊＋，－．／：；＜＝＞？＠［］＾＿｀｜～",
+                fw_only
+            ),
+            "!\"#$%&'()*+,-./:;<=>?@[]^_`|~"
+        );
+        // Critical ASS syntax safety: NEVER convert fullwidth `\`, `{`, `}`!
+        assert_eq!(clean_one("＼｛b1｝", fw_only), "＼｛b1｝");
+        // Fullwidth digits/letters remain unchanged.
+        assert_eq!(
+            clean_one("０１２ＡＢＣａｂｃ", fw_only),
+            "０１２ＡＢＣａｂｃ"
+        );
+        // CJK punctuation equivalents.
+        assert_eq!(
+            clean_one("A、B。C〜D‼E⁇F⁈G⁉H‥I…J⋯K", fw_only),
+            "A,B.C~D!!E??F?!G!?H..I...J...K"
+        );
+        // Combining both flags + whitespace cleanup + override/drawing protection.
+        assert_eq!(clean_one("Hả！？．．", both), "Hả!?...");
+        assert_eq!(clean_one("Hả！？。。", both), "Hả!?...");
+        assert_eq!(clean_one("End。", both), "End.");
+        assert_eq!(
+            clean_one(r"{\fnＭＳ ゴシック\pos(10.5,20)}  Hả！？..  ", both),
+            r"{\fnＭＳ ゴシック\pos(10.5,20)}Hả!?..."
+        );
+        assert_eq!(
+            clean_one(r"{\p1} m 0..0 l 10..10 {\p0}  Wait..  ", both),
+            r"{\p1} m 0..0 l 10..10 {\p0}Wait..."
+        );
     }
 }

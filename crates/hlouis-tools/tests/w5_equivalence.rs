@@ -140,6 +140,79 @@ fn tokenize_scalar(input: &str) -> Vec<Tok<'_>> {
     toks
 }
 
+fn map_fullwidth_ascii_punct_scalar(c: char) -> Option<char> {
+    let cp = c as u32;
+    if (0xFF01..=0xFF5E).contains(&cp)
+        && let Some(ascii) = char::from_u32(cp - 0xFEE0)
+        && !ascii.is_ascii_alphanumeric()
+        && !matches!(ascii, '\\' | '{' | '}')
+    {
+        return Some(ascii);
+    }
+    None
+}
+
+fn push_punct_scalar(c: char, fix_ellipsis: bool, out: &mut String) {
+    if let Some(ascii) = map_fullwidth_ascii_punct_scalar(c) {
+        out.push(ascii);
+        return;
+    }
+    match c {
+        '\u{3001}' => out.push(','),
+        '\u{3002}' => out.push('.'),
+        '\u{301C}' => out.push('~'),
+        '\u{203C}' => out.push_str("!!"),
+        '\u{2047}' => out.push_str("??"),
+        '\u{2048}' => out.push_str("?!"),
+        '\u{2049}' => out.push_str("!?"),
+        '\u{2025}' => out.push_str(if fix_ellipsis { "..." } else { ".." }),
+        '\u{2026}' | '\u{22EF}' => out.push_str("..."),
+        _ => out.push(c),
+    }
+}
+
+fn clean_text_scalar(s: &str, opts: CleanOptions, out: &mut String) {
+    if !opts.fix_ellipsis && !opts.normalize_fullwidth_punctuation {
+        out.push_str(s);
+        return;
+    }
+    let mut dot_count = 0usize;
+    let mut has_precomposed = false;
+    let flush = |dot_count: &mut usize, has_precomposed: &mut bool, out: &mut String| {
+        if *dot_count == 0 && !*has_precomposed {
+            return;
+        }
+        if *has_precomposed || *dot_count >= 2 {
+            out.push_str("...");
+        } else {
+            out.push('.');
+        }
+        *dot_count = 0;
+        *has_precomposed = false;
+    };
+    for c in s.chars() {
+        if opts.fix_ellipsis {
+            if c == '.'
+                || (opts.normalize_fullwidth_punctuation && matches!(c, '\u{FF0E}' | '\u{3002}'))
+            {
+                dot_count += 1;
+                continue;
+            }
+            if matches!(c, '\u{2025}' | '\u{2026}' | '\u{22EF}') {
+                has_precomposed = true;
+                continue;
+            }
+        }
+        flush(&mut dot_count, &mut has_precomposed, out);
+        if opts.normalize_fullwidth_punctuation {
+            push_punct_scalar(c, opts.fix_ellipsis, out);
+        } else {
+            out.push(c);
+        }
+    }
+    flush(&mut dot_count, &mut has_precomposed, out);
+}
+
 /// Completely independent, zero-SWAR scalar reference implementation of the whitespace cleaner.
 fn reference_clean_scalar(input: &str, opts: CleanOptions) -> String {
     let toks = tokenize_scalar(input);
@@ -185,7 +258,7 @@ fn reference_clean_scalar(input: &str, opts: CleanOptions) -> String {
                 idx += 1;
             }
             Tok::Text(s) => {
-                out.push_str(s);
+                clean_text_scalar(s, opts, &mut out);
                 prev_was_drawing = false;
                 after_newline = false;
                 idx += 1;
@@ -259,29 +332,27 @@ fn assert_matches_reference(input: &str, opts: CleanOptions) {
     );
 }
 
-fn all_clean_options() -> [CleanOptions; 4] {
-    [
-        CleanOptions {
-            collapse_repeated_newlines: false,
-            collapse_internal_spaces: false,
-            ..CleanOptions::default()
-        },
-        CleanOptions {
-            collapse_repeated_newlines: true,
-            collapse_internal_spaces: false,
-            ..CleanOptions::default()
-        },
-        CleanOptions {
-            collapse_repeated_newlines: false,
-            collapse_internal_spaces: true,
-            ..CleanOptions::default()
-        },
-        CleanOptions {
-            collapse_repeated_newlines: true,
-            collapse_internal_spaces: true,
-            ..CleanOptions::default()
-        },
-    ]
+fn all_clean_options() -> [CleanOptions; 16] {
+    let mut out = [CleanOptions::default(); 16];
+    let mut idx = 0usize;
+    for collapse_repeated_newlines in [false, true] {
+        for collapse_internal_spaces in [false, true] {
+            for fix_ellipsis in [false, true] {
+                for normalize_fullwidth_punctuation in [false, true] {
+                    out[idx] = CleanOptions {
+                        selected_only: false,
+                        include_comments: false,
+                        collapse_repeated_newlines,
+                        collapse_internal_spaces,
+                        fix_ellipsis,
+                        normalize_fullwidth_punctuation,
+                    };
+                    idx += 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -366,6 +437,64 @@ fn swar_equivalence_across_tags_newlines_crlf_and_drawings() {
     for input in edge_cases {
         for opts in all_opts {
             assert_matches_reference(input, opts);
+        }
+    }
+}
+
+#[test]
+fn swar_equivalence_across_ellipses_and_fullwidth_chunk_alignments() {
+    let all_opts = all_clean_options();
+    let tokens = [
+        ".",
+        "..",
+        "...",
+        "....",
+        ".....",
+        "…",
+        "……",
+        "….",
+        ".…",
+        "‥",
+        "⋯",
+        "！",
+        "？",
+        "：",
+        "；",
+        "（",
+        "）",
+        "［",
+        "］",
+        "＼",
+        "｛",
+        "｝",
+        "０",
+        "Ａ",
+        "、",
+        "。",
+        "〜",
+        "‼",
+        "⁇",
+        "⁈",
+        "⁉",
+        "．",
+        "！？．．",
+    ];
+    for tok in tokens {
+        for pad in 0..=17 {
+            let prefix = "a".repeat(pad);
+            let suffix = "b".repeat(17 - pad);
+            let cases = [
+                format!("{prefix}{tok}{suffix}"),
+                format!("{tok}{prefix}"),
+                format!("{prefix}{tok}"),
+                format!("  {{\\fnＭＳ}}{prefix}  {tok}  {suffix}  {{\\r}}  "),
+                format!("{{\\p1}} m 0..0 l 10..10 {{\\p0}}  {prefix}{tok}  "),
+            ];
+            for s in &cases {
+                for opts in all_opts {
+                    assert_matches_reference(s, opts);
+                }
+            }
         }
     }
 }

@@ -73,6 +73,45 @@ fn format_numeric_grid_cell<'a>(
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
+/// Applies primary-click fold toggling or row selection with Aegisub `MakeRowVisible` scrolling.
+#[allow(clippy::too_many_arguments)]
+fn apply_row_primary_click(
+    ui: &Ui,
+    state: &mut SubtitleGridState,
+    row_idx: usize,
+    row_rect: Rect,
+    pointer_pos: Option<Pos2>,
+    shift_down: bool,
+    ctrl_down: bool,
+    action: &mut Option<GridAction>,
+) {
+    let clicked_fold = state.model.fold_header_at(row_idx).is_some()
+        && pointer_pos.is_some_and(|p| p.x <= row_rect.left() + 14.0);
+    if clicked_fold {
+        if state.model.toggle_fold_at(row_idx) {
+            *action = Some(GridAction::FoldChanged);
+        }
+        return;
+    }
+    if shift_down {
+        state.model.shift_click(row_idx);
+    } else if ctrl_down {
+        state.model.ctrl_click(row_idx);
+    } else {
+        state.model.click(row_idx);
+    }
+    // Aegisub MakeRowVisible: if the clicked row is partly clipped at the top or
+    // bottom of the viewport, scroll by the minimum amount to show it fully.
+    let clip = ui.clip_rect();
+    if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5 {
+        state.scroll_to_active_requested = true;
+        ui.ctx().request_repaint();
+    }
+    *action = Some(GridAction::SelectionChanged {
+        active: state.model.active_row(),
+    });
+}
+
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
 pub fn show_subtitle_grid(
     ui: &mut Ui,
@@ -205,9 +244,9 @@ pub fn show_subtitle_grid_with_second_sub(
     let font_body = FontId::proportional(12.0);
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
-    // 1. Read keyboard modifiers & navigation in a single `input` lock acquisition.
+    // 1. Read keyboard modifiers, navigation, wheel/pointer flags in a single `input` lock acquisition.
     let wants_kb = ctx.egui_wants_keyboard_input();
-    let (shift_down, ctrl_down, nav) = ui.input(|i| {
+    let (shift_down, ctrl_down, nav, has_wheel_event, pointer_down) = ui.input(|i| {
         let shift = i.modifiers.shift;
         let ctrl = i.modifiers.command || i.modifiers.ctrl;
         let nav = if wants_kb
@@ -232,7 +271,13 @@ pub fn show_subtitle_grid_with_second_sub(
         } else {
             None
         };
-        (shift, ctrl, nav)
+        let wheel = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::MouseWheel { delta: d, .. } if d.x != 0.0 || d.y != 0.0
+            )
+        });
+        (shift, ctrl, nav, wheel, i.pointer.any_down())
     });
     if let Some(dir) = nav {
         let row_stride = state.row_height;
@@ -357,15 +402,9 @@ pub fn show_subtitle_grid_with_second_sub(
     // new fonts / pixels-per-point); see `GalleyEpoch`.
     let generation = state.galley_epoch.sync(&ctx);
     let font_bits = font_body.size.to_bits();
+    let catalog_locale = catalog.locale();
     for &(col, col_idx, x_rel, col_w) in active_cols {
         let hx = header_rect.left() + x_rel;
-        let label = catalog
-            .get(SubtitleGridState::column_header_key(col))
-            .unwrap_or(if col == GridColumn::Second {
-                "Second"
-            } else {
-                "?"
-            });
         let header_slot = if col == GridColumn::Second {
             &mut state.second_header_galley
         } else {
@@ -376,16 +415,23 @@ pub fn show_subtitle_grid_with_second_sub(
                 if c.generation == generation
                     && c.font_bits == font_bits
                     && c.color == header_text_col
-                    && c.label == label =>
+                    && c.locale == catalog_locale =>
             {
                 Arc::clone(&c.galley)
             }
             slot => {
+                let label = catalog
+                    .get(SubtitleGridState::column_header_key(col))
+                    .unwrap_or(if col == GridColumn::Second {
+                        "Second"
+                    } else {
+                        "?"
+                    });
                 let built = ctx.fonts_mut(|f| {
                     f.layout_no_wrap(label.to_owned(), font_body.clone(), header_text_col)
                 });
                 *slot = Some(CachedHeaderGalley {
-                    label: label.to_owned(),
+                    locale: catalog_locale,
                     font_bits,
                     color: header_text_col,
                     generation,
@@ -648,6 +694,12 @@ pub fn show_subtitle_grid_with_second_sub(
         let has_spell_rows = state.spell.enabled && !state.spell.rows.is_empty();
 
         let rev = state.grid_rev;
+        let mut active_cols_mask: u16 = 0;
+        for &(col, col_idx, _, _) in active_cols {
+            if col != GridColumn::Second {
+                active_cols_mask |= 1u16 << col_idx;
+            }
+        }
         for &(vis_idx, row_idx) in vis_rows {
             if state.row_cache_idx.get(row_idx).copied() == Some(u32::MAX)
                 && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
@@ -677,6 +729,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 cache_slot.font_bits = font_bits;
                 cache_slot.generation = generation;
                 cache_slot.warm = false;
+                cache_slot.ready_mask = 0;
                 cache_slot.marker_xs.clear();
                 cache_slot.text_x_offset = 0.0;
                 for c in &mut cache_slot.cols {
@@ -686,13 +739,22 @@ pub fn show_subtitle_grid_with_second_sub(
                 cache_slot.warm = true;
                 if cache_slot.cps_rev != row.cps_rev {
                     cache_slot.cps_rev = row.cps_rev;
-                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Cps)] = None;
+                    let cps_idx = SubtitleGridState::column_index(GridColumn::Cps);
+                    cache_slot.cols[cps_idx] = None;
+                    cache_slot.ready_mask &= !(1u16 << cps_idx);
                 }
                 if cache_slot.text_rev != row.text_rev {
                     cache_slot.text_rev = row.text_rev;
-                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Text)] = None;
+                    let text_idx = SubtitleGridState::column_index(GridColumn::Text);
+                    cache_slot.cols[text_idx] = None;
+                    cache_slot.ready_mask &= !(1u16 << text_idx);
                     cache_slot.marker_xs.clear();
                     cache_slot.text_x_offset = 0.0;
+                }
+                if (cache_slot.ready_mask & active_cols_mask) == active_cols_mask
+                    && second_sub_active.is_none()
+                {
+                    continue;
                 }
             }
 
@@ -763,7 +825,11 @@ pub fn show_subtitle_grid_with_second_sub(
                     }
                     continue;
                 }
+                if (cache_slot.ready_mask & (1u16 << col_idx)) != 0 {
+                    continue;
+                }
                 if cache_slot.cols[col_idx].is_some() {
+                    cache_slot.ready_mask |= 1u16 << col_idx;
                     continue;
                 }
                 let is_empty = match col {
@@ -783,7 +849,26 @@ pub fn show_subtitle_grid_with_second_sub(
                         rs.galley_ptr = 0;
                         rs.underlines.clear();
                     }
+                    cache_slot.ready_mask |= 1u16 << col_idx;
                     continue;
+                }
+                if matches!(
+                    col,
+                    GridColumn::Layer
+                        | GridColumn::MarginL
+                        | GridColumn::MarginR
+                        | GridColumn::MarginV
+                ) {
+                    let val = match col {
+                        GridColumn::Layer => row.layer,
+                        GridColumn::MarginL => row.margin_l,
+                        GridColumn::MarginR => row.margin_r,
+                        _ => row.margin_v,
+                    };
+                    if (0..10).contains(&val) {
+                        cache_slot.ready_mask |= 1u16 << col_idx;
+                        continue;
+                    }
                 }
                 if is_numeric_grid_col(col) {
                     if !cache_slot.warm || viewport_scrolled {
@@ -913,7 +998,9 @@ pub fn show_subtitle_grid_with_second_sub(
                             }
                             continue;
                         }
-                        if cache_slot.cols[col_idx].is_some() {
+                        if (cache_slot.ready_mask & (1u16 << col_idx)) != 0
+                            || cache_slot.cols[col_idx].is_some()
+                        {
                             continue;
                         }
                         let is_empty = match col {
@@ -926,7 +1013,26 @@ pub fn show_subtitle_grid_with_second_sub(
                             _ => false,
                         };
                         if is_empty {
+                            cache_slot.ready_mask |= 1u16 << col_idx;
                             continue;
+                        }
+                        if matches!(
+                            col,
+                            GridColumn::Layer
+                                | GridColumn::MarginL
+                                | GridColumn::MarginR
+                                | GridColumn::MarginV
+                        ) {
+                            let val = match col {
+                                GridColumn::Layer => row.layer,
+                                GridColumn::MarginL => row.margin_l,
+                                GridColumn::MarginR => row.margin_r,
+                                _ => row.margin_v,
+                            };
+                            if (0..10).contains(&val) {
+                                cache_slot.ready_mask |= 1u16 << col_idx;
+                                continue;
+                            }
                         }
                         if is_numeric_grid_col(col) {
                             if !cache_slot.warm || viewport_scrolled || numeric_budget == 0 {
@@ -1052,6 +1158,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             GridColumn::Second => continue,
                         };
                         cache_slot.cols[col_idx] = Some(built);
+                        cache_slot.ready_mask |= 1u16 << col_idx;
                     }
                 }
             });
@@ -1075,8 +1182,15 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut body_left = 0.0_f32;
         let mut digit_buf = [0u8; 16];
         let active_row = state.model.active_row();
+        let batch_body_resp = if !a11y_enabled && !vis_rows.is_empty() {
+            #[allow(clippy::cast_precision_loss)]
+            let total_h = (vis_rows.len() as f32) * row_height;
+            Some(ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click()))
+        } else {
+            None
+        };
 
-        for &(vis_idx, row_idx) in vis_rows {
+        for (local_i, &(vis_idx, row_idx)) in vis_rows.iter().enumerate() {
             let Some(&row_slot_u32) = state.row_cache_idx.get(row_idx) else {
                 continue;
             };
@@ -1093,8 +1207,39 @@ pub fn show_subtitle_grid_with_second_sub(
             let is_vis_frame =
                 video_time_cs.is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
 
-            let (row_rect, resp) =
-                ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click());
+            let (row_rect, row_resp) = if let Some((batch_rect, _)) = batch_body_resp {
+                #[allow(clippy::cast_precision_loss)]
+                let top = batch_rect.top() + (local_i as f32) * row_height;
+                (
+                    Rect::from_min_max(
+                        Pos2::new(batch_rect.left(), top),
+                        Pos2::new(batch_rect.right(), top + row_height),
+                    ),
+                    None,
+                )
+            } else {
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click());
+                if a11y_enabled {
+                    a11y::emit_grid_row(
+                        &ctx,
+                        resp.id,
+                        vis_idx,
+                        row_idx,
+                        row.start_cs,
+                        row.end_cs,
+                        row.style.as_ref(),
+                        &row.display_text,
+                        is_selected,
+                        is_active,
+                        r,
+                    );
+                    if is_active {
+                        a11y_active_node = Some(resp.id.accesskit_id());
+                    }
+                }
+                (r, Some(resp))
+            };
             let y_top = snap_px(row_rect.top(), ppp);
             let y_bot = snap_px(row_rect.bottom(), ppp);
             let row_fill_rect = Rect::from_min_max(
@@ -1106,25 +1251,6 @@ pub fn show_subtitle_grid_with_second_sub(
                 body_left = row_rect.left();
             }
             last_row_bottom = y_bot;
-
-            if a11y_enabled {
-                a11y::emit_grid_row(
-                    &ctx,
-                    resp.id,
-                    vis_idx,
-                    row_idx,
-                    row.start_cs,
-                    row.end_cs,
-                    row.style.as_ref(),
-                    &row.display_text,
-                    is_selected,
-                    is_active,
-                    row_rect,
-                );
-                if is_active {
-                    a11y_active_node = Some(resp.id.accesskit_id());
-                }
-            }
 
             let bg = if use_classic_light {
                 if is_active || is_selected {
@@ -1173,122 +1299,304 @@ pub fn show_subtitle_grid_with_second_sub(
 
             for &(col, col_idx, x_rel, col_w) in active_cols {
                 let cx = row_rect.left() + x_rel;
-                let cell_rect =
-                    Rect::from_min_max(Pos2::new(cx, y_top), Pos2::new(cx + col_w, y_bot));
-
-                if col == GridColumn::Second {
-                    if let Some(sec) = second_sub_active
-                        && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
-                        && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
-                    {
-                        let sec_col = if is_selected || is_active {
-                            crate::contrast_second_sub_col(bg, sec_slot.matched, palette)
-                        } else if sec_slot.matched {
-                            second_matched_col
-                        } else {
-                            second_unmatched_col
-                        };
-                        if let Some(ref cell_galley) = sec_slot.galley {
-                            let gsize = cell_galley.size();
-                            let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
-                            if gsize.x + CELL_LEFT_PAD > col_w {
-                                clipped_cells.push(ClippedCellGalley {
-                                    col_idx,
-                                    tall_clip: (gsize.y > row_height).then_some(cell_rect),
-                                    pos,
-                                    galley: Arc::clone(cell_galley),
-                                    color: sec_col,
-                                });
-                            } else {
-                                shapes.push(Shape::galley(pos, Arc::clone(cell_galley), sec_col));
-                            }
-                        } else if sec_slot.matched
-                            && let Some(ref txt) = sec_slot.ascii_text
-                            && !txt.is_empty()
+                match col {
+                    GridColumn::Second => {
+                        if let Some(sec) = second_sub_active
+                            && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
+                            && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
                         {
-                            state.ascii_galleys.push_plain_ascii(
-                                &mut shapes,
-                                txt,
-                                cx,
-                                cy,
-                                col_w,
-                                sec_col,
-                            );
+                            let sec_col = if is_selected || is_active {
+                                crate::contrast_second_sub_col(bg, sec_slot.matched, palette)
+                            } else if sec_slot.matched {
+                                second_matched_col
+                            } else {
+                                second_unmatched_col
+                            };
+                            if let Some(ref cell_galley) = sec_slot.galley {
+                                let gsize = cell_galley.size();
+                                let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
+                                if gsize.x + CELL_LEFT_PAD > col_w {
+                                    let cell_rect = Rect::from_min_max(
+                                        Pos2::new(cx, y_top),
+                                        Pos2::new(cx + col_w, y_bot),
+                                    );
+                                    clipped_cells.push(ClippedCellGalley {
+                                        col_idx,
+                                        tall_clip: (gsize.y > row_height).then_some(cell_rect),
+                                        pos,
+                                        galley: Arc::clone(cell_galley),
+                                        color: sec_col,
+                                    });
+                                } else {
+                                    shapes.push(Shape::galley(
+                                        pos,
+                                        Arc::clone(cell_galley),
+                                        sec_col,
+                                    ));
+                                }
+                            } else if sec_slot.matched
+                                && let Some(ref txt) = sec_slot.ascii_text
+                                && !txt.is_empty()
+                            {
+                                state.ascii_galleys.push_plain_ascii(
+                                    &mut shapes,
+                                    txt,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    sec_col,
+                                );
+                            }
                         }
                     }
-                    continue;
-                }
-
-                let mut cell_text_col = text_col;
-                if col == GridColumn::LineNumber {
-                    if let Some(num_base) = state.line_num_bg_override {
-                        let num_bg = if is_active || is_selected {
-                            Color32::from_rgb(
-                                num_base.r().saturating_sub(24),
-                                num_base.g().saturating_sub(14),
-                                num_base.b().saturating_sub(18),
-                            )
-                        } else {
-                            num_base
-                        };
-                        cell_text_col = crate::contrast_ink_for_fill(num_bg, palette);
-                        shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
-                    } else if use_classic_light {
-                        let num_bg = if is_active || is_selected {
-                            Color32::from_rgb(156, 226, 180)
-                        } else {
-                            Color32::from_rgb(196, 236, 201)
-                        };
-                        shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
-                    }
-                    if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
-                        let mx = cell_rect.left() + 6.0;
-                        let my = cell_rect.center().y;
-                        let tri = if collapsed {
-                            vec![
-                                Pos2::new(mx - 2.5, my - 3.5),
-                                Pos2::new(mx + 3.0, my),
-                                Pos2::new(mx - 2.5, my + 3.5),
-                            ]
-                        } else {
-                            vec![
-                                Pos2::new(mx - 3.5, my - 2.0),
-                                Pos2::new(mx + 3.5, my - 2.0),
-                                Pos2::new(mx, my + 3.0),
-                            ]
-                        };
-                        shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
-                    }
-                } else if col == GridColumn::Cps && !row.cps_exempt {
-                    let cps = row.cps;
-                    if cps >= state.cps_error_threshold {
-                        let tint = if use_classic_light {
-                            Color32::from_rgb(248, 166, 166)
-                        } else {
-                            Color32::from_rgba_unmultiplied(215, 55, 55, 110)
-                        };
-                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
-                    } else if cps >= state.cps_warn_threshold {
-                        let tint = if use_classic_light {
-                            Color32::from_rgb(255, 214, 214)
-                        } else {
-                            Color32::from_rgba_unmultiplied(215, 85, 85, 62)
-                        };
-                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
-                    }
-                }
-
-                if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
-                    let gsize = cell_galley.size();
-                    match col {
-                        GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps => {
+                    GridColumn::LineNumber => {
+                        let cell_rect =
+                            Rect::from_min_max(Pos2::new(cx, y_top), Pos2::new(cx + col_w, y_bot));
+                        let mut cell_text_col = text_col;
+                        if let Some(num_base) = state.line_num_bg_override {
+                            let num_bg = if is_active || is_selected {
+                                Color32::from_rgb(
+                                    num_base.r().saturating_sub(24),
+                                    num_base.g().saturating_sub(14),
+                                    num_base.b().saturating_sub(18),
+                                )
+                            } else {
+                                num_base
+                            };
+                            cell_text_col = crate::contrast_ink_for_fill(num_bg, palette);
+                            shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
+                        } else if use_classic_light {
+                            let num_bg = if is_active || is_selected {
+                                Color32::from_rgb(156, 226, 180)
+                            } else {
+                                Color32::from_rgb(196, 236, 201)
+                            };
+                            shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
+                        }
+                        if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
+                            let mx = cell_rect.left() + 6.0;
+                            let my = cell_rect.center().y;
+                            let tri = if collapsed {
+                                vec![
+                                    Pos2::new(mx - 2.5, my - 3.5),
+                                    Pos2::new(mx + 3.0, my),
+                                    Pos2::new(mx - 2.5, my + 3.5),
+                                ]
+                            } else {
+                                vec![
+                                    Pos2::new(mx - 3.5, my - 2.0),
+                                    Pos2::new(mx + 3.5, my - 2.0),
+                                    Pos2::new(mx, my + 3.0),
+                                ]
+                            };
+                            shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
+                        }
+                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 cell_text_col,
                             ));
+                        } else {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let bytes = format_u32_bytes((row_idx + 1) as u32, &mut digit_buf);
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                true,
+                                cell_text_col,
+                            );
                         }
-                        GridColumn::Text => {
+                    }
+                    GridColumn::Cps => {
+                        if !row.cps_exempt {
+                            let cps = row.cps;
+                            if cps >= state.cps_error_threshold {
+                                let cell_rect = Rect::from_min_max(
+                                    Pos2::new(cx, y_top),
+                                    Pos2::new(cx + col_w, y_bot),
+                                );
+                                let tint = if use_classic_light {
+                                    Color32::from_rgb(248, 166, 166)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(215, 55, 55, 110)
+                                };
+                                shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
+                            } else if cps >= state.cps_warn_threshold {
+                                let cell_rect = Rect::from_min_max(
+                                    Pos2::new(cx, y_top),
+                                    Pos2::new(cx + col_w, y_bot),
+                                );
+                                let tint = if use_classic_light {
+                                    Color32::from_rgb(255, 214, 214)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(215, 85, 85, 62)
+                                };
+                                shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
+                            }
+                        }
+                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        } else {
+                            let bytes = format_u32_bytes(row.cps, &mut digit_buf);
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                true,
+                                text_col,
+                            );
+                        }
+                    }
+                    GridColumn::Layer => {
+                        if let Ok(d) = u32::try_from(row.layer)
+                            && d < 10
+                        {
+                            state.ascii_galleys.push_small_u32(
+                                &mut shapes,
+                                d,
+                                cx,
+                                cy,
+                                col_w,
+                                true,
+                                text_col,
+                            );
+                        } else if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        } else {
+                            let bytes = format_i32_bytes(row.layer, &mut digit_buf);
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                true,
+                                text_col,
+                            );
+                        }
+                    }
+                    GridColumn::MarginL | GridColumn::MarginR | GridColumn::MarginV => {
+                        let val = match col {
+                            GridColumn::MarginL => row.margin_l,
+                            GridColumn::MarginR => row.margin_r,
+                            _ => row.margin_v,
+                        };
+                        if let Ok(d) = u32::try_from(val)
+                            && d < 10
+                        {
+                            state.ascii_galleys.push_small_u32(
+                                &mut shapes,
+                                d,
+                                cx,
+                                cy,
+                                col_w,
+                                false,
+                                text_col,
+                            );
+                        } else if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        } else {
+                            let bytes = format_i32_bytes(val, &mut digit_buf);
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                false,
+                                text_col,
+                            );
+                        }
+                    }
+                    GridColumn::Start | GridColumn::End => {
+                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        } else {
+                            let cs = if col == GridColumn::Start {
+                                row.start_cs
+                            } else {
+                                row.end_cs
+                            };
+                            let bytes = format_ass_time_bytes(cs, &mut digit_buf);
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                false,
+                                text_col,
+                            );
+                        }
+                    }
+                    GridColumn::Effect | GridColumn::Actor | GridColumn::Style => {
+                        let s = match col {
+                            GridColumn::Effect => row.effect.as_str(),
+                            GridColumn::Actor => row.actor.as_str(),
+                            _ => row.style.as_ref(),
+                        };
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
+                            let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
+                            if gsize.x + CELL_LEFT_PAD > col_w {
+                                let cell_rect = Rect::from_min_max(
+                                    Pos2::new(cx, y_top),
+                                    Pos2::new(cx + col_w, y_bot),
+                                );
+                                clipped_cells.push(ClippedCellGalley {
+                                    col_idx,
+                                    tall_clip: (gsize.y > row_height).then_some(cell_rect),
+                                    pos,
+                                    galley: Arc::clone(cell_galley),
+                                    color: text_col,
+                                });
+                            } else {
+                                shapes.push(Shape::galley(pos, Arc::clone(cell_galley), text_col));
+                            }
+                        } else if col != GridColumn::Style {
+                            state.ascii_galleys.push_plain_ascii(
+                                &mut shapes,
+                                s,
+                                cx,
+                                cy,
+                                col_w,
+                                text_col,
+                            );
+                        }
+                    }
+                    GridColumn::Text => {
+                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                            let gsize = cell_galley.size();
                             let gx = cx + CELL_LEFT_PAD;
                             let gy = cy - gsize.y * 0.5;
                             let text_x = gx + cache_slot.text_x_offset;
@@ -1345,6 +1653,10 @@ pub fn show_subtitle_grid_with_second_sub(
                             }
                             let gpos = Pos2::new(text_x, gy);
                             if overflows && tall {
+                                let cell_rect = Rect::from_min_max(
+                                    Pos2::new(cx, y_top),
+                                    Pos2::new(cx + col_w, y_bot),
+                                );
                                 clipped_cells.push(ClippedCellGalley {
                                     col_idx,
                                     tall_clip: Some(cell_rect),
@@ -1359,117 +1671,19 @@ pub fn show_subtitle_grid_with_second_sub(
                                     text_col,
                                 ));
                             }
-                        }
-                        GridColumn::Style | GridColumn::Actor | GridColumn::Effect => {
-                            let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
-                            if gsize.x + CELL_LEFT_PAD > col_w {
-                                clipped_cells.push(ClippedCellGalley {
-                                    col_idx,
-                                    tall_clip: (gsize.y > row_height).then_some(cell_rect),
-                                    pos,
-                                    galley: Arc::clone(cell_galley),
-                                    color: text_col,
-                                });
-                            } else {
-                                shapes.push(Shape::galley(pos, Arc::clone(cell_galley), text_col));
-                            }
-                        }
-                        GridColumn::Start
-                        | GridColumn::End
-                        | GridColumn::MarginL
-                        | GridColumn::MarginR
-                        | GridColumn::MarginV => {
-                            shapes.push(Shape::galley(
-                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
-                                Arc::clone(cell_galley),
-                                text_col,
-                            ));
-                        }
-                        GridColumn::Second => {}
-                    }
-                } else {
-                    // Cold cell (or empty text cell): push shapes directly via pre-shaped ASCII galleys.
-                    match col {
-                        GridColumn::Text => {
-                            if !row.display_text.is_empty() || !row.marker_offsets.is_empty() {
-                                state.ascii_galleys.push_text_with_markers(
-                                    &mut shapes,
-                                    &row.display_text,
-                                    row.marker_offsets.as_slice(),
-                                    state.tag_marker,
-                                    marker_d,
-                                    marker_adv,
-                                    marker_alpha,
-                                    cx,
-                                    cy,
-                                    col_w,
-                                    text_col,
-                                );
-                            }
-                        }
-                        GridColumn::Actor => {
-                            if !row.actor.is_empty() {
-                                state.ascii_galleys.push_plain_ascii(
-                                    &mut shapes,
-                                    &row.actor,
-                                    cx,
-                                    cy,
-                                    col_w,
-                                    text_col,
-                                );
-                            }
-                        }
-                        GridColumn::Effect => {
-                            if !row.effect.is_empty() {
-                                state.ascii_galleys.push_plain_ascii(
-                                    &mut shapes,
-                                    &row.effect,
-                                    cx,
-                                    cy,
-                                    col_w,
-                                    text_col,
-                                );
-                            }
-                        }
-                        GridColumn::Style | GridColumn::Second => {}
-                        _ => {
-                            let bytes: &[u8] = match col {
-                                GridColumn::LineNumber =>
-                                {
-                                    #[allow(clippy::cast_possible_truncation)]
-                                    format_u32_bytes((row_idx + 1) as u32, &mut digit_buf)
-                                }
-                                GridColumn::Layer => format_i32_bytes(row.layer, &mut digit_buf),
-                                GridColumn::Cps => format_u32_bytes(row.cps, &mut digit_buf),
-                                GridColumn::Start => {
-                                    format_ass_time_bytes(row.start_cs, &mut digit_buf)
-                                }
-                                GridColumn::End => {
-                                    format_ass_time_bytes(row.end_cs, &mut digit_buf)
-                                }
-                                GridColumn::MarginL => {
-                                    format_i32_bytes(row.margin_l, &mut digit_buf)
-                                }
-                                GridColumn::MarginR => {
-                                    format_i32_bytes(row.margin_r, &mut digit_buf)
-                                }
-                                GridColumn::MarginV => {
-                                    format_i32_bytes(row.margin_v, &mut digit_buf)
-                                }
-                                _ => b"",
-                            };
-                            let centered = matches!(
-                                col,
-                                GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
-                            );
-                            state.ascii_galleys.push_numeric(
+                        } else if !row.display_text.is_empty() || !row.marker_offsets.is_empty() {
+                            state.ascii_galleys.push_text_with_markers(
                                 &mut shapes,
-                                bytes,
+                                &row.display_text,
+                                row.marker_offsets.as_slice(),
+                                state.tag_marker,
+                                marker_d,
+                                marker_adv,
+                                marker_alpha,
                                 cx,
                                 cy,
                                 col_w,
-                                centered,
-                                cell_text_col,
+                                text_col,
                             );
                         }
                     }
@@ -1516,36 +1730,50 @@ pub fn show_subtitle_grid_with_second_sub(
             }
 
             // Click selection (or fold toggle when clicking the left fold marker).
-            if resp.clicked() {
-                ctx_menu_close = true;
-                let clicked_fold = state.model.fold_header_at(row_idx).is_some()
-                    && resp
-                        .interact_pointer_pos()
-                        .is_some_and(|p| p.x <= row_rect.left() + 14.0);
-                if clicked_fold {
-                    if state.model.toggle_fold_at(row_idx) {
-                        action = Some(GridAction::FoldChanged);
-                    }
-                } else {
-                    if shift_down {
-                        state.model.shift_click(row_idx);
-                    } else if ctrl_down {
-                        state.model.ctrl_click(row_idx);
-                    } else {
-                        state.model.click(row_idx);
-                    }
-                    // Aegisub MakeRowVisible: if the clicked row is partly clipped at the top or
-                    // bottom of the viewport, scroll by the minimum amount to show it fully.
-                    let clip = ui.clip_rect();
-                    if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5
-                    {
-                        state.scroll_to_active_requested = true;
-                        ui.ctx().request_repaint();
-                    }
-                    action = Some(GridAction::SelectionChanged {
-                        active: state.model.active_row(),
-                    });
+            if let Some(ref resp) = row_resp {
+                if resp.clicked() {
+                    ctx_menu_close = true;
+                    apply_row_primary_click(
+                        ui,
+                        state,
+                        row_idx,
+                        row_rect,
+                        resp.interact_pointer_pos(),
+                        shift_down,
+                        ctrl_down,
+                        &mut action,
+                    );
                 }
+                if resp.secondary_clicked() {
+                    ctx_menu_opened_row = Some(row_idx);
+                }
+            }
+        }
+        if let Some((batch_rect, resp)) = batch_body_resp
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let local_i = (((pos.y - batch_rect.top()).max(0.0) / row_height).floor() as usize)
+                .min(vis_rows.len().saturating_sub(1));
+            let row_idx = vis_rows[local_i].1;
+            if resp.clicked() {
+                #[allow(clippy::cast_precision_loss)]
+                let top = batch_rect.top() + (local_i as f32) * row_height;
+                let row_rect = Rect::from_min_max(
+                    Pos2::new(batch_rect.left(), top),
+                    Pos2::new(batch_rect.right(), top + row_height),
+                );
+                ctx_menu_close = true;
+                apply_row_primary_click(
+                    ui,
+                    state,
+                    row_idx,
+                    row_rect,
+                    Some(pos),
+                    shift_down,
+                    ctrl_down,
+                    &mut action,
+                );
             }
             if resp.secondary_clicked() {
                 ctx_menu_opened_row = Some(row_idx);
@@ -1639,15 +1867,6 @@ pub fn show_subtitle_grid_with_second_sub(
     });
 
     let raw_y = out_scroll.state.clamped_offset().y;
-    let (has_wheel_event, pointer_down) = ctx.input(|i| {
-        let wheel = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::MouseWheel { delta: d, .. } if d.x != 0.0 || d.y != 0.0
-            )
-        });
-        (wheel, i.pointer.any_down())
-    });
     let tol = (prev_scroll_y.abs() * 5e-7).max(0.05);
     let snapped_y = if !has_wheel_event && !pointer_down && (raw_y - prev_scroll_y).abs() <= tol {
         prev_scroll_y
@@ -1991,7 +2210,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         .button(
                             catalog
                                 .get("grid-ctx-hlouis-clean")
-                                .unwrap_or("Clean Whitespace & Line Breaks..."),
+                                .unwrap_or("Clean Text & Punctuation..."),
                         )
                         .clicked()
                     {

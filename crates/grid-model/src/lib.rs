@@ -42,7 +42,7 @@ pub enum GridColumn {
     Second,
 }
 
-/// Column visibility configuration (defaults hide `Actor` and `Margins` per user preference).
+/// Column visibility configuration (defaults show `Effect`, `L`, `R`, `V` and hide `Actor`/`Second`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ColumnVisibility {
@@ -71,10 +71,10 @@ impl Default for ColumnVisibility {
             cps: true,
             style: true,
             actor: false,
-            effect: false,
-            margin_l: false,
-            margin_r: false,
-            margin_v: false,
+            effect: true,
+            margin_l: true,
+            margin_r: true,
+            margin_v: true,
             text: true,
             second: false,
         }
@@ -2052,9 +2052,24 @@ mod tests {
     }
 
     #[test]
+    fn column_visibility_defaults_show_effect_and_margins() {
+        let vis = ColumnVisibility::default();
+        assert!(vis.line_number && vis.layer && vis.start && vis.end && vis.cps && vis.style);
+        assert!(vis.effect && vis.margin_l && vis.margin_r && vis.margin_v && vis.text);
+        assert!(!vis.actor && !vis.second);
+    }
+
+    #[test]
     fn selection_semantics_overlap_and_visible_rows() {
         let mut grid = GridModel::new();
-        assert!(!grid.columns.actor && !grid.columns.margin_l && grid.columns.cps);
+        assert!(
+            !grid.columns.actor
+                && grid.columns.effect
+                && grid.columns.margin_l
+                && grid.columns.margin_r
+                && grid.columns.margin_v
+                && grid.columns.cps
+        );
 
         let rows = vec![
             RowTiming {

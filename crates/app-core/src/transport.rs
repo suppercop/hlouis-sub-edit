@@ -375,6 +375,7 @@ impl EditorApp {
         // Drop the previous source first (cancels its background indexing).
         self.stop_playback();
         self.scene_detect.cancel();
+        self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
         self.sync_frame_cache_budget();
@@ -387,6 +388,7 @@ impl EditorApp {
         self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
         self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
         self.pending_reconcile = None;
@@ -526,10 +528,12 @@ impl EditorApp {
         let tracks = std::mem::take(&mut self.shell.video_tracks);
         self.stop_playback();
         self.scene_detect.cancel();
+        self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
         self.sync_frame_cache_budget();
         self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
         self.pending_reconcile = None;
@@ -563,6 +567,7 @@ impl EditorApp {
 
         self.stop_playback();
         self.scene_detect.cancel();
+        self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
@@ -570,6 +575,7 @@ impl EditorApp {
         self.shell.file_menu.video_has_subtitles = false;
         self.transport.video_sub_probe_rx = None;
         self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
         self.pending_reconcile = None;
@@ -1095,6 +1101,7 @@ impl EditorApp {
 
     fn handle_audio_ready(&mut self, duration_ms: i64) {
         self.shell.audio_indexing_progress = None;
+        self.shell.audio_indexing_ratio = None;
         let markers = std::mem::take(&mut self.shell.audio_markers);
         self.attach_audio_preserving_view_prefs(duration_ms, markers);
         self.rebuild_markers();
@@ -1138,6 +1145,7 @@ impl EditorApp {
         });
         let resolved_pos = if verified {
             self.shell.video_indexing_progress = None;
+            self.shell.video_indexing_ratio = None;
             let mapped_pos = position.or_else(|| {
                 self.shell.playback.as_ref().map(|pb| {
                     let current_ms = pb.current_time_ms();
@@ -1181,6 +1189,7 @@ impl EditorApp {
         // Keep video_indexing_progress if exact background indexing is still in progress;
         // only clear if no percentage was reported yet.
         self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
         let was_track_switch = self.transport.pending_track_restore.is_some();
         self.apply_meta(meta, None, false);
         if was_track_switch
@@ -1203,6 +1212,28 @@ impl EditorApp {
         }
     }
 
+    fn parse_indexing_ratio(s: &str) -> Option<f32> {
+        let pct_idx = s.find('%')?;
+        let prefix = s.get(..pct_idx)?;
+        let bytes = prefix.as_bytes();
+        let mut start = bytes.len();
+        let mut seen_dot = false;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_digit() {
+                start -= 1;
+            } else if b == b'.' && !seen_dot {
+                seen_dot = true;
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let num_str = prefix.get(start..)?;
+        let pct = num_str.parse::<f32>().ok()?;
+        pct.is_finite().then_some((pct / 100.0).clamp(0.0, 1.0))
+    }
+
     fn handle_media_status_message(&mut self, s: String) {
         let lower = s.to_ascii_lowercase();
         let is_progress = lower.contains('%')
@@ -1210,13 +1241,19 @@ impl EditorApp {
             || lower.contains("pre-indexing")
             || lower.contains("decoding");
         if is_progress {
+            let ratio = Self::parse_indexing_ratio(&s);
             if lower.contains("audio") || lower.contains("decod") {
                 self.shell.audio_indexing_progress = Some(s.clone());
+                self.shell.audio_indexing_ratio =
+                    ratio.or(self.shell.audio_indexing_ratio).or(Some(0.0));
             } else {
                 self.shell.video_indexing_progress = Some(s.clone());
+                self.shell.video_indexing_ratio =
+                    ratio.or(self.shell.video_indexing_ratio).or(Some(0.0));
             }
         } else if lower.contains("audio") {
             self.shell.audio_indexing_progress = None;
+            self.shell.audio_indexing_ratio = None;
             self.sync_live_audio_duration();
         } else if lower.contains("video")
             || lower.contains("opened")
@@ -1224,8 +1261,38 @@ impl EditorApp {
             || lower.contains("cancelled")
         {
             self.shell.video_indexing_progress = None;
+            self.shell.video_indexing_ratio = None;
         }
         self.notify_status(s);
+    }
+
+    fn clear_video_indexing(&mut self) {
+        self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
+    }
+
+    fn handle_audio_tracks_event(
+        &mut self,
+        entries: &[crate::media::AudioTrackEntry],
+        active_stream_index: Option<i32>,
+    ) {
+        let prompt = self.transport.pending_video_audio_track_prompt;
+        self.transport.pending_video_audio_track_prompt = false;
+        let resolved_active = active_stream_index.or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.is_default)
+                .or_else(|| entries.first())
+                .map(|e| e.stream_index)
+        });
+        self.shell.audio_tracks = entries
+            .iter()
+            .map(|entry| (entry.stream_index, entry.label.clone()))
+            .collect();
+        self.shell.active_audio_track = resolved_active;
+        if prompt && entries.len() >= 2 {
+            self.open_choose_audio_track_modal(entries, resolved_active);
+        }
     }
 
     /// Processes a media event delivered by a background video/audio provider.
@@ -1239,12 +1306,12 @@ impl EditorApp {
                 verified,
             } => self.handle_video_refined(&meta, position, verified),
             MediaEvent::VideoVerified => {
-                self.shell.video_indexing_progress = None;
+                self.clear_video_indexing();
                 self.stage1_timeline = None;
                 self.stage1_tracker.clear();
             }
             MediaEvent::VideoVerificationFailed(reason) => {
-                self.shell.video_indexing_progress = None;
+                self.clear_video_indexing();
                 let mut message = String::new();
                 if self.shell.catalog.format_into(
                     "status-video-verification-failed",
@@ -1286,25 +1353,7 @@ impl EditorApp {
             MediaEvent::AudioTracks {
                 entries,
                 active_stream_index,
-            } => {
-                let prompt = self.transport.pending_video_audio_track_prompt;
-                self.transport.pending_video_audio_track_prompt = false;
-                let resolved_active = active_stream_index.or_else(|| {
-                    entries
-                        .iter()
-                        .find(|e| e.is_default)
-                        .or_else(|| entries.first())
-                        .map(|e| e.stream_index)
-                });
-                self.shell.audio_tracks = entries
-                    .iter()
-                    .map(|entry| (entry.stream_index, entry.label.clone()))
-                    .collect();
-                self.shell.active_audio_track = resolved_active;
-                if prompt && entries.len() >= 2 {
-                    self.open_choose_audio_track_modal(&entries, resolved_active);
-                }
-            }
+            } => self.handle_audio_tracks_event(&entries, active_stream_index),
             MediaEvent::AudioDataChanged { start_ms, end_ms } => {
                 let _trace = perf_metrics::frame_trace::span("ui.audio_invalidate");
                 self.shell.audio.invalidate_decoded_range(start_ms, end_ms);
@@ -1324,8 +1373,9 @@ impl EditorApp {
             }
             MediaEvent::Status(s) => self.handle_media_status_message(s),
             MediaEvent::Error(e) => {
-                self.shell.video_indexing_progress = None;
+                self.clear_video_indexing();
                 self.shell.audio_indexing_progress = None;
+                self.shell.audio_indexing_ratio = None;
                 self.shell.indexing_progress = None;
                 self.notify_error(e);
             }
@@ -1924,12 +1974,14 @@ impl EditorApp {
     /// Detaches any loaded video/dummy provider and resets display rotation/tracking state.
     pub fn close_video(&mut self) {
         self.stop_playback();
-        self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
         self.scene_detect.cancel();
+        self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
+        self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
         crate::sign_tracker_host::reset_for_video_change(self);
         self.shell.detach_video();
         self.shell.video_details = ui_dialogs_extra::VideoDetailsInfo::default();
         self.shell.video_indexing_progress = None;
+        self.shell.video_indexing_ratio = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
         self.pending_reconcile = None;
@@ -1951,6 +2003,7 @@ impl EditorApp {
         self.audio = None;
         self.audio_path = None;
         self.shell.audio_indexing_progress = None;
+        self.shell.audio_indexing_ratio = None;
         self.vad_cache.clear();
         self.transport.vad_scan_rx = None;
         self.transport.vad_scan_pending_key = None;
@@ -2246,9 +2299,9 @@ impl EditorApp {
         Ok(())
     }
 
-    fn record_editbox_time_edit(&mut self) {
-        if let Some((line_idx, changed_start, changed_end)) =
-            self.shell.editbox.last_committed_time_edit.take()
+    fn record_editbox_time_edit(&mut self) -> Option<(usize, bool, bool)> {
+        let edit = self.shell.editbox.last_committed_time_edit.take();
+        if let Some((line_idx, changed_start, changed_end)) = edit
             && let Some(ev) = self
                 .shell
                 .doc
@@ -2276,6 +2329,7 @@ impl EditorApp {
             self.stage1_tracker
                 .record_commit_at_depth(self.shell.doc.undo_len(), &edits);
         }
+        edit
     }
 
     /// Per-frame work after the UI was laid out: handle forwarded commands and panel actions,
@@ -2353,9 +2407,71 @@ impl EditorApp {
         }
     }
 
+    fn sync_audio_on_active_or_editbox_change(
+        &mut self,
+        active_idx: Option<usize>,
+        active_sid: Option<u64>,
+        editbox_time_edited: Option<(usize, bool, bool)>,
+        playing: bool,
+    ) -> Option<u32> {
+        let mut pending_seek_present: Option<u32> = None;
+        if active_idx != self.transport.last_active_line
+            || active_sid != self.transport.last_active_line_id
+        {
+            self.transport.last_active_line = active_idx;
+            self.transport.last_active_line_id = active_sid;
+            if let Some((_, _, s, e)) = self.active_event_times() {
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
+                self.shell.audio.active_selection = TimeRangeMs {
+                    start_ms: s,
+                    end_ms: e,
+                };
+                self.center_audio_viewport_on_range(s, e);
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.request_spectrum_audio(s);
+                }
+                if self.shell.video.auto_scroll_video
+                    && !playing
+                    && let Some(pb) = self.shell.playback.as_mut()
+                {
+                    pb.seek_line_start(s);
+                    pending_seek_present = Some(pb.current_frame());
+                }
+                if let Some(idx) = active_idx {
+                    self.prefetch_neighbors(idx);
+                }
+            }
+        } else if let Some((edited_idx, changed_start, changed_end)) = editbox_time_edited
+            && Some(edited_idx) == active_idx
+            && let Some((_, _, s, e)) = self.active_event_times()
+        {
+            self.shell.audio.start_snapped_keyframe_ms = None;
+            self.shell.audio.end_snapped_keyframe_ms = None;
+            self.shell.audio.active_selection = TimeRangeMs {
+                start_ms: s,
+                end_ms: e,
+            };
+            self.shell
+                .scroll_audio_viewport_to_fit_ms(s, e, !changed_start && changed_end);
+            if let Some(audio) = self.audio.as_ref() {
+                audio.request_spectrum_audio(s);
+            }
+            if changed_start
+                && self.shell.video.auto_scroll_video
+                && !playing
+                && let Some(pb) = self.shell.playback.as_mut()
+            {
+                pb.seek_line_start(s);
+                pending_seek_present = Some(pb.current_frame());
+            }
+        }
+        pending_seek_present
+    }
+
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.note_verify_activity(ctx, clock);
-        self.record_editbox_time_edit();
+        let editbox_time_edited = self.record_editbox_time_edit();
         if !self.shell.doc.can_redo() {
             self.stage1_tracker.clear_redo();
         }
@@ -2387,7 +2503,7 @@ impl EditorApp {
             }
         }
 
-        // Active line changed: mirror it into the audio selection and (AUTO) the video position.
+        // Active line or EditBox timing changed: mirror it into audio selection and video position.
         let active_idx = self.shell.doc.active_line();
         let active_sid = active_idx.and_then(|idx| {
             self.shell
@@ -2397,35 +2513,12 @@ impl EditorApp {
                 .and_then(|s| s.get_event(idx))
                 .map(ass_core::AssEvent::stable_id)
         });
-        let mut pending_seek_present: Option<u32> = None;
-        if active_idx != self.transport.last_active_line
-            || active_sid != self.transport.last_active_line_id
-        {
-            self.transport.last_active_line = active_idx;
-            self.transport.last_active_line_id = active_sid;
-            if let Some((_, _, s, e)) = self.active_event_times() {
-                self.shell.audio.start_snapped_keyframe_ms = None;
-                self.shell.audio.end_snapped_keyframe_ms = None;
-                self.shell.audio.active_selection = TimeRangeMs {
-                    start_ms: s,
-                    end_ms: e,
-                };
-                self.center_audio_viewport_on_range(s, e);
-                if let Some(audio) = self.audio.as_ref() {
-                    audio.request_spectrum_audio(s);
-                }
-                if self.shell.video.auto_scroll_video
-                    && !playing
-                    && let Some(pb) = self.shell.playback.as_mut()
-                {
-                    pb.seek_line_start(s);
-                    pending_seek_present = Some(pb.current_frame());
-                }
-                if let Some(idx) = active_idx {
-                    self.prefetch_neighbors(idx);
-                }
-            }
-        }
+        let pending_seek_present = self.sync_audio_on_active_or_editbox_change(
+            active_idx,
+            active_sid,
+            editbox_time_edited,
+            playing,
+        );
 
         // Push subtitle updates BEFORE `set_playing`, `seek_and_present_frame`, or frame requests
         // so the renderer always composites the latest script onto the requested frame.

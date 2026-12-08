@@ -175,14 +175,19 @@ fn p8_12_video_time_frame_box_seek_parsing() {
 #[test]
 fn p8_13_title_brand_version_and_indexing_progress() {
     let mut app = EditorApp::new(sample_script());
-    assert_eq!(EditorApp::app_display_title(), "HLouisSub v0");
+    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 15");
     app.shell.script_name = "Episode - 08.ass".to_owned();
-    assert_eq!(app.shell.window_title(), "Episode - 08.ass - HLouisSub v0");
-
-    app.shell.indexing_progress = Some("Indexing video 42%".to_owned());
     assert_eq!(
         app.shell.window_title(),
-        "Episode - 08.ass - HLouisSub v0 [Indexing video 42%]"
+        "Episode - 08.ass - HLouisSub Beta 15"
+    );
+
+    // Title bar never appends indexing text; media progress lives on ratio fields.
+    app.shell.indexing_progress = Some("Indexing video 42%".to_owned());
+    app.shell.video_indexing_progress = Some("Indexing video 42%".to_owned());
+    assert_eq!(
+        app.shell.window_title(),
+        "Episode - 08.ass - HLouisSub Beta 15"
     );
 }
 
@@ -192,8 +197,8 @@ fn p8_14_grid_row_height_auto_hide_empty_cols_and_actor_always_shown() {
     assert!((app.shell.grid.row_height - 20.85).abs() < 1e-3);
     assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
-    assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));
-    assert!(!app.shell.grid.is_column_shown(GridColumn::MarginL));
+    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
 
     // Entering a non-zero Layer immediately reveals the Layer column.
     let mut ev = app

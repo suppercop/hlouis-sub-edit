@@ -318,12 +318,13 @@ impl ToolbarStripCache {
         ui: &mut Ui,
         strip_id: egui::Id,
         strip_rect: Rect,
+        btn_top: f32,
         btn_xs: &[f32; TOOLBAR_ICON_COUNT],
     ) -> Option<usize> {
         let mut clicked = None;
         for (i, &bx) in btn_xs.iter().enumerate() {
             let btn_rect = Rect::from_min_size(
-                Pos2::new(strip_rect.left() + bx, strip_rect.top()),
+                Pos2::new(strip_rect.left() + bx, btn_top),
                 Vec2::splat(BTN_SIZE),
             );
             let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), Sense::click());
@@ -336,15 +337,51 @@ impl ToolbarStripCache {
         clicked
     }
 
-    /// Renders all 29 toolbar icons + 7 separators using a single egui interactive widget and a
-    /// single cached `Arc<Mesh>` (zero per-frame heap allocations in steady state).
+    fn rebuild_mesh_if_needed(
+        &mut self,
+        strip_rect: Rect,
+        center_y: f32,
+        ppp: f32,
+        atlas_id: TextureId,
+        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+    ) {
+        let mesh_key = (
+            strip_rect.left().to_bits(),
+            center_y.to_bits(),
+            ppp.to_bits(),
+            atlas_id,
+        );
+        if self.mesh_key == Some(mesh_key) && self.mesh.is_some() {
+            return;
+        }
+        let mut mesh = Mesh::with_texture(atlas_id);
+        mesh.vertices.reserve(TOOLBAR_ICON_COUNT * 4);
+        mesh.indices.reserve(TOOLBAR_ICON_COUNT * 6);
+        for (i, &bx) in btn_xs.iter().enumerate() {
+            let cx = strip_rect.left() + bx + BTN_SIZE * 0.5;
+            let icon_min = Pos2::new(snap_px(cx - 8.0, ppp), snap_px(center_y - 8.0, ppp));
+            let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(16.0));
+            mesh.add_rect_with_uv(
+                icon_rect,
+                slot_uv(TOOLBAR_BUTTONS[i].icon as usize, TOOLBAR_ICON_COUNT),
+                Color32::WHITE,
+            );
+        }
+        self.mesh = Some(Arc::new(mesh));
+        self.mesh_key = Some(mesh_key);
+    }
+
+    /// Renders all 29 toolbar icons + 7 separators vertically centered within `strip_h` using a
+    /// single egui interactive widget and a single cached `Arc<Mesh>` (zero steady-frame allocs).
+    /// Returns `(clicked_command_id, allocated_strip_rect)`.
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         pal: &Palette,
         ppp: f32,
         is_light: bool,
-    ) -> Option<&'static str> {
+        strip_h: f32,
+    ) -> (Option<&'static str>, Rect) {
         let atlas_id = ensure_toolbar_icon_atlas(
             ui.ctx(),
             &mut self.atlas,
@@ -354,8 +391,10 @@ impl ToolbarStripCache {
             is_light,
         );
         let (btn_xs, sep_xs, total_w) = &TOOLBAR_LAYOUT;
+        let strip_h = strip_h.max(BTN_SIZE);
         let (strip_rect, resp) =
-            ui.allocate_exact_size(Vec2::new(*total_w, BTN_SIZE), Sense::click());
+            ui.allocate_exact_size(Vec2::new(*total_w, strip_h), Sense::click());
+        let btn_top = snap_px(strip_rect.center().y - BTN_SIZE * 0.5, ppp);
         let p = ui.painter();
 
         // Check hovered button only when pointer is actually over the toolbar strip.
@@ -370,7 +409,7 @@ impl ToolbarStripCache {
                 {
                     hovered_idx = Some(idx);
                     let btn_rect = Rect::from_min_size(
-                        Pos2::new(strip_rect.left() + btn_xs[idx], strip_rect.top()),
+                        Pos2::new(strip_rect.left() + btn_xs[idx], btn_top),
                         Vec2::splat(BTN_SIZE),
                     );
                     p.rect_filled(btn_rect, 2.0, rgba(pal.hover));
@@ -384,10 +423,10 @@ impl ToolbarStripCache {
             }
         }
 
-        // Paint 7 vertical separators directly (zero widget allocations).
+        // Paint 7 vertical separators centered in `strip_rect` (zero widget allocations).
         let sep_col = rgba(pal.border);
-        let sep_y0 = strip_rect.top() + 3.0;
-        let sep_y1 = strip_rect.bottom() - 3.0;
+        let sep_y0 = btn_top + 2.0;
+        let sep_y1 = btn_top + BTN_SIZE - 2.0;
         for &sx in sep_xs {
             let x = snap_px(strip_rect.left() + sx, ppp);
             p.rect_filled(
@@ -398,37 +437,15 @@ impl ToolbarStripCache {
         }
 
         // Paint all 29 icons from one cached Arc<Mesh> (0 allocs, 1 draw call).
-        let mesh_key = (
-            strip_rect.left().to_bits(),
-            strip_rect.top().to_bits(),
-            ppp.to_bits(),
-            atlas_id,
-        );
-        if self.mesh_key != Some(mesh_key) || self.mesh.is_none() {
-            let mut mesh = Mesh::with_texture(atlas_id);
-            mesh.vertices.reserve(TOOLBAR_ICON_COUNT * 4);
-            mesh.indices.reserve(TOOLBAR_ICON_COUNT * 6);
-            for (i, &bx) in btn_xs.iter().enumerate() {
-                let cx = strip_rect.left() + bx + BTN_SIZE * 0.5;
-                let cy = strip_rect.top() + BTN_SIZE * 0.5;
-                let icon_min = Pos2::new(snap_px(cx - 8.0, ppp), snap_px(cy - 8.0, ppp));
-                let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(16.0));
-                mesh.add_rect_with_uv(
-                    icon_rect,
-                    slot_uv(TOOLBAR_BUTTONS[i].icon as usize, TOOLBAR_ICON_COUNT),
-                    Color32::WHITE,
-                );
-            }
-            self.mesh = Some(Arc::new(mesh));
-            self.mesh_key = Some(mesh_key);
-        }
+        let center_y = strip_rect.center().y;
+        self.rebuild_mesh_if_needed(strip_rect, center_y, ppp, atlas_id, btn_xs);
         if let Some(ref mesh) = self.mesh {
             p.add(Shape::Mesh(Arc::clone(mesh)));
         }
 
         // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is enabled.
         let a11y_clicked_idx = if ui.ctx().has_accesskit_node(resp.id) {
-            self.expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_xs)
+            self.expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_top, btn_xs)
         } else {
             None
         };
@@ -453,7 +470,10 @@ impl ToolbarStripCache {
         if let Some(idx) = hovered_idx {
             let _ = resp.on_hover_text(self.tooltip(idx));
         }
-        clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id)
+        (
+            clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id),
+            strip_rect,
+        )
     }
 }
 
