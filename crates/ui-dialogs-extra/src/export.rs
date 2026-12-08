@@ -2896,12 +2896,42 @@ ScriptType: v4.00+
         )
         .value;
 
+        let iso_script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\b1\\i1}Hello {\\b0}world{\\i0}\n\
+             Dialogue: 0,0:00:10.00,0:00:12.00,Alt,,0,0,0,,{\\an8}Héllo wörld\\Nsecond line\n",
+        )
+        .value;
+
         let fps = 24_000.0 / 1_001.0;
         for fmt in ExportFormat::ALL {
-            let exported = serialize_bytes_in_format(&script, fmt, fps, "Unicode (UTF-8)")
+            let active_script = if fmt == ExportFormat::EbuStl {
+                assert!(
+                    serialize_bytes_in_format(&script, fmt, fps, "Unicode (UTF-8)").is_err(),
+                    "EBU STL must reject unmappable CJK/stacked Vietnamese characters"
+                );
+                assert!(
+                    write_subtitle_bytes(
+                        &script,
+                        fmt.to_subtitle_format(),
+                        &WriteOptions {
+                            encoding: "UTF-8".to_owned(),
+                            microdvd_fps: fps,
+                        },
+                    )
+                    .is_err()
+                );
+                &iso_script
+            } else {
+                &script
+            };
+            let exported = serialize_bytes_in_format(active_script, fmt, fps, "Unicode (UTF-8)")
                 .expect("export serialize bytes");
             let save_as = write_subtitle_bytes(
-                &script,
+                active_script,
                 fmt.to_subtitle_format(),
                 &WriteOptions {
                     encoding: "UTF-8".to_owned(),

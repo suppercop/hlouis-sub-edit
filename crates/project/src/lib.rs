@@ -271,13 +271,77 @@ fn insert_missing_str(
     }
 }
 
+/// Result of computing `[Aegisub Project Garbage]` updates without cloning `[Events]` or `[Styles]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GarbageSectionPatch {
+    Unchanged,
+    Removed(usize),
+    Replaced {
+        index: usize,
+        section: KeyValueSection,
+        invalidate_line_endings: bool,
+    },
+    Inserted {
+        index: usize,
+        section: KeyValueSection,
+    },
+}
+
+/// Computes an out-of-place [`GarbageSectionPatch`] for `script` and `links` without cloning `[Events]`.
+#[must_use]
+pub fn patch_project_garbage(script: &ScriptFile, links: &ProjectLinks) -> GarbageSectionPatch {
+    let existing = script
+        .sections
+        .iter()
+        .rposition(|s| matches!(s, Section::AegisubGarbage(_)));
+    let Some(index) = existing else {
+        if links.is_empty() {
+            return GarbageSectionPatch::Unchanged;
+        }
+        let insert_pos = script
+            .sections
+            .iter()
+            .rposition(|s| matches!(s, Section::ScriptInfo(_)))
+            .map_or(0, |i| i + 1);
+        let mut sec = KeyValueSection {
+            header: "[Aegisub Project Garbage]".to_owned(),
+            entries: vec![KeyValueEntry::Blank],
+        };
+        let (_, has_content) = write_project_links_in_section(&mut sec, links);
+        return if has_content {
+            GarbageSectionPatch::Inserted {
+                index: insert_pos,
+                section: sec,
+            }
+        } else {
+            GarbageSectionPatch::Unchanged
+        };
+    };
+
+    let Some(Section::AegisubGarbage(orig)) = script.sections.get(index) else {
+        return GarbageSectionPatch::Unchanged;
+    };
+    let mut sec = orig.clone();
+    let (line_count_changed, has_content) = write_project_links_in_section(&mut sec, links);
+    if !has_content {
+        GarbageSectionPatch::Removed(index)
+    } else if sec == *orig {
+        GarbageSectionPatch::Unchanged
+    } else {
+        GarbageSectionPatch::Replaced {
+            index,
+            section: sec,
+            invalidate_line_endings: line_count_changed,
+        }
+    }
+}
+
 /// Writes `links` into `[Aegisub Project Garbage]` on `script`, preserving all unknown keys
 /// and leaving untouched entries byte-identical (never touching `[Events]`).
 ///
 /// Legacy `Audio URI` entries are removed on write (canonicalized to `Audio File` when
 /// `links.audio_file` is `Some`, or cleared completely when `None`) so cleared audio is never
 /// resurrected on subsequent reads.
-#[allow(clippy::too_many_lines)]
 pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
     // If nothing to write and section doesn't exist, keep script completely untouched.
     if links.is_empty() && script.aegisub_garbage().is_none() {
@@ -286,6 +350,19 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
 
     let initial_sections = script.sections.len();
     let sec = ensure_garbage_section_mut(script);
+    let (line_count_changed, has_content) = write_project_links_in_section(sec, links);
+    if !has_content {
+        script
+            .sections
+            .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
+        script.line_endings = None;
+    } else if script.sections.len() != initial_sections || line_count_changed {
+        script.line_endings = None;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_project_links_in_section(sec: &mut KeyValueSection, links: &ProjectLinks) -> (bool, bool) {
     let mut seen: u16 = 0;
     let before_retain = sec.entries.len();
 
@@ -446,14 +523,7 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         .entries
         .iter()
         .any(|e| !matches!(e, KeyValueEntry::Blank));
-    if !has_content {
-        script
-            .sections
-            .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
-        script.line_endings = None;
-    } else if script.sections.len() != initial_sections || line_count_changed {
-        script.line_endings = None;
-    }
+    (line_count_changed, has_content)
 }
 
 #[inline]
@@ -1369,10 +1439,10 @@ Audio URI: ep01.mka
         // Normal local drive, relative, and POSIX paths -> false.
         assert!(!is_remote_or_device_path(Path::new(r"C:\foo\bar.mkv")));
         assert!(!is_remote_or_device_path(Path::new(
-            r"D:\Users\alice\ep@60fps.mkv"
+            r"D:\Shows\studio\ep@60fps.mkv"
         )));
         assert!(!is_remote_or_device_path(Path::new(
-            r"D:\Users\dir@2026\bar.mkv"
+            r"E:\Media\demo@2026\bar.mkv"
         )));
         assert!(!is_remote_or_device_path(Path::new(r"raws\ep01.mkv")));
         assert!(!is_remote_or_device_path(Path::new("../video/ep01.mkv")));
@@ -1432,5 +1502,73 @@ Audio URI: ep01.mka
             Path::new("///local/a"),
             Path::new("///local/b")
         ));
+    }
+
+    #[test]
+    fn patch_project_garbage_matches_write_project_links_byte_for_byte() {
+        use ass_core::{parse_ass, serialize_ass, serialize_ass_with_sections};
+
+        fn assert_patch_parity(raw: &str, links: &ProjectLinks) {
+            let script = parse_ass(raw).value;
+            let mut cloned = script.clone();
+            write_project_links(&mut cloned, links);
+            let expected = serialize_ass(&cloned);
+
+            let actual = match patch_project_garbage(&script, links) {
+                GarbageSectionPatch::Unchanged => serialize_ass(&script),
+                GarbageSectionPatch::Removed(idx) => {
+                    let secs: Vec<&Section> = script
+                        .sections
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| (i != idx).then_some(s))
+                        .collect();
+                    serialize_ass_with_sections(&script, &secs, false)
+                }
+                GarbageSectionPatch::Replaced {
+                    index,
+                    section,
+                    invalidate_line_endings,
+                } => {
+                    let wrapped = Section::AegisubGarbage(section);
+                    let secs: Vec<&Section> = script
+                        .sections
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| if i == index { &wrapped } else { s })
+                        .collect();
+                    serialize_ass_with_sections(&script, &secs, !invalidate_line_endings)
+                }
+                GarbageSectionPatch::Inserted { index, section } => {
+                    let wrapped = Section::AegisubGarbage(section);
+                    let mut secs: Vec<&Section> = Vec::with_capacity(script.sections.len() + 1);
+                    secs.extend(script.sections[..index].iter());
+                    secs.push(&wrapped);
+                    secs.extend(script.sections[index..].iter());
+                    serialize_ass_with_sections(&script, &secs, false)
+                }
+            };
+            assert_eq!(actual, expected);
+        }
+
+        let no_garbage = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        assert_patch_parity(no_garbage, &ProjectLinks::default());
+        let with_active = ProjectLinks {
+            active_line: Some(0),
+            scroll_position: Some(0),
+            ..ProjectLinks::default()
+        };
+        assert_patch_parity(no_garbage, &with_active);
+
+        let existing_garbage = "[Script Info]\nTitle: Test\n\n[Aegisub Project Garbage]\nActive Line: 3\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        assert_patch_parity(existing_garbage, &with_active);
+        assert_patch_parity(existing_garbage, &ProjectLinks::default());
+        assert_patch_parity(
+            existing_garbage,
+            &ProjectLinks {
+                active_line: Some(3),
+                ..ProjectLinks::default()
+            },
+        );
     }
 }

@@ -354,6 +354,9 @@ pub struct EditBoxState {
     pub next_visible_row_hint: Option<usize>,
     /// Set when `Shift+Enter` (`CommitAndAdvance`) runs so host can sync selection & scroll.
     pub commit_advance_requested: bool,
+    /// Set when `Shift+Enter` (`CommitAndAdvance`) runs on the last visible row so host can
+    /// execute `grid/line/next/create` cleanly (`Opus #33`).
+    pub commit_create_next_requested: bool,
     /// Whether the multiline subtitle `TextEdit` currently holds keyboard focus (`E-05`).
     pub text_has_focus: bool,
     /// Active UI locale (synced from `AppShell`).
@@ -460,6 +463,7 @@ impl Default for EditBoxState {
             use_visible_row_hint: false,
             next_visible_row_hint: None,
             commit_advance_requested: false,
+            commit_create_next_requested: false,
             text_has_focus: false,
             locale: Locale::En,
             comment_label_right_x: None,
@@ -3611,8 +3615,10 @@ pub fn show_edit_box(
                     };
                     if let Some(next_idx) = next_opt {
                         doc.set_selection(Some(next_idx), &[next_idx]);
-                        state.request_focus = true;
+                    } else {
+                        state.commit_create_next_requested = true;
                     }
+                    state.request_focus = true;
                     non_text_or_multi_changed = true;
                 }
             }

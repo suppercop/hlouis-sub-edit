@@ -159,8 +159,15 @@ impl Default for TranslationAssistantState {
 
 impl TranslationAssistantState {
     /// Loads a subtitle line's `original_text` into the Translation Assistant, automatically
-    /// advancing to the first non-whitespace segment when `self.skip_whitespace == true`.
-    pub fn load_line_text(&mut self, line_index: usize, total_lines: usize, original_text: &str) {
+    /// advancing to the first (or last when `from_end == true`) non-whitespace segment when
+    /// `self.skip_whitespace == true`.
+    pub fn load_line_text_oriented(
+        &mut self,
+        line_index: usize,
+        total_lines: usize,
+        original_text: &str,
+        from_end: bool,
+    ) {
         self.line_index = line_index;
         self.total_lines = total_lines;
         original_text.clone_into(&mut self.original_text);
@@ -168,10 +175,19 @@ impl TranslationAssistantState {
 
         let segments = split_translation_segments(&self.original_text);
         let picked_idx = if self.skip_whitespace {
-            segments
-                .iter()
-                .position(|&(_, body)| !body.trim().is_empty())
-                .unwrap_or(0)
+            if from_end {
+                segments
+                    .iter()
+                    .rposition(|&(_, body)| !body.trim().is_empty())
+                    .unwrap_or_else(|| segments.len().saturating_sub(1))
+            } else {
+                segments
+                    .iter()
+                    .position(|&(_, body)| !body.trim().is_empty())
+                    .unwrap_or(0)
+            }
+        } else if from_end {
+            segments.len().saturating_sub(1)
         } else {
             0
         };
@@ -179,6 +195,22 @@ impl TranslationAssistantState {
         self.block_index = picked_idx;
         lead.clone_into(&mut self.leading_tags);
         body.clone_into(&mut self.plain_original);
+    }
+
+    /// Loads a subtitle line's `original_text` into the Translation Assistant, automatically
+    /// advancing to the first non-whitespace segment when `self.skip_whitespace == true`.
+    pub fn load_line_text(&mut self, line_index: usize, total_lines: usize, original_text: &str) {
+        self.load_line_text_oriented(line_index, total_lines, original_text, false);
+    }
+
+    /// Replaces the text segment at `self.block_index` in `raw_text` with `replacement` while
+    /// preserving all `{...}` override, karaoke, and comment blocks and updating
+    /// `self.original_text`.
+    #[must_use]
+    pub fn apply_segment_translation(&mut self, raw_text: &str, replacement: &str) -> String {
+        let updated = replace_translation_segment(raw_text, self.block_index, replacement);
+        updated.clone_into(&mut self.original_text);
+        updated
     }
 
     /// Advances (`forward == true`) or rewinds (`forward == false`) to the next segment within
@@ -1235,6 +1267,25 @@ pub fn split_translation_segments(text: &str) -> Vec<(&str, &str)> {
         segments.push(("", ""));
     }
     segments
+}
+
+/// Replaces only segment `block_index` inside `text` with `replacement`, preserving all `{...}`
+/// override, karaoke, and comment blocks verbatim.
+#[must_use]
+pub fn replace_translation_segment(text: &str, block_index: usize, replacement: &str) -> String {
+    let segments = split_translation_segments(text);
+    let idx = block_index.min(segments.len().saturating_sub(1));
+    let cap = text.len().saturating_add(replacement.len());
+    let mut out = String::with_capacity(cap);
+    for (i, &(tags, body)) in segments.iter().enumerate() {
+        out.push_str(tags);
+        if i == idx {
+            out.push_str(replacement);
+        } else {
+            out.push_str(body);
+        }
+    }
+    out
 }
 
 /// Builds a wrapped [`LayoutJob`] where `{...}` ASS override tag blocks are rendered in accent blue.

@@ -20,6 +20,7 @@ use document::CommitType;
 use log_window::{LogLevel, LogRecord, RingLogBuffer};
 use settings::AutomationPrefs;
 use ui_dialogs::{ActiveDialog, AutoMacroProgress};
+use ui_dialogs_extra::ExportAutomationFilterEntry;
 use ui_shell::AutomationMenuEntry;
 
 use crate::media::PickKind;
@@ -57,7 +58,7 @@ impl AutomationState {
     }
 }
 
-fn path_context_for_app(
+pub(crate) fn path_context_for_app(
     current_path: Option<&PathBuf>,
     video_path: Option<&PathBuf>,
     audio_path: Option<&PathBuf>,
@@ -176,6 +177,29 @@ pub fn sync_ui_state(app: &mut EditorApp) {
     app.shell.dialogs.automation_mgr.sync(scripts, macros, dirs);
 
     app.shell.automation_macros = menu_entries;
+    let prev_enabled: BTreeMap<String, bool> = app
+        .shell
+        .export_dialog
+        .automation_filters
+        .iter()
+        .map(|entry| (entry.id.clone(), entry.enabled))
+        .collect();
+    let filter_entries = app
+        .automation
+        .host
+        .filters()
+        .iter()
+        .map(|spec| ExportAutomationFilterEntry {
+            id: spec.filter_id.clone(),
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            priority: spec.priority,
+            enabled: prev_enabled.get(&spec.filter_id).copied().unwrap_or(false),
+        })
+        .collect();
+    app.shell
+        .export_dialog
+        .set_automation_filters(filter_entries);
 }
 
 /// Called strictly on frames where the Automation menu popup is open (`lazy init + cached validation`).

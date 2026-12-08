@@ -36,6 +36,7 @@ pub enum SortKey {
     Actor,
     Effect,
     Layer,
+    Text,
 }
 
 /// Field mask for [`paste_over`] (mirrors Aegisub `src/dialog_paste_over.cpp`).
@@ -764,13 +765,14 @@ fn compute_sorted_all_direct(
                     .collect(),
             )
         }
-        SortKey::Style | SortKey::Actor | SortKey::Effect => {
+        SortKey::Style | SortKey::Actor | SortKey::Effect | SortKey::Text => {
             let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(count);
             for (idx, ev) in sec.events().enumerate() {
                 let k = match key {
                     SortKey::Style => ev.style_bytes(),
                     SortKey::Actor => ev.name_bytes(),
                     SortKey::Effect => ev.effect_bytes(),
+                    SortKey::Text => ev.text().as_bytes(),
                     _ => &[],
                 };
                 keyed.push((k, idx));
@@ -830,7 +832,7 @@ fn compute_sorted_slots(
                     .collect(),
             )
         }
-        SortKey::Style | SortKey::Actor | SortKey::Effect => {
+        SortKey::Style | SortKey::Actor | SortKey::Effect | SortKey::Text => {
             let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(slots.len());
             for &idx in slots {
                 if let Some(ev) = sec.get_event(idx) {
@@ -838,6 +840,7 @@ fn compute_sorted_slots(
                         SortKey::Style => ev.style_bytes(),
                         SortKey::Actor => ev.name_bytes(),
                         SortKey::Effect => ev.effect_bytes(),
+                        SortKey::Text => ev.text().as_bytes(),
                         _ => &[],
                     };
                     keyed.push((k, idx));

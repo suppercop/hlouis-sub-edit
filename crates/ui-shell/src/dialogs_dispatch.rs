@@ -140,7 +140,7 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             StyleManagerUiAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::StylesManager));
+                self.dialogs.open_help = Some(HelpTopic::StylesManager);
             }
             StyleManagerUiAction::CopyStyleToOther { style, to_second } => {
                 self.second_sub_ui.pending_copy_style = Some((style, to_second));
@@ -313,7 +313,7 @@ impl AppShell {
                 }
             }
             AttachmentsAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Attachments));
+                self.dialogs.open_help = Some(HelpTopic::Attachments);
             }
             AttachmentsAction::Close => self.dialogs.open = None,
         }
@@ -365,7 +365,7 @@ impl AppShell {
                     .push("file/fonts_collector/browse".to_owned());
             }
             FontsCheckAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::FontsCollector));
+                self.dialogs.open_help = Some(HelpTopic::FontsCollector);
             }
             FontsCheckAction::Close => {
                 if self.fonts_check.running {
@@ -714,7 +714,7 @@ impl AppShell {
                 .push(format!("dialog/template_doctor/fix_one/{idx}")),
             DialogAction::TemplateDoctorFixAllSafe => self.handle_template_doctor_fix_all_safe(),
             DialogAction::OpenHelp(topic) => {
-                self.dialogs.open = Some(ActiveDialog::Help(*topic));
+                self.dialogs.open_help = Some(*topic);
             }
             DialogAction::StylingSetStyle(style_name) => {
                 self.dialogs

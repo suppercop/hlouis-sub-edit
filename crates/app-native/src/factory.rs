@@ -135,6 +135,14 @@ impl MediaFactory for NativeFactory {
         self.audio_cache_ram_mb = Some(ram_mb);
     }
 
+    fn set_worker_threads(&mut self, threads: u32) {
+        NativeFactory::set_worker_threads(self, threads);
+    }
+
+    fn set_hw_accel_d3d11va(&mut self, enabled: bool) {
+        NativeFactory::set_hw_accel_d3d11va(self, enabled);
+    }
+
     fn list_video_tracks(&self, path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
         let tracks = media::list_video_tracks(path).map_err(|e| e.to_string())?;
         Ok(to_video_track_entries(tracks))
@@ -371,7 +379,20 @@ impl FileDialogs for NativeFileDialogs {
         suggested_name: &str,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
+        self.pick_save_in_dir(title, None, suggested_name, filters)
+    }
+
+    fn pick_save_in_dir(
+        &mut self,
+        title: &str,
+        dir: Option<&Path>,
+        suggested_name: &str,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf> {
         with_parent_dialog(title, |mut d| {
+            if let Some(dir_path) = dir {
+                d = d.set_directory(dir_path);
+            }
             d = d.set_file_name(suggested_name);
             for &(label, exts) in filters {
                 d = d.add_filter(label, exts);

@@ -1028,6 +1028,12 @@ pub(crate) fn apply_live_theme(
     let now_min = state.now_minutes.unwrap_or_else(fallback_now_minutes);
     let spec = resolve_theme_spec(&settings.appearance, sys_dark, now_min);
     let _ = theme_ctl.set_spec(spec);
+    ui_theme::register_custom_font_families(
+        ui.ctx(),
+        &settings.appearance.grid_font_face,
+        &settings.appearance.edit_box_font_face,
+        ui_theme::is_dark_spec(spec),
+    );
 }
 
 fn reset_active_page_to_defaults(

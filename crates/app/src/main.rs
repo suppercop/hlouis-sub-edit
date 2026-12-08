@@ -15,6 +15,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing_subscriber::layer::SubscriberExt as _;
 
+const MAIN_WINDOW_LOGO_64_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-64.rgba");
+
+#[cfg(windows)]
+const CAPTION_LOGO_32_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-32.rgba");
+
 fn settings_file_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
@@ -326,6 +331,8 @@ struct EditorShell {
         u64,
         std::sync::Arc<egui::Galley>,
     )>,
+    #[cfg(windows)]
+    caption_logo_tex: Option<egui::TextureHandle>,
 }
 
 impl EditorShell {
@@ -333,6 +340,7 @@ impl EditorShell {
         let gpu_target_format = cfg.gpu.as_ref().map(|rs| rs.target_format);
         let (mut app, audio_ctrl, problems) =
             native_editor_with_gpu_and_control(EditorApp::default_untitled_script(), cfg.gpu);
+        app.set_clipboard_reader(hlouis_sub_edit::ffi::read_clipboard_text);
         if !app.shell.ring_log.is_empty() {
             for rec in app
                 .shell
@@ -347,9 +355,15 @@ impl EditorShell {
         app.shell.audio.use_gpu_spectrum = true;
         app.shell.audio.gpu_target_format = gpu_target_format;
         app.shell.enable_fast_startup_fonts();
-        let first_run = cfg
-            .preloaded_settings
-            .is_some_and(|pre| apply_preloaded_startup_settings(&mut app, pre));
+        let first_run = if let Some(pre) = cfg.preloaded_settings {
+            apply_preloaded_startup_settings(&mut app, pre)
+        } else {
+            app.apply_settings_to_shell();
+            false
+        };
+        if cfg.files.is_empty() {
+            app.new_script();
+        }
         if first_run {
             app.check_first_run_aegisub_import(None);
         }
@@ -405,6 +419,8 @@ impl EditorShell {
             caption_galley_epoch: ui_theme::GalleyEpoch::default(),
             #[cfg(windows)]
             caption_title_cache: None,
+            #[cfg(windows)]
+            caption_logo_tex: None,
         };
         if cfg.initial_hwnd != 0 {
             shell.attach_win32_hwnd(cfg.initial_hwnd);
@@ -710,8 +726,9 @@ impl EditorShell {
             }
             StartupPhase::FirstFrameRendered => {
                 self.startup_phase = StartupPhase::RecoveryChecked;
-                let _ = self.app.begin_session_sentinel();
-                let _ = self.app.check_crash_recovery();
+                if self.app.begin_session_sentinel() {
+                    let _ = self.app.check_crash_recovery();
+                }
             }
             StartupPhase::RecoveryChecked => {}
         }
@@ -883,6 +900,7 @@ impl EditorShell {
                 self.title_scratch.as_str(),
                 &mut self.caption_galley_epoch,
                 &mut self.caption_title_cache,
+                &mut self.caption_logo_tex,
                 self.win32_hwnd,
                 self.normal_rect,
                 self.initial_maximized,
@@ -1061,6 +1079,7 @@ fn render_windows_caption_bar(
         u64,
         std::sync::Arc<egui::Galley>,
     )>,
+    caption_logo_tex: &mut Option<egui::TextureHandle>,
     win32_hwnd: isize,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
@@ -1093,12 +1112,6 @@ fn render_windows_caption_bar(
         pal.text_disabled.b,
         pal.text_disabled.a,
     );
-    let accent = egui::Color32::from_rgba_unmultiplied(
-        pal.focus_ring.r,
-        pal.focus_ring.g,
-        pal.focus_ring.b,
-        pal.focus_ring.a,
-    );
     let is_maximized = if win32_hwnd != 0 {
         win32_window::is_window_maximized(win32_hwnd)
     } else {
@@ -1126,7 +1139,7 @@ fn render_windows_caption_bar(
     };
     let close_label = if is_vi { "Đóng cửa sổ" } else { "Close" };
 
-    let caption_h = app.shell.grid.row_height.clamp(16.0, 40.0);
+    let caption_h = (app.shell.grid.row_height * 1.05).clamp(16.0, 42.0);
     #[cfg(windows)]
     if win32_hwnd != 0 {
         win32_window::set_live_caption_height_logical(caption_h);
@@ -1164,26 +1177,23 @@ fn render_windows_caption_bar(
                 ),
                 egui::Vec2::splat(emblem_size),
             );
-            let emblem_fill = if modal_open { text_disabled } else { accent };
-            ui.painter()
-                .rect_filled(emblem_rect, egui::CornerRadius::same(3), emblem_fill);
-            let emblem_left = emblem_rect.left() + 3.0;
-            let emblem_right = emblem_rect.right() - 3.0;
-            let top_line_y = snap_half(emblem_rect.center().y - 1.5);
-            let bot_line_y = snap_half(emblem_rect.center().y + 2.0);
-            ui.painter().line_segment(
-                [
-                    egui::Pos2::new(emblem_left, top_line_y),
-                    egui::Pos2::new(emblem_right, top_line_y),
-                ],
-                egui::Stroke::new(1.5, bg),
-            );
-            ui.painter().line_segment(
-                [
-                    egui::Pos2::new(emblem_left, bot_line_y),
-                    egui::Pos2::new(emblem_right - 2.0, bot_line_y),
-                ],
-                egui::Stroke::new(1.5, bg),
+            let tex = caption_logo_tex.get_or_insert_with(|| {
+                ctx.load_texture(
+                    "hlouis_caption_logo_32",
+                    egui::ColorImage::from_rgba_unmultiplied([32, 32], CAPTION_LOGO_32_RGBA),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            let tint = if modal_open {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+            } else {
+                egui::Color32::WHITE
+            };
+            ui.painter().image(
+                tex.id(),
+                emblem_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                tint,
             );
 
             let title_fg = if modal_open {
@@ -1578,6 +1588,11 @@ fn main() -> anyhow::Result<()> {
         .with_min_inner_size([min_w, min_h])
         .with_drag_and_drop(true)
         .with_title(app_title.clone())
+        .with_icon(Arc::new(egui::IconData {
+            rgba: MAIN_WINDOW_LOGO_64_RGBA.to_vec(),
+            width: 64,
+            height: 64,
+        }))
         .with_inner_size([logical_w, logical_h])
         .with_position([normal_rect.x / init_scale, normal_rect.y / init_scale])
         .with_maximized(initial_maximized);
@@ -1672,7 +1687,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
-        let mid_y = app.shell.grid.row_height * 0.5;
+        let mid_y = (app.shell.grid.row_height * 1.05) * 0.5;
         let close_center = egui::Pos2::new(1000.0 - 23.0, mid_y);
         let min_center = egui::Pos2::new(1000.0 - 115.0, mid_y);
         let normal = win32_window::NormalWindowRect {
@@ -1684,6 +1699,7 @@ mod tests {
 
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
         let mut caption_cache = None;
+        let mut caption_logo = None;
         let mut run_bar = |events: Vec<egui::Event>, modal_open: bool| -> egui::FullOutput {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -1698,6 +1714,7 @@ mod tests {
                         "hlouis-sub-edit",
                         &mut caption_epoch,
                         &mut caption_cache,
+                        &mut caption_logo,
                         0,
                         normal,
                         false,
@@ -1832,6 +1849,7 @@ mod tests {
             u64,
             std::sync::Arc<egui::Galley>,
         )> = None;
+        let mut caption_logo = None;
 
         for _ in 0..2 {
             let mut out = ctx.run_ui(
@@ -1846,6 +1864,7 @@ mod tests {
                         "Untitled - hlouis-sub-edit",
                         &mut caption_epoch,
                         &mut caption_cache,
+                        &mut caption_logo,
                         0,
                         normal,
                         false,
@@ -1869,6 +1888,7 @@ mod tests {
                     "Untitled - hlouis-sub-edit",
                     &mut caption_epoch,
                     &mut caption_cache,
+                    &mut caption_logo,
                     0,
                     normal,
                     false,
@@ -1911,7 +1931,8 @@ mod tests {
         };
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
         let mut caption_cache = None;
-        let title = "Untitled.ass - HLouisSub Beta 15b";
+        let mut caption_logo = None;
+        let title = "Untitled.ass - HLouisSub Beta 16";
         let mut rendered_h = 0.0_f32;
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -1925,6 +1946,7 @@ mod tests {
                     title,
                     &mut caption_epoch,
                     &mut caption_cache,
+                    &mut caption_logo,
                     0,
                     normal,
                     false,
@@ -1934,9 +1956,10 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+        let expected_h = 24.0 * 1.05;
         assert!(
-            (rendered_h - 24.0).abs() < 1e-4,
-            "caption bar height {rendered_h} should track 1.0*H (24.0)"
+            (rendered_h - expected_h).abs() < 1e-4,
+            "caption bar height {rendered_h} should track 1.05*H ({expected_h})"
         );
         let center_y = out
             .shapes
@@ -1944,8 +1967,13 @@ mod tests {
             .find_map(|cs| find_title_center_y(&cs.shape, title))
             .expect("title text rendered in caption bar");
         assert!(
-            (center_y - 12.0).abs() < 1.5,
-            "title vertical center {center_y} should sit at half caption height 12.0"
+            (center_y - expected_h * 0.5).abs() < 1.5,
+            "title vertical center {center_y} should sit at half caption height {}",
+            expected_h * 0.5
+        );
+        assert!(
+            caption_logo.is_some(),
+            "caption bar must upload cached brand logo texture"
         );
     }
 

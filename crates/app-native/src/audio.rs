@@ -187,6 +187,7 @@ enum Msg {
         src_layout: ChannelLayout,
         downmix: DownmixLevels,
         total_frames: u64,
+        expected_frames: u64,
         priority: Option<Arc<PriorityDecode>>,
     },
     OutputReady {
@@ -217,6 +218,8 @@ struct Loaded {
     src_layout: ChannelLayout,
     downmix: DownmixLevels,
     total_frames: u64,
+    expected_frames: u64,
+    decoded_frames: u64,
     fully_decoded: bool,
     priority: Option<Arc<PriorityDecode>>,
 }
@@ -1382,6 +1385,7 @@ fn emit_loaded(
             src_layout,
             downmix,
             total_frames: blocks.cache.total_frames(),
+            expected_frames: info.num_samples,
             priority: priority.cloned(),
         })
         .is_err()
@@ -2001,6 +2005,7 @@ impl NativeAudio {
             src_layout,
             downmix,
             total_frames,
+            expected_frames,
             priority,
         } = msg
         else {
@@ -2026,6 +2031,11 @@ impl NativeAudio {
         // Defer SpectrumWorker thread creation until spectrum mode is actually rendered so
         // initial waveform paint does not contend on thread spawn.
         let fully_decoded = priority.is_none();
+        let initial_decoded_frames = if fully_decoded {
+            total_frames
+        } else {
+            cache.sequential_frontier()
+        };
         if let Some(old_loaded) = self.loaded.replace(Loaded {
             cache,
             spectrum_pcm,
@@ -2038,6 +2048,8 @@ impl NativeAudio {
             src_layout,
             downmix,
             total_frames,
+            expected_frames,
+            decoded_frames: initial_decoded_frames,
             fully_decoded,
             priority,
         }) {
@@ -2117,6 +2129,7 @@ impl NativeAudio {
     fn on_data_changed(&mut self, frames: &std::ops::Range<u64>, out: &mut Vec<MediaEvent>) {
         let old_total = self.loaded.as_ref().map_or(0, |l| l.total_frames);
         let (frames_changed, new_total) = if let Some(loaded) = &mut self.loaded {
+            loaded.decoded_frames = loaded.decoded_frames.max(frames.end);
             if loaded.priority.is_some() || !loaded.fully_decoded {
                 let nt = loaded.cache.total_frames();
                 let changed = nt != loaded.total_frames;
@@ -2705,6 +2718,19 @@ impl AudioProvider for NativeAudio {
         }
         true
     }
+    fn is_decoding(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| !l.fully_decoded)
+    }
+    fn decoding_progress(&self) -> Option<f32> {
+        let l = self.loaded.as_ref()?;
+        if l.fully_decoded {
+            return None;
+        }
+        let decoded = l.decoded_frames.max(l.cache.sequential_frontier());
+        let denom = l.expected_frames.max(l.total_frames).max(1);
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        Some(((decoded as f64) / (denom as f64)).clamp(0.01, 0.99) as f32)
+    }
     fn prepare_clip_reader(
         &self,
     ) -> Option<Box<dyn FnOnce() -> Result<Box<dyn ClipFrameReader>, String> + Send>> {
@@ -3084,6 +3110,8 @@ mod tests {
                 src_layout: ChannelLayout::Stereo,
                 downmix: DownmixLevels::default(),
                 total_frames,
+                expected_frames: total_frames,
+                decoded_frames: total_frames,
                 fully_decoded: true,
                 priority: None,
             }),
@@ -3385,6 +3413,8 @@ mod tests {
                 src_layout: ChannelLayout::Mono,
                 downmix: DownmixLevels::default(),
                 total_frames: TOTAL as u64,
+                expected_frames: TOTAL as u64,
+                decoded_frames: TOTAL as u64,
                 fully_decoded: true,
                 priority: None,
             }),
@@ -3530,6 +3560,8 @@ mod tests {
                 src_layout: ChannelLayout::Stereo,
                 downmix: DownmixLevels::default(),
                 total_frames: u64::from(SR),
+                expected_frames: u64::from(SR),
+                decoded_frames: u64::from(SR),
                 fully_decoded: true,
                 priority: None,
             }),
@@ -3597,6 +3629,8 @@ mod tests {
                 src_layout: ChannelLayout::Stereo,
                 downmix: DownmixLevels::default(),
                 total_frames: u64::from(SR),
+                expected_frames: u64::from(SR),
+                decoded_frames: 0,
                 fully_decoded: false,
                 priority: None,
             }),
@@ -3885,6 +3919,8 @@ mod tests {
                 src_layout: ChannelLayout::Mono,
                 downmix: DownmixLevels::default(),
                 total_frames: total,
+                expected_frames: total,
+                decoded_frames: 0,
                 fully_decoded: false,
                 priority: Some(Arc::clone(&priority)),
             }),
@@ -4080,6 +4116,8 @@ mod tests {
                     src_layout: ChannelLayout::Stereo,
                     downmix: DownmixLevels::default(),
                     total_frames: total,
+                    expected_frames: total,
+                    decoded_frames: total,
                     fully_decoded: true,
                     priority: None,
                 }),
@@ -4365,6 +4403,8 @@ mod tests {
             src_layout: ChannelLayout::Mono,
             downmix: DownmixLevels::default(),
             total_frames: total,
+            expected_frames: total,
+            decoded_frames: 0,
             fully_decoded: false,
             priority: Some(Arc::clone(&priority)),
         };
@@ -4473,6 +4513,7 @@ mod tests {
             src_layout: ChannelLayout::Mono,
             downmix: DownmixLevels::default(),
             total_frames: BLOCK_FRAMES as u64,
+            expected_frames: (BLOCK_FRAMES * 3) as u64,
             priority: Some(priority),
         })
         .expect("send loaded");
@@ -4642,6 +4683,8 @@ mod tests {
                 src_layout,
                 downmix,
                 total_frames,
+                expected_frames: total_frames,
+                decoded_frames: total_frames,
                 fully_decoded: true,
                 priority: None,
             }),
@@ -5315,6 +5358,8 @@ mod tests {
                 src_layout: ChannelLayout::Stereo,
                 downmix: DownmixLevels::default(),
                 total_frames: (BLOCK_FRAMES * 4) as u64,
+                expected_frames: (BLOCK_FRAMES * 4) as u64,
+                decoded_frames: 0,
                 fully_decoded: false,
                 priority: None,
             }),

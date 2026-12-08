@@ -769,7 +769,7 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             ExportDialogAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Export));
+                self.dialogs.open_help = Some(HelpTopic::Export);
             }
             ExportDialogAction::Close => self.dialogs.open = None,
         }

@@ -133,13 +133,27 @@ fn export_dialog_move_up_down_select_all_none_descriptions_help_and_cancel() {
     harness.run();
     assert_eq!(state.borrow().1, ExportDialogAction::Close);
 
-    // Also verify all 10 ExportFormat variants serialize cleanly
+    // Also verify all 10 ExportFormat variants serialize cleanly (ISO-6937 script for EBU STL).
+    let mut iso_script = ass_core::ScriptFile::new_default();
+    iso_script.ensure_events_section_mut().insert_event(
+        0,
+        ass_core::AssEvent::dialogue(
+            ass_core::AssTime::from_cs(100),
+            ass_core::AssTime::from_cs(300),
+            "Hello world",
+        ),
+    );
     for fmt in ExportFormat::ALL {
         let opts = ExportOptions {
             format: fmt,
             ..ExportOptions::default()
         };
-        let (txt, _) = export_script_to_string(&script, &opts);
+        let target_script = if fmt == ExportFormat::EbuStl {
+            &iso_script
+        } else {
+            &script
+        };
+        let (txt, _) = export_script_to_string(target_script, &opts);
         assert!(!txt.is_empty(), "{fmt:?} produced empty output");
     }
 }

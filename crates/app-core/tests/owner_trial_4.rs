@@ -122,10 +122,10 @@ fn p9_8_9_grid_row_height_and_auto_hide_all_optional_cols_including_actor() {
     assert!((app.shell.grid.row_height - 20.85).abs() < 0.05);
     assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
-    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
-    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
+    assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(!app.shell.grid.is_column_shown(GridColumn::MarginL));
 
-    // Setting Actor on one line reveals the Actor column immediately.
+    // Setting Actor / Effect / MarginL on one line reveals those columns immediately.
     let mut ev = app
         .shell
         .doc
@@ -135,8 +135,12 @@ fn p9_8_9_grid_row_height_and_auto_hide_all_optional_cols_including_actor() {
         .expect("ev")
         .clone();
     ev.set_name("Naozumi".to_owned());
+    ev.set_effect("kara".to_owned());
+    ev.set_margin_l(12);
     app.shell.grid.sync_row(0, &ev);
     assert!(app.shell.grid.is_column_shown(GridColumn::Actor));
+    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
 }
 
 #[test]
@@ -148,10 +152,7 @@ fn p9_10_title_shows_both_video_and_audio_indexing_and_clears_independently() {
     app.handle_media_event(app_core::media::MediaEvent::Status(
         "Decoding audio 75%".to_owned(),
     ));
-    assert_eq!(
-        app.shell.window_title(),
-        "Untitled.ass - HLouisSub Beta 15b"
-    );
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
     assert!((app.shell.video_indexing_ratio.expect("video ratio") - 0.42).abs() < 1e-4);
     assert!((app.shell.audio_indexing_ratio.expect("audio ratio") - 0.75).abs() < 1e-4);
 
@@ -161,10 +162,7 @@ fn p9_10_title_shows_both_video_and_audio_indexing_and_clears_independently() {
 
     app.handle_media_event(app_core::media::MediaEvent::AudioReady { duration_ms: 5_000 });
     assert!(app.shell.audio_indexing_ratio.is_none());
-    assert_eq!(
-        app.shell.window_title(),
-        "Untitled.ass - HLouisSub Beta 15b"
-    );
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
 }
 
 #[test]

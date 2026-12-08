@@ -430,8 +430,8 @@ fn set_locale_vi_updates_settings_language_and_modal_close_button_has_no_english
         .expect("Chỉnh sửa menu")
         .click();
     harness.run();
-    assert!(harness.query_by_label("Auto-Save").is_none());
-    assert!(harness.query_by_label("Tự động lưu").is_some());
+    assert!(harness.query_by_label("Auto-Save on Close").is_none());
+    assert!(harness.query_by_label("Tự động lưu khi đóng").is_some());
 }
 
 #[test]
@@ -585,20 +585,20 @@ fn file_menu_auto_save_checkbox_syncs_editbox_and_save_on_close_setting() {
         });
     harness.run_steps(2);
 
-    // Auto Save must not appear directly on the main screen.
+    // Auto-Save on Close must not appear directly on the main screen.
     assert!(harness.query_by_label("Auto Save").is_none());
-    assert!(harness.query_by_label("Auto-Save").is_none());
+    assert!(harness.query_by_label("Auto-Save on Close").is_none());
 
     harness.get_by_label("Edit").click();
     harness.run();
-    harness.get_by_label("Auto-Save").click();
+    harness.get_by_label("Auto-Save on Close").click();
     harness.run();
     assert!(!shell.borrow().editbox.auto_save);
     assert!(!shell.borrow().settings.general.save_on_close);
 
     harness.get_by_label("Edit").click();
     harness.run();
-    harness.get_by_label("Auto-Save").click();
+    harness.get_by_label("Auto-Save on Close").click();
     harness.run();
     assert!(shell.borrow().editbox.auto_save);
     assert!(shell.borrow().settings.general.save_on_close);

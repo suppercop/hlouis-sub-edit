@@ -312,6 +312,7 @@ fn sort_key_to_str(k: SortKey) -> &'static str {
         SortKey::Actor => "Actor",
         SortKey::Effect => "Effect",
         SortKey::Layer => "Layer",
+        SortKey::Text => "Text",
     }
 }
 
@@ -322,6 +323,7 @@ fn sort_key_from_str(s: &str) -> SortKey {
         "Actor" => SortKey::Actor,
         "Effect" => SortKey::Effect,
         "Layer" => SortKey::Layer,
+        "Text" => SortKey::Text,
         _ => SortKey::Start,
     }
 }

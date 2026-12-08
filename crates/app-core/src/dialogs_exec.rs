@@ -8,7 +8,7 @@ use crate::{AppError, EditorApp};
 use ass_core::{AssEvent, AssStyle, EditCommand, EventKind};
 use ass_tools::{
     AspectRatioMode, FrameTimeBounds, ResampleOptions, SearchScope, find_next_matching_event,
-    shift_times, shift_times_with_frame_bounds,
+    shift_times, shift_times_with_timecodes,
 };
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
@@ -134,6 +134,10 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         }
         Some(ActiveDialog::MotionTracker) => {
             crate::sign_tracker_host::sync_motion_tracker_on_open(app);
+        }
+        Some(ActiveDialog::Export) => {
+            crate::automation_bridge::ensure_loaded(app);
+            crate::automation_bridge::sync_ui_state(app);
         }
         _ => {}
     }
@@ -504,9 +508,9 @@ fn build_shift_times_command(
     app: &mut EditorApp,
     sel_set: &BTreeSet<usize>,
     active: usize,
-    frame_bounds_cs: Option<&crate::transport::FrameBoundsPair>,
+    frame_shift: Option<(&keyframes::Timecodes, &crate::transport::FrameBoundsPair)>,
 ) -> Result<EditCommand, AppError> {
-    let shift_res = if let Some((start_cs, end_cs)) = frame_bounds_cs {
+    let shift_res = if let Some((tc, (start_cs, end_cs))) = frame_shift {
         let opts = app
             .shell
             .dialogs
@@ -519,7 +523,7 @@ fn build_shift_times_command(
                 start_cs: start_cs.as_slice(),
                 end_cs: end_cs.as_slice(),
             };
-            shift_times_with_frame_bounds(app.shell.doc.script(), o, bounds)
+            shift_times_with_timecodes(app.shell.doc.script(), o, tc, Some(bounds))
                 .map_err(|e| e.to_string())
         })
     } else {
@@ -570,7 +574,12 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         (None, None)
     };
 
-    let cmd = build_shift_times_command(app, &sel_set, active, frame_bounds_cs.as_ref())?;
+    let cmd = build_shift_times_command(
+        app,
+        &sel_set,
+        active,
+        tc_opt.as_ref().zip(frame_bounds_cs.as_ref()),
+    )?;
 
     let shifted_count = count_cmd_events(&cmd);
     if shifted_count == 0 {
@@ -1293,41 +1302,87 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-fn next_dialogue_row(script: &ass_core::ScriptFile, cur: usize, delta: isize) -> usize {
-    let Some(sec) = script.events_section() else {
-        return 0;
-    };
+fn next_translatable_dialogue_row(
+    script: &ass_core::ScriptFile,
+    ta: &ui_dialogs::TranslationAssistantState,
+    cur: usize,
+    delta: isize,
+) -> Option<usize> {
+    let sec = script.events_section()?;
     let count = sec.event_count();
     if count == 0 {
-        return 0;
+        return None;
     }
     let cur = cur.min(count - 1);
+    let matches_row = |i: usize| {
+        sec.get_event(i)
+            .is_some_and(|e| e.kind() == EventKind::Dialogue && !ta.should_skip_line(e.text()))
+    };
     if delta >= 0 {
-        if let Some(idx) = ((cur + 1)..count).find(|&i| {
-            sec.get_event(i)
-                .is_some_and(|e| e.kind() == EventKind::Dialogue)
-        }) {
-            return idx;
-        }
-        cur.saturating_add(1).min(count - 1)
+        ((cur + 1)..count).find(|&i| matches_row(i))
     } else {
-        if let Some(idx) = (0..cur).rev().find(|&i| {
-            sec.get_event(i)
-                .is_some_and(|e| e.kind() == EventKind::Dialogue)
-        }) {
-            return idx;
-        }
-        cur.saturating_sub(1)
+        (0..cur).rev().find(|&i| matches_row(i))
     }
 }
 
+fn sync_ta_row_oriented(app: &mut EditorApp, row: usize, from_end: bool, request_focus: bool) {
+    let total = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let skip_ws = app.shell.settings.interface.skip_whitespace_translation;
+    let raw = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(row))
+        .map(|ev| ev.text().to_owned());
+    let ta = &mut app.shell.dialogs.translation_assistant;
+    ta.skip_whitespace = skip_ws;
+    ta.load_line_text_oriented(row, total, raw.as_deref().unwrap_or(""), from_end);
+    ta.request_focus = request_focus;
+}
+
 fn step_translation_assistant(app: &mut EditorApp, delta: isize) {
-    let cur = app.shell.doc.active_line().unwrap_or(0);
-    let next = next_dialogue_row(app.shell.doc.script(), cur, delta);
-    select_row_synced(app, next);
-    let preview = app.shell.dialogs.translation_assistant.enable_preview;
-    seek_video_to_line_if_enabled(app, next, preview);
-    app.shell.sync_translation_assistant_from_doc(true);
+    let count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if count == 0 {
+        return;
+    }
+    let cur = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    app.shell.dialogs.translation_assistant.skip_whitespace =
+        app.shell.settings.interface.skip_whitespace_translation;
+    if app.shell.dialogs.translation_assistant.total_lines != count
+        || app.shell.dialogs.translation_assistant.line_index != cur
+    {
+        sync_ta_row_oriented(app, cur, delta < 0, true);
+    }
+    if app
+        .shell
+        .dialogs
+        .translation_assistant
+        .step_segment(delta >= 0)
+    {
+        return;
+    }
+    if let Some(next) = next_translatable_dialogue_row(
+        app.shell.doc.script(),
+        &app.shell.dialogs.translation_assistant,
+        cur,
+        delta,
+    ) {
+        select_row_synced(app, next);
+        let preview = app.shell.dialogs.translation_assistant.enable_preview;
+        seek_video_to_line_if_enabled(app, next, preview);
+        sync_ta_row_oriented(app, next, delta < 0, true);
+    }
 }
 
 fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppError> {
@@ -1341,6 +1396,13 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
         return Ok(());
     }
     let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    app.shell.dialogs.translation_assistant.skip_whitespace =
+        app.shell.settings.interface.skip_whitespace_translation;
+    if app.shell.dialogs.translation_assistant.total_lines != count
+        || app.shell.dialogs.translation_assistant.line_index != active
+    {
+        sync_ta_row_oriented(app, active, false, true);
+    }
     let translation = app
         .shell
         .dialogs
@@ -1355,10 +1417,11 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
         .and_then(|s| s.get_event(active))
     {
         let raw = ev.text();
-        let (lead, _) = ui_dialogs::split_leading_override_tags(raw);
-        let mut new_text = String::with_capacity(lead.len() + translation.len());
-        new_text.push_str(lead);
-        new_text.push_str(&translation);
+        let new_text = app
+            .shell
+            .dialogs
+            .translation_assistant
+            .apply_segment_translation(raw, &translation);
         if new_text != raw {
             let before = ev.clone();
             let mut after = AssEvent::clone(ev);
@@ -1371,11 +1434,22 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
             app.commit_and_sync("translation assistant", cmd, CommitType::TEXT)?;
         }
     }
-    let next = next_dialogue_row(app.shell.doc.script(), active, 1);
-    select_row_synced(app, next);
-    let preview = app.shell.dialogs.translation_assistant.enable_preview;
-    seek_video_to_line_if_enabled(app, next, preview);
-    app.shell.sync_translation_assistant_from_doc(true);
+    if app.shell.dialogs.translation_assistant.step_segment(true) {
+        return Ok(());
+    }
+    if let Some(next) = next_translatable_dialogue_row(
+        app.shell.doc.script(),
+        &app.shell.dialogs.translation_assistant,
+        active,
+        1,
+    ) {
+        select_row_synced(app, next);
+        let preview = app.shell.dialogs.translation_assistant.enable_preview;
+        seek_video_to_line_if_enabled(app, next, preview);
+        sync_ta_row_oriented(app, next, false, true);
+    } else {
+        sync_ta_row_oriented(app, active, false, true);
+    }
     Ok(())
 }
 
@@ -1629,5 +1703,303 @@ fn browse_svg_dialog(app: &mut EditorApp) {
     {
         app.shell.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
         app.shell.dialogs.svg_import.svg_xml = xml;
+    }
+}
+
+/// Builds [`kara_templater::VideoContext`] from the active loaded video in `app`, if any.
+pub(crate) fn build_kara_templater_video_ctx(
+    app: &mut EditorApp,
+) -> Option<kara_templater::VideoContext> {
+    if app.video.width() == 0 || app.video.height() == 0 {
+        return None;
+    }
+    let tc = app.active_video_timecodes();
+    let (fps_num, fps_den, frame_times_ms) = if let Some((num, den)) = tc.cfr_rational() {
+        (
+            u32::try_from(num).unwrap_or(24_000),
+            u32::try_from(den).unwrap_or(1_001),
+            Vec::new(),
+        )
+    } else {
+        let frame_count = app.video.frame_count().max(1);
+        let cs = app.cached_video_frame_times_cs(&tc, frame_count);
+        let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
+        (24_000, 1_001, ms)
+    };
+    Some(kara_templater::VideoContext {
+        width: app.video.width(),
+        height: app.video.height(),
+        aspect_ratio: 0.0,
+        aspect_ratio_type: 0,
+        fps_num,
+        fps_den,
+        frame_times_ms,
+        keyframes: app.active_video_keyframes(),
+    })
+}
+
+/// Runs Karaoke Templater over `target` in place using live attached fonts, indexed system fonts,
+/// [`crate::text_extents::app_text_extents`], and optional `video_ctx` (`Opus #23`).
+pub(crate) fn run_karaoke_templater_on_script(
+    target: &mut ass_core::ScriptFile,
+    fonts: &dyn crate::media::FontProvider,
+    video_ctx: Option<kara_templater::VideoContext>,
+    abort_on_lint_errors: bool,
+    keep_templates: bool,
+) -> Result<kara_templater::RunReport, String> {
+    let mut attached_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for name in fonts::collect_attached_fonts(target) {
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+        attached_map
+            .entry(stem.to_ascii_lowercase())
+            .or_insert(name);
+    }
+    let attached_fonts_script: Option<std::sync::Arc<ass_core::ScriptFile>> =
+        if attached_map.is_empty() {
+            None
+        } else {
+            let mut fonts_only = ass_core::ScriptFile::new_default();
+            fonts_only.sections = target
+                .sections
+                .iter()
+                .filter(|s| matches!(s, ass_core::Section::Fonts(_)))
+                .cloned()
+                .collect();
+            fonts_only.line_endings.clone_from(&target.line_endings);
+            Some(std::sync::Arc::new(fonts_only))
+        };
+    let mut style_paths: std::collections::HashMap<(String, bool, bool), std::path::PathBuf> =
+        std::collections::HashMap::new();
+    let mut family_paths: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
+    for st in target.styles() {
+        let spec = fonts::FontSpec::from_style(st);
+        let fam_lower = spec.family.to_ascii_lowercase();
+        if let Some(path) = fonts.font_file(&spec.family, spec.weight, spec.italic) {
+            let bold = spec.weight >= 700;
+            style_paths
+                .entry((fam_lower.clone(), bold, spec.italic))
+                .or_insert_with(|| path.clone());
+            family_paths.entry(fam_lower).or_insert(path);
+        }
+    }
+    let font_loader: kara_templater::FontBytesLoader =
+        std::sync::Arc::new(move |fam_lower: &str, bold: bool, italic: bool| {
+            if let Some(att_name) = attached_map.get(fam_lower)
+                && let Some(ref fscript) = attached_fonts_script
+                && let Ok(bytes) = ui_dialogs_extra::extract_attachment_bytes(
+                    fscript,
+                    ui_dialogs_extra::AttachmentKind::Font,
+                    att_name,
+                )
+            {
+                return Some(std::sync::Arc::new(bytes));
+            }
+            let path = style_paths
+                .get(&(fam_lower.to_owned(), bold, italic))
+                .or_else(|| family_paths.get(fam_lower))?;
+            std::fs::read(path).ok().map(std::sync::Arc::new)
+        });
+    let cfg = kara_templater::EngineConfig {
+        abort_on_lint_errors,
+        video: video_ctx,
+        font_bytes: std::collections::HashMap::new(),
+        font_loader: Some(font_loader),
+        ..kara_templater::EngineConfig::default()
+    };
+    let engine = kara_templater::KaraTemplater::new(cfg);
+    let metrics = crate::text_extents::app_text_extents(target);
+    let report = engine.apply(target, &metrics).map_err(|e| e.to_string())?;
+    if !keep_templates && let Some(sec) = target.events_section_mut() {
+        let mut to_remove: Vec<usize> = sec
+            .events()
+            .enumerate()
+            .filter_map(|(i, ev)| {
+                (ev.kind() == EventKind::Comment && template_doctor::is_template_or_code_line(ev))
+                    .then_some(i)
+            })
+            .collect();
+        for idx in to_remove.drain(..).rev() {
+            let _ = sec.remove_event(idx);
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime, ScriptFile};
+
+    struct ZeroClock;
+    impl playback::Clock for ZeroClock {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    fn write_lua_export_filter(
+        dir: &std::path::Path,
+        file: &str,
+        filter_name: &str,
+        priority: i32,
+        suffix: &str,
+    ) -> std::path::PathBuf {
+        let p = dir.join(file);
+        let body = format!(
+            "script_name = \"{filter_name}\"\n\
+             local function run_f(subs, cfg)\n\
+                 for i = 1, #subs do\n\
+                     if subs[i].class == \"dialogue\" and not subs[i].comment then\n\
+                         local l = subs[i]\n\
+                         l.text = l.text .. \"{suffix}\"\n\
+                         subs[i] = l\n\
+                     end\n\
+                 end\n\
+             end\n\
+             aegisub.register_filter(\"{filter_name}\", \"{suffix}\", {priority}, run_f)\n"
+        );
+        std::fs::write(&p, body).expect("write lua filter");
+        p
+    }
+
+    #[test]
+    fn opus23_27_export_karaoke_template_uses_video_context_and_automation_filter_priority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_low =
+            write_lua_export_filter(dir.path(), "filter_low.lua", "Low Filter", -10, "_LOW");
+        let script_high =
+            write_lua_export_filter(dir.path(), "filter_high.lua", "High Filter", 50, "_HIGH");
+
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n\
+                   [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                   Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+                   [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,w, h = aegisub.video_size()\n\
+                   Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!w!x!h!\n\
+                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}Hi\n";
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+        app.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(1280, 720, 120, 2)),
+            None,
+        );
+        crate::automation_bridge::add_script_path(&mut app, &script_low).expect("load low");
+        crate::automation_bridge::add_script_path(&mut app, &script_high).expect("load high");
+
+        // Open Export so automation filters populate into export_dialog in priority order.
+        app.shell.dialogs.open = Some(ActiveDialog::Export);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.show(ui, &ZeroClock),
+        );
+        out.textures_delta.clear();
+
+        let filter_names: Vec<&str> = app
+            .shell
+            .export_dialog
+            .automation_filters
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        let high_pos = filter_names.iter().position(|n| *n == "High Filter");
+        let low_pos = filter_names.iter().position(|n| *n == "Low Filter");
+        assert!(
+            matches!((high_pos, low_pos), (Some(h), Some(l)) if h < l),
+            "filters must appear sorted by descending priority: {filter_names:?}"
+        );
+
+        for entry in &mut app.shell.export_dialog.automation_filters {
+            if entry.name == "High Filter" || entry.name == "Low Filter" {
+                entry.enabled = true;
+            }
+        }
+        let auto_filters = app.shell.export_dialog.automation_filters.clone();
+
+        // Run Karaoke Templater + both filters via ExportFilterRunners (matches Export dialog runner).
+        let kara_ctx = build_kara_templater_video_ctx(&mut app);
+        let auto_vctx = crate::automation_bridge::build_video_context(&mut app);
+        let fonts_ref = app.fonts.as_ref();
+        let auto_host = &app.automation.host;
+        let mut run_kt = |target: &mut ScriptFile| -> Result<(), String> {
+            run_karaoke_templater_on_script(target, fonts_ref, kara_ctx.clone(), false, false)
+                .map(|_| ())
+        };
+        let mut run_auto = |fid: &str, target: &mut ScriptFile| -> Result<(), String> {
+            let mctx = automation4::MacroRunContext {
+                video: auto_vctx.as_ref(),
+                text_extents: Some(std::rc::Rc::new(crate::text_extents::app_text_extents(
+                    target,
+                ))),
+                paths: None,
+                cancel_flag: None,
+            };
+            let res = auto_host
+                .run_filter_with_context(fid, target, None, mctx)
+                .map_err(|e| e.to_string())?;
+            *target = res.script;
+            Ok(())
+        };
+        let runners = ui_dialogs_extra::ExportFilterRunners {
+            run_karaoke_template: Some(&mut run_kt),
+            run_automation_filter: Some(&mut run_auto),
+        };
+        let filters = vec![ui_dialogs_extra::ExportFilterItem {
+            kind: ui_dialogs_extra::ExportFilterKind::KaraokeTemplate,
+            enabled: true,
+        }];
+        let (exported, _summary) = ui_dialogs_extra::apply_export_filters_with_runners(
+            app.shell.doc.script(),
+            &filters,
+            &auto_filters,
+            &ui_dialogs_extra::ExportOptions::default(),
+            None,
+            runners,
+        )
+        .expect("export filters");
+
+        let texts: Vec<&str> = exported.events().map(ass_core::AssEvent::text).collect();
+        assert!(
+            texts.contains(&"1280x720Hi_HIGH_LOW"),
+            "export must pass VideoContext to KaraokeTemplater and run automation filters in order: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn opus30_frame_mode_shift_times_preserves_lines_past_video_end() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "InRange"),
+        );
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(1_500), AssTime::from_cs(1_700), "PastEnd"),
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        let video = crate::media::DummyVideoProvider::new(640, 360, 240, 2);
+        app.attach_video_provider(Box::new(video), None);
+
+        app.shell.dialogs.models.shift_times.mode = ShiftModeKind::Frames;
+        app.shell.dialogs.models.shift_times.frames = 10;
+        app.shell.dialogs.models.shift_times.affect = ShiftAffectKind::All;
+        apply_shift_times_dialog(&mut app).expect("shift times frames");
+
+        let evs: Vec<_> = app.shell.doc.script().events().collect();
+        assert!(evs[0].start().as_cs() > 100);
+        // Event 1 started at 15s (past ~10s video end): must NOT collapse to end of video!
+        assert!(
+            evs[1].start().as_cs() > 1_500
+                && (evs[1].end().as_cs() - evs[1].start().as_cs()) >= 190,
+            "line past video end must keep shifted start and duration: start={} end={}",
+            evs[1].start().as_cs(),
+            evs[1].end().as_cs()
+        );
     }
 }

@@ -43,13 +43,13 @@ use autosave::{
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
-    SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected, duplicate_selected,
-    insert_after, insert_before, move_selection_down, move_selection_up, paste_lines_nonempty,
-    stable_sort, swap_lines, toggle_comment_selected,
+    SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
+    duplicate_selected_with_active, insert_after, insert_before, move_selection_down,
+    move_selection_up, paste_lines_nonempty, stable_sort, swap_lines, toggle_comment_selected,
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
-use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
+use kara_templater::strip_fx_lines;
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
     PlainTextBoxRenderer, SubtitleRenderer, VideoProvider, VideoSupplierAdapter, WavAudioProvider,
@@ -57,7 +57,7 @@ use media::{
 use mkv_import::{TrackPickerModel, import_tracks_with_warnings_cancellable, srt_text_to_ass_into};
 use mkv_subs::list_tracks_cancellable;
 use playback::Clock;
-use settings::AppSettings;
+use settings::{AppSettings, LinkedFilesMode};
 pub use sign_tracker_host::wait_for_sign_tracker_job;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -196,6 +196,7 @@ pub struct EditorApp {
     pub settings_path: Option<PathBuf>,
     pending_encoding_stamp: Option<(PathBuf, document::DiskStamp)>,
     pub clipboard: String,
+    clipboard_reader: Option<fn() -> Option<String>>,
     pub close_prompt_open: bool,
     pub close_confirmed: bool,
     /// Optional remembered/referenced video path awaiting user confirmation in a centred modal.
@@ -247,6 +248,24 @@ pub struct EditorApp {
     pub automation: automation_bridge::AutomationState,
     pub(crate) sign_tracker: sign_tracker_host::SignTrackerHostState,
     pub(crate) wake_ctx: Option<egui::Context>,
+    global_hotkeys: GlobalHotkeysState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GlobalHotkeysState {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+struct FallbackClock;
+
+impl Clock for FallbackClock {
+    fn now_ns(&self) -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
 }
 
 impl EditorApp {
@@ -291,6 +310,7 @@ impl EditorApp {
             settings_path: None,
             pending_encoding_stamp: None,
             clipboard: String::new(),
+            clipboard_reader: None,
             close_prompt_open: false,
             close_confirmed: false,
             pending_remembered_video: None,
@@ -329,6 +349,7 @@ impl EditorApp {
             automation: automation_bridge::AutomationState::default(),
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
+            global_hotkeys: GlobalHotkeysState::Disabled,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -367,6 +388,7 @@ impl EditorApp {
             settings_path: None,
             pending_encoding_stamp: None,
             clipboard: String::new(),
+            clipboard_reader: None,
             close_prompt_open: false,
             close_confirmed: false,
             pending_remembered_video: None,
@@ -405,6 +427,7 @@ impl EditorApp {
             automation: automation_bridge::AutomationState::default(),
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
+            global_hotkeys: GlobalHotkeysState::Disabled,
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -446,9 +469,40 @@ impl EditorApp {
         }
     }
 
+    /// Registers an optional platform clipboard reader polled before paste commands (`Opus #28`).
+    pub fn set_clipboard_reader(&mut self, reader: fn() -> Option<String>) {
+        self.clipboard_reader = Some(reader);
+    }
+
+    /// Refreshes `self.clipboard` from `shell.pending_paste_text` or `self.clipboard_reader` if
+    /// non-empty, preserving the existing internal clipboard otherwise (`Opus #28`).
+    pub(crate) fn refresh_clipboard_from_host(&mut self) {
+        if let Some(ext) = self.shell.pending_paste_text.take()
+            && !ext.trim().is_empty()
+        {
+            self.clipboard = ext;
+        } else if let Some(reader) = self.clipboard_reader
+            && let Some(os_text) = reader()
+            && !os_text.trim().is_empty()
+        {
+            self.clipboard = os_text;
+        }
+        self.shell.clipboard_preview_lines = self.clipboard.lines().count();
+    }
+
     /// Resets the editor to a fresh blank ASS script.
     pub fn new_script(&mut self) {
-        let script = Self::default_untitled_script();
+        let mut script = Self::default_untitled_script();
+        let def_w = self.shell.settings.video.default_res_x;
+        let def_h = self.shell.settings.video.default_res_y;
+        if def_w > 0 && def_h > 0 {
+            let mut props = script_props::ScriptProperties::from_script(&script);
+            props.play_res_x = def_w;
+            props.play_res_y = def_h;
+            if let Ok(edit) = props.build_edit(&script) {
+                let _ = edit.apply(&mut script);
+            }
+        }
         self.shell.doc = DocumentController::new(script);
         self.clear_second_subtitle_state();
         self.on_new_subtitle_doc_loaded();
@@ -470,6 +524,10 @@ impl EditorApp {
     /// `self.shell.doc` (both immediate opens and deferred Choose Encoding confirmations).
     pub(crate) fn finish_subtitle_open_hooks(&mut self, path: &Path) {
         self.shell.record_recent_file(path.to_path_buf());
+        self.shell
+            .settings
+            .ui_state
+            .touch_sub_mru(&path.to_string_lossy());
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.check_remembered_video_for_subtitle(path);
         second_sub_bridge::restore_per_file_prefs(self, path);
@@ -544,8 +602,15 @@ impl EditorApp {
 
     /// Checks `[Aegisub Project Garbage] Video File` and `settings.ui_state.recent_video_for_sub`
     /// for a remembered video associated with `sub_path` and queues the centred confirmation prompt
-    /// if the video file exists and is not already open.
+    /// (or opens directly when `autoload_linked_files == LinkedFilesMode::Always`), skipping unsafe
+    /// remote/UNC/WebDAV/device targets that do not share a root with `sub_path` (`Opus #16`).
     pub fn check_remembered_video_for_subtitle(&mut self, sub_path: &Path) {
+        if matches!(
+            self.shell.settings.general.autoload_linked_files,
+            LinkedFilesMode::Never
+        ) {
+            return;
+        }
         let mut candidate: Option<PathBuf> = None;
         let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
         for w in warnings {
@@ -566,15 +631,24 @@ impl EditorApp {
             } else {
                 resolved
             };
-            if resolved.exists() {
+            let allowed_remote = !project::is_remote_or_device_path(&resolved)
+                || project::shares_same_unc_root(sub_path, &resolved);
+            if allowed_remote && resolved.exists() {
                 candidate = Some(resolved);
+            } else if !allowed_remote {
+                self.notify_log_only(format!(
+                    "Skipped remote linked video outside subtitle root: {}",
+                    resolved.display()
+                ));
             }
         }
         if candidate.is_none() {
             let key = sub_path.to_string_lossy().to_string();
             if let Some(vp) = self.shell.settings.ui_state.recent_video_for_sub.get(&key) {
                 let p = PathBuf::from(vp);
-                if p.exists() {
+                let allowed_remote = !project::is_remote_or_device_path(&p)
+                    || project::shares_same_unc_root(sub_path, &p);
+                if allowed_remote && p.exists() {
                     candidate = Some(p);
                 }
             }
@@ -582,25 +656,33 @@ impl EditorApp {
         if let Some(cand) = candidate
             && self.video_path.as_ref() != Some(&cand)
         {
-            self.pending_remembered_video = Some(cand);
+            if matches!(
+                self.shell.settings.general.autoload_linked_files,
+                LinkedFilesMode::Always
+            ) && self.factory.is_some()
+            {
+                let ctx = self.wake_ctx.clone().unwrap_or_default();
+                if let Err(err) = self.open_video(&cand, &ctx) {
+                    self.notify_error(format!("Auto-load linked video failed: {err}"));
+                } else {
+                    self.pending_remembered_video = None;
+                }
+            } else {
+                self.pending_remembered_video = Some(cand);
+            }
         }
     }
 
-    /// Records `video_path` as the last-used video for the currently open subtitle file.
+    /// Records `video_path` as the last-used video for the currently open subtitle file (`Opus #18`).
     pub fn record_video_for_current_subtitle(&mut self, video_path: &Path) {
         let Some(ref sub_path) = self.current_path else {
             return;
         };
-        let key = sub_path.to_string_lossy().to_string();
-        let val = video_path.to_string_lossy().to_string();
-        let map = &mut self.shell.settings.ui_state.recent_video_for_sub;
-        if map.len() >= 64
-            && !map.contains_key(&key)
-            && let Some(first_k) = map.keys().next().cloned()
-        {
-            map.remove(&first_k);
-        }
-        map.insert(key, val);
+        self.shell.settings.ui_state.record_video_for_sub(
+            sub_path.to_string_lossy().into_owned(),
+            video_path.to_string_lossy().into_owned(),
+        );
+        self.ui_state_persist.mark_dirty_for_persist();
     }
 
     /// Saves the active script to `current_path` atomically (creating an autobackup if enabled).
@@ -651,39 +733,10 @@ impl EditorApp {
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let enc = self.shell.doc.encoding().to_owned();
+        let garbage_patch = self.save_garbage_patch();
         let has_bom = self.shell.doc.has_bom();
-        let is_utf8 = enc.is_empty()
-            || enc.eq_ignore_ascii_case("UTF-8")
-            || enc.eq_ignore_ascii_case("Unicode (UTF-8)");
-        let had_unmappable = if is_utf8 {
-            let bytes = ass_core::serialize_ass_bytes(self.shell.doc.script());
-            let mut adjusted: Option<Vec<u8>> = None;
-            let payload: &[u8] = if has_bom == self.shell.doc.script().has_bom {
-                &bytes
-            } else if has_bom {
-                let mut v = Vec::with_capacity(3 + bytes.len());
-                v.extend_from_slice(b"\xEF\xBB\xBF");
-                v.extend_from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
-                adjusted.insert(v).as_slice()
-            } else {
-                bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)
-            };
-            self.shell
-                .doc
-                .save_encoded_bytes_with_durability(dest, payload, &enc, has_bom, false)
-                .map_err(|e| AppError::Document(e.to_string()))?;
-            false
-        } else {
-            let text = serialize_ass(self.shell.doc.script());
-            let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            let (encoded, had_unmappable) =
-                ui_dialogs_extra::encode_ass_for_save(text_no_bom, &enc, has_bom);
-            self.shell
-                .doc
-                .save_encoded_bytes_with_durability(dest, &encoded, &enc, has_bom, false)
-                .map_err(|e| AppError::Document(e.to_string()))?;
-            had_unmappable
-        };
+        let had_unmappable =
+            self.write_encoded_script_to_dest(dest, &enc, has_bom, garbage_patch)?;
         let path_changed = self
             .current_path
             .as_deref()
@@ -704,6 +757,118 @@ impl EditorApp {
             self.notify_status(msg);
         }
         Ok(())
+    }
+
+    fn write_encoded_script_to_dest(
+        &mut self,
+        dest: &Path,
+        enc: &str,
+        has_bom: bool,
+        garbage_patch: project::GarbageSectionPatch,
+    ) -> Result<bool, AppError> {
+        let script = self.shell.doc.script();
+        let script_has_bom = script.has_bom;
+        let is_utf8 = enc.is_empty()
+            || enc.eq_ignore_ascii_case("UTF-8")
+            || enc.eq_ignore_ascii_case("Unicode (UTF-8)");
+        if is_utf8 {
+            let bytes = Self::with_patched_sections(script, garbage_patch, |secs| match secs {
+                Some((slice, line_endings_valid)) => {
+                    ass_core::serialize_ass_with_sections_bytes(script, slice, line_endings_valid)
+                }
+                None => ass_core::serialize_ass_bytes(script),
+            });
+            let mut adjusted: Option<Vec<u8>> = None;
+            let payload: &[u8] = if has_bom == script_has_bom {
+                &bytes
+            } else if has_bom {
+                let mut v = Vec::with_capacity(3 + bytes.len());
+                v.extend_from_slice(b"\xEF\xBB\xBF");
+                v.extend_from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+                adjusted.insert(v).as_slice()
+            } else {
+                bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)
+            };
+            self.shell
+                .doc
+                .save_encoded_bytes_with_durability(dest, payload, enc, has_bom, false)
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            Ok(false)
+        } else {
+            let text = Self::with_patched_sections(script, garbage_patch, |secs| match secs {
+                Some((slice, line_endings_valid)) => {
+                    ass_core::serialize_ass_with_sections(script, slice, line_endings_valid)
+                }
+                None => serialize_ass(script),
+            });
+            let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            let (encoded, had_unmappable) =
+                ui_dialogs_extra::encode_ass_for_save(text_no_bom, enc, has_bom);
+            self.shell
+                .doc
+                .save_encoded_bytes_with_durability(dest, &encoded, enc, has_bom, false)
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            Ok(had_unmappable)
+        }
+    }
+
+    fn save_garbage_patch(&self) -> project::GarbageSectionPatch {
+        if !self.shell.settings.general.save_ui_state_in_script {
+            return project::GarbageSectionPatch::Unchanged;
+        }
+        let mut links = project::read_project_links(self.shell.doc.script());
+        links.active_line = self.shell.doc.active_line();
+        links.scroll_position = self.shell.doc.active_line();
+        if self.video_path.is_some()
+            && let Some(pb) = self.shell.playback.as_ref()
+        {
+            links.video_position = Some(pb.current_frame());
+            if self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed {
+                links.video_zoom_percent = Some(f64::from(self.shell.video.zoom_tenths) / 1000.0);
+            }
+        }
+        project::patch_project_garbage(self.shell.doc.script(), &links)
+    }
+
+    fn with_patched_sections<R>(
+        script: &ScriptFile,
+        patch: project::GarbageSectionPatch,
+        f: impl FnOnce(Option<(&[&Section], bool)>) -> R,
+    ) -> R {
+        match patch {
+            project::GarbageSectionPatch::Unchanged => f(None),
+            project::GarbageSectionPatch::Removed(idx) => {
+                let secs: Vec<&Section> = script
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| (i != idx).then_some(s))
+                    .collect();
+                f(Some((&secs, false)))
+            }
+            project::GarbageSectionPatch::Replaced {
+                index,
+                section,
+                invalidate_line_endings,
+            } => {
+                let wrapped = Section::AegisubGarbage(section);
+                let secs: Vec<&Section> = script
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| if i == index { &wrapped } else { s })
+                    .collect();
+                f(Some((&secs, !invalidate_line_endings)))
+            }
+            project::GarbageSectionPatch::Inserted { index, section } => {
+                let wrapped = Section::AegisubGarbage(section);
+                let mut secs: Vec<&Section> = Vec::with_capacity(script.sections.len() + 1);
+                secs.extend(script.sections[..index].iter());
+                secs.push(&wrapped);
+                secs.extend(script.sections[index..].iter());
+                f(Some((&secs, false)))
+            }
+        }
     }
 
     /// Saves to `current_path`, or opens the Save As file dialog for an untitled script.
@@ -1219,7 +1384,8 @@ impl EditorApp {
         unclean
     }
 
-    /// Marks clean shutdown on the session sentinel so next startup knows no crash occurred.
+    /// Marks clean shutdown on the session sentinel and removes clean untitled autosave
+    /// markers so next startup never shows false-positive crash recovery (`W16 #17`).
     pub fn mark_clean_shutdown(&mut self) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         if let Err(err) = sentinel.mark_clean_shutdown() {
@@ -1227,6 +1393,12 @@ impl EditorApp {
                 .dialogs
                 .log_lines
                 .push(format!("ERROR session sentinel shutdown: {err}"));
+        }
+        if let Err(err) = recovery::purge_clean_untitled_markers(&self.autosave_cfg.autosave_dir) {
+            self.shell
+                .dialogs
+                .log_lines
+                .push(format!("ERROR untitled marker cleanup: {err}"));
         }
     }
 
@@ -1436,6 +1608,7 @@ impl EditorApp {
             || self.second_sub_close_prompt_open
             || self.close_prompt_open
             || self.shell.dialogs.open.is_some()
+            || self.shell.dialogs.open_help.is_some()
             || self.shell.file_menu.modal.is_some()
             || self.shell.command_palette_open
     }
@@ -1459,6 +1632,7 @@ impl EditorApp {
             || self.pending_remembered_video.is_some()
             || self.close_prompt_open
             || self.shell.dialogs.open.is_some()
+            || self.shell.dialogs.open_help.is_some()
             || self.shell.file_menu.modal.is_some()
             || self.shell.command_palette_open;
         if !self.close_confirmed && blocking_modal_open {
@@ -1807,7 +1981,9 @@ impl EditorApp {
             self.notify_status(format!("Exported problem report to {}", dest.display()));
             return Ok(());
         }
-        self.clipboard = report;
+        self.clipboard.clone_from(&report);
+        self.shell.clipboard_preview_lines = self.clipboard.lines().count();
+        self.shell.pending_copy_text = Some(report);
         self.notify_status("Copied problem report to clipboard.");
         Ok(())
     }
@@ -1846,9 +2022,13 @@ impl EditorApp {
         let preindex = self.shell.settings.video.idle_preindex_siblings;
         let idx_max_mb = self.shell.settings.video.index_cache_max_mb;
         let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
+        let threads = u32::from(self.shell.settings.advanced.worker_threads);
+        let hw_d3d11va = self.shell.settings.advanced.hardware_decode;
         if let Some(factory) = self.factory.as_mut() {
             factory.set_video_index_preferences(preindex, idx_max_mb);
             factory.set_audio_cache_ram_mb(aud_ram_mb);
+            factory.set_worker_threads(threads);
+            factory.set_hw_accel_d3d11va(hw_d3d11va);
         }
         if !self.shell.settings.general.check_for_updates {
             self.shell.dialogs.update_checker.dialog.opt_in = false;
@@ -2222,7 +2402,7 @@ impl EditorApp {
                 self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
-            "subtitle/insert/after" => {
+            "subtitle/insert/after" | "subtitle/insert/after/smart" => {
                 let count = self
                     .shell
                     .doc
@@ -2280,33 +2460,57 @@ impl EditorApp {
                 self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
-            "edit/line/duplicate" => {
+            "subtitle/insert/before/videotime" | "subtitle/insert/after/videotime" => {
+                let after = cmd_id == "subtitle/insert/after/videotime";
                 let count = self
                     .shell
                     .doc
                     .script()
                     .events_section()
                     .map_or(0, ass_core::EventsSection::event_count);
-                let mut sorted_sel: Vec<usize> =
-                    sel.iter().copied().filter(|&i| i < count).collect();
-                sorted_sel.sort_unstable();
-                sorted_sel.dedup();
-                if !sorted_sel.is_empty() {
-                    let cmd = duplicate_selected(self.shell.doc.script(), &sorted_sel)
-                        .map_err(|e| AppError::Edit(e.to_string()))?;
-                    if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-                        self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
-                        let new_sel: Vec<usize> = sorted_sel
-                            .iter()
-                            .enumerate()
-                            .map(|(k, &orig)| orig + k + 1)
-                            .collect();
-                        let new_active = new_sel.first().copied();
-                        self.shell.doc.set_selection(new_active, &new_sel);
-                        self.shell.prune_and_sync_selection_to_visible();
-                        self.shell.grid.scroll_to_active();
-                    }
+                let target_idx = if count == 0 { 0 } else { active.min(count - 1) };
+                let mut ev = build_inserted_event(
+                    self.shell.doc.script(),
+                    target_idx,
+                    after,
+                    self.shell.settings.timing.default_duration_ms,
+                );
+                if let Some(pb) = self.shell.playback.as_ref() {
+                    let tc = self.active_video_timecodes();
+                    let s_cs = tc.frame_to_time_cs(pb.current_frame(), keyframes::TimeType::Start);
+                    let dur_cs =
+                        u32::try_from(self.shell.settings.timing.default_duration_ms.max(0) / 10)
+                            .unwrap_or(300);
+                    ev.set_start(AssTime::from_cs(s_cs));
+                    ev.set_end(AssTime::from_cs(s_cs.saturating_add(dur_cs)));
                 }
+                let (new_idx, cmd) = if count == 0 || !after {
+                    (
+                        target_idx,
+                        insert_before(self.shell.doc.script(), target_idx, ev)
+                            .map_err(|e| AppError::Edit(e.to_string()))?,
+                    )
+                } else {
+                    (
+                        target_idx + 1,
+                        insert_after(self.shell.doc.script(), target_idx, ev)
+                            .map_err(|e| AppError::Edit(e.to_string()))?,
+                    )
+                };
+                self.commit_and_sync("insert line at video time", cmd, CommitType::ORDER)?;
+                self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
+                self.shell.prune_and_sync_selection_to_visible();
+                self.shell.grid.scroll_to_active();
+                self.shell.editbox.request_focus = true;
+            }
+            "edit/line/duplicate" => {
+                self.duplicate_selected_with_frame_shift(&sel, 0)?;
+            }
+            "edit/line/duplicate/shift" => {
+                self.duplicate_selected_with_frame_shift(&sel, 1)?;
+            }
+            "edit/line/duplicate/shift_back" => {
+                self.duplicate_selected_with_frame_shift(&sel, -1)?;
             }
             "edit/line/delete" => {
                 let first_sel = sel.iter().copied().min().unwrap_or(0);
@@ -2332,18 +2536,14 @@ impl EditorApp {
                 self.select_nearest_visible_after_removal(first_sel);
             }
             "edit/line/paste" => {
-                if let Some(ext) = self.shell.pending_paste_text.take()
-                    && !ext.trim().is_empty()
-                {
-                    self.clipboard = ext;
-                    self.shell.clipboard_preview_lines = self.clipboard.lines().count();
-                }
+                self.refresh_clipboard_from_host();
                 if let Some(cmd) =
                     paste_lines_nonempty(self.shell.doc.script(), active, &self.clipboard)
                         .map_err(|e| AppError::Edit(e.to_string()))?
                 {
                     let inserted = match &cmd {
                         EditCommand::Batch(cmds) => cmds.len(),
+                        EditCommand::InsertEvents(items) => items.len(),
                         _ => 1,
                     };
                     self.commit_and_sync("paste lines", cmd, CommitType::ORDER)?;
@@ -2367,8 +2567,30 @@ impl EditorApp {
                 }
             }
             "edit/line/paste/over" => {
-                self.shell.clipboard_preview_lines = self.clipboard.lines().count();
+                self.refresh_clipboard_from_host();
                 self.shell.dialogs.open = Some(ActiveDialog::PasteOver);
+            }
+            "edit/line/recombine" => {
+                let cmd = frame_tools::recombine_lines(self.shell.doc.script(), &sel)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.notify_status("No overlapping/consecutive lines to recombine");
+                } else {
+                    self.commit_and_sync(
+                        "recombine lines",
+                        cmd,
+                        CommitType::ORDER.union(CommitType::TIMES),
+                    )?;
+                    self.notify_status("Recombined subtitle lines");
+                }
+            }
+            "edit/revert" => {
+                if let Some(path) = self.current_path.clone() {
+                    self.open_file(&path)?;
+                    self.notify_status(format!("Reverted '{}'", self.shell.script_name));
+                } else {
+                    self.notify_status("No saved subtitle file to revert to");
+                }
             }
             "edit/line/comment/toggle" => {
                 let cmd = toggle_comment_selected(self.shell.doc.script(), &sel)
@@ -2380,13 +2602,21 @@ impl EditorApp {
             | "subtitle/sort/style"
             | "subtitle/sort/actor"
             | "subtitle/sort/effect"
-            | "subtitle/sort/layer" => {
+            | "subtitle/sort/layer"
+            | "grid/sort/start"
+            | "grid/sort/end"
+            | "grid/sort/style"
+            | "grid/sort/actor"
+            | "grid/sort/effect"
+            | "grid/sort/layer"
+            | "grid/sort/text" => {
                 let key = match cmd_id {
-                    "subtitle/sort/end" => SortKey::End,
-                    "subtitle/sort/style" => SortKey::Style,
-                    "subtitle/sort/actor" => SortKey::Actor,
-                    "subtitle/sort/effect" => SortKey::Effect,
-                    "subtitle/sort/layer" => SortKey::Layer,
+                    "subtitle/sort/end" | "grid/sort/end" => SortKey::End,
+                    "subtitle/sort/style" | "grid/sort/style" => SortKey::Style,
+                    "subtitle/sort/actor" | "grid/sort/actor" => SortKey::Actor,
+                    "subtitle/sort/effect" | "grid/sort/effect" => SortKey::Effect,
+                    "subtitle/sort/layer" | "grid/sort/layer" => SortKey::Layer,
+                    "grid/sort/text" => SortKey::Text,
                     _ => SortKey::Start,
                 };
                 let cmd = stable_sort(self.shell.doc.script(), key, false, None)
@@ -2428,6 +2658,46 @@ impl EditorApp {
                     .grid
                     .model
                     .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
+            }
+            "subtitle/select/visible" => {
+                let cur_cs = self.shell.playback.as_ref().map(|pb| {
+                    let tc = self.active_video_timecodes();
+                    tc.frame_to_time_cs(pb.current_frame(), keyframes::TimeType::Start)
+                });
+                let mut vis_hits = Vec::new();
+                if let Some(sec) = self.shell.doc.script().events_section() {
+                    let vis_slice = self.shell.grid.model.visible_slice();
+                    let count = sec.event_count();
+                    let check_row = |idx: usize, cur: Option<u32>| -> bool {
+                        let Some(ev) = sec.get_event(idx) else {
+                            return false;
+                        };
+                        match cur {
+                            Some(t) => ev.start().as_cs() <= t && t < ev.end().as_cs(),
+                            None => true,
+                        }
+                    };
+                    if let Some(vis) = vis_slice {
+                        for &idx in vis {
+                            if check_row(idx, cur_cs) {
+                                vis_hits.push(idx);
+                            }
+                        }
+                    } else {
+                        for idx in 0..count {
+                            if check_row(idx, cur_cs) {
+                                vis_hits.push(idx);
+                            }
+                        }
+                    }
+                }
+                if vis_hits.is_empty() {
+                    self.notify_status("No visible lines at current video frame");
+                } else {
+                    let first = vis_hits.first().copied();
+                    self.shell.doc.set_selection_presorted(first, vis_hits);
+                    self.shell.prune_and_sync_selection_to_visible();
+                }
             }
             "grid/swap" => {
                 let mut sorted: Vec<usize> = sel.clone();
@@ -2565,6 +2835,12 @@ impl EditorApp {
                         &tracked,
                     )?;
                 }
+            }
+            "edit/line/split/before" => {
+                self.split_selected_at_video_frame(&sel, active, false)?;
+            }
+            "edit/line/split/after" => {
+                self.split_selected_at_video_frame(&sel, active, true)?;
             }
             "edit/line/split/video" => {
                 if let Some(frame) = self
@@ -2711,117 +2987,15 @@ impl EditorApp {
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
                 let mut clone = self.shell.doc.script().clone();
-                let video_ctx = if self.video.width() > 0 && self.video.height() > 0 {
-                    let tc = self.active_video_timecodes();
-                    let (fps_num, fps_den, frame_times_ms) =
-                        if let Some((num, den)) = tc.cfr_rational() {
-                            (
-                                u32::try_from(num).unwrap_or(24_000),
-                                u32::try_from(den).unwrap_or(1_001),
-                                Vec::new(),
-                            )
-                        } else {
-                            let frame_count = self.video.frame_count().max(1);
-                            let cs = self.cached_video_frame_times_cs(&tc, frame_count);
-                            let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
-                            (24_000, 1_001, ms)
-                        };
-                    Some(kara_templater::VideoContext {
-                        width: self.video.width(),
-                        height: self.video.height(),
-                        aspect_ratio: 0.0,
-                        aspect_ratio_type: 0,
-                        fps_num,
-                        fps_den,
-                        frame_times_ms,
-                        keyframes: self.active_video_keyframes(),
-                    })
-                } else {
-                    None
-                };
-                let mut attached_map: std::collections::HashMap<String, String> =
-                    std::collections::HashMap::new();
-                for name in fonts::collect_attached_fonts(&clone) {
-                    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-                    attached_map
-                        .entry(stem.to_ascii_lowercase())
-                        .or_insert(name);
-                }
-                let attached_fonts_script: Option<std::sync::Arc<ScriptFile>> =
-                    if attached_map.is_empty() {
-                        None
-                    } else {
-                        let mut fonts_only = ScriptFile::new_default();
-                        fonts_only.sections = clone
-                            .sections
-                            .iter()
-                            .filter(|s| matches!(s, ass_core::Section::Fonts(_)))
-                            .cloned()
-                            .collect();
-                        fonts_only.line_endings.clone_from(&clone.line_endings);
-                        Some(std::sync::Arc::new(fonts_only))
-                    };
-                let mut style_paths: std::collections::HashMap<(String, bool, bool), PathBuf> =
-                    std::collections::HashMap::new();
-                let mut family_paths: std::collections::HashMap<String, PathBuf> =
-                    std::collections::HashMap::new();
-                for st in clone.styles() {
-                    let spec = fonts::FontSpec::from_style(st);
-                    let fam_lower = spec.family.to_ascii_lowercase();
-                    if let Some(path) = self.fonts.font_file(&spec.family, spec.weight, spec.italic)
-                    {
-                        let bold = spec.weight >= 700;
-                        style_paths
-                            .entry((fam_lower.clone(), bold, spec.italic))
-                            .or_insert_with(|| path.clone());
-                        family_paths.entry(fam_lower).or_insert(path);
-                    }
-                }
-                let font_loader: kara_templater::FontBytesLoader =
-                    std::sync::Arc::new(move |fam_lower: &str, bold: bool, italic: bool| {
-                        if let Some(att_name) = attached_map.get(fam_lower)
-                            && let Some(ref fscript) = attached_fonts_script
-                            && let Ok(bytes) = ui_dialogs_extra::extract_attachment_bytes(
-                                fscript,
-                                ui_dialogs_extra::AttachmentKind::Font,
-                                att_name,
-                            )
-                        {
-                            return Some(std::sync::Arc::new(bytes));
-                        }
-                        let path = style_paths
-                            .get(&(fam_lower.to_owned(), bold, italic))
-                            .or_else(|| family_paths.get(fam_lower))?;
-                        fs::read(path).ok().map(std::sync::Arc::new)
-                    });
-                let cfg = EngineConfig {
-                    abort_on_lint_errors: self.shell.dialogs.kara_run_doctor_first,
-                    video: video_ctx,
-                    font_bytes: std::collections::HashMap::new(),
-                    font_loader: Some(font_loader),
-                    ..EngineConfig::default()
-                };
-                let engine = KaraTemplater::new(cfg);
-                let metrics = app_text_extents(self.shell.doc.script());
-                let report = engine
-                    .apply(&mut clone, &metrics)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                if !self.shell.dialogs.kara_keep_templates
-                    && let Some(sec) = clone.events_section_mut()
-                {
-                    let mut to_remove: Vec<usize> = sec
-                        .events()
-                        .enumerate()
-                        .filter_map(|(i, ev)| {
-                            (ev.kind() == EventKind::Comment
-                                && template_doctor::is_template_or_code_line(ev))
-                            .then_some(i)
-                        })
-                        .collect();
-                    for idx in to_remove.drain(..).rev() {
-                        let _ = sec.remove_event(idx);
-                    }
-                }
+                let video_ctx = dialogs_exec::build_kara_templater_video_ctx(self);
+                let report = dialogs_exec::run_karaoke_templater_on_script(
+                    &mut clone,
+                    self.fonts.as_ref(),
+                    video_ctx,
+                    self.shell.dialogs.kara_run_doctor_first,
+                    self.shell.dialogs.kara_keep_templates,
+                )
+                .map_err(AppError::Edit)?;
                 if let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone) {
                     self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
                 }
@@ -2844,7 +3018,7 @@ impl EditorApp {
                 }
                 self.shell.status_message = format!("Removed {removed} fx line(s)");
             }
-            "audio/commit" | "audio/commit/stay" => {
+            "audio/commit" | "audio/commit/stay" | "audio/commit/default" => {
                 self.commit_audio_karaoke_and_selection(active)?;
             }
             "audio/commit/next" => {
@@ -2865,6 +3039,28 @@ impl EditorApp {
                 if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
                     self.select_line(next_idx);
                 }
+            }
+            "grid/line/next/create" => {
+                if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
+                    self.select_line(next_idx);
+                    self.shell.editbox.request_focus = true;
+                } else {
+                    self.execute_command("subtitle/insert/after")?;
+                    self.shell.editbox.request_focus = true;
+                }
+            }
+            "grid/tag_cycle_hiding" => {
+                let next_mode = (self.shell.settings.interface.hide_overrides_mode + 1) % 3;
+                self.shell.settings.interface.hide_overrides_mode = next_mode;
+                self.shell
+                    .grid
+                    .apply_interface_prefs(&self.shell.settings.interface, self.shell.doc.script());
+                self.ui_state_persist.mark_dirty_for_persist();
+                self.notify_status(match next_mode {
+                    0 => "Override tags: shown",
+                    2 => "Override tags: hidden",
+                    _ => "Override tags: simplified",
+                });
             }
             "grid/line/prev" => {
                 if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(active) {
@@ -3015,7 +3211,8 @@ impl EditorApp {
             "edit/style/bold"
             | "edit/style/italic"
             | "edit/style/underline"
-            | "edit/style/strikeout" => {
+            | "edit/style/strikeout"
+            | "edit/font" => {
                 let sel_start = self.shell.editbox.last_sel_start_byte;
                 let sel_end = self.shell.editbox.last_sel_end_byte;
                 if second_sub_bridge::edit_target_is_second(self) {
@@ -3053,6 +3250,56 @@ impl EditorApp {
                         )
                 {
                     self.commit_and_sync("toggle style tag", cmd, CommitType::TEXT)?;
+                    self.shell.editbox.last_sel_start_byte = new_start;
+                    self.shell.editbox.last_sel_end_byte = new_end;
+                    self.shell.editbox.last_cursor_byte = new_end;
+                    self.shell.editbox.set_cursor_char_index(Some(after_char));
+                }
+            }
+            "edit/color/primary"
+            | "edit/color/secondary"
+            | "edit/color/outline"
+            | "edit/color/shadow" => {
+                let sel_start = self.shell.editbox.last_sel_start_byte;
+                let sel_end = self.shell.editbox.last_sel_end_byte;
+                let swatches = self.shell.editbox.colour_swatches;
+                if second_sub_bridge::edit_target_is_second(self) {
+                    if let Some(ref mut sec) = self.second_sub
+                        && let Some(sec_active) = sec.doc.active_line()
+                        && let Some((cmd, new_start, new_end, after_char)) =
+                            ui_shell::build_inline_color_tag_edit(
+                                sec.doc.script(),
+                                sec_active,
+                                cmd_id,
+                                swatches,
+                                sel_start,
+                                sel_end,
+                            )
+                    {
+                        sec.commit_edit(cmd, CommitType::TEXT, "colour override")
+                            .map_err(|e| AppError::Edit(e.to_string()))?;
+                        self.shell.editbox.last_sel_start_byte = new_start;
+                        self.shell.editbox.last_sel_end_byte = new_end;
+                        self.shell.editbox.last_cursor_byte = new_end;
+                        self.shell.editbox.set_cursor_char_index(Some(after_char));
+                        self.shell.editbox.invalidate_cache();
+                        self.spell_sync.reset_keys();
+                        if second_sub_bridge::video_target_is_second(self) {
+                            self.transport.invalidate();
+                        }
+                    }
+                } else if let Some(act) = self.shell.doc.active_line()
+                    && let Some((cmd, new_start, new_end, after_char)) =
+                        ui_shell::build_inline_color_tag_edit(
+                            self.shell.doc.script(),
+                            act,
+                            cmd_id,
+                            swatches,
+                            sel_start,
+                            sel_end,
+                        )
+                {
+                    self.commit_and_sync("colour override", cmd, CommitType::TEXT)?;
                     self.shell.editbox.last_sel_start_byte = new_start;
                     self.shell.editbox.last_sel_end_byte = new_end;
                     self.shell.editbox.last_cursor_byte = new_end;
@@ -3129,15 +3376,69 @@ impl EditorApp {
             "app/prefs/applied" | "app/hotkeys/applied" => {
                 self.on_prefs_or_hotkeys_applied();
             }
+            "app/grid_cols_changed" => {
+                self.ui_state_persist.mark_dirty_for_persist();
+            }
+            "app/language" => {
+                let next_lang = if self
+                    .shell
+                    .settings
+                    .general
+                    .language
+                    .eq_ignore_ascii_case("vi_VN")
+                {
+                    "en_US"
+                } else {
+                    "vi_VN"
+                };
+                next_lang.clone_into(&mut self.shell.settings.general.language);
+                self.apply_prefs_to_shell();
+                self.ui_state_persist.mark_dirty_for_persist();
+                self.notify_status(format!("Language: {next_lang}"));
+            }
+            "app/toggle/global_hotkeys" => {
+                self.global_hotkeys = match self.global_hotkeys {
+                    GlobalHotkeysState::Disabled => GlobalHotkeysState::Enabled,
+                    GlobalHotkeysState::Enabled => GlobalHotkeysState::Disabled,
+                };
+                self.notify_status(if self.global_hotkeys == GlobalHotkeysState::Enabled {
+                    "Global hotkeys enabled"
+                } else {
+                    "Global hotkeys disabled"
+                });
+            }
             "app/export_problem_report" => {
                 self.export_problem_report()?;
             }
             _ => {
                 let wake = self.wake_ctx.clone();
-                if !dialogs_exec::try_run_dialog_command_with_ctx(self, cmd_id, wake.as_ref())?
-                    && !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
-                    && !visual_tools_bridge::try_run_visual_command(self, cmd_id)
+                let defer_clock_playback = !from_pending_queue
+                    && matches!(
+                        cmd_id,
+                        "audio/play/selection"
+                            | "audio/play/line"
+                            | "audio/play/selection/before"
+                            | "audio/play/selection/after"
+                            | "audio/play/selection/begin"
+                            | "audio/play/selection/end"
+                            | "audio/play/to_end"
+                            | "audio/play/toggle"
+                            | "video/play"
+                            | "video/play/line"
+                            | "dialog/styling/play_video"
+                            | "dialog/translation/play_video"
+                    );
+                if (!defer_clock_playback
+                    && self.execute_transport_command(cmd_id, &FallbackClock)?)
+                    || dialogs_exec::try_run_dialog_command_with_ctx(self, cmd_id, wake.as_ref())?
+                    || second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
+                    || visual_tools_bridge::try_run_visual_command(self, cmd_id)
                 {
+                    // Handled synchronously above.
+                } else if defer_clock_playback {
+                    // Defer clock-anchored play starts so `media_post_show` anchors against the frame clock.
+                    self.shell.pending_commands.push(cmd_id.to_owned());
+                } else {
                     if from_pending_queue {
                         let mut deferred = std::mem::take(&mut self.shell.pending_commands);
                         self.shell.execute_command(cmd_id);
@@ -3156,6 +3457,158 @@ impl EditorApp {
                     dialogs_exec::sync_dialog_on_open(self);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn duplicate_selected_with_frame_shift(
+        &mut self,
+        sel: &[usize],
+        shift_frames: i32,
+    ) -> Result<(), AppError> {
+        let count = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        let mut sorted_sel: Vec<usize> = sel.iter().copied().filter(|&i| i < count).collect();
+        sorted_sel.sort_unstable();
+        sorted_sel.dedup();
+        if sorted_sel.is_empty() {
+            return Ok(());
+        }
+        let (mut cmd, new_sel, new_active) = duplicate_selected_with_active(
+            self.shell.doc.script(),
+            &sorted_sel,
+            self.shell.doc.active_line(),
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+        if shift_frames != 0 {
+            let tc = self.active_video_timecodes();
+            let shift_ev = |ev: &mut AssEvent| {
+                let sf = tc.time_cs_to_frame(ev.start().as_cs(), keyframes::TimeType::Start);
+                let ef = tc.time_cs_to_frame(ev.end().as_cs(), keyframes::TimeType::End);
+                let (nsf, nef) = if shift_frames >= 0 {
+                    let df = shift_frames.cast_unsigned();
+                    (sf.saturating_add(df), ef.saturating_add(df))
+                } else {
+                    let df = shift_frames.unsigned_abs();
+                    (sf.saturating_sub(df), ef.saturating_sub(df))
+                };
+                let new_start =
+                    AssTime::from_cs(tc.frame_to_time_cs(nsf, keyframes::TimeType::Start));
+                let new_end = AssTime::from_cs(tc.frame_to_time_cs(nef, keyframes::TimeType::End))
+                    .max(new_start);
+                ev.set_start(new_start);
+                ev.set_end(new_end);
+            };
+            if let EditCommand::InsertEvents(ref mut items) = cmd {
+                for (_, ev) in items.iter_mut() {
+                    shift_ev(ev);
+                }
+            }
+        }
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            let desc = match shift_frames.cmp(&0) {
+                std::cmp::Ordering::Greater => "duplicate lines and shift forward",
+                std::cmp::Ordering::Less => "duplicate lines and shift backward",
+                std::cmp::Ordering::Equal => "duplicate lines",
+            };
+            let ct = if shift_frames != 0 {
+                CommitType::ORDER.union(CommitType::TIMES)
+            } else {
+                CommitType::ORDER
+            };
+            self.commit_and_sync(desc, cmd, ct)?;
+            self.shell.doc.set_selection_presorted(new_active, new_sel);
+            self.shell.prune_and_sync_selection_to_visible();
+            self.shell.grid.scroll_to_active();
+            self.shell.editbox.invalidate_cache();
+            self.sync_audio_selection_from_active_line();
+        }
+        Ok(())
+    }
+
+    fn split_selected_at_video_frame(
+        &mut self,
+        sel: &[usize],
+        active: usize,
+        after_frame: bool,
+    ) -> Result<(), AppError> {
+        let Some(frame) = self
+            .shell
+            .playback
+            .as_ref()
+            .map(playback::PlaybackController::current_frame)
+        else {
+            return Ok(());
+        };
+        let tc = self.active_video_timecodes();
+        let target_frame = if after_frame {
+            frame.saturating_add(1)
+        } else {
+            frame
+        };
+        let split_time =
+            AssTime::from_cs(tc.frame_to_time_cs(target_frame, keyframes::TimeType::Start));
+        let Some(sec) = self.shell.doc.script().events_section() else {
+            return Ok(());
+        };
+        let count = sec.event_count();
+        let mut targets: Vec<usize> = sel.iter().copied().filter(|&i| i < count).collect();
+        if targets.is_empty() && active < count {
+            targets.push(active);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let mut time_changes = Vec::new();
+        let mut inserted_items = Vec::new();
+        let mut inserted_count = 0usize;
+        let mut first_new = None;
+        for orig_idx in targets {
+            let Some(ev) = sec.get_event(orig_idx) else {
+                continue;
+            };
+            if split_time <= ev.start() || split_time >= ev.end() {
+                continue;
+            }
+            time_changes.push(ass_core::EventTimeChange {
+                index: orig_idx,
+                before_start: ev.start(),
+                before_end: ev.end(),
+                after_start: ev.start(),
+                after_end: split_time,
+            });
+            let mut second_half = ev.clone_with_new_id();
+            second_half.set_start(split_time);
+            second_half.set_end(ev.end());
+            let insert_idx = orig_idx + 1 + inserted_count;
+            if first_new.is_none() {
+                first_new = Some(insert_idx);
+            }
+            inserted_items.push((insert_idx, second_half));
+            inserted_count += 1;
+        }
+        if time_changes.is_empty() {
+            self.notify_status("No selected line contains the current video frame.");
+            return Ok(());
+        }
+        let cmd = EditCommand::Batch(vec![
+            EditCommand::ModifyEventTimes(time_changes),
+            EditCommand::InsertEvents(inserted_items),
+        ]);
+        self.commit_and_sync(
+            if after_frame {
+                "split line after current video frame"
+            } else {
+                "split line before current video frame"
+            },
+            cmd,
+            CommitType::ORDER.union(CommitType::TIMES),
+        )?;
+        if let Some(focus_row) = first_new {
+            self.select_line(focus_row);
         }
         Ok(())
     }
@@ -3915,7 +4368,7 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
-    /// Canonical display title (`"HLouisSub Beta 15b"`) derived from the single app name/version constants.
+    /// Canonical display title (`"HLouisSub Beta 16"`) derived from the single app name/version constants.
     #[must_use]
     pub fn app_display_title() -> String {
         format!(
@@ -3968,28 +4421,7 @@ impl EditorApp {
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
-        let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
-        let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
-        let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
-            .as_ref()
-            .map(|a| a as &dyn ui_audio::AudioColumnProvider);
-
-        let style_preview = style_manager_bridge::SubtitleRendererPreview(self.renderer.as_ref());
-        let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
-        self.shell.external_modal_open = self.notice.is_some()
-            || self.first_run_import.prompt_open
-            || self.pending_remembered_video.is_some()
-            || self.second_sub_close_prompt_open
-            || self.close_prompt_open;
-        self.shell.show_with_providers_and_second_sub(
-            ui,
-            Some(&vid_adapter),
-            aud_ref,
-            Some(&style_preview),
-            Some(&font_bridge),
-            self.second_sub.as_mut(),
-            clock,
-        );
+        self.show_shell_with_bridges(ui, clock);
         self.shell.external_modal_open = false;
         second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
@@ -4027,6 +4459,87 @@ impl EditorApp {
             pending.frame_rendered = true;
             ctx.request_repaint();
         }
+    }
+
+    fn show_shell_with_bridges(&mut self, ui: &mut Ui, clock: &dyn Clock) {
+        let is_export_open = matches!(self.shell.dialogs.open, Some(ActiveDialog::Export));
+        if is_export_open {
+            automation_bridge::ensure_loaded(self);
+            automation_bridge::sync_ui_state(self);
+        }
+        let kara_run_doctor_first = self.shell.dialogs.kara_run_doctor_first;
+        let kara_keep_templates = self.shell.dialogs.kara_keep_templates;
+        let kara_video_ctx = if is_export_open {
+            dialogs_exec::build_kara_templater_video_ctx(self)
+        } else {
+            None
+        };
+        let auto_video_ctx = if is_export_open {
+            automation_bridge::build_video_context(self)
+        } else {
+            None
+        };
+        let auto_paths = if is_export_open {
+            Some(automation_bridge::path_context_for_app(
+                self.current_path.as_ref(),
+                self.video_path.as_ref(),
+                self.audio_path.as_ref(),
+            ))
+        } else {
+            None
+        };
+        let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
+        let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
+        let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
+            .as_ref()
+            .map(|a| a as &dyn ui_audio::AudioColumnProvider);
+        let style_preview = style_manager_bridge::SubtitleRendererPreview(self.renderer.as_ref());
+        let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
+        self.shell.external_modal_open = self.notice.is_some()
+            || self.first_run_import.prompt_open
+            || self.pending_remembered_video.is_some()
+            || self.second_sub_close_prompt_open
+            || self.close_prompt_open;
+        let fonts_ref = self.fonts.as_ref();
+        let auto_host = &self.automation.host;
+        let mut run_kt = |target: &mut ScriptFile| -> Result<(), String> {
+            dialogs_exec::run_karaoke_templater_on_script(
+                target,
+                fonts_ref,
+                kara_video_ctx.clone(),
+                kara_run_doctor_first,
+                kara_keep_templates,
+            )
+            .map(|_| ())
+        };
+        let mut run_auto_filter =
+            |filter_id: &str, target: &mut ScriptFile| -> Result<(), String> {
+                let ctx = automation4::MacroRunContext {
+                    video: auto_video_ctx.as_ref(),
+                    text_extents: Some(std::rc::Rc::new(text_extents::app_text_extents(target))),
+                    paths: auto_paths.clone(),
+                    cancel_flag: None,
+                };
+                let outcome = auto_host
+                    .run_filter_with_context(filter_id, target, None, ctx)
+                    .map_err(|e| e.to_string())?;
+                *target = outcome.script;
+                Ok(())
+            };
+        let export_runners = ui_dialogs_extra::ExportFilterRunners {
+            run_karaoke_template: Some(&mut run_kt),
+            run_automation_filter: Some(&mut run_auto_filter),
+        };
+        self.shell.show_with_providers_second_sub_and_export(
+            ui,
+            Some(&vid_adapter),
+            aud_ref,
+            Some(&style_preview),
+            Some(&font_bridge),
+            self.second_sub.as_mut(),
+            export_runners,
+            clock,
+        );
     }
 
     /// Drains any pending `Audio -> Spatial Sound` selection from the shell and ensures it is
@@ -4389,10 +4902,7 @@ impl EditorApp {
         };
         let mut open_it = false;
         let mut dismiss = false;
-        let vid_name = vid_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("video");
+        let vid_display = vid_path.display().to_string();
         let pal = self.shell.theme.palette().clone();
         let accent = ui_theme::rgba(pal.focus_ring);
         let close_label = self
@@ -4433,11 +4943,14 @@ impl EditorApp {
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(msg).size(13.5));
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(vid_name)
-                            .size(14.0)
-                            .strong()
-                            .color(accent),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(vid_display)
+                                .size(13.0)
+                                .strong()
+                                .color(accent),
+                        )
+                        .wrap(),
                     );
                 });
                 let [yes_c, no_c] = ui_theme::dialog_footer_buttons(
@@ -7145,6 +7658,338 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("ChooseAudioTrack modal settles <= 4 steps");
         assert!(init_steps <= 4, "init_steps={init_steps}");
         assert!(open_steps <= 4, "open_steps={open_steps}");
+    }
+
+    #[test]
+    fn w16_17_clean_session_sentinel_does_not_trigger_crash_recovery_and_purges_untitled_markers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+
+        // First clean launch on an empty dir: no unclean previous session.
+        assert!(!app.begin_session_sentinel());
+        assert_eq!(app.check_crash_recovery(), 0);
+
+        // Write an untitled autosave snapshot and cleanly shut down -> markers purged.
+        app.shell
+            .doc
+            .amend_text(0, "edit", "Temp text")
+            .expect("amend");
+        let untitled_marker = dir.path().join("Untitled.AUTOSAVE.20261209010101.ass");
+        std::fs::write(&untitled_marker, "[Script Info]\n").expect("write marker");
+        app.mark_clean_shutdown();
+        assert!(
+            !untitled_marker.exists(),
+            "clean exit must purge untitled autosave markers"
+        );
+
+        // Next session starts cleanly with 0 crash recoveries.
+        let mut app2 = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app2.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        assert!(!app2.begin_session_sentinel());
+        assert_eq!(app2.check_crash_recovery(), 0);
+
+        // Simulate stale sentinel from crashed dead process -> next session detects unclean crash.
+        std::fs::write(
+            dir.path().join(".hlouis_session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("write stale lock");
+        let mut app3 = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app3.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        assert!(app3.begin_session_sentinel());
+    }
+
+    #[test]
+    fn w16_schema_v4_settings_apply_to_shell_and_media_factory() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct SpyFactory {
+            calls: Arc<Mutex<(Vec<u32>, Vec<bool>)>>,
+        }
+        impl media::MediaFactory for SpyFactory {
+            fn open_video(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+                _ass_text: String,
+            ) -> Result<Box<dyn media::VideoProvider>, String> {
+                Ok(Box::new(DummyVideoProvider::new(1920, 1080, 240, 2)))
+            }
+            fn open_audio(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+            ) -> Result<Box<dyn media::AudioProvider>, String> {
+                Err("no audio".to_owned())
+            }
+            fn set_worker_threads(&mut self, threads: u32) {
+                self.calls.lock().expect("lock").0.push(threads);
+            }
+            fn set_hw_accel_d3d11va(&mut self, enabled: bool) {
+                self.calls.lock().expect("lock").1.push(enabled);
+            }
+        }
+
+        let calls = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.factory = Some(Box::new(SpyFactory {
+            calls: Arc::clone(&calls),
+        }));
+        app.shell.settings.advanced.worker_threads = 6;
+        app.shell.settings.advanced.hardware_decode = true;
+        app.shell.settings.video.default_res_x = 1280;
+        app.shell.settings.video.default_res_y = 720;
+        app.shell.settings.video.fast_jump_step = 12;
+        app.shell.settings.general.save_ui_state_in_script = false;
+        app.apply_prefs_to_shell();
+        {
+            let guard = calls.lock().expect("lock");
+            assert_eq!(guard.0.last().copied(), Some(6));
+            assert_eq!(guard.1.last().copied(), Some(true));
+        }
+
+        app.new_script();
+        let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
+        assert_eq!((props.play_res_x, props.play_res_y), (1280, 720));
+
+        // Fast jump honors fast_jump_step = 12.
+        app.attach_video_provider(Box::new(DummyVideoProvider::new(640, 360, 120, 2)), None);
+        let f0 = app.shell.playback.as_ref().expect("pb").current_frame();
+        app.execute_command("video/frame/next/large")
+            .expect("fast forward");
+        let f1 = app.shell.playback.as_ref().expect("pb").current_frame();
+        assert_eq!(f1, f0 + 12);
+    }
+
+    #[test]
+    fn opus16_remembered_video_skips_remote_unc_and_webdav_unless_same_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub_path = dir.path().join("ep01.ass");
+        let local_vid = dir.path().join("ep01.mkv");
+        std::fs::write(&local_vid, b"dummy").expect("write vid");
+
+        // Case 1: remote UNC path with local subtitle -> skipped cleanly.
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.settings.ui_state.record_video_for_sub(
+            sub_path.to_string_lossy().into_owned(),
+            r"\\remote-nas\share\ep01.mkv".to_owned(),
+        );
+        app.check_remembered_video_for_subtitle(&sub_path);
+        assert!(app.pending_remembered_video.is_none());
+
+        // Case 2: local sibling video exists -> remembered video prompts cleanly.
+        app.shell.settings.ui_state.record_video_for_sub(
+            sub_path.to_string_lossy().into_owned(),
+            local_vid.to_string_lossy().into_owned(),
+        );
+        app.check_remembered_video_for_subtitle(&sub_path);
+        assert_eq!(
+            app.pending_remembered_video.as_deref(),
+            Some(local_vid.as_path())
+        );
+
+        // Case 3: same UNC root check in project helper.
+        assert!(project::shares_same_unc_root(
+            Path::new(r"\\nas\anime\subs\ep01.ass"),
+            Path::new(r"\\NAS\anime\raws\ep01.mkv"),
+        ));
+        assert!(!project::shares_same_unc_root(
+            Path::new(r"\\nas\anime\ep01.ass"),
+            Path::new(r"\\other\anime\ep01.mkv"),
+        ));
+    }
+
+    #[test]
+    fn opus18_per_file_maps_evict_lru_across_recent_video_filter_and_second_sub() {
+        let mut ui = settings::UiStatePrefs::default();
+        ui.record_video_for_sub("z_first.ass".to_owned(), "v0.mkv".to_owned());
+        ui.record_video_for_sub("a_second.ass".to_owned(), "v1.mkv".to_owned());
+        ui.record_line_filter_for_sub("z_first.ass".to_owned(), "Dialogue".to_owned());
+        ui.record_line_filter_for_sub("a_second.ass".to_owned(), "Comments".to_owned());
+        ui.record_second_sub_for_sub(
+            "z_first.ass".to_owned(),
+            settings::SecondSubFilePrefs::default(),
+        );
+        ui.record_second_sub_for_sub(
+            "a_second.ass".to_owned(),
+            settings::SecondSubFilePrefs::default(),
+        );
+        for i in 2..64 {
+            let k = format!("m_{i:02}.ass");
+            ui.record_video_for_sub(k.clone(), format!("v_{i}.mkv"));
+            ui.record_line_filter_for_sub(k.clone(), "All".to_owned());
+            ui.record_second_sub_for_sub(k, settings::SecondSubFilePrefs::default());
+        }
+        // Touch z_first.ass so a_second.ass is least-recently-used across all 3 maps!
+        ui.touch_sub_mru("z_first.ass");
+        ui.record_video_for_sub("n_overflow.ass".to_owned(), "vn.mkv".to_owned());
+        ui.record_line_filter_for_sub("n_overflow.ass".to_owned(), "All".to_owned());
+        ui.record_second_sub_for_sub(
+            "n_overflow.ass".to_owned(),
+            settings::SecondSubFilePrefs::default(),
+        );
+
+        assert!(ui.recent_video_for_sub.contains_key("z_first.ass"));
+        assert!(!ui.recent_video_for_sub.contains_key("a_second.ass"));
+        assert!(ui.recent_line_filter_for_sub.contains_key("z_first.ass"));
+        assert!(!ui.recent_line_filter_for_sub.contains_key("a_second.ass"));
+        assert!(ui.second_sub_per_file.contains_key("z_first.ass"));
+        assert!(!ui.second_sub_per_file.contains_key("a_second.ass"));
+    }
+
+    #[test]
+    fn opus20_split_after_uses_next_frame_and_split_before_splits_all_selected() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(400), "One"),
+        );
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(400), "Two"),
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        let tc = keyframes::Timecodes::from_cfr(25, 1).expect("25fps");
+        let split_before_cs = tc.frame_to_time_cs(50, keyframes::TimeType::Start);
+        let split_after_cs = tc.frame_to_time_cs(51, keyframes::TimeType::Start);
+        assert!(split_after_cs > split_before_cs);
+        app.shell.attach_video(tc, 250, vec![0], 640, 360);
+        if let Some(ref mut pb) = app.shell.playback {
+            pb.seek_frame(50);
+        }
+
+        // Split before across multi-selection [0, 1] splits BOTH lines at frame 50 start (198cs).
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        app.execute_command("edit/line/split/before")
+            .expect("split before multi");
+        let evs: Vec<_> = app.shell.doc.script().events().collect();
+        assert_eq!(evs.len(), 4);
+        assert_eq!(evs[0].end().as_cs(), split_before_cs);
+        assert_eq!(evs[1].start().as_cs(), split_before_cs);
+        assert_eq!(evs[2].end().as_cs(), split_before_cs);
+        assert_eq!(evs[3].start().as_cs(), split_before_cs);
+
+        // Undo and verify split_after splits at next frame 51 start (202cs).
+        app.execute_command("edit/undo").expect("undo");
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.execute_command("edit/line/split/after")
+            .expect("split after");
+        let evs_after: Vec<_> = app.shell.doc.script().events().collect();
+        assert_eq!(evs_after[0].end().as_cs(), split_after_cs);
+        assert_eq!(evs_after[1].start().as_cs(), split_after_cs);
+    }
+
+    #[test]
+    fn opus21_translation_assistant_preserves_midline_overrides_and_comments() {
+        let mut st = ui_dialogs::TranslationAssistantState::default();
+        let line = r"{\an8}Hello{\i1} world{\i0}";
+        st.load_line_text(0, 2, line);
+        assert_eq!(st.block_index, 0);
+        let first = st.apply_segment_translation(line, "Xin chao");
+        assert_eq!(first, r"{\an8}Xin chao{\i1} world{\i0}");
+        assert!(st.step_segment(true));
+        let second = st.apply_segment_translation(&first, " the gioi");
+        assert_eq!(second, r"{\an8}Xin chao{\i1} the gioi{\i0}");
+        // Trailing empty {\i0} block is skipped when skip_whitespace is enabled.
+        assert!(!st.step_segment(true));
+
+        // Brace comments ({note}) are preserved verbatim while visible text translates cleanly.
+        let mut st2 = ui_dialogs::TranslationAssistantState::default();
+        st2.load_line_text(0, 1, "{note}Visible{tail}");
+        let replaced = st2.apply_segment_translation("{note}Visible{tail}", "Da dich");
+        assert_eq!(replaced, "{note}Da dich{tail}");
+        assert!(!st2.should_skip_line("{note}Visible"));
+        assert!(st2.should_skip_line(r"{\an8}   "));
+    }
+
+    #[test]
+    fn opus22_every_catalog_command_has_handler_and_duplicate_shift() {
+        struct LocalZeroClock;
+        impl Clock for LocalZeroClock {
+            fn now_ns(&self) -> u64 {
+                0
+            }
+        }
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.headless_no_rfd = true;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        let clock = LocalZeroClock;
+        for cmd in commands::COMMANDS {
+            if cmd.id == "app/new_window" {
+                continue;
+            }
+            app.shell.dialogs.open = None;
+            app.shell.status_message.clear();
+            let _ = app.execute_command(cmd.id);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.show(ui, &clock),
+            );
+            out.textures_delta.clear();
+            assert!(
+                !app.shell.status_message.starts_with("Command: "),
+                "catalog command '{}' fell through to generic fallback: {:?}",
+                cmd.id,
+                app.shell.status_message
+            );
+        }
+
+        // Duplicate and shift by 1 frame.
+        let mut app2 = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let tc = keyframes::Timecodes::from_cfr(25, 1).expect("25fps");
+        app2.shell.attach_video(tc, 250, vec![0], 640, 360);
+        app2.shell.doc.set_selection(Some(0), &[0]);
+        app2.execute_command("edit/line/duplicate/shift")
+            .expect("dup shift");
+        let evs: Vec<_> = app2.shell.doc.script().events().collect();
+        assert_eq!(evs.len(), 2);
+        assert!(evs[1].start().as_cs() > evs[0].start().as_cs());
+    }
+
+    #[test]
+    fn opus28_paste_and_paste_over_read_os_clipboard_on_demand_with_fallback() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.set_clipboard_reader(|| {
+            Some("Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,From OS Clipboard".to_owned())
+        });
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.execute_command("edit/line/paste")
+            .expect("paste from OS");
+        let pasted: Vec<_> = app.shell.doc.script().events().collect();
+        assert!(
+            pasted.iter().any(|e| e.text() == "From OS Clipboard"),
+            "edit/line/paste must read live OS clipboard on demand"
+        );
+
+        // Fallback to internal clipboard when OS clipboard returns None.
+        app.clipboard =
+            "Dialogue: 0,0:00:08.00,0:00:09.00,Default,,0,0,0,,Internal Fallback".to_owned();
+        app.set_clipboard_reader(|| None);
+        let mask = edit_ops::PasteOverMask {
+            text: true,
+            ..Default::default()
+        };
+        dialogs_extra_bridge::apply_paste_over(&mut app, mask).expect("paste over fallback");
+        let ev0 = app.shell.doc.script().events().next().expect("ev0");
+        assert_eq!(ev0.text(), "Internal Fallback");
+    }
+
+    #[test]
+    fn opus33_grid_line_next_create_on_last_line_inserts_new_line() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        assert_eq!(app.shell.doc.script().events().count(), 1);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.execute_command("grid/line/next/create")
+            .expect("grid/line/next/create");
+        assert_eq!(app.shell.doc.script().events().count(), 2);
+        assert_eq!(app.shell.doc.active_line(), Some(1));
+        assert!(app.shell.editbox.request_focus);
     }
 }
 

@@ -11,8 +11,6 @@ use i18n_catalog::Locale;
 use std::path::Path;
 use ui_grid::{LineFilter, StyleClassOverride};
 
-const MAX_REMEMBERED_FILTER_FILES: usize = 64;
-
 /// Cached status-bar badge string for active line filtering (0 heap allocs per frame).
 #[derive(Debug, Default)]
 pub(crate) struct CachedFilterStatus {
@@ -67,15 +65,14 @@ impl AppShell {
                     .ui_state
                     .recent_line_filter_for_sub
                     .remove(&key);
+                self.settings
+                    .ui_state
+                    .recent_line_filter_for_sub_mru
+                    .retain(|k| k != &key);
             } else {
-                let map = &mut self.settings.ui_state.recent_line_filter_for_sub;
-                if map.len() >= MAX_REMEMBERED_FILTER_FILES
-                    && !map.contains_key(&key)
-                    && let Some(first_key) = map.keys().next().cloned()
-                {
-                    map.remove(&first_key);
-                }
-                map.insert(key, filter.as_str().to_owned());
+                self.settings
+                    .ui_state
+                    .record_line_filter_for_sub(key, filter.as_str().to_owned());
             }
         }
     }

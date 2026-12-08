@@ -274,8 +274,8 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
     assert!(fail_app.notice.is_some());
     let _ = std::fs::remove_file(&blocker);
 
-    assert_eq!(grid.cps_warn_threshold, 17);
-    assert_eq!(grid.cps_error_threshold, 18);
+    assert_eq!(grid.cps_warn_threshold, 16);
+    assert_eq!(grid.cps_error_threshold, 25);
     assert!(!is_cps_exempt_line(false, "", "Normal spoken dialogue"));
     assert!(is_cps_exempt_line(true, "", "Comment line"));
     assert!(is_cps_exempt_line(false, "fx", "Patto maebure mo naku"));

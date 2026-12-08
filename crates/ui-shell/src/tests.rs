@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 15b"
+        "Demons' Crest - 05.ass - HLouisSub Beta 16"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 15b"
+        "Demons' Crest - 05.ass - HLouisSub Beta 16"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 15b"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 16"
     );
 }
 
@@ -1078,7 +1078,7 @@ fn video_zoom_100_expands_1080p_pane_without_crop_and_combo_resets_manual_split(
     let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
     let shell_ui = std::rc::Rc::clone(&shell_rc);
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(1920.0, 1080.0))
+        .with_size(Vec2::new(2320.0, 1320.0))
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             shell_ui.borrow_mut().show(ui, Some(&vid), None, &ZeroClock);
@@ -1125,6 +1125,17 @@ fn video_zoom_100_expands_1080p_pane_without_crop_and_combo_resets_manual_split(
     harness.run_steps(2);
     assert_eq!(shell_rc.borrow().video_split, VideoSplit::Auto);
     assert_eq!(shell_rc.borrow().video.zoom_tenths, 500);
+
+    // W16 #1: Zoom 200% clamps video pane independently per axis so grid & audio retain minimums.
+    shell_rc.borrow_mut().execute_command("video/zoom/200");
+    harness.run_steps(2);
+    let rects = shell_rc.borrow().last_pane_rects;
+    let grid_r = rects.grid.expect("grid pane at 200%");
+    let audio_r = rects.audio.expect("audio pane at 200%");
+    assert!(
+        grid_r.height() >= 70.0 && audio_r.width() >= 200.0,
+        "200% zoom must clamp per-axis without squashing grid ({grid_r:?}) or audio ({audio_r:?})"
+    );
 }
 
 fn assert_edit_menu_w8_structure(
@@ -1152,7 +1163,7 @@ fn assert_edit_menu_w8_structure(
             .query_by_label("Clean Text & Punctuation...")
             .is_some()
     );
-    assert!(harness.query_by_label("Auto-Save").is_some());
+    assert!(harness.query_by_label("Auto-Save on Close").is_some());
     assert!(harness.query_by_label("Paste Lines Over...").is_none());
     assert!(harness.query_by_label("Join Lines").is_none());
     assert!(harness.query_by_label("Split Line").is_none());
@@ -1858,17 +1869,26 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     harness.run();
     assert!(!shell_rc.borrow().show_main_toolbar);
 
-    // Help menu: Help Topics -> Select Lines, Check for Updates
+    // Help menu: Help Topics (Overview & Karaoke Templater only), no Command Palette, Check for Updates
     harness.get_by_label("Help").click();
     harness.run();
+    assert!(
+        harness.query_by_label("Command Palette...").is_none(),
+        "Help menu must not duplicate Command Palette"
+    );
     harness.get_by_label("Help Topics").hover();
     harness.run();
-    harness.get_by_label("Select Lines").click();
+    assert!(
+        harness.query_by_label("Select Lines").is_none(),
+        "Help Topics submenu trimmed to Overview & Karaoke Templater"
+    );
+    assert!(harness.query_by_label("Karaoke Templater").is_some());
+    harness.get_by_label("Overview").click();
     harness.run();
     assert_eq!(
         shell_rc.borrow().dialogs.open,
         Some(ui_dialogs::ActiveDialog::Help(
-            ui_dialogs::HelpTopic::SelectLines
+            ui_dialogs::HelpTopic::Overview
         ))
     );
     shell_rc.borrow_mut().dialogs.open = None;
@@ -3152,7 +3172,12 @@ fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
     harness3.run();
     assert_eq!(
         third_rc.borrow().dialogs.open,
-        Some(ActiveDialog::Help(ui_dialogs::HelpTopic::Automation))
+        Some(ActiveDialog::AutomationManager),
+        "stacked Help keeps AutomationManager open underneath"
+    );
+    assert_eq!(
+        third_rc.borrow().dialogs.open_help,
+        Some(ui_dialogs::HelpTopic::Automation)
     );
 }
 
@@ -3401,7 +3426,7 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
         shell_rc.borrow().dialogs.open,
         Some(ActiveDialog::Preferences)
     );
-    assert!(harness.query_by_label("General").is_some());
+    assert!(harness.query_all_by_label("General").next().is_some());
     assert!(harness.query_by_label("Interface").is_some());
     assert!(harness.query_by_label("Advanced").is_some());
     assert!(harness.query_by_label("Hotkeys").is_none());
@@ -3546,7 +3571,12 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
     harness.run();
     assert_eq!(
         shell_rc.borrow().dialogs.open,
-        Some(ActiveDialog::Help(ui_dialogs::HelpTopic::AudioEqualizer))
+        Some(ActiveDialog::AudioEqualizer),
+        "stacked Help keeps AudioEqualizer open underneath"
+    );
+    assert_eq!(
+        shell_rc.borrow().dialogs.open_help,
+        Some(ui_dialogs::HelpTopic::AudioEqualizer)
     );
 }
 
@@ -4658,10 +4688,11 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         out.textures_delta.clear();
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
-        let menu_h = s.grid.row_height * (2.0 / 3.0);
+        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05;
+        let toolbar_h = s.grid.row_height * 1.05;
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
-            "menu bar button rect {file_r:?} must fit inside (2/3)*H = {menu_h}"
+            "menu bar button rect {file_r:?} must fit inside 1.05*(2/3)*H = {menu_h}"
         );
 
         let mut galleys = Vec::new();
@@ -4690,8 +4721,8 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
             .map(|(_, r)| *r)
             .expect("status bar text rendered");
         assert!(
-            (status_rect.center().x - 640.0).abs() < 2.0,
-            "status text should center horizontally: {status_rect:?}"
+            (status_rect.left() - 6.0).abs() < 2.0,
+            "status text should left-align cleanly inside status bar: {status_rect:?}"
         );
         assert!(
             (status_rect.center().y - (status_y0 + status_h * 0.5)).abs() < 2.0,
@@ -4710,7 +4741,7 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         assert!(
             sd_rect.right() > 1000.0
                 && sd_rect.top() >= menu_h
-                && sd_rect.bottom() <= menu_h + 1.0 + s.grid.row_height + 0.5,
+                && sd_rect.bottom() <= menu_h + 1.0 + toolbar_h + 0.5,
             "scene detect badge should sit right-aligned on toolbar row: {sd_rect:?}"
         );
     }

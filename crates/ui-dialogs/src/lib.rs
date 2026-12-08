@@ -843,7 +843,7 @@ impl ActiveDialog {
         match self {
             Self::StyleManager => Vec2::new(848.0, 477.0),
             Self::Hotkeys => Vec2::new(780.0, 540.0),
-            Self::Preferences => Vec2::new(880.0, 520.0),
+            Self::Preferences => Vec2::new(880.0, 495.0),
             Self::MkvImport => Vec2::new(768.0, 432.0),
             Self::StyleEditor => Vec2::new(720.0, 405.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
@@ -1045,6 +1045,17 @@ impl Default for StyleEditorDraft {
     }
 }
 
+#[derive(Clone, Default)]
+struct AboutLogoTex(Option<egui::TextureHandle>);
+
+impl std::fmt::Debug for AboutLogoTex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AboutLogoTex")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Host-owned state backing all dialogs.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -1053,6 +1064,7 @@ pub struct DialogHostState {
     /// Independent stacked contextual Help overlay rendered above [`Self::open`] without
     /// replacing or closing the underlying modal dialog.
     pub open_help: Option<HelpTopic>,
+    about_logo_tex: AboutLogoTex,
     pub models: DialogsState,
     pub properties_extra: PropertiesExtraState,
     pub prefs_page: PrefsPage,
@@ -1147,6 +1159,7 @@ impl DialogHostState {
         Self {
             open: None,
             open_help: None,
+            about_logo_tex: AboutLogoTex(None),
             models,
             properties_extra: PropertiesExtraState::default(),
             prefs_page: PrefsPage::General,
@@ -4177,9 +4190,28 @@ fn show_active_dialog_inner(
             }
         }
         ActiveDialog::About => {
-            ui.label(
-                RichText::new(format!("HLouis Sub Edit v{}", env!("CARGO_PKG_VERSION"))).strong(),
-            );
+            const LOGO_96_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-96.rgba");
+            let tex = host.about_logo_tex.0.get_or_insert_with(|| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], LOGO_96_RGBA);
+                ui.ctx()
+                    .load_texture("hlouis_about_logo_96", image, egui::TextureOptions::LINEAR)
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::from_texture((tex.id(), egui::Vec2::splat(48.0)))
+                        .fit_to_exact_size(egui::Vec2::splat(48.0)),
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("HLouis Sub Edit").strong());
+                    ui.label(
+                        RichText::new("Beta 16")
+                            .small()
+                            .color(rgba(palette.text_secondary)),
+                    );
+                });
+            });
+            ui.add_space(4.0);
             ui.label(catalog.get("dlg-about-desc-1").unwrap_or(
                 "High-performance pure-Rust subtitle editor (egui/eframe + libass + FFMS2 + BestSource + Lua 5.1).",
             ));
@@ -5532,10 +5564,8 @@ mod tests {
                 let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
             });
         h.run();
-        assert!(
-            h.query_by_label(&format!("HLouis Sub Edit v{}", env!("CARGO_PKG_VERSION")))
-                .is_some()
-        );
+        assert!(h.query_by_label("HLouis Sub Edit").is_some());
+        assert!(h.query_by_label("Beta 16").is_some());
         assert!(
             h.query_by_label("Licensed under BSD-3-Clause. Third-party notices (FFmpeg/LGPLv2+, FFMS2, BestSource, libass, Hunspell, HarfBuzz, FriBidi, Lua 5.1) in THIRD_PARTY.md / licenses/.")
                 .is_some()

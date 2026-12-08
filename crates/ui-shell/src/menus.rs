@@ -1241,6 +1241,7 @@ impl AppShell {
             let audio_inner_w = file_inner_w;
             let auto_inner_w = file_inner_w;
             let view_inner_w = file_inner_w;
+            let help_inner_w = file_inner_w;
 
             // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             self.menu_bar_btn_rects[0] = Some(
@@ -1780,11 +1781,11 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 5: Auto-Save alone at bottom (iconless checkbox aligned at gutter)
+                    // Group 5: Auto-Save on Close alone at bottom (iconless checkbox aligned at gutter)
                     let auto_save_lbl = self
                         .catalog
                         .get("menu-file-auto-save")
-                        .unwrap_or("Auto-Save");
+                        .unwrap_or("Auto-Save on Close");
                     let auto_save_tip = self
                         .catalog
                         .get("menu-file-auto-save-tooltip")
@@ -2326,7 +2327,7 @@ impl AppShell {
                     let has_active = self.doc.active_line().is_some();
                     let has_keyframes = !self.loaded_keyframes.is_empty();
                     let can_snap_scene = has_active && has_keyframes;
-                    let has_multi_sel = self.doc.selection().len() >= 2;
+                    let has_selection = !self.doc.selection().is_empty();
 
                     // Group 1: Shift Times, Timing Post-Processor, Kanji Timer
                     let shift_lbl = self
@@ -2462,7 +2463,7 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 3: Make Times Continuous > (iconless, >= 2 selected) & Jump to Next Speech
+                    // Group 3: Make Times Continuous > (iconless, >= 1 selected) & Jump to Next Speech
                     let cont_lbl = self
                         .catalog
                         .get("menu-time-make-continuous")
@@ -2472,7 +2473,7 @@ impl AppShell {
                         tex_id,
                         None,
                         cont_lbl,
-                        has_multi_sel,
+                        has_selection,
                         Some(timing_inner_w),
                         |ui| {
                             let cont_start_lbl = self
@@ -3912,6 +3913,10 @@ impl AppShell {
                         true,
                         view_inner_w,
                         |ui| {
+                            let sys_lbl = self
+                                .catalog
+                                .get("menu-view-theme-system")
+                                .unwrap_or("Follow Windows System theme");
                             let light_lbl = self.catalog.get("theme-light").unwrap_or("Light");
                             let dark_lbl = self.catalog.get("theme-dark").unwrap_or("Dark");
                             let aqua_lbl = self
@@ -3924,7 +3929,7 @@ impl AppShell {
                                 .unwrap_or("Eye Comfort");
                             let sub_w = tight_submenu_inner_w(
                                 ui,
-                                &[light_lbl, dark_lbl, aqua_lbl, eye_chk_lbl],
+                                &[sys_lbl, light_lbl, dark_lbl, aqua_lbl, eye_chk_lbl],
                                 true,
                             )
                             .max(210.0);
@@ -3962,12 +3967,35 @@ impl AppShell {
                                 }
                             };
 
+                            let is_sys = self.settings.appearance.theme_mode == ThemeMode::System;
+                            let mut sys_chk = is_sys;
+                            if styled_menu_checkbox_w(
+                                ui,
+                                None,
+                                None,
+                                &mut sys_chk,
+                                sys_lbl,
+                               true,
+                                Some(sub_w),
+                            )
+                            .0
+                            {
+                                self.settings.appearance.theme_mode = ThemeMode::System;
+                                self.theme.sync_from_prefs(
+                                    &self.settings.appearance,
+                                    self.system_is_dark,
+                                    self.effective_now_minutes(),
+                                );
+                                self.sync_grid_theme_overrides();
+                                ui.close();
+                            }
+
                             for (base, lbl) in [
                                 (BaseTheme::Light, light_lbl),
                                 (BaseTheme::Dark, dark_lbl),
                                 (BaseTheme::AquaSplash, aqua_lbl),
                             ] {
-                                let mut chk = active_base == base;
+                                let mut chk = !is_sys && active_base == base;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     None,
@@ -4473,80 +4501,38 @@ impl AppShell {
             // 9. HELP MENU
             self.menu_bar_btn_rects[8] = Some(
                 ui.menu_button(self.cached_menu_labels.title(8), |ui| {
-                ui.set_min_width(235.0);
+                ui.set_min_width(help_inner_w);
+                ui.set_max_width(help_inner_w);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let topics_lbl = self
                     .catalog
                     .get("menu-help-topics")
                     .unwrap_or("Help Topics");
-                styled_submenu_button(ui, None, None, topics_lbl, true, |ui| {
-                    ui.set_min_width(215.0);
+                styled_submenu_button_w(ui, None, None, topics_lbl, true, Some(help_inner_w), |ui| {
+                    let ov_lbl = self
+                        .catalog
+                        .get("menu-help-topic-overview")
+                        .unwrap_or("Overview");
+                    let kt_lbl = self
+                        .catalog
+                        .get("menu-help-topic-karaoke")
+                        .unwrap_or("Karaoke Templater");
+                    let sub_w = tight_submenu_inner_w(ui, &[ov_lbl, kt_lbl], false);
+                    ui.set_min_width(sub_w);
+                    ui.set_max_width(sub_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    for (topic, key, fb) in [
-                        (HelpTopic::Overview, "menu-help-topic-overview", "Overview"),
-                        (
-                            HelpTopic::StylesManager,
-                            "menu-help-topic-styles",
-                            "Editing Styles",
-                        ),
-                        (
-                            HelpTopic::StylingAssistant,
-                            "menu-help-topic-styling",
-                            "Styling Assistant",
-                        ),
-                        (
-                            HelpTopic::TranslationAssistant,
-                            "menu-help-topic-translation",
-                            "Translation Assistant",
-                        ),
-                        (
-                            HelpTopic::ResampleResolution,
-                            "menu-help-topic-resample",
-                            "Resample Resolution",
-                        ),
-                        (
-                            HelpTopic::ShiftTimes,
-                            "menu-help-topic-shift",
-                            "Shift Times",
-                        ),
-                        (
-                            HelpTopic::Tpp,
-                            "menu-help-topic-tpp",
-                            "Timing Post-Processor",
-                        ),
-                        (
-                            HelpTopic::SelectLines,
-                            "menu-help-topic-select",
-                            "Select Lines",
-                        ),
-                        (
-                            HelpTopic::KaraokeTemplater,
-                            "menu-help-topic-karaoke",
-                            "Karaoke Templater",
-                        ),
-                        (
-                            HelpTopic::Automation,
-                            "menu-help-topic-automation",
-                            "Automation",
-                        ),
+                    for (topic, lbl) in [
+                        (HelpTopic::Overview, ov_lbl),
+                        (HelpTopic::KaraokeTemplater, kt_lbl),
                     ] {
-                        let lbl = self.catalog.get(key).unwrap_or(fb);
-                        if styled_menu_item(ui, None, None, lbl, "", true).clicked() {
+                        if styled_menu_item_w(ui, None, None, lbl, "", true, sub_w).clicked() {
                             next_help = Some(topic);
                             ui.close();
                         }
                     }
                 });
-                let h_cp_lbl = self
-                    .catalog
-                    .get("menu-view-command-palette")
-                    .unwrap_or("Command Palette...");
-                if styled_menu_item(ui, None, None, h_cp_lbl, "Ctrl+Shift+P", true).clicked() {
-                    cmd_to_run = Some("app/command_palette");
-                    ui.close();
-                }
                 let log_lbl = self.catalog.get("log-title").unwrap_or("Event Log");
-                if styled_menu_item(ui, None, None, log_lbl, "", true).clicked() {
+                if styled_menu_item_w(ui, None, None, log_lbl, "", true, help_inner_w).clicked() {
                     cmd_to_run = Some("app/log");
                     ui.close();
                 }
@@ -4555,12 +4541,12 @@ impl AppShell {
                     .catalog
                     .get("menu-help-check-updates")
                     .unwrap_or("Check for Updates...");
-                if styled_menu_item(ui, None, None, upd_lbl, "", true).clicked() {
+                if styled_menu_item_w(ui, None, None, upd_lbl, "", true, help_inner_w).clicked() {
                     cmd_to_run = Some("app/check_updates");
                     ui.close();
                 }
                 let about_lbl = self.catalog.get("menu-help-about").unwrap_or("About");
-                if styled_menu_item(ui, None, None, about_lbl, "", true).clicked() {
+                if styled_menu_item_w(ui, None, None, about_lbl, "", true, help_inner_w).clicked() {
                     cmd_to_run = Some("app/about");
                     ui.close();
                 }

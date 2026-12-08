@@ -561,9 +561,10 @@ fn color_image_to_rgba(img: &egui::ColorImage) -> Vec<u8> {
     out
 }
 
-/// Captures the current displayed video frame (`raw = false` with subtitles, `raw = true` raw)
-/// and writes it as a PNG via the save-file picker.
-pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<(), AppError> {
+pub(crate) fn capture_video_frame_rgba(
+    app: &mut EditorApp,
+    raw: bool,
+) -> Result<(u32, u32, Vec<u8>), AppError> {
     if app.shell.playback.is_none() {
         return Err(AppError::Media("no video is loaded".to_owned()));
     }
@@ -605,6 +606,13 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
         buf
     }
     .ok_or_else(|| AppError::Media("current video frame RGBA pixels are unavailable".to_owned()))?;
+    Ok((w, h, rgba))
+}
+
+/// Captures the current displayed video frame (`raw = false` with subtitles, `raw = true` raw)
+/// and writes it as a PNG via the save-file picker.
+pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<(), AppError> {
+    let (w, h, rgba) = capture_video_frame_rgba(app, raw)?;
 
     let (title_key, title_fb, default_name) = if raw {
         ("menu-vid-save-raw", "Save Raw Frame", "raw_frame.png")
@@ -618,8 +626,18 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
         .unwrap_or(title_fb)
         .trim_end_matches("...")
         .to_owned();
+    let initial_dir = resolve_screenshot_dir(
+        &app.shell.settings.video.screenshot_path,
+        app.video_path.as_deref(),
+        app.current_path.as_deref(),
+    );
     let Some(dest) = app.file_dialogs.as_mut().and_then(|d| {
-        d.pick_save_filtered(&title, default_name, &[("PNG Image (*.png)", &["png"])])
+        d.pick_save_in_dir(
+            &title,
+            initial_dir.as_deref(),
+            default_name,
+            &[("PNG Image (*.png)", &["png"])],
+        )
     }) else {
         return Ok(());
     };
@@ -640,6 +658,45 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
     }
     app.notify_status(msg);
     Ok(())
+}
+
+/// Resolves `VideoPrefs::screenshot_path` (`?video`, `?script`, or explicit path) to a concrete
+/// initial directory for screenshot save dialogs.
+pub(crate) fn resolve_screenshot_dir(
+    template: &str,
+    video_path: Option<&std::path::Path>,
+    script_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("?video") {
+        return video_path
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                script_path
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+            });
+    }
+    if trimmed.eq_ignore_ascii_case("?script") {
+        return script_path
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else if let Some(base) = video_path
+        .and_then(std::path::Path::parent)
+        .or_else(|| script_path.and_then(std::path::Path::parent))
+    {
+        Some(base.join(p))
+    } else {
+        Some(p)
+    }
 }
 
 pub(crate) fn save_audio_clip_dialog(
@@ -1214,5 +1271,32 @@ mod tests {
             app.shell.dialogs.update_checker.dialog.status,
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn w16_schema_v4_resolve_screenshot_dir() {
+        let vid = Path::new(r"C:\media\ep01.mkv");
+        let sub = Path::new(r"C:\subs\ep01.ass");
+
+        assert_eq!(
+            resolve_screenshot_dir("?video", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\media"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("?video", None, Some(sub)),
+            Some(PathBuf::from(r"C:\subs"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("?script", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\subs"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("snaps", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\media").join("snaps"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir(r"D:\shots", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"D:\shots"))
+        );
     }
 }

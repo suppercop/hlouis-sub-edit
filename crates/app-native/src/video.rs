@@ -1336,6 +1336,27 @@ impl VideoProvider for NativeVideo {
         self.has_loaded_static_header = true;
         true
     }
+    fn invalidate_static_subtitle_header(&mut self) {
+        NativeVideo::invalidate_static_subtitle_header(self);
+    }
+    fn set_playback_events_raw_with_epoch(&mut self, events_raw: String, epoch: u64) -> bool {
+        NativeVideo::set_playback_events_raw_with_epoch(self, events_raw, epoch)
+    }
+    fn set_playback_subtitles_arc_with_epoch(
+        &mut self,
+        script: Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        NativeVideo::set_playback_subtitles_arc_with_epoch(
+            self,
+            script,
+            edit,
+            reuse_snapshot,
+            epoch,
+        )
+    }
     fn display_rotation_deg(&self) -> i32 {
         self.display_rotation_deg
     }

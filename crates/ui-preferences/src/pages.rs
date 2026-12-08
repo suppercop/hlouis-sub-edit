@@ -2337,6 +2337,7 @@ pub(crate) fn show_interface_page(
                             };
                             if ui.selectable_label(is_sel, shown).clicked() {
                                 fam.clone_into(&mut settings.appearance.edit_box_font_face);
+                                apply_live_theme(state, ui, settings, theme_ctl);
                                 ui.close();
                             }
                         }
@@ -2572,6 +2573,7 @@ pub(crate) fn show_interface_page(
                                 };
                                 if ui.selectable_label(is_sel, shown).clicked() {
                                     fam.clone_into(&mut settings.appearance.grid_font_face);
+                                    apply_live_theme(state, ui, settings, theme_ctl);
                                     ui.close();
                                 }
                             }
