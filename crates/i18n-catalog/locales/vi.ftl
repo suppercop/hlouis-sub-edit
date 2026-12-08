@@ -1757,3 +1757,6 @@ status-updated-style = Đã cập nhật kiểu '{ $name }'
 status-updated-storage-style = Đã cập nhật kiểu kho '{ $name }'
 err-fold-sync-failed = Đồng bộ gộp dòng thất bại: { $error }
 err-svg-empty = SVG không chứa hình vẽ hợp lệ nào.
+scene-detect-running = Nhận diện chuyển cảnh: { $pct }%
+scene-detect-stopped = Nhận diện chuyển cảnh: Đã dừng ({ $pct }%)
+scene-detect-completed = Nhận diện chuyển cảnh: Hoàn tất

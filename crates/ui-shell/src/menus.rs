@@ -104,7 +104,7 @@ pub(crate) struct CachedMenuLabels {
     locale: Locale,
     labels: [String; 9],
     galley_epoch: ui_theme::GalleyEpoch,
-    galley_key: Option<(Locale, u64, u32, u64)>,
+    galley_key: Option<(Locale, u64, u32, u32, u64)>,
     galleys: [Option<Arc<Galley>>; 9],
 }
 
@@ -135,18 +135,31 @@ impl CachedMenuLabels {
         }
     }
 
-    fn ensure_galleys(&mut self, ui: &Ui, theme_rev: u64) {
+    fn ensure_galleys(&mut self, ui: &Ui, theme_rev: u64, menu_h: f32) {
         let epoch = self.galley_epoch.sync(ui.ctx());
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
-        let key = (self.locale, theme_rev, ppp_bits, epoch);
+        let target_size = (menu_h - 2.0).clamp(9.5, 12.0);
+        let size_bits = target_size.to_bits();
+        let key = (self.locale, theme_rev, ppp_bits, size_bits, epoch);
         if self.galley_key == Some(key) {
             return;
         }
-        let font_id = TextStyle::Button.resolve(ui.style());
+        let mut font_id = TextStyle::Button.resolve(ui.style());
+        font_id.size = target_size;
         let color = ui.visuals().widgets.inactive.text_color();
         ui.fonts_mut(|f| {
+            let mut max_h = 0.0_f32;
             for (i, lbl) in self.labels.iter().enumerate() {
-                self.galleys[i] = Some(f.layout_no_wrap(lbl.clone(), font_id.clone(), color));
+                let g = f.layout_no_wrap(lbl.clone(), font_id.clone(), color);
+                max_h = max_h.max(g.size().y);
+                self.galleys[i] = Some(g);
+            }
+            if max_h > menu_h && max_h > 0.0 {
+                let fitted = (target_size * ((menu_h - 0.5) / max_h)).clamp(8.5, target_size);
+                font_id.size = fitted;
+                for (i, lbl) in self.labels.iter().enumerate() {
+                    self.galleys[i] = Some(f.layout_no_wrap(lbl.clone(), font_id.clone(), color));
+                }
             }
         });
         self.galley_key = Some(key);
@@ -1188,16 +1201,23 @@ impl AppShell {
         &mut self,
         ui: &mut Ui,
         theme_rev: u64,
+        menu_h: f32,
         second_sub: Option<&SecondSubController>,
     ) {
         self.cached_menu_labels.sync(&self.catalog);
-        self.cached_menu_labels.ensure_galleys(ui, theme_rev);
+        self.cached_menu_labels
+            .ensure_galleys(ui, theme_rev, menu_h);
         self.automation_menu_opened_this_frame = false;
 
-        // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-        egui::MenuBar::new().ui(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), menu_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                // Match Aegisub 3.5.1 menu bar spacing inside exact `(2/3)*H` height.
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
+                ui.spacing_mut().interact_size.y = menu_h;
+                egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut sort_second_clicked = false;
             let mut chosen_auto_macro: Option<String> = None;
@@ -4624,6 +4644,7 @@ impl AppShell {
                 self.pending_automation_macro_id = Some(macro_id);
                 self.execute_command("automation/run_macro");
             }
+        });
         });
     }
 }

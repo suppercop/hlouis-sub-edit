@@ -122,8 +122,8 @@ fn p9_8_9_grid_row_height_and_auto_hide_all_optional_cols_including_actor() {
     assert!((app.shell.grid.row_height - 20.85).abs() < 0.05);
     assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
-    assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));
-    assert!(!app.shell.grid.is_column_shown(GridColumn::MarginL));
+    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
 
     // Setting Actor on one line reveals the Actor column immediately.
     let mut ev = app
@@ -142,19 +142,23 @@ fn p9_8_9_grid_row_height_and_auto_hide_all_optional_cols_including_actor() {
 #[test]
 fn p9_10_title_shows_both_video_and_audio_indexing_and_clears_independently() {
     let mut app = EditorApp::new(ScriptFile::new_default());
-    app.shell.video_indexing_progress = Some("Indexing video 42%".to_owned());
-    app.shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
-    let t = app.shell.window_title();
-    assert!(t.contains("Indexing video 42%"), "missing video %: {t}");
-    assert!(t.contains("Decoding audio 75%"), "missing audio %: {t}");
+    app.handle_media_event(app_core::media::MediaEvent::Status(
+        "Indexing video 42%".to_owned(),
+    ));
+    app.handle_media_event(app_core::media::MediaEvent::Status(
+        "Decoding audio 75%".to_owned(),
+    ));
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 15");
+    assert!((app.shell.video_indexing_ratio.expect("video ratio") - 0.42).abs() < 1e-4);
+    assert!((app.shell.audio_indexing_ratio.expect("audio ratio") - 0.75).abs() < 1e-4);
 
-    app.shell.video_indexing_progress = None;
-    let t2 = app.shell.window_title();
-    assert!(!t2.contains("42%"), "video % should clear: {t2}");
-    assert!(t2.contains("75%"), "audio % should stay: {t2}");
+    app.handle_media_event(app_core::media::MediaEvent::VideoVerified);
+    assert!(app.shell.video_indexing_ratio.is_none());
+    assert!((app.shell.audio_indexing_ratio.expect("audio ratio") - 0.75).abs() < 1e-4);
 
-    app.shell.audio_indexing_progress = None;
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub v0");
+    app.handle_media_event(app_core::media::MediaEvent::AudioReady { duration_ms: 5_000 });
+    assert!(app.shell.audio_indexing_ratio.is_none());
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 15");
 }
 
 #[test]

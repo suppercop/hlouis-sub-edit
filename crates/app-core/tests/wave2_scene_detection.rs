@@ -35,21 +35,37 @@ fn scene_detection_default_off_progressive_cache_hit_toggle_and_external_file_wi
 
     // 1. Default OFF: zero cost, nothing runs.
     assert!(!app.shell.settings.video.scene_detection);
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Hidden
+    );
     let cuts = [24u32, 60, 100];
     let dummy =
         DummyVideoProvider::new_with_scene_cuts(64, 64, 130, &cuts, Some("dummy-ep01".to_owned()));
     app.attach_video_provider(Box::new(dummy), None);
     assert!(!app.scene_detect.is_active());
     assert!(!app.scene_detect.is_running());
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Hidden
+    );
     assert_eq!(app.shell.loaded_keyframes, vec![0]);
 
     // 2. Toggle ON via command: progressive arrival finds all cuts and updates playback + audio markers.
     app.execute_command("video/scene_detection/toggle")
         .expect("toggle on");
     assert!(app.shell.settings.video.scene_detection);
+    assert!(matches!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Running(_) | ui_shell::SceneDetectUiStatus::Completed
+    ));
     assert!(
         wait_for_scene_detect(&mut app),
         "scene detect should finish"
+    );
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Completed
     );
     assert!(!app.scene_detect.from_cache());
     for &cut in &cuts {
@@ -72,16 +88,24 @@ fn scene_detection_default_off_progressive_cache_hit_toggle_and_external_file_wi
         "audio markers should include detected keyframes"
     );
 
-    // 3. Toggle OFF: cancels and restores provider keyframes; toggle back ON: instant cache hit.
+    // 3. Toggle OFF after completed: resets to Hidden; toggle back ON: instant cache hit -> Completed.
     app.execute_command("video/scene_detection/toggle")
         .expect("toggle off");
     assert!(!app.shell.settings.video.scene_detection);
     assert!(!app.scene_detect.is_active());
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Hidden
+    );
     assert_eq!(app.shell.loaded_keyframes, vec![0]);
 
     app.execute_command("video/scene_detection/toggle")
         .expect("toggle on again");
     assert!(app.scene_detect.is_completed());
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Completed
+    );
     assert!(
         app.scene_detect.from_cache(),
         "second run must hit on-disk cache"
@@ -364,4 +388,196 @@ fn feature_c_deduplication_continuous_project_links_and_ycbcr() {
         mm_app.shell.dialogs.open,
         Some(ActiveDialog::MismatchPrompt)
     );
+}
+
+#[test]
+fn w15_scene_detect_stopped_mid_run_sets_stopped_pct_and_reset_clears() {
+    struct GatedSource {
+        entered_mid: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl SceneFrameSource for GatedSource {
+        fn frame_count(&self) -> u32 {
+            10
+        }
+        fn width(&self) -> usize {
+            16
+        }
+        fn height(&self) -> usize {
+            16
+        }
+        fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
+            if frame == 4 {
+                self.entered_mid
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !self.release.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                return false;
+            }
+            out_y8.clear();
+            out_y8.resize(16 * 16, 16);
+            true
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut app = EditorApp::new(sample_script());
+    app.scene_detect
+        .set_cache_dir(Some(tmp.path().to_path_buf()));
+
+    let entered_mid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let src = Box::new(GatedSource {
+        entered_mid: Arc::clone(&entered_mid),
+        release: Arc::clone(&release),
+    });
+    assert!(!app.scene_detect.start_with_source(src, None, Some(24.0)));
+    app.shell.settings.video.scene_detection = true;
+    app.sync_scene_detect_ui_status();
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Running(0)
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !entered_mid.load(std::sync::atomic::Ordering::Acquire)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(entered_mid.load(std::sync::atomic::Ordering::Acquire));
+
+    app.poll_scene_detection();
+    let mid_status = app.shell.scene_detect_status;
+    assert!(
+        matches!(mid_status, ui_shell::SceneDetectUiStatus::Running(p) if p > 0 && p < 100),
+        "expected intermediate Running(pct), got {mid_status:?}"
+    );
+
+    // Disable scene detection mid-run -> transitions cleanly to Stopped(pct).
+    release.store(true, std::sync::atomic::Ordering::Release);
+    app.set_scene_detection_enabled(false);
+    assert!(
+        matches!(
+            app.shell.scene_detect_status,
+            ui_shell::SceneDetectUiStatus::Stopped(p) if p > 0 && p < 100
+        ),
+        "disabling mid-run must show Stopped(pct), got {:?}",
+        app.shell.scene_detect_status
+    );
+
+    // Disabling again after cancel (not running) clears to Hidden.
+    app.set_scene_detection_enabled(false);
+    assert_eq!(
+        app.shell.scene_detect_status,
+        ui_shell::SceneDetectUiStatus::Hidden
+    );
+}
+
+#[test]
+fn w15_editor_app_editbox_time_and_frame_edit_updates_audio_markers_and_selection() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use playback::Clock;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ZeroClock;
+    impl Clock for ZeroClock {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    let mut app = EditorApp::new_without_demo_media(sample_script());
+    app.execute_command("audio/open/blank")
+        .expect("open blank audio");
+    app.shell.audio.viewport.width_px = 400.0;
+    app.shell.audio.viewport.ms_per_px = 10.0; // visible = 4,000 ms
+    app.shell.audio.viewport.scroll_to_ms(0.0, true);
+    let orig_zoom = app.shell.audio.viewport.ms_per_px;
+
+    let app_rc = Rc::new(RefCell::new(app));
+    let app_ui = Rc::clone(&app_rc);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            app_ui.borrow_mut().show(ui, &ZeroClock);
+        });
+    h.run();
+
+    // 1. Live Time edit (`0:00:02.00` -> `0:00:52.00`) updates selection, markers, & scrolls viewport.
+    h.get_by_label("End").focus();
+    h.run();
+    let end_id = h.ctx.memory(egui::Memory::focused).expect("focused End id");
+    if let Some(mut te_state) = egui::TextEdit::load_state(&h.ctx, end_id) {
+        te_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(5),
+            )));
+        te_state.store(&h.ctx, end_id);
+    }
+    h.get_by_label("End").type_text("5");
+    h.step();
+    {
+        let a = app_rc.borrow();
+        assert_eq!(a.shell.audio.active_selection.end_ms, 52_000);
+        assert!(
+            a.shell.audio_markers.line_boundaries_ms.contains(&52_000),
+            "audio markers must rebuild on live EditBox time change: {:?}",
+            a.shell.audio_markers.line_boundaries_ms
+        );
+        assert!(
+            a.shell.audio.viewport.visible_range_ms().end_ms >= 52_000,
+            "audio viewport must scroll cleanly into view"
+        );
+        assert!((a.shell.audio.viewport.ms_per_px - orig_zoom).abs() < 1e-6);
+    }
+
+    // 2. Frame mode: typing waits for Enter, then immediately updates selection + audio markers.
+    h.get_by_label("Frame").click();
+    h.run();
+    h.get_by_label("End").focus();
+    h.run();
+    let frame_widget_id = h
+        .ctx
+        .memory(egui::Memory::focused)
+        .expect("focused Frame End id");
+    if let Some(mut te_state) = egui::TextEdit::load_state(&h.ctx, frame_widget_id) {
+        te_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(10),
+            )));
+        te_state.store(&h.ctx, frame_widget_id);
+    }
+    h.get_by_label("End").type_text("120");
+    h.step();
+    assert_eq!(
+        app_rc.borrow().shell.audio.active_selection.end_ms,
+        52_000,
+        "Frame mode typing must NOT commit selection before Enter"
+    );
+
+    h.key_press(egui::Key::Enter);
+    h.step();
+    {
+        let a = app_rc.borrow();
+        let new_end = a.shell.audio.active_selection.end_ms;
+        assert!(
+            new_end > 4_800 && new_end < 6_000,
+            "Frame 120 at fallback ~23.976fps must commit (~5000ms), got {new_end}"
+        );
+        assert!(
+            a.shell.audio_markers.line_boundaries_ms.contains(&new_end),
+            "audio markers must rebuild immediately on Frame Enter"
+        );
+    }
 }

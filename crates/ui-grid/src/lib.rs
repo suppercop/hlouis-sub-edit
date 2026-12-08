@@ -163,7 +163,7 @@ impl std::fmt::Debug for ClippedCellGalley {
 /// generation it was laid out in.
 #[derive(Clone)]
 struct CachedHeaderGalley {
-    label: String,
+    locale: i18n_catalog::Locale,
     font_bits: u32,
     color: Color32,
     generation: u64,
@@ -173,7 +173,7 @@ struct CachedHeaderGalley {
 impl std::fmt::Debug for CachedHeaderGalley {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedHeaderGalley")
-            .field("label", &self.label)
+            .field("locale", &self.locale)
             .finish_non_exhaustive()
     }
 }
@@ -188,6 +188,7 @@ struct CachedGridRowGalleys {
     font_bits: u32,
     generation: u64,
     warm: bool,
+    ready_mask: u16,
     cols: [Option<Arc<Galley>>; 12],
     marker_xs: InlineMarkerXs,
     /// Horizontal offset applied to the Text galley on the leading-only marker fast path.
@@ -204,6 +205,7 @@ impl Default for CachedGridRowGalleys {
             font_bits: 0,
             generation: 0,
             warm: false,
+            ready_mask: 0,
             cols: std::array::from_fn(|_| None),
             marker_xs: InlineMarkerXs::default(),
             text_x_offset: 0.0,
@@ -600,7 +602,8 @@ pub struct SubtitleGridState {
 impl Default for SubtitleGridState {
     fn default() -> Self {
         let mut model = GridModel::new();
-        // Layer, Actor, Effect, L, R, V, CPS on by default; empty/default columns auto-hide.
+        // Layer, Actor, Effect, L, R, V, CPS on by default; Layer/Actor auto-hide when empty/zero,
+        // while Effect, L, R, V remain visible by default and hide only when unchecked.
         model.columns.layer = true;
         model.columns.actor = true;
         model.columns.effect = true;
@@ -636,11 +639,11 @@ impl Default for SubtitleGridState {
                 74.0,  // End
                 38.0,  // Cps
                 78.66, // Style (-5% from 82.8)
-                78.66, // Actor (hidden by default)
-                78.66, // Effect (hidden by default)
-                38.0,  // MarginL (hidden by default)
-                38.0,  // MarginR (hidden by default)
-                38.0,  // MarginV (hidden by default)
+                78.66, // Actor (auto-hidden when empty)
+                78.66, // Effect (shown by default)
+                38.0,  // MarginL (shown by default)
+                38.0,  // MarginR (shown by default)
+                38.0,  // MarginV (shown by default)
                 480.0, // Text (fills remaining)
             ],
             cps_warn_threshold: 17,
@@ -1406,17 +1409,13 @@ impl SubtitleGridState {
     const fn is_non_default_col_populated(mask: u8, col: GridColumn) -> bool {
         match col {
             GridColumn::Layer => mask & (1 << 0) != 0,
-            GridColumn::Effect => mask & (1 << 1) != 0,
-            GridColumn::MarginL => mask & (1 << 2) != 0,
-            GridColumn::MarginR => mask & (1 << 3) != 0,
-            GridColumn::MarginV => mask & (1 << 4) != 0,
             GridColumn::Actor => mask & (1 << 5) != 0,
             _ => true,
         }
     }
 
-    /// Returns `true` when `col` is enabled in column preferences AND not auto-hidden for being
-    /// empty/default across the entire file.
+    /// Returns `true` when `col` is enabled in column preferences AND (for `Layer`/`Actor`)
+    /// not auto-hidden for being empty/default across the entire file.
     #[must_use]
     pub const fn is_column_shown(&self, col: GridColumn) -> bool {
         Self::is_column_visible(&self.model.columns, col)

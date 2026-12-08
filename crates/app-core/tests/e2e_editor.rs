@@ -130,9 +130,9 @@ fn e2e_open_ass_edit_shift_undo_redo_clean_and_save() {
     assert_eq!(
         app.shell.window_title(),
         format!(
-            "sample.ass - {} v{}",
+            "sample.ass - {} {}",
             ui_shell::AppShell::APP_NAME,
-            ui_shell::AppShell::APP_VERSION
+            ui_shell::AppShell::APP_VERSION_LABEL
         )
     );
 

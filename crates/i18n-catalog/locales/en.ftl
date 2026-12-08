@@ -1757,3 +1757,6 @@ status-updated-style = Updated style '{ $name }'
 status-updated-storage-style = Updated storage style '{ $name }'
 err-fold-sync-failed = Fold sync failed: { $error }
 err-svg-empty = SVG contains no drawable shapes.
+scene-detect-running = Scene Detect: { $pct }%
+scene-detect-stopped = Scene Detect: Stopped ({ $pct }%)
+scene-detect-completed = Scene Detect: Done

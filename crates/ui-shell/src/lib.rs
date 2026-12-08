@@ -214,6 +214,10 @@ pub struct AppShell {
     pub video_indexing_progress: Option<String>,
     /// Independent audio indexing progress (e.g. `"Audio 30%"`), cleared when audio indexing finishes.
     pub audio_indexing_progress: Option<String>,
+    /// Normalized video indexing progress in `0.0..=1.0` when active (displayed on video viewport).
+    pub video_indexing_ratio: Option<f32>,
+    /// Normalized audio indexing progress in `0.0..=1.0` when active (displayed on audio viewport).
+    pub audio_indexing_ratio: Option<f32>,
     pub dropped_files: Vec<PathBuf>,
     pub last_autosave_ns: u64,
     pub autosave_interval_ns: u64,
@@ -299,6 +303,36 @@ pub struct AppShell {
     kara_tpl_cache: Option<(u64, bool)>,
     /// Cached FNV-1a signature for Tab 2 live AE/Mocha motion data parsing.
     last_motion_parse_key: Option<(u64, u64)>,
+    /// Live scene-detection indicator displayed right-aligned on the main icon toolbar (`#18`).
+    pub scene_detect_status: SceneDetectUiStatus,
+    cached_toolbar_status_badge: CachedToolbarStatusBadge,
+    cached_bottom_status: CachedBottomStatusGalley,
+}
+
+/// Live UI state of background scene-cut detection rendered right-aligned on the main toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SceneDetectUiStatus {
+    #[default]
+    Hidden,
+    Running(u8),
+    Stopped(u8),
+    Completed,
+}
+
+#[derive(Default)]
+struct CachedToolbarStatusBadge {
+    key: Option<(SceneDetectUiStatus, Locale, u32, u32, egui::Color32, u64)>,
+    epoch: ui_theme::GalleyEpoch,
+    text: String,
+    galley: Option<Arc<egui::Galley>>,
+}
+
+#[derive(Default)]
+struct CachedBottomStatusGalley {
+    key: Option<(u64, u32, u32, egui::Color32, u64)>,
+    epoch: ui_theme::GalleyEpoch,
+    scratch: String,
+    galley: Option<Arc<egui::Galley>>,
 }
 
 /// Discovered Automation 4 Lua macro entry displayed dynamically in the Automation menu.
@@ -444,6 +478,8 @@ impl AppShell {
             indexing_progress: None,
             video_indexing_progress: None,
             audio_indexing_progress: None,
+            video_indexing_ratio: None,
+            audio_indexing_ratio: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
             autosave_interval_ns: 0,
@@ -472,6 +508,9 @@ impl AppShell {
             automation_menu_opened_this_frame: false,
             kara_tpl_cache: None,
             last_motion_parse_key: None,
+            scene_detect_status: SceneDetectUiStatus::Hidden,
+            cached_toolbar_status_badge: CachedToolbarStatusBadge::default(),
+            cached_bottom_status: CachedBottomStatusGalley::default(),
             cached_layout: None,
             cached_active_timing: None,
             active_timing_lookups: 0,
@@ -622,6 +661,65 @@ impl AppShell {
         }
     }
 
+    pub fn scroll_audio_viewport_to_fit_ms(
+        &mut self,
+        start_ms: i64,
+        end_ms: i64,
+        edited_end_only: bool,
+    ) {
+        let vis = self.audio.viewport.visible_range_ms();
+        let (s, e) = if start_ms <= end_ms {
+            (start_ms, end_ms)
+        } else {
+            (end_ms, start_ms)
+        };
+        if s < vis.start_ms || e > vis.end_ms {
+            let vis_span = f64::from(self.audio.viewport.width_px.max(1.0))
+                * self.audio.viewport.ms_per_px.max(0.01);
+            if vis_span > 0.0 {
+                let target = if (e - s) as f64 <= vis_span {
+                    (((s + e) as f64) * 0.5 - vis_span * 0.5).max(0.0)
+                } else if edited_end_only {
+                    ((e as f64) - vis_span * 0.85).max(0.0)
+                } else {
+                    ((s as f64) - (vis_span * 0.15).min(500.0)).max(0.0)
+                };
+                self.audio.viewport.scroll_to_ms(target, true);
+            }
+        }
+    }
+
+    /// Immediately mirrors an `EditBox` non-text timing change onto audio selection, dialogue
+    /// timing controller, video overlay timing, and audio viewport scroll (`#17`).
+    pub(crate) fn sync_after_editbox_timing_change(&mut self) {
+        self.cached_active_timing = None;
+        self.dialogue_timing_sync_key = None;
+        let edited_end_only = self
+            .editbox
+            .last_committed_time_edit
+            .is_some_and(|(_, cs, ce)| !cs && ce);
+        if let Some(active) = self.doc.active_line()
+            && let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+        {
+            let non_text_rev = self.doc.non_text_revision();
+            let start_ms = i64::from(ev.start().as_cs()) * 10;
+            let end_ms = (i64::from(ev.end().as_cs()) * 10).max(start_ms);
+            self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
+            self.video.active_line_start_ms = start_ms;
+            self.video.active_line_end_ms = end_ms;
+            self.dialogue_timing.select_line(active, ev);
+            self.dialogue_timing_sync_key = Some((active, non_text_rev));
+            self.audio.active_selection = timing_controller::TimeRangeMs { start_ms, end_ms };
+            self.audio.start_snapped_keyframe_ms = None;
+            self.audio.end_snapped_keyframe_ms = None;
+            self.scroll_audio_viewport_to_fit_ms(start_ms, end_ms, edited_end_only);
+        }
+    }
+
     /// Returns local minutes since midnight (`local_now_minutes` if set, else UTC fallback).
     #[must_use]
     pub fn effective_now_minutes(&self) -> u16 {
@@ -749,6 +847,120 @@ impl AppShell {
         self.async_startup_fonts = true;
     }
 
+    fn format_scene_detect_label(catalog: &Catalog, status: SceneDetectUiStatus, out: &mut String) {
+        out.clear();
+        let pct = match status {
+            SceneDetectUiStatus::Running(p) | SceneDetectUiStatus::Stopped(p) => p,
+            SceneDetectUiStatus::Completed | SceneDetectUiStatus::Hidden => 100,
+        };
+        let mut pct_buf = [0u8; 3];
+        let pct_str = if pct >= 100 {
+            "100"
+        } else if pct >= 10 {
+            pct_buf[0] = b'0' + (pct / 10);
+            pct_buf[1] = b'0' + (pct % 10);
+            std::str::from_utf8(&pct_buf[..2]).unwrap_or("0")
+        } else {
+            pct_buf[0] = b'0' + pct;
+            std::str::from_utf8(&pct_buf[..1]).unwrap_or("0")
+        };
+        let ok = match status {
+            SceneDetectUiStatus::Running(_) => {
+                catalog.format_into("scene-detect-running", &[("pct", pct_str)], out)
+            }
+            SceneDetectUiStatus::Stopped(_) => {
+                catalog.format_into("scene-detect-stopped", &[("pct", pct_str)], out)
+            }
+            SceneDetectUiStatus::Completed => {
+                if let Some(lbl) = catalog.get("scene-detect-completed") {
+                    out.push_str(lbl);
+                    true
+                } else {
+                    false
+                }
+            }
+            SceneDetectUiStatus::Hidden => true,
+        };
+        if !ok {
+            use std::fmt::Write as _;
+            match status {
+                SceneDetectUiStatus::Running(_) => {
+                    let _ = write!(out, "Scene Detect: {pct_str}%");
+                }
+                SceneDetectUiStatus::Stopped(_) => {
+                    let _ = write!(out, "Scene Detect: Stopped ({pct_str}%)");
+                }
+                SceneDetectUiStatus::Completed => out.push_str("Scene Detect: Done"),
+                SceneDetectUiStatus::Hidden => {}
+            }
+        }
+    }
+
+    fn paint_toolbar_scene_detect_status(
+        &mut self,
+        ui: &Ui,
+        strip_row_rect: Rect,
+        strip_rect: Rect,
+        pal: &Palette,
+        ppp: f32,
+    ) {
+        let status = self.scene_detect_status;
+        if status == SceneDetectUiStatus::Hidden {
+            return;
+        }
+        let avail_left = strip_rect.right() + 8.0;
+        let target_right = self
+            .last_pane_rects
+            .audio
+            .map_or(strip_row_rect.right(), |r| r.right())
+            .min(strip_row_rect.right())
+            - 8.0;
+        if target_right <= avail_left + 12.0 {
+            return;
+        }
+
+        let fg = match status {
+            SceneDetectUiStatus::Hidden => return,
+            SceneDetectUiStatus::Running(_) => rgba(pal.text_secondary),
+            SceneDetectUiStatus::Stopped(_) => rgba(pal.warning),
+            SceneDetectUiStatus::Completed => rgba(pal.grid_cps_ok),
+        };
+        let font_size = (strip_row_rect.height() - 7.0).clamp(9.0, 12.0);
+        let locale = self.catalog.locale();
+        let epoch = self.cached_toolbar_status_badge.epoch.sync(ui.ctx());
+        let key = (
+            status,
+            locale,
+            font_size.to_bits(),
+            ppp.to_bits(),
+            fg,
+            epoch,
+        );
+        if self.cached_toolbar_status_badge.key != Some(key)
+            || self.cached_toolbar_status_badge.galley.is_none()
+        {
+            let mut text = std::mem::take(&mut self.cached_toolbar_status_badge.text);
+            Self::format_scene_detect_label(&self.catalog, status, &mut text);
+            let mut font_id = egui::TextStyle::Small.resolve(ui.style());
+            font_id.size = font_size;
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id, fg));
+            self.cached_toolbar_status_badge.text = text;
+            self.cached_toolbar_status_badge.galley = Some(g);
+            self.cached_toolbar_status_badge.key = Some(key);
+        }
+        if let Some(ref g) = self.cached_toolbar_status_badge.galley {
+            let x = (target_right - g.size().x).max(avail_left);
+            let y = strip_rect.center().y - g.size().y * 0.5;
+            let clip = Rect::from_min_max(
+                Pos2::new(avail_left, strip_row_rect.top()),
+                Pos2::new(target_right, strip_row_rect.bottom()),
+            );
+            ui.painter()
+                .with_clip_rect(clip)
+                .galley(Pos2::new(x, y), Arc::clone(g), fg);
+        }
+    }
+
     /// Synchronizes live audio panel and timing controller options from `self.settings.audio`.
     pub fn sync_audio_from_prefs(&mut self) {
         let aud = &self.settings.audio;
@@ -777,7 +989,9 @@ impl AppShell {
     /// Application display name (single source of truth for window title).
     pub const APP_NAME: &'static str = "HLouisSub";
     /// Application version label (single source of truth for window title).
-    pub const APP_VERSION: &'static str = "0";
+    pub const APP_VERSION_LABEL: &'static str = "Beta 15";
+    /// Legacy alias kept in sync with [`Self::APP_VERSION_LABEL`].
+    pub const APP_VERSION: &'static str = Self::APP_VERSION_LABEL;
 
     /// Returns `true` when the active resolved theme is dark (used to sync native titlebar theme).
     #[must_use]
@@ -796,37 +1010,15 @@ impl AppShell {
         }
         let _ = write!(
             out,
-            "{} - {} v{}",
+            "{} - {} {}",
             self.script_name,
             Self::APP_NAME,
-            Self::APP_VERSION
+            Self::APP_VERSION_LABEL
         );
-        let push_part = |out: &mut String, has_part: &mut bool, part: &Option<String>| {
-            if let Some(p) = part.as_deref()
-                && !p.is_empty()
-            {
-                if *has_part {
-                    out.push_str(" | ");
-                } else {
-                    out.push_str(" [");
-                    *has_part = true;
-                }
-                out.push_str(p);
-            }
-        };
-        let mut has_part = false;
-        push_part(out, &mut has_part, &self.video_indexing_progress);
-        push_part(out, &mut has_part, &self.audio_indexing_progress);
-        if !has_part {
-            push_part(out, &mut has_part, &self.indexing_progress);
-        }
-        if has_part {
-            out.push(']');
-        }
     }
 
-    /// Returns the window title (`"<script name> - HLouisSub v0"`, prefixed with `"*"` when
-    /// modified, and followed by audio/video indexing progress when active).
+    /// Returns the window title (`"<script name> - HLouisSub Beta 15"`, prefixed with `"*"` when
+    /// modified). Indexing progress is rendered in the media viewports rather than the title bar.
     #[must_use]
     pub fn window_title(&self) -> String {
         let mut out = String::with_capacity(64);
@@ -2548,16 +2740,26 @@ impl AppShell {
             self.cached_active_timing = None;
         }
 
-        // 1. Combined top chrome panel: 9 classic top-level menus + 29-icon toolbar strip.
+        // 1. Combined top chrome panel: (2/3)*H menu bar + 1.0*H 29-icon toolbar strip.
         let ppp = ui.ctx().pixels_per_point();
         let mut toolbar_cmd: Option<&'static str> = None;
         let mut pal = Arc::clone(&self.cached_palette);
         let mut pal_rev = self.cached_palette_rev;
-        let top_h = if self.show_main_toolbar { 48.0 } else { 24.0 };
+        let grid_row_h = self.grid.row_height.max(12.0);
+        let menu_h = (grid_row_h * (2.0 / 3.0)).max(12.0);
+        let toolbar_h = grid_row_h;
+        let top_h = if self.show_main_toolbar {
+            menu_h + toolbar_h + 1.0
+        } else {
+            menu_h
+        };
         Panel::top("hlouis_top_chrome")
             .exact_size(top_h)
+            .show_separator_line(false)
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
-                self.show_menu_bar(ui, pal_rev, second_sub.as_deref());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.show_menu_bar(ui, pal_rev, menu_h, second_sub.as_deref());
                 let cur_rev = self.theme.revision();
                 if self.cached_palette_rev != cur_rev {
                     let p = self.theme.palette().clone();
@@ -2568,40 +2770,110 @@ impl AppShell {
                     pal_rev = cur_rev;
                 }
                 if self.show_main_toolbar {
-                    let sep_y = ui.cursor().top();
+                    let (div_rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    let sep_y = ui_theme::snap_px(div_rect.top(), ppp);
                     ui.painter().line_segment(
                         [
-                            Pos2::new(ui.max_rect().left(), sep_y),
-                            Pos2::new(ui.max_rect().right(), sep_y),
+                            Pos2::new(div_rect.left(), sep_y),
+                            Pos2::new(div_rect.right(), sep_y),
                         ],
                         Stroke::new(1.0, rgba(pal.border)),
                     );
-                    ui.add_space(2.0);
-                    toolbar_cmd = self.toolbar_strip.show(ui, &pal, ppp, self.cached_is_light);
+                    let bar_rect = ui.available_rect_before_wrap();
+                    let strip_row_rect =
+                        Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), toolbar_h));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(bar_rect.width(), toolbar_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            let (cmd, strip_rect) = self.toolbar_strip.show(
+                                ui,
+                                &pal,
+                                ppp,
+                                self.cached_is_light,
+                                toolbar_h,
+                            );
+                            toolbar_cmd = cmd;
+                            self.paint_toolbar_scene_detect_status(
+                                ui,
+                                strip_row_rect,
+                                strip_rect,
+                                &pal,
+                                ppp,
+                            );
+                        },
+                    );
                 }
             });
         if let Some(cmd) = toolbar_cmd {
             self.execute_command(cmd);
         }
 
-        // 2. Compact bottom status bar (skip galley layout completely when empty).
+        // 2. Compact 0.5*H bottom status bar (centered vertically & horizontally, 0 steady-frame allocs).
+        let status_h = (grid_row_h * 0.5).max(10.0);
         Panel::bottom("hlouis_statusbar")
-            .exact_size(19.0)
+            .exact_size(status_h)
+            .show_separator_line(false)
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                let top_y = ui_theme::snap_px(bar_rect.top(), ppp);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bar_rect.left(), top_y),
+                        Pos2::new(bar_rect.right(), top_y),
+                    ],
+                    Stroke::new(1.0, rgba(pal.border)),
+                );
                 let has_filter = self.grid.model.line_filter() != ui_grid::LineFilter::All;
                 let has_status = !self.status_message.is_empty();
                 if has_filter || has_status {
-                    ui.horizontal(|ui| {
-                        if let Some(ftxt) = self.filter_status_text() {
-                            ui.small(ftxt);
-                            if has_status {
-                                ui.separator();
-                            }
-                        }
+                    let fg = rgba(pal.text_secondary);
+                    let font_size = (status_h - 1.5).clamp(7.5, 10.5);
+                    let mut scratch = std::mem::take(&mut self.cached_bottom_status.scratch);
+                    scratch.clear();
+                    if let Some(ftxt) = self.filter_status_text() {
+                        scratch.push_str(ftxt);
                         if has_status {
-                            ui.small(&self.status_message);
+                            scratch.push_str("  |  ");
                         }
-                    });
+                    }
+                    if has_status {
+                        scratch.push_str(&self.status_message);
+                    }
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in scratch.as_bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    h ^= (scratch.len() as u64).rotate_left(32);
+                    let epoch = self.cached_bottom_status.epoch.sync(ui.ctx());
+                    let key = (h, font_size.to_bits(), ppp.to_bits(), fg, epoch);
+                    let rebuild = self.cached_bottom_status.key != Some(key)
+                        || self
+                            .cached_bottom_status
+                            .galley
+                            .as_ref()
+                            .is_none_or(|g| g.job.text != scratch);
+                    if rebuild {
+                        let mut font_id = egui::TextStyle::Small.resolve(ui.style());
+                        font_id.size = font_size;
+                        let g = ui.fonts_mut(|f| f.layout_no_wrap(scratch.clone(), font_id, fg));
+                        self.cached_bottom_status.galley = Some(g);
+                        self.cached_bottom_status.key = Some(key);
+                    }
+                    self.cached_bottom_status.scratch = scratch;
+                    if let Some(ref g) = self.cached_bottom_status.galley {
+                        let gx = bar_rect.center().x - g.size().x * 0.5;
+                        let gy = bar_rect.center().y - g.size().y * 0.5;
+                        ui.painter().with_clip_rect(bar_rect).galley(
+                            Pos2::new(gx, gy),
+                            Arc::clone(g),
+                            fg,
+                        );
+                    }
                 }
             });
 
@@ -2872,8 +3144,11 @@ impl AppShell {
                             .active_line()
                             .and_then(|r| self.grid.model.next_visible_row(r));
                     }
+                    self.editbox.bar_row_height = self.grid.row_height;
                     if edit_second {
                         let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
+                        let prev_sec_non_text_rev =
+                            second_sub.as_ref().map(|s| s.doc.non_text_revision());
                         if let Some(ref mut sec) = second_sub
                             && show_edit_box(
                                 &mut child,
@@ -2908,10 +3183,35 @@ impl AppShell {
                                 }
                             }
                             self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                            if prev_sec_non_text_rev != Some(sec.doc.non_text_revision()) {
+                                let edited_end_only = self
+                                    .editbox
+                                    .last_committed_time_edit
+                                    .take()
+                                    .is_some_and(|(_, cs, ce)| !cs && ce);
+                                if let Some(active_sec) = sec.doc.active_line()
+                                    && let Some(ev) = sec
+                                        .doc
+                                        .script()
+                                        .events_section()
+                                        .and_then(|s| s.get_event(active_sec))
+                                {
+                                    let s_ms = i64::from(ev.start().as_cs()) * 10;
+                                    let e_ms = (i64::from(ev.end().as_cs()) * 10).max(s_ms);
+                                    self.audio.second_sub_range_ms = Some((s_ms, e_ms));
+                                    self.scroll_audio_viewport_to_fit_ms(
+                                        s_ms,
+                                        e_ms,
+                                        edited_end_only,
+                                    );
+                                    child.ctx().request_repaint();
+                                }
+                            }
                         }
                         self.editbox.commit_advance_requested = false;
                     } else {
                         let prev_active_main = self.doc.active_line();
+                        let prev_main_non_text_rev = self.doc.non_text_revision();
                         if show_edit_box(
                             &mut child,
                             &mut self.doc,
@@ -3002,6 +3302,10 @@ impl AppShell {
                                         .set_selection(cur_active_main, self.doc.selection());
                                     self.grid.scroll_to_active();
                                 }
+                            }
+                            if self.doc.non_text_revision() != prev_main_non_text_rev {
+                                self.sync_after_editbox_timing_change();
+                                child.ctx().request_repaint();
                             }
                             self.editbox.commit_advance_requested = false;
                         }

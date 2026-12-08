@@ -1768,3 +1768,269 @@ fn actor_effect_suggestion_cache_hits_on_unchanged_non_text_revision() {
     assert_eq!(cache.filtered.as_ptr(), ptr_before);
     assert_eq!(cache.filtered.capacity(), cap_before);
 }
+
+#[test]
+fn w15_row_heights_match_bar_row_height_and_row3_single_line() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Hello W15",
+        ));
+    let state = EditBoxState {
+        bar_row_height: 24.0,
+        ..Default::default()
+    };
+    let shared = Rc::new(RefCell::new((DocumentController::new(script), state)));
+    let pal = theme::palette(theme::ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+
+    let start_rect = harness.get_by_label("Start").rect();
+    let bold_rect = harness.get_by_label("Bold").rect();
+    let show_orig_rect = harness.get_by_label("Show Original").rect();
+    // Row 3 stays strictly on one horizontal line centered with Bold and Show Original.
+    assert!(
+        (bold_rect.center().y - show_orig_rect.center().y).abs() < 2.0,
+        "Row 3 controls must stay on a single line (bold={bold_rect:?}, show_orig={show_orig_rect:?})"
+    );
+    // Row 2 -> Row 3 pitch matches 1.0 * bar_row_height (+ 2.0 spacing).
+    assert!(
+        bold_rect.top() > start_rect.top()
+            && (bold_rect.center().y - start_rect.center().y - 26.0).abs() < 4.0,
+        "Row 2..3 pitch should track 24px bar_row_height (start={start_rect:?}, bold={bold_rect:?})"
+    );
+}
+
+#[test]
+fn w15_layer_and_margins_live_commit_and_clear_to_zero_without_snap() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let mut ev = AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Numeric fields",
+    );
+    ev.set_layer(5);
+    ev.set_margin_l(12);
+    script.ensure_events_section_mut().push_event(ev);
+    let shared = Rc::new(RefCell::new((
+        DocumentController::new(script),
+        EditBoxState::default(),
+    )));
+    let pal = theme::palette(theme::ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    harness.run();
+    assert_eq!(shared.borrow().1.margin_l_buf, "12");
+    assert_eq!(shared.borrow().1.layer_buf, "5");
+
+    // Focus Left margin and delete both digits (`12` -> ``) via keyboard.
+    harness.get_by_label("Left margin").focus();
+    harness.run();
+    for _ in 0..2 {
+        harness.key_press(egui::Key::End);
+        harness.key_press(egui::Key::Backspace);
+        harness.run();
+    }
+    {
+        let g = shared.borrow();
+        let ev0 =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0");
+        assert_eq!(ev0.margin_l(), 0, "empty field must commit 0 live");
+        assert_eq!(
+            g.1.margin_l_buf, "",
+            "focused empty box must remain empty without snapping to '0' under caret"
+        );
+    }
+
+    // Typing `25` while focused live-commits 25 cleanly.
+    harness.get_by_label("Left margin").type_text("25");
+    harness.run();
+    {
+        let g = shared.borrow();
+        let ev0 =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0");
+        assert_eq!(ev0.margin_l(), 25);
+        assert_eq!(g.1.margin_l_buf, "25");
+    }
+
+    // Clear Layer completely then press Enter -> commits 0 live and normalizes display to "0".
+    harness.get_by_label("Layer").focus();
+    harness.run();
+    harness.key_press(egui::Key::End);
+    harness.key_press(egui::Key::Backspace);
+    harness.run();
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .layer(),
+        0
+    );
+    assert_eq!(shared.borrow().1.layer_buf, "");
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(shared.borrow().1.layer_buf, "0");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w15_time_mode_live_commits_while_frame_mode_waits_for_enter_or_blur() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn focus_and_set_caret(ctx: &egui::Context, range: egui::text::CCursorRange) {
+        let id = ctx.memory(egui::Memory::focused).expect("focused field id");
+        if let Some(mut te_state) = egui::TextEdit::load_state(ctx, id) {
+            te_state.cursor.set_char_range(Some(range));
+            te_state.store(ctx, id);
+        }
+    }
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(400),
+            "Timing live vs frame",
+        ));
+    let shared = Rc::new(RefCell::new((
+        DocumentController::new(script),
+        EditBoxState::default(),
+    )));
+    let pal = theme::palette(theme::ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    harness.run();
+
+    // 1. Time mode: typing in Start (`0:00:01.00` -> `0:00:02.00`) commits IMMEDIATELY before blur/Enter.
+    harness.get_by_label("Start").focus();
+    harness.run();
+    focus_and_set_caret(
+        &harness.ctx,
+        egui::text::CCursorRange::one(egui::text::CCursor::new(6)),
+    );
+    harness.get_by_label("Start").type_text("2");
+    harness.run();
+    {
+        let g = shared.borrow();
+        let ev0 =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0");
+        assert_eq!(
+            ev0.start(),
+            AssTime::from_cs(200),
+            "Time mode must live-commit"
+        );
+        assert_eq!(
+            g.1.dur_buf, "0:00:02.00",
+            "Duration updates live with Start"
+        );
+        assert_eq!(g.1.last_committed_time_edit, Some((0, true, false)));
+    }
+
+    // Undo collapses the live Time-mode amend cleanly back to 1.00s.
+    shared.borrow_mut().0.undo().expect("undo live start edit");
+    harness.run();
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .start(),
+        AssTime::from_cs(100)
+    );
+
+    // 2. Frame mode: typing digits waits for Enter or blur before mutating doc.
+    harness.get_by_label("Frame").click();
+    harness.run();
+    harness.get_by_label("Start").focus();
+    harness.run();
+    focus_and_set_caret(
+        &harness.ctx,
+        egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(10)),
+    );
+    harness.get_by_label("Start").type_text("48");
+    harness.run();
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .start(),
+        AssTime::from_cs(100),
+        "Frame mode typing must NOT commit before Enter/blur"
+    );
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let ev0_after = shared
+        .borrow()
+        .0
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0")
+        .start();
+    assert!(
+        ev0_after >= AssTime::from_cs(195),
+        "Frame mode must commit on Enter (got {ev0_after:?})"
+    );
+}
