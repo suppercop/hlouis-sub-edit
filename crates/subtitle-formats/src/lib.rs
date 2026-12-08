@@ -563,6 +563,15 @@ pub fn open_subtitle_bytes(
     if bytes.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
+    if format == SubtitleFormat::EbuStl {
+        let (script, warnings) = ebu_stl::open_ebu_stl(bytes)?;
+        return Ok(OpenResult {
+            script,
+            format,
+            detected_encoding: "ISO-6937".to_owned(),
+            warnings,
+        });
+    }
 
     let (text, detected_encoding, has_bom, enc_warning) =
         decode_with_options(bytes, opts.encoding.as_deref())?;
@@ -848,7 +857,16 @@ fn write_subtitle_bytes_inner(
     allow_lossy: bool,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
     if format == SubtitleFormat::EbuStl {
-        return ebu_stl::write_ebu_stl(script, &ebu_stl::EbuStlOptions::default());
+        let stl_fps = if opts.microdvd_fps.is_finite() && opts.microdvd_fps >= 27.5 {
+            30.0
+        } else {
+            25.0
+        };
+        let stl_opts = ebu_stl::EbuStlOptions {
+            fps: stl_fps,
+            ..ebu_stl::EbuStlOptions::default()
+        };
+        return ebu_stl::write_ebu_stl_inner(script, &stl_opts, allow_lossy);
     }
 
     let target = resolve_write_encoding(&opts.encoding)?;

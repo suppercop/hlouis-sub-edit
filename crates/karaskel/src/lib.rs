@@ -394,6 +394,7 @@ pub struct KaraskelOutput {
     pub templates: Vec<TemplateLine>,
     metric_cache: Vec<StyleMetricCache>,
     furi_style_for: Vec<Option<usize>>,
+    scratch_text: String,
 }
 
 impl Default for ScriptMeta {
@@ -419,6 +420,42 @@ impl KaraskelOutput {
             c.clear();
         }
         self.furi_style_for.clear();
+    }
+
+    /// Preprocesses raw ASS dialogue `text` (syllables, highlights, furigana, and un-trimmed
+    /// stripped text) into `self` without computing font metrics or screen coordinates.
+    ///
+    /// Clears `self` and stores a single [`PreprocessedLine`] at `self.lines[0]`, reusing all
+    /// internal arena buffers across calls.
+    pub fn parse_line_text(&mut self, text: &str, generate_furigana: bool, has_furi_style: bool) {
+        self.clear();
+        let contiguous = parse_syllables_into(text, generate_furigana, has_furi_style, self);
+        let syl_end = self.syllables.len();
+        let mut tmp = std::mem::take(&mut self.scratch_text);
+        let line_text_range = assemble_line_text_range(0, syl_end, contiguous, &mut tmp, self);
+        self.scratch_text = tmp;
+        self.lines.push(PreprocessedLine {
+            line_index: 0,
+            start_ms: 0,
+            end_ms: 0,
+            duration_ms: 0,
+            style_range: CompactRange::EMPTY,
+            text_range: line_text_range,
+            width: 0.0,
+            height: 0.0,
+            descent: 0.0,
+            ext_lead: 0.0,
+            left: 0.0,
+            center: 0.0,
+            right: 0.0,
+            top: 0.0,
+            middle: 0.0,
+            bottom: 0.0,
+            x: 0.0,
+            y: 0.0,
+            alignment: 2,
+            syllables_range: CompactRange::from_usize(0, syl_end),
+        });
     }
 
     /// Returns the stripped text of `line`.
@@ -519,10 +556,132 @@ impl KaraskelOutput {
     }
 }
 
+/// Resolves `PlayResX` / `PlayResY` matching libass / Aegisub `karaskel.lua` ("`TextSub`" special
+/// case):
+/// - Both present -> `(x, y)`
+/// - Only `x` present -> `(1280.0, 1024.0)` when `x == 1280`, else `4:3` (`floor(x * 3 / 4)`)
+/// - Only `y` present -> `(1280.0, 1024.0)` when `y == 1024`, else `4:3` (`floor(y * 4 / 3)`)
+/// - Neither present -> `(384.0, 288.0)`
+#[inline]
+#[must_use]
+pub fn resolve_play_res(parsed_x: Option<f64>, parsed_y: Option<f64>) -> (f64, f64) {
+    let px = parsed_x.filter(|x| x.is_finite() && *x > 0.0);
+    let py = parsed_y.filter(|y| y.is_finite() && *y > 0.0);
+    match (px, py) {
+        (Some(x), Some(y)) => (x, y),
+        (Some(x), None) => {
+            if (x - 1280.0).abs() < 1e-6 {
+                (x, 1024.0)
+            } else {
+                (x, (x * 3.0 / 4.0).floor().max(1.0))
+            }
+        }
+        (None, Some(y)) => {
+            if (y - 1024.0).abs() < 1e-6 {
+                (1280.0, y)
+            } else {
+                ((y * 4.0 / 3.0).floor().max(1.0), y)
+            }
+        }
+        (None, None) => (384.0, 288.0),
+    }
+}
+
+/// Computed screen positioning fields for an ASS line (`karaskel.preproc_line_pos`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinePosLayout {
+    pub alignment: u8,
+    pub halign: &'static str,
+    pub valign: &'static str,
+    pub left: f64,
+    pub center: f64,
+    pub right: f64,
+    pub top: f64,
+    pub middle: f64,
+    pub bottom: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Computes `karaskel.preproc_line_pos` coordinates for a line of `(width, height)`.
+#[inline]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub const fn compute_line_pos(
+    res_x: f64,
+    res_y: f64,
+    alignment: i32,
+    margin_left: f64,
+    margin_right: f64,
+    margin_top: f64,
+    margin_bottom: f64,
+    width: f64,
+    height: f64,
+) -> LinePosLayout {
+    let an = if alignment < 1 {
+        1u8
+    } else if alignment > 9 {
+        9u8
+    } else {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        {
+            alignment as u8
+        }
+    };
+    let (halign, left, center, right, x) = match an {
+        1 | 4 | 7 => (
+            "left",
+            margin_left,
+            margin_left + width * 0.5,
+            margin_left + width,
+            margin_left,
+        ),
+        3 | 6 | 9 => {
+            let r = res_x - margin_right;
+            ("right", r - width, r - width * 0.5, r, r)
+        }
+        _ => {
+            let c = f64::midpoint(margin_left, res_x - margin_right);
+            ("center", c - width * 0.5, c, c + width * 0.5, c)
+        }
+    };
+    let (valign, top, middle, bottom, y) = match an {
+        7..=9 => (
+            "top",
+            margin_top,
+            margin_top + height * 0.5,
+            margin_top + height,
+            margin_top,
+        ),
+        4..=6 => {
+            let m = res_y * 0.5;
+            ("middle", m - height * 0.5, m, m + height * 0.5, m)
+        }
+        _ => {
+            let b = res_y - margin_bottom;
+            ("bottom", b - height, b - height * 0.5, b, b)
+        }
+    };
+    LinePosLayout {
+        alignment: an,
+        halign,
+        valign,
+        left,
+        center,
+        right,
+        top,
+        middle,
+        bottom,
+        x,
+        y,
+    }
+}
+
 /// Extracts [`ScriptMeta`] (`karaskel.collect_head`).
 ///
-/// Derives missing `PlayResX` or `PlayResY` using 4:3 aspect when only one is specified,
-/// matching Aegisub 3.5.1 `karaskel.lua`.
+/// Derives missing `PlayResX` or `PlayResY` via [`resolve_play_res`] (including the libass /
+/// Aegisub `1280 <-> 1024` special case and 4:3 aspect derivation), matching Aegisub 3.5.1
+/// `karaskel.lua`.
 #[must_use]
 pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> ScriptMeta {
     let mut parsed_x: Option<f64> = None;
@@ -545,12 +704,7 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
             parsed_y = Some(y);
         }
     }
-    let (res_x, res_y) = match (parsed_x, parsed_y) {
-        (Some(x), Some(y)) => (x, y),
-        (Some(x), None) => (x, (x * 3.0 / 4.0).floor().max(1.0)),
-        (None, Some(y)) => ((y * 4.0 / 3.0).floor().max(1.0), y),
-        (None, None) => (384.0, 288.0),
-    };
+    let (res_x, res_y) = resolve_play_res(parsed_x, parsed_y);
     let script_aspect = res_x / res_y.max(1.0);
     let video_x_correct_factor = video_aspect_override
         .filter(|va| va.is_finite() && *va > 0.0)
@@ -771,6 +925,40 @@ pub fn preprocess_script_into(
     }
 }
 
+#[inline]
+fn assemble_line_text_range(
+    syl_start: usize,
+    syl_end: usize,
+    contiguous: bool,
+    tmp_text: &mut String,
+    out: &mut KaraskelOutput,
+) -> CompactRange {
+    if syl_start == syl_end {
+        return CompactRange::EMPTY;
+    }
+    let text_loop_start = if out.syllables[syl_start].text_range.len() == 0 {
+        syl_start + 1
+    } else {
+        syl_start
+    };
+    if text_loop_start >= syl_end {
+        CompactRange::EMPTY
+    } else if contiguous {
+        let first_start = out.syllables[text_loop_start].text_range.start;
+        let last_end = out.syllables[syl_end - 1].text_range.end;
+        CompactRange {
+            start: first_start,
+            end: last_end,
+        }
+    } else {
+        tmp_text.clear();
+        for syl in &out.syllables[text_loop_start..syl_end] {
+            tmp_text.push_str(&out.text_arena[syl.text_range.to_range()]);
+        }
+        out.push_str(tmp_text)
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn preprocess_line_into(
     line_index: usize,
@@ -803,31 +991,7 @@ fn preprocess_line_into(
 
     // Assemble stripped line text into `out.text_arena`.
     // Fast path: if syllable texts are already contiguous in `text_arena`, slice directly.
-    let line_text_range = if syl_start == syl_end {
-        CompactRange::EMPTY
-    } else {
-        let text_loop_start = if out.syllables[syl_start].text_range.len() == 0 {
-            syl_start + 1
-        } else {
-            syl_start
-        };
-        if text_loop_start >= syl_end {
-            CompactRange::EMPTY
-        } else if contiguous {
-            let first_start = out.syllables[text_loop_start].text_range.start;
-            let last_end = out.syllables[syl_end - 1].text_range.end;
-            CompactRange {
-                start: first_start,
-                end: last_end,
-            }
-        } else {
-            tmp_text.clear();
-            for syl in &out.syllables[text_loop_start..syl_end] {
-                tmp_text.push_str(&out.text_arena[syl.text_range.to_range()]);
-            }
-            out.push_str(tmp_text)
-        }
-    };
+    let line_text_range = assemble_line_text_range(syl_start, syl_end, contiguous, tmp_text, out);
 
     let lm = extents.extents(style, &out.text_arena[line_text_range.to_range()]);
     let margin_left = f64::from(if event.margin_l() > 0 {
@@ -845,40 +1009,20 @@ fn preprocess_line_into(
     } else {
         style.margin_v()
     });
-    let an = style.alignment().clamp(1, 9);
-
-    let (left, center, right, x) = match an {
-        1 | 4 | 7 => (
-            margin_left,
-            margin_left + lm.width * 0.5,
-            margin_left + lm.width,
-            margin_left,
-        ),
-        3 | 6 | 9 => {
-            let r = out.meta.res_x - margin_right;
-            (r - lm.width, r - lm.width * 0.5, r, r)
-        }
-        _ => {
-            let c = f64::midpoint(margin_left, out.meta.res_x - margin_right);
-            (c - lm.width * 0.5, c, c + lm.width * 0.5, c)
-        }
-    };
-    let (top, middle, bottom, y) = match an {
-        7..=9 => (
-            margin_vert,
-            margin_vert + lm.height * 0.5,
-            margin_vert + lm.height,
-            margin_vert,
-        ),
-        4..=6 => {
-            let m = out.meta.res_y * 0.5;
-            (m - lm.height * 0.5, m, m + lm.height * 0.5, m)
-        }
-        _ => {
-            let b = out.meta.res_y - margin_vert;
-            (b - lm.height, b - lm.height * 0.5, b, b)
-        }
-    };
+    let pos = compute_line_pos(
+        out.meta.res_x,
+        out.meta.res_y,
+        style.alignment(),
+        margin_left,
+        margin_right,
+        margin_vert,
+        margin_vert,
+        lm.width,
+        lm.height,
+    );
+    let (left, center, right, x) = (pos.left, pos.center, pos.right, pos.x);
+    let (top, middle, bottom, y) = (pos.top, pos.middle, pos.bottom, pos.y);
+    let an = i32::from(pos.alignment);
 
     // Lay out syllable & furigana X coordinates relative to `line.left` (matching Aegisub 3.5.1
     // `karaskel.lua`, where `line.left + syl.center` yields the screen X coordinate).
@@ -1996,7 +2140,7 @@ Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,plain\\Nline\\hhere
         let script = ass_core::parse_ass(raw).value;
         let out = preprocess_script(&script, &MonoExtents, true);
         assert_eq!(out.meta.res_x, 1280.0);
-        assert_eq!(out.meta.res_y, 960.0);
+        assert_eq!(out.meta.res_y, 1024.0);
 
         let syls0 = out.line_syllables(&out.lines[0]);
         assert_eq!(syls0.len(), 3);
@@ -2260,5 +2404,36 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Hel{\\k50}lo
         assert_eq!(out.lines.len(), 1);
         assert_eq!(out.line_text(&out.lines[0]), "Hello");
         assert_eq!(out.line_syllables(&out.lines[0]).len(), 3);
+    }
+
+    #[test]
+    fn collect_head_playres_1280_implies_1024() {
+        assert_eq!(resolve_play_res(Some(1280.0), None), (1280.0, 1024.0));
+        assert_eq!(resolve_play_res(Some(800.0), None), (800.0, 600.0));
+        assert_eq!(resolve_play_res(None, None), (384.0, 288.0));
+
+        let raw = "[Script Info]\nPlayResX: 1280\n";
+        let script = ass_core::parse_ass(raw).value;
+        let meta = collect_head(&script, None);
+        assert_eq!(meta.res_x, 1280.0);
+        assert_eq!(meta.res_y, 1024.0);
+
+        let empty_script = ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
+        let empty_meta = collect_head(&empty_script, None);
+        assert_eq!(empty_meta.res_x, 384.0);
+        assert_eq!(empty_meta.res_y, 288.0);
+    }
+
+    #[test]
+    fn collect_head_playres_1024_implies_1280() {
+        assert_eq!(resolve_play_res(None, Some(1024.0)), (1280.0, 1024.0));
+        assert_eq!(resolve_play_res(None, Some(480.0)), (640.0, 480.0));
+        assert_eq!(resolve_play_res(Some(1280.0), Some(720.0)), (1280.0, 720.0));
+
+        let raw = "[Script Info]\nPlayResY: 1024\n";
+        let script = ass_core::parse_ass(raw).value;
+        let meta = collect_head(&script, None);
+        assert_eq!(meta.res_x, 1280.0);
+        assert_eq!(meta.res_y, 1024.0);
     }
 }

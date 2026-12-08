@@ -50,7 +50,13 @@ fn frame_to_ass_end_time(frame: u64, fps: f64) -> AssTime {
 
 #[inline]
 fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
-    let frame = ((time.as_ms() as f64) * fps / 1000.0).round();
+    if time == AssTime::ZERO || !fps.is_finite() || fps <= 0.0 {
+        return 0;
+    }
+    // Exact inverse of `frame_to_ass_start_time` (matching Aegisub's `FrameAtTime(start, START)`):
+    // smallest frame `f` whose exact PTS `>= time`, with `1e-9` epsilon so exact integer
+    // frame-boundary multiples (e.g. `40ms * 25fps / 1000 == 1.0`) stay on frame `1`.
+    let frame = ((time.as_ms() as f64) * fps / 1000.0 - 1e-9).ceil();
     if frame <= 0.0 || !frame.is_finite() {
         return 0;
     }
@@ -549,5 +555,61 @@ mod tests {
             ))]);
         let zero_out = write_microdvd(&zero_script, 25.0).expect("write zero");
         assert!(zero_out.contains("{10}{10}Instant\n"), "{zero_out}");
+    }
+
+    #[test]
+    fn microdvd_roundtrip_all_ntsc_and_integer_framerates_1_to_5000() {
+        use std::fmt::Write as _;
+
+        let framerates = [23.976_f64, 24.0, 25.0, 29.97, 30.0, 59.94];
+        for fps in framerates {
+            let mut input = String::with_capacity(5000 * 24);
+            for n in 1_u64..=5000 {
+                let end_f = n + 3;
+                let _ = writeln!(input, "{{{n}}}{{{end_f}}}L{n}");
+            }
+            let (opened_script, _) = open_microdvd(&input, Some(fps)).expect("open microdvd");
+            let exported = write_microdvd(&opened_script, fps).expect("write microdvd");
+            let mut count = 0_u64;
+            for (idx, line) in exported.lines().enumerate() {
+                if idx == 0 && line.starts_with("{1}{1}") {
+                    // Header frame line when emitted
+                    continue;
+                }
+                count += 1;
+                let expected_start = count;
+                let expected_end = count + 3;
+                let (sf, ef, txt) = parse_microdvd_line(line)
+                    .unwrap_or_else(|| panic!("invalid exported line at fps={fps}: {line:?}"));
+                assert_eq!(
+                    (sf, ef, txt),
+                    (
+                        expected_start,
+                        expected_end,
+                        format!("L{expected_start}").as_str()
+                    ),
+                    "roundtrip mismatch at fps={fps} frame={expected_start}"
+                );
+            }
+            assert_eq!(count, 5000, "fps={fps}");
+
+            // Also verify direct inverse math on single-frame subtitles 1..=5000
+            for n in 1_u64..=5000 {
+                let st = frame_to_ass_start_time(n, fps);
+                let et = frame_to_ass_end_time(n, fps);
+                assert_eq!(
+                    ass_time_to_frame(st, fps),
+                    n,
+                    "start inverse failed at fps={fps} frame={n} ms={}",
+                    st.as_ms()
+                );
+                assert_eq!(
+                    ass_end_time_to_frame(et, fps),
+                    n,
+                    "end inverse failed at fps={fps} frame={n} ms={}",
+                    et.as_ms()
+                );
+            }
+        }
     }
 }

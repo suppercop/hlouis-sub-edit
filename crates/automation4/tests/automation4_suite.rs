@@ -1850,3 +1850,183 @@ fn w14_6b_ui_31_background_macro_runner_cancel() {
     spin_runner.join();
     assert!(cancelled, "expected BackgroundMacroEvent::Cancelled");
 }
+
+fn build_karaskel_parity_lua(expected: &karaskel::KaraskelOutput) -> String {
+    let line0 = &expected.lines[0];
+    let syls0 = expected.line_syllables(line0);
+    assert_eq!(syls0.len(), 3);
+    let line1 = &expected.lines[1];
+
+    format!(
+        r#"
+script_name = "Karaskel Parity"
+local function approx(a, b, msg)
+    assert(math.abs(a - b) < 1e-4, string.format("%s: got %.6f expected %.6f", msg, a, b))
+end
+local function run(subs, sel)
+    local meta, styles = karaskel.collect_head(subs, false)
+    approx(meta.res_x, {res_x:.6}, "meta.res_x")
+    approx(meta.res_y, {res_y:.6}, "meta.res_y")
+
+    local l0 = subs[sel[1]]
+    karaskel.preproc_line(subs, meta, styles, l0)
+    assert(l0.text_stripped == {line0_ts:?}, "line0 text_stripped: " .. tostring(l0.text_stripped))
+    assert(l0.text_spacestripped == {line0_tss:?}, "line0 text_spacestripped")
+    assert(l0.kara ~= nil, "kara missing")
+    assert(l0.kara.n == 2, "kara.n: " .. tostring(l0.kara.n))
+    assert(l0.kara[0] ~= nil and l0.kara[0].i == 0, "kara[0].i")
+    assert(l0.kara[0].duration == 0 and l0.kara[0].text == "", "kara[0] empty pre")
+    assert(l0.kara[1].i == 1, "kara[1].i")
+    assert(l0.kara[1].duration == 100 and l0.kara[1].kdur == 10, "kara[1] dur")
+    assert(l0.kara[1].text_stripped == {s1_ts:?}, "kara[1].text_stripped: " .. tostring(l0.kara[1].text_stripped))
+    assert(l0.kara[1].text_spacestripped == {s1_tss:?}, "kara[1].text_spacestripped")
+    assert(l0.kara[1].postspace == {s1_post:?}, "kara[1].postspace: " .. tostring(l0.kara[1].postspace))
+    assert(l0.kara[2].prespace == {s2_pre:?}, "kara[2].prespace: " .. tostring(l0.kara[2].prespace))
+    assert(l0.kara[2].text_stripped == {s2_ts:?}, "kara[2].text_stripped")
+    assert(l0.kara[1].width > 0 and l0.kara[2].width > 0, "syl.width > 0")
+    approx(l0.kara[1].width, {s1_w:.6}, "s1.width")
+    approx(l0.kara[1].left, {s1_l:.6}, "s1.left")
+    approx(l0.kara[1].center, {s1_c:.6}, "s1.center")
+    approx(l0.kara[1].right, {s1_r:.6}, "s1.right")
+    approx(l0.kara[2].width, {s2_w:.6}, "s2.width")
+    approx(l0.kara[2].left, {s2_l:.6}, "s2.left")
+    approx(l0.kara[2].center, {s2_c:.6}, "s2.center")
+    approx(l0.kara[2].right, {s2_r:.6}, "s2.right")
+    approx(l0.left, {l0_l:.6}, "l0.left")
+    approx(l0.middle, {l0_m:.6}, "l0.middle")
+    approx(l0.x, {l0_x:.6}, "l0.x")
+    approx(l0.y, {l0_y:.6}, "l0.y")
+
+    local l1 = subs[sel[2]]
+    karaskel.preproc_line(subs, meta, styles, l1)
+    assert(l1.text_stripped == {line1_ts:?}, "line1 un-trimmed text_stripped")
+    assert(l1.text_spacestripped == {line1_tss:?}, "line1 text_spacestripped")
+
+    l0.text = "PARITY_OK"
+    subs[sel[1]] = l0
+end
+aegisub.register_macro("Karaskel/Parity", "", run)
+"#,
+        res_x = expected.meta.res_x,
+        res_y = expected.meta.res_y,
+        line0_ts = expected.line_text(line0),
+        line0_tss = expected.line_text(line0).trim(),
+        s1_ts = expected.syllable_text(&syls0[1]),
+        s1_tss = expected.syllable_text_spacestripped(&syls0[1]),
+        s1_post = expected.syllable_postspace(&syls0[1]),
+        s2_pre = expected.syllable_prespace(&syls0[2]),
+        s2_ts = expected.syllable_text(&syls0[2]),
+        s1_w = syls0[1].width,
+        s1_l = syls0[1].left,
+        s1_c = syls0[1].center,
+        s1_r = syls0[1].right,
+        s2_w = syls0[2].width,
+        s2_l = syls0[2].left,
+        s2_c = syls0[2].center,
+        s2_r = syls0[2].right,
+        l0_l = line0.left,
+        l0_m = line0.middle,
+        l0_x = line0.x,
+        l0_y = line0.y,
+        line1_ts = expected.line_text(line1),
+        line1_tss = expected.line_text(line1).trim(),
+    )
+}
+
+#[test]
+fn automation4_karaskel_matches_templater_model() {
+    let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,20,30,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\k10}a {\\k20}b
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\k10} a {\\k20}b 
+";
+    let script = ass_core::parse_ass(raw).value;
+    let extents = karaskel::FontTextExtents::new();
+    let expected = karaskel::preprocess_script(&script, &extents, false);
+    assert_eq!(expected.lines.len(), 2);
+    let lua_src = build_karaskel_parity_lua(&expected);
+
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source("karaskel_parity.lua", &lua_src)
+        .expect("load parity script");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0, 1],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start parity")
+        .step_initial()
+        .expect("run parity");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(out.script.events().next().expect("ev0").text(), "PARITY_OK");
+}
+
+#[test]
+fn automation4_karaskel_default_playres_384x288() {
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "playres_check.lua",
+        r#"
+script_name = "PlayRes Check"
+local function run(subs, sel)
+    local meta, _ = karaskel.collect_head(subs, false)
+    local l = subs[sel[1]]
+    l.text = tostring(math.floor(meta.res_x)) .. "x" .. tostring(math.floor(meta.res_y))
+    subs[sel[1]] = l
+end
+aegisub.register_macro("PlayRes/Check", "", run)
+"#,
+    )
+    .expect("load playres script");
+    let macro_id = host.macros()[0].macro_id.clone();
+
+    let cases = [
+        (
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,test\n",
+            "384x288",
+        ),
+        (
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,test\n",
+            "1280x1024",
+        ),
+        (
+            "[Script Info]\nScriptType: v4.00+\nPlayResY: 1024\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,test\n",
+            "1280x1024",
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let script = ass_core::parse_ass(raw).value;
+        let (_, step) = host
+            .start_macro(
+                &macro_id,
+                &script,
+                &[0],
+                Some(0),
+                MacroRunContext::default(),
+            )
+            .expect("start playres")
+            .step_initial()
+            .expect("run playres");
+        let MacroStep::Finished(out) = step else {
+            panic!("expected Finished, got {step:?}");
+        };
+        assert_eq!(out.script.events().next().expect("ev0").text(), expected);
+    }
+}

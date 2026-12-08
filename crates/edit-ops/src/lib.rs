@@ -1348,6 +1348,103 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
     }
 
     #[test]
+    fn cps_counts_graphemes_like_aegisub() {
+        let opts = CpsOptions::default();
+
+        // NFC vs NFD equivalence + identical CPS
+        let precomposed_vi = event_metrics(
+            &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Việt"),
+            opts,
+        );
+        let decomposed_vi = event_metrics(
+            &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Vie\u{0323}\u{0302}t"),
+            opts,
+        );
+        assert_eq!(precomposed_vi.char_count, 4);
+        assert_eq!(decomposed_vi.char_count, 4);
+        assert!((precomposed_vi.cps - decomposed_vi.cps).abs() < f64::EPSILON);
+
+        // Thai combining marks (vowel + tone mark = 1 grapheme; 7 graphemes vs 10 code points)
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "ก\u{0E35}\u{0E48}"),
+                opts
+            )
+            .char_count,
+            1
+        );
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "ภาษาไทย"),
+                opts
+            )
+            .char_count,
+            7
+        );
+
+        // Hindi / Devanagari combining marks & conjuncts
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "ह\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}"
+                ),
+                opts
+            )
+            .char_count,
+            2
+        );
+
+        // ZWJ family/compound emoji + skin-tone modifier + regional indicator flag
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "👩\u{200D}💻 👨\u{200D}👩\u{200D}👧 👍🏽 🇻🇳"
+                ),
+                opts
+            )
+            .char_count,
+            4
+        );
+
+        // Mixed `{tags}` + NFD Vietnamese + `\N` + ignore_whitespace / ignore_punctuation
+        let mixed = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "{\\an8}Vie\u{0323}\u{0302}t, nam!\\Ne\u{0301}…",
+        );
+        let no_punct = CpsOptions {
+            ignore_whitespace: true,
+            ignore_punctuation: true,
+            ..opts
+        };
+        let keep_ws = CpsOptions {
+            ignore_whitespace: false,
+            ignore_punctuation: false,
+            ..opts
+        };
+        assert_eq!(event_metrics(&mixed, no_punct).char_count, 8);
+        assert_eq!(event_metrics(&mixed, keep_ws).char_count, 12);
+
+        // Hangul Jamo decomposed syllable ("한") + tag/escape boundaries
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "{\\b1}\u{1112}\u{1161}\u{11AB}{\\b0}\\Ne\u{0301}"
+                ),
+                opts
+            )
+            .char_count,
+            2
+        );
+    }
+
+    #[test]
     fn partial_selection_sort_and_undo_with_history() {
         let mut script = sample_script();
         let mut history = ass_core::UndoHistory::default();

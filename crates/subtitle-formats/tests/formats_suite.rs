@@ -2,7 +2,7 @@ use ass_core::{AssEvent, AssStyle, AssTime, EventKind, LineEnding, ScriptFile};
 use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, ebu_stl, encore, microdvd,
     open_subtitle_bytes, open_subtitle_text, ssa, transtation, txt, write_subtitle_bytes,
-    write_subtitle_text,
+    write_subtitle_bytes_lossy, write_subtitle_text,
 };
 
 fn build_sample_script() -> ScriptFile {
@@ -1043,4 +1043,139 @@ fn g16_srt_merges_font_attrs_and_respects_b400_weight() {
         opened_srt.script.events().next().expect("ev").text(),
         "<c>tag</c> <v Name>hi</v> <ruby>A<rt>b</rt></ruby>"
     );
+}
+
+#[test]
+fn ebu_stl_accented_text_never_emits_control_codes() {
+    let mut script = ScriptFile::new_default();
+    let sample = "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 — ©";
+    let ev_sec = script.ensure_events_section_mut();
+    ev_sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(340),
+        sample,
+    ));
+    // Also test NFD decomposed accents and >112 byte chunk splitting with diacritic near boundary
+    let nfd_prefix = "e".repeat(111);
+    let nfd_line = format!("{nfd_prefix}Cafe\u{0301} cre\u{0300}me N\u{0303}andu\u{0301}");
+    ev_sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(400),
+        AssTime::from_cs(600),
+        &nfd_line,
+    ));
+
+    let stl = ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default())
+        .expect("ISO-6937 write");
+    assert_eq!(&stl[0..3], b"850");
+    assert_eq!(&stl[3..11], b"STL25.01");
+    assert_eq!(&stl[12..14], b"00");
+
+    // First TTI block must contain zero 0x80..=0x9F control bytes before padding, except 0x8A (\N).
+    let tti0 = &stl[1024 + 16..1024 + 128];
+    let used0 = tti0.iter().position(|&b| b == 0x8F).unwrap_or(tti0.len());
+    let payload0 = &tti0[..used0];
+    assert_eq!(
+        payload0.split(|&b| b == 0x8A).count() - 1,
+        1,
+        "expected single 0x8A newline"
+    );
+    assert!(
+        !payload0
+            .iter()
+            .any(|&b| (0x80..=0x9F).contains(&b) && b != 0x8A),
+        "unexpected C1 control byte in ISO-6937 payload: {payload0:02X?}"
+    );
+    assert!(payload0.contains(&b'$'), "expected '$' = 0x24");
+    assert!(payload0.contains(&0xA4), "expected '¤' = 0xA4");
+
+    // Round-trip decode via both `open_ebu_stl` and `open_subtitle_bytes`
+    let (decoded_script, _) = ebu_stl::open_ebu_stl(&stl).expect("open_ebu_stl");
+    let decoded_evs: Vec<_> = decoded_script.events().collect();
+    assert_eq!(decoded_evs.len(), 2);
+    assert_eq!(decoded_evs[0].start(), AssTime::from_cs(100));
+    assert_eq!(decoded_evs[0].end(), AssTime::from_cs(340));
+    // Writer maps '—' (U+2014) to ISO-6937 horizontal bar '―' (0xD0)
+    assert_eq!(
+        decoded_evs[0].text(),
+        "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 ― ©"
+    );
+    assert_eq!(
+        decoded_evs[1].text(),
+        format!("{nfd_prefix}Café crème Ñandú"),
+        "NFD input and 112-byte chunk split must round-trip cleanly"
+    );
+
+    let via_bytes =
+        open_subtitle_bytes(&stl, "stl", &OpenOptions::default()).expect("open_subtitle_bytes");
+    assert_eq!(via_bytes.detected_encoding, "ISO-6937");
+    assert_eq!(
+        via_bytes.script.events().next().expect("ev0").text(),
+        "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 ― ©"
+    );
+}
+
+#[test]
+fn ebu_stl_unmappable_returns_error_unless_lossy() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Tiếng Việt 日本語",
+        ));
+
+    let err = ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default())
+        .expect_err("strict STL export must reject unmappable chars");
+    assert!(
+        matches!(
+            err,
+            SubtitleFormatError::UnmappableCharacters { ref encoding } if encoding == "ISO-6937"
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let err2 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &WriteOptions::default())
+        .expect_err("write_subtitle_bytes must propagate UnmappableCharacters");
+    assert!(matches!(
+        err2,
+        SubtitleFormatError::UnmappableCharacters { .. }
+    ));
+
+    let lossy =
+        write_subtitle_bytes_lossy(&script, SubtitleFormat::EbuStl, &WriteOptions::default())
+            .expect("lossy STL write succeeds");
+    let (opened, _) = ebu_stl::open_ebu_stl(&lossy).expect("decode lossy STL");
+    assert_eq!(opened.events().next().expect("ev").text(), "Ti?ng Vi?t ???");
+}
+
+#[test]
+fn ebu_stl_export_respects_30fps() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(150),
+            AssTime::from_cs(350),
+            "30fps line",
+        ));
+
+    let opts_30 = WriteOptions {
+        microdvd_fps: 29.97,
+        ..WriteOptions::default()
+    };
+    let stl_30 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &opts_30)
+        .expect("write 30fps EBU STL");
+    assert_eq!(&stl_30[3..11], b"STL30.01");
+    // 1.50s @ 30fps = [0, 0, 1, 15], 3.50s @ 30fps = [0, 0, 3, 15]
+    assert_eq!(&stl_30[1024 + 5..1024 + 9], &[0, 0, 1, 15]);
+    assert_eq!(&stl_30[1024 + 9..1024 + 13], &[0, 0, 3, 15]);
+
+    let opts_24 = WriteOptions {
+        microdvd_fps: 24.0,
+        ..WriteOptions::default()
+    };
+    let stl_25 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &opts_24)
+        .expect("write 24->25fps EBU STL");
+    assert_eq!(&stl_25[3..11], b"STL25.01");
 }
