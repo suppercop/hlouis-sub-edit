@@ -5432,10 +5432,13 @@ fn w17_01_h08_04_video_zoom_hidpi_1_to_1_fit_pan_and_step_floor() {
     );
 
     // `video/zoom/fit` resets stale pan to ZERO.
-    shell.video.display.pan = Vec2::new(42.0, -18.0);
+    shell.video.display.pan = ui_video::visual_tools::Vec2::new(42.0, -18.0);
     shell.execute_command("video/zoom/fit");
     assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fit);
-    assert_eq!(shell.video.display.pan, Vec2::ZERO);
+    assert_eq!(
+        shell.video.display.pan,
+        ui_video::visual_tools::Vec2::default()
+    );
 
     // Stepping out from Fit computes relative to live Fit zoom instead of stale 100% zoom_tenths.
     shell.video.zoom_tenths = 1000;
@@ -6095,7 +6098,10 @@ fn w17_h07_h08_03_h05_16_h09_09_eye_comfort_video_modal_errors_and_tone_marks() 
         });
     });
     h.run();
-    assert_eq!(shell_rc.borrow().video.display.pan, Vec2::ZERO);
+    assert_eq!(
+        shell_rc.borrow().video.display.pan,
+        ui_video::visual_tools::Vec2::default()
+    );
 
     h.get_by_label("Apply").click();
     h.run();

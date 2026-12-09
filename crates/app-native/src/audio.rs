@@ -5871,8 +5871,8 @@ mod tests {
                 codec: "aac".to_owned(),
                 channels: 2,
                 sample_rate: 48_000,
-                language: Some("jpn".to_owned()),
-                title: None,
+                language: "jpn".to_owned(),
+                title: String::new(),
                 is_default: false,
             },
             media::AudioTrackDesc {
@@ -5880,8 +5880,8 @@ mod tests {
                 codec: "flac".to_owned(),
                 channels: 2,
                 sample_rate: 48_000,
-                language: Some("eng".to_owned()),
-                title: None,
+                language: "eng".to_owned(),
+                title: String::new(),
                 is_default: true,
             },
         ];
@@ -5992,14 +5992,14 @@ mod tests {
             start_frame: 0,
             end_frame: 2_048,
             revision: 1,
-            quality: SpectrumQuality::Fast,
+            quality: SpectrumQuality::Regular,
         });
         let chunk = rx.recv_timeout(Duration::from_secs(2)).expect("chunk");
         // Pure LFE (0 weight under ITU-R BS.775) produces near-silent spectrum columns.
         let mut rgba_out = Vec::new();
         let pal = theme::palette(theme::ThemeSpec::Dark);
         let lut = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
-        let cols = chunk.cache.cols().min(4);
+        let cols = chunk.cache.total_columns().min(4);
         rgba_out.resize(cols * 8 * 4, 0);
         chunk
             .cache
