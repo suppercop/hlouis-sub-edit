@@ -29,7 +29,7 @@ pub mod visual_tools_bridge;
 use ass_core::serializer::write_event_line_into;
 use ass_core::{
     AssEvent, AssTime, EditCommand, EventEntry, EventKind, KeyValueEntry, KeyValueSection,
-    LineEnding, RawSection, ScriptFile, Section, parse_ass, serialize_ass, serialize_ass_into,
+    LineEnding, RawSection, ScriptFile, Section, parse_ass, serialize_ass,
 };
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
@@ -39,7 +39,9 @@ use ass_tools::{
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
-    AutosaveConfig, AutosaveWorker, RecoveryCandidate, discover_recoveries, write_atomic,
+    AutosaveConfig, AutosaveWorker, RecoveryCandidate, cleanup_untitled_autosaves_for_pid,
+    discover_recoveries, is_autosave_filename, is_second_sub_autosave_filename,
+    untitled_instance_stem, write_atomic,
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
@@ -78,6 +80,9 @@ const AUTOSAVE_SLICE_ENTRIES: usize = 4_000;
 pub(crate) struct AutosaveSliceState {
     active: bool,
     commit_id: u64,
+    doc_instance_id: u64,
+    non_text_revision: u64,
+    events_entry_len: usize,
     stem: String,
     started_ns: u64,
     events_sec_idx: usize,
@@ -210,7 +215,7 @@ pub struct EditorApp {
     pub spellcheck: spellcheck::AsyncSpellChecker,
     /// Off-UI-thread voice activity detection cache for smart timing (cached per audio file).
     pub vad_cache: timing_controller::AsyncVadCache,
-    last_audio_inactive_line: Option<usize>,
+    last_audio_inactive_key: Option<(usize, u8, bool, usize, i64, i64)>,
     spell_sync: spell_sync::SpellSync,
     ui_state_persist: ui_state_sync::UiStatePersistence,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
@@ -249,7 +254,16 @@ pub struct EditorApp {
     pub(crate) sign_tracker: sign_tracker_host::SignTrackerHostState,
     pub(crate) wake_ctx: Option<egui::Context>,
     global_hotkeys: GlobalHotkeysState,
+    global_hotkeys_hook: Option<fn(bool) -> Result<(), String>>,
     color_eyedropper_owner: ColorEyedropperOwner,
+    clipboard_image_writer: Option<fn(u32, u32, &[u8]) -> Result<(), String>>,
+    known_folder_resolver: Option<fn(&str) -> Option<PathBuf>>,
+    previous_session_unclean: Option<bool>,
+    startup_update_check_started: bool,
+    last_iface_panes: Option<(bool, bool)>,
+    last_prefs_log_max_entries: Option<usize>,
+    pub(crate) second_sub_untitled_seq: u64,
+    untitled_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -279,6 +293,7 @@ impl Clock for FallbackClock {
 impl EditorApp {
     /// Creates a new editor session initialized with `script` and built-in dummy video + synthetic
     /// WAV audio providers.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
         let mut shell = AppShell::new(script);
@@ -300,6 +315,13 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
+        let iface_panes = (
+            shell.settings.interface.show_video,
+            shell.settings.interface.show_audio,
+        );
+        let prefs_log_max =
+            usize::try_from(shell.settings.advanced.log_max_entries.max(0)).unwrap_or(4096);
+        shell.dialogs.models.sync_from_settings(&shell.settings);
         let mut app = Self {
             shell,
             current_path: None,
@@ -330,7 +352,7 @@ impl EditorApp {
             fonts,
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
             vad_cache: timing_controller::AsyncVadCache::new(),
-            last_audio_inactive_line: None,
+            last_audio_inactive_key: None,
             spell_sync: spell_sync::SpellSync::default(),
             ui_state_persist: ui_state_sync::UiStatePersistence::default(),
             factory: None,
@@ -358,7 +380,16 @@ impl EditorApp {
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
             global_hotkeys: GlobalHotkeysState::Disabled,
+            global_hotkeys_hook: None,
             color_eyedropper_owner: ColorEyedropperOwner::None,
+            clipboard_image_writer: None,
+            known_folder_resolver: None,
+            previous_session_unclean: None,
+            startup_update_check_started: false,
+            last_iface_panes: Some(iface_panes),
+            last_prefs_log_max_entries: Some(prefs_log_max),
+            second_sub_untitled_seq: 0,
+            untitled_seq: 0,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -379,6 +410,13 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
+        let iface_panes = (
+            shell.settings.interface.show_video,
+            shell.settings.interface.show_audio,
+        );
+        let prefs_log_max =
+            usize::try_from(shell.settings.advanced.log_max_entries.max(0)).unwrap_or(4096);
+        shell.dialogs.models.sync_from_settings(&shell.settings);
         let mut app = Self {
             shell,
             current_path: None,
@@ -409,7 +447,7 @@ impl EditorApp {
             fonts,
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
             vad_cache: timing_controller::AsyncVadCache::new(),
-            last_audio_inactive_line: None,
+            last_audio_inactive_key: None,
             spell_sync: spell_sync::SpellSync::default(),
             ui_state_persist: ui_state_sync::UiStatePersistence::default(),
             factory: None,
@@ -437,7 +475,16 @@ impl EditorApp {
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
             wake_ctx: None,
             global_hotkeys: GlobalHotkeysState::Disabled,
+            global_hotkeys_hook: None,
             color_eyedropper_owner: ColorEyedropperOwner::None,
+            clipboard_image_writer: None,
+            known_folder_resolver: None,
+            previous_session_unclean: None,
+            startup_update_check_started: false,
+            last_iface_panes: Some(iface_panes),
+            last_prefs_log_max_entries: Some(prefs_log_max),
+            second_sub_untitled_seq: 0,
+            untitled_seq: 0,
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -484,6 +531,95 @@ impl EditorApp {
         self.clipboard_reader = Some(reader);
     }
 
+    /// Registers an optional platform RGBA clipboard image writer (`H04-01`, Win32 `CF_DIBV5`).
+    pub fn set_clipboard_image_writer(
+        &mut self,
+        writer: fn(u32, u32, &[u8]) -> Result<(), String>,
+    ) {
+        self.clipboard_image_writer = Some(writer);
+    }
+
+    /// Registers an optional platform Known Folder resolver (e.g. `"Desktop"`, `"Pictures"`).
+    pub fn set_known_folder_resolver(&mut self, resolver: fn(&str) -> Option<PathBuf>) {
+        self.known_folder_resolver = Some(resolver);
+    }
+
+    /// Registers a platform hook invoked when `"app/toggle/global_hotkeys"` changes (`H05-09`).
+    pub fn set_global_hotkeys_hook(&mut self, hook: fn(bool) -> Result<(), String>) {
+        self.global_hotkeys_hook = Some(hook);
+    }
+
+    /// Returns whether global hotkeys are currently enabled (`H05-09`).
+    #[inline]
+    #[must_use]
+    pub const fn is_global_hotkeys_enabled(&self) -> bool {
+        matches!(self.global_hotkeys, GlobalHotkeysState::Enabled)
+    }
+
+    pub(crate) fn fmt_msg(&self, key: &str, args: &[(&str, &str)], fallback: &str) -> String {
+        let mut out = String::new();
+        if self.shell.catalog.format_into(key, args, &mut out) {
+            out
+        } else {
+            fallback.to_owned()
+        }
+    }
+
+    pub(crate) fn notify_cat(&mut self, key: &str, fallback: &str) {
+        let msg = self.shell.catalog.get(key).unwrap_or(fallback).to_owned();
+        self.notify_status(msg);
+    }
+
+    pub(crate) fn push_log_line(&mut self, line: String) {
+        let cap = usize::try_from(self.shell.settings.advanced.log_max_entries.max(0)).unwrap_or(0);
+        self.shell.dialogs.log_lines.push(line);
+        if cap > 0 && self.shell.dialogs.log_lines.len() > cap {
+            let excess = self.shell.dialogs.log_lines.len() - cap;
+            self.shell.dialogs.log_lines.drain(..excess);
+        }
+    }
+
+    /// Flushes active autosave slicing, drains/joins the background `AutosaveWorker`, and processes
+    /// all completion results BEFORE the session sentinel is marked clean on exit (`H02-03`).
+    pub fn shutdown_autosave_worker(&mut self) {
+        while self.autosave_slice.active {
+            let t = self.autosave_slice.started_ns;
+            if let Err(err) = self.advance_autosave_slice(t) {
+                self.push_log_line(format!("ERROR flush autosave slice on exit: {err}"));
+                self.autosave_slice.cancel();
+                break;
+            }
+        }
+        if let Some(worker) = self.autosave_worker.take() {
+            let results = worker.shutdown_and_flush();
+            for res in results {
+                if let Err(err) = self.handle_autosave_result(res) {
+                    self.push_log_line(format!("ERROR autosave worker flush on exit: {err}"));
+                }
+            }
+        }
+        self.autosave_worker_dir = None;
+        self.autosave_in_flight = 0;
+        self.autosave_stale_cancellations = 0;
+        self.autosave_enqueued_commit = None;
+        self.autosave_queue.clear();
+        if let Some(ref mut sec) = self.second_sub {
+            sec.autosave_enqueued_commit = None;
+        }
+    }
+
+    /// Triggers an automatic startup update check once when `general.check_for_updates` is enabled (`H01-06`).
+    pub fn maybe_start_startup_update_check(&mut self, ctx: &egui::Context) {
+        if self.startup_update_check_started {
+            return;
+        }
+        self.startup_update_check_started = true;
+        if self.shell.settings.general.check_for_updates && !cfg!(test) {
+            self.shell.dialogs.update_checker.dialog.opt_in = true;
+            tools_host::start_background_update_check(self, Some(ctx.clone()));
+        }
+    }
+
     /// Refreshes `self.clipboard` from `shell.pending_paste_text` or `self.clipboard_reader` if
     /// non-empty, preserving the existing internal clipboard otherwise (`Opus #28`).
     pub(crate) fn refresh_clipboard_from_host(&mut self) {
@@ -502,6 +638,7 @@ impl EditorApp {
 
     /// Resets the editor to a fresh blank ASS script.
     pub fn new_script(&mut self) {
+        self.rollback_active_editbox_dialogs();
         let mut script = Self::default_untitled_script();
         let def_w = self.shell.settings.video.default_res_x;
         let def_h = self.shell.settings.video.default_res_y;
@@ -524,10 +661,41 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.pending_post_open = None;
         self.current_path = None;
+        self.untitled_seq = self.untitled_seq.saturating_add(1);
         self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
         self.acquire_session_lock_inner(false);
         self.sync_ui_from_doc();
+    }
+
+    pub(crate) fn rollback_active_editbox_dialogs(&mut self) {
+        if let Some(ref mut sec) = self.second_sub
+            && sec.edit_target == second_sub::EditTarget::Second
+        {
+            let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
+            let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
+            let _ = self
+                .shell
+                .editbox
+                .rollback_color_dialog_on(&mut self.shell.doc);
+            let _ = self
+                .shell
+                .editbox
+                .rollback_font_dialog_on(&mut self.shell.doc);
+        } else {
+            let _ = self
+                .shell
+                .editbox
+                .rollback_color_dialog_on(&mut self.shell.doc);
+            let _ = self
+                .shell
+                .editbox
+                .rollback_font_dialog_on(&mut self.shell.doc);
+            if let Some(ref mut sec) = self.second_sub {
+                let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
+                let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
+            }
+        }
     }
 
     /// Runs per-subtitle-file restore hooks once a subtitle file has actually been loaded into
@@ -541,8 +709,10 @@ impl EditorApp {
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.check_remembered_video_for_subtitle(path);
         second_sub_bridge::restore_per_file_prefs(self, path);
-        let sec_cands = second_sub_bridge::discover_second_sub_recoveries(self);
-        self.append_unique_recovery_candidates(sec_cands);
+        match second_sub_bridge::discover_second_sub_recoveries(self) {
+            Ok(sec_cands) => self.append_unique_recovery_candidates(sec_cands),
+            Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
+        }
         self.shell.restore_line_filter_for_path(path);
         if let Some(ref mut sec) = self.second_sub {
             sec.set_active_line_filter(self.shell.grid.model.line_filter());
@@ -730,23 +900,32 @@ impl EditorApp {
                 self.shell.catalog.get(key).unwrap_or(key).to_owned(),
             ));
         }
-        if self.shell.settings.autosave.backup_enabled
-            && dest.try_exists()?
-            && let Err(err) =
-                autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
-        {
-            self.notify_error(format!("Autobackup failed: {err}"));
-        }
-        self.cancel_pending_autosaves();
         self.shell
             .doc
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let enc = self.shell.doc.encoding().to_owned();
-        let garbage_patch = self.save_garbage_patch();
+        let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
         let has_bom = self.shell.doc.has_bom();
-        let had_unmappable =
-            self.write_encoded_script_to_dest(dest, &enc, has_bom, garbage_patch)?;
+        let payload = self.encode_save_payload(dest, &enc, has_bom, garbage_patch)?;
+        if self.shell.settings.autosave.backup_enabled
+            && dest.try_exists()?
+            && let Err(err) =
+                autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
+        {
+            let err_s = err.to_string();
+            let msg = self.fmt_msg(
+                "err-autobackup-failed",
+                &[("error", &err_s)],
+                &format!("Autobackup failed: {err_s}"),
+            );
+            self.notify_error(msg);
+        }
+        self.cancel_pending_autosaves();
+        self.shell
+            .doc
+            .save_encoded_bytes_with_durability(dest, &payload, &enc, has_bom, false)
+            .map_err(|e| AppError::Document(e.to_string()))?;
         let path_changed = self
             .current_path
             .as_deref()
@@ -758,24 +937,16 @@ impl EditorApp {
         if path_changed || self.session_lock.is_none() {
             self.acquire_session_lock_inner(false);
         }
-        if had_unmappable {
-            let msg = format!(
-                "Warning: some characters were unmappable in {enc} and replaced when saving '{}'",
-                dest.display()
-            );
-            self.shell.status_message.clone_from(&msg);
-            self.notify_status(msg);
-        }
         Ok(())
     }
 
-    fn write_encoded_script_to_dest(
+    fn encode_save_payload(
         &mut self,
         dest: &Path,
         enc: &str,
         has_bom: bool,
         garbage_patch: project::GarbageSectionPatch,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Vec<u8>, AppError> {
         let script = self.shell.doc.script();
         let script_has_bom = script.has_bom;
         let is_utf8 = enc.is_empty()
@@ -788,41 +959,46 @@ impl EditorApp {
                 }
                 None => ass_core::serialize_ass_bytes(script),
             });
-            let mut adjusted: Option<Vec<u8>> = None;
-            let payload: &[u8] = if has_bom == script_has_bom {
-                &bytes
-            } else if has_bom {
+            if has_bom == script_has_bom {
+                return Ok(bytes);
+            }
+            if has_bom {
                 let mut v = Vec::with_capacity(3 + bytes.len());
                 v.extend_from_slice(b"\xEF\xBB\xBF");
                 v.extend_from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
-                adjusted.insert(v).as_slice()
-            } else {
-                bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)
-            };
-            self.shell
-                .doc
-                .save_encoded_bytes_with_durability(dest, payload, enc, has_bom, false)
-                .map_err(|e| AppError::Document(e.to_string()))?;
-            Ok(false)
-        } else {
-            let text = Self::with_patched_sections(script, garbage_patch, |secs| match secs {
-                Some((slice, line_endings_valid)) => {
-                    ass_core::serialize_ass_with_sections(script, slice, line_endings_valid)
-                }
-                None => serialize_ass(script),
-            });
-            let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-            let (encoded, had_unmappable) =
-                ui_dialogs_extra::encode_ass_for_save(text_no_bom, enc, has_bom);
-            self.shell
-                .doc
-                .save_encoded_bytes_with_durability(dest, &encoded, enc, has_bom, false)
-                .map_err(|e| AppError::Document(e.to_string()))?;
-            Ok(had_unmappable)
+                return Ok(v);
+            }
+            return Ok(bytes
+                .strip_prefix(b"\xEF\xBB\xBF")
+                .unwrap_or(&bytes)
+                .to_vec());
+        }
+        let text = Self::with_patched_sections(script, garbage_patch, |secs| match secs {
+            Some((slice, line_endings_valid)) => {
+                ass_core::serialize_ass_with_sections(script, slice, line_endings_valid)
+            }
+            None => serialize_ass(script),
+        });
+        let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        match subtitle_formats::encode_text_strict(text_no_bom, enc, has_bom) {
+            Ok(encoded) => Ok(encoded),
+            Err(err) => {
+                let dest_s = dest.display().to_string();
+                let msg = self.fmt_msg(
+                    "warn-save-unmappable-chars",
+                    &[("encoding", enc), ("path", &dest_s)],
+                    &format!(
+                        "Cannot save cleanly in {enc}: some characters cannot be represented when saving '{dest_s}'. Save aborted to protect data; choose UTF-8 or change the encoding."
+                    ),
+                );
+                self.shell.status_message.clone_from(&msg);
+                self.notice = Some(msg.clone());
+                Err(AppError::Document(format!("{msg}: {err}")))
+            }
         }
     }
 
-    fn save_garbage_patch(&self) -> project::GarbageSectionPatch {
+    fn save_garbage_patch_for_dest(&self, dest: Option<&Path>) -> project::GarbageSectionPatch {
         if !self.shell.settings.general.save_ui_state_in_script {
             return project::GarbageSectionPatch::Unchanged;
         }
@@ -836,6 +1012,14 @@ impl EditorApp {
             if self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed {
                 links.video_zoom_percent = Some(f64::from(self.shell.video.zoom_tenths) / 1000.0);
             }
+        }
+        if let Some(new_dir) = dest.and_then(Path::parent).and_then(|p| p.to_str()) {
+            let old_dir = self
+                .current_path
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(|p| p.to_str());
+            project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
         }
         project::patch_project_garbage(self.shell.doc.script(), &links)
     }
@@ -1039,9 +1223,22 @@ impl EditorApp {
         &mut self,
         res: Result<PathBuf, autosave::AutosaveError>,
     ) -> Result<Option<PathBuf>, AppError> {
+        if self.autosave_stale_cancellations > 0 {
+            self.autosave_stale_cancellations -= 1;
+            return match res {
+                Ok(_) | Err(autosave::AutosaveError::Cancelled) => Ok(None),
+                Err(e) => {
+                    let err_s = e.to_string();
+                    Err(AppError::Autosave(self.fmt_msg(
+                        "err-autosave-failed",
+                        &[("error", &err_s)],
+                        &err_s,
+                    )))
+                }
+            };
+        }
         match res {
             Ok(path) => {
-                self.autosave_stale_cancellations = 0;
                 self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
                 let queued = self.autosave_queue.pop_front();
                 let (is_second, enqueued_cid) = match queued {
@@ -1049,7 +1246,7 @@ impl EditorApp {
                     None => (
                         path.file_name()
                             .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.contains(".second.")),
+                            .is_some_and(is_second_sub_autosave_filename),
                         None,
                     ),
                 };
@@ -1068,10 +1265,6 @@ impl EditorApp {
                 Ok(Some(path))
             }
             Err(autosave::AutosaveError::Cancelled) => {
-                if self.autosave_stale_cancellations > 0 {
-                    self.autosave_stale_cancellations -= 1;
-                    return Ok(None);
-                }
                 self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
                 if let Some((is_second, cid)) = self.autosave_queue.pop_front() {
                     if is_second {
@@ -1087,13 +1280,24 @@ impl EditorApp {
                 Ok(None)
             }
             Err(e) => {
-                if self.autosave_stale_cancellations > 0 {
-                    self.autosave_stale_cancellations -= 1;
-                } else {
-                    self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
-                    let _ = self.autosave_queue.pop_front();
+                self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
+                if let Some((is_second, cid)) = self.autosave_queue.pop_front() {
+                    if is_second {
+                        if let Some(ref mut sec) = self.second_sub
+                            && sec.autosave_enqueued_commit == Some(cid)
+                        {
+                            sec.autosave_enqueued_commit = None;
+                        }
+                    } else if self.autosave_enqueued_commit == Some(cid) {
+                        self.autosave_enqueued_commit = None;
+                    }
                 }
-                Err(AppError::Autosave(e.to_string()))
+                let err_s = e.to_string();
+                Err(AppError::Autosave(self.fmt_msg(
+                    "err-autosave-failed",
+                    &[("error", &err_s)],
+                    &err_s,
+                )))
             }
         }
     }
@@ -1149,6 +1353,9 @@ impl EditorApp {
     fn current_autosave_stem(&self) -> String {
         if let Some(ref lock) = self.session_lock {
             return lock.autosave_stem().to_owned();
+        }
+        if self.current_path.is_none() {
+            return untitled_instance_stem(false, self.untitled_seq);
         }
         let fallback = Path::new(&self.shell.script_name)
             .file_stem()
@@ -1219,6 +1426,8 @@ impl EditorApp {
             init_autosave_slice_preamble(
                 &mut self.autosave_slice,
                 script,
+                self.shell.doc.instance_id(),
+                self.shell.doc.non_text_revision(),
                 ev_sec_idx,
                 stem,
                 commit,
@@ -1231,13 +1440,43 @@ impl EditorApp {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn advance_autosave_slice(&mut self, now_ns: u64) -> Result<(), AppError> {
         let commit = self.shell.doc.commit_id();
-        if self.autosave_slice.active && self.autosave_slice.commit_id != commit {
-            self.autosave_slice.cancel();
-            return Ok(());
-        }
-        if !self.autosave_slice.active && !self.start_or_enqueue_small_autosave(commit, now_ns)? {
+        let doc_inst = self.shell.doc.instance_id();
+        let non_text_rev = self.shell.doc.non_text_revision();
+        if self.autosave_slice.active {
+            let cur_events_len = self
+                .shell
+                .doc
+                .script()
+                .sections
+                .get(self.autosave_slice.events_sec_idx)
+                .and_then(|s| match s {
+                    Section::Events(ev) => Some(ev.entries().len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if self.autosave_slice.doc_instance_id != doc_inst
+                || self.autosave_slice.non_text_revision != non_text_rev
+                || self.autosave_slice.events_entry_len != cur_events_len
+            {
+                self.autosave_slice.cancel();
+                return Ok(());
+            }
+            // Keep slicing during continuous `amend_text` typing (`H02-10`) so >4k-line scripts
+            // never starve autosave; only abort if a non-amend commit invalidated prior lines.
+            if self.autosave_slice.commit_id != commit {
+                if let Some((amend_idx, _)) = self.shell.doc.amended_text_line() {
+                    if amend_idx >= self.autosave_slice.event_ordinal {
+                        self.autosave_slice.commit_id = commit;
+                    }
+                } else {
+                    self.autosave_slice.cancel();
+                    return Ok(());
+                }
+            }
+        } else if !self.start_or_enqueue_small_autosave(commit, now_ns)? {
             return Ok(());
         }
 
@@ -1302,12 +1541,13 @@ impl EditorApp {
 
         let bytes = std::mem::take(&mut slice.buf).into_bytes();
         let stem = std::mem::take(&mut slice.stem);
+        let slice_commit = slice.commit_id;
         let started_ns = slice.started_ns;
         slice.active = false;
         slice.next_entry_idx = 0;
         slice.event_ordinal = 0;
         slice.line_idx = 0;
-        self.enqueue_autosave_bytes(stem, bytes, commit, now_ns.max(started_ns))
+        self.enqueue_autosave_bytes(stem, bytes, slice_commit, now_ns.max(started_ns))
     }
 
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
@@ -1385,30 +1625,38 @@ impl EditorApp {
     }
 
     /// Checks whether the previous session left a stale crash sentinel and marks this session live.
+    ///
+    /// Captures the pre-start unclean flag (`H02-01`) via [`recovery::SessionSentinel::begin_session`]
+    /// so `check_crash_recovery` still detects named/crash-dump snapshots after the live sentinel
+    /// is written.
     pub fn begin_session_sentinel(&mut self) -> bool {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
-        let unclean = sentinel.was_unclean_shutdown();
-        if let Err(err) = sentinel.mark_session_started() {
-            self.notify_error(format!("Session sentinel startup failed: {err}"));
+        match sentinel.begin_session() {
+            Ok(unclean) => {
+                self.previous_session_unclean = Some(unclean);
+                unclean
+            }
+            Err(err) => {
+                self.notify_error(format!("Session sentinel startup failed: {err}"));
+                let unclean = sentinel.was_unclean_shutdown();
+                self.previous_session_unclean = Some(unclean);
+                unclean
+            }
         }
-        unclean
     }
 
     /// Marks clean shutdown on the session sentinel and removes clean untitled autosave
-    /// markers so next startup never shows false-positive crash recovery (`W16 #17`).
+    /// markers belonging ONLY to this process (`H02-03`) so sibling windows stay protected and
+    /// next startup never shows false-positive crash recovery.
     pub fn mark_clean_shutdown(&mut self) {
+        if let Err(err) =
+            cleanup_untitled_autosaves_for_pid(&self.autosave_cfg.autosave_dir, std::process::id())
+        {
+            self.push_log_line(format!("ERROR untitled marker cleanup: {err}"));
+        }
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         if let Err(err) = sentinel.mark_clean_shutdown() {
-            self.shell
-                .dialogs
-                .log_lines
-                .push(format!("ERROR session sentinel shutdown: {err}"));
-        }
-        if let Err(err) = recovery::purge_clean_untitled_markers(&self.autosave_cfg.autosave_dir) {
-            self.shell
-                .dialogs
-                .log_lines
-                .push(format!("ERROR untitled marker cleanup: {err}"));
+            self.push_log_line(format!("ERROR session sentinel shutdown: {err}"));
         }
     }
 
@@ -1445,47 +1693,60 @@ impl EditorApp {
         }
     }
 
-    /// Scans `autosave_dir` for crash-recovery snapshots and opens the Crash Recovery dialog if
+    /// Scans `autosave_dir` for crash-recovery snapshots (both `.AUTOSAVE.` and
+    /// `*-CRASH-RECOVERY.ass` panic dumps, `H02-01`) and opens the Crash Recovery dialog if
     /// any are found.
     pub fn check_crash_recovery(&mut self) -> usize {
         let stem = Path::new(&self.shell.script_name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&self.shell.script_name);
-        let Ok(report) = discover_recoveries(
+        self.recovery_candidates.clear();
+        match discover_recoveries(
             &self.autosave_cfg.autosave_dir,
             stem,
             self.current_path.as_deref(),
-        ) else {
-            return 0;
-        };
-        self.recovery_candidates = report.candidates;
-        for cand in second_sub_bridge::discover_second_sub_recoveries(self) {
-            if !self
-                .recovery_candidates
-                .iter()
-                .any(|existing| existing.path == cand.path)
-            {
-                self.recovery_candidates.push(cand);
+        ) {
+            Ok(report) => self.recovery_candidates = report.candidates,
+            Err(err) => {
+                self.notify_error(format!("Crash recovery scan failed: {err}"));
+            }
+        }
+        match second_sub_bridge::discover_second_sub_recoveries(self) {
+            Ok(cands) => {
+                for cand in cands {
+                    if !self
+                        .recovery_candidates
+                        .iter()
+                        .any(|existing| existing.path == cand.path)
+                    {
+                        self.recovery_candidates.push(cand);
+                    }
+                }
+            }
+            Err(err) => {
+                self.notify_error(format!("Second subtitle crash recovery scan failed: {err}"));
             }
         }
 
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
-        let unclean_session = sentinel.was_unclean_shutdown();
+        let unclean_session = self
+            .previous_session_unclean
+            .unwrap_or_else(|| sentinel.was_unclean_shutdown());
         match recovery::scan_recoverable_scripts(&self.autosave_cfg.autosave_dir) {
             Ok(scan) => {
                 for w in scan.warnings {
-                    self.shell.dialogs.log_lines.push(format!("WARN {w}"));
+                    self.push_log_line(format!("WARN {w}"));
                 }
                 for entry in scan.entries {
-                    if !entry.display_name.contains(".AUTOSAVE.") {
+                    if !recovery::is_recoverable_autosave_or_crash_filename(&entry.display_name) {
                         continue;
                     }
-                    let is_orphan_second = entry.display_name.contains(".second.");
+                    let is_orphan_second = is_second_sub_autosave_filename(&entry.display_name);
                     if !is_orphan_second && !unclean_session {
                         continue;
                     }
-                    if let Some((raw_stem, _)) = entry.display_name.rsplit_once(".AUTOSAVE.")
+                    if let Some(raw_stem) = split_recoverable_raw_stem(&entry.display_name)
                         && let Ok(disc) =
                             discover_recoveries(&self.autosave_cfg.autosave_dir, raw_stem, None)
                         && disc.locked_by_live_pid.is_some()
@@ -1523,9 +1784,11 @@ impl EditorApp {
     /// Recovers raw `.ass` bytes into memory as an untitled dirty document (`current_path = None`,
     /// session lock released, and never recorded into `recent_files`).
     pub(crate) fn recover_from_path_bytes(&mut self, path: &Path, bytes: &[u8], is_second: bool) {
+        self.rollback_active_editbox_dialogs();
         let parsed = ass_core::parse_ass_bytes(bytes).0.value;
         if is_second {
             let was_video_second = second_sub_bridge::video_target_is_second(self);
+            self.cancel_pending_autosaves();
             let mut ctrl = second_sub::SecondSubController::from_script_classified(
                 parsed,
                 None,
@@ -1541,12 +1804,14 @@ impl EditorApp {
             ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
             ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
             self.second_sub = Some(ctrl);
+            self.second_sub_untitled_seq = self.second_sub_untitled_seq.saturating_add(1);
             self.shell.file_menu.second_sub_dirty = true;
             self.second_sub_close_prompt_open = false;
             self.pending_second_sub_action = None;
             self.second_sub_range_sync_key = None;
             self.shell.second_sub_ui.panel_state.cache.clear();
             self.shell.second_sub_ui.open = true;
+            self.shell.editbox.invalidate_cache();
             if was_video_second || second_sub_bridge::video_target_is_second(self) {
                 self.transport.invalidate();
             }
@@ -1555,12 +1820,13 @@ impl EditorApp {
             doc.mark_recovered_dirty();
             self.shell.doc = doc;
             self.current_path = None;
+            self.untitled_seq = self.untitled_seq.saturating_add(1);
             self.cancel_pending_autosaves();
+            self.clear_second_subtitle_state();
             if self.shell.script_name.is_empty()
-                || path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.contains(".AUTOSAVE."))
+                || path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    is_autosave_filename(n) || recovery::is_crash_recovery_dump_filename(n)
+                })
             {
                 "Recovered.ass".clone_into(&mut self.shell.script_name);
             }
@@ -1590,7 +1856,7 @@ impl EditorApp {
         let is_second = path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains(".second."));
+            .is_some_and(is_second_sub_autosave_filename);
         self.recover_from_path_bytes(&path, &bytes, is_second);
         self.recovery_candidates.remove(index);
         self.sync_recovery_dialog_list();
@@ -1640,6 +1906,7 @@ impl EditorApp {
         let blocking_modal_open = self.notice.is_some()
             || self.first_run_import.prompt_open
             || self.pending_remembered_video.is_some()
+            || self.second_sub_close_prompt_open
             || self.close_prompt_open
             || self.shell.dialogs.open.is_some()
             || self.shell.dialogs.open_help.is_some()
@@ -1673,11 +1940,27 @@ impl EditorApp {
                 && let Some(path) = self.current_path.clone()
                 && let Err(e) = self.save_as(&path)
             {
-                self.notify_error(format!("Auto-save on close failed: {e}"));
+                if self.notice.is_none() {
+                    let err_s = e.to_string();
+                    let msg = self.fmt_msg(
+                        "err-save-autosave-close-failed",
+                        &[("error", &err_s)],
+                        &format!("Auto-save on close failed: {err_s}"),
+                    );
+                    self.notify_error(msg);
+                }
                 return false;
             }
             if second_dirty && let Err(e) = self.save_second_subtitle() {
-                self.notify_error(format!("Auto-save second subtitle failed: {e}"));
+                if self.notice.is_none() {
+                    let err_s = e.to_string();
+                    let msg = self.fmt_msg(
+                        "err-save-second-autosave-close-failed",
+                        &[("error", &err_s)],
+                        &format!("Auto-save second subtitle failed: {err_s}"),
+                    );
+                    self.notify_error(msg);
+                }
                 return false;
             }
             self.second_sub_close_prompt_open = false;
@@ -1840,7 +2123,8 @@ impl EditorApp {
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.
     pub fn open_wav_audio(&mut self, wav_path: &Path) -> Result<(), AppError> {
-        let wav = WavAudioProvider::from_path(wav_path).map_err(AppError::Audio)?;
+        let mut wav = WavAudioProvider::from_path(wav_path).map_err(AppError::Audio)?;
+        wav.set_spectrum_quality(self.shell.settings.audio.spectrum_quality);
         let dur = wav.duration_ms();
         let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.attach_audio_preserving_view_prefs(dur, markers);
@@ -1849,6 +2133,8 @@ impl EditorApp {
         self.shell.record_recent_audio(wav_path.to_path_buf());
         self.rebuild_markers();
         self.sync_audio_selection_after_attach();
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
         self.vad_cache.clear();
         self.maybe_kickoff_vad_for_audio();
         Ok(())
@@ -2005,9 +2291,34 @@ impl EditorApp {
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
         self.shell.sync_runtime_from_prefs();
+        self.shell
+            .dialogs
+            .models
+            .sync_from_settings(&self.shell.settings);
+        let panes = (
+            self.shell.settings.interface.show_video,
+            self.shell.settings.interface.show_audio,
+        );
+        if self.last_iface_panes != Some(panes) {
+            self.last_iface_panes = Some(panes);
+            self.shell.layout_state.mode = match panes {
+                (true, true) => layout::ViewMode::Full,
+                (true, false) => layout::ViewMode::VideoAndSubs,
+                (false, true) => layout::ViewMode::AudioAndSubs,
+                (false, false) => layout::ViewMode::SubsOnly,
+            };
+        }
+        let log_cap =
+            usize::try_from(self.shell.settings.advanced.log_max_entries.max(0)).unwrap_or(0);
+        if self.last_prefs_log_max_entries != Some(log_cap) {
+            self.last_prefs_log_max_entries = Some(log_cap);
+            if log_cap > 0 && self.shell.dialogs.log_lines.len() > log_cap {
+                let excess = self.shell.dialogs.log_lines.len() - log_cap;
+                self.shell.dialogs.log_lines.drain(..excess);
+            }
+        }
         self.shell.file_menu.max_recent_files =
-            usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
-                .unwrap_or(10);
+            usize::try_from(self.shell.settings.general.clamped_max_recent_files()).unwrap_or(10);
         self.autosave_cfg = resolve_autosave_config(&self.shell.settings);
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.init_style_catalog_storage_dir();
@@ -2017,16 +2328,26 @@ impl EditorApp {
         let dict_enabled = sc.enabled;
         let dict_dir = sc.dict_dir.clone();
         self.spellcheck.set_user_words(&sc.user_dictionary);
-        if let Some(dir) = dict_dir.as_deref() {
-            let dir_path = Path::new(dir);
-            if dict_enabled && !dir_path.is_dir() {
-                self.notify_error(format!(
-                    "Failed to read spellcheck dictionary directory '{dir}': directory does not exist"
-                ));
-            } else {
-                self.spellcheck
-                    .sync_user_dir_if_needed(Some(dir_path), dict_enabled);
-            }
+        let dict_path = dict_dir.as_deref().map(Path::new);
+        if let Some(dir_path) = dict_path
+            && dict_enabled
+            && !dir_path.is_dir()
+        {
+            let dir_s = dir_path.to_string_lossy().into_owned();
+            self.notify_error(self.fmt_msg(
+                "err-spellcheck-dict-dir-missing",
+                &[("dir", &dir_s)],
+                &format!(
+                    "Failed to read spellcheck dictionary directory '{dir_s}': directory does not exist"
+                ),
+            ));
+        } else {
+            self.spellcheck
+                .sync_user_dir_if_needed(dict_path, dict_enabled);
+        }
+        let spec_q = self.shell.settings.audio.spectrum_quality;
+        if let Some(ref mut aud) = self.audio {
+            aud.set_spectrum_quality(spec_q);
         }
         self.sync_frame_cache_budget();
         let preindex = self.shell.settings.video.idle_preindex_siblings;
@@ -2039,10 +2360,10 @@ impl EditorApp {
             factory.set_audio_cache_ram_mb(aud_ram_mb);
             factory.set_worker_threads(threads);
             factory.set_hw_accel_d3d11va(hw_d3d11va);
+            factory.set_spectrum_quality(spec_q);
         }
-        if !self.shell.settings.general.check_for_updates {
-            self.shell.dialogs.update_checker.dialog.opt_in = false;
-        }
+        self.shell.dialogs.update_checker.dialog.opt_in =
+            self.shell.settings.general.check_for_updates;
         self.video
             .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
         self.video
@@ -2076,7 +2397,7 @@ impl EditorApp {
     pub fn sync_ui_from_doc(&mut self) {
         self.cancel_active_visual_drag();
         self.pending_post_open = None;
-        self.last_audio_inactive_line = None;
+        self.last_audio_inactive_key = None;
         self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
@@ -2118,7 +2439,7 @@ impl EditorApp {
     /// timings immediately while deferring full `LineClassIndex` and fold extraction until after
     /// the first frame paints. Returns `true` if `LineClassIndex` was deferred.
     pub(crate) fn sync_ui_from_doc_first_screen(&mut self) -> bool {
-        self.last_audio_inactive_line = None;
+        self.last_audio_inactive_key = None;
         self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         let deferred_lc = self
@@ -2162,7 +2483,7 @@ impl EditorApp {
     /// Fast UI sync for timing-only commits (`CommitType::TIMES`): updates grid timings/overlaps
     /// and hydrated viewport rows without rebuilding `LineClassIndex`, folds, styles, or spellcheck.
     fn sync_times_only_from_doc(&mut self) {
-        self.last_audio_inactive_line = None;
+        self.last_audio_inactive_key = None;
         self.shell
             .grid
             .sync_times_from_script(self.shell.doc.script());
@@ -2244,7 +2565,7 @@ impl EditorApp {
     /// Fast UI sync for text-only commits (`CommitType::TEXT`): preserves grid timings/overlaps,
     /// lazily invalidates hydrated text caches, and skips rebuilding styles/properties.
     fn sync_text_only_from_doc(&mut self) {
-        self.last_audio_inactive_line = None;
+        self.last_audio_inactive_key = None;
         self.spell_sync.reset_keys();
         self.shell
             .grid
@@ -2268,7 +2589,7 @@ impl EditorApp {
     }
 
     fn sync_times_and_text_from_doc(&mut self) {
-        self.last_audio_inactive_line = None;
+        self.last_audio_inactive_key = None;
         self.spell_sync.reset_keys();
         self.shell
             .grid
@@ -2342,10 +2663,31 @@ impl EditorApp {
                     && let Some(ref mut sec) = self.second_sub
                 {
                     if sec.undo().map_err(|e| AppError::Document(e.to_string()))? {
+                        let _ = self.shell.editbox.invalidate_if_external_commit(&sec.doc);
+                        self.shell.editbox.active_line = None;
+                        self.shell.editbox.invalidate_cache();
+                        let tc = self
+                            .shell
+                            .playback
+                            .as_ref()
+                            .map(|pb| pb.timecodes().clone());
+                        let _ = self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.second_sub_range_sync_key = None;
+                        second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
                             self.transport.invalidate();
                         }
-                        "Undo (second subtitle)".clone_into(&mut self.shell.status_message);
+                        let sec_lbl = self
+                            .shell
+                            .catalog
+                            .get("dlg-styles-second-target")
+                            .unwrap_or("second subtitle")
+                            .to_owned();
+                        self.shell.status_message = self.fmt_msg(
+                            "status-undo",
+                            &[("desc", &sec_lbl)],
+                            "Undo (second subtitle)",
+                        );
                     }
                     return Ok(());
                 }
@@ -2355,11 +2697,16 @@ impl EditorApp {
                     .undo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    let _ = self
+                        .shell
+                        .editbox
+                        .invalidate_if_external_commit(&self.shell.doc);
                     self.stage1_tracker
                         .on_undo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
                     self.shell.sync_audio_selection_on_undo_redo();
-                    self.shell.status_message = format!("Undo: {desc}");
+                    self.shell.status_message =
+                        self.fmt_msg("status-undo", &[("desc", &desc)], &format!("Undo: {desc}"));
                 }
             }
             "edit/redo" => {
@@ -2368,10 +2715,31 @@ impl EditorApp {
                     && let Some(ref mut sec) = self.second_sub
                 {
                     if sec.redo().map_err(|e| AppError::Document(e.to_string()))? {
+                        let _ = self.shell.editbox.invalidate_if_external_commit(&sec.doc);
+                        self.shell.editbox.active_line = None;
+                        self.shell.editbox.invalidate_cache();
+                        let tc = self
+                            .shell
+                            .playback
+                            .as_ref()
+                            .map(|pb| pb.timecodes().clone());
+                        let _ = self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.second_sub_range_sync_key = None;
+                        second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
                             self.transport.invalidate();
                         }
-                        "Redo (second subtitle)".clone_into(&mut self.shell.status_message);
+                        let sec_lbl = self
+                            .shell
+                            .catalog
+                            .get("dlg-styles-second-target")
+                            .unwrap_or("second subtitle")
+                            .to_owned();
+                        self.shell.status_message = self.fmt_msg(
+                            "status-redo",
+                            &[("desc", &sec_lbl)],
+                            "Redo (second subtitle)",
+                        );
                     }
                     return Ok(());
                 }
@@ -2381,11 +2749,16 @@ impl EditorApp {
                     .redo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    let _ = self
+                        .shell
+                        .editbox
+                        .invalidate_if_external_commit(&self.shell.doc);
                     self.stage1_tracker
                         .on_redo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
                     self.shell.sync_audio_selection_on_undo_redo();
-                    self.shell.status_message = format!("Redo: {desc}");
+                    self.shell.status_message =
+                        self.fmt_msg("status-redo", &[("desc", &desc)], &format!("Redo: {desc}"));
                 }
             }
             "subtitle/insert/before" => {
@@ -2410,9 +2783,9 @@ impl EditorApp {
                     .set_selection(Some(target_idx), &[target_idx]);
                 self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
-                self.shell.editbox.request_focus = true;
             }
             "subtitle/insert/after" | "subtitle/insert/after/smart" => {
+                let use_smart = cmd_id == "subtitle/insert/after/smart";
                 let count = self
                     .shell
                     .doc
@@ -2426,7 +2799,7 @@ impl EditorApp {
                         true,
                         self.shell.settings.timing.default_duration_ms,
                     );
-                    if let Some(snapped) = self.smart_time_after(0) {
+                    if use_smart && let Some(snapped) = self.smart_time_after(0) {
                         ev.set_start(AssTime::from_ms_rounded(
                             snapped.start_ms.max(0).cast_unsigned(),
                         ));
@@ -2452,7 +2825,7 @@ impl EditorApp {
                         true,
                         self.shell.settings.timing.default_duration_ms,
                     );
-                    if let Some(snapped) = self.smart_time_after(prev_end_ms) {
+                    if use_smart && let Some(snapped) = self.smart_time_after(prev_end_ms) {
                         ev.set_start(AssTime::from_ms_rounded(
                             snapped.start_ms.max(0).cast_unsigned(),
                         ));
@@ -2468,7 +2841,6 @@ impl EditorApp {
                 self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
                 self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
-                self.shell.editbox.request_focus = true;
             }
             "subtitle/insert/before/videotime" | "subtitle/insert/after/videotime" => {
                 let after = cmd_id == "subtitle/insert/after/videotime";
@@ -2511,7 +2883,6 @@ impl EditorApp {
                 self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
                 self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
-                self.shell.editbox.request_focus = true;
             }
             "edit/line/duplicate" => {
                 self.duplicate_selected_with_frame_shift(&sel, 0)?;
@@ -2719,41 +3090,8 @@ impl EditorApp {
                     self.commit_and_sync("swap lines", cmd, CommitType::ORDER)?;
                 }
             }
-            "grid/move/up" => {
-                let cmd = move_selection_up(self.shell.doc.script(), &sel)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-                    self.commit_and_sync("move lines up", cmd, CommitType::ORDER)?;
-                    let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
-                    let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
-                    self.shell.doc.set_selection(act, &shifted);
-                    self.shell.prune_and_sync_selection_to_visible();
-                }
-            }
-            "grid/move/down" => {
-                let count = self
-                    .shell
-                    .doc
-                    .script()
-                    .events_section()
-                    .map_or(0, ass_core::EventsSection::event_count);
-                let cmd = move_selection_down(self.shell.doc.script(), &sel)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-                    self.commit_and_sync("move lines down", cmd, CommitType::ORDER)?;
-                    let max_idx = count.saturating_sub(1);
-                    let shifted: Vec<usize> = sel
-                        .iter()
-                        .map(|&i| i.saturating_add(1).min(max_idx))
-                        .collect();
-                    let act = self
-                        .shell
-                        .doc
-                        .active_line()
-                        .map(|i| i.saturating_add(1).min(max_idx));
-                    self.shell.doc.set_selection(act, &shifted);
-                    self.shell.prune_and_sync_selection_to_visible();
-                }
+            "grid/move/up" | "grid/move/down" => {
+                self.move_selected_visible_lines(cmd_id == "grid/move/down")?;
             }
             "edit/line/join/concatenate" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
@@ -2954,16 +3292,42 @@ impl EditorApp {
                 self.shell.status_message = rep.message_en;
             }
             "hlouis/clean_whitespace" => {
-                let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
-                let rep = clean_whitespace(
-                    self.shell.doc.script(),
-                    &sel_set,
-                    self.shell.dialogs.hlouis_clean_opts,
-                );
-                if rep.changed_count > 0 {
-                    self.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
+                let vis_opt = self.shell.grid.model.visible_slice();
+                let mut sel_set: BTreeSet<usize> = if let Some(vis) = vis_opt {
+                    if sel.is_empty() {
+                        vis.iter().copied().collect()
+                    } else {
+                        sel.iter()
+                            .copied()
+                            .filter(|r| vis.binary_search(r).is_ok())
+                            .collect()
+                    }
+                } else {
+                    sel.iter().copied().collect()
+                };
+                if vis_opt.is_some() && sel_set.is_empty() {
+                    sel_set = BTreeSet::new();
                 }
-                self.shell.status_message = rep.message_en;
+                if vis_opt.is_none() || !sel_set.is_empty() {
+                    let rep = clean_whitespace(
+                        self.shell.doc.script(),
+                        &sel_set,
+                        self.shell.dialogs.hlouis_clean_opts,
+                    );
+                    if rep.changed_count > 0 {
+                        self.commit_and_sync(
+                            "HLouis clean whitespace",
+                            rep.command,
+                            CommitType::TEXT,
+                        )?;
+                    }
+                    self.shell.status_message =
+                        if self.shell.catalog.locale() == i18n_catalog::Locale::Vi {
+                            rep.message_vi
+                        } else {
+                            rep.message_en
+                        };
+                }
             }
             "automation/template_doctor" => {
                 self.shell.dialogs.template_diags = lint_script(self.shell.doc.script());
@@ -3009,11 +3373,19 @@ impl EditorApp {
                 if let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone) {
                     self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
                 }
-                let summary = format!(
-                    "Karaoke Templater: generated {} fx line(s) ({} karaoke line(s) processed, {} old fx stripped)",
-                    report.generated_fx_lines,
-                    report.processed_karaoke_lines,
-                    report.stripped_fx_lines
+                let fx_s = report.generated_fx_lines.to_string();
+                let kara_s = report.processed_karaoke_lines.to_string();
+                let stripped_s = report.stripped_fx_lines.to_string();
+                let summary = self.fmt_msg(
+                    "status-kara-templater-summary",
+                    &[
+                        ("fx", &fx_s),
+                        ("kara", &kara_s),
+                        ("stripped", &stripped_s),
+                    ],
+                    &format!(
+                        "Karaoke Templater: generated {fx_s} fx line(s) ({kara_s} karaoke line(s) processed, {stripped_s} old fx stripped)"
+                    ),
                 );
                 self.shell.dialogs.kara_last_log = summary.clone();
                 self.shell.status_message = summary;
@@ -3026,7 +3398,12 @@ impl EditorApp {
                 {
                     self.commit_and_sync("strip karaoke fx", cmd, CommitType::ORDER)?;
                 }
-                self.shell.status_message = format!("Removed {removed} fx line(s)");
+                let cnt_s = removed.to_string();
+                self.shell.status_message = self.fmt_msg(
+                    "status-kara-strip-fx",
+                    &[("count", &cnt_s)],
+                    &format!("Removed {cnt_s} fx line(s)"),
+                );
             }
             "audio/commit" | "audio/commit/stay" | "audio/commit/default" => {
                 self.commit_audio_karaoke_and_selection(active)?;
@@ -3053,10 +3430,8 @@ impl EditorApp {
             "grid/line/next/create" => {
                 if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
                     self.select_line(next_idx);
-                    self.shell.editbox.request_focus = true;
                 } else {
                     self.execute_command("subtitle/insert/after")?;
-                    self.shell.editbox.request_focus = true;
                 }
             }
             "grid/tag_cycle_hiding" => {
@@ -3066,11 +3441,14 @@ impl EditorApp {
                     .grid
                     .apply_interface_prefs(&self.shell.settings.interface, self.shell.doc.script());
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(match next_mode {
-                    0 => "Override tags: shown",
-                    2 => "Override tags: hidden",
-                    _ => "Override tags: simplified",
-                });
+                match next_mode {
+                    0 => self.notify_cat("status-override-tags-shown", "Override tags: shown"),
+                    2 => self.notify_cat("status-override-tags-hidden", "Override tags: hidden"),
+                    _ => self.notify_cat(
+                        "status-override-tags-simplified",
+                        "Override tags: simplified",
+                    ),
+                }
             }
             "grid/line/prev" => {
                 if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(active) {
@@ -3146,17 +3524,18 @@ impl EditorApp {
                 self.set_scene_detection_enabled(next);
             }
             "video/align" => {
-                let w = self.video.width() as usize;
-                let h = self.video.height() as usize;
+                let (w, h) = self.upright_video_dimensions();
                 if w > 0 && h > 0 {
                     let opts = self.default_align_options_for_active(active);
-                    self.apply_align_to_video(w / 2, h / 2, opts, None)?;
+                    let (seed_x, seed_y) =
+                        self.default_align_seed_for_active(active, w as usize, h as usize, &opts);
+                    self.apply_align_to_video(seed_x, seed_y, opts, None)?;
                 }
             }
             "video/ycbcr_check" => {
                 match dialogs_extra_bridge::check_ycbcr_mismatch_for_current_video(self) {
                     script_props::YCbCrMismatchDecision::NoAction => {
-                        "YCbCr Matrix matches video.".clone_into(&mut self.shell.status_message);
+                        self.notify_cat("status-ycbcr-matches", "YCbCr Matrix matches video.");
                     }
                     script_props::YCbCrMismatchDecision::SetHeader(video_matrix) => {
                         dialogs_extra_bridge::apply_ycbcr_matrix(self, video_matrix)?;
@@ -3386,18 +3765,31 @@ impl EditorApp {
                 next_lang.clone_into(&mut self.shell.settings.general.language);
                 self.apply_prefs_to_shell();
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(format!("Language: {next_lang}"));
+                let msg = self.fmt_msg(
+                    "status-language-switched",
+                    &[("lang", next_lang)],
+                    &format!("Language: {next_lang}"),
+                );
+                self.notify_status(msg);
             }
             "app/toggle/global_hotkeys" => {
-                self.global_hotkeys = match self.global_hotkeys {
+                let next_state = match self.global_hotkeys {
                     GlobalHotkeysState::Disabled => GlobalHotkeysState::Enabled,
                     GlobalHotkeysState::Enabled => GlobalHotkeysState::Disabled,
                 };
-                self.notify_status(if self.global_hotkeys == GlobalHotkeysState::Enabled {
-                    "Global hotkeys enabled"
+                let enable = next_state == GlobalHotkeysState::Enabled;
+                if let Some(hook) = self.global_hotkeys_hook
+                    && let Err(err) = hook(enable)
+                {
+                    self.notify_error(err);
+                    return Ok(());
+                }
+                self.global_hotkeys = next_state;
+                if enable {
+                    self.notify_cat("status-global-hotkeys-enabled", "Global hotkeys enabled");
                 } else {
-                    "Global hotkeys disabled"
-                });
+                    self.notify_cat("status-global-hotkeys-disabled", "Global hotkeys disabled");
+                }
             }
             "app/export_problem_report" => {
                 self.export_problem_report()?;
@@ -3431,6 +3823,7 @@ impl EditorApp {
                     // Defer clock-anchored play starts so `media_post_show` anchors against the frame clock.
                     self.shell.pending_commands.push(cmd_id.to_owned());
                 } else {
+                    let prev_pending_err = self.shell.pending_error.take();
                     if from_pending_queue {
                         let mut deferred = std::mem::take(&mut self.shell.pending_commands);
                         self.shell.execute_command(cmd_id);
@@ -3443,6 +3836,10 @@ impl EditorApp {
                     } else {
                         self.shell.execute_command(cmd_id);
                     }
+                    if let Some(err) = self.shell.pending_error.take() {
+                        return Err(AppError::Edit(err));
+                    }
+                    self.shell.pending_error = prev_pending_err;
                     if let Some(ref mut sec) = self.second_sub {
                         sec.set_active_line_filter(self.shell.grid.model.line_filter());
                     }
@@ -3522,6 +3919,127 @@ impl EditorApp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn move_selected_visible_lines(&mut self, move_down: bool) -> Result<(), AppError> {
+        let count = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count <= 1 {
+            return Ok(());
+        }
+        let sel = self.shell.doc.selection().to_vec();
+        if let Some(vis) = self.shell.grid.model.visible_slice() {
+            let mut vis_positions: Vec<usize> = sel
+                .iter()
+                .filter_map(|r| vis.binary_search(r).ok())
+                .collect();
+            vis_positions.sort_unstable();
+            vis_positions.dedup();
+            if vis_positions.is_empty() {
+                return Ok(());
+            }
+            if (!move_down && vis_positions[0] == 0)
+                || (move_down && vis_positions[vis_positions.len() - 1] + 1 >= vis.len())
+            {
+                return Ok(());
+            }
+            let n = vis.len();
+            let mut perm: Vec<usize> = (0..n).collect();
+            let mut is_sel = vec![false; n];
+            for &vp in &vis_positions {
+                is_sel[vp] = true;
+            }
+            let mut moved = false;
+            if !move_down {
+                for pos in 1..n {
+                    if is_sel[pos] && !is_sel[pos - 1] {
+                        perm.swap(pos, pos - 1);
+                        is_sel.swap(pos, pos - 1);
+                        moved = true;
+                    }
+                }
+            } else {
+                for pos in (0..n - 1).rev() {
+                    if is_sel[pos] && !is_sel[pos + 1] {
+                        perm.swap(pos, pos + 1);
+                        is_sel.swap(pos, pos + 1);
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                return Ok(());
+            }
+            let mut full_order: Vec<usize> = (0..count).collect();
+            for (slot_i, &vis_raw_idx) in vis.iter().enumerate() {
+                full_order[vis_raw_idx] = vis[perm[slot_i]];
+            }
+            let wrapped = ass_core::wrap_permute_command_preserving_folds(
+                self.shell.doc.script(),
+                EditCommand::PermuteEvents(full_order.clone()),
+            );
+            let old_active = self.shell.doc.active_line();
+            let desc = if move_down {
+                "move lines down"
+            } else {
+                "move lines up"
+            };
+            self.commit_and_sync(desc, wrapped, CommitType::ORDER)?;
+            let mut new_sel = Vec::with_capacity(vis_positions.len());
+            for (new_raw, &old_raw) in full_order.iter().enumerate() {
+                if sel.binary_search(&old_raw).is_ok() || sel.contains(&old_raw) {
+                    new_sel.push(new_raw);
+                }
+            }
+            new_sel.sort_unstable();
+            new_sel.dedup();
+            let new_act = old_active
+                .and_then(|oa| full_order.iter().position(|&src| src == oa))
+                .or_else(|| new_sel.first().copied());
+            self.shell.doc.set_selection(new_act, &new_sel);
+            self.shell.prune_and_sync_selection_to_visible();
+            return Ok(());
+        }
+
+        let cmd = if move_down {
+            move_selection_down(self.shell.doc.script(), &sel)
+        } else {
+            move_selection_up(self.shell.doc.script(), &sel)
+        }
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            let wrapped =
+                ass_core::wrap_permute_command_preserving_folds(self.shell.doc.script(), cmd);
+            let desc = if move_down {
+                "move lines down"
+            } else {
+                "move lines up"
+            };
+            self.commit_and_sync(desc, wrapped, CommitType::ORDER)?;
+            let max_idx = count.saturating_sub(1);
+            let shifted: Vec<usize> = if move_down {
+                sel.iter()
+                    .map(|&i| i.saturating_add(1).min(max_idx))
+                    .collect()
+            } else {
+                sel.iter().map(|&i| i.saturating_sub(1)).collect()
+            };
+            let act = self.shell.doc.active_line().map(|i| {
+                if move_down {
+                    i.saturating_add(1).min(max_idx)
+                } else {
+                    i.saturating_sub(1)
+                }
+            });
+            self.shell.doc.set_selection(act, &shifted);
+            self.shell.prune_and_sync_selection_to_visible();
+        }
+        Ok(())
+    }
+
     fn split_selected_at_video_frame(
         &mut self,
         sel: &[usize],
@@ -3573,6 +4091,11 @@ impl EditorApp {
                 after_end: split_time,
             });
             let mut second_half = ev.clone_with_new_id();
+            let fold_plen = ass_core::extradata::event_extradata_prefix_len(second_half.text());
+            if fold_plen > 0 {
+                let body = second_half.text()[fold_plen..].to_owned();
+                second_half.set_text(body);
+            }
             second_half.set_start(split_time);
             second_half.set_end(ev.end());
             let insert_idx = orig_idx + 1 + inserted_count;
@@ -3816,6 +4339,12 @@ impl EditorApp {
         if let Some(ref set) = filtered_scope {
             effective_opts.scope = ass_tools::SearchScope::Selected(set);
         }
+        let commit_type = match effective_opts.field {
+            ass_tools::SearchField::Text => CommitType::TEXT,
+            ass_tools::SearchField::Style
+            | ass_tools::SearchField::Actor
+            | ass_tools::SearchField::Effect => CommitType::TEXT.union(CommitType::STYLES),
+        };
         let (cmd, count) = find_and_replace_filtering(
             self.shell.doc.script(),
             effective_opts,
@@ -3823,7 +4352,7 @@ impl EditorApp {
         )
         .map_err(|e| AppError::Edit(e.to_string()))?;
         if count > 0 {
-            self.commit_and_sync("find and replace", cmd, CommitType::TEXT)?;
+            self.commit_and_sync("find and replace", cmd, commit_type)?;
         }
         Ok(count)
     }
@@ -4322,41 +4851,108 @@ impl EditorApp {
         out
     }
 
+    #[allow(clippy::too_many_lines)]
     fn sync_audio_snap_and_spans(&mut self) {
-        // Keep audio snap prefs synced cheaply (3 scalar copies) and cache inactive neighbour
-        // spans keyed by `active_line` (invalidated by `sync_ui_from_doc`) so text-only edits
-        // (`amend_text`) never scan `EventsSection` per frame.
+        // Keep audio snap prefs synced cheaply and cache inactive spans keyed by
+        // `(active_idx, mode, include_commented_inactive, row_count, vis_start, vis_end)` so
+        // idle frames and same-line text amends never scan rows, while Preferences changes take
+        // effect immediately (`W17-15`).
         self.shell.audio.auto_snap_keyframes = self.shell.settings.audio.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = self.shell.settings.audio.snap_to_lines;
         self.shell.audio.snap_distance_px = self.shell.settings.audio.snap_distance_px as f32;
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
-        if self.last_audio_inactive_line != Some(active_idx) {
-            self.shell.audio.inactive_spans.clear();
-            let row_count = self.shell.grid.model.row_count();
-            if let Some(prev_i) = active_idx.checked_sub(1)
-                && prev_i < row_count
-            {
-                let rt = self.shell.grid.model.row_timing(prev_i);
-                self.shell
-                    .audio
-                    .inactive_spans
-                    .push(timing_controller::TimeRangeMs {
-                        start_ms: i64::from(rt.start_cs) * 10,
-                        end_ms: i64::from(rt.end_cs) * 10,
-                    });
-            }
-            if active_idx + 1 < row_count {
-                let rt = self.shell.grid.model.row_timing(active_idx + 1);
-                self.shell
-                    .audio
-                    .inactive_spans
-                    .push(timing_controller::TimeRangeMs {
-                        start_ms: i64::from(rt.start_cs) * 10,
-                        end_ms: i64::from(rt.end_cs) * 10,
-                    });
-            }
-            self.last_audio_inactive_line = Some(active_idx);
+        let mode = self.shell.audio.inactive_lines_mode.min(3);
+        let inc_comments = self.shell.audio.include_commented_inactive;
+        let row_count = self.shell.grid.model.row_count();
+        let (vis_start_ms, vis_end_ms) = if mode == 3 {
+            let r = self.shell.audio.viewport.visible_range_ms();
+            (r.start_ms, r.end_ms)
+        } else {
+            (0, 0)
+        };
+        let key = (
+            active_idx,
+            mode,
+            inc_comments,
+            row_count,
+            vis_start_ms,
+            vis_end_ms,
+        );
+        if self.last_audio_inactive_key == Some(key) {
+            return;
         }
+        self.shell.audio.inactive_spans.clear();
+        if mode == 0 || row_count == 0 {
+            self.last_audio_inactive_key = Some(key);
+            return;
+        }
+        match mode {
+            1 => {
+                if let Some(prev_i) = active_idx.checked_sub(1)
+                    && prev_i < row_count
+                {
+                    let rt = self.shell.grid.model.row_timing(prev_i);
+                    if inc_comments || !rt.is_comment {
+                        self.shell
+                            .audio
+                            .inactive_spans
+                            .push(timing_controller::TimeRangeMs {
+                                start_ms: i64::from(rt.start_cs) * 10,
+                                end_ms: i64::from(rt.end_cs) * 10,
+                            });
+                    }
+                }
+            }
+            2 => {
+                if let Some(prev_i) = active_idx.checked_sub(1)
+                    && prev_i < row_count
+                {
+                    let rt = self.shell.grid.model.row_timing(prev_i);
+                    if inc_comments || !rt.is_comment {
+                        self.shell
+                            .audio
+                            .inactive_spans
+                            .push(timing_controller::TimeRangeMs {
+                                start_ms: i64::from(rt.start_cs) * 10,
+                                end_ms: i64::from(rt.end_cs) * 10,
+                            });
+                    }
+                }
+                if active_idx + 1 < row_count {
+                    let rt = self.shell.grid.model.row_timing(active_idx + 1);
+                    if inc_comments || !rt.is_comment {
+                        self.shell
+                            .audio
+                            .inactive_spans
+                            .push(timing_controller::TimeRangeMs {
+                                start_ms: i64::from(rt.start_cs) * 10,
+                                end_ms: i64::from(rt.end_cs) * 10,
+                            });
+                    }
+                }
+            }
+            _ => {
+                let active_row = self.shell.doc.active_line();
+                for idx in 0..row_count {
+                    if Some(idx) == active_row {
+                        continue;
+                    }
+                    let rt = self.shell.grid.model.row_timing(idx);
+                    if !inc_comments && rt.is_comment {
+                        continue;
+                    }
+                    let start_ms = i64::from(rt.start_cs) * 10;
+                    let end_ms = i64::from(rt.end_cs) * 10;
+                    if end_ms >= vis_start_ms && start_ms <= vis_end_ms {
+                        self.shell
+                            .audio
+                            .inactive_spans
+                            .push(timing_controller::TimeRangeMs { start_ms, end_ms });
+                    }
+                }
+            }
+        }
+        self.last_audio_inactive_key = Some(key);
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
@@ -4405,7 +5001,9 @@ impl EditorApp {
             self.spell_sync.wakeup_registered = true;
         }
         self.sync_spellcheck(active_idx, frame_now_ns);
-        if let Some(wait) = self.spell_sync.next_debounce_wait(frame_now_ns) {
+        if self.spell_sync.needs_immediate_repaint() {
+            ui.ctx().request_repaint();
+        } else if let Some(wait) = self.spell_sync.next_debounce_wait(frame_now_ns) {
             ui.ctx().request_repaint_after(wait);
         }
         visual_tools_bridge::sync_video_overlay_from_doc(self);
@@ -4606,6 +5204,8 @@ impl EditorApp {
             run_karaoke_template: Some(&mut run_kt),
             run_automation_filter: Some(&mut run_auto_filter),
         };
+        let pre_commit = self.shell.doc.commit_id();
+        let pre_can_redo = self.shell.doc.can_redo();
         self.shell.show_with_providers_second_sub_and_export(
             ui,
             Some(&vid_adapter),
@@ -4616,6 +5216,9 @@ impl EditorApp {
             export_runners,
             clock,
         );
+        if self.shell.doc.commit_id() != pre_commit && pre_can_redo && !self.shell.doc.can_redo() {
+            self.stage1_tracker.clear_redo();
+        }
     }
 
     /// Drains any pending `Audio -> Spatial Sound` selection from the shell and ensures it is
@@ -4637,6 +5240,7 @@ impl EditorApp {
         };
         let res = reconcile::apply_reconciliation(&mut self.shell.doc, &proposal)
             .map_err(|e| AppError::Document(e.to_string()))?;
+        self.stage1_tracker.clear_redo();
         self.sync_times_only_from_doc();
         self.rebuild_markers();
         let applied_s = res.applied.to_string();
@@ -5121,7 +5725,9 @@ impl EditorApp {
                         Ok(true) => {}
                         Ok(false) => return,
                         Err(e) => {
-                            self.notify_error(format!("Save failed: {e}"));
+                            if self.notice.is_none() {
+                                self.notify_error(format!("Save failed: {e}"));
+                            }
                             return;
                         }
                     }
@@ -5131,7 +5737,9 @@ impl EditorApp {
                         Ok(true) => {}
                         Ok(false) => return,
                         Err(e) => {
-                            self.notify_error(format!("Save second subtitle failed: {e}"));
+                            if self.notice.is_none() {
+                                self.notify_error(format!("Save second subtitle failed: {e}"));
+                            }
                             return;
                         }
                     }
@@ -5733,6 +6341,7 @@ impl EditorApp {
         self.shell.audio.end_snapped_keyframe_ms = None;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn default_align_options_for_active(&self, active: usize) -> align_to_video::AlignOptions {
         let script = self.shell.doc.script();
         let props = script_props::ScriptProperties::from_script(script);
@@ -5794,8 +6403,57 @@ impl EditorApp {
         }
     }
 
-    /// Runs Aegisub "Align subtitle to video" on the active line using the current video frame
-    /// and commits `\pos(x,y)` (and optional `\an`) as one undoable step.
+    fn default_align_seed_for_active(
+        &self,
+        active: usize,
+        disp_w: usize,
+        disp_h: usize,
+        opts: &align_to_video::AlignOptions,
+    ) -> (usize, usize) {
+        let fallback = (disp_w / 2, disp_h / 2);
+        let Some(ev) = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+        else {
+            return fallback;
+        };
+        let parsed = edit_ops::visual::parse_visual_tags(ev.text());
+        let Some(pos) = parsed.pos else {
+            return fallback;
+        };
+        if !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || opts.play_res_x <= 0.0
+            || opts.play_res_y <= 0.0
+            || disp_w == 0
+            || disp_h == 0
+        {
+            return fallback;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let sx_f = (pos.x / opts.play_res_x * disp_w as f64).round();
+        #[allow(clippy::cast_precision_loss)]
+        let sy_f = (pos.y / opts.play_res_y * disp_h as f64).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let sx = sx_f.clamp(0.0, disp_w.saturating_sub(1) as f64) as usize;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let sy = sy_f.clamp(0.0, disp_h.saturating_sub(1) as f64) as usize;
+        (sx, sy)
+    }
+
+    /// Runs Aegisub "Align subtitle to video" on the active line using the current upright
+    /// video frame (`H08-01` / `V04-NEW-01`) and commits `\pos(x,y)` (and optional `\an`).
     pub fn apply_align_to_video(
         &mut self,
         seed_x: usize,
@@ -5813,21 +6471,75 @@ impl EditorApp {
             .playback
             .as_ref()
             .map_or(0, playback::PlaybackController::current_frame);
-        let w = self.video.width() as usize;
-        let h = self.video.height() as usize;
-        let mut raw_buf = Vec::new();
-        let rgba: &[u8] = if let Some(cached) = self.video.frame_rgba(frame) {
-            cached
-        } else if let Some(mut src) = self.video.raw_frame_source()
-            && src.read_raw_rgba_frame(frame, &mut raw_buf)
-            && raw_buf.len() >= w.saturating_mul(h).saturating_mul(4)
+        let coded_w = self.video.width();
+        let coded_h = self.video.height();
+        let rot_deg = self.effective_display_rotation_deg();
+        let mut owned_buf = Vec::new();
+        let (rgba, w, h): (&[u8], usize, usize) = if let Some((sw, sh, snap)) =
+            self.video.capture_snapshot_rgba(frame, true)
+            && !snap.is_empty()
         {
-            &raw_buf
+            let (rw, rh, rot) = if sw == coded_w && sh == coded_h && rot_deg != 0 {
+                sign_tracker_host::rotate_rgba_cw_u8(sw, sh, snap, rot_deg)
+            } else {
+                (sw, sh, snap)
+            };
+            owned_buf = rot;
+            (&owned_buf, rw as usize, rh as usize)
+        } else if let Some(raw) = self.video.raw_frame_rgba(frame) {
+            if rot_deg != 0 {
+                let (rw, rh, rot) =
+                    sign_tracker_host::rotate_rgba_cw_u8(coded_w, coded_h, raw.to_vec(), rot_deg);
+                owned_buf = rot;
+                (&owned_buf, rw as usize, rh as usize)
+            } else {
+                (raw, coded_w as usize, coded_h as usize)
+            }
+        } else if let Some(cached) = self.video.frame_rgba(frame) {
+            if rot_deg != 0 {
+                let (rw, rh, rot) = sign_tracker_host::rotate_rgba_cw_u8(
+                    coded_w,
+                    coded_h,
+                    cached.to_vec(),
+                    rot_deg,
+                );
+                owned_buf = rot;
+                (&owned_buf, rw as usize, rh as usize)
+            } else {
+                (cached, coded_w as usize, coded_h as usize)
+            }
+        } else if let Some(mut src) = self.video.raw_frame_source()
+            && src.read_raw_rgba_frame(frame, &mut owned_buf)
+            && !owned_buf.is_empty()
+        {
+            let sw = src.width();
+            let sh = src.height();
+            let (rw, rh, rot) = sign_tracker_host::rotate_rgba_cw_u8(
+                sw,
+                sh,
+                std::mem::take(&mut owned_buf),
+                rot_deg,
+            );
+            owned_buf = rot;
+            (&owned_buf, rw as usize, rh as usize)
         } else {
             return Err(AppError::Media(
-                "current video frame is not available".to_owned(),
+                self.shell
+                    .catalog
+                    .get("status-video-frame-unavailable")
+                    .unwrap_or("current video frame is not available")
+                    .to_owned(),
             ));
         };
+        if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+            return Err(AppError::Media(
+                self.shell
+                    .catalog
+                    .get("status-video-frame-unavailable")
+                    .unwrap_or("current video frame is not available")
+                    .to_owned(),
+            ));
+        }
         let result = align_to_video::align_to_video(
             rgba,
             w,
@@ -5853,6 +6565,20 @@ impl EditorApp {
         }
         Ok(result)
     }
+}
+
+#[inline]
+fn split_recoverable_raw_stem(file_name: &str) -> Option<&str> {
+    if let Some((raw_stem, _)) = file_name.rsplit_once(".AUTOSAVE.") {
+        return Some(raw_stem);
+    }
+    const CRASH_SUFFIX: &str = "-CRASH-RECOVERY.ass";
+    if file_name.len() > CRASH_SUFFIX.len()
+        && file_name[file_name.len() - CRASH_SUFFIX.len()..].eq_ignore_ascii_case(CRASH_SUFFIX)
+    {
+        return Some(&file_name[..file_name.len() - CRASH_SUFFIX.len()]);
+    }
+    None
 }
 
 #[inline]
@@ -5883,6 +6609,8 @@ fn count_section_lines(sec: &Section) -> usize {
 fn init_autosave_slice_preamble(
     slice: &mut AutosaveSliceState,
     script: &ScriptFile,
+    doc_instance_id: u64,
+    non_text_revision: u64,
     ev_sec_idx: usize,
     stem: String,
     commit: u64,
@@ -5895,6 +6623,9 @@ fn init_autosave_slice_preamble(
     let default_le = script.line_ending;
     slice.active = true;
     slice.commit_id = commit;
+    slice.doc_instance_id = doc_instance_id;
+    slice.non_text_revision = non_text_revision;
+    slice.events_entry_len = ev_sec.entries().len();
     slice.stem = stem;
     slice.started_ns = now_ns;
     slice.events_sec_idx = ev_sec_idx;
@@ -5910,15 +6641,24 @@ fn init_autosave_slice_preamble(
     );
 
     if ev_sec_idx > 0 {
-        let prefix_script = ScriptFile {
-            has_bom: script.has_bom,
-            line_ending: script.line_ending,
-            line_endings: script.line_endings.clone(),
-            trailing_newline: false,
-            sections: script.sections[..ev_sec_idx].to_vec(),
-        };
-        serialize_ass_into(&prefix_script, &mut slice.buf);
-        slice.line_idx = prefix_script.sections.iter().map(count_section_lines).sum();
+        let prefix_refs: Vec<&Section> = script.sections[..ev_sec_idx].iter().collect();
+        let line_idx: usize = prefix_refs.iter().copied().map(count_section_lines).sum();
+        ass_core::serializer::serialize_ass_with_sections_into(
+            script,
+            &prefix_refs,
+            per_line.is_some(),
+            &mut slice.buf,
+        );
+        if script.trailing_newline && line_idx > 0 {
+            let le = per_line
+                .and_then(|v| v.get(line_idx - 1).copied())
+                .unwrap_or(default_le);
+            let trim_len = le.as_str().len();
+            if slice.buf.len() >= trim_len {
+                slice.buf.truncate(slice.buf.len() - trim_len);
+            }
+        }
+        slice.line_idx = line_idx;
     } else {
         if script.has_bom {
             slice.buf.push('\u{FEFF}');
@@ -8065,7 +8805,570 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("grid/line/next/create");
         assert_eq!(app.shell.doc.script().events().count(), 2);
         assert_eq!(app.shell.doc.active_line(), Some(1));
-        assert!(app.shell.editbox.request_focus);
+        assert!(!app.shell.editbox.request_focus);
+    }
+
+    #[test]
+    fn w17_p0_h02_01_02_03_recovery_lossy_save_guard_and_pid_clean_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // H02-01: pre-start unclean sentinel state is preserved across `begin_session_sentinel()`
+        // and both named `.AUTOSAVE.` and `*-CRASH-RECOVERY.ass` dumps are discovered.
+        let stale_lock = dir.path().join(".hlouis_session.lock");
+        std::fs::write(&stale_lock, "pid=999999999\nstart_time=1\nts=1\n").expect("stale");
+        let named_auto = dir
+            .path()
+            .join("ep01.0123456789abcdef.AUTOSAVE.1700000001000-1.ass");
+        let crash_dump = dir.path().join("ep02-CRASH-RECOVERY.ass");
+        let sample_ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Recovered!\n";
+        std::fs::write(&named_auto, sample_ass).expect("write named autosave");
+        std::fs::write(&crash_dump, sample_ass).expect("write crash dump");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        assert!(app.begin_session_sentinel());
+        let found = app.check_crash_recovery();
+        assert!(
+            found >= 2,
+            "H02-01: expected both named autosave & crash recovery dump, got {found}"
+        );
+        assert!(
+            app.recovery_candidates.iter().any(|c| c.path == named_auto)
+                && app.recovery_candidates.iter().any(|c| c.path == crash_dump),
+            "both named autosave and *-CRASH-RECOVERY.ass must be listed"
+        );
+
+        // H02-03: clean shutdown removes only current PID's untitled snapshots, preserving sibling PID.
+        let other_pid_auto = dir
+            .path()
+            .join("untitled.p999999-0.AUTOSAVE.1700000002000-1.ass");
+        let own_pid_auto = dir.path().join(format!(
+            "untitled.p{}-0.AUTOSAVE.1700000003000-1.ass",
+            std::process::id()
+        ));
+        std::fs::write(&other_pid_auto, sample_ass).expect("write sibling");
+        std::fs::write(&own_pid_auto, sample_ass).expect("write own");
+        app.mark_clean_shutdown();
+        assert!(
+            other_pid_auto.exists(),
+            "H02-03: sibling PID untitled autosave must never be deleted"
+        );
+        assert!(
+            !own_pid_auto.exists(),
+            "H02-03: current PID untitled autosave must be purged on clean shutdown"
+        );
+
+        // H02-02 / Opus-#3: strict non-UTF-8 encoding rejects unmappable text BEFORE touching disk,
+        // keeps `dirty == true`, surfaces warning notice, and aborts `request_close()`.
+        let sjis_path = dir.path().join("legacy_sjis.ass");
+        let sjis_bytes = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n";
+        std::fs::write(&sjis_path, sjis_bytes).expect("write sjis");
+        app.open_file(&sjis_path).expect("open sjis");
+        app.shell.doc.set_encoding_metadata("Shift-JIS", false);
+        app.shell
+            .doc
+            .amend_text(0, "emoji", "Cannot encode 🔥 emoji")
+            .expect("amend emoji");
+        let before_disk = std::fs::read(&sjis_path).expect("read before");
+        app.shell.settings.general.save_on_close = true;
+        let err = app
+            .save_as(&sjis_path)
+            .expect_err("lossy Shift-JIS save must fail");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read(&sjis_path).expect("read after"),
+            before_disk,
+            "H02-02: disk file must stay untouched on unmappable save error"
+        );
+        assert!(app.shell.doc.is_dirty());
+        assert!(app.notice.is_some());
+        app.notice = None;
+        assert!(
+            !app.request_close(),
+            "H02-02: request_close must abort when Auto-Save on Close hits unmappable chars"
+        );
+        assert!(app.shell.doc.is_dirty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn w17_opus4_h00_07_h02_10_h02_11_autosave_queue_slice_and_link_rebase() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Opus-#4 & H00-07: autosave error clears `autosave_enqueued_commit` for retry, and
+        // stale cancelled `Ok` completes without popping newer queue slots or resetting counter.
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        let cid = app.shell.doc.commit_id();
+        app.shell.doc.mark_recovered_dirty();
+        app.autosave_in_flight = 1;
+        app.autosave_enqueued_commit = Some(cid);
+        app.autosave_queue.push_back((false, cid));
+        let io_err = autosave::AutosaveError::Io {
+            path: dir.path().join("x.ass"),
+            source: std::io::Error::other("disk error"),
+        };
+        assert!(app.handle_autosave_result(Err(io_err)).is_err());
+        assert!(
+            app.autosave_enqueued_commit.is_none(),
+            "Opus-#4: failed autosave must clear autosave_enqueued_commit to permit retry"
+        );
+
+        app.autosave_in_flight = 1;
+        app.cancel_pending_autosaves(); // stale = 1, in_flight = 0, queue = empty
+        app.autosave_in_flight = 1;
+        let cid2 = cid.wrapping_add(5);
+        app.autosave_enqueued_commit = Some(cid2);
+        app.autosave_queue.push_back((false, cid2));
+        let stale_res = app
+            .handle_autosave_result(Ok(dir.path().join("stale.ass")))
+            .expect("stale Ok absorbed cleanly");
+        assert!(stale_res.is_none());
+        assert_eq!(app.autosave_stale_cancellations, 0);
+        assert_eq!(app.autosave_in_flight, 1);
+        assert_eq!(app.autosave_queue.len(), 1);
+        assert!(app.shell.doc.is_autosave_dirty());
+
+        // H02-10: >4,050-line script sliced autosave continues advancing across continuous `amend_text`
+        // typing instead of starving back to offset 0.
+        let mut big = ScriptFile::new_default();
+        {
+            let evs = big.ensure_events_section_mut();
+            for i in 0..4_100usize {
+                evs.insert_event(
+                    i,
+                    AssEvent::dialogue(
+                        AssTime::from_cs(i as u32 * 10),
+                        AssTime::from_cs(i as u32 * 10 + 50),
+                        "Line",
+                    ),
+                );
+            }
+        }
+        let mut big_app = EditorApp::new_without_demo_media(big);
+        big_app.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        big_app
+            .shell
+            .doc
+            .amend_text(4_050, "typing", "Edit 1")
+            .expect("amend 1");
+        big_app
+            .advance_autosave_slice(1_000_000_000)
+            .expect("slice 1");
+        assert!(big_app.autosave_slice.active);
+        let progress1 = big_app.autosave_slice.next_entry_idx;
+        assert!(progress1 > 0);
+        big_app
+            .shell
+            .doc
+            .amend_text(4_050, "typing", "Edit 2")
+            .expect("amend 2");
+        big_app
+            .advance_autosave_slice(1_100_000_000)
+            .expect("slice 2");
+        let saved = big_app
+            .flush_autosave()
+            .expect("flush big")
+            .expect("path big");
+        assert!(saved.exists());
+        let saved_str = std::fs::read_to_string(&saved).expect("read big autosave");
+        assert!(saved_str.contains("Edit 2"));
+
+        // H02-11: `save_garbage_patch_for_dest` rebases relative links when Save As moves folders.
+        let sub_dir1 = dir.path().join("sub1");
+        let sub_dir2 = dir.path().join("sub2");
+        std::fs::create_dir_all(&sub_dir1).expect("mk1");
+        std::fs::create_dir_all(&sub_dir2).expect("mk2");
+        let media_file = dir.path().join("shared.mkv");
+        std::fs::write(&media_file, b"m").expect("write media");
+        let script_path1 = sub_dir1.join("ep.ass");
+        let script_path2 = sub_dir2.join("moved.ass");
+        let ass_rel = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nVideo File: ..\\shared.mkv\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        std::fs::write(&script_path1, ass_rel).expect("write rel");
+        let mut move_app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        move_app.autosave_cfg.autosave_dir = dir.path().to_path_buf();
+        move_app.open_file(&script_path1).expect("open rel");
+        move_app.save_as(&script_path2).expect("save moved");
+        let moved_txt = std::fs::read_to_string(&script_path2).expect("read moved");
+        assert!(
+            moved_txt.contains("shared.mkv"),
+            "H02-11: rebased link should remain valid after Save As: {moved_txt}"
+        );
+    }
+
+    #[test]
+    fn w17_12_15_prefs_second_sub_folds_find_hotkeys_and_gpu_align() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+
+        // Opus-#10, H01-06, H01-12: prefs wiring for max_recent_files (64), check_for_updates
+        // bidirectional opt_in, TimingPrefs, ViewMode from show_video/show_audio, log_max_entries.
+        app.shell.settings.general.max_recent_files = 64;
+        app.shell.settings.general.check_for_updates = false;
+        app.apply_prefs_to_shell();
+        assert_eq!(app.shell.file_menu.max_recent_files, 64);
+        assert!(!app.shell.dialogs.update_checker.dialog.opt_in);
+        app.shell.settings.general.check_for_updates = true;
+        app.shell.settings.timing.adjacent_threshold_ms = 420;
+        app.shell.settings.interface.show_video = false;
+        app.shell.settings.interface.show_audio = true;
+        app.shell.settings.advanced.log_max_entries = 2;
+        app.apply_prefs_to_shell();
+        assert!(app.shell.dialogs.update_checker.dialog.opt_in);
+        assert_eq!(app.shell.dialogs.models.tpp.adjacent_threshold_ms, 420);
+        assert_eq!(app.shell.layout_state.mode, layout::ViewMode::AudioAndSubs);
+        app.push_log_line("a".to_owned());
+        app.push_log_line("b".to_owned());
+        app.push_log_line("c".to_owned());
+        assert_eq!(app.shell.dialogs.log_lines.len(), 2);
+
+        // H05-09 & H05-12: global hotkeys hook executes + rolls back on error; unknown cmds fail.
+        static HOOK_ERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn test_hk_hook(enable: bool) -> Result<(), String> {
+            if enable && HOOK_ERR.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("RegisterHotKey denied".to_owned());
+            }
+            Ok(())
+        }
+        app.set_global_hotkeys_hook(test_hk_hook);
+        HOOK_ERR.store(true, std::sync::atomic::Ordering::Release);
+        app.execute_command("app/toggle/global_hotkeys")
+            .expect("toggle error handled");
+        assert!(!app.is_global_hotkeys_enabled());
+        assert!(app.notice.is_some());
+        app.notice = None;
+        HOOK_ERR.store(false, std::sync::atomic::Ordering::Release);
+        app.execute_command("app/toggle/global_hotkeys")
+            .expect("toggle enable");
+        assert!(app.is_global_hotkeys_enabled());
+        assert!(
+            app.execute_command("bogus/w17_unknown_command_id").is_err(),
+            "H05-12: unknown command must return Err instead of swallowing silently"
+        );
+
+        // W17-12: none of the line-insert commands steal keyboard focus to EditBox.
+        for cmd in [
+            "subtitle/insert/before",
+            "subtitle/insert/after",
+            "subtitle/insert/after/smart",
+            "subtitle/insert/after/videotime",
+        ] {
+            app.shell.editbox.request_focus = false;
+            app.execute_command(cmd).expect("insert cmd");
+            assert!(
+                !app.shell.editbox.request_focus,
+                "W17-12: `{cmd}` must keep focus off EditBox"
+            );
+        }
+
+        // W17-15: sync_audio_snap_and_spans honors modes 0..=3 & include_commented_inactive.
+        let span_script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Prev0\n\
+             Comment: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,PrevComment\n\
+             Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Active2\n\
+             Dialogue: 0,0:00:06.00,0:00:07.00,Default,,0,0,0,,Next3\n\
+             Dialogue: 0,0:00:25.00,0:00:26.00,Default,,0,0,0,,Far4\n",
+        )
+        .value;
+        let mut audio_app = EditorApp::new_without_demo_media(span_script);
+        audio_app.shell.audio.viewport.width_px = 1000.0;
+        audio_app.shell.audio.viewport.ms_per_px = 10.0; // [0..10_000] ms
+        audio_app.shell.audio.viewport.scroll_to_ms(0.0, true);
+        audio_app.shell.doc.set_selection(Some(2), &[2]);
+
+        audio_app.shell.audio.inactive_lines_mode = 0;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 0);
+
+        audio_app.shell.audio.inactive_lines_mode = 1;
+        audio_app.shell.audio.include_commented_inactive = false;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 0);
+        audio_app.shell.audio.include_commented_inactive = true;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 1);
+        assert_eq!(audio_app.shell.audio.inactive_spans[0].start_ms, 2_500);
+
+        audio_app.shell.audio.inactive_lines_mode = 2;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 2);
+
+        audio_app.shell.audio.inactive_lines_mode = 3;
+        audio_app.shell.audio.include_commented_inactive = false;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(
+            audio_app.shell.audio.inactive_spans.len(),
+            2,
+            "Mode 3 visible [0..10_000] excluding comment should include rows 0 and 3 (not 1 or 4)"
+        );
+
+        // H03-05, H03-06, H03-07, H03-08: split strips fold marker; move honors visible_slice();
+        // find_replace Style uses STYLES commit; Stage1 clear_redo fires when non-tracked commit drops redo.
+        let mut fold_script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:05.00,Keep,,0,0,0,,{=1}Alpha\n\
+             Dialogue: 0,0:00:05.00,0:00:07.00,Hide,,0,0,0,,Hidden\n\
+             Dialogue: 0,0:00:07.00,0:00:09.00,Keep,,0,0,0,,Beta\n",
+        )
+        .value;
+        ass_core::write_folds(
+            &mut fold_script,
+            &[ass_core::FoldRange {
+                start: 0,
+                end: 2,
+                collapsed: false,
+                id: 1,
+            }],
+        );
+        let mut grid_app = EditorApp::new_without_demo_media(fold_script);
+        grid_app.shell.grid.filter.open = true;
+        grid_app.shell.grid.filter.text = "Alpha".to_owned();
+        grid_app.shell.grid.filter.text = String::new();
+        grid_app.shell.grid.filter.actor.clear();
+        grid_app.shell.grid.filter.style = "Keep".to_owned();
+        grid_app.sync_ui_from_doc();
+        assert_eq!(grid_app.shell.grid.model.visible_slice(), Some(&[0, 2][..]));
+        grid_app.shell.doc.set_selection(Some(2), &[2]);
+        grid_app
+            .execute_command("grid/move/up")
+            .expect("filtered move up");
+        assert_eq!(
+            grid_app
+                .shell
+                .doc
+                .script()
+                .events()
+                .nth(1)
+                .expect("hidden row 1")
+                .text(),
+            "Hidden",
+            "H03-06: filtered hidden row 1 must stay untouched at index 1"
+        );
+        assert!(
+            grid_app
+                .shell
+                .doc
+                .script()
+                .events()
+                .next()
+                .expect("row 0")
+                .text()
+                .contains("Beta")
+        );
+
+        let rev_before = grid_app.shell.doc.non_text_revision();
+        let replaced = grid_app
+            .apply_find_replace(FindReplaceOptions {
+                query: "Keep",
+                replacement: "Renamed",
+                field: ass_tools::SearchField::Style,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: false,
+                scope: ass_tools::SearchScope::All,
+            })
+            .expect("find replace style");
+        assert_eq!(replaced, 2);
+        assert!(
+            grid_app.shell.doc.non_text_revision() > rev_before,
+            "H03-07: Style replacement must bump non_text_revision"
+        );
+
+        // H08-01 + V04-NEW-01 + H04-12: rotated GPU snapshot-only VideoProvider with \pos seed.
+        struct RotatedGpuVideo(keyframes::Timecodes, Vec<u32>);
+        impl VideoProvider for RotatedGpuVideo {
+            fn width(&self) -> u32 {
+                64
+            }
+            fn height(&self) -> u32 {
+                32
+            }
+            fn frame_count(&self) -> u32 {
+                10
+            }
+            fn timecodes(&self) -> &keyframes::Timecodes {
+                &self.0
+            }
+            fn keyframes(&self) -> &[u32] {
+                &self.1
+            }
+            fn frame_rgba(&self, _f: u32) -> Option<&[u8]> {
+                None
+            }
+            fn display_rotation_deg(&self) -> i32 {
+                90
+            }
+            fn capture_snapshot_rgba(&mut self, _f: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
+                if !raw {
+                    return None;
+                }
+                Some((64, 32, vec![180; 64 * 32 * 4]))
+            }
+        }
+        let align_script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 32\nPlayResY: 64\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(10,12)}Sign\n",
+        )
+        .value;
+        let mut align_app = EditorApp::new_without_demo_media(align_script);
+        let tc = keyframes::Timecodes::from_cfr(24, 1).expect("24fps");
+        align_app.attach_video_provider(Box::new(RotatedGpuVideo(tc, vec![0])), None);
+        assert_eq!(align_app.upright_video_dimensions(), (32, 64));
+        align_app.shell.doc.set_selection(Some(0), &[0]);
+        let opts = align_app.default_align_options_for_active(0);
+        assert_eq!(
+            align_app.default_align_seed_for_active(0, 32, 64, &opts),
+            (10, 12)
+        );
+        align_app
+            .execute_command("video/align")
+            .expect("H08-01 + V04-NEW-01: GPU rotated video/align must succeed");
+
+        // H03-01: SecondSub Undo/Redo syncs EditBox cache, text_buf, and dirty flags immediately.
+        let sec_dir = tempfile::tempdir().expect("sec tempdir");
+        let sec_p = sec_dir.path().join("sec.ass");
+        std::fs::write(
+            &sec_p,
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,InitialSec\n",
+        )
+        .expect("write sec");
+        align_app.open_second_subtitle(&sec_p).expect("open sec");
+        align_app.shell.second_sub_ui.editable = true;
+        if let Some(ref mut sec) = align_app.second_sub {
+            sec.set_mode(second_sub::SecondSubMode::Editable);
+            let before_ev = sec.doc.script().events().next().expect("ev0").clone();
+            let mut after_ev = before_ev.clone();
+            after_ev.set_text("EditedSec");
+            let cmd = EditCommand::ModifyEvent {
+                index: 0,
+                before: Box::new(before_ev),
+                after: Box::new(after_ev),
+            };
+            sec.commit_edit(cmd, CommitType::TEXT, "edit sec")
+                .expect("commit sec");
+        }
+        align_app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        align_app.execute_command("edit/undo").expect("undo sec");
+        assert_eq!(align_app.shell.editbox.text_buf, "InitialSec");
+        assert!(!align_app.shell.file_menu.second_sub_dirty);
+        align_app.execute_command("edit/redo").expect("redo sec");
+        assert_eq!(align_app.shell.editbox.text_buf, "EditedSec");
+        assert!(align_app.shell.file_menu.second_sub_dirty);
+
+        // H03-05: split_selected_at_video_frame strips `{=<fold_id>}` from the second half.
+        let mut split_s = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{=1}SplitMe\n",
+        )
+        .value;
+        ass_core::write_folds(
+            &mut split_s,
+            &[ass_core::FoldRange {
+                start: 0,
+                end: 0,
+                collapsed: false,
+                id: 1,
+            }],
+        );
+        let mut split_app = EditorApp::new_without_demo_media(split_s);
+        split_app.attach_video_provider(
+            Box::new(DummyVideoProvider::new(320, 180, 24_000, 120)),
+            None,
+        );
+        if let Some(ref mut pb) = split_app.shell.playback {
+            pb.seek_line_start(2_000);
+        }
+        split_app.shell.doc.set_selection(Some(0), &[0]);
+        split_app
+            .execute_command("edit/line/split/before")
+            .expect("split before frame");
+        let second_ev = split_app
+            .shell
+            .doc
+            .script()
+            .events()
+            .nth(1)
+            .expect("second half");
+        assert!(
+            !second_ev.text().starts_with("{=1}"),
+            "H03-05: split second half must strip {{=1}} fold prefix, got {:?}",
+            second_ev.text()
+        );
+
+        // H03-08 & V02-NEW-03: Stage1 redo cleared on non-tracked commit + localized clean_whitespace.
+        split_app.stage1_tracker.begin_stage1();
+        split_app
+            .shell
+            .doc
+            .amend_text(0, "typing", "Double  spaces")
+            .expect("amend");
+        split_app.shell.doc.flush_amend().expect("flush");
+        split_app.stage1_tracker.record_commit_at_depth(
+            split_app.shell.doc.undo_len(),
+            &[(
+                split_app
+                    .shell
+                    .doc
+                    .script()
+                    .events()
+                    .next()
+                    .expect("ev")
+                    .stable_id(),
+                reconcile::BoundaryKind::Start,
+                reconcile::TimingProvenance::KeyframeSnapped { frame: 1 },
+                AssTime::from_cs(100),
+            )],
+        );
+        split_app
+            .execute_command("edit/undo")
+            .expect("undo tracked");
+        assert_eq!(split_app.stage1_tracker.tracked_line_count(), 0);
+        split_app.stage1_tracker.clear_redo();
+        split_app
+            .stage1_tracker
+            .on_redo_to_depth(split_app.shell.doc.undo_len().saturating_add(1));
+        assert_eq!(
+            split_app.stage1_tracker.tracked_line_count(),
+            0,
+            "V02-NEW-03: clear_redo must prevent stale provenance replay"
+        );
+        split_app.shell.settings.general.language = "vi_VN".to_owned();
+        split_app.apply_prefs_to_shell();
+        split_app
+            .shell
+            .dialogs
+            .hlouis_clean_opts
+            .collapse_internal_spaces = true;
+        split_app
+            .execute_command("hlouis/clean_whitespace")
+            .expect("clean whitespace vi");
+        assert!(
+            !split_app.shell.status_message.is_empty(),
+            "hlouis/clean_whitespace must emit status message"
+        );
+
+        // H15-08: open_wav_audio clears stale vad_scan_rx & vad_scan_pending_key.
+        let wav_p = sec_dir.path().join("tone.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = hound::WavWriter::create(&wav_p, spec).expect("create wav");
+            for _ in 0..8_000 {
+                w.write_sample(0i16).expect("sample");
+            }
+            w.finalize().expect("finalize");
+        }
+        let (_tx, rx) = std::sync::mpsc::channel();
+        split_app.transport.vad_scan_rx = Some(rx);
+        split_app.transport.vad_scan_pending_key = Some("stale".to_owned());
+        split_app.open_wav_audio(&wav_p).expect("open wav");
+        assert!(split_app.transport.vad_scan_rx.is_none());
+        assert!(split_app.transport.vad_scan_pending_key.is_none());
     }
 }
 

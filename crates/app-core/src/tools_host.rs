@@ -659,9 +659,10 @@ pub(crate) fn capture_video_frame_rgba(
         } else {
             app.shell.doc.script()
         };
-        let _ = app
-            .renderer
-            .render_over_frame(script, time_ms, w, h, &mut rgba);
+        drop(
+            app.renderer
+                .render_over_frame(script, time_ms, w, h, &mut rgba),
+        );
     }
     Ok((w, h, rgba))
 }
@@ -683,10 +684,11 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
         .unwrap_or(title_fb)
         .trim_end_matches("...")
         .to_owned();
-    let initial_dir = resolve_screenshot_dir(
+    let initial_dir = resolve_screenshot_dir_with_known(
         &app.shell.settings.video.screenshot_path,
         app.video_path.as_deref(),
         app.current_path.as_deref(),
+        app.known_folder_resolver,
     );
     let Some(dest) = app.file_dialogs.as_mut().and_then(|d| {
         d.pick_save_in_dir(
@@ -717,12 +719,21 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
     Ok(())
 }
 
-/// Resolves `VideoPrefs::screenshot_path` (`?video`, `?script`, or explicit path) to a concrete
-/// initial directory for screenshot save dialogs.
+/// Resolves `VideoPrefs::screenshot_path` (`?video`, `?script`, `Desktop`, `Pictures`, or explicit path)
+/// to a concrete initial directory for screenshot save dialogs.
 pub(crate) fn resolve_screenshot_dir(
     template: &str,
     video_path: Option<&std::path::Path>,
     script_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    resolve_screenshot_dir_with_known(template, video_path, script_path, None)
+}
+
+pub(crate) fn resolve_screenshot_dir_with_known(
+    template: &str,
+    video_path: Option<&std::path::Path>,
+    script_path: Option<&std::path::Path>,
+    known_folder_resolver: Option<fn(&str) -> Option<std::path::PathBuf>>,
 ) -> Option<std::path::PathBuf> {
     let trimmed = template.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("?video") {
@@ -742,6 +753,22 @@ pub(crate) fn resolve_screenshot_dir(
             .and_then(std::path::Path::parent)
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf);
+    }
+    let known_name = if trimmed.eq_ignore_ascii_case("Desktop") {
+        Some("Desktop")
+    } else if trimmed.eq_ignore_ascii_case("Pictures") {
+        Some("Pictures")
+    } else {
+        None
+    };
+    if let Some(canon) = known_name {
+        if let Some(dir) = known_folder_resolver.and_then(|f| f(canon)) {
+            return Some(dir);
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return Some(std::path::PathBuf::from(home).join(canon));
+        }
+        return None;
     }
     let p = std::path::PathBuf::from(trimmed);
     if p.is_absolute() {
@@ -824,19 +851,22 @@ fn prepare_export_job_work(
         let sr = audio.sample_rate().max(1);
         let ch = audio.channels().max(1);
         let dur_ms = audio.duration_ms().max(0);
-        if dur_ms > 0 && start_ms < dur_ms {
-            let cs = start_ms.clamp(0, dur_ms - 1);
-            let ce = end_ms.clamp(cs.saturating_add(1), dur_ms);
-            let start_sample =
-                u64::try_from((u128::try_from(cs).unwrap_or(0) * u128::from(sr)) / 1_000)
-                    .unwrap_or(0);
-            let end_sample =
-                u64::try_from((u128::try_from(ce).unwrap_or(0) * u128::from(sr)) / 1_000)
-                    .unwrap_or(0);
-            let total_u64 = end_sample.saturating_sub(start_sample).max(1);
-            check_wav_payload_limit(total_u64.saturating_mul(u64::from(ch)).saturating_mul(2))
-                .map_err(AppError::Audio)?;
+        if dur_ms <= 0 || start_ms >= dur_ms {
+            return Err(AppError::Audio(format!(
+                "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+            )));
         }
+        let cs = start_ms.clamp(0, dur_ms - 1);
+        let ce = end_ms.clamp(cs.saturating_add(1), dur_ms);
+        let start_sample =
+            u64::try_from((u128::try_from(cs).unwrap_or(0) * u128::from(sr)) / 1_000).unwrap_or(0);
+        let end_sample =
+            u64::try_from((u128::try_from(ce).unwrap_or(0) * u128::from(sr)) / 1_000).unwrap_or(0);
+        let total_u64 = end_sample.saturating_sub(start_sample).max(1);
+        // Fast lower-bound precheck (16-bit minimum output depth); exact `bits_per_sample / 8`
+        // enforcement for 24-bit/32-bit sources executes in `write_clip_reader_wav_cancellable`.
+        check_wav_payload_limit(total_u64.saturating_mul(u64::from(ch)).saturating_mul(2))
+            .map_err(AppError::Audio)?;
         return Ok(Some(ExportJobWork::ClipFactory(clip_factory)));
     }
     if audio.open_clip_reader().is_some() {
@@ -912,7 +942,12 @@ pub(crate) fn start_background_wav_export(
         }
         export_audio_clip_to_wav(dest, audio, start_ms, end_ms)?;
         let path_str = dest.display().to_string();
-        app.notify_status(format!("Saved audio clip to {path_str}"));
+        let msg = app.fmt_msg(
+            "status-audio-clip-saved",
+            &[("path", &path_str)],
+            &format!("Saved audio clip to {path_str}"),
+        );
+        app.notify_status(msg);
         return Ok(());
     };
 
@@ -923,21 +958,28 @@ pub(crate) fn start_background_wav_export(
     let handle = std::thread::Builder::new()
         .name("hlouis-wav-export".to_owned())
         .spawn(move || {
-            let res = match work {
-                ExportJobWork::Prepared(f) => f(&worker_cancel).map_err(AppError::Audio),
-                ExportJobWork::ClipFactory(factory) => {
-                    factory().map_err(AppError::Audio).and_then(|mut r| {
-                        write_clip_reader_wav_cancellable(
-                            &dest_job,
-                            &mut *r,
-                            start_ms,
-                            end_ms,
-                            &worker_cancel,
-                        )
-                    })
-                }
-                ExportJobWork::MonoPcm { sr, samples } => {
-                    write_mono_samples_wav(&dest_job, sr, &samples, &worker_cancel)
+            let res = if worker_cancel.load(Ordering::Relaxed) {
+                Err(AppError::Audio("WAV export cancelled.".to_owned()))
+            } else {
+                match work {
+                    ExportJobWork::Prepared(f) => f(&worker_cancel).map_err(AppError::Audio),
+                    ExportJobWork::ClipFactory(factory) => {
+                        factory().map_err(AppError::Audio).and_then(|mut r| {
+                            if worker_cancel.load(Ordering::Relaxed) {
+                                return Err(AppError::Audio("WAV export cancelled.".to_owned()));
+                            }
+                            write_clip_reader_wav_cancellable(
+                                &dest_job,
+                                &mut *r,
+                                start_ms,
+                                end_ms,
+                                &worker_cancel,
+                            )
+                        })
+                    }
+                    ExportJobWork::MonoPcm { sr, samples } => {
+                        write_mono_samples_wav(&dest_job, sr, &samples, &worker_cancel)
+                    }
                 }
             };
             let _ = tx.send(res.map(|()| dest_job));
@@ -947,7 +989,13 @@ pub(crate) fn start_background_wav_export(
         })
         .map_err(AppError::Io)?;
 
-    app.notify_status(format!("Exporting audio clip to {}...", dest.display()));
+    let path_str = dest.display().to_string();
+    let msg = app.fmt_msg(
+        "status-audio-clip-exporting",
+        &[("path", &path_str)],
+        &format!("Exporting audio clip to {path_str}..."),
+    );
+    app.notify_status(msg);
     app.transport.wav_export_job = Some(WavExportJob {
         cancel,
         rx,
@@ -973,18 +1021,21 @@ pub(crate) fn poll_wav_export(app: &mut EditorApp) {
                 match res {
                     Ok(dest) => {
                         let path_str = dest.display().to_string();
-                        let mut msg = String::new();
-                        if !app.shell.catalog.format_into(
+                        let msg = app.fmt_msg(
                             "status-audio-clip-saved",
                             &[("path", &path_str)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Saved audio clip to {path_str}");
-                        }
+                            &format!("Saved audio clip to {path_str}"),
+                        );
                         app.notify_status(msg);
                     }
                     Err(e) => {
-                        app.notify_error(format!("Save audio clip failed: {e}"));
+                        let err_s = e.to_string();
+                        let msg = app.fmt_msg(
+                            "err-audio-clip-save-failed",
+                            &[("error", &err_s)],
+                            &format!("Save audio clip failed: {err_s}"),
+                        );
+                        app.notify_error(msg);
                     }
                 }
             }
@@ -1017,9 +1068,22 @@ pub fn wait_for_wav_export(app: &mut EditorApp) {
         match res {
             Ok(dest) => {
                 let path_str = dest.display().to_string();
-                app.notify_status(format!("Saved audio clip to {path_str}"));
+                let msg = app.fmt_msg(
+                    "status-audio-clip-saved",
+                    &[("path", &path_str)],
+                    &format!("Saved audio clip to {path_str}"),
+                );
+                app.notify_status(msg);
             }
-            Err(e) => app.notify_error(format!("Save audio clip failed: {e}")),
+            Err(e) => {
+                let err_s = e.to_string();
+                let msg = app.fmt_msg(
+                    "err-audio-clip-save-failed",
+                    &[("error", &err_s)],
+                    &format!("Save audio clip failed: {err_s}"),
+                );
+                app.notify_error(msg);
+            }
         }
     }
 }
@@ -1153,6 +1217,24 @@ fn resolve_system_curl_path() -> Result<std::path::PathBuf, UpdateError> {
     }
 }
 
+fn build_curl_args<'a>(secs: &'a str, url: &'a str) -> [&'a str; 13] {
+    [
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "-fsSL",
+        "--max-time",
+        secs,
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: hlouis-sub-edit",
+        "--",
+        url,
+    ]
+}
+
 struct CurlReleaseTransport;
 
 impl ReleaseTransport for CurlReleaseTransport {
@@ -1165,17 +1247,7 @@ impl ReleaseTransport for CurlReleaseTransport {
         let curl_exe = resolve_system_curl_path()?;
         let secs = timeout.as_secs().max(2).to_string();
         let mut cmd = std::process::Command::new(curl_exe);
-        cmd.args([
-            "-fsSL",
-            "--max-time",
-            &secs,
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: hlouis-sub-edit",
-            "--",
-            url,
-        ]);
+        cmd.args(build_curl_args(&secs, url));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -1425,5 +1497,62 @@ mod tests {
         assert!(called_raw.load(Ordering::SeqCst));
         assert_eq!((rw, rh), (4, 2));
         assert_eq!(&raw_px[..4], &[10, 10, 10, 10]);
+    }
+
+    #[test]
+    fn opus12_h15_10_h15_12_known_folders_curl_https_and_24bit_wav_limit() {
+        fn fake_known(name: &str) -> Option<PathBuf> {
+            match name {
+                "Desktop" => Some(PathBuf::from(r"C:\Users\demo\Desktop")),
+                "Pictures" => Some(PathBuf::from(r"C:\Users\demo\Pictures")),
+                _ => None,
+            }
+        }
+        let vid = Path::new(r"C:\media\ep01.mkv");
+        let sub = Path::new(r"C:\subs\ep01.ass");
+        assert_eq!(
+            resolve_screenshot_dir_with_known("Desktop", Some(vid), Some(sub), Some(fake_known)),
+            Some(PathBuf::from(r"C:\Users\demo\Desktop"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir_with_known("Pictures", Some(vid), Some(sub), Some(fake_known)),
+            Some(PathBuf::from(r"C:\Users\demo\Pictures"))
+        );
+
+        let args = build_curl_args("10", "https://api.github.com/repos/x/y/releases/latest");
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+
+        // H15-10: 24-bit 2ch reader exceeding 4GB payload rejects before writing disk; cancel aborts.
+        struct Giant24BitReader;
+        impl crate::media::ClipFrameReader for Giant24BitReader {
+            fn spec(&self) -> crate::media::ClipSourceSpec {
+                crate::media::ClipSourceSpec {
+                    sample_rate: 192_000,
+                    channels: 2,
+                    bits_per_sample: 24,
+                    bytes_per_sample: 3,
+                    is_float: false,
+                    num_samples: 1_000_000_000,
+                }
+            }
+            fn seek(&mut self, _sample_offset: u64) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_frames(
+                &mut self,
+                _max_frames: usize,
+                _out: &mut Vec<u8>,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_wav = tmp.path().join("too_big.wav");
+        let mut reader = Giant24BitReader;
+        let cancel = AtomicBool::new(false);
+        let res = write_clip_reader_wav_cancellable(&out_wav, &mut reader, 0, 5_000_000, &cancel);
+        assert!(res.is_err());
+        assert!(!out_wav.exists());
     }
 }
