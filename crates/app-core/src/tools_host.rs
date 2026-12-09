@@ -721,6 +721,7 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
 
 /// Resolves `VideoPrefs::screenshot_path` (`?video`, `?script`, `Desktop`, `Pictures`, or explicit path)
 /// to a concrete initial directory for screenshot save dialogs.
+#[cfg(test)]
 pub(crate) fn resolve_screenshot_dir(
     template: &str,
     video_path: Option<&std::path::Path>,

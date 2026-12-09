@@ -137,8 +137,6 @@ pub struct TransportState {
     pub(crate) vad_scan_rx:
         Option<std::sync::mpsc::Receiver<(String, Vec<timing_controller::SpeechSegment>)>>,
     pub(crate) vad_scan_pending_key: Option<String>,
-    /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for automation/exact lookups (`D-25`).
-    pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
     /// Cached `(frame_count, cfr_or_hash, start_cs, end_cs)` frame-boundary tables (`TimeType::Start` / `TimeType::End`) for Shift Times (`B04`).
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
@@ -209,7 +207,6 @@ impl Default for TransportState {
             retired_mkv_handles: Vec::new(),
             vad_scan_rx: None,
             vad_scan_pending_key: None,
-            cached_frame_times: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
             pending_project_video_pos: None,
@@ -4067,28 +4064,6 @@ impl EditorApp {
             start_ms: i64::from(new_start.as_cs()) * 10,
             end_ms: i64::from(new_end.as_cs()) * 10,
         };
-    }
-
-    /// Cached per-frame timestamp table (cs) for active video timecodes (`D-25`).
-    pub(crate) fn cached_video_frame_times_cs(
-        &mut self,
-        tc: &Timecodes,
-        frame_count: u32,
-    ) -> std::sync::Arc<Vec<u32>> {
-        let count = frame_count.max(1);
-        let h = hash_timecodes_for_cache(tc, count);
-        if let Some((c_cnt, c_hash, ref arc)) = self.transport.cached_frame_times
-            && c_cnt == count
-            && c_hash == h
-        {
-            return std::sync::Arc::clone(arc);
-        }
-        let vec: Vec<u32> = (0..count)
-            .map(|f| tc.frame_to_time_cs(f, TimeType::Exact))
-            .collect();
-        let arc = std::sync::Arc::new(vec);
-        self.transport.cached_frame_times = Some((count, h, std::sync::Arc::clone(&arc)));
-        arc
     }
 
     /// Cached `(TimeType::Start, TimeType::End)` centisecond frame-boundary tables for

@@ -1834,10 +1834,20 @@ fn render_ready_yuv_full_rgba(
     let total_bytes = w.checked_mul(h)?.checked_mul(4)?;
     let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
     let deint_backing = if yuv.deinterlace != render::yuv::DeinterlaceField::Off {
-        let prev =
-            resolve_neighbor_yuv_view(yuv.hw_prev.as_deref(), yuv.prev_planes.as_ref(), yuv, w, h);
-        let next =
-            resolve_neighbor_yuv_view(yuv.hw_next.as_deref(), yuv.next_planes.as_ref(), yuv, w, h);
+        let prev = resolve_neighbor_yuv_view(
+            yuv.hw_prev.as_deref(),
+            yuv.prev_planes.as_deref(),
+            yuv,
+            w,
+            h,
+        );
+        let next = resolve_neighbor_yuv_view(
+            yuv.hw_next.as_deref(),
+            yuv.next_planes.as_deref(),
+            yuv,
+            w,
+            h,
+        );
         Some(deinterlace_semiplanar_yuv(
             &planes,
             prev.as_ref(),

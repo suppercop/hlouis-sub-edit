@@ -622,12 +622,14 @@ pub struct EditBoxState {
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
-    biu_cache: Option<((u8, u64, usize, usize), [bool; 4])>,
+    biu_cache: Option<BiuCacheEntry>,
     vis_cps_cache: Option<VisCpsCache>,
     styles_cache: CachedStyles,
     actor_suggestions: ComboSuggestionCache,
     effect_suggestions: ComboSuggestionCache,
 }
+
+type BiuCacheEntry = ((u8, u64, usize, usize), [bool; 4]);
 
 #[derive(Debug, Clone, Default)]
 struct ComboSuggestionCache {

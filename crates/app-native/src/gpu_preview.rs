@@ -250,27 +250,27 @@ impl GpuPreview {
             },
             Some(Upload::Worker(worker)) => {
                 let (state, ready) = &*worker.shared;
-                let (old, worker_err) = {
+                let res = {
                     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(err) = guard.last_error.take() {
-                        (None, Some(err))
+                        Err((frame, err))
                     } else {
                         let old = guard.pending.replace((self.generation, frame));
                         ready.notify_one();
-                        (old, None)
+                        Ok(old)
                     }
                 };
-                if let Some(reason) = worker_err {
-                    let _ = self.invalidate(true);
-                    self.upload = None;
-                    return GpuSubmitOutcome::FallbackToSoftware { frame, reason };
-                }
-                match old {
-                    Some((_, displaced)) => GpuSubmitOutcome::Frame {
+                match res {
+                    Err((frame, reason)) => {
+                        let _ = self.invalidate(true);
+                        self.upload = None;
+                        GpuSubmitOutcome::FallbackToSoftware { frame, reason }
+                    }
+                    Ok(Some((_, displaced))) => GpuSubmitOutcome::Frame {
                         frame: displaced,
                         show: false,
                     },
-                    None => GpuSubmitOutcome::Queued,
+                    Ok(None) => GpuSubmitOutcome::Queued,
                 }
             }
         }
@@ -332,11 +332,12 @@ impl GpuPreview {
     }
 
     pub(crate) fn take_completed(&mut self, min_request: u64) -> Option<GpuSubmitOutcome> {
+        let shared = match &self.upload {
+            Some(Upload::Worker(worker)) => Arc::clone(&worker.shared),
+            _ => return None,
+        };
         let outcome = {
-            let Some(Upload::Worker(worker)) = &self.upload else {
-                return None;
-            };
-            let (state, ready) = &*worker.shared;
+            let (state, ready) = &*shared;
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             let completed = guard.completed.take()?;
             let err = guard.last_error.take();
@@ -357,11 +358,12 @@ impl GpuPreview {
         min_request: u64,
         timeout: Duration,
     ) -> Option<GpuSubmitOutcome> {
+        let shared = match &self.upload {
+            Some(Upload::Worker(worker)) => Arc::clone(&worker.shared),
+            _ => return None,
+        };
         let outcome = {
-            let Some(Upload::Worker(worker)) = &self.upload else {
-                return None;
-            };
-            let (state, ready) = &*worker.shared;
+            let (state, ready) = &*shared;
             let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             let (mut guard, _) = ready
                 .wait_timeout_while(guard, timeout, |st| {

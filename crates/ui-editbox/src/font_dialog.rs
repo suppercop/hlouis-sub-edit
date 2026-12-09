@@ -471,7 +471,7 @@ impl FontDialogState {
         Some((cur_text, cur_sel))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,

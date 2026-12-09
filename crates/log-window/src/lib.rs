@@ -764,7 +764,7 @@ fn match_unc_users_prefix(bytes: &[u8], start: usize) -> Option<usize> {
         while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
             p += 1;
         }
-        if p == host_start || !bytes.get(p..p + 2).is_some_and(|s| s == br"\\") {
+        if p == host_start || bytes.get(p..p + 2).is_none_or(|s| s != br"\\") {
             return None;
         }
         p += 2;
@@ -772,7 +772,7 @@ fn match_unc_users_prefix(bytes: &[u8], start: usize) -> Option<usize> {
         while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
             p += 1;
         }
-        if p == share_start || !bytes.get(p..p + 2).is_some_and(|s| s == br"\\") {
+        if p == share_start || bytes.get(p..p + 2).is_none_or(|s| s != br"\\") {
             return None;
         }
         p += 2;

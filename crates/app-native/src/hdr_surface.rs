@@ -507,13 +507,16 @@ impl HdrSurface {
             self.configured_size = (0, 0);
         }
         if self.configured_size != (w, h) {
-            let Some(surface) = &self.surface else {
-                return false;
+            let (caps, supports_scrgb) = {
+                let Some(surface) = &self.surface else {
+                    return false;
+                };
+                let caps = surface.get_capabilities(&self.render.adapter);
+                let supports_scrgb = caps
+                    .color_spaces(wgpu::TextureFormat::Rgba16Float)
+                    .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
+                (caps, supports_scrgb)
             };
-            let caps = surface.get_capabilities(&self.render.adapter);
-            let supports_scrgb = caps
-                .color_spaces(wgpu::TextureFormat::Rgba16Float)
-                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
             if !self.apply_scrgb_support(supports_scrgb) {
                 self.teardown_surface();
                 self.monitor_cooldown
@@ -544,6 +547,9 @@ impl HdrSurface {
                 alpha_mode,
                 view_formats: vec![],
                 color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            };
+            let Some(surface) = &self.surface else {
+                return false;
             };
             surface.configure(&self.render.device, &cfg);
             self.configured_size = (w, h);

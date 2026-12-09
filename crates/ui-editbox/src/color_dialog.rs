@@ -1039,7 +1039,7 @@ impl ColorDialogState {
         (id_2d, id_1d, id_a)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1884,16 +1884,16 @@ impl ColorDialogState {
             let clicked_outside = ctx.input(|i| i.pointer.primary_clicked())
                 && ctx
                     .input(|i| i.pointer.interact_pos())
-                    .is_none_or(|p| !self.last_dlg_rect.is_some_and(|r| r.contains(p)));
+                    .is_none_or(|p| self.last_dlg_rect.is_none_or(|r| !r.contains(p)));
             if let Ok((_, Some(rgb))) = sampler.pick_under_cursor_into() {
                 if clicked_outside {
                     self.set_from_rgb_u8([rgb.r, rgb.g, rgb.b], 0);
                     self.eyedropper_active = false;
                     color_changed = true;
                 } else if let Some(ptr) = ctx.input(|i| i.pointer.latest_pos())
-                    && !self.last_dlg_rect.is_some_and(|r| r.contains(ptr))
+                    && self.last_dlg_rect.is_none_or(|r| !r.contains(ptr))
                 {
-                    let sampled = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+                    let picked_color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
                     let chip_pos = ptr + Vec2::new(14.0, 14.0);
                     egui::Area::new(dlg_id.with("desktop_dropper_preview"))
                         .order(egui::Order::Tooltip)
@@ -1907,7 +1907,7 @@ impl ColorDialogState {
                                 .show(ui, |ui| {
                                     let (sw_r, _) =
                                         ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    ui.painter().rect_filled(sw_r, 2.0, sampled);
+                                    ui.painter().rect_filled(sw_r, 2.0, picked_color);
                                 });
                         });
                     ctx.request_repaint();
