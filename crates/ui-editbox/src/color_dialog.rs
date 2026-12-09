@@ -14,8 +14,8 @@ use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::rgba;
 
-/// Fixed logical dimensions of the floating `Select Color` dialog (`~530 x 385 px`).
-pub const COLOR_DIALOG_SIZE: Vec2 = Vec2::new(530.0, 385.0);
+/// Fixed logical dimensions of the floating `Select Color` dialog (`556 x 385 px`).
+pub const COLOR_DIALOG_SIZE: Vec2 = Vec2::new(556.0, 385.0);
 
 const SPECTRUM_2D_SIZE: usize = 210;
 const BAR_1D_HEIGHT: usize = 210;
@@ -133,6 +133,7 @@ pub(crate) struct ColorDialogState {
     pub eyedropper_active: bool,
 
     user_dragged: bool,
+    drag_pos: Option<Pos2>,
     last_auto_pos: Option<Pos2>,
     pub last_dlg_rect: Option<Rect>,
 
@@ -212,6 +213,7 @@ impl Default for ColorDialogState {
             spectrum_mode: SpectrumMode::HsvH,
             eyedropper_active: false,
             user_dragged: false,
+            drag_pos: None,
             last_auto_pos: None,
             last_dlg_rect: None,
             initial_rgb: [255, 255, 255],
@@ -681,6 +683,7 @@ impl ColorDialogState {
         self.open = true;
         self.open_gen = self.open_gen.wrapping_add(1);
         self.user_dragged = false;
+        self.drag_pos = None;
         self.last_auto_pos = None;
         self.last_dlg_rect = None;
     }
@@ -690,6 +693,7 @@ impl ColorDialogState {
         self.eyedropper_active = false;
         self.line_idx = None;
         self.focus_mask = 0;
+        self.drag_pos = None;
     }
 
     pub fn set_from_rgb_u8(&mut self, rgb: [u8; 3], skip_focus_mask: u16) {
@@ -999,10 +1003,21 @@ impl ColorDialogState {
         let viewport = ctx.input(egui::InputState::viewport_rect);
         let auto_pos =
             compute_non_overlapping_pos(viewport, panel_rect, text_rect, COLOR_DIALOG_SIZE);
-        let should_snap_pos = !self.user_dragged && self.last_auto_pos != Some(auto_pos);
-        if should_snap_pos {
+        if !self.user_dragged && self.last_auto_pos != Some(auto_pos) {
             self.last_auto_pos = Some(auto_pos);
+            self.drag_pos = None;
         }
+        let raw_pos = if self.user_dragged {
+            self.drag_pos.unwrap_or(auto_pos)
+        } else {
+            auto_pos
+        };
+        let max_x = (viewport.right() - COLOR_DIALOG_SIZE.x).max(viewport.left());
+        let max_y = (viewport.bottom() - COLOR_DIALOG_SIZE.y).max(viewport.top());
+        let win_pos = Pos2::new(
+            raw_pos.x.clamp(viewport.left(), max_x),
+            raw_pos.y.clamp(viewport.top(), max_y),
+        );
 
         let popup_was_open = egui::Popup::is_any_open(ctx);
         let (tex_2d, tex_1d, tex_alpha) = self.ensure_textures(ctx);
@@ -1016,20 +1031,20 @@ impl ColorDialogState {
         let title = catalog
             .get("editbox-color-dlg-title")
             .unwrap_or("Select Color");
+        let close_label = catalog.get("dlg-close-window").unwrap_or("Close window");
         let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
         let border_col = rgba(palette.border);
         let dlg_bg = rgba(palette.dialog_bg);
         let frame_stroke = Stroke::new(1.0, Color32::BLACK);
 
-        let mut win = egui::Window::new(title)
-            .id(egui::Id::unique((
-                "editbox_color_dlg",
-                self.doc_slot,
-                self.open_gen,
-            )))
-            .open(&mut win_open)
+        let dlg_id = egui::Id::unique(("editbox_color_dlg", self.doc_slot, self.open_gen));
+        let win = egui::Window::new(title)
+            .id(dlg_id)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .movable(false)
+            .current_pos(win_pos)
             .default_size(COLOR_DIALOG_SIZE)
             .min_size(COLOR_DIALOG_SIZE)
             .max_size(COLOR_DIALOG_SIZE)
@@ -1038,64 +1053,664 @@ impl ColorDialogState {
                 egui::Frame::window(&ctx.style_of(ctx.theme()))
                     .fill(dlg_bg)
                     .stroke(Stroke::new(1.0, border_col))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .default_pos(auto_pos);
-        if should_snap_pos {
-            win = win.current_pos(auto_pos);
-        }
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::ZERO),
+            );
 
         let win_resp = win.show(ctx, |ui| {
-            let content_w = COLOR_DIALOG_SIZE.x - 20.0;
-            ui.set_width(content_w);
-            ui.set_max_width(content_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            let inner_w = ui.available_width().max(COLOR_DIALOG_SIZE.x - 4.0);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (closed_x, drag_delta) =
+                crate::show_floating_caption_bar(ui, dlg_id, title, close_label, inner_w, palette);
+            if closed_x {
+                win_open = false;
+            }
+            if drag_delta != Vec2::ZERO {
+                self.user_dragged = true;
+                self.drag_pos = Some(win_pos + drag_delta);
+            }
 
-            ui.horizontal_top(|ui| {
-                // ── Left Group: Color spectrum ─────────────────────────────────────────
-                ui_theme::titled_group_box(
-                    ui,
-                    catalog
-                        .get("editbox-color-spectrum-group")
-                        .unwrap_or("Color spectrum"),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            let spec_inner_w = 250.0;
-                            ui.set_width(spec_inner_w);
-                            ui.set_max_width(spec_inner_w);
-                            ui.horizontal(|ui| {
-                                let mode_lbl = ui.label(
-                                    catalog
-                                        .get("editbox-color-spectrum-mode")
-                                        .unwrap_or("Spectrum mode:"),
-                                );
-                                let mode_resp = egui::ComboBox::from_id_salt((
-                                    "color_spec_mode",
-                                    self.open_gen,
-                                ))
-                                .width(74.0)
-                                .selected_text(self.spectrum_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for mode in SpectrumMode::ALL {
-                                        ui.selectable_value(
-                                            &mut self.spectrum_mode,
-                                            mode,
-                                            mode.label(),
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    let content_w = inner_w - 20.0;
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+                    ui.horizontal_top(|ui| {
+                        // ── Left Group: Color spectrum ─────────────────────────────────────────
+                        ui_theme::titled_group_box(
+                            ui,
+                            catalog
+                                .get("editbox-color-spectrum-group")
+                                .unwrap_or("Color spectrum"),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    let spec_inner_w = 250.0;
+                                    ui.set_width(spec_inner_w);
+                                    ui.set_max_width(spec_inner_w);
+                                    ui.horizontal(|ui| {
+                                        let mode_lbl = ui.label(
+                                            catalog
+                                                .get("editbox-color-spectrum-mode")
+                                                .unwrap_or("Spectrum mode:"),
                                         );
-                                    }
-                                })
-                                .response;
-                                let _ = mode_resp.labelled_by(mode_lbl.id);
-                                let (sw_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(34.0, 20.0), Sense::hover());
+                                        let mode_resp = egui::ComboBox::from_id_salt((
+                                            "color_spec_mode",
+                                            self.open_gen,
+                                        ))
+                                        .width(74.0)
+                                        .selected_text(self.spectrum_mode.label())
+                                        .show_ui(ui, |ui| {
+                                            for mode in SpectrumMode::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.spectrum_mode,
+                                                    mode,
+                                                    mode.label(),
+                                                );
+                                            }
+                                        })
+                                        .response;
+                                        let _ = mode_resp.labelled_by(mode_lbl.id);
+                                        let (sw_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(34.0, 20.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            sw_rect,
+                                            0.0,
+                                            Color32::from_rgb(
+                                                self.rgb_u8[0],
+                                                self.rgb_u8[1],
+                                                self.rgb_u8[2],
+                                            ),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            sw_rect,
+                                            0.0,
+                                            Stroke::new(1.0, border_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                                        // 210x210 interactive 2D spectrum
+                                        let (r2d, resp2d) = ui.allocate_exact_size(
+                                            Vec2::splat(SPECTRUM_2D_SIZE as f32),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if a11y_enabled {
+                                            a11y::emit_readout(
+                                                ui.ctx(),
+                                                resp2d.id,
+                                                catalog
+                                                    .get("editbox-color-spectrum-a11y")
+                                                    .unwrap_or("2D color spectrum"),
+                                                self.ass_buf.as_str(),
+                                                r2d,
+                                            );
+                                        }
+                                        ui.painter().image(
+                                            tex_2d,
+                                            r2d,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            r2d,
+                                            0.0,
+                                            frame_stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+
+                                        if (resp2d.clicked() || resp2d.dragged())
+                                            && let Some(pos) = resp2d.interact_pointer_pos()
+                                        {
+                                            let nx = f64::from((pos.x - r2d.left()) / r2d.width())
+                                                .clamp(0.0, 1.0);
+                                            let ny = f64::from((pos.y - r2d.top()) / r2d.height())
+                                                .clamp(0.0, 1.0);
+                                            self.set_2d_coords(nx, ny);
+                                            color_changed = true;
+                                        }
+
+                                        let (cx, cy, cz) = self.spectrum_coords();
+                                        #[allow(clippy::cast_possible_truncation)]
+                                        let mark_pos = Pos2::new(
+                                            r2d.left() + (cx as f32) * r2d.width(),
+                                            r2d.top() + (cy as f32) * r2d.height(),
+                                        );
+                                        paint_crosshair(ui.painter(), r2d, mark_pos);
+
+                                        // 16x210 1D channel slider bar
+                                        let (r1d, resp1d) = ui.allocate_exact_size(
+                                            Vec2::new(BAR_WIDTH, BAR_1D_HEIGHT as f32),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if a11y_enabled {
+                                            a11y::emit_readout(
+                                                ui.ctx(),
+                                                resp1d.id,
+                                                catalog
+                                                    .get("editbox-color-slider-a11y")
+                                                    .unwrap_or("1D color channel slider"),
+                                                self.spectrum_mode.label(),
+                                                r1d,
+                                            );
+                                        }
+                                        ui.painter().image(
+                                            tex_1d,
+                                            r1d,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            r1d,
+                                            0.0,
+                                            frame_stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if (resp1d.clicked() || resp1d.dragged())
+                                            && let Some(pos) = resp1d.interact_pointer_pos()
+                                        {
+                                            let nz = f64::from((pos.y - r1d.top()) / r1d.height())
+                                                .clamp(0.0, 1.0);
+                                            self.set_1d_coord(nz);
+                                            color_changed = true;
+                                        }
+                                        #[allow(clippy::cast_possible_truncation)]
+                                        paint_bar_cursor(ui.painter(), r1d, cz as f32);
+
+                                        // 16x210 checkerboard Alpha slider bar
+                                        let (ra, respa) = ui.allocate_exact_size(
+                                            Vec2::new(BAR_WIDTH, BAR_1D_HEIGHT as f32),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if a11y_enabled {
+                                            a11y::emit_readout(
+                                                ui.ctx(),
+                                                respa.id,
+                                                catalog
+                                                    .get("editbox-color-alpha-slider-a11y")
+                                                    .unwrap_or("Alpha transparency slider"),
+                                                self.alpha_buf.as_str(),
+                                                ra,
+                                            );
+                                        }
+                                        ui.painter().image(
+                                            tex_alpha,
+                                            ra,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            ra,
+                                            0.0,
+                                            frame_stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if (respa.clicked() || respa.dragged())
+                                            && let Some(pos) = respa.interact_pointer_pos()
+                                        {
+                                            let na =
+                                                ((pos.y - ra.top()) / ra.height()).clamp(0.0, 1.0);
+                                            #[allow(
+                                                clippy::cast_possible_truncation,
+                                                clippy::cast_sign_loss
+                                            )]
+                                            let new_alpha = (na * 255.0).round() as u8;
+                                            if new_alpha != self.alpha {
+                                                self.alpha = new_alpha;
+                                                sync_u8_buf(&mut self.alpha_buf, new_alpha);
+                                                color_changed = true;
+                                            }
+                                        }
+                                        paint_bar_cursor(
+                                            ui.painter(),
+                                            ra,
+                                            f32::from(self.alpha) / 255.0,
+                                        );
+                                    });
+                                });
+                            },
+                        );
+
+                        // ── Right Column: RGB color, HSL/HSV color, Eyedropper + 32 Swatches ──
+                        ui.vertical(|ui| {
+                            let right_w = 262.0;
+                            ui.set_width(right_w);
+                            ui.set_max_width(right_w);
+
+                            // RGB color group
+                            ui_theme::titled_group_box(
+                                ui,
+                                catalog
+                                    .get("editbox-color-rgb-group")
+                                    .unwrap_or("RGB color"),
+                                |ui| {
+                                    ui.set_width(right_w - 16.0);
+                                    ui.set_max_width(right_w - 16.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(96.0);
+                                            ui.set_max_width(96.0);
+                                            let r_lbl =
+                                                catalog.get("editbox-color-red").unwrap_or("Red:");
+                                            let g_lbl = catalog
+                                                .get("editbox-color-green")
+                                                .unwrap_or("Green:");
+                                            let b_lbl = catalog
+                                                .get("editbox-color-blue")
+                                                .unwrap_or("Blue:");
+                                            if let Some(nr) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_red", self.open_gen),
+                                                    label: r_lbl,
+                                                    cur_val: self.rgb_u8[0],
+                                                    mask_bit: FOCUS_RED,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.red_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let mut next = self.rgb_u8;
+                                                next[0] = nr;
+                                                self.set_from_rgb_u8(next, self.focus_mask);
+                                                color_changed = true;
+                                            }
+                                            if let Some(ng) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_green", self.open_gen),
+                                                    label: g_lbl,
+                                                    cur_val: self.rgb_u8[1],
+                                                    mask_bit: FOCUS_GREEN,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.green_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let mut next = self.rgb_u8;
+                                                next[1] = ng;
+                                                self.set_from_rgb_u8(next, self.focus_mask);
+                                                color_changed = true;
+                                            }
+                                            if let Some(nb) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_blue", self.open_gen),
+                                                    label: b_lbl,
+                                                    cur_val: self.rgb_u8[2],
+                                                    mask_bit: FOCUS_BLUE,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.blue_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let mut next = self.rgb_u8;
+                                                next[2] = nb;
+                                                self.set_from_rgb_u8(next, self.focus_mask);
+                                                color_changed = true;
+                                            }
+                                        });
+
+                                        ui.vertical(|ui| {
+                                            ui.set_width(138.0);
+                                            ui.set_max_width(138.0);
+                                            let ass_lbl =
+                                                catalog.get("editbox-color-ass").unwrap_or("ASS:");
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let lbl_w = 40.0;
+                                                let lbl_resp = ui.add_sized(
+                                                    Vec2::new(lbl_w, 18.0),
+                                                    egui::Label::new(ass_lbl),
+                                                );
+                                                let resp = ui.add_sized(
+                                                    Vec2::new(92.0, 20.0),
+                                                    TextEdit::singleline(&mut self.ass_buf)
+                                                        .id_salt(("c_ass", self.open_gen))
+                                                        .desired_width(88.0),
+                                                );
+                                                let resp = resp.labelled_by(lbl_resp.id);
+                                                if a11y_enabled {
+                                                    a11y::set_label_and_value(
+                                                        ui.ctx(),
+                                                        resp.id,
+                                                        ass_lbl,
+                                                        &self.ass_buf,
+                                                    );
+                                                }
+                                                if resp.has_focus() {
+                                                    self.focus_mask |= FOCUS_ASS;
+                                                } else {
+                                                    self.focus_mask &= !FOCUS_ASS;
+                                                }
+                                                if resp.changed()
+                                                    && let Some(parsed) =
+                                                        parse_ass_bgr_input(&self.ass_buf)
+                                                {
+                                                    self.set_from_rgb_u8(parsed, self.focus_mask);
+                                                    color_changed = true;
+                                                }
+                                                if resp.lost_focus() {
+                                                    format_ass_bgr_into(
+                                                        self.rgb_u8,
+                                                        &mut self.ass_buf,
+                                                    );
+                                                }
+                                            });
+
+                                            let html_lbl = catalog
+                                                .get("editbox-color-html")
+                                                .unwrap_or("HTML:");
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let lbl_w = 40.0;
+                                                let lbl_resp = ui.add_sized(
+                                                    Vec2::new(lbl_w, 18.0),
+                                                    egui::Label::new(html_lbl),
+                                                );
+                                                let resp = ui.add_sized(
+                                                    Vec2::new(92.0, 20.0),
+                                                    TextEdit::singleline(&mut self.html_buf)
+                                                        .id_salt(("c_html", self.open_gen))
+                                                        .desired_width(88.0),
+                                                );
+                                                let resp = resp.labelled_by(lbl_resp.id);
+                                                if a11y_enabled {
+                                                    a11y::set_label_and_value(
+                                                        ui.ctx(),
+                                                        resp.id,
+                                                        html_lbl,
+                                                        &self.html_buf,
+                                                    );
+                                                }
+                                                if resp.has_focus() {
+                                                    self.focus_mask |= FOCUS_HTML;
+                                                } else {
+                                                    self.focus_mask &= !FOCUS_HTML;
+                                                }
+                                                if resp.changed()
+                                                    && let Some(parsed) =
+                                                        parse_html_rgb_input(&self.html_buf)
+                                                {
+                                                    self.set_from_rgb_u8(parsed, self.focus_mask);
+                                                    color_changed = true;
+                                                }
+                                                if resp.lost_focus() {
+                                                    format_html_rgb_into(
+                                                        self.rgb_u8,
+                                                        &mut self.html_buf,
+                                                    );
+                                                }
+                                            });
+
+                                            let alpha_lbl = catalog
+                                                .get("editbox-color-alpha")
+                                                .unwrap_or("Alpha:");
+                                            if let Some(na) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_alpha", self.open_gen),
+                                                    label: alpha_lbl,
+                                                    cur_val: self.alpha,
+                                                    mask_bit: FOCUS_ALPHA,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.alpha_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                self.alpha = na;
+                                                sync_u8_buf(&mut self.alpha_buf, na);
+                                                color_changed = true;
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+
+                            // HSL color + HSV color side-by-side
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let half_w = (right_w - 6.0) * 0.5;
+                                let hue_lbl = catalog.get("editbox-color-hue").unwrap_or("Hue:");
+                                let sat_lbl = catalog.get("editbox-color-sat").unwrap_or("Sat.:");
+                                let lum_lbl = catalog.get("editbox-color-lum").unwrap_or("Lum.:");
+                                let val_lbl =
+                                    catalog.get("editbox-color-value").unwrap_or("Value:");
+
+                                ui_theme::titled_group_box(
+                                    ui,
+                                    catalog
+                                        .get("editbox-color-hsl-group")
+                                        .unwrap_or("HSL color"),
+                                    |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(half_w - 16.0);
+                                            ui.set_max_width(half_w - 16.0);
+                                            let cur_hsl = f64_to_aegisub_255(self.hsl_f);
+                                            if let Some(nh) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsl_h", self.open_gen),
+                                                    label: hue_lbl,
+                                                    cur_val: cur_hsl[0],
+                                                    mask_bit: FOCUS_HSL_H,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsl_h_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    nh, cur_hsl[1], cur_hsl[2],
+                                                ]);
+                                                self.set_from_hsl_f64(
+                                                    [f[0], self.hsl_f[1], self.hsl_f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                            if let Some(ns) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsl_s", self.open_gen),
+                                                    label: sat_lbl,
+                                                    cur_val: cur_hsl[1],
+                                                    mask_bit: FOCUS_HSL_S,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsl_s_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    cur_hsl[0], ns, cur_hsl[2],
+                                                ]);
+                                                self.set_from_hsl_f64(
+                                                    [self.hsl_f[0], f[1], self.hsl_f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                            if let Some(nl) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsl_l", self.open_gen),
+                                                    label: lum_lbl,
+                                                    cur_val: cur_hsl[2],
+                                                    mask_bit: FOCUS_HSL_L,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsl_l_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    cur_hsl[0], cur_hsl[1], nl,
+                                                ]);
+                                                self.set_from_hsl_f64(
+                                                    [self.hsl_f[0], self.hsl_f[1], f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                        });
+                                    },
+                                );
+
+                                ui_theme::titled_group_box(
+                                    ui,
+                                    catalog
+                                        .get("editbox-color-hsv-group")
+                                        .unwrap_or("HSV color"),
+                                    |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(half_w - 16.0);
+                                            ui.set_max_width(half_w - 16.0);
+                                            let cur_hsv = f64_to_aegisub_255(self.hsv_f);
+                                            if let Some(nh) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsv_h", self.open_gen),
+                                                    label: hue_lbl,
+                                                    cur_val: cur_hsv[0],
+                                                    mask_bit: FOCUS_HSV_H,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsv_h_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    nh, cur_hsv[1], cur_hsv[2],
+                                                ]);
+                                                self.set_from_hsv_f64(
+                                                    [f[0], self.hsv_f[1], self.hsv_f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                            if let Some(ns) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsv_s", self.open_gen),
+                                                    label: sat_lbl,
+                                                    cur_val: cur_hsv[1],
+                                                    mask_bit: FOCUS_HSV_S,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsv_s_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    cur_hsv[0], ns, cur_hsv[2],
+                                                ]);
+                                                self.set_from_hsv_f64(
+                                                    [self.hsv_f[0], f[1], self.hsv_f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                            if let Some(nv) = u8_spin_row(
+                                                ui,
+                                                SpinSpec {
+                                                    id_salt: ("c_hsv_v", self.open_gen),
+                                                    label: val_lbl,
+                                                    cur_val: cur_hsv[2],
+                                                    mask_bit: FOCUS_HSV_V,
+                                                    palette,
+                                                    a11y_enabled,
+                                                },
+                                                &mut self.hsv_v_buf,
+                                                &mut self.focus_mask,
+                                            ) {
+                                                let f = aegisub_255_to_f64([
+                                                    cur_hsv[0], cur_hsv[1], nv,
+                                                ]);
+                                                self.set_from_hsv_f64(
+                                                    [self.hsv_f[0], self.hsv_f[1], f[2]],
+                                                    self.focus_mask,
+                                                );
+                                                color_changed = true;
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+
+                            // Eyedropper + 38x38 split swatch + 2x16 32-slot Palette grid
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let drop_tip = catalog
+                                    .get("editbox-color-eyedropper-tip")
+                                    .unwrap_or("Pick color from video");
+                                let drop_a11y = catalog
+                                    .get("editbox-color-eyedropper-a11y")
+                                    .unwrap_or("Pick color from video");
+                                if paint_eyedropper_button(
+                                    ui,
+                                    self.eyedropper_active,
+                                    palette,
+                                    drop_tip,
+                                    drop_a11y,
+                                    a11y_enabled,
+                                ) {
+                                    self.eyedropper_active = !self.eyedropper_active;
+                                }
+
+                                // 38x38 active/initial split swatch
+                                let (sw_rect, sw_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                if a11y_enabled {
+                                    a11y::emit_readout(
+                                        ui.ctx(),
+                                        sw_resp.id,
+                                        catalog
+                                            .get("editbox-color-swatch-a11y")
+                                            .unwrap_or("Active color preview"),
+                                        self.ass_buf.as_str(),
+                                        sw_rect,
+                                    );
+                                }
+                                let new_col = Color32::from_rgb(
+                                    self.rgb_u8[0],
+                                    self.rgb_u8[1],
+                                    self.rgb_u8[2],
+                                );
+                                let old_col = Color32::from_rgb(
+                                    self.initial_rgb[0],
+                                    self.initial_rgb[1],
+                                    self.initial_rgb[2],
+                                );
+                                let half_y = sw_rect.center().y;
                                 ui.painter().rect_filled(
-                                    sw_rect,
-                                    0.0,
-                                    Color32::from_rgb(
-                                        self.rgb_u8[0],
-                                        self.rgb_u8[1],
-                                        self.rgb_u8[2],
+                                    Rect::from_min_max(
+                                        sw_rect.min,
+                                        Pos2::new(sw_rect.max.x, half_y),
                                     ),
+                                    0.0,
+                                    new_col,
+                                );
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(sw_rect.min.x, half_y),
+                                        sw_rect.max,
+                                    ),
+                                    0.0,
+                                    old_col,
                                 );
                                 ui.painter().rect_stroke(
                                     sw_rect,
@@ -1103,632 +1718,89 @@ impl ColorDialogState {
                                     Stroke::new(1.0, border_col),
                                     egui::StrokeKind::Inside,
                                 );
-                            });
 
-                            ui.add_space(4.0);
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-
-                                // 210x210 interactive 2D spectrum
-                                let (r2d, resp2d) = ui.allocate_exact_size(
-                                    Vec2::splat(SPECTRUM_2D_SIZE as f32),
-                                    Sense::click_and_drag(),
-                                );
-                                if a11y_enabled {
-                                    a11y::emit_readout(
-                                        ui.ctx(),
-                                        resp2d.id,
-                                        catalog
-                                            .get("editbox-color-spectrum-a11y")
-                                            .unwrap_or("2D color spectrum"),
-                                        self.ass_buf.as_str(),
-                                        r2d,
-                                    );
+                                // 2x16 32-slot Palette grid (zero extra allocation loop)
+                                let cell_w = 10.0;
+                                let cell_h = 19.0;
+                                let pal_spacer =
+                                    (right_w - 32.0 - 6.0 - 38.0 - 6.0 - cell_w * 16.0).max(0.0);
+                                if pal_spacer > 0.0 {
+                                    ui.add_space(pal_spacer);
                                 }
-                                ui.painter().image(
-                                    tex_2d,
-                                    r2d,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                                ui.painter().rect_stroke(
-                                    r2d,
-                                    0.0,
-                                    frame_stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-
-                                if (resp2d.clicked() || resp2d.dragged())
-                                    && let Some(pos) = resp2d.interact_pointer_pos()
-                                {
-                                    let nx = f64::from((pos.x - r2d.left()) / r2d.width())
-                                        .clamp(0.0, 1.0);
-                                    let ny = f64::from((pos.y - r2d.top()) / r2d.height())
-                                        .clamp(0.0, 1.0);
-                                    self.set_2d_coords(nx, ny);
-                                    color_changed = true;
-                                }
-
-                                let (cx, cy, cz) = self.spectrum_coords();
-                                #[allow(clippy::cast_possible_truncation)]
-                                let mark_pos = Pos2::new(
-                                    r2d.left() + (cx as f32) * r2d.width(),
-                                    r2d.top() + (cy as f32) * r2d.height(),
-                                );
-                                paint_crosshair(ui.painter(), r2d, mark_pos);
-
-                                // 16x210 1D channel slider bar
-                                let (r1d, resp1d) = ui.allocate_exact_size(
-                                    Vec2::new(BAR_WIDTH, BAR_1D_HEIGHT as f32),
-                                    Sense::click_and_drag(),
-                                );
-                                if a11y_enabled {
-                                    a11y::emit_readout(
-                                        ui.ctx(),
-                                        resp1d.id,
-                                        catalog
-                                            .get("editbox-color-slider-a11y")
-                                            .unwrap_or("1D color channel slider"),
-                                        self.spectrum_mode.label(),
-                                        r1d,
-                                    );
-                                }
-                                ui.painter().image(
-                                    tex_1d,
-                                    r1d,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                                ui.painter().rect_stroke(
-                                    r1d,
-                                    0.0,
-                                    frame_stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if (resp1d.clicked() || resp1d.dragged())
-                                    && let Some(pos) = resp1d.interact_pointer_pos()
-                                {
-                                    let nz = f64::from((pos.y - r1d.top()) / r1d.height())
-                                        .clamp(0.0, 1.0);
-                                    self.set_1d_coord(nz);
-                                    color_changed = true;
-                                }
-                                #[allow(clippy::cast_possible_truncation)]
-                                paint_bar_cursor(ui.painter(), r1d, cz as f32);
-
-                                // 16x210 checkerboard Alpha slider bar
-                                let (ra, respa) = ui.allocate_exact_size(
-                                    Vec2::new(BAR_WIDTH, BAR_1D_HEIGHT as f32),
-                                    Sense::click_and_drag(),
-                                );
-                                if a11y_enabled {
-                                    a11y::emit_readout(
-                                        ui.ctx(),
-                                        respa.id,
-                                        catalog
-                                            .get("editbox-color-alpha-slider-a11y")
-                                            .unwrap_or("Alpha transparency slider"),
-                                        self.alpha_buf.as_str(),
-                                        ra,
-                                    );
-                                }
-                                ui.painter().image(
-                                    tex_alpha,
-                                    ra,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                                ui.painter().rect_stroke(
-                                    ra,
-                                    0.0,
-                                    frame_stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if (respa.clicked() || respa.dragged())
-                                    && let Some(pos) = respa.interact_pointer_pos()
-                                {
-                                    let na = ((pos.y - ra.top()) / ra.height()).clamp(0.0, 1.0);
-                                    #[allow(
-                                        clippy::cast_possible_truncation,
-                                        clippy::cast_sign_loss
-                                    )]
-                                    let new_alpha = (na * 255.0).round() as u8;
-                                    if new_alpha != self.alpha {
-                                        self.alpha = new_alpha;
-                                        sync_u8_buf(&mut self.alpha_buf, new_alpha);
-                                        color_changed = true;
+                                let pal_a11y = catalog
+                                    .get("editbox-color-palette-swatch-a11y")
+                                    .unwrap_or("Palette swatch");
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for row in 0..2 {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            for col in 0..16 {
+                                                let slot_idx = row * 16 + col;
+                                                let col32 = recent_palette[slot_idx];
+                                                let (cell_r, cell_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(cell_w, cell_h),
+                                                    Sense::click(),
+                                                );
+                                                if a11y_enabled {
+                                                    a11y::emit_button(
+                                                        ui.ctx(),
+                                                        cell_resp.id,
+                                                        pal_a11y,
+                                                        cell_r,
+                                                    );
+                                                }
+                                                ui.painter().rect_filled(cell_r, 0.0, col32);
+                                                let stroke = if cell_resp.hovered() {
+                                                    Stroke::new(1.5, rgba(palette.focus_ring))
+                                                } else {
+                                                    Stroke::new(0.75, Color32::BLACK)
+                                                };
+                                                ui.painter().rect_stroke(
+                                                    cell_r,
+                                                    0.0,
+                                                    stroke,
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                if cell_resp.clicked() {
+                                                    self.set_from_rgb_u8(
+                                                        [col32.r(), col32.g(), col32.b()],
+                                                        0,
+                                                    );
+                                                    color_changed = true;
+                                                }
+                                            }
+                                        });
                                     }
-                                }
-                                paint_bar_cursor(ui.painter(), ra, f32::from(self.alpha) / 255.0);
+                                });
                             });
                         });
-                    },
-                );
+                    });
 
-                // ── Right Column: RGB color, HSL/HSV color, Eyedropper + 32 Swatches ──
-                ui.vertical(|ui| {
-                    let right_w = 236.0;
-                    ui.set_width(right_w);
-                    ui.set_max_width(right_w);
-
-                    // RGB color group
-                    ui_theme::titled_group_box(
+                    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+                    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+                    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+                    let footer = ui_theme::dialog_footer_buttons(
                         ui,
-                        catalog
-                            .get("editbox-color-rgb-group")
-                            .unwrap_or("RGB color"),
-                        |ui| {
-                            ui.set_width(right_w - 18.0);
-                            ui.set_max_width(right_w - 18.0);
-                            ui.horizontal_top(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(96.0);
-                                    ui.set_max_width(96.0);
-                                    let r_lbl = catalog.get("editbox-color-red").unwrap_or("Red:");
-                                    let g_lbl =
-                                        catalog.get("editbox-color-green").unwrap_or("Green:");
-                                    let b_lbl =
-                                        catalog.get("editbox-color-blue").unwrap_or("Blue:");
-                                    if let Some(nr) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_red", self.open_gen),
-                                            label: r_lbl,
-                                            cur_val: self.rgb_u8[0],
-                                            mask_bit: FOCUS_RED,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.red_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let mut next = self.rgb_u8;
-                                        next[0] = nr;
-                                        self.set_from_rgb_u8(next, self.focus_mask);
-                                        color_changed = true;
-                                    }
-                                    if let Some(ng) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_green", self.open_gen),
-                                            label: g_lbl,
-                                            cur_val: self.rgb_u8[1],
-                                            mask_bit: FOCUS_GREEN,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.green_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let mut next = self.rgb_u8;
-                                        next[1] = ng;
-                                        self.set_from_rgb_u8(next, self.focus_mask);
-                                        color_changed = true;
-                                    }
-                                    if let Some(nb) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_blue", self.open_gen),
-                                            label: b_lbl,
-                                            cur_val: self.rgb_u8[2],
-                                            mask_bit: FOCUS_BLUE,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.blue_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let mut next = self.rgb_u8;
-                                        next[2] = nb;
-                                        self.set_from_rgb_u8(next, self.focus_mask);
-                                        color_changed = true;
-                                    }
-                                });
-
-                                ui.vertical(|ui| {
-                                    ui.set_width(114.0);
-                                    ui.set_max_width(114.0);
-                                    let ass_lbl =
-                                        catalog.get("editbox-color-ass").unwrap_or("ASS:");
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let lbl_w = 38.0;
-                                        let lbl_resp = ui.add_sized(
-                                            Vec2::new(lbl_w, 18.0),
-                                            egui::Label::new(ass_lbl),
-                                        );
-                                        let resp = ui.add_sized(
-                                            Vec2::new(72.0, 20.0),
-                                            TextEdit::singleline(&mut self.ass_buf)
-                                                .id_salt(("c_ass", self.open_gen))
-                                                .desired_width(68.0),
-                                        );
-                                        let resp = resp.labelled_by(lbl_resp.id);
-                                        if a11y_enabled {
-                                            a11y::set_label_and_value(
-                                                ui.ctx(),
-                                                resp.id,
-                                                ass_lbl,
-                                                &self.ass_buf,
-                                            );
-                                        }
-                                        if resp.has_focus() {
-                                            self.focus_mask |= FOCUS_ASS;
-                                        } else {
-                                            self.focus_mask &= !FOCUS_ASS;
-                                        }
-                                        if resp.changed()
-                                            && let Some(parsed) = parse_ass_bgr_input(&self.ass_buf)
-                                        {
-                                            self.set_from_rgb_u8(parsed, self.focus_mask);
-                                            color_changed = true;
-                                        }
-                                        if resp.lost_focus() {
-                                            format_ass_bgr_into(self.rgb_u8, &mut self.ass_buf);
-                                        }
-                                    });
-
-                                    let html_lbl =
-                                        catalog.get("editbox-color-html").unwrap_or("HTML:");
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let lbl_w = 38.0;
-                                        let lbl_resp = ui.add_sized(
-                                            Vec2::new(lbl_w, 18.0),
-                                            egui::Label::new(html_lbl),
-                                        );
-                                        let resp = ui.add_sized(
-                                            Vec2::new(72.0, 20.0),
-                                            TextEdit::singleline(&mut self.html_buf)
-                                                .id_salt(("c_html", self.open_gen))
-                                                .desired_width(68.0),
-                                        );
-                                        let resp = resp.labelled_by(lbl_resp.id);
-                                        if a11y_enabled {
-                                            a11y::set_label_and_value(
-                                                ui.ctx(),
-                                                resp.id,
-                                                html_lbl,
-                                                &self.html_buf,
-                                            );
-                                        }
-                                        if resp.has_focus() {
-                                            self.focus_mask |= FOCUS_HTML;
-                                        } else {
-                                            self.focus_mask &= !FOCUS_HTML;
-                                        }
-                                        if resp.changed()
-                                            && let Some(parsed) =
-                                                parse_html_rgb_input(&self.html_buf)
-                                        {
-                                            self.set_from_rgb_u8(parsed, self.focus_mask);
-                                            color_changed = true;
-                                        }
-                                        if resp.lost_focus() {
-                                            format_html_rgb_into(self.rgb_u8, &mut self.html_buf);
-                                        }
-                                    });
-
-                                    let alpha_lbl =
-                                        catalog.get("editbox-color-alpha").unwrap_or("Alpha:");
-                                    if let Some(na) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_alpha", self.open_gen),
-                                            label: alpha_lbl,
-                                            cur_val: self.alpha,
-                                            mask_bit: FOCUS_ALPHA,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.alpha_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        self.alpha = na;
-                                        sync_u8_buf(&mut self.alpha_buf, na);
-                                        color_changed = true;
-                                    }
-                                });
-                            });
-                        },
+                        [
+                            (ok_lbl, true, true),
+                            (cancel_lbl, true, false),
+                            (help_lbl, true, false),
+                        ],
                     );
-
-                    // HSL color + HSV color side-by-side
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let half_w = (right_w - 6.0) * 0.5;
-                        let hue_lbl = catalog.get("editbox-color-hue").unwrap_or("Hue:");
-                        let sat_lbl = catalog.get("editbox-color-sat").unwrap_or("Sat.:");
-                        let lum_lbl = catalog.get("editbox-color-lum").unwrap_or("Lum.:");
-                        let val_lbl = catalog.get("editbox-color-value").unwrap_or("Value:");
-
-                        ui_theme::titled_group_box(
-                            ui,
-                            catalog
-                                .get("editbox-color-hsl-group")
-                                .unwrap_or("HSL color"),
-                            |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(half_w - 18.0);
-                                    ui.set_max_width(half_w - 18.0);
-                                    let cur_hsl = f64_to_aegisub_255(self.hsl_f);
-                                    if let Some(nh) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsl_h", self.open_gen),
-                                            label: hue_lbl,
-                                            cur_val: cur_hsl[0],
-                                            mask_bit: FOCUS_HSL_H,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsl_h_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([nh, cur_hsl[1], cur_hsl[2]]);
-                                        self.set_from_hsl_f64(
-                                            [f[0], self.hsl_f[1], self.hsl_f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                    if let Some(ns) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsl_s", self.open_gen),
-                                            label: sat_lbl,
-                                            cur_val: cur_hsl[1],
-                                            mask_bit: FOCUS_HSL_S,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsl_s_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([cur_hsl[0], ns, cur_hsl[2]]);
-                                        self.set_from_hsl_f64(
-                                            [self.hsl_f[0], f[1], self.hsl_f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                    if let Some(nl) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsl_l", self.open_gen),
-                                            label: lum_lbl,
-                                            cur_val: cur_hsl[2],
-                                            mask_bit: FOCUS_HSL_L,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsl_l_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([cur_hsl[0], cur_hsl[1], nl]);
-                                        self.set_from_hsl_f64(
-                                            [self.hsl_f[0], self.hsl_f[1], f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                });
-                            },
-                        );
-
-                        ui_theme::titled_group_box(
-                            ui,
-                            catalog
-                                .get("editbox-color-hsv-group")
-                                .unwrap_or("HSV color"),
-                            |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(half_w - 18.0);
-                                    ui.set_max_width(half_w - 18.0);
-                                    let cur_hsv = f64_to_aegisub_255(self.hsv_f);
-                                    if let Some(nh) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsv_h", self.open_gen),
-                                            label: hue_lbl,
-                                            cur_val: cur_hsv[0],
-                                            mask_bit: FOCUS_HSV_H,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsv_h_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([nh, cur_hsv[1], cur_hsv[2]]);
-                                        self.set_from_hsv_f64(
-                                            [f[0], self.hsv_f[1], self.hsv_f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                    if let Some(ns) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsv_s", self.open_gen),
-                                            label: sat_lbl,
-                                            cur_val: cur_hsv[1],
-                                            mask_bit: FOCUS_HSV_S,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsv_s_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([cur_hsv[0], ns, cur_hsv[2]]);
-                                        self.set_from_hsv_f64(
-                                            [self.hsv_f[0], f[1], self.hsv_f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                    if let Some(nv) = u8_spin_row(
-                                        ui,
-                                        SpinSpec {
-                                            id_salt: ("c_hsv_v", self.open_gen),
-                                            label: val_lbl,
-                                            cur_val: cur_hsv[2],
-                                            mask_bit: FOCUS_HSV_V,
-                                            palette,
-                                            a11y_enabled,
-                                        },
-                                        &mut self.hsv_v_buf,
-                                        &mut self.focus_mask,
-                                    ) {
-                                        let f = aegisub_255_to_f64([cur_hsv[0], cur_hsv[1], nv]);
-                                        self.set_from_hsv_f64(
-                                            [self.hsv_f[0], self.hsv_f[1], f[2]],
-                                            self.focus_mask,
-                                        );
-                                        color_changed = true;
-                                    }
-                                });
-                            },
-                        );
-                    });
-
-                    // Eyedropper + 38x38 split swatch + 2x16 32-slot Palette grid
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let drop_tip = catalog
-                            .get("editbox-color-eyedropper-tip")
-                            .unwrap_or("Pick color from video");
-                        let drop_a11y = catalog
-                            .get("editbox-color-eyedropper-a11y")
-                            .unwrap_or("Pick color from video");
-                        if paint_eyedropper_button(
-                            ui,
-                            self.eyedropper_active,
-                            palette,
-                            drop_tip,
-                            drop_a11y,
-                            a11y_enabled,
-                        ) {
-                            self.eyedropper_active = !self.eyedropper_active;
-                        }
-
-                        // 38x38 active/initial split swatch
-                        let (sw_rect, sw_resp) =
-                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                        if a11y_enabled {
-                            a11y::emit_readout(
-                                ui.ctx(),
-                                sw_resp.id,
-                                catalog
-                                    .get("editbox-color-swatch-a11y")
-                                    .unwrap_or("Active color preview"),
-                                self.ass_buf.as_str(),
-                                sw_rect,
-                            );
-                        }
-                        let new_col =
-                            Color32::from_rgb(self.rgb_u8[0], self.rgb_u8[1], self.rgb_u8[2]);
-                        let old_col = Color32::from_rgb(
-                            self.initial_rgb[0],
-                            self.initial_rgb[1],
-                            self.initial_rgb[2],
-                        );
-                        let half_y = sw_rect.center().y;
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(sw_rect.min, Pos2::new(sw_rect.max.x, half_y)),
-                            0.0,
-                            new_col,
-                        );
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(Pos2::new(sw_rect.min.x, half_y), sw_rect.max),
-                            0.0,
-                            old_col,
-                        );
-                        ui.painter().rect_stroke(
-                            sw_rect,
-                            0.0,
-                            Stroke::new(1.0, border_col),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        // 2x16 32-slot Palette grid (zero extra allocation loop)
-                        let cell_w = 9.5;
-                        let cell_h = 19.0;
-                        let pal_a11y = catalog
-                            .get("editbox-color-palette-swatch-a11y")
-                            .unwrap_or("Palette swatch");
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for row in 0..2 {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    for col in 0..16 {
-                                        let slot_idx = row * 16 + col;
-                                        let col32 = recent_palette[slot_idx];
-                                        let (cell_r, cell_resp) = ui.allocate_exact_size(
-                                            Vec2::new(cell_w, cell_h),
-                                            Sense::click(),
-                                        );
-                                        if a11y_enabled {
-                                            a11y::emit_button(
-                                                ui.ctx(),
-                                                cell_resp.id,
-                                                pal_a11y,
-                                                cell_r,
-                                            );
-                                        }
-                                        ui.painter().rect_filled(cell_r, 0.0, col32);
-                                        let stroke = if cell_resp.hovered() {
-                                            Stroke::new(1.5, rgba(palette.focus_ring))
-                                        } else {
-                                            Stroke::new(0.75, Color32::BLACK)
-                                        };
-                                        ui.painter().rect_stroke(
-                                            cell_r,
-                                            0.0,
-                                            stroke,
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        if cell_resp.clicked() {
-                                            self.set_from_rgb_u8(
-                                                [col32.r(), col32.g(), col32.b()],
-                                                0,
-                                            );
-                                            color_changed = true;
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    });
+                    if footer[0] {
+                        accept_ok = true;
+                    }
+                    if footer[1] {
+                        cancel_req = true;
+                    }
+                    if footer[2] {
+                        help_req = true;
+                    }
                 });
-            });
-
-            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let help_lbl = catalog.get("btn-help").unwrap_or("Help");
-            let footer = ui_theme::dialog_footer_buttons(
-                ui,
-                [
-                    (ok_lbl, true, true),
-                    (cancel_lbl, true, false),
-                    (help_lbl, true, false),
-                ],
-            );
-            if footer[0] {
-                accept_ok = true;
-            }
-            if footer[1] {
-                cancel_req = true;
-            }
-            if footer[2] {
-                help_req = true;
-            }
         });
 
         if let Some(ref inner) = win_resp {
-            if inner.response.dragged() {
-                self.user_dragged = true;
-            }
             self.last_dlg_rect = Some(inner.response.rect);
         }
 

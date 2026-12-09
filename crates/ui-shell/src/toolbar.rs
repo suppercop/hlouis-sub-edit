@@ -358,6 +358,7 @@ pub(crate) struct ToolbarStripCache {
     mesh_key: Option<(u32, u32, u32, u32, u32, TextureId)>,
     anim_mesh: Mesh,
     any_spring_active: bool,
+    pub(crate) hover_t: [f32; TOOLBAR_ICON_COUNT],
 }
 
 impl Default for ToolbarStripCache {
@@ -372,6 +373,7 @@ impl Default for ToolbarStripCache {
             mesh_key: None,
             anim_mesh: Mesh::default(),
             any_spring_active: false,
+            hover_t: [0.0; TOOLBAR_ICON_COUNT],
         }
     }
 }
@@ -412,8 +414,10 @@ impl ToolbarStripCache {
         btn_side: f32,
         btn_xs: &[f32; TOOLBAR_ICON_COUNT],
         disabled_mask: u32,
-    ) -> Option<usize> {
-        let mut clicked = None;
+    ) -> (Option<&'static str>, Option<usize>, bool) {
+        let mut clicked_cmd = None;
+        let mut hovered_btn_idx = None;
+        let mut any_pointer_down = false;
         for (i, &bx) in btn_xs.iter().enumerate() {
             let enabled = (disabled_mask & (1 << i)) == 0;
             let btn_rect = Rect::from_min_size(
@@ -428,11 +432,20 @@ impl ToolbarStripCache {
             let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), sense);
             let label = self.tooltip(i);
             btn_resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+            let btn_resp = if btn_resp.hovered() {
+                hovered_btn_idx = Some(i);
+                btn_resp.on_hover_text(label)
+            } else {
+                btn_resp
+            };
+            if btn_resp.is_pointer_button_down_on() {
+                any_pointer_down = true;
+            }
             if enabled && btn_resp.clicked() {
-                clicked = Some(i);
+                clicked_cmd = Some(TOOLBAR_BUTTONS[i].cmd_id);
             }
         }
-        clicked
+        (clicked_cmd, hovered_btn_idx, any_pointer_down)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -524,8 +537,25 @@ impl ToolbarStripCache {
         let center_y = strip_rect.center().y;
         let (disabled_mask, active_mask) = flags.disabled_and_active_masks();
 
+        // Zero-cost AccessKit exposure: run before hit-testing so per-button `ui.interact`
+        // nodes don't steal hover & pointer-down from `resp` on subsequent frames.
+        let (a11y_clicked, a11y_hovered, a11y_pointer_down) =
+            if ui.ctx().has_accesskit_node(resp.id) {
+                self.expose_toolbar_accesskit(
+                    ui,
+                    resp.id,
+                    strip_rect,
+                    btn_top,
+                    btn_side,
+                    &btn_xs,
+                    disabled_mask,
+                )
+            } else {
+                (None, None, false)
+            };
+
         // Hit-test pointer against the 27 button boxes only when hovered or pressed.
-        let mut hovered_idx: Option<usize> = None;
+        let mut strip_hovered_idx: Option<usize> = None;
         let pointer_pos = resp.hover_pos().or_else(|| {
             resp.is_pointer_button_down_on()
                 .then(|| resp.interact_pointer_pos())
@@ -539,11 +569,12 @@ impl ToolbarStripCache {
                     && local_x >= btn_xs[idx]
                     && local_x <= btn_xs[idx] + btn_side
                 {
-                    hovered_idx = Some(idx);
+                    strip_hovered_idx = Some(idx);
                 }
             }
         }
-        let pointer_down = resp.is_pointer_button_down_on();
+        let hovered_idx = a11y_hovered.or(strip_hovered_idx);
+        let pointer_down = resp.is_pointer_button_down_on() || a11y_pointer_down;
 
         // Paint 6 subtle 1 px cluster dividers with 6 px horizontal margin.
         {
@@ -586,6 +617,7 @@ impl ToolbarStripCache {
                     is_hov,
                     is_press,
                 );
+                self.hover_t[i] = sv.hover_t;
                 if sv.animating || (sv.scale - 1.0).abs() > 1e-4 {
                     still_springing = true;
                 }
@@ -645,25 +677,9 @@ impl ToolbarStripCache {
             }
         }
 
-        // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is active.
-        let a11y_clicked_idx = if ui.ctx().has_accesskit_node(resp.id) {
-            self.expose_toolbar_accesskit(
-                ui,
-                resp.id,
-                strip_rect,
-                btn_top,
-                btn_side,
-                &btn_xs,
-                disabled_mask,
-            )
-        } else {
-            None
-        };
-
-        let clicked = resp.clicked();
-        let clicked_idx = a11y_clicked_idx.or_else(|| {
-            if clicked {
-                hovered_idx.or_else(|| {
+        let mut clicked = if resp.clicked() {
+            hovered_idx
+                .or_else(|| {
                     let pos = resp.interact_pointer_pos()?;
                     let local_x = pos.x - strip_rect.left();
                     let idx = btn_xs.partition_point(|&bx| bx + btn_side < local_x);
@@ -672,19 +688,20 @@ impl ToolbarStripCache {
                         && local_x <= btn_xs[idx] + btn_side)
                         .then_some(idx)
                 })
-            } else {
-                None
-            }
-        });
-
-        let enabled_clicked_idx = clicked_idx.filter(|&idx| (disabled_mask & (1 << idx)) == 0);
-        if let Some(idx) = hovered_idx {
+                .filter(|&idx| (disabled_mask & (1 << idx)) == 0)
+                .map(|idx| TOOLBAR_BUTTONS[idx].cmd_id)
+        } else {
+            None
+        };
+        if let Some(cmd) = a11y_clicked {
+            clicked = Some(cmd);
+        }
+        if a11y_hovered.is_none()
+            && let Some(idx) = hovered_idx
+        {
             let _ = resp.on_hover_text(self.tooltip(idx));
         }
-        (
-            enabled_clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id),
-            strip_rect,
-        )
+        (clicked, strip_rect)
     }
 }
 

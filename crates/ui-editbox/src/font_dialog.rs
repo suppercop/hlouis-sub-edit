@@ -69,6 +69,7 @@ pub(crate) struct FontDialogState {
     pub doc_slot: u8,
     pub selection: TextSelection,
     user_dragged: bool,
+    drag_pos: Option<Pos2>,
     last_auto_pos: Option<Pos2>,
     pub last_dlg_rect: Option<Rect>,
 
@@ -102,6 +103,7 @@ impl Default for FontDialogState {
             doc_slot: 0,
             selection: TextSelection::caret(0),
             user_dragged: false,
+            drag_pos: None,
             last_auto_pos: None,
             last_dlg_rect: None,
             families: Vec::new(),
@@ -317,6 +319,7 @@ impl FontDialogState {
         self.open = true;
         self.open_gen = self.open_gen.wrapping_add(1);
         self.user_dragged = false;
+        self.drag_pos = None;
         self.last_auto_pos = None;
         self.last_dlg_rect = None;
     }
@@ -325,6 +328,7 @@ impl FontDialogState {
         self.open = false;
         self.initial = None;
         self.line_idx = None;
+        self.drag_pos = None;
     }
 
     fn refresh_families(&mut self) {
@@ -472,10 +476,21 @@ impl FontDialogState {
         let viewport = ctx.input(egui::InputState::viewport_rect);
         let auto_pos =
             compute_non_overlapping_pos(viewport, panel_rect, text_rect, FONT_DIALOG_SIZE);
-        let should_snap_pos = !self.user_dragged && self.last_auto_pos != Some(auto_pos);
-        if should_snap_pos {
+        if !self.user_dragged && self.last_auto_pos != Some(auto_pos) {
             self.last_auto_pos = Some(auto_pos);
+            self.drag_pos = None;
         }
+        let raw_pos = if self.user_dragged {
+            self.drag_pos.unwrap_or(auto_pos)
+        } else {
+            auto_pos
+        };
+        let max_x = (viewport.right() - FONT_DIALOG_SIZE.x).max(viewport.left());
+        let max_y = (viewport.bottom() - FONT_DIALOG_SIZE.y).max(viewport.top());
+        let win_pos = Pos2::new(
+            raw_pos.x.clamp(viewport.left(), max_x),
+            raw_pos.y.clamp(viewport.top(), max_y),
+        );
 
         let popup_was_open = egui::Popup::is_any_open(ctx);
         let mut accept_ok = false;
@@ -483,6 +498,7 @@ impl FontDialogState {
         let mut win_open = true;
 
         let title = catalog.get("editbox-font-dlg-title").unwrap_or("Font");
+        let close_label = catalog.get("dlg-close-window").unwrap_or("Close window");
         let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
         let border_col = rgba(palette.border);
         let input_bg = if is_light_palette(palette) {
@@ -493,15 +509,14 @@ impl FontDialogState {
         let dlg_bg = rgba(palette.dialog_bg);
         let text_col = rgba(palette.text_primary);
 
-        let mut win = egui::Window::new(title)
-            .id(egui::Id::unique((
-                "editbox_font_dlg",
-                self.doc_slot,
-                self.open_gen,
-            )))
-            .open(&mut win_open)
+        let dlg_id = egui::Id::unique(("editbox_font_dlg", self.doc_slot, self.open_gen));
+        let win = egui::Window::new(title)
+            .id(dlg_id)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .movable(false)
+            .current_pos(win_pos)
             .default_size(FONT_DIALOG_SIZE)
             .min_size(FONT_DIALOG_SIZE)
             .max_size(FONT_DIALOG_SIZE)
@@ -510,354 +525,383 @@ impl FontDialogState {
                 egui::Frame::window(&ctx.style_of(ctx.theme()))
                     .fill(dlg_bg)
                     .stroke(Stroke::new(1.0, border_col))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .default_pos(auto_pos);
-        if should_snap_pos {
-            win = win.current_pos(auto_pos);
-        }
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::ZERO),
+            );
 
         let win_resp = win.show(ctx, |ui| {
-            let content_w = FONT_DIALOG_SIZE.x - 24.0;
-            ui.set_width(content_w);
-            ui.set_max_width(content_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            let inner_w = ui.available_width().max(FONT_DIALOG_SIZE.x - 4.0);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (closed_x, drag_delta) =
+                crate::show_floating_caption_bar(ui, dlg_id, title, close_label, inner_w, palette);
+            if closed_x {
+                win_open = false;
+            }
+            if drag_delta != Vec2::ZERO {
+                self.user_dragged = true;
+                self.drag_pos = Some(win_pos + drag_delta);
+            }
 
-            // Top 3 Columns: Font | Font style | Size
-            ui.horizontal_top(|ui| {
-                let col_font_w = 190.0;
-                let col_style_w = 132.0;
-                let col_size_w = 88.0;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let content_w = inner_w - 20.0;
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
-                // ── Column 1: Font (live search filter + virtualized list) ──
-                ui.vertical(|ui| {
-                    ui.set_width(col_font_w);
-                    ui.set_max_width(col_font_w);
-                    let font_col_lbl = catalog.get("editbox-font-col-font").unwrap_or("Font:");
-                    let lbl_resp = ui.label(font_col_lbl);
-                    let filter_hint = catalog
-                        .get("editbox-font-filter-hint")
-                        .unwrap_or("Filter fonts...");
-                    let filter_resp = ui.add_sized(
-                        Vec2::new(col_font_w, 22.0),
-                        TextEdit::singleline(&mut self.font_filter)
-                            .id_salt("editbox_font_filter")
-                            .desired_width(col_font_w - 6.0)
-                            .hint_text(filter_hint),
-                    );
-                    let filter_resp = filter_resp.labelled_by(lbl_resp.id);
-                    if a11y_enabled {
-                        a11y::set_label_and_value(
-                            ui.ctx(),
-                            filter_resp.id,
-                            font_col_lbl,
-                            &self.font_filter,
-                        );
-                    }
-                    if filter_resp.changed() {
-                        self.cached_filter_valid = false;
-                        self.rebuild_filtered_cache();
-                        if let Some(&first_idx) = self.filtered_indices.first()
-                            && let Some(first_fam) = self.families.get(first_idx)
-                        {
-                            self.font_name.clone_from(first_fam);
-                        } else {
-                            let trimmed = self.font_filter.trim();
-                            if !trimmed.is_empty() {
-                                self.font_name.clear();
-                                self.font_name.push_str(trimmed);
-                            }
-                        }
-                    }
+                    // Top 3 Columns: Font | Font style | Size
+                    ui.horizontal_top(|ui| {
+                        let col_font_w = 190.0;
+                        let col_style_w = 132.0;
+                        let col_size_w = 88.0;
 
-                    egui::Frame::new()
-                        .fill(input_bg)
-                        .stroke(Stroke::new(1.0, border_col))
-                        .corner_radius(CornerRadius::same(2))
-                        .inner_margin(egui::Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.set_width(col_font_w - 6.0);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let row_h = 18.0;
-                            let count = self.filtered_indices.len();
-                            ScrollArea::vertical()
-                                .id_salt(("editbox_font_fam_scroll", self.open_gen))
-                                .max_height(126.0)
-                                .auto_shrink([false, false])
-                                .show_rows(ui, row_h, count, |ui, range| {
-                                    if count == 0 {
-                                        ui.weak(
-                                            catalog
-                                                .get("editbox-font-no-matches")
-                                                .unwrap_or("No matching fonts"),
-                                        );
-                                        return;
-                                    }
-                                    for pos in range {
-                                        if let Some(&fam_idx) = self.filtered_indices.get(pos)
-                                            && let Some(fam) = self.families.get(fam_idx)
-                                        {
-                                            let selected = self.font_name.eq_ignore_ascii_case(fam);
-                                            if ui
-                                                .add_sized(
-                                                    Vec2::new(ui.available_width(), row_h),
-                                                    egui::Button::selectable(
-                                                        selected,
-                                                        fam.as_str(),
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.font_name.clone_from(fam);
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                });
-
-                // ── Column 2: Font style (Regular, Italic, Bold, Bold Italic) ──
-                ui.vertical(|ui| {
-                    ui.set_width(col_style_w);
-                    ui.set_max_width(col_style_w);
-                    let style_col_lbl = catalog
-                        .get("editbox-font-col-style")
-                        .unwrap_or("Font style:");
-                    ui.label(style_col_lbl);
-                    let active_style_lbl = Self::style_label(self.bold, self.italic, catalog);
-                    egui::Frame::new()
-                        .fill(input_bg)
-                        .stroke(Stroke::new(1.0, border_col))
-                        .corner_radius(CornerRadius::same(2))
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.set_width(col_style_w - 12.0);
-                            ui.set_min_height(16.0);
-                            ui.label(RichText::new(active_style_lbl).color(text_col));
-                        });
-                    egui::Frame::new()
-                        .fill(input_bg)
-                        .stroke(Stroke::new(1.0, border_col))
-                        .corner_radius(CornerRadius::same(2))
-                        .inner_margin(egui::Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.set_width(col_style_w - 6.0);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let presets =
-                                [(false, false), (false, true), (true, false), (true, true)];
-                            ScrollArea::vertical()
-                                .id_salt(("editbox_font_style_scroll", self.open_gen))
-                                .max_height(126.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for (b, it) in presets {
-                                        let lbl = Self::style_label(b, it, catalog);
-                                        let selected = self.bold == b && self.italic == it;
-                                        let mut rt = RichText::new(lbl);
-                                        if b {
-                                            rt = rt.strong();
-                                        }
-                                        if it {
-                                            rt = rt.italics();
-                                        }
-                                        if ui
-                                            .add_sized(
-                                                Vec2::new(ui.available_width(), 19.0),
-                                                egui::Button::selectable(selected, rt),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.bold = b;
-                                            self.italic = it;
-                                        }
-                                    }
-                                });
-                        });
-                });
-
-                // ── Column 3: Size (numeric TextEdit + presets 8..72) ──
-                ui.vertical(|ui| {
-                    ui.set_width(col_size_w);
-                    ui.set_max_width(col_size_w);
-                    let size_col_lbl = catalog.get("editbox-font-col-size").unwrap_or("Size:");
-                    let size_lbl_resp = ui.label(size_col_lbl);
-                    let size_resp = ui.add_sized(
-                        Vec2::new(col_size_w, 22.0),
-                        TextEdit::singleline(&mut self.size_buf)
-                            .id_salt("editbox_font_size")
-                            .desired_width(col_size_w - 6.0),
-                    );
-                    let size_resp = size_resp.labelled_by(size_lbl_resp.id);
-                    if a11y_enabled {
-                        a11y::set_label_and_value(
-                            ui.ctx(),
-                            size_resp.id,
-                            size_col_lbl,
-                            &self.size_buf,
-                        );
-                    }
-                    if size_resp.changed()
-                        && let Ok(parsed) = self.size_buf.trim().parse::<f64>()
-                        && parsed.is_finite()
-                        && parsed > 0.0
-                        && parsed <= 999.0
-                    {
-                        self.font_size = parsed;
-                    }
-                    if size_resp.lost_focus() {
-                        format_font_size_into(self.font_size, &mut self.size_buf);
-                    }
-                    egui::Frame::new()
-                        .fill(input_bg)
-                        .stroke(Stroke::new(1.0, border_col))
-                        .corner_radius(CornerRadius::same(2))
-                        .inner_margin(egui::Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.set_width(col_size_w - 6.0);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let mut num_buf = String::with_capacity(8);
-                            ScrollArea::vertical()
-                                .id_salt(("editbox_font_size_scroll", self.open_gen))
-                                .max_height(126.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for &preset in FONT_SIZE_PRESETS {
-                                        num_buf.clear();
-                                        let _ = write!(num_buf, "{preset}");
-                                        let selected =
-                                            (self.font_size - f64::from(preset)).abs() < 1e-4;
-                                        if ui
-                                            .add_sized(
-                                                Vec2::new(ui.available_width(), 18.0),
-                                                egui::Button::selectable(
-                                                    selected,
-                                                    num_buf.as_str(),
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.font_size = f64::from(preset);
-                                            format_font_size_into(
-                                                self.font_size,
-                                                &mut self.size_buf,
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-                });
-            });
-
-            // Bottom Row: Effects (left) + Sample & Script (right)
-            ui.horizontal_top(|ui| {
-                let left_w = 148.0;
-                let right_w = content_w - left_w - 8.0;
-
-                // Effects group
-                ui_theme::titled_group_box(
-                    ui,
-                    catalog
-                        .get("editbox-font-effects-group")
-                        .unwrap_or("Effects"),
-                    |ui| {
+                        // ── Column 1: Font (live search filter + virtualized list) ──
                         ui.vertical(|ui| {
-                            ui.set_width(left_w - 18.0);
-                            ui.set_max_width(left_w - 18.0);
-                            ui.set_min_height(82.0);
-                            ui.checkbox(
-                                &mut self.strikeout,
-                                catalog.get("editbox-font-strikeout").unwrap_or("Strikeout"),
+                            ui.set_width(col_font_w);
+                            ui.set_max_width(col_font_w);
+                            let font_col_lbl =
+                                catalog.get("editbox-font-col-font").unwrap_or("Font:");
+                            let lbl_resp = ui.label(font_col_lbl);
+                            let filter_hint = catalog
+                                .get("editbox-font-filter-hint")
+                                .unwrap_or("Filter fonts...");
+                            let filter_resp = ui.add_sized(
+                                Vec2::new(col_font_w, 22.0),
+                                TextEdit::singleline(&mut self.font_filter)
+                                    .id_salt("editbox_font_filter")
+                                    .desired_width(col_font_w - 6.0)
+                                    .hint_text(filter_hint),
                             );
-                            ui.checkbox(
-                                &mut self.underline,
-                                catalog.get("editbox-font-underline").unwrap_or("Underline"),
-                            );
-                        });
-                    },
-                );
-
-                // Sample + Script
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    ui.set_max_width(right_w);
-                    ui_theme::titled_group_box(
-                        ui,
-                        catalog.get("editbox-font-sample-group").unwrap_or("Sample"),
-                        |ui| {
-                            ui.set_width(right_w - 18.0);
-                            ui.set_max_width(right_w - 18.0);
-                            let (sample_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(right_w - 20.0, 52.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(sample_rect, 2.0, input_bg);
-                            ui.painter().rect_stroke(
-                                sample_rect,
-                                2.0,
-                                Stroke::new(1.0, border_col),
-                                egui::StrokeKind::Inside,
-                            );
-                            #[allow(clippy::cast_possible_truncation)]
-                            let preview_sz = (self.font_size as f32).clamp(10.0, 42.0);
-                            let mut rt = RichText::new("AaBbYyZz").size(preview_sz).color(text_col);
-                            if self.bold {
-                                rt = rt.strong();
+                            let filter_resp = filter_resp.labelled_by(lbl_resp.id);
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    filter_resp.id,
+                                    font_col_lbl,
+                                    &self.font_filter,
+                                );
                             }
-                            if self.italic {
-                                rt = rt.italics();
-                            }
-                            if self.underline {
-                                rt = rt.underline();
-                            }
-                            if self.strikeout {
-                                rt = rt.strikethrough();
-                            }
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(sample_rect.shrink2(Vec2::new(6.0, 2.0))),
-                            );
-                            child.set_clip_rect(sample_rect.shrink(1.0));
-                            child.centered_and_justified(|ui| {
-                                ui.label(rt);
-                            });
-                        },
-                    );
-
-                    ui.add_space(4.0);
-                    ui.label(catalog.get("editbox-font-script-lbl").unwrap_or("Script:"));
-                    egui::ComboBox::from_id_salt(("editbox_font_script_combo", self.open_gen))
-                        .width(right_w - 4.0)
-                        .selected_text(self.script_label_buf.as_str())
-                        .show_ui(ui, |ui| {
-                            for &(code, label) in FONT_SCRIPT_PRESETS {
-                                if ui.selectable_label(self.encoding == code, label).clicked() {
-                                    self.encoding = code;
-                                    self.script_label_for = None;
+                            if filter_resp.changed() {
+                                self.cached_filter_valid = false;
+                                self.rebuild_filtered_cache();
+                                if let Some(&first_idx) = self.filtered_indices.first()
+                                    && let Some(first_fam) = self.families.get(first_idx)
+                                {
+                                    self.font_name.clone_from(first_fam);
+                                } else {
+                                    let trimmed = self.font_filter.trim();
+                                    if !trimmed.is_empty() {
+                                        self.font_name.clear();
+                                        self.font_name.push_str(trimmed);
+                                    }
                                 }
                             }
-                        });
-                });
-            });
 
-            // Footer: [OK] [Cancel]
-            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let clicked = ui_theme::dialog_footer_buttons(
-                ui,
-                [(ok_lbl, true, true), (cancel_lbl, true, false)],
-            );
-            if clicked[0] {
-                accept_ok = true;
-            }
-            if clicked[1] {
-                cancel_req = true;
-            }
+                            egui::Frame::new()
+                                .fill(input_bg)
+                                .stroke(Stroke::new(1.0, border_col))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.set_width(col_font_w - 6.0);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let row_h = 18.0;
+                                    let count = self.filtered_indices.len();
+                                    ScrollArea::vertical()
+                                        .id_salt(("editbox_font_fam_scroll", self.open_gen))
+                                        .max_height(120.0)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, count, |ui, range| {
+                                            if count == 0 {
+                                                ui.weak(
+                                                    catalog
+                                                        .get("editbox-font-no-matches")
+                                                        .unwrap_or("No matching fonts"),
+                                                );
+                                                return;
+                                            }
+                                            for pos in range {
+                                                if let Some(&fam_idx) =
+                                                    self.filtered_indices.get(pos)
+                                                    && let Some(fam) = self.families.get(fam_idx)
+                                                {
+                                                    let selected =
+                                                        self.font_name.eq_ignore_ascii_case(fam);
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(ui.available_width(), row_h),
+                                                            egui::Button::selectable(
+                                                                selected,
+                                                                fam.as_str(),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.font_name.clone_from(fam);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                        });
+
+                        // ── Column 2: Font style (Regular, Italic, Bold, Bold Italic) ──
+                        ui.vertical(|ui| {
+                            ui.set_width(col_style_w);
+                            ui.set_max_width(col_style_w);
+                            let style_col_lbl = catalog
+                                .get("editbox-font-col-style")
+                                .unwrap_or("Font style:");
+                            ui.label(style_col_lbl);
+                            let active_style_lbl =
+                                Self::style_label(self.bold, self.italic, catalog);
+                            egui::Frame::new()
+                                .fill(input_bg)
+                                .stroke(Stroke::new(1.0, border_col))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.set_width(col_style_w - 12.0);
+                                    ui.set_min_height(16.0);
+                                    ui.label(RichText::new(active_style_lbl).color(text_col));
+                                });
+                            egui::Frame::new()
+                                .fill(input_bg)
+                                .stroke(Stroke::new(1.0, border_col))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.set_width(col_style_w - 6.0);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let presets = [
+                                        (false, false),
+                                        (false, true),
+                                        (true, false),
+                                        (true, true),
+                                    ];
+                                    ScrollArea::vertical()
+                                        .id_salt(("editbox_font_style_scroll", self.open_gen))
+                                        .max_height(120.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for (b, it) in presets {
+                                                let lbl = Self::style_label(b, it, catalog);
+                                                let selected = self.bold == b && self.italic == it;
+                                                let mut rt = RichText::new(lbl);
+                                                if b {
+                                                    rt = rt.strong();
+                                                }
+                                                if it {
+                                                    rt = rt.italics();
+                                                }
+                                                if ui
+                                                    .add_sized(
+                                                        Vec2::new(ui.available_width(), 19.0),
+                                                        egui::Button::selectable(selected, rt),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.bold = b;
+                                                    self.italic = it;
+                                                }
+                                            }
+                                        });
+                                });
+                        });
+
+                        // ── Column 3: Size (numeric TextEdit + presets 8..72) ──
+                        ui.vertical(|ui| {
+                            ui.set_width(col_size_w);
+                            ui.set_max_width(col_size_w);
+                            let size_col_lbl =
+                                catalog.get("editbox-font-col-size").unwrap_or("Size:");
+                            let size_lbl_resp = ui.label(size_col_lbl);
+                            let size_resp = ui.add_sized(
+                                Vec2::new(col_size_w, 22.0),
+                                TextEdit::singleline(&mut self.size_buf)
+                                    .id_salt("editbox_font_size")
+                                    .desired_width(col_size_w - 6.0),
+                            );
+                            let size_resp = size_resp.labelled_by(size_lbl_resp.id);
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    size_resp.id,
+                                    size_col_lbl,
+                                    &self.size_buf,
+                                );
+                            }
+                            if size_resp.changed()
+                                && let Ok(parsed) = self.size_buf.trim().parse::<f64>()
+                                && parsed.is_finite()
+                                && parsed > 0.0
+                                && parsed <= 999.0
+                            {
+                                self.font_size = parsed;
+                            }
+                            if size_resp.lost_focus() {
+                                format_font_size_into(self.font_size, &mut self.size_buf);
+                            }
+                            egui::Frame::new()
+                                .fill(input_bg)
+                                .stroke(Stroke::new(1.0, border_col))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.set_width(col_size_w - 6.0);
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let mut num_buf = String::with_capacity(8);
+                                    ScrollArea::vertical()
+                                        .id_salt(("editbox_font_size_scroll", self.open_gen))
+                                        .max_height(120.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for &preset in FONT_SIZE_PRESETS {
+                                                num_buf.clear();
+                                                let _ = write!(num_buf, "{preset}");
+                                                let selected = (self.font_size - f64::from(preset))
+                                                    .abs()
+                                                    < 1e-4;
+                                                if ui
+                                                    .add_sized(
+                                                        Vec2::new(ui.available_width(), 18.0),
+                                                        egui::Button::selectable(
+                                                            selected,
+                                                            num_buf.as_str(),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.font_size = f64::from(preset);
+                                                    format_font_size_into(
+                                                        self.font_size,
+                                                        &mut self.size_buf,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                        });
+                    });
+
+                    // Bottom Row: Effects (left) + Sample & Script (right)
+                    ui.horizontal_top(|ui| {
+                        let left_w = 148.0;
+                        let right_w = content_w - left_w - 8.0;
+
+                        // Effects group
+                        ui_theme::titled_group_box(
+                            ui,
+                            catalog
+                                .get("editbox-font-effects-group")
+                                .unwrap_or("Effects"),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(left_w - 18.0);
+                                    ui.set_max_width(left_w - 18.0);
+                                    ui.set_min_height(82.0);
+                                    ui.checkbox(
+                                        &mut self.strikeout,
+                                        catalog
+                                            .get("editbox-font-strikeout")
+                                            .unwrap_or("Strikeout"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.underline,
+                                        catalog
+                                            .get("editbox-font-underline")
+                                            .unwrap_or("Underline"),
+                                    );
+                                });
+                            },
+                        );
+
+                        // Sample + Script
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            ui.set_max_width(right_w);
+                            ui_theme::titled_group_box(
+                                ui,
+                                catalog.get("editbox-font-sample-group").unwrap_or("Sample"),
+                                |ui| {
+                                    ui.set_width(right_w - 18.0);
+                                    ui.set_max_width(right_w - 18.0);
+                                    let (sample_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(right_w - 20.0, 52.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(sample_rect, 2.0, input_bg);
+                                    ui.painter().rect_stroke(
+                                        sample_rect,
+                                        2.0,
+                                        Stroke::new(1.0, border_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    let preview_sz = (self.font_size as f32).clamp(10.0, 42.0);
+                                    let mut rt =
+                                        RichText::new("AaBbYyZz").size(preview_sz).color(text_col);
+                                    if self.bold {
+                                        rt = rt.strong();
+                                    }
+                                    if self.italic {
+                                        rt = rt.italics();
+                                    }
+                                    if self.underline {
+                                        rt = rt.underline();
+                                    }
+                                    if self.strikeout {
+                                        rt = rt.strikethrough();
+                                    }
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(sample_rect.shrink2(Vec2::new(6.0, 2.0))),
+                                    );
+                                    child.set_clip_rect(sample_rect.shrink(1.0));
+                                    child.centered_and_justified(|ui| {
+                                        ui.label(rt);
+                                    });
+                                },
+                            );
+
+                            ui.add_space(4.0);
+                            ui.label(catalog.get("editbox-font-script-lbl").unwrap_or("Script:"));
+                            egui::ComboBox::from_id_salt((
+                                "editbox_font_script_combo",
+                                self.open_gen,
+                            ))
+                            .width(right_w - 4.0)
+                            .selected_text(self.script_label_buf.as_str())
+                            .show_ui(ui, |ui| {
+                                for &(code, label) in FONT_SCRIPT_PRESETS {
+                                    if ui.selectable_label(self.encoding == code, label).clicked() {
+                                        self.encoding = code;
+                                        self.script_label_for = None;
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    // Footer: [OK] [Cancel]
+                    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+                    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+                    let clicked = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(ok_lbl, true, true), (cancel_lbl, true, false)],
+                    );
+                    if clicked[0] {
+                        accept_ok = true;
+                    }
+                    if clicked[1] {
+                        cancel_req = true;
+                    }
+                });
         });
 
         if let Some(ref inner) = win_resp {
-            if inner.response.dragged() {
-                self.user_dragged = true;
-            }
             self.last_dlg_rect = Some(inner.response.rect);
         }
 

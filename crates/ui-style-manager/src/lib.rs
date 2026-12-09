@@ -15,7 +15,10 @@ pub use manager::{
     PendingDeleteConfirm, ScriptImportPanel, StyleManagerState, StyleManagerUiAction,
     move_script_style, show_styles_manager,
 };
-pub use preview::{PreviewBackdrop, StylePreviewCache, StylePreviewTarget, build_preview_script};
+pub use preview::{
+    PreviewBackdrop, StylePreviewCache, StylePreviewTarget, build_preview_script,
+    build_preview_script_for_res,
+};
 
 #[cfg(test)]
 mod tests {

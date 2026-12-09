@@ -4619,4 +4619,122 @@ mod tests {
         );
         out.textures_delta.clear();
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w16b_vi_preferences_grid_font_face_combo_never_truncates() {
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let font_cfg = FontConfig::default();
+        let style = ui_theme::build_style(&pal, true, &font_cfg);
+        let fonts = ui_theme::build_font_definitions(&font_cfg);
+
+        for (face_setting, expected_text) in [
+            ("", "HLouis Sans (Tích hợp)"),
+            ("HLouis Sans", "HLouis Sans (Tích hợp)"),
+            ("Arial", "Arial"),
+        ] {
+            for enable_a11y in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(fonts.clone());
+                ctx.set_global_style(style.clone());
+                if enable_a11y {
+                    ctx.enable_accesskit();
+                }
+
+                let mut state = PreferencesDialogState {
+                    active_page: PrefsPage::InterfaceColours,
+                    ..Default::default()
+                };
+                let mut settings = AppSettings::default();
+                settings.appearance.grid_font_face = face_setting.to_owned();
+                let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, font_cfg.clone());
+                let mut cmds = CommandRegistry::new_default();
+
+                let mut used_rect = egui::Rect::NOTHING;
+                let mut out_final = None;
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::Vec2::new(860.0, 465.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let _ = show_preferences_dialog(
+                                ui,
+                                &mut state,
+                                &mut settings,
+                                &mut theme_ctl,
+                                &mut cmds,
+                                &cat_vi,
+                            );
+                            used_rect = ui.min_rect();
+                        },
+                    );
+                    out.textures_delta.clear();
+                    out_final = Some(out);
+                }
+
+                assert!(
+                    used_rect.width() <= 861.0 && used_rect.height() <= 466.0,
+                    "VI Interface page overflowed 880x495 modal interior (a11y={enable_a11y}): {used_rect:?}"
+                );
+                let out = out_final.expect("frame output");
+                let text_shape_clip = out.shapes.iter().find_map(|cs| {
+                    fn find_galley(
+                        s: &egui::epaint::Shape,
+                        target: &str,
+                    ) -> Option<std::sync::Arc<egui::Galley>> {
+                        match s {
+                            egui::epaint::Shape::Text(t) if t.galley.job.text == target => {
+                                Some(std::sync::Arc::clone(&t.galley))
+                            }
+                            egui::epaint::Shape::Vec(v) => {
+                                v.iter().find_map(|sub| find_galley(sub, target))
+                            }
+                            _ => None,
+                        }
+                    }
+                    find_galley(&cs.shape, expected_text).map(|g| (cs.clip_rect, g))
+                });
+                let (clip_rect, galley) = text_shape_clip.unwrap_or_else(|| {
+                    panic!("missing {expected_text:?} shape (a11y={enable_a11y})")
+                });
+                assert!(
+                    clip_rect.width() >= galley.size().x - 0.5,
+                    "VI grid_font_face {expected_text:?} truncated (a11y={enable_a11y}): clip_w={}, galley_w={}",
+                    clip_rect.width(),
+                    galley.size().x
+                );
+
+                if enable_a11y {
+                    let update = out
+                        .platform_output
+                        .accesskit_update
+                        .expect("AccessKit update emitted");
+                    let (_, node) = update
+                        .nodes
+                        .iter()
+                        .find(|(_, n)| {
+                            n.role() == egui::accesskit::Role::ComboBox
+                                && n.label() == Some(expected_text)
+                        })
+                        .expect("grid_font_face AccessKit ComboBox node");
+                    let b = node.bounds().expect("combo bounds");
+                    #[allow(clippy::cast_possible_truncation)]
+                    let combo_w = (b.x1 - b.x0) as f32;
+                    let pad_x = style.spacing.button_padding.x;
+                    let arrow_w = 14.0_f32;
+                    assert!(
+                        combo_w >= galley.size().x + pad_x * 2.0 + arrow_w - 0.5,
+                        "VI grid_font_face combo too narrow for {expected_text:?}: combo_w={combo_w}, needed={}",
+                        galley.size().x + pad_x * 2.0 + arrow_w
+                    );
+                }
+            }
+        }
+    }
 }
