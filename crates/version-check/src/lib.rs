@@ -66,7 +66,7 @@ pub struct SemVer {
 /// Zero-allocation `SemVer` including whether the tag carried a `-prerelease` suffix so callers
 /// can distinguish `1.0.0-rc.1 < 1.0.0`.
 ///
-/// For full SemVer 2.0.0 identifier-by-identifier pre-release precedence (`alpha.1 < beta.1`,
+/// For full `SemVer` 2.0.0 identifier-by-identifier pre-release precedence (`alpha.1 < beta.1`,
 /// numeric vs alphanumeric identifiers), use [`SemVerFull`] and [`check_for_updates_full`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemVerWithPre {
@@ -86,7 +86,7 @@ impl SemVerWithPre {
     }
 }
 
-/// Zero-allocation, stack-stored SemVer 2.0.0 pre-release tag (up to 64 ASCII bytes, excluding `-`
+/// Zero-allocation, stack-stored `SemVer` 2.0.0 pre-release tag (up to 64 ASCII bytes, excluding `-`
 /// and `+build`).
 #[derive(Clone, Copy)]
 pub struct PreRelease {
@@ -95,7 +95,7 @@ pub struct PreRelease {
 }
 
 impl PreRelease {
-    /// Parses a validated dot-separated SemVer 2.0.0 pre-release tag without heap allocation.
+    /// Parses a validated dot-separated `SemVer` 2.0.0 pre-release tag without heap allocation.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let b = raw.as_bytes();
@@ -185,7 +185,7 @@ impl PartialOrd for PreRelease {
     }
 }
 
-/// Full zero-allocation SemVer 2.0.0 (`major.minor.patch[-prerelease]`) preserving exact
+/// Full zero-allocation `SemVer` 2.0.0 (`major.minor.patch[-prerelease]`) preserving exact
 /// pre-release identifiers for precedence comparison (`1.0.0-alpha.1 < 1.0.0-beta.1 < 1.0.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemVerFull {
@@ -194,7 +194,7 @@ pub struct SemVerFull {
 }
 
 impl SemVerFull {
-    /// Parses `raw` per SemVer 2.0.0 (`v` prefix allowed, `+build` metadata ignored in ordering).
+    /// Parses `raw` per `SemVer` 2.0.0 (`v` prefix allowed, `+build` metadata ignored in ordering).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -279,7 +279,7 @@ impl fmt::Display for SemVerFull {
     }
 }
 
-/// Parses and compares two version strings using full SemVer 2.0.0 pre-release precedence.
+/// Parses and compares two version strings using full `SemVer` 2.0.0 pre-release precedence.
 #[must_use]
 pub fn compare_semver_strings(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(SemVerFull::parse(a)?.cmp(&SemVerFull::parse(b)?))
@@ -824,7 +824,7 @@ pub fn check_for_updates(
     )
 }
 
-/// Checks for updates using full SemVer 2.0.0 pre-release precedence via [`SemVerFull`].
+/// Checks for updates using full `SemVer` 2.0.0 pre-release precedence via [`SemVerFull`].
 ///
 /// # Errors
 /// Returns [`UpdateError::OptInDisabled`] when `opt_in_enabled == false`, or transport/parse errors.

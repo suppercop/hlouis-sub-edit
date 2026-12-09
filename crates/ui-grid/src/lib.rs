@@ -1168,12 +1168,12 @@ impl SubtitleGridState {
     }
 
     fn sync_hydrated_row_meta(
-        style_interner: &mut HashMap<String, Arc<str>>,
-        slot: &mut HydratedRow,
+        style_interner: &mut Vec<Arc<str>>,
+        slot: &mut CachedRow,
         ev: &AssEvent,
         is_comment: bool,
-        new_start: i32,
-        new_end: i32,
+        new_start: u32,
+        new_end: u32,
         rev: u64,
     ) -> (bool, bool) {
         let comment_changed = slot.is_comment != is_comment;

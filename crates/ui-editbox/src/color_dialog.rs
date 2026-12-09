@@ -733,7 +733,7 @@ impl ColorDialogState {
         self.drag_pos = None;
     }
 
-    /// Re-synchronizes `rollback_text` after a deliberate user EditBox mutation on the active
+    /// Re-synchronizes `rollback_text` after a deliberate user `EditBox` mutation on the active
     /// line so Cancel or subsequent slider drags never clobber the user's newer typing.
     pub fn sync_base_after_editbox_mutation(
         &mut self,

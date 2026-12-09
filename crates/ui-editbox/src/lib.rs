@@ -2867,7 +2867,12 @@ const ASS_CALL_TIPS: &[(&str, &str, &str, &str)] = &[
         "editbox-calltip-3a",
         "Border alpha transparency",
     ),
-    ("4a", r"\4a&HAA&", "Shadow alpha transparency"),
+    (
+        "4a",
+        r"\4a&HAA&",
+        "editbox-calltip-4a",
+        "Shadow alpha transparency",
+    ),
     (
         "kf",
         r"\kf<cs>",

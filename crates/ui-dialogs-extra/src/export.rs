@@ -1507,7 +1507,7 @@ pub struct ExportDialogState {
     /// When `true` (headless/tests), disables spawning native `rfd` save dialogs.
     pub headless_no_rfd: bool,
     /// Unified interleaved order across built-in and Automation 4 export filters (`H10B-02`).
-    pipeline_order: Vec<ExportPipelineSlot>,
+    pub pipeline_order: Vec<ExportPipelineSlot>,
 }
 
 impl Default for ExportDialogState {

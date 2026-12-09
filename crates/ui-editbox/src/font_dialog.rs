@@ -4,7 +4,7 @@ use crate::{a11y, compute_non_overlapping_pos, is_light_palette};
 use ass_core::{AssStyle, EditCommand};
 use document::{CommitType, DocumentController};
 use edit_box_ops::{TextSelection, effective_state_at, is_r_reset_tag, set_tag_with_styles};
-use egui::{Color32, CornerRadius, Key, Pos2, Rect, RichText, ScrollArea, Stroke, TextEdit, Vec2};
+use egui::{CornerRadius, Key, Pos2, Rect, RichText, ScrollArea, Stroke, TextEdit, Vec2};
 use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 use theme::Palette;

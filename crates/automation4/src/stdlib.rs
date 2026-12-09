@@ -520,10 +520,10 @@ fn check_re_runtime(rt: &Rc<RefCell<RuntimeState>>) -> mlua::Result<()> {
 }
 
 fn apply_anchor_flags(pattern: &str, flags: i64) -> Cow<'_, str> {
-    let not_bol = (flags & RE_FLAG_NOT_BOL) != 0;
-    let not_eol = (flags & RE_FLAG_NOT_EOL) != 0;
+    let no_line_start = (flags & RE_FLAG_NOT_BOL) != 0;
+    let no_line_end = (flags & RE_FLAG_NOT_EOL) != 0;
     let newline_alt = (flags & RE_FLAG_NEWLINE_ALT) != 0;
-    if (!not_bol && !not_eol)
+    if (!no_line_start && !no_line_end)
         || !pattern
             .as_bytes()
             .iter()
@@ -558,9 +558,9 @@ fn apply_anchor_flags(pattern: &str, flags: i64) -> Cow<'_, str> {
                 } else if next == 'Q' {
                     in_quoted = true;
                     out.push_str("\\Q");
-                } else if next == 'A' && not_bol {
-                    out.push_str("(?!)");
-                } else if (next == 'z' || next == 'Z') && not_eol {
+                } else if (next == 'A' && no_line_start)
+                    || ((next == 'z' || next == 'Z') && no_line_end)
+                {
                     out.push_str("(?!)");
                 } else {
                     out.push('\\');
@@ -590,9 +590,9 @@ fn apply_anchor_flags(pattern: &str, flags: i64) -> Cow<'_, str> {
             in_class = true;
             class_head = true;
             out.push('[');
-        } else if ch == '^' && not_bol {
+        } else if ch == '^' && no_line_start {
             out.push_str(if newline_alt { "(?<=\\n)" } else { "(?!)" });
-        } else if ch == '$' && not_eol {
+        } else if ch == '$' && no_line_end {
             out.push_str(if newline_alt { "(?=\\n)" } else { "(?!)" });
         } else {
             out.push(ch);
@@ -712,7 +712,7 @@ fn regex_find_lua(
     let mut step = 0usize;
     let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         step += 1;
-        if (step & 63) == 0 {
+        if step.trailing_zeros() >= 6 {
             check_re_runtime(rt)?;
         }
         if results.len() >= MAX_RE_MATCHES {
@@ -939,7 +939,7 @@ fn regex_sub_lua(
     match rx {
         CompiledRegexKind::Linear(r) => {
             for caps in r.captures_iter(text) {
-                if (count & 63) == 0 {
+                if count.trailing_zeros() >= 6 {
                     check_re_runtime(rt)?;
                 }
                 if !apply_re_sub_step(
@@ -958,7 +958,7 @@ fn regex_sub_lua(
         }
         CompiledRegexKind::Fancy(r) => {
             for res in r.captures_iter(text) {
-                if (count & 63) == 0 {
+                if count.trailing_zeros() >= 6 {
                     check_re_runtime(rt)?;
                 }
                 let caps = res.map_err(|e| map_fancy_err(&e))?;
@@ -1002,7 +1002,7 @@ fn regex_split_lua(
     let mut step = 0usize;
     let mut push_match = |m_start: usize, m_end: usize| -> mlua::Result<bool> {
         step += 1;
-        if (step & 63) == 0 {
+        if step.trailing_zeros() >= 6 {
             check_re_runtime(rt)?;
         }
         if parts.len() >= limit {
@@ -1071,7 +1071,7 @@ fn regex_gfind_iter(
     let mut step = 0usize;
     let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         step += 1;
-        if (step & 63) == 0 {
+        if step.trailing_zeros() >= 6 {
             check_re_runtime(rt)?;
         }
         if spans.len() >= MAX_RE_MATCHES {
@@ -1184,7 +1184,7 @@ fn regex_gmatch_iter(
         CompiledRegexKind::Linear(r) => {
             for caps in r.captures_iter(text) {
                 step += 1;
-                if (step & 63) == 0 {
+                if step.trailing_zeros() >= 6 {
                     check_re_runtime(rt)?;
                 }
                 push_gmatch_row(&mut rows, &mut total_bytes, text, &caps, nosub)?;
@@ -1193,7 +1193,7 @@ fn regex_gmatch_iter(
         CompiledRegexKind::Fancy(r) => {
             for res in r.captures_iter(text) {
                 step += 1;
-                if (step & 63) == 0 {
+                if step.trailing_zeros() >= 6 {
                     check_re_runtime(rt)?;
                 }
                 let caps = res.map_err(|e| map_fancy_err(&e))?;
@@ -1317,7 +1317,7 @@ fn register_re_search(
             })
         })?,
     )?;
-    let rt_f = Rc::clone(runtime);
+    let find_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "find",
         lua.create_function(move |lua, args: Variadic<Value>| {
@@ -1330,14 +1330,14 @@ fn register_re_search(
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_find_lua(lua, &rt_f, &rx, &s.to_str()?)
+            regex_find_lua(lua, &find_runtime, &rx, &s.to_str()?)
         })?,
     )?;
-    let rt_m = Rc::clone(runtime);
+    let match_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "match",
         lua.create_function(move |lua, args: Variadic<Value>| {
-            check_re_runtime(&rt_m)?;
+            check_re_runtime(&match_runtime)?;
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1350,7 +1350,7 @@ fn register_re_search(
             regex_match_lua(lua, &rx, (flags & RE_FLAG_NOSUB) != 0, &s.to_str()?, None)
         })?,
     )?;
-    let rt_gf = Rc::clone(runtime);
+    let iter_find_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "gfind",
         lua.create_function(move |lua, args: Variadic<Value>| {
@@ -1363,10 +1363,10 @@ fn register_re_search(
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_gfind_iter(lua, &rt_gf, &rx, &s.to_str()?)
+            regex_gfind_iter(lua, &iter_find_runtime, &rx, &s.to_str()?)
         })?,
     )?;
-    let rt_gm = Rc::clone(runtime);
+    let iter_match_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "gmatch",
         lua.create_function(move |lua, args: Variadic<Value>| {
@@ -1379,7 +1379,13 @@ fn register_re_search(
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_gmatch_iter(lua, &rt_gm, &rx, (flags & RE_FLAG_NOSUB) != 0, &s.to_str()?)
+            regex_gmatch_iter(
+                lua,
+                &iter_match_runtime,
+                &rx,
+                (flags & RE_FLAG_NOSUB) != 0,
+                &s.to_str()?,
+            )
         })?,
     )
 }
@@ -2957,6 +2963,40 @@ fn install_abort_wrappers(
     Ok(())
 }
 
+fn check_table_budget_tick(rt: &Rc<RefCell<RuntimeState>>, ops: u64) -> mlua::Result<()> {
+    if let Ok(mut st) = rt.try_borrow_mut() {
+        if st.is_cancelled() {
+            st.aborted = true;
+            return Err(mlua::Error::external(CancelledSentinel));
+        }
+        if st.aborted {
+            return Err(st.abort_lua_error());
+        }
+        if ops.trailing_zeros() >= 10 {
+            st.instructions_executed = st.instructions_executed.saturating_add(1_024);
+            if st.instructions_executed > st.max_instructions {
+                st.aborted = true;
+                let msg = format!(
+                    "sandbox instruction budget exceeded ({})",
+                    st.max_instructions
+                );
+                st.abort_reason.get_or_insert_with(|| msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
+            }
+            if st.total_exec_elapsed() > st.max_wall_time {
+                st.aborted = true;
+                let msg = format!(
+                    "sandbox wall-clock timeout exceeded ({:?})",
+                    st.max_wall_time
+                );
+                st.abort_reason.get_or_insert_with(|| msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn install_safe_stdlib_dos_guards(
     lua: &Lua,
@@ -3040,40 +3080,6 @@ fn install_safe_stdlib_dos_guards(
         .set_name("=sandbox_lock_string_mt")
         .set_mode(ChunkMode::Text)
         .exec()?;
-
-    fn check_table_budget_tick(rt: &Rc<RefCell<RuntimeState>>, ops: u64) -> mlua::Result<()> {
-        if let Ok(mut st) = rt.try_borrow_mut() {
-            if st.is_cancelled() {
-                st.aborted = true;
-                return Err(mlua::Error::external(CancelledSentinel));
-            }
-            if st.aborted {
-                return Err(st.abort_lua_error());
-            }
-            if ops.trailing_zeros() >= 10 {
-                st.instructions_executed = st.instructions_executed.saturating_add(1_024);
-                if st.instructions_executed > st.max_instructions {
-                    st.aborted = true;
-                    let msg = format!(
-                        "sandbox instruction budget exceeded ({})",
-                        st.max_instructions
-                    );
-                    st.abort_reason.get_or_insert_with(|| msg.clone());
-                    return Err(mlua::Error::RuntimeError(msg));
-                }
-                if st.total_exec_elapsed() > st.max_wall_time {
-                    st.aborted = true;
-                    let msg = format!(
-                        "sandbox wall-clock timeout exceeded ({:?})",
-                        st.max_wall_time
-                    );
-                    st.abort_reason.get_or_insert_with(|| msg.clone());
-                    return Err(mlua::Error::RuntimeError(msg));
-                }
-            }
-        }
-        Ok(())
-    }
 
     if let Ok(tbl_tbl) = globals.raw_get::<Table>("table") {
         if let Ok(Value::Function(orig_insert)) = tbl_tbl.raw_get::<Value>("insert") {

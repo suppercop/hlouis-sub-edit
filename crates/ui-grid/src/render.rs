@@ -1,14 +1,14 @@
 //! Virtualised rendering for [`SubtitleGridState`].
 
 use super::{
-    Align, Arc, CELL_LEFT_PAD, CachedHeaderGalley, CachedRow, CachedSecondRowGalley, Catalog,
-    ClippedCellGalley, Color32, FontId, GridAction, GridColumn, GridDisplayConfig, HiddenTagMarker,
-    Key, KeyNav, Layout, LineFilter, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect,
-    ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StyleClassOverride,
-    SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii, fill_spell_underlines,
-    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_color32, is_light_palette,
-    marker_advance, marker_diameter, marker_text_job, one_px_stroke, populate_marker_xs,
-    push_tag_marker_shapes, rgba, snap_px,
+    Align, Arc, CELL_LEFT_PAD, CachedGridRowGalleys, CachedHeaderGalley, CachedRow,
+    CachedSecondRowGalley, Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn,
+    GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, Palette, Popup,
+    PopupAnchor, PopupKind, Pos2, Rect, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape,
+    Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
+    fill_spell_underlines, format_ass_time_bytes, format_i32_bytes, format_u32_bytes,
+    is_light_color32, is_light_palette, marker_advance, marker_diameter, marker_text_job,
+    one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
 };
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
