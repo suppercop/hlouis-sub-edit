@@ -7,10 +7,12 @@
 
 use autosave::{
     AutosaveError, LockOwner, LockStatus, cleanup_untitled_autosaves, inspect_lock_file,
-    remove_lock_file_if_owned, write_lock_file,
+    is_autosave_or_crash_recovery_filename, is_crash_recovery_filename, remove_lock_file_if_owned,
+    rename_replacing_with_retry, write_lock_file,
 };
 use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
+use std::cell::Cell;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -137,7 +139,7 @@ pub fn atomic_save_with_fsync(
     if fault == FaultMode::CrashBeforeRename {
         return Err(RecoveryError::InjectedCrash("before-rename"));
     }
-    if let Err(err) = fs::rename(&tmp_path, target) {
+    if let Err(err) = rename_replacing_with_retry(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(RecoveryError::Io(err));
     }
@@ -180,61 +182,147 @@ fn format_current_lock_payload() -> String {
 #[derive(Debug, Clone)]
 pub struct SessionSentinel {
     marker_path: PathBuf,
+    pid_marker_path: PathBuf,
+    previous_unclean: Cell<Option<bool>>,
 }
 
 impl SessionSentinel {
-    /// Creates a sentinel handle pointing to `<autosave_dir>/.hlouis_session.lock`.
+    /// Creates a sentinel handle pointing to `<autosave_dir>/.hlouis_session.lock` (plus a
+    /// per-process fallback sentinel `.hlouis_session.p<pid>.lock` when multiple windows run).
     #[must_use]
     pub fn new(autosave_dir: &Path) -> Self {
+        let pid = std::process::id();
         Self {
             marker_path: autosave_dir.join(".hlouis_session.lock"),
+            pid_marker_path: autosave_dir.join(format!(".hlouis_session.p{pid}.lock")),
+            previous_unclean: Cell::new(None),
         }
     }
 
-    /// Returns `true` if a previous session exited uncleanly (lock file exists and its recorded
-    /// PID + start time is no longer alive). A live secondary instance does **not** report an
-    /// unclean shutdown.
+    fn autosave_dir(&self) -> &Path {
+        self.marker_path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn scan_instance_sentinels(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.autosave_dir()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if let Some(name) = fname.to_str()
+                && name.starts_with(".hlouis_session.p")
+                && name.ends_with(".lock")
+            {
+                out.push(entry.path());
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if a previous session exited uncleanly (either the primary sentinel or any
+    /// per-instance `.hlouis_session.p<pid>.lock` sentinel has a dead PID / mismatched start time).
+    /// Live secondary instances do **not** report an unclean shutdown.
     #[must_use]
     pub fn was_unclean_shutdown(&self) -> bool {
-        matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale)
+        if matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale) {
+            return true;
+        }
+        self.scan_instance_sentinels()
+            .iter()
+            .any(|p| matches!(inspect_lock_file(p), LockStatus::Stale))
     }
 
-    /// Returns the PID of another live instance holding the session lock, if any.
+    /// Returns the pre-start unclean shutdown snapshot captured by [`Self::begin_session`] or
+    /// [`Self::mark_session_started`], avoiding the pitfall of re-checking disk after the current
+    /// session writes its own live lock.
+    #[must_use]
+    pub fn previous_unclean_shutdown(&self) -> Option<bool> {
+        self.previous_unclean.get()
+    }
+
+    /// Returns the PID of another live instance holding a session sentinel, if any.
     #[must_use]
     pub fn live_other_pid(&self) -> Option<u32> {
-        match inspect_lock_file(&self.marker_path) {
-            LockStatus::Live { pid, .. } if pid != std::process::id() => Some(pid),
-            _ => None,
+        let me = std::process::id();
+        if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
+            && pid != me
+        {
+            return Some(pid);
         }
+        for p in self.scan_instance_sentinels() {
+            if let LockStatus::Live { pid, .. } = inspect_lock_file(&p)
+                && pid != me
+            {
+                return Some(pid);
+            }
+        }
+        None
     }
 
-    /// Returns `true` if the session lock is currently held by this process.
+    /// Returns `true` if either the primary sentinel or this process's per-PID sentinel is held by
+    /// the current process.
     #[must_use]
     pub fn is_owned_by_current_process(&self) -> bool {
-        match inspect_lock_file(&self.marker_path) {
-            LockStatus::Live { pid, start_time } => {
-                pid == std::process::id() && start_time == autosave::current_process_start_time()
-            }
+        let me = std::process::id();
+        let my_start = autosave::current_process_start_time();
+        let matches_me = |p: &Path| match inspect_lock_file(p) {
+            LockStatus::Live { pid, start_time } => pid == me && start_time == my_start,
             _ => false,
-        }
+        };
+        matches_me(&self.marker_path) || matches_me(&self.pid_marker_path)
     }
 
-    /// Returns the current [`LockStatus`] of this session sentinel.
+    /// Returns the current [`LockStatus`] of the primary session sentinel.
     #[must_use]
     pub fn status(&self) -> LockStatus {
         inspect_lock_file(&self.marker_path)
     }
 
+    /// Atomically snapshots whether a prior session crashed (`was_unclean_shutdown()`) BEFORE
+    /// claiming a live sentinel for the current session, returning that pre-start `unclean` flag.
+    ///
+    /// # Errors
+    /// Returns I/O error if the sentinel cannot be written.
+    pub fn begin_session(&self) -> Result<bool, RecoveryError> {
+        let unclean = self.was_unclean_shutdown();
+        self.mark_session_started()?;
+        self.previous_unclean.set(Some(unclean));
+        Ok(unclean)
+    }
+
     /// Marks the start of a new session using the unified PID + start-time lock format.
-    /// Does not overwrite a live lock owned by another running process, and uses atomic
-    /// link/exclusive creation when acquiring an absent lock to avoid TOCTOU races between
-    /// concurrently starting instances.
+    ///
+    /// - Preserves any pre-start `was_unclean_shutdown()` status in [`Self::previous_unclean_shutdown`].
+    /// - If another live process already holds `.hlouis_session.lock`, leaves that primary lock intact
+    ///   and writes this process's independent `.hlouis_session.p<pid>.lock` marker so multi-window
+    ///   shutdowns never drop crash protection for remaining windows.
+    /// - Clears stale `.hlouis_session.p*.lock` markers from already-crashed instances once the new
+    ///   session claims startup, so subsequent `was_unclean_shutdown()` queries reflect live state.
     ///
     /// # Errors
     /// Returns I/O error if the sentinel cannot be written.
     pub fn mark_session_started(&self) -> Result<(), RecoveryError> {
+        if self.previous_unclean.get().is_none() {
+            self.previous_unclean.set(Some(self.was_unclean_shutdown()));
+        }
+        // Clear any stale per-PID sentinels from dead sessions after snapshotting `previous_unclean`
+        // (leaving live sibling per-PID sentinels untouched!).
+        for p in self.scan_instance_sentinels() {
+            if matches!(inspect_lock_file(&p), LockStatus::Stale) {
+                let _ = fs::remove_file(&p);
+            }
+        }
         match inspect_lock_file(&self.marker_path) {
-            LockStatus::Live { pid, .. } if pid != std::process::id() => return Ok(()),
+            LockStatus::Live { pid, .. } if pid != std::process::id() => {
+                if let Some(parent) = self.pid_marker_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
+                return Ok(());
+            }
             LockStatus::Absent => {
                 if let Some(parent) = self.marker_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -248,6 +336,7 @@ impl SessionSentinel {
                 if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
                     && pid != std::process::id()
                 {
+                    write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
                     return Ok(());
                 }
             }
@@ -306,7 +395,8 @@ impl SessionSentinel {
         }
     }
 
-    /// Removes the sentinel on clean shutdown (only if still owned by this process).
+    /// Removes any sentinel owned by this process on clean shutdown without disturbing other
+    /// live or crashed sibling windows' sentinels.
     ///
     /// # Errors
     /// Returns I/O error if removal fails (ignores `NotFound`).
@@ -317,8 +407,22 @@ impl SessionSentinel {
             ts: 0,
         };
         remove_lock_file_if_owned(&self.marker_path, &me)?;
+        remove_lock_file_if_owned(&self.pid_marker_path, &me)?;
         Ok(())
     }
+}
+
+/// Returns `true` if `file_name` is either a standard `.AUTOSAVE.` file or an emergency panic
+/// dump matching `*-CRASH-RECOVERY.ass`.
+#[must_use]
+pub fn is_recoverable_autosave_or_crash_filename(file_name: &str) -> bool {
+    is_autosave_or_crash_recovery_filename(file_name)
+}
+
+/// Returns `true` if `file_name` is an emergency panic dump matching `*-CRASH-RECOVERY.ass`.
+#[must_use]
+pub fn is_crash_recovery_dump_filename(file_name: &str) -> bool {
+    is_crash_recovery_filename(file_name)
 }
 
 /// One recoverable autosave entry discovered in the autosave directory.
@@ -1599,6 +1703,72 @@ mod tests {
         let report = scan_recoverable_scripts(dir.path()).expect("scan after clean exit");
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].autosave_path, named);
+    }
+
+    #[test]
+    fn h02_01_h02_03_multi_instance_sentinel_and_crash_recovery_discovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 1. Stale primary sentinel -> begin_session() snapshots unclean = true even after claiming
+        //    live sentinel, and stale per-PID sentinel from a crashed second window is preserved
+        //    across clean shutdown of another window!
+        fs::write(
+            dir.path().join(".hlouis_session.lock"),
+            "pid=999999991\nts=0000000000001\n",
+        )
+        .expect("write stale primary");
+        let sentinel = SessionSentinel::new(dir.path());
+        assert!(sentinel.begin_session().expect("begin"));
+        assert_eq!(sentinel.previous_unclean_shutdown(), Some(true));
+        // Live state on disk is now owned by current process (matching W16 #17 test contract).
+        assert!(!SessionSentinel::new(dir.path()).was_unclean_shutdown());
+
+        // Simulate a crashed secondary window leaving `.hlouis_session.p<dead>.lock` after
+        // primary cleanly closes.
+        sentinel.mark_clean_shutdown().expect("clean shutdown");
+        let dead_sec = dir.path().join(".hlouis_session.p999999992.lock");
+        fs::write(&dead_sec, "pid=999999992\nts=0000000000002\n").expect("write sec stale");
+        assert!(
+            SessionSentinel::new(dir.path()).was_unclean_shutdown(),
+            "stale per-PID sentinel must report unclean shutdown after primary exited cleanly"
+        );
+
+        // Emergency panic dump `*-CRASH-RECOVERY.ass` is discoverable alongside `.AUTOSAVE.`.
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Panic Line\n";
+        let crash_dump = dir.path().join("ep01-1700000000000-CRASH-RECOVERY.ass");
+        fs::write(&crash_dump, ass).expect("write crash dump");
+        assert!(is_crash_recovery_dump_filename(
+            "ep01-1700000000000-CRASH-RECOVERY.ass"
+        ));
+        assert!(is_recoverable_autosave_or_crash_filename(
+            "ep01-1700000000000-CRASH-RECOVERY.ass"
+        ));
+        let scanned = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert_eq!(scanned.entries.len(), 1);
+        assert_eq!(scanned.entries[0].autosave_path, crash_dump);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn h02_08_atomic_save_with_fsync_retries_transient_windows_sharing_lock() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("restore_target.ass");
+        fs::write(&target, b"old").expect("seed target");
+
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(&target)
+            .expect("open shared handle");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            drop(held);
+        });
+
+        let payload = b"[Script Info]\nTitle: Restored\n";
+        atomic_save_with_fsync(&target, payload, FaultMode::None).expect("retry should succeed");
+        releaser.join().expect("join");
+        assert_eq!(fs::read(&target).expect("read"), payload);
     }
 }
 

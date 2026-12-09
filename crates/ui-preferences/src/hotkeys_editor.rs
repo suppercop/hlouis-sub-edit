@@ -530,7 +530,13 @@ impl HotkeyEditorState {
                     let _ = write!(label, "{}", format_chord(*chord, loc));
                 }
             } else {
-                label.push_str("(unbound)");
+                label.push_str(catalog.get("prefs-hotkeys-unbound-tag").unwrap_or(
+                    if loc == Locale::Vi {
+                        "(chưa gán)"
+                    } else {
+                        "(unbound)"
+                    },
+                ));
             }
             label.push(']');
             self.cached_rows.push(CachedCommandRow {
@@ -795,7 +801,7 @@ fn format_chord(chord: KeyChord, locale: Locale) -> String {
     }
 }
 
-fn context_label(ctx: HotkeyContext, catalog: &Catalog) -> &'static str {
+pub(crate) fn context_label(ctx: HotkeyContext, catalog: &Catalog) -> &'static str {
     let (key, fallback) = match ctx {
         HotkeyContext::Default => ("prefs-hotkeys-ctx-default", "Default (Global)"),
         HotkeyContext::Always => ("prefs-hotkeys-ctx-always", "Always"),

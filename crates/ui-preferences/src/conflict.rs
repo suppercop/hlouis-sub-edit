@@ -178,17 +178,35 @@ pub fn scan_and_prepare_aegisub_import(
     let hotkey_conflict_count = hotkey_conflicts.len();
     let mut rows = Vec::with_capacity(settings_conflict_count + hotkey_conflict_count);
     for c in settings_conflicts {
+        let category = c
+            .category_ftl_key()
+            .and_then(|k| catalog.get(k))
+            .map_or_else(|| c.category.clone(), str::to_owned);
+        let setting = c
+            .label_ftl_key()
+            .and_then(|k| catalog.get(k))
+            .map_or_else(|| c.label.clone(), str::to_owned);
+        let aegisub_value = settings::AegisubImportConflict::value_ftl_key(&c.aegisub_value)
+            .and_then(|k| catalog.get(k))
+            .map_or_else(|| c.aegisub_value.clone(), str::to_owned);
+        let hlouis_value = settings::AegisubImportConflict::value_ftl_key(&c.hlouis_value)
+            .and_then(|k| catalog.get(k))
+            .map_or_else(|| c.hlouis_value.clone(), str::to_owned);
         rows.push(AegisubConflictRow {
-            category: c.category,
-            setting: c.label,
-            aegisub_value: c.aegisub_value,
-            hlouis_value: c.hlouis_value,
+            category,
+            setting,
+            aegisub_value,
+            hlouis_value,
         });
     }
     let hk_cat = catalog.get("prefs-page-hotkeys").unwrap_or("Hotkeys");
     for (ctx_name, chord, aegisub_cmd, hlouis_cmd) in hotkey_conflicts {
+        let localized_ctx = commands::HotkeyContext::from_aegisub_name(&ctx_name)
+            .map_or(ctx_name.as_str(), |ctx| {
+                crate::hotkeys_editor::context_label(ctx, catalog)
+            });
         rows.push(AegisubConflictRow {
-            category: format!("{hk_cat} ({ctx_name})"),
+            category: format!("{hk_cat} ({localized_ctx})"),
             setting: chord,
             aegisub_value: aegisub_cmd,
             hlouis_value: hlouis_cmd,
