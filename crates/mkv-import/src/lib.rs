@@ -378,7 +378,8 @@ impl TrackPickerModel {
                 },
             });
         }
-        let extracted = mkv_subs::preview_track(reader, track_number, max_lines.max(1), cancel)?;
+        let extracted = mkv_subs::preview_track(reader, track_number, max_lines.max(1), cancel)
+            .map_err(map_mkv_error)?;
         let is_text_sub = matches!(
             extracted.track.subtitle_codec,
             SubtitleCodec::Srt | SubtitleCodec::WebVtt
@@ -444,6 +445,19 @@ fn unselectable_reason_for(codec: &SubtitleCodec) -> Option<String> {
     }
 }
 
+fn map_mkv_error(err: MkvError) -> ImportError {
+    match err {
+        MkvError::UnsupportedCodec { track, codec } => match SubtitleCodec::from_codec_id(&codec) {
+            SubtitleCodec::UnsupportedImage(_) => {
+                ImportError::UnsupportedImageTrack { track, codec }
+            }
+            _ => ImportError::UnsupportedTrack { track, codec },
+        },
+        MkvError::EmptyTrack { track, reason } => ImportError::ZeroEventsTrack { track, reason },
+        other => ImportError::Mkv(other),
+    }
+}
+
 /// Lists all Matroska tracks while checking `cancel` cooperatively during EBML scanning.
 ///
 /// # Errors
@@ -497,16 +511,7 @@ pub fn import_tracks_with_warnings_cancellable<R: Read + Seek>(
             }
         },
     )
-    .map_err(|e| match e {
-        MkvError::UnsupportedCodec { track, codec } => match SubtitleCodec::from_codec_id(&codec) {
-            SubtitleCodec::UnsupportedImage(_) => {
-                ImportError::UnsupportedImageTrack { track, codec }
-            }
-            _ => ImportError::UnsupportedTrack { track, codec },
-        },
-        MkvError::EmptyTrack { track, reason } => ImportError::ZeroEventsTrack { track, reason },
-        other => ImportError::Mkv(other),
-    })?;
+    .map_err(map_mkv_error)?;
 
     let mut ordered: Vec<ExtractedTrack> = Vec::with_capacity(track_numbers.len());
     let mut warnings = Vec::new();
@@ -1990,6 +1995,36 @@ mod tests {
                 |_, _| {},
             ),
             Err(ImportError::Mkv(MkvError::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn map_mkv_error_maps_empty_and_unsupported_codecs_consistently_for_preview_and_import() {
+        let empty = map_mkv_error(MkvError::EmptyTrack {
+            track: 2,
+            reason: "no frames".to_owned(),
+        });
+        assert!(matches!(
+            empty,
+            ImportError::ZeroEventsTrack { track: 2, .. }
+        ));
+
+        let img = map_mkv_error(MkvError::UnsupportedCodec {
+            track: 3,
+            codec: "S_HDMV/PGS".to_owned(),
+        });
+        assert!(matches!(
+            img,
+            ImportError::UnsupportedImageTrack { track: 3, .. }
+        ));
+
+        let other = map_mkv_error(MkvError::UnsupportedCodec {
+            track: 4,
+            codec: "S_TEXT/USF".to_owned(),
+        });
+        assert!(matches!(
+            other,
+            ImportError::UnsupportedTrack { track: 4, .. }
         ));
     }
 }

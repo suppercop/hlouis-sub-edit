@@ -4,26 +4,31 @@ use ass_core::{EditCommand, ScriptFile};
 
 use crate::tag_util::sorted_unique_valid_rows;
 
-/// Removes all balanced `{...}` override blocks from `text` while preserving `\N`, `\n`, `\h`.
+/// Removes all balanced `{...}` override blocks from `text` while preserving `{=id}` extradata
+/// prefix, `\N`, `\n`, `\h`.
 #[must_use]
 pub fn strip_override_text(text: &str) -> String {
-    if !text.contains('{') {
+    let plen = ass_core::extradata::event_extradata_prefix_len(text);
+    let prefix = &text[..plen];
+    let body = &text[plen..];
+    if !body.contains('{') {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
+    out.push_str(prefix);
     let mut i = 0usize;
-    let len = text.len();
+    let len = body.len();
     while i < len {
-        let Some(rel_open) = text[i..].find('{') else {
-            out.push_str(&text[i..]);
+        let Some(rel_open) = body[i..].find('{') else {
+            out.push_str(&body[i..]);
             break;
         };
-        out.push_str(&text[i..i + rel_open]);
+        out.push_str(&body[i..i + rel_open]);
         let open_pos = i + rel_open;
-        if let Some(rel_close) = text[open_pos + 1..].find('}') {
+        if let Some(rel_close) = body[open_pos + 1..].find('}') {
             i = open_pos + 1 + rel_close + 1;
         } else {
-            out.push_str(&text[open_pos..]);
+            out.push_str(&body[open_pos..]);
             break;
         }
     }
@@ -102,5 +107,17 @@ mod tests {
         let sec = s.events_section().expect("sec");
         assert_eq!(sec.get_event(0).expect("e0").text(), "Line 1");
         assert_eq!(sec.get_event(1).expect("e1").text(), r"{\b1}Untouched");
+    }
+
+    #[test]
+    fn strip_tags_preserves_leading_extradata_prefix() {
+        assert_eq!(strip_override_text(r"{=1}{\i1}Plain"), "{=1}Plain");
+        let mut s = ScriptFile::new_default();
+        s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "{=1}Plain",
+        ));
+        assert!(strip_override_tags(&s, &[0]).expect("ok").is_none());
     }
 }

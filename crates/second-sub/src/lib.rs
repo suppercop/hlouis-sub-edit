@@ -18,7 +18,7 @@ pub mod vtt;
 
 use ass_core::{
     AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ScriptFile, parse_ass_bytes,
-    parse_srt_bytes, serialize_ass_bytes, write_srt,
+    serialize_ass_bytes,
 };
 use autosave::write_atomic;
 use document::{CommitType, DiskStamp, DocumentController, DocumentError};
@@ -180,13 +180,12 @@ pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
             (opened.script, opened.warnings)
         }
         SecondSubFormat::Srt => {
-            let (outcome, _enc) = parse_srt_bytes(&bytes);
-            let warns = outcome
-                .warnings
-                .into_iter()
-                .map(|w| format!("line {}: {}", w.line, w.message))
-                .collect();
-            (outcome.value, warns)
+            let opened = subtitle_formats::open_subtitle_bytes(
+                &bytes,
+                "srt",
+                &subtitle_formats::OpenOptions::default(),
+            )?;
+            (opened.script, opened.warnings)
         }
         SecondSubFormat::WebVtt => parse_vtt_bytes(&bytes),
         SecondSubFormat::MkvTrack { .. } => {
@@ -259,7 +258,11 @@ pub fn open_from_mkv_track(
 pub fn save_script_to_path(script: &ScriptFile, dest: &Path) -> Result<(), SecondSubError> {
     let format = detect_format(dest).unwrap_or(SecondSubFormat::Ass);
     let bytes = match format {
-        SecondSubFormat::Srt => write_srt(script).into_bytes(),
+        SecondSubFormat::Srt => subtitle_formats::write_subtitle_bytes(
+            script,
+            subtitle_formats::SubtitleFormat::Srt,
+            &subtitle_formats::WriteOptions::default(),
+        )?,
         SecondSubFormat::WebVtt => write_vtt(script).into_bytes(),
         SecondSubFormat::Ssa => subtitle_formats::write_subtitle_bytes(
             script,
@@ -1471,5 +1474,49 @@ mod tests {
         assert_eq!(ctrl.main_classes_rev, None);
         ctrl.sync_main_classes_if_changed(11, &modified);
         assert_eq!(ctrl.main_classes[256], LineClass::Karaoke);
+    }
+
+    #[test]
+    fn srt_open_and_save_route_through_subtitle_formats_handling_tags_clamps_and_encoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("edge.srt");
+        // Includes: Shift-JIS (Japanese text), inverted times (end < start), seconds >= 60,
+        // ASS {\an8} + HTML <font face="Arial" size="24"> tags, and paragraph gap.
+        let mut sjis = Vec::from(
+            b"1\r\n00:01:70,000 --> 00:00:10,000\r\n{\\an8}<font face=\"Arial\" size=\"24\">"
+                .as_slice(),
+        );
+        sjis.extend_from_slice(&[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]);
+        sjis.extend_from_slice(
+            b"</font>\r\n\r\n2\r\n00:02:00,000 --> 00:02:05,000\r\nFirst\\N\\NSecond\r\n",
+        );
+        std::fs::write(&path, &sjis).expect("write sjis srt");
+
+        let loaded = open_second_sub_from_path(&path).expect("open srt");
+        let evs: Vec<_> = loaded.script.events().collect();
+        assert_eq!(evs.len(), 2);
+        // minutes/seconds >= 60 normalized (01:70 -> 02:10 = 130_00 cs), end clamped >= start.
+        assert_eq!(evs[0].start(), AssTime::from_cs(13_000));
+        assert!(evs[0].end() >= evs[0].start());
+        assert!(evs[0].text().contains("日本語"), "got: {}", evs[0].text());
+        assert!(evs[0].text().contains(r"\an8"), "got: {}", evs[0].text());
+        assert!(
+            evs[0].text().contains(r"\fnArial"),
+            "got: {}",
+            evs[0].text()
+        );
+
+        // Saving ASS tags & `\N\N` to SRT uses subtitle_formats::srt converter (strips ASS tags, compacts blank cue lines).
+        let out_srt = dir.path().join("roundtrip.srt");
+        save_script_to_path(&loaded.script, &out_srt).expect("save srt");
+        let saved = std::fs::read_to_string(&out_srt).expect("read saved");
+        assert!(
+            !saved.contains(r"\fnArial"),
+            "SRT must strip ASS override tags: {saved}"
+        );
+        assert!(
+            saved.contains("First\nSecond") || saved.contains("First\r\nSecond"),
+            "got: {saved}"
+        );
     }
 }

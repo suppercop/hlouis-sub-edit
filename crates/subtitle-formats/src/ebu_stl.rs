@@ -9,7 +9,7 @@
 
 use crate::SubtitleFormatError;
 use crate::non_ass::recombine_dialogues;
-use crate::txt::strip_ass_tags_into;
+use crate::txt::strip_ass_blocks_with_breaks_into;
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use std::fmt::Write as _;
 
@@ -470,8 +470,19 @@ pub fn decode_iso6937(bytes: &[u8]) -> String {
                 out.push(spacing);
                 continue;
             }
+            if next == EBU_NEWLINE {
+                out.push_str(r"\N");
+                continue;
+            }
+            if next == EBU_UNUSED || next < 0x20 || (0x7F..=0x9F).contains(&next) {
+                continue;
+            }
             if (0x20..=0x7E).contains(&next) {
                 out.push(char::from(next));
+            } else if let Some(&(_, mapped)) =
+                ISO6937_HIGH_SINGLES.iter().find(|&&(byte, _)| byte == next)
+            {
+                out.push(mapped);
             }
             continue;
         }
@@ -565,7 +576,15 @@ pub fn open_ebu_stl(bytes: &[u8]) -> Result<(ScriptFile, Vec<String>), SubtitleF
             }
             active_sn = Some(sn);
             active_start = smpte_parts_to_time(&tti[5..9], fps_int);
-            active_end = smpte_parts_to_time(&tti[9..13], fps_int);
+            let raw_end = smpte_parts_to_time(&tti[9..13], fps_int);
+            if raw_end < active_start {
+                warnings.push(format!(
+                    "TTI subtitle {sn}: end time precedes start; clamping"
+                ));
+                active_end = active_start;
+            } else {
+                active_end = raw_end;
+            }
         }
 
         let tf = &tti[16..TTI_LEN];
@@ -586,6 +605,10 @@ pub fn open_ebu_stl(bytes: &[u8]) -> Result<(ScriptFile, Vec<String>), SubtitleF
             active_end,
             decode_iso6937(&pending_text),
         ));
+    }
+
+    if events.event_count() == 0 {
+        warnings.push("EBU STL file contains 0 subtitle events".to_owned());
     }
 
     Ok((script, warnings))
@@ -666,7 +689,7 @@ pub(crate) fn write_ebu_stl_inner(
         let tci = time_to_smpte_parts(ev.start, fps_int);
         let tco = time_to_smpte_parts(ev.end, fps_int);
 
-        strip_ass_tags_into(ev.text, &mut stripped);
+        strip_ass_blocks_with_breaks_into(ev.text, "\n", false, &mut stripped);
         encode_ass_text_to_stl(&stripped, &mut encoded, allow_lossy)?;
 
         if encoded.is_empty() {
@@ -684,11 +707,16 @@ pub(crate) fn write_ebu_stl_inner(
             }
             let slice = &encoded[pos..end];
             let is_last = end == encoded.len();
-            let ebn = if is_last {
-                0xFF
-            } else {
-                u8::try_from(chunk_idx).unwrap_or(0xFE)
-            };
+            let ebn =
+                if is_last {
+                    0xFF
+                } else {
+                    u8::try_from(chunk_idx).ok().filter(|&b| b <= 0xFD).ok_or_else(|| {
+                    SubtitleFormatError::ParseError(format!(
+                        "subtitle #{sn} exceeds maximum EBU STL capacity (254 extension blocks)"
+                    ))
+                })?
+                };
             emit_tti_block(&mut out, sn, ebn, tci, tco, opts.justification, slice);
             total_tti += 1;
             chunk_idx += 1;

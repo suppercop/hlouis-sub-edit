@@ -5,13 +5,13 @@ use ass_core::{EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
 
 use crate::tag_util::sorted_unique_valid_rows;
 
+const FIRST_WINS_TAGS: &[&str] = &["pos", "move", "org", "fad", "fade", "an", "a"];
+
 const LAST_WINS_TAGS: &[&str] = &[
     "fn", "fs", "b", "i", "u", "s", "bord", "xbord", "ybord", "shad", "xshad", "yshad", "be",
-    "blur", "fscx", "fscy", "fsp", "frz", "frx", "fry", "fax", "fay", "an", "a", "q", "fe", "c",
-    "1c", "2c", "3c", "4c", "alpha", "1a", "2a", "3a", "4a",
+    "blur", "fscx", "fscy", "fsp", "frz", "frx", "fry", "fax", "fay", "q", "fe", "c", "1c", "2c",
+    "3c", "4c", "alpha", "1a", "2a", "3a", "4a",
 ];
-
-const FIRST_WINS_TAGS: &[&str] = &["pos", "move", "org", "fad", "fade"];
 
 enum BlockToken<'a> {
     Comment(&'a str),
@@ -26,7 +26,7 @@ fn first_wins_slot(name: &str) -> Option<usize> {
     FIRST_WINS_TAGS.iter().position(|&k| k == name)
 }
 
-fn flush_merged_block(tokens: &[BlockToken<'_>], seen_first: &mut [bool; 5], out: &mut String) {
+fn flush_merged_block(tokens: &[BlockToken<'_>], seen_first: &mut [bool; 7], out: &mut String) {
     if tokens.is_empty() {
         return;
     }
@@ -102,7 +102,7 @@ pub fn clean_override_text(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut tokens: Vec<BlockToken<'_>> = Vec::with_capacity(16);
-    let mut seen_first = [false; 5];
+    let mut seen_first = [false; 7];
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -270,5 +270,8 @@ mod tests {
             crate::tag_util::inject_leading_tags(r"{=5}{\an8}Hello", r"\fad(100,100)"),
             r"{=5}{\fad(100,100)\an8}Hello"
         );
+        // `an` and `a` follow ASS first-wins semantics cleanly.
+        assert_eq!(clean_override_text(r"{\an8\an2}text"), r"{\an8}text");
+        assert_eq!(clean_override_text(r"{\a6\a2}text"), r"{\a6}text");
     }
 }

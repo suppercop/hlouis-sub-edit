@@ -217,7 +217,9 @@ pub fn select_lines(
                         for (idx, entry) in entries.iter().enumerate() {
                             if let EventEntry::Event(ev) = entry {
                                 let value: &[u8] = match opts.field {
-                                    SelectField::Text => ev.text().as_bytes(),
+                                    SelectField::Text => {
+                                        event_text_without_extradata(ev).as_bytes()
+                                    }
                                     SelectField::Style => ev.style_bytes(),
                                     SelectField::Actor => ev.name_bytes(),
                                     SelectField::Effect => ev.effect_bytes(),
@@ -235,7 +237,7 @@ pub fn select_lines(
                         for (idx, entry) in entries.iter().enumerate() {
                             if let EventEntry::Event(ev) = entry {
                                 let value = match opts.field {
-                                    SelectField::Text => ev.text(),
+                                    SelectField::Text => event_text_without_extradata(ev),
                                     SelectField::Style => ev.style(),
                                     SelectField::Actor => ev.name(),
                                     SelectField::Effect => ev.effect(),
@@ -272,6 +274,17 @@ pub fn select_lines(
 }
 
 #[inline]
+fn event_text_without_extradata(ev: &AssEvent) -> &str {
+    let text = ev.text();
+    if text.as_bytes().starts_with(b"{=") {
+        let prefix = ass_core::extradata::event_extradata_prefix_len(text);
+        &text[prefix..]
+    } else {
+        text
+    }
+}
+
+#[inline]
 fn event_matches(
     ev: &AssEvent,
     opts: SelectLinesOptions<'_>,
@@ -285,7 +298,7 @@ fn event_matches(
         return Ok(false);
     }
     let value = match opts.field {
-        SelectField::Text => ev.text(),
+        SelectField::Text => event_text_without_extradata(ev),
         SelectField::Style => ev.style(),
         SelectField::Actor => ev.name(),
         SelectField::Effect => ev.effect(),
@@ -509,5 +522,74 @@ mod tests {
                 "needle={needle:?}"
             );
         }
+    }
+
+    #[test]
+    fn select_text_ignores_leading_extradata_prefix() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "{=42}Hello world",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "{=42}",
+            )),
+        ]);
+
+        // Matching "{=42}" as exact or substring must not match hidden extradata prefix.
+        let sel_exact = select_lines(
+            &script,
+            &BTreeSet::new(),
+            SelectLinesOptions {
+                pattern: "Hello world",
+                mode: MatchMode::Exact,
+                field: SelectField::Text,
+                case_sensitive: true,
+                match_dialogue: true,
+                match_comments: true,
+                invert: false,
+                action: SelectionAction::Set,
+            },
+        )
+        .expect("exact body");
+        assert_eq!(sel_exact, BTreeSet::from([0]));
+
+        let sel_prefix = select_lines(
+            &script,
+            &BTreeSet::new(),
+            SelectLinesOptions {
+                pattern: "=42",
+                mode: MatchMode::Contains,
+                field: SelectField::Text,
+                case_sensitive: false,
+                match_dialogue: true,
+                match_comments: true,
+                invert: false,
+                action: SelectionAction::Set,
+            },
+        )
+        .expect("extradata skipped");
+        assert!(sel_prefix.is_empty());
+
+        let sel_empty = select_lines(
+            &script,
+            &BTreeSet::new(),
+            SelectLinesOptions {
+                pattern: "",
+                mode: MatchMode::Exact,
+                field: SelectField::Text,
+                case_sensitive: true,
+                match_dialogue: true,
+                match_comments: true,
+                invert: false,
+                action: SelectionAction::Set,
+            },
+        )
+        .expect("empty body");
+        assert_eq!(sel_empty, BTreeSet::from([1]));
     }
 }

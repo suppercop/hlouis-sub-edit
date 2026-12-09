@@ -284,14 +284,25 @@ pub struct EffectiveVisualState {
     pub vector_clip: Option<VectorClipSpec>,
 }
 
-/// Parses visual tags from the leading `{...}` block of `text`.
+/// Parses visual tags across all leading contiguous `{...}` blocks of `text`.
 #[must_use]
 pub fn parse_visual_tags(text: &str) -> ParsedVisualTags {
     let mut out = ParsedVisualTags::default();
-    let Some(body) = leading_block_body(text) else {
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let after_extradata = &text[prefix_len..];
+    let Some(blocks_end) = leading_blocks_span_end(after_extradata) else {
         return out;
     };
-    parse_tags_in_body(body, &mut out, true);
+    for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+        let t_start = out.transforms.len();
+        parse_tags_in_body(body, &mut out, true);
+        for tb in &mut out.transforms[t_start..] {
+            tb.span.0 += bs;
+            tb.span.1 += bs;
+            tb.tags_span.0 += bs;
+            tb.tags_span.1 += bs;
+        }
+    });
     out
 }
 
@@ -470,15 +481,19 @@ fn apply_active_transforms(
     state: &mut EffectiveVisualState,
 ) -> ActiveTagTransforms {
     let mut active_transforms = ActiveTagTransforms::default();
-    let Some(body) = leading_block_body(text) else {
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let after_extradata = &text[prefix_len..];
+    if after_extradata.is_empty() {
         return active_transforms;
-    };
+    }
     for tb in transforms {
         let f = tb.factor_at(rel_ms, dur_ms);
         if f <= 0.0 {
             continue;
         }
-        let inner = &body[tb.tags_span.0..tb.tags_span.1];
+        let Some(inner) = after_extradata.get(tb.tags_span.0..tb.tags_span.1) else {
+            continue;
+        };
         let mut sub = ParsedVisualTags::default();
         parse_tags_in_body(inner, &mut sub, false);
         if let Some(target) = sub.frz {
@@ -943,9 +958,9 @@ pub fn build_visual_edit_command(
     }
 }
 
-/// Upserts `tag_with_value` (replacing `tag_name` or `also_remove` if present) inside the
-/// leading `{...}` block, or inside an active `\t(...)` block when `rel_window` matches an
-/// animated block containing `tag_name`. Writes directly into `out`.
+/// Upserts `tag_with_value` (replacing `tag_name` or `also_remove` if present) across all
+/// leading contiguous `{...}` blocks, or inside an active `\t(...)` block when `rel_window`
+/// matches an animated block containing `tag_name`. Writes directly into `out`.
 pub fn upsert_tag_replacing_into(
     src: &str,
     tag_name: &str,
@@ -959,65 +974,90 @@ pub fn upsert_tag_replacing_into(
     out.clear();
     // Preserve any leading Aegisub `{=<id>}` extradata/fold prefix untouched before editing tags.
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(src);
-    let extradata_prefix = &src[..prefix_len];
-    let after_extradata = &src[prefix_len..];
-    if let Some(rest) = after_extradata.strip_prefix('{')
-        && let Some(close) = rest.find('}')
-    {
-        let body = &rest[..close];
+    let (extradata_prefix, after_extradata) = src.split_at(prefix_len);
+    if let Some(blocks_end) = leading_blocks_span_end(after_extradata) {
         out.push_str(extradata_prefix);
 
-        // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
-        // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
-        if let Some((rel_ms, _dur_ms)) = rel_window
-            && let Some((abs_s, abs_e)) =
-                find_active_transform_tag_span(body, tag_name, also_remove, rel_ms)
-        {
-            out.push('{');
-            out.push_str(&body[..abs_s]);
-            out.push_str(tag_with_value);
-            out.push_str(&body[abs_e..]);
-            out.push_str(&rest[close..]);
-            return;
+        // Frame-accurate `\t(...)` handling across all leading blocks (later block wins).
+        if let Some((rel_ms, _dur_ms)) = rel_window {
+            let mut active_abs: Option<(usize, usize)> = None;
+            for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+                if let Some((s, e)) =
+                    find_active_transform_tag_span(body, tag_name, also_remove, rel_ms)
+                {
+                    active_abs = Some((bs + s, bs + e));
+                }
+            });
+            if let Some((abs_s, abs_e)) = active_abs {
+                out.push_str(&after_extradata[..abs_s]);
+                out.push_str(tag_with_value);
+                out.push_str(&after_extradata[abs_e..]);
+                return;
+            }
         }
 
-        // Top-level tag replacement (ignoring tags inside `\t(...)`), replacing the LAST
-        // matching tag and stripping all earlier duplicates so libass sees the edited value.
-        let mut last_span: Option<(usize, usize)> = None;
+        // Top-level tag replacement across all contiguous leading `{...}` blocks: replace the LAST
+        // matching occurrence and strip earlier duplicates so libass sees the edited value.
+        let mut last_abs: Option<(usize, usize)> = None;
         let mut has_dup = false;
-        scan_last_two_top_level_spans(
-            body,
-            tag_name,
-            also_remove,
-            None,
-            &mut last_span,
-            &mut has_dup,
-            &mut None,
-            &mut false,
-        );
+        let mut last_block_start = 0usize;
+        for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+            last_block_start = bs;
+            let mut local_last: Option<(usize, usize)> = None;
+            let mut local_dup = false;
+            scan_last_two_top_level_spans(
+                body,
+                tag_name,
+                also_remove,
+                None,
+                &mut local_last,
+                &mut local_dup,
+                &mut None,
+                &mut false,
+            );
+            if let Some((ls, le)) = local_last {
+                if last_abs.is_some() || local_dup {
+                    has_dup = true;
+                }
+                last_abs = Some((bs + ls, bs + le));
+            }
+        });
 
-        out.push('{');
-        if let Some((ls, le)) = last_span {
+        for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+            let be = bs + body.len();
+            let is_last_block = bs == last_block_start;
+            let block_open = out.len();
+            out.push('{');
+            let local_rep = last_abs.and_then(|(ls, le)| {
+                (ls >= bs && le <= be).then(|| ((ls - bs, le - bs), tag_with_value))
+            });
             if has_dup {
                 emit_body_stripping_earlier_and_replacing(
                     body,
                     out,
                     (tag_name, also_remove),
-                    Some(((ls, le), tag_with_value)),
+                    local_rep,
                     None,
                     None,
                     &[],
                 );
-            } else {
+            } else if let Some(((ls, le), rep)) = local_rep {
                 out.push_str(&body[..ls]);
-                out.push_str(tag_with_value);
+                out.push_str(rep);
                 out.push_str(&body[le..]);
+            } else {
+                out.push_str(body);
+                if is_last_block && last_abs.is_none() {
+                    out.push_str(tag_with_value);
+                }
             }
-        } else {
-            out.push_str(body);
-            out.push_str(tag_with_value);
-        }
-        out.push_str(&rest[close..]);
+            if out.len() == block_open + 1 {
+                out.truncate(block_open);
+            } else {
+                out.push('}');
+            }
+        });
+        out.push_str(&after_extradata[blocks_end..]);
         return;
     }
 
@@ -1043,91 +1083,90 @@ fn upsert_two_tags_replacing_into(
     out.clear();
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
     let (extradata_prefix, after_extradata) = text.split_at(prefix_len);
-    if let Some(rest) = after_extradata.strip_prefix('{')
-        && let Some(close) = rest.find('}')
-    {
+    if let Some(blocks_end) = leading_blocks_span_end(after_extradata) {
         out.push_str(extradata_prefix);
-        let body = &rest[..close];
 
-        let active_1 = rel_window
-            .and_then(|(rel_ms, _)| find_active_transform_tag_span(body, tag1, None, rel_ms));
-        let active_2 = rel_window
-            .and_then(|(rel_ms, _)| find_active_transform_tag_span(body, tag2, None, rel_ms));
+        let mut active_1: Option<(usize, usize)> = None;
+        let mut active_2: Option<(usize, usize)> = None;
+        let mut last1_abs: Option<(usize, usize)> = None;
+        let mut last2_abs: Option<(usize, usize)> = None;
+        let mut last_block_start = 0usize;
 
-        let mut last1 = None;
-        let mut dup1 = false;
-        let mut last2 = None;
-        let mut dup2 = false;
-        scan_last_two_top_level_spans(
-            body,
-            tag1,
-            None,
-            Some(tag2),
-            &mut last1,
-            &mut dup1,
-            &mut last2,
-            &mut dup2,
-        );
-
-        let rep1 = active_1.or(last1);
-        let rep2 = active_2.or(last2);
-
-        out.push('{');
-        if (active_1.is_some() || active_2.is_some()) && !dup1 && !dup2 {
-            let mut edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
-            let mut edit_count = 0usize;
-            if let Some(sp1) = rep1 {
-                edits[edit_count] = (sp1, tag1_with_value);
-                edit_count += 1;
-            }
-            if let Some(sp2) = rep2 {
-                edits[edit_count] = (sp2, tag2_with_value);
-                edit_count += 1;
-            }
-            if edit_count == 2 && edits[1].0.0 < edits[0].0.0 {
-                edits.swap(0, 1);
-            }
-            let mut cursor = 0usize;
-            for &(sp, rep) in &edits[..edit_count] {
-                if sp.0 > cursor {
-                    out.push_str(&body[cursor..sp.0]);
+        for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+            last_block_start = bs;
+            if let Some((rel_ms, _)) = rel_window {
+                if let Some((s, e)) = find_active_transform_tag_span(body, tag1, None, rel_ms) {
+                    active_1 = Some((bs + s, bs + e));
                 }
-                out.push_str(rep);
-                cursor = sp.1;
+                if let Some((s, e)) = find_active_transform_tag_span(body, tag2, None, rel_ms) {
+                    active_2 = Some((bs + s, bs + e));
+                }
             }
-            if cursor < body.len() {
-                out.push_str(&body[cursor..]);
+            let mut l1 = None;
+            let mut d1 = false;
+            let mut l2 = None;
+            let mut d2 = false;
+            scan_last_two_top_level_spans(
+                body,
+                tag1,
+                None,
+                Some(tag2),
+                &mut l1,
+                &mut d1,
+                &mut l2,
+                &mut d2,
+            );
+            if let Some((s, e)) = l1 {
+                last1_abs = Some((bs + s, bs + e));
             }
-            if rep1.is_none() {
-                out.push_str(tag1_with_value);
+            if let Some((s, e)) = l2 {
+                last2_abs = Some((bs + s, bs + e));
             }
-            if rep2.is_none() {
-                out.push_str(tag2_with_value);
-            }
-        } else {
+        });
+
+        let rep1 = active_1.or(last1_abs);
+        let rep2 = active_2.or(last2_abs);
+
+        for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+            let be = bs + body.len();
+            let is_last_block = bs == last_block_start;
+            let block_open = out.len();
+            out.push('{');
+
+            let act1_loc =
+                active_1.and_then(|(s, e)| (s >= bs && e <= be).then_some((s - bs, e - bs)));
+            let act2_loc =
+                active_2.and_then(|(s, e)| (s >= bs && e <= be).then_some((s - bs, e - bs)));
+            let last1_loc =
+                last1_abs.and_then(|(s, e)| (s >= bs && e <= be).then_some((s - bs, e - bs)));
+            let last2_loc =
+                last2_abs.and_then(|(s, e)| (s >= bs && e <= be).then_some((s - bs, e - bs)));
+
+            let top1 = if active_1.is_some() {
+                last1_loc.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last1_loc.map(|sp| (sp, tag1_with_value))
+            };
+            let top2 = if active_2.is_some() {
+                last2_loc.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last2_loc.map(|sp| (sp, tag2_with_value))
+            };
+
             let mut inline_edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
             let mut inline_count = 0usize;
-            if let Some(sp1) = active_1 {
+            if let Some(sp1) = act1_loc {
                 inline_edits[inline_count] = (sp1, tag1_with_value);
                 inline_count += 1;
             }
-            if let Some(sp2) = active_2 {
+            if let Some(sp2) = act2_loc {
                 inline_edits[inline_count] = (sp2, tag2_with_value);
                 inline_count += 1;
             }
             if inline_count == 2 && inline_edits[1].0.0 < inline_edits[0].0.0 {
                 inline_edits.swap(0, 1);
             }
-            let top1 = if active_1.is_some() {
-                last1.map(|sp| (sp, &body[sp.0..sp.1]))
-            } else {
-                last1.map(|sp| (sp, tag1_with_value))
-            };
-            let top2 = if active_2.is_some() {
-                last2.map(|sp| (sp, &body[sp.0..sp.1]))
-            } else {
-                last2.map(|sp| (sp, tag2_with_value))
-            };
+
             emit_body_stripping_earlier_and_replacing(
                 body,
                 out,
@@ -1137,14 +1176,22 @@ fn upsert_two_tags_replacing_into(
                 top2,
                 &inline_edits[..inline_count],
             );
-            if rep1.is_none() {
-                out.push_str(tag1_with_value);
+
+            if is_last_block {
+                if rep1.is_none() {
+                    out.push_str(tag1_with_value);
+                }
+                if rep2.is_none() {
+                    out.push_str(tag2_with_value);
+                }
             }
-            if rep2.is_none() {
-                out.push_str(tag2_with_value);
+            if out.len() == block_open + 1 {
+                out.truncate(block_open);
+            } else {
+                out.push('}');
             }
-        }
-        out.push_str(&rest[close..]);
+        });
+        out.push_str(&after_extradata[blocks_end..]);
         return;
     }
 
@@ -1285,12 +1332,36 @@ fn round2(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-fn leading_block_body(text: &str) -> Option<&str> {
-    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
-    let after_extradata = &text[prefix_len..];
-    let rest = after_extradata.strip_prefix('{')?;
-    let close = rest.find('}')?;
-    Some(&rest[..close])
+fn leading_blocks_span_end(after_extradata: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut any = false;
+    while let Some(rest) = after_extradata[pos..].strip_prefix('{') {
+        let Some(close) = rest.find('}') else {
+            break;
+        };
+        any = true;
+        pos += 1 + close + 1;
+    }
+    any.then_some(pos)
+}
+
+#[inline]
+fn for_each_leading_block(
+    after_extradata: &str,
+    blocks_end: usize,
+    mut f: impl FnMut(usize, &str),
+) {
+    let mut pos = 0usize;
+    while pos < blocks_end {
+        if let Some(rest) = after_extradata[pos..blocks_end].strip_prefix('{')
+            && let Some(close) = rest.find('}')
+        {
+            f(pos + 1, &rest[..close]);
+            pos += 1 + close + 1;
+        } else {
+            break;
+        }
+    }
 }
 
 fn find_active_transform_tag_span(
@@ -2478,5 +2549,51 @@ mod tests {
             &mut out,
         );
         assert!(!out.contains("inf") && !out.contains("NaN"), "{out}");
+    }
+
+    #[test]
+    fn visual_tags_parse_evaluate_and_update_across_multiple_leading_override_blocks() {
+        let script = ScriptFile::new_default();
+        let coords = VisualCoords::from_script(&script, 1280, 720);
+        let ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\k100}{\frz45\pos(100,200)}text",
+        );
+
+        let parsed = parse_visual_tags(ev.text());
+        assert_eq!(parsed.frz, Some(45.0));
+        assert_eq!(parsed.pos, Some(Point2::new(100.0, 200.0)));
+
+        let mut tag = String::new();
+        let mut out = String::new();
+        apply_visual_op_into(
+            &script,
+            &ev,
+            ev.text(),
+            true,
+            &coords,
+            0,
+            &VisualEditOp::MovePos(Point2::new(320.0, 440.0)),
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\k100}{\frz45\pos(320,440)}text");
+
+        apply_visual_op_into(
+            &script,
+            &ev,
+            &out,
+            true,
+            &coords,
+            0,
+            &VisualEditOp::RotateZ {
+                abs_deg: 90.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\k100}{\frz90\pos(320,440)}text");
     }
 }

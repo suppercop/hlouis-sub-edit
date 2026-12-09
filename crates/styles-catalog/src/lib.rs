@@ -30,6 +30,9 @@ pub enum StylesCatalogError {
     /// Target new style name is empty or already exists in the script.
     #[error("invalid or duplicate target style name: {0}")]
     InvalidTargetName(String),
+    /// Style catalog bytes could not be decoded without invalid replacement sequences.
+    #[error("catalog encoding `{encoding}` contained invalid byte sequences")]
+    DecodingError { encoding: String },
 }
 
 /// Strategy when importing or copying a style whose name already exists in the destination.
@@ -349,13 +352,19 @@ fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
 /// Loads `<name>.sty` from `catalog_dir`.
 ///
 /// # Errors
-/// Returns [`StylesCatalogError::InvalidTargetName`] if `name` is invalid, or
+/// Returns [`StylesCatalogError::InvalidTargetName`] if `name` is invalid,
+/// [`StylesCatalogError::DecodingError`] if invalid byte sequences were encountered, or
 /// [`StylesCatalogError::Io`] if the file cannot be read.
 pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, StylesCatalogError> {
     validate_catalog_name(name)?;
     let path = catalog_dir.join(format!("{name}.sty"));
     let bytes = fs::read(path)?;
-    let (text, _) = ass_core::decode_bytes(&bytes);
+    let (text, enc) = ass_core::decode_bytes(&bytes);
+    if enc.had_errors {
+        return Err(StylesCatalogError::DecodingError {
+            encoding: enc.name.to_owned(),
+        });
+    }
     Ok(StyleCatalog::parse_sty(name, &text))
 }
 
@@ -1161,5 +1170,18 @@ Dialogue: 0,0:00:04.00,0:00:05.00,default,,0,0,0,,{\\t(\\clip(0,0,1,1)\\rTiếng
 ";
         let script_mixed = ass_core::parse_ass(mixed).value;
         assert_eq!(find_unused_styles(&script_mixed), vec!["Orphan".to_owned()]);
+    }
+
+    #[test]
+    fn load_catalog_surfaces_decoding_errors_instead_of_swallowing_replacement_chars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // UTF-8 BOM followed by invalid UTF-8 bytes forces `enc.had_errors == true`.
+        let bad_bytes: &[u8] = &[0xEF, 0xBB, 0xBF, b'[', b'V', b'4', 0xFF, 0xFE, b'\n'];
+        std::fs::write(dir.path().join("broken.sty"), bad_bytes).expect("write broken");
+        let err = load_catalog(dir.path(), "broken").unwrap_err();
+        assert!(
+            matches!(err, StylesCatalogError::DecodingError { .. }),
+            "{err:?}"
+        );
     }
 }

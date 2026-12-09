@@ -542,7 +542,14 @@ pub(crate) fn parse_dialog_yield_args(
     let mut ok_label: Option<String> = None;
 
     if let Value::Table(ids_tbl) = button_ids_val {
+        let mut pairs_seen = 0usize;
         for pair in ids_tbl.pairs::<Value, Value>() {
+            pairs_seen += 1;
+            if pairs_seen > MAX_DIALOG_BUTTONS {
+                return Err(AutomationError::InvalidDialogSpec(format!(
+                    "dialog button_ids entry count exceeds limit {MAX_DIALOG_BUTTONS}"
+                )));
+            }
             let (k, v) = pair?;
             if let (Value::String(ks), Value::String(vs)) = (k, v) {
                 let role = ks.to_str()?.to_owned();

@@ -8,50 +8,22 @@
 
 use crate::SubtitleFormatError;
 use crate::non_ass::{SmpteRate, recombine_dialogues};
-use crate::txt::strip_ass_tags_into;
+use crate::txt::strip_ass_blocks_with_breaks_into;
 use ass_core::ScriptFile;
 use std::fmt::Write as _;
-
-/// Converts stripped ASS text for Encore/TranStation (`\N`/`\n` -> `\r\n`, `\h` -> `' '`).
-pub(crate) fn normalize_ass_line_breaks_into(stripped: &str, out: &mut String) {
-    out.clear();
-    let mut chars = stripped.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek().copied() {
-                Some('N' | 'n') => {
-                    let _ = chars.next();
-                    out.push_str("\r\n");
-                    continue;
-                }
-                Some('h') => {
-                    let _ = chars.next();
-                    out.push(' ');
-                    continue;
-                }
-                _ => {}
-            }
-        } else if ch == '\r' {
-            continue;
-        }
-        out.push(ch);
-    }
-}
 
 fn write_encore_with_rate(script: &ScriptFile, rate: SmpteRate) -> String {
     let cues = recombine_dialogues(script);
     let sep = rate.separator();
     let mut out = String::with_capacity(3 + cues.len() * 48);
     out.push('\u{FEFF}');
-    let mut stripped = String::with_capacity(128);
     let mut clean = String::with_capacity(128);
 
     for (idx, ev) in cues.iter().enumerate() {
         let cue_num = idx + 1;
         let [sh, sm, ss, sf] = rate.frames_to_smpte(rate.time_to_frames(ev.start));
         let [eh, em, es, ef] = rate.frames_to_smpte(rate.time_to_frames(ev.end));
-        strip_ass_tags_into(ev.text, &mut stripped);
-        normalize_ass_line_breaks_into(&stripped, &mut clean);
+        strip_ass_blocks_with_breaks_into(ev.text, "\r\n", false, &mut clean);
 
         let _ = write!(
             out,

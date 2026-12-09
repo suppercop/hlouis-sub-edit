@@ -117,7 +117,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     };
 
     let line_ending = detect_line_ending(body);
-    let trailing_newline = body.ends_with('\n');
+    let trailing_newline = body.ends_with('\n') || body.ends_with('\r');
     let no_cr_in_file = line_ending == LineEnding::Lf && !has_cr(body.as_bytes());
 
     let mut warnings = Vec::new();
@@ -211,11 +211,17 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 }
 
 fn detect_line_ending(text: &str) -> LineEnding {
-    if let Some(pos) = text.find('\n') {
-        if pos > 0 && text.as_bytes()[pos - 1] == b'\r' {
-            return LineEnding::CrLf;
+    let bytes = text.as_bytes();
+    for (pos, &b) in bytes.iter().enumerate() {
+        if b == b'\r' {
+            if bytes.get(pos + 1) == Some(&b'\n') {
+                return LineEnding::CrLf;
+            }
+            return LineEnding::Lf;
         }
-        return LineEnding::Lf;
+        if b == b'\n' {
+            return LineEnding::Lf;
+        }
     }
     LineEnding::CrLf
 }
@@ -223,6 +229,7 @@ fn detect_line_ending(text: &str) -> LineEnding {
 fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<LineEnding>)> {
     struct LineIter<'a> {
         rest: &'a str,
+        fast_lf_only: bool,
     }
     impl<'a> Iterator for LineIter<'a> {
         type Item = (&'a str, Option<LineEnding>);
@@ -231,22 +238,47 @@ fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<Li
             if self.rest.is_empty() {
                 return None;
             }
-            if let Some(pos) = self.rest.find('\n') {
-                let (line, le) = if pos > 0 && self.rest.as_bytes()[pos - 1] == b'\r' {
-                    (&self.rest[..pos - 1], LineEnding::CrLf)
-                } else {
-                    (&self.rest[..pos], LineEnding::Lf)
-                };
-                self.rest = &self.rest[pos + 1..];
-                Some((line, Some(le)))
-            } else {
+            if self.fast_lf_only {
+                if let Some(pos) = self.rest.find('\n') {
+                    let line = &self.rest[..pos];
+                    self.rest = &self.rest[pos + 1..];
+                    return Some((line, Some(LineEnding::Lf)));
+                }
                 let line = self.rest;
                 self.rest = "";
-                Some((line, None))
+                return Some((line, None));
             }
+            let bytes = self.rest.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'\r' {
+                    let line = &self.rest[..pos];
+                    let (le, step) = if bytes.get(pos + 1) == Some(&b'\n') {
+                        (LineEnding::CrLf, 2)
+                    } else {
+                        (LineEnding::Lf, 1)
+                    };
+                    self.rest = &self.rest[pos + step..];
+                    return Some((line, Some(le)));
+                }
+                if b == b'\n' {
+                    let line = &self.rest[..pos];
+                    self.rest = &self.rest[pos + 1..];
+                    return Some((line, Some(LineEnding::Lf)));
+                }
+                pos += 1;
+            }
+            let line = self.rest;
+            self.rest = "";
+            Some((line, None))
         }
     }
-    LineIter { rest: text }
+    let fast_lf_only = !has_cr(text.as_bytes());
+    LineIter {
+        rest: text,
+        fast_lf_only,
+    }
 }
 
 fn start_section(raw_header: &str, trimmed: &str) -> Section {
@@ -1258,5 +1290,17 @@ mod tests {
         assert_eq!(ev0.name(), "Alice");
         assert_eq!(ev0.effect(), "fx");
         assert_eq!(ev0.text(), "Line #0");
+    }
+
+    #[test]
+    fn parses_legacy_mac_cr_only_line_endings_into_sections_and_events() {
+        let cr_script = "[Script Info]\rScriptType: v4.00+\r\r[V4+ Styles]\rFormat: Name, Fontname, Fontsize\rStyle: Default,Arial,20\r\r[Events]\rFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\rDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\rDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line 2\r";
+        let outcome = parse_ass(cr_script);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(outcome.value.line_ending, LineEnding::Lf);
+        assert!(outcome.value.trailing_newline);
+        assert_eq!(outcome.value.styles().count(), 1);
+        let texts: Vec<_> = outcome.value.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["Line 1", "Line 2"]);
     }
 }

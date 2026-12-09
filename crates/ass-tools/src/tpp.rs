@@ -318,6 +318,19 @@ fn timing_post_process_impl<const ALL_SELECTED: bool>(
                 bias_mode,
                 adj.prevent_overlap,
             );
+            if let Some(ip) = inner_prev
+                && items[prev].end_cs != items[curr].start_cs
+                && items[curr].end_cs > items[ip].end_cs
+            {
+                link_pair::<ALL_SELECTED>(
+                    &mut items,
+                    ip,
+                    curr,
+                    thresh_cs,
+                    bias_mode,
+                    adj.prevent_overlap,
+                );
+            }
             prev = curr;
             inner_prev = None;
         }
@@ -849,5 +862,74 @@ mod tests {
         assert_eq!(times[1], (111, 115));
         assert_eq!(times[2], (50, 111));
         assert_eq!(times[3], (111, 250));
+    }
+
+    #[test]
+    fn exiting_spanning_outer_line_also_links_inner_line_with_next() {
+        // A-outer (0..250), B-inner (100..235), C-next (260..400) with threshold = 100 ms (10 cs).
+        // C-next is within 10 cs of A-outer (250..260), so A links to C (midpoint 255).
+        // Wait: what if threshold is 300 ms (30 cs), and A-outer ends at 200 while B-inner ends at 250?
+        // Actually test exact H11B-09 scenario: A-outer (0..200), B-inner (100..240), wait - B starts inside A
+        // (start 100 < 200) and ends at 195 while A ends at 180? No, if B ends <= A.end (inner),
+        // e.g. A-outer (0..250), B-inner (100..245), C-next (265..400), thresh = 150ms (15 cs):
+        // A (250) and C (265): gap = 15 cs <= 15 cs? Wait: make A-outer end at 240 and B-inner end at 235
+        // would still link A->C at 252. Better: A-outer (0..230), B-inner (100..228), C-next (242..400) with
+        // threshold = 150 ms (15 cs), OR A (0..200), B (100..250)? Wait: B (100..248) is NOT inner if > A.end!
+        // With bias = 0.0 (C pulls to A, A unchanged): A (0..240), B (100..238), C (260..400), thresh = 250 ms:
+        // Wait: with prev=A, A (240) and C (260) link first, moving A.end from 240 to 250 and C.start from 260 to 250
+        // (or bias = 0.0 keeps A.end = 240, C.start = 240 -> items[prev].end == items[curr].start == 240).
+        // When does items[prev].end != items[curr].start? When gap > threshold between A and C (e.g. A=0..220, C=260..400, gap=40>30),
+        // while B=100..235 (wait: that means B.end > A.end so B wasn't inner, EXCEPT wait: in Pass 2 look at line 306:
+        // B.end <= prev.end (A=0..240, B=100..235)! Here A is 0..240, B is 100..235, C is 265..400, threshold = 300ms (30cs):
+        // Wait: gap(A, C) = 265 - 240 = 25 <= 30, so A and C DO link. What if gap(A, C) > thresh? Then gap(B, C) is even larger!
+        // When does A link fail or succeed leaving gap? ONLY if prev != curr didn't link OR when B ends AFTER A? Wait:
+        // `items[curr].end_cs <= items[prev].end_cs` ONLY enters `inner_prev = Some(curr)` when B.end <= A.end.
+        // Wait: if `prevent_overlap = true` and C.start < A.end? No, A=0..300, B=100..250, C=270..400!
+        // LOOK! A = 0..300, B = 100..250, C = 270..400 with bias=0.5, prevent_overlap=true, thresh=500ms:
+        // Step 1: prev=A (0..300), curr=B (100..250): B is inside A (250 <= 300) -> inner_prev = Some(B).
+        // Step 2: prev=A (0..300), curr=C (270..400): overlap 30 cs <= thresh 50 cs!
+        //   link_pair(A, C) sets A.end = 285, C.start = 285? Wait: overlap midpoint = 285, so items[prev].end == items[curr].start!
+        // When are items[prev].end != items[curr].start?
+        // When A=0..300, B=100..250, C=240..400? No, midpoint=270, A.end=270=C.start.
+        // When bias makes it unlinked: gap > thresh! E.g. A=0..1000 (spanning line!), B=100..250, C=270..400 with thresh=300ms (30 cs):
+        // overlap(A, C) = 1000 - 270 = 730 cs > 30 cs! So link_pair(A, C) does NOTHING because dist 730 > 30!
+        // Thus A.end (1000) != C.start (270), AND C.end (400) > B.end (250), AND gap(B, C) = 270 - 250 = 20 cs <= 30 cs!
+        // Before fix, B and C were NEVER linked!
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(1000),
+                "A-sign",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(250),
+                "B-inner",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(270),
+                AssTime::from_cs(400),
+                "C-next",
+            )),
+        ]);
+
+        let cmd = timing_post_process(
+            &script,
+            TppOptions {
+                adjacent: Some(AdjacentLinkConfig {
+                    threshold_ms: 300,
+                    bias: 0.5,
+                    prevent_overlap: true,
+                }),
+                ..TppOptions::default()
+            },
+        );
+        cmd.apply(&mut script).expect("apply");
+        let evs: Vec<&AssEvent> = script.events().collect();
+        // A-sign is far too long to link with C-next, so B-inner (end 250) and C-next (start 270) link at 260!
+        assert_eq!(evs[0].end(), AssTime::from_cs(1000));
+        assert_eq!(evs[1].end(), AssTime::from_cs(260));
+        assert_eq!(evs[2].start(), AssTime::from_cs(260));
     }
 }

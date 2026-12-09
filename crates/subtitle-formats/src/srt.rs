@@ -488,10 +488,6 @@ fn find_nl_offset(haystack: &[u8], nl: &[u8]) -> Option<usize> {
         let b0 = nl[0];
         return haystack.iter().position(|&b| b == b0);
     }
-    if nl.len() == 1 {
-        let b0 = nl[0];
-        return haystack.iter().position(|&b| b == b0);
-    }
     if nl == b"\r\n" {
         let mut off = 0usize;
         while let Some(rel) = haystack[off..].iter().position(|&b| b == b'\n') {

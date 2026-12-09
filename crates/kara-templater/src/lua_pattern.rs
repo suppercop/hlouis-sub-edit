@@ -23,14 +23,29 @@ pub(crate) struct KaraPatternRuntime {
     pub(crate) max_inst: u64,
     pub(crate) timeout: Duration,
     pub(crate) cancelled: Rc<Cell<bool>>,
+    pub(crate) ext_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl KaraPatternRuntime {
     #[inline]
-    fn check_not_aborted(&self) -> mlua::Result<()> {
+    pub(crate) fn is_cancelled_flag(&self) -> bool {
         if self.cancelled.get() {
+            return true;
+        }
+        if let Some(ref ext) = self.ext_cancel
+            && ext.load(Ordering::Relaxed)
+        {
+            self.cancelled.set(true);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn check_not_aborted(&self) -> mlua::Result<()> {
+        if self.is_cancelled_flag() {
             self.aborted.store(true, Ordering::Relaxed);
-            return Err(mlua::Error::RuntimeError("cancelled".to_owned()));
+            return Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()));
         }
         if self.aborted.load(Ordering::Relaxed)
             || self.inst_counter.load(Ordering::Relaxed) > self.max_inst
@@ -45,10 +60,10 @@ impl KaraPatternRuntime {
     }
 
     #[inline]
-    fn charge_periodic(&self) -> mlua::Result<()> {
-        if self.cancelled.get() {
+    pub(crate) fn charge_periodic(&self) -> mlua::Result<()> {
+        if self.is_cancelled_flag() {
             self.aborted.store(true, Ordering::Relaxed);
-            return Err(mlua::Error::RuntimeError("cancelled".to_owned()));
+            return Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()));
         }
         let count = self.inst_counter.fetch_add(1_024, Ordering::Relaxed) + 1_024;
         if self.aborted.load(Ordering::Relaxed)

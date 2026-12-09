@@ -1425,3 +1425,105 @@ fn encore_transtation_recombine_overlaps() {
          SUB[0 N 00:00:03:00>00:00:04:00]\r\nLine B\r\nSUB[\r\n"
     );
 }
+
+#[test]
+fn all_six_stripped_formats_handle_drawings_unclosed_braces_and_ass_escapes() {
+    let mut script = ScriptFile::new_default();
+    script.line_ending = LineEnding::Lf;
+    script.ensure_events_section_mut().set_entries(vec![
+        EventEntry::Event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{=1}{\p1}m 0 0 l 50 50{\p0}Alpha\hBeta\NGamma",
+        )),
+        EventEntry::Event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            "Keep {unclosed text",
+        )),
+    ]);
+
+    let txt_out = txt::write_txt(&script);
+    assert!(!txt_out.contains("m 0 0"), "txt leaked drawing: {txt_out}");
+    assert!(txt_out.contains("Alpha Beta\nGamma"), "{txt_out}");
+    assert!(txt_out.contains("Keep {unclosed text"), "{txt_out}");
+
+    let enc_out = encore::write_encore(&script);
+    assert!(
+        !enc_out.contains("m 0 0"),
+        "encore leaked drawing: {enc_out}"
+    );
+    assert!(enc_out.contains("Alpha Beta\r\nGamma"), "{enc_out}");
+    assert!(enc_out.contains("Keep {unclosed text"), "{enc_out}");
+
+    let ts_out = transtation::write_transtation(&script);
+    assert!(
+        !ts_out.contains("m 0 0"),
+        "transtation leaked drawing: {ts_out}"
+    );
+    assert!(ts_out.contains("Alpha Beta\r\nGamma"), "{ts_out}");
+    assert!(ts_out.contains("Keep {unclosed text"), "{ts_out}");
+
+    let sub_out = microdvd::write_microdvd(&script, 25.0).expect("write microdvd");
+    assert!(
+        !sub_out.contains("m 0 0"),
+        "microdvd leaked drawing: {sub_out}"
+    );
+    assert!(sub_out.contains("Alpha Beta|Gamma"), "{sub_out}");
+    assert!(sub_out.contains("Keep {unclosed text"), "{sub_out}");
+
+    let ttxt_out = ttxt::write_ttxt(&script);
+    assert!(
+        !ttxt_out.contains("m 0 0"),
+        "ttxt leaked drawing: {ttxt_out}"
+    );
+    assert!(ttxt_out.contains("Alpha Beta\nGamma"), "{ttxt_out}");
+    assert!(ttxt_out.contains("Keep {unclosed text"), "{ttxt_out}");
+
+    let stl_bytes =
+        ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default()).expect("write stl");
+    let (stl_rt, _) = ebu_stl::open_ebu_stl(&stl_bytes).expect("open stl");
+    let stl_texts: Vec<_> = stl_rt.events().map(AssEvent::text).collect();
+    assert_eq!(stl_texts, vec![r"Alpha Beta\NGamma", "Keep {unclosed text"]);
+}
+
+#[test]
+fn ebu_stl_diacritic_newline_clamp_zero_warning_and_block_limit_guard() {
+    // 1. decode_iso6937 handles EBU_NEWLINE (0x8A) right after an ISO-6937 diacritic prefix (0xC2).
+    assert_eq!(ebu_stl::decode_iso6937(b"A\xC2\x8AB"), r"A\NB");
+
+    // 2. Inverted TCO < TCI clamps end >= start with warning, and 0 events emits warning.
+    let mut empty_stl = vec![b' '; 1024];
+    empty_stl[3..11].copy_from_slice(b"STL25.01");
+    let (empty_s, empty_w) = ebu_stl::open_ebu_stl(&empty_stl).expect("empty stl");
+    assert_eq!(empty_s.events().count(), 0);
+    assert!(
+        empty_w.iter().any(|w| w.contains("0 subtitle")),
+        "{empty_w:?}"
+    );
+
+    let mut inv_stl = empty_stl.clone();
+    let mut tti = [0x8Fu8; 128];
+    tti[1..=2].copy_from_slice(&1u16.to_le_bytes());
+    tti[3] = 0xFF;
+    tti[5..9].copy_from_slice(&[0, 0, 10, 0]);
+    tti[9..13].copy_from_slice(&[0, 0, 5, 0]);
+    tti[16..18].copy_from_slice(b"Hi");
+    inv_stl.extend_from_slice(&tti);
+    let (inv_s, inv_w) = ebu_stl::open_ebu_stl(&inv_stl).expect("inverted tti");
+    let ev = inv_s.events().next().expect("ev");
+    assert_eq!(ev.start(), AssTime::from_cs(1000));
+    assert_eq!(ev.end(), AssTime::from_cs(1000));
+    assert!(!inv_w.is_empty());
+
+    // 3. A single cue exceeding 254 continuation blocks (> 255 * 112 = 28560 bytes) returns a clean error instead of 0xFE EBN.
+    let mut huge = ScriptFile::new_default();
+    huge.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(500),
+            "A".repeat(29_000),
+        ));
+    let err = ebu_stl::write_ebu_stl(&huge, &ebu_stl::EbuStlOptions::default()).unwrap_err();
+    assert!(matches!(err, SubtitleFormatError::ParseError(_)), "{err:?}");
+}

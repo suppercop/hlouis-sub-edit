@@ -172,8 +172,11 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 #[must_use]
 pub fn parse_vtt_bytes(bytes: &[u8]) -> (ScriptFile, Vec<String>) {
     let (decoded, enc) = decode_bytes(bytes);
-    let (mut script, warnings) = parse_vtt(&decoded);
+    let (mut script, mut warnings) = parse_vtt(&decoded);
     script.has_bom = enc.has_bom;
+    if let Some(w) = crate::replacement_warning(enc.name, enc.had_errors) {
+        warnings.push(w);
+    }
     (script, warnings)
 }
 
@@ -718,6 +721,18 @@ mod tests {
                 r"{\i1}A & <B> > C{\i0}",
                 "xy&z",
             ]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_bytes_emits_warning_on_encoding_replacement_errors() {
+        let invalid_utf8 = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nBad\xFF\xFEbytes\n";
+        let (_script, warnings) = parse_vtt_bytes(invalid_utf8);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("U+FFFD") || w.contains("invalid")),
+            "expected invalid UTF-8 warning, got: {warnings:?}"
         );
     }
 }

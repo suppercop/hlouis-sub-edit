@@ -1670,3 +1670,145 @@ fn extract_color_alpha_override_returns_zero_rgb() {
     assert_eq!(report.generated_fx_lines, 1);
     assert_eq!(fx_lines(&script)[0].text(), "&H000000&");
 }
+
+#[test]
+fn sandbox_blocks_string_dump_locked_metatable_and_dos_guards() {
+    let (lua, _sb) = create_sandbox(&EngineConfig::default()).expect("create_sandbox");
+
+    let dump_val: mlua::Value = lua.load("return string.dump").eval().expect("eval");
+    assert!(matches!(dump_val, mlua::Value::Nil));
+    let str_mt_val: bool = lua
+        .load("return getmetatable(\"\") == false")
+        .eval()
+        .expect("eval mt");
+    assert!(str_mt_val);
+    let str_dump_err = lua
+        .load("return (\"\").dump(function() return 1 end)")
+        .exec();
+    assert!(str_dump_err.is_err());
+
+    let started = std::time::Instant::now();
+    let empty_rep: String = lua
+        .load("return string.rep(\"\", 2e9)")
+        .eval()
+        .expect("empty string.rep");
+    assert!(empty_rep.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let rep_err = lua.load("return string.rep(\"a\", 2e9)").exec();
+    assert!(rep_err.is_err());
+
+    let concat_err = lua.load("return table.concat({}, \",\", 1, 2e9)").exec();
+    assert!(concat_err.is_err());
+
+    let ins_err = lua.load("return table.insert({}, 2e9, \"x\")").exec();
+    assert!(ins_err.is_err());
+}
+
+#[test]
+fn pcall_cannot_swallow_aegisub_cancel_and_external_cancel_is_atomic() {
+    let cancel_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,pcall(aegisub.cancel); g_ran = 1\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!g_ran!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script = parse_ass(&cancel_ass).value;
+    let before = script.clone();
+    let res = KaraTemplater::new(EngineConfig::default()).apply(&mut script, &MonoExtents);
+    assert!(matches!(res, Err(KaraError::Cancelled)), "{res:?}");
+    assert_eq!(script, before);
+
+    // Flip external cancel token mid-execution during `aegisub.text_extents`.
+    struct CancelingExtents(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl TextExtents for CancelingExtents {
+        fn extents(&self, style: &ass_core::AssStyle, text: &str) -> karaskel::TextMetric {
+            let m = MonoExtents.extents(style, text);
+            if text == "trigger_cancel" {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            m
+        }
+    }
+    let ext_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ext_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,aegisub.text_extents(\"Default\", \"trigger_cancel\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut ext_script = parse_ass(&ext_ass).value;
+    let ext_before = ext_script.clone();
+    let cancel_res = KaraTemplater::new(EngineConfig::default()).apply_with_cancel(
+        &mut ext_script,
+        &CancelingExtents(std::sync::Arc::clone(&ext_flag)),
+        Some(std::sync::Arc::clone(&ext_flag)),
+    );
+    assert!(
+        matches!(cancel_res, Err(KaraError::Cancelled)),
+        "{cancel_res:?}"
+    );
+    assert_eq!(ext_script, ext_before);
+}
+
+#[test]
+fn inline_an_alignment_and_synthesized_furigana_style() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!math.floor(syl.x+0.5)!,!math.floor(syl.y+0.5)!:$x,$y:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank,$text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\an7}}{{\\k50}}漢|か\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 2);
+    let fx = fx_lines(&script);
+    assert_eq!(fx[0].text(), "10,10:10,10:漢");
+    assert_eq!(fx[1].style(), "Default-furigana");
+    assert_eq!(fx[1].text(), "か");
+    let synth = script
+        .styles()
+        .find(|s| s.name() == "Default-furigana")
+        .expect("synthesized Default-furigana style");
+    assert!((synth.fontsize() - 20.0).abs() < 1e-6);
+    assert!((synth.outline() - 1.0).abs() < 1e-6);
+    assert!((synth.shadow() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn template_char_preserves_syl_and_template_once_runs_once() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,template once,Watermark\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line char noblank,!char.text_stripped!-\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!tostring(syl.text_stripped or \"nil\")!,!tostring(basesyl.text_stripped or \"nil\")!|\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text_stripped!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab\n\
+         Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}cd\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    let fx = fx_lines(&script);
+    let watermarks: Vec<_> = fx.iter().filter(|e| e.text() == "Watermark").collect();
+    assert_eq!(watermarks.len(), 1, "{fx:?}");
+    assert_eq!(watermarks[0].start().as_cs(), 0);
+    assert_eq!(watermarks[0].end().as_cs(), 500);
+    // `template line char` must not clobber `syl`/`basesyl` before subsequent `template line`.
+    let line_checks: Vec<_> = fx
+        .iter()
+        .filter(|e| e.text().contains("|ab") || e.text().contains("|cd"))
+        .map(|e| e.text())
+        .collect();
+    assert_eq!(line_checks, vec!["nil,nil|ab", "ab,ab|cd"]);
+    assert_eq!(report.generated_fx_lines, 9);
+
+    // `template char` on multi-char syllable keeps `syl.*` bound to parent syllable.
+    let syl_char_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,!syl.text_stripped!:!basesyl.text_stripped!:!char.text_stripped!-\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab\n",
+        base_header()
+    );
+    let (sc_script, sc_rep) = run_ass_both(&syl_char_ass);
+    assert_eq!(sc_rep.generated_fx_lines, 2);
+    let sc_fx = fx_lines(&sc_script);
+    assert_eq!(sc_fx[0].text(), "ab:ab:a-a");
+    assert_eq!(sc_fx[1].text(), "ab:ab:b-b");
+}
