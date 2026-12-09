@@ -489,7 +489,9 @@ impl AppShell {
     /// enabled as soon as either the main document or the editable second subtitle has changes.
     #[must_use]
     pub fn can_save_subtitles(&self) -> bool {
-        self.doc.is_dirty() || self.file_menu.second_sub_dirty
+        self.doc.is_dirty()
+            || self.file_menu.second_sub_dirty
+            || self.editbox.has_pending_time_edit()
     }
 
     /// Returns `true` when `File -> Open Subtitles from Video` should be enabled.
@@ -578,7 +580,9 @@ impl AppShell {
     /// Handles File menu commands that manage shell-side prompts or dialogs, returning `true` if
     /// handled.
     pub(crate) fn try_handle_file_menu_command(&mut self, cmd_id: &str) -> bool {
-        let any_dirty = self.doc.is_dirty() || self.file_menu.second_sub_dirty;
+        let any_dirty = self.doc.is_dirty()
+            || self.file_menu.second_sub_dirty
+            || self.editbox.has_pending_time_edit();
         match cmd_id {
             "subtitle/new" | "file/new" => {
                 if any_dirty {
@@ -650,11 +654,10 @@ impl AppShell {
                 true
             }
             "app/exit" => {
-                let main_dirty = self.doc.is_dirty();
+                let main_dirty = self.doc.is_dirty() || self.editbox.has_pending_time_edit();
                 let sec_dirty = self.file_menu.second_sub_dirty;
-                let auto_saved_main = self.settings.autosave.enabled
-                    && self.settings.general.save_on_close
-                    && self.doc.path().is_some();
+                let auto_saved_main =
+                    self.settings.general.save_on_close && self.doc.path().is_some();
                 let must_prompt = (main_dirty && !auto_saved_main) || sec_dirty;
                 if must_prompt {
                     self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::Exit);

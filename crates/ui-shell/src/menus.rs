@@ -1189,21 +1189,9 @@ enum RecentMenuKind {
     Audio,
 }
 
-impl RecentMenuKind {
-    const fn entry_icon(self) -> MenuIcon {
-        match self {
-            Self::Subtitle => MenuIcon::OpenSubtitles,
-            Self::Video => MenuIcon::OpenVideo,
-            Self::Timecodes => MenuIcon::OpenTimecodes,
-            Self::Keyframes => MenuIcon::OpenKeyframes,
-            Self::Audio => MenuIcon::OpenAudio,
-        }
-    }
-}
-
 fn render_recent_entries_list(
     ui: &mut Ui,
-    tex_id: Option<TextureId>,
+    _tex_id: Option<TextureId>,
     kind: RecentMenuKind,
     entries: &[crate::file_menu_state::RecentMenuEntry],
     empty_lbl: &str,
@@ -1214,29 +1202,12 @@ fn render_recent_entries_list(
     ui.set_max_width(width);
     ui.spacing_mut().item_spacing.y = 1.0;
     if entries.is_empty() {
-        let _ = styled_menu_item_w(
-            ui,
-            tex_id,
-            Some(MenuIcon::Recent),
-            empty_lbl,
-            "",
-            false,
-            width,
-        );
+        let _ = styled_menu_item_w(ui, None, None, empty_lbl, "", false, width);
     } else {
-        let entry_icon = Some(kind.entry_icon());
         for entry in entries {
-            if styled_menu_item_w(
-                ui,
-                tex_id,
-                entry_icon,
-                &entry.label,
-                "",
-                entry.exists,
-                width,
-            )
-            .on_hover_text(entry.path.to_string_lossy().as_ref())
-            .clicked()
+            if styled_menu_item_w(ui, None, None, &entry.label, "", entry.exists, width)
+                .on_hover_text(entry.path.to_string_lossy().as_ref())
+                .clicked()
             {
                 clicked = Some((kind, entry.path.clone(), entry.exists));
                 ui.close();
@@ -1375,7 +1346,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::OpenFromVideo),
+                        None,
                         lbl_from_video,
                         "",
                         can_open_from_video,
@@ -1394,7 +1365,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::OpenAutosaved),
+                        None,
                         lbl_autosave,
                         "",
                         true,
@@ -1464,7 +1435,7 @@ impl AppShell {
                     styled_submenu_button_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::Recent),
+                        None,
                         lbl_recent,
                         true,
                         Some(file_inner_w),
@@ -1577,7 +1548,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::Exit),
+                        None,
                         lbl_exit,
                         "Ctrl+Q",
                         true,
@@ -1733,7 +1704,7 @@ impl AppShell {
                     if styled_menu_checkbox_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SpellCheck),
+                        None,
                         &mut self.settings.spellcheck.enabled,
                         spell_lbl,
                         true,
@@ -1855,7 +1826,7 @@ impl AppShell {
                     let (as_changed, as_resp) = styled_menu_checkbox_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::AutoSave),
+                        None,
                         &mut self.editbox.auto_save,
                         auto_save_lbl,
                         true,
@@ -1991,12 +1962,12 @@ impl AppShell {
                         Some(sub_inner_w),
                         |ui| {
                             let items = [
-                                ("menu-sort-start", "Start Time", "subtitle/sort/start", MenuIcon::SortByStart),
-                                ("menu-sort-end", "End Time", "subtitle/sort/end", MenuIcon::SortByEnd),
-                                ("menu-sort-style", "Style Name", "subtitle/sort/style", MenuIcon::SortByStyle),
-                                ("menu-sort-actor", "Actor Name", "subtitle/sort/actor", MenuIcon::SortByActor),
-                                ("menu-sort-effect", "Effect", "subtitle/sort/effect", MenuIcon::SortByEffect),
-                                ("menu-sort-layer", "Layer", "subtitle/sort/layer", MenuIcon::SortByLayer),
+                                ("menu-sort-start", "Start Time", "subtitle/sort/start"),
+                                ("menu-sort-end", "End Time", "subtitle/sort/end"),
+                                ("menu-sort-style", "Style Name", "subtitle/sort/style"),
+                                ("menu-sort-actor", "Actor Name", "subtitle/sort/actor"),
+                                ("menu-sort-effect", "Effect", "subtitle/sort/effect"),
+                                ("menu-sort-layer", "Layer", "subtitle/sort/layer"),
                             ];
                             let labels: [&str; 6] =
                                 std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
@@ -2004,8 +1975,8 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (i, &(_, _, cmd, ic)) in items.iter().enumerate() {
-                                if styled_menu_item_w(ui, tex_id, Some(ic), labels[i], "", true, sub_w)
+                            for (i, &(_, _, cmd)) in items.iter().enumerate() {
+                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -2023,18 +1994,18 @@ impl AppShell {
                     styled_submenu_button_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SortSelectedLines),
+                        None,
                         sort_sel_lbl,
                         has_sel,
                         Some(sub_inner_w),
                         |ui| {
                             let items = [
-                                ("menu-sort-start", "Start Time", "subtitle/sort/selected/start", MenuIcon::SortByStart),
-                                ("menu-sort-end", "End Time", "subtitle/sort/selected/end", MenuIcon::SortByEnd),
-                                ("menu-sort-style", "Style Name", "subtitle/sort/selected/style", MenuIcon::SortByStyle),
-                                ("menu-sort-actor", "Actor Name", "subtitle/sort/selected/actor", MenuIcon::SortByActor),
-                                ("menu-sort-effect", "Effect", "subtitle/sort/selected/effect", MenuIcon::SortByEffect),
-                                ("menu-sort-layer", "Layer", "subtitle/sort/selected/layer", MenuIcon::SortByLayer),
+                                ("menu-sort-start", "Start Time", "subtitle/sort/selected/start"),
+                                ("menu-sort-end", "End Time", "subtitle/sort/selected/end"),
+                                ("menu-sort-style", "Style Name", "subtitle/sort/selected/style"),
+                                ("menu-sort-actor", "Actor Name", "subtitle/sort/selected/actor"),
+                                ("menu-sort-effect", "Effect", "subtitle/sort/selected/effect"),
+                                ("menu-sort-layer", "Layer", "subtitle/sort/selected/layer"),
                             ];
                             let labels: [&str; 6] =
                                 std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
@@ -2042,8 +2013,8 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (i, &(_, _, cmd, ic)) in items.iter().enumerate() {
-                                if styled_menu_item_w(ui, tex_id, Some(ic), labels[i], "", true, sub_w)
+                            for (i, &(_, _, cmd)) in items.iter().enumerate() {
+                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -2079,7 +2050,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SelectVisible),
+                        None,
                         select_vis_lbl,
                         "",
                         true,
@@ -2139,7 +2110,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SecondSubFromVideo),
+                        None,
                         sec_vid_lbl,
                         "",
                         can_open_from_video,
@@ -2202,7 +2173,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::SecondSubReference),
+                                None,
                                 &mut ref_checked,
                                 second_ref_lbl,
                                 true,
@@ -2217,7 +2188,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::SecondSubEditable),
+                                None,
                                 &mut edit_checked,
                                 edit_lbl,
                                 true,
@@ -2337,7 +2308,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::ShowSecondColumn),
+                                None,
                                 &mut show_col_chk,
                                 show_col_lbl,
                                 true,
@@ -2357,7 +2328,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::PreviewSecondOnVideo),
+                                None,
                                 &mut preview_sec_chk,
                                 preview_sec_lbl,
                                 sec_editable,
@@ -2378,7 +2349,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SecondSubClose),
+                        None,
                         sec_close_lbl,
                         "",
                         self.second_sub_ui.open,
@@ -2550,7 +2521,7 @@ impl AppShell {
                     styled_submenu_button_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::MakeTimesContinuous),
+                        None,
                         cont_lbl,
                         has_selection,
                         Some(timing_inner_w),
@@ -2571,7 +2542,7 @@ impl AppShell {
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::ContinuousChangeStart),
+                                None,
                                 cont_start_lbl,
                                 "",
                                 true,
@@ -2585,7 +2556,7 @@ impl AppShell {
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::ContinuousChangeEnd),
+                                None,
                                 cont_end_lbl,
                                 "",
                                 true,
@@ -2672,7 +2643,7 @@ impl AppShell {
                     styled_submenu_button_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::Recent),
+                        None,
                         vrecent_lbl,
                         true,
                         Some(video_inner_w),
@@ -2756,7 +2727,7 @@ impl AppShell {
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(MenuIcon::VideoTrack),
+                                    None,
                                     &mut checked,
                                     label,
                                     true,
@@ -2796,7 +2767,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::JumpToStart),
+                        None,
                         jstart_lbl,
                         "Ctrl+1",
                         has_video && has_active,
@@ -2814,7 +2785,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::JumpToEnd),
+                        None,
                         jend_lbl,
                         "Ctrl+2",
                         has_video && has_active,
@@ -2892,7 +2863,7 @@ impl AppShell {
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::CloseTimecodes),
+                                None,
                                 tc_close_lbl,
                                 "",
                                 self.loaded_timecodes.is_some() || self.timecodes_path.is_some(),
@@ -2906,7 +2877,7 @@ impl AppShell {
                             styled_submenu_button_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::Recent),
+                                None,
                                 vrecent_lbl,
                                 true,
                                 Some(sub_w),
@@ -2993,7 +2964,7 @@ impl AppShell {
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::CloseKeyframes),
+                                None,
                                 kf_close_lbl,
                                 "",
                                 !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
@@ -3007,7 +2978,7 @@ impl AppShell {
                             styled_submenu_button_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::Recent),
+                                None,
                                 vrecent_lbl,
                                 true,
                                 Some(sub_w),
@@ -3130,22 +3101,21 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd, ic) in [
-                                (AspectRatioMode::Default, lbl_def, "video/opt/ar/default", MenuIcon::AspectDefault),
-                                (AspectRatioMode::Fullscreen4x3, lbl_full, "video/opt/ar/full", MenuIcon::Aspect4x3),
-                                (AspectRatioMode::Widescreen16x9, lbl_wide, "video/opt/ar/wide", MenuIcon::Aspect16x9),
+                            for (mode, lbl, cmd) in [
+                                (AspectRatioMode::Default, lbl_def, "video/opt/ar/default"),
+                                (AspectRatioMode::Fullscreen4x3, lbl_full, "video/opt/ar/full"),
+                                (AspectRatioMode::Widescreen16x9, lbl_wide, "video/opt/ar/wide"),
                                 (
                                     AspectRatioMode::Cinematic235,
                                     lbl_cin,
                                     "video/opt/ar/cinematic",
-                                    MenuIcon::AspectCinematic,
                                 ),
                             ] {
                                 let mut checked = self.video.display.aspect_mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut checked,
                                     lbl,
                                     true,
@@ -3162,7 +3132,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::AspectCustom),
+                                None,
                                 &mut custom_chk,
                                 lbl_custom,
                                 true,
@@ -3201,7 +3171,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::ResetVideoPan),
+                        None,
                         pan_reset_lbl,
                         "",
                         true,
@@ -3246,26 +3216,24 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd, ic) in [
-                                (HdrDisplayMode::Auto, lbl_auto, "video/hdr_mode/auto", MenuIcon::HdrAuto),
+                            for (mode, lbl, cmd) in [
+                                (HdrDisplayMode::Auto, lbl_auto, "video/hdr_mode/auto"),
                                 (
                                     HdrDisplayMode::HdrPassthrough,
                                     lbl_pass,
                                     "video/hdr_mode/passthrough",
-                                    MenuIcon::HdrPassthrough,
                                 ),
                                 (
                                     HdrDisplayMode::ToneMapSdr,
                                     lbl_tone,
                                     "video/hdr_mode/tone_map",
-                                    MenuIcon::HdrToneMap,
                                 ),
                             ] {
                                 let mut checked = self.settings.video.hdr_mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut checked,
                                     lbl,
                                     true,
@@ -3310,27 +3278,25 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd, ic) in [
-                                (DeinterlaceMode::Off, off_label, "video/deinterlace/off", MenuIcon::DeinterlaceOff),
+                            for (mode, lbl, cmd) in [
+                                (DeinterlaceMode::Off, off_label, "video/deinterlace/off"),
                                 (
                                     DeinterlaceMode::TopFieldFirst,
                                     tff_label,
                                     "video/deinterlace/tff",
-                                    MenuIcon::DeinterlaceTff,
                                 ),
                                 (
                                     DeinterlaceMode::BottomFieldFirst,
                                     bff_label,
                                     "video/deinterlace/bff",
-                                    MenuIcon::DeinterlaceBff,
                                 ),
-                                (DeinterlaceMode::Auto, auto_label, "video/deinterlace/auto", MenuIcon::DeinterlaceAuto),
+                                (DeinterlaceMode::Auto, auto_label, "video/deinterlace/auto"),
                             ] {
                                 let mut checked = self.settings.video.deinterlace_mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut checked,
                                     lbl,
                                     true,
@@ -3356,7 +3322,7 @@ impl AppShell {
                     if styled_menu_checkbox_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SceneDetection),
+                        None,
                         &mut sd_enabled,
                         sd_lbl,
                         true,
@@ -3460,7 +3426,7 @@ impl AppShell {
                     styled_submenu_button_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::Recent),
+                        None,
                         arecent_lbl,
                         true,
                         Some(audio_inner_w),
@@ -3502,7 +3468,7 @@ impl AppShell {
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(MenuIcon::AudioTrack),
+                                    None,
                                     &mut checked,
                                     label,
                                     true,
@@ -3563,7 +3529,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::SaveAudioClip),
+                        None,
                         save_clip_lbl,
                         "",
                         has_audio,
@@ -3633,17 +3599,17 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, ic) in [
-                                (settings::SpatialSoundMode::Auto, lbl_auto, MenuIcon::SpatialAuto),
-                                (settings::SpatialSoundMode::System, lbl_system, MenuIcon::SpatialSystem),
-                                (settings::SpatialSoundMode::HLouis, lbl_hlouis, MenuIcon::SpatialHlouis),
-                                (settings::SpatialSoundMode::Off, lbl_off, MenuIcon::SpatialOff),
+                            for (mode, lbl) in [
+                                (settings::SpatialSoundMode::Auto, lbl_auto),
+                                (settings::SpatialSoundMode::System, lbl_system),
+                                (settings::SpatialSoundMode::HLouis, lbl_hlouis),
+                                (settings::SpatialSoundMode::Off, lbl_off),
                             ] {
                                 let mut checked = cur_spatial == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut checked,
                                     lbl,
                                     true,
@@ -3701,7 +3667,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::ResetPlaybackSpeed),
+                        None,
                         rs_lbl,
                         "Ctrl+0",
                         true,
@@ -3765,7 +3731,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::ReloadAutoload),
+                        None,
                         rel_lbl,
                         "",
                         true,
@@ -3794,7 +3760,7 @@ impl AppShell {
                     )
                     .clicked()
                     {
-                        cmd_to_run = Some("automation/kara_templater/apply");
+                        cmd_to_run = Some("automation/kara_templater");
                         ui.close();
                     }
                     let li_lbl = self
@@ -3804,7 +3770,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::AutoLeadin),
+                        None,
                         li_lbl,
                         "",
                         can_leadin,
@@ -4093,7 +4059,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::ThemeSystem),
+                                None,
                                 &mut sys_chk,
                                 sys_lbl,
                                 true,
@@ -4111,16 +4077,16 @@ impl AppShell {
                                 ui.close();
                             }
 
-                            for (base, lbl, ic) in [
-                                (BaseTheme::Light, light_lbl, MenuIcon::ThemeLight),
-                                (BaseTheme::Dark, dark_lbl, MenuIcon::ThemeDark),
-                                (BaseTheme::AquaSplash, aqua_lbl, MenuIcon::ThemeAqua),
+                            for (base, lbl) in [
+                                (BaseTheme::Light, light_lbl),
+                                (BaseTheme::Dark, dark_lbl),
+                                (BaseTheme::AquaSplash, aqua_lbl),
                             ] {
                                 let mut chk = !is_sys && active_base == base;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut chk,
                                     lbl,
                                     true,
@@ -4138,7 +4104,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::EyeComfort),
+                                None,
                                 &mut eye_on,
                                 eye_chk_lbl,
                                 true,
@@ -4191,7 +4157,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::LanguageEnglish),
+                                None,
                                 &mut en_chk,
                                 "English",
                                 true,
@@ -4206,7 +4172,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                Some(MenuIcon::LanguageVietnamese),
+                                None,
                                 &mut vi_chk,
                                 "Tiếng Việt",
                                 true,
@@ -4246,34 +4212,26 @@ impl AppShell {
                             let btn_stroke = Stroke::new(1.0, border_col);
                             for (raw_name, builtin) in presets {
                                 if builtin {
-                                    let (disp, ic) = match raw_name.as_str() {
-                                        crate::layout_presets::BUILTIN_CLASSIC => (
-                                            self.catalog
-                                                .get("menu-view-preset-classic")
-                                                .unwrap_or("Classic"),
-                                            MenuIcon::LayoutClassic,
-                                        ),
-                                        crate::layout_presets::BUILTIN_TIMING_FOCUS => (
-                                            self.catalog
-                                                .get("menu-view-preset-timing")
-                                                .unwrap_or("Timing Focus"),
-                                            MenuIcon::LayoutTiming,
-                                        ),
-                                        crate::layout_presets::BUILTIN_TYPESETTING_FOCUS => (
-                                            self.catalog
-                                                .get("menu-view-preset-typesetting")
-                                                .unwrap_or("Typesetting Focus"),
-                                            MenuIcon::LayoutTypesetting,
-                                        ),
-                                        crate::layout_presets::BUILTIN_SUBS_ONLY => (
-                                            self.catalog
-                                                .get("menu-view-preset-subs-only")
-                                                .unwrap_or("Subs Only"),
-                                            MenuIcon::ViewModeSubsOnly,
-                                        ),
-                                        other => (other, MenuIcon::LayoutCustom),
+                                    let disp = match raw_name.as_str() {
+                                        crate::layout_presets::BUILTIN_CLASSIC => self
+                                            .catalog
+                                            .get("menu-view-preset-classic")
+                                            .unwrap_or("Classic"),
+                                        crate::layout_presets::BUILTIN_TIMING_FOCUS => self
+                                            .catalog
+                                            .get("menu-view-preset-timing")
+                                            .unwrap_or("Timing Focus"),
+                                        crate::layout_presets::BUILTIN_TYPESETTING_FOCUS => self
+                                            .catalog
+                                            .get("menu-view-preset-typesetting")
+                                            .unwrap_or("Typesetting Focus"),
+                                        crate::layout_presets::BUILTIN_SUBS_ONLY => self
+                                            .catalog
+                                            .get("menu-view-preset-subs-only")
+                                            .unwrap_or("Subs Only"),
+                                        other => other,
                                     };
-                                    if styled_menu_item_w(ui, tex_id, Some(ic), disp, "", true, sub_w)
+                                    if styled_menu_item_w(ui, tex_id, None, disp, "", true, sub_w)
                                         .clicked()
                                     {
                                         if self
@@ -4298,7 +4256,7 @@ impl AppShell {
                                         if styled_menu_item_w(
                                             ui,
                                             tex_id,
-                                            Some(MenuIcon::LayoutCustom),
+                                            None,
                                             &raw_name,
                                             "",
                                             true,
@@ -4403,27 +4361,25 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd, ic) in [
-                                (layout::ViewMode::Full, full_lbl, "app/display/full", MenuIcon::ViewModeFull),
+                            for (mode, lbl, cmd) in [
+                                (layout::ViewMode::Full, full_lbl, "app/display/full"),
                                 (
                                     layout::ViewMode::VideoAndSubs,
                                     vid_subs_lbl,
                                     "app/display/standard",
-                                    MenuIcon::ViewModeVideoSubs,
                                 ),
                                 (
                                     layout::ViewMode::AudioAndSubs,
                                     aud_subs_lbl,
                                     "app/display/audio_subs",
-                                    MenuIcon::ViewModeAudioSubs,
                                 ),
-                                (layout::ViewMode::SubsOnly, subs_lbl, "app/display/subs", MenuIcon::ViewModeSubsOnly),
+                                (layout::ViewMode::SubsOnly, subs_lbl, "app/display/subs"),
                             ] {
                                 let mut chk = self.layout_state.mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut chk,
                                     lbl,
                                     true,
@@ -4466,16 +4422,16 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd, ic) in [
-                                (TagDisplayMode::Show, s_lbl, "grid/tags/show", MenuIcon::TagsShow),
-                                (TagDisplayMode::Simplify, simp_lbl, "grid/tags/simplify", MenuIcon::TagsSimplify),
-                                (TagDisplayMode::Hide, hide_lbl, "grid/tags/hide", MenuIcon::TagsHide),
+                            for (mode, lbl, cmd) in [
+                                (TagDisplayMode::Show, s_lbl, "grid/tags/show"),
+                                (TagDisplayMode::Simplify, simp_lbl, "grid/tags/simplify"),
+                                (TagDisplayMode::Hide, hide_lbl, "grid/tags/hide"),
                             ] {
                                 let mut chk = self.grid.display_cfg.mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut chk,
                                     lbl,
                                     true,
@@ -4498,7 +4454,7 @@ impl AppShell {
                     if styled_menu_checkbox_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::ShowMainToolbar),
+                        None,
                         &mut tb_chk,
                         tb_lbl,
                         true,
@@ -4539,21 +4495,20 @@ impl AppShell {
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (flt, lbl, cmd, ic) in [
-                                (ui_grid::LineFilter::All, all_lbl, "view/filter/all", MenuIcon::FilterAll),
+                            for (flt, lbl, cmd) in [
+                                (ui_grid::LineFilter::All, all_lbl, "view/filter/all"),
                                 (
                                     ui_grid::LineFilter::Dialogue,
                                     dlg_lbl,
                                     "view/filter/dialogue",
-                                    MenuIcon::FilterDialogue,
                                 ),
-                                (ui_grid::LineFilter::Karaoke, kara_lbl, "view/filter/karaoke", MenuIcon::FilterKaraoke),
+                                (ui_grid::LineFilter::Karaoke, kara_lbl, "view/filter/karaoke"),
                             ] {
                                 let mut chk = cur_filter == flt;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    Some(ic),
+                                    None,
                                     &mut chk,
                                     lbl,
                                     true,
@@ -4578,7 +4533,7 @@ impl AppShell {
                     if styled_menu_item_w(
                         ui,
                         tex_id,
-                        Some(MenuIcon::CommandPalette),
+                        None,
                         cp_lbl,
                         "Ctrl+Shift+P",
                         true,
@@ -4893,21 +4848,15 @@ fn render_auto_menu_nodes(
     for node in nodes {
         match node {
             AutoMenuNode::Submenu { label, children } => {
-                styled_submenu_button(ui, tex_id, Some(MenuIcon::MacroFolder), label, true, |ui| {
+                styled_submenu_button(ui, tex_id, None, label, true, |ui| {
                     ui.set_min_width(210.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     render_auto_menu_nodes(ui, tex_id, children, chosen);
                 });
             }
             AutoMenuNode::Leaf { label, entry } => {
-                let mut resp = styled_menu_item(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::RunMacro),
-                    label.as_ref(),
-                    "",
-                    entry.enabled,
-                );
+                let mut resp =
+                    styled_menu_item(ui, tex_id, None, label.as_ref(), "", entry.enabled);
                 if !entry.description.is_empty() {
                     resp = resp.on_hover_text(&entry.description);
                 }
