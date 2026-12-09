@@ -1923,14 +1923,14 @@ impl AppSettings {
         } else {
             TimingPrefs::default().adjacent_bias
         };
-        self.autosave.interval_seconds = self
-            .autosave
-            .interval_seconds
-            .clamp(MIN_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_INTERVAL_SECS);
+        self.autosave.interval_seconds = self.autosave.interval_seconds.clamp(
+            u64::from(MIN_AUTOSAVE_INTERVAL_SECS),
+            u64::from(MAX_AUTOSAVE_INTERVAL_SECS),
+        );
         self.autosave.keep_count = self
             .autosave
             .keep_count
-            .clamp(MIN_AUTOSAVE_KEEP, MAX_AUTOSAVE_KEEP);
+            .clamp(MIN_AUTOSAVE_KEEP as usize, MAX_AUTOSAVE_KEEP as usize);
         self.autosave.max_age_days = self.autosave.max_age_days.min(MAX_AUTOSAVE_AGE_DAYS);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
         self.automation.trace_level = self.automation.trace_level.min(5);

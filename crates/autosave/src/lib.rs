@@ -322,7 +322,7 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
 #[inline]
 #[cfg(windows)]
 fn is_alive_from_windows_probe(
-    probe: std::io::Result<Option<u64>>,
+    probe: &std::io::Result<Option<u64>>,
     expected_start_time: Option<u64>,
 ) -> bool {
     match probe {
@@ -330,7 +330,7 @@ fn is_alive_from_windows_probe(
             .is_some_and(|actual| expected_start_time.is_none_or(|expected| expected == actual)),
         // `OpenProcess` returning `ERROR_ACCESS_DENIED` means a live protected/elevated process
         // owns this PID; never misclassify it as dead/stale.
-        Err(ref err) if ffi::is_access_denied_err(err) => true,
+        Err(err) if ffi::is_access_denied_err(err) => true,
         Err(_) => false,
     }
 }
@@ -366,7 +366,7 @@ pub fn is_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
     }
     #[cfg(windows)]
     {
-        is_alive_from_windows_probe(ffi::live_start_time(pid), expected_start_time)
+        is_alive_from_windows_probe(&ffi::live_start_time(pid), expected_start_time)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2594,10 +2594,10 @@ mod tests {
     fn h02_07_windows_access_denied_pid_is_treated_as_live_and_absent_as_dead() {
         use std::io;
         let denied = io::Error::from_raw_os_error(5); // ERROR_ACCESS_DENIED
-        assert!(is_alive_from_windows_probe(Err(denied), Some(12345)));
-        assert!(!is_alive_from_windows_probe(Ok(None), Some(12345)));
-        assert!(is_alive_from_windows_probe(Ok(Some(12345)), Some(12345)));
-        assert!(!is_alive_from_windows_probe(Ok(Some(99999)), Some(12345)));
+        assert!(is_alive_from_windows_probe(&Err(denied), Some(12345)));
+        assert!(!is_alive_from_windows_probe(&Ok(None), Some(12345)));
+        assert!(is_alive_from_windows_probe(&Ok(Some(12345)), Some(12345)));
+        assert!(!is_alive_from_windows_probe(&Ok(Some(99999)), Some(12345)));
         // Live Windows System process (PID 4) refuses non-SYSTEM OpenProcess with ERROR_ACCESS_DENIED.
         assert!(is_process_alive(4, None));
     }
