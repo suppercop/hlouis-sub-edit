@@ -74,8 +74,8 @@ impl StylePreviewCache {
         self.last_key = None;
     }
 
-    /// Ensures the preview texture is up-to-date for `(draft, backdrop, width, height)` and
-    /// returns its [`egui::TextureId`].
+    /// Ensures the preview texture is up-to-date for `(draft, backdrop, width, height)` using
+    /// `1080` as the fallback script `PlayResY`, returning its [`egui::TextureId`].
     pub fn ensure_texture(
         &mut self,
         ctx: &egui::Context,
@@ -85,9 +85,25 @@ impl StylePreviewCache {
         height: u32,
         target: Option<&dyn StylePreviewTarget>,
     ) -> egui::TextureId {
-        let w = width.clamp(64, 1024);
+        self.ensure_texture_for_res(ctx, draft, backdrop, width, height, 1080, target)
+    }
+
+    /// Ensures the preview texture is up-to-date for `(draft, backdrop, width, height, script_play_res_y)`
+    /// and returns its [`egui::TextureId`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_texture_for_res(
+        &mut self,
+        ctx: &egui::Context,
+        draft: &StyleDraft,
+        backdrop: PreviewBackdrop,
+        width: u32,
+        height: u32,
+        script_play_res_y: u32,
+        target: Option<&dyn StylePreviewTarget>,
+    ) -> egui::TextureId {
+        let w = width.clamp(64, 1536);
         let h = height.clamp(32, 512);
-        let key = compute_preview_key(draft, backdrop, w, h, target.is_some());
+        let key = compute_preview_key(draft, backdrop, w, h, script_play_res_y, target.is_some());
         if self.last_key == Some(key)
             && let Some(ref tex) = self.texture
         {
@@ -99,7 +115,7 @@ impl StylePreviewCache {
         fill_backdrop(&mut self.last_rgba, w, h, backdrop);
 
         if let Some(renderer) = target {
-            let script = build_preview_script(draft, w, h);
+            let script = build_preview_script_for_res(draft, w, h, script_play_res_y);
             renderer.render_preview(&script, 1_000, w, h, &mut self.last_rgba);
         }
 
@@ -120,13 +136,46 @@ impl StylePreviewCache {
     }
 }
 
-/// Builds a self-contained single-line ASS script using `draft` for live preview rendering.
+/// Builds a self-contained single-line ASS script using `draft` and fallback `PlayResY = 1080`
+/// for live preview rendering.
 #[must_use]
 pub fn build_preview_script(draft: &StyleDraft, width: u32, height: u32) -> ScriptFile {
+    build_preview_script_for_res(draft, width, height, 1080)
+}
+
+/// Builds a self-contained single-line ASS script using `draft` scaled to `script_play_res_y`
+/// with a square `1:1` aspect matching `width : height` so the preview never clips or stretches.
+#[must_use]
+pub fn build_preview_script_for_res(
+    draft: &StyleDraft,
+    width: u32,
+    height: u32,
+    script_play_res_y: u32,
+) -> ScriptFile {
     let mut script = ScriptFile::new_default();
     let info = script.ensure_script_info_mut();
-    info.set("PlayResX", width.to_string());
-    info.set("PlayResY", height.to_string());
+
+    let base_res_y = f64::from(script_play_res_y.max(200)) * 0.32;
+    let lines = (1
+        + draft.preview_text.matches("\\N").count()
+        + draft.preview_text.matches("\\n").count()
+        + draft.preview_text.matches('\n').count())
+    .clamp(1, 6);
+    let needed_res_y = (lines as f64
+        * draft.fontsize.abs().max(1.0)
+        * (draft.scale_y.abs().max(10.0) / 100.0)
+        * 1.42)
+        + 2.0 * (draft.outline.max(0.0) + draft.shadow.max(0.0))
+        + 20.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let play_res_y = base_res_y.max(needed_res_y).round().clamp(64.0, 4320.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let play_res_x = ((f64::from(play_res_y) * f64::from(width.max(1))) / f64::from(height.max(1)))
+        .round()
+        .clamp(64.0, 7680.0) as u32;
+
+    info.set("PlayResX", play_res_x.to_string());
+    info.set("PlayResY", play_res_y.to_string());
 
     let mut style = AssStyle::default();
     draft.write_into(&mut style);
@@ -222,6 +271,7 @@ fn compute_preview_key(
     backdrop: PreviewBackdrop,
     width: u32,
     height: u32,
+    script_play_res_y: u32,
     has_renderer: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
@@ -252,6 +302,7 @@ fn compute_preview_key(
     backdrop.hash(&mut h);
     width.hash(&mut h);
     height.hash(&mut h);
+    script_play_res_y.hash(&mut h);
     has_renderer.hash(&mut h);
     h.finish()
 }
@@ -287,5 +338,73 @@ mod tests {
         assert_eq!(&buf[0..4], &[122, 145, 168, 255]);
         let off_dark = 8 * 4;
         assert_eq!(&buf[off_dark..off_dark + 4], &[98, 121, 144, 255]);
+    }
+
+    #[test]
+    fn w16b_preview_script_scales_res_without_vertical_clip_or_stretch_and_caches_idle() {
+        struct DummyTarget;
+        impl StylePreviewTarget for DummyTarget {
+            fn render_preview(
+                &self,
+                _script: &ScriptFile,
+                _time_ms: i64,
+                _width: u32,
+                _height: u32,
+                _frame_rgba: &mut [u8],
+            ) {
+            }
+        }
+
+        let style = AssStyle::default();
+        let mut draft = StyleDraft::from_style(&style);
+        draft.fontsize = 70.0;
+        draft.preview_text = "HLouisSub\\N0123 日本語".to_owned();
+
+        let script = build_preview_script_for_res(&draft, 1040, 192, 1080);
+        let info = script.script_info().expect("Script Info");
+        let res_x: u32 = info
+            .get("PlayResX")
+            .and_then(|v| v.parse().ok())
+            .expect("PlayResX");
+        let res_y: u32 = info
+            .get("PlayResY")
+            .and_then(|v| v.parse().ok())
+            .expect("PlayResY");
+        assert!(
+            res_y >= 320,
+            "PlayResY must be >= 320 for 70pt 2-line preview, got {res_y}"
+        );
+        let aspect_diff = (f64::from(res_x) / f64::from(res_y)) - (1040.0 / 192.0);
+        assert!(
+            aspect_diff.abs() < 0.05,
+            "PlayRes aspect must match preview pixel aspect: {res_x}x{res_y} vs 1040x192 (diff={aspect_diff})"
+        );
+
+        let ctx = egui::Context::default();
+        let mut cache = StylePreviewCache::default();
+        let target = DummyTarget;
+        let _ = cache.ensure_texture_for_res(
+            &ctx,
+            &draft,
+            PreviewBackdrop::Checkerboard,
+            1040,
+            192,
+            1080,
+            Some(&target),
+        );
+        let _ = cache.ensure_texture_for_res(
+            &ctx,
+            &draft,
+            PreviewBackdrop::Checkerboard,
+            1040,
+            192,
+            1080,
+            Some(&target),
+        );
+        assert_eq!(
+            cache.render_count(),
+            1,
+            "idle 2nd frame must reuse cached preview"
+        );
     }
 }

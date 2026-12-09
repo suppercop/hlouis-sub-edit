@@ -646,6 +646,8 @@ fn show_margins_and_alignment_row(ui: &mut Ui, state: &mut StyleEditorState, cat
 fn show_right_column(
     ui: &mut Ui,
     state: &mut StyleEditorState,
+    col_w: f32,
+    script_play_res_y: u32,
     preview_target: Option<&dyn StylePreviewTarget>,
     border: Color32,
     catalog: &Catalog,
@@ -653,7 +655,15 @@ fn show_right_column(
     ui.spacing_mut().item_spacing.y = 4.0;
     show_outline_group(ui, state, catalog);
     show_misc_group(ui, state, catalog);
-    show_preview_group(ui, state, preview_target, border, catalog);
+    show_preview_group(
+        ui,
+        state,
+        col_w,
+        script_play_res_y,
+        preview_target,
+        border,
+        catalog,
+    );
 }
 
 fn show_outline_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
@@ -844,6 +854,8 @@ fn show_misc_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog)
 fn show_preview_group(
     ui: &mut Ui,
     state: &mut StyleEditorState,
+    col_w: f32,
+    script_play_res_y: u32,
     preview_target: Option<&dyn StylePreviewTarget>,
     border: Color32,
     catalog: &Catalog,
@@ -858,18 +870,25 @@ fn show_preview_group(
             )
             .strong(),
         );
-        let preview_w = 440u32;
-        let preview_h = 92u32;
-        let tex_id = state.preview_cache.ensure_texture(
+        // Derive preview width from the deterministic column allocation (minus 2x6 px group
+        // inner margin) so initial font/style sizing passes in sibling groups don't trigger
+        // a redundant duplicate libass preview render on open.
+        let display_w = (col_w - 12.0).max(220.0);
+        let display_h = 96.0_f32;
+        let ppp = ui.ctx().pixels_per_point().clamp(1.0, 4.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let preview_w = (((display_w * ppp * 0.5).round() as u32) * 2).clamp(64, 1536);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let preview_h = (((display_h * ppp * 0.5).round() as u32) * 2).clamp(32, 512);
+        let tex_id = state.preview_cache.ensure_texture_for_res(
             ui.ctx(),
             &state.draft,
             state.preview_backdrop,
             preview_w,
             preview_h,
+            script_play_res_y,
             preview_target,
         );
-        let display_w = ui.available_width().max(220.0);
-        let display_h = (display_w * (preview_h as f32 / preview_w as f32)).clamp(74.0, 92.0);
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(display_w, display_h), egui::Sense::hover());
         ui.painter().image(
@@ -931,6 +950,12 @@ pub fn show_style_editor(
     let col_gap = 10.0;
     let left_w = ((avail_w - col_gap) * 0.42).clamp(260.0, 340.0);
     let right_w = (avail_w - col_gap - left_w).max(290.0);
+    let script_play_res_y = script
+        .script_info()
+        .and_then(|s| s.get("PlayResY"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&y| y > 0)
+        .unwrap_or(1080);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = col_gap;
@@ -947,7 +972,15 @@ pub fn show_style_editor(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(right_w);
-                show_right_column(ui, state, preview_target, border, catalog);
+                show_right_column(
+                    ui,
+                    state,
+                    right_w,
+                    script_play_res_y,
+                    preview_target,
+                    border,
+                    catalog,
+                );
             },
         );
     });

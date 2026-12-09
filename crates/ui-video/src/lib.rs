@@ -417,7 +417,7 @@ pub struct VideoPanelState {
     speed_tip_buf: String,
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
     offset_galley: Option<std::sync::Arc<egui::Galley>>,
-    offset_galley_key: Option<(i64, i64, Color32, u32)>,
+    offset_galley_key: Option<(i64, i64, Color32, u32, u64)>,
     max_texture_side: Option<usize>,
     seek_drag_active: bool,
     pub(crate) crosshair_buf: String,
@@ -1095,7 +1095,7 @@ fn visual_atlas_button(
     btn_side: f32,
 ) -> bool {
     let side = if btn_side.is_finite() {
-        btn_side.clamp(14.0, 28.0)
+        btn_side.clamp(11.0, 28.0)
     } else {
         18.85
     };
@@ -1743,14 +1743,17 @@ pub fn show_video_panel(
 
     let _ = overlay::handle_visual_tool_hotkeys(ui, state);
     let extra_vclip_h = state.extra_subtoolbar_height();
-    let bottom_bars_h = 44.0 + extra_vclip_h;
+    let bottom_bars_h = 48.0 + extra_vclip_h;
     let canvas_h = (ui.available_height() - bottom_bars_h).max(72.0);
     let left_w = if state.left_toolbar_width.is_finite() {
         state.left_toolbar_width.clamp(16.0, 36.0)
     } else {
         20.85
     };
-    let tool_btn_side = (left_w - 2.0).clamp(14.0, 28.0);
+    let max_btn_pitch = ((canvas_h - 6.0) / 11.0).floor();
+    let base_side = (left_w - 2.0).clamp(14.0, 28.0);
+    let tool_btn_side = base_side.min((max_btn_pitch - 1.0).max(11.0));
+    let btn_gap_y = (max_btn_pitch - tool_btn_side).clamp(1.0, (24.0 - tool_btn_side).max(2.0));
     let gap = ui.spacing().item_spacing.x;
     let canvas_w = (ui.available_width() - left_w - gap).max(120.0);
 
@@ -1762,7 +1765,7 @@ pub fn show_video_panel(
             Vec2::new(left_w, canvas_h),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.y = (24.0 - tool_btn_side).max(2.0);
+                ui.spacing_mut().item_spacing.y = btn_gap_y;
                 for (slot, tool, key, fallback) in [
                     (
                         0usize,
@@ -2569,7 +2572,8 @@ pub fn show_video_panel(
                 );
                 let from_start = cur_ms.saturating_sub(state.active_line_start_ms);
                 let to_end = cur_ms.saturating_sub(state.active_line_end_ms);
-                let gkey = (from_start, to_end, text_col, ppp.to_bits());
+                let epoch = state.crosshair_epoch.sync(ui.ctx());
+                let gkey = (from_start, to_end, text_col, ppp.to_bits(), epoch);
                 let galley = if state.offset_galley_key == Some(gkey)
                     && let Some(ref existing) = state.offset_galley
                 {
@@ -5364,5 +5368,296 @@ mod tests {
                 "settled VideoPanel must request 0 idle repaints"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w16b_video_panel_fits_within_384x320_and_320x250_without_overflow() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for panel_size in [Vec2::new(384.0, 320.0), Vec2::new(320.0, 250.0)] {
+            let mut init_st = VideoPanelState::new(1920, 1080);
+            init_st.left_toolbar_width = 24.0;
+            let state = Rc::new(RefCell::new(init_st));
+            let sup = DummySupplier::new();
+            let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+            let pb = Rc::new(RefCell::new(PlaybackController::new(
+                tc,
+                240,
+                vec![0, 24],
+                PlaybackConfig::default(),
+            )));
+            let pal = theme::palette(ThemeSpec::Dark);
+            let cat = Catalog::for_locale(Locale::En);
+            let st_ui = Rc::clone(&state);
+            let pb_ui = Rc::clone(&pb);
+            let cat_ui = cat.clone();
+            let pal_ui = pal.clone();
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut inited = false;
+            let panel_rect_rc = Rc::new(RefCell::new(Rect::NOTHING));
+            let panel_rect_ui = Rc::clone(&panel_rect_rc);
+
+            let mut harness = Harness::builder()
+                .with_size(panel_size)
+                .with_max_steps(8)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let mut pbc = pb_ui.borrow_mut();
+                    let avail = ui.available_rect_before_wrap();
+                    *panel_rect_ui.borrow_mut() = avail;
+                    let _ =
+                        show_video_panel(ui, &mut st, &sup, &mut pbc, &ZeroClock, &pal_ui, &cat_ui);
+                });
+            harness.run_steps(2);
+
+            let panel_rect = *panel_rect_rc.borrow();
+            let mut checked_controls = 0usize;
+            for (role, key, fallback) in [
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-standard",
+                    "Standard mode",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-drag",
+                    "Drag subtitles (\\pos)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-rotate-z",
+                    "Rotate on Z axis (\\frz)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-rotate-xy",
+                    "Rotate on X/Y axes (\\frx/\\fry)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-scale",
+                    "Scale subtitles (\\fscx/\\fscy)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-clip",
+                    "Rectangular clip (\\clip)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-vector-clip",
+                    "Vector clip (\\clip)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-perspective",
+                    "Perspective Quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-eyedropper",
+                    "Color Eyedropper (I)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-guides-none",
+                    "Toggle Typesetting Guides (G)",
+                ),
+                (
+                    egui::accesskit::Role::Button,
+                    "tb-vis-help",
+                    "Toggle Visual Typesetting Tool Help",
+                ),
+                (
+                    egui::accesskit::Role::Slider,
+                    "vid-seek-bar",
+                    "Video seek bar",
+                ),
+                (egui::accesskit::Role::Button, "vid-play-tip", "Play video"),
+                (
+                    egui::accesskit::Role::TextInput,
+                    "vid-pos-frame-tip",
+                    "Video position and frame number",
+                ),
+                (
+                    egui::accesskit::Role::TextInput,
+                    "vid-offset-subs-tip",
+                    "Time of this frame relative to start and end of current subs",
+                ),
+                (
+                    egui::accesskit::Role::ComboBox,
+                    "vid-zoom-tip",
+                    "Video zoom",
+                ),
+            ] {
+                let lbl = cat.get(key).unwrap_or(fallback);
+                let rect = harness.get_by_role_and_label(role, lbl).rect();
+                assert!(
+                    rect.top() >= panel_rect.top() - 0.5
+                        && rect.bottom() <= panel_rect.bottom() + 0.5,
+                    "control {key:?} overflowed vertically in {panel_size:?}: rect={rect:?}, panel={panel_rect:?}"
+                );
+                checked_controls += 1;
+            }
+            assert_eq!(checked_controls, 16);
+        }
+    }
+
+    #[test]
+    fn w16b_crosshair_mesh_has_normalized_uvs_and_dedicated_atlas_texture() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Cross;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(360.0, 210.0))],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ =
+                            show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        let mesh = &state
+            .crosshair_mesh_cache
+            .as_ref()
+            .expect("crosshair mesh cache populated")
+            .mesh;
+        assert!(
+            !mesh.vertices.is_empty(),
+            "crosshair mesh must have vertices"
+        );
+        assert_ne!(
+            mesh.texture_id,
+            egui::TextureId::default(),
+            "crosshair mesh must use dedicated glyph atlas texture, not default font atlas"
+        );
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for v in &mesh.vertices {
+            assert!(
+                (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y),
+                "crosshair vertex UV must be normalized in 0.0..=1.0, got {:?}",
+                v.uv
+            );
+            min_u = min_u.min(v.uv.x);
+            max_u = max_u.max(v.uv.x);
+            min_v = min_v.min(v.uv.y);
+            max_v = max_v.max(v.uv.y);
+        }
+        assert!(
+            max_u - min_u > 0.0 && max_v - min_v > 0.0,
+            "crosshair UVs must cover non-zero glyph pixels: u=({min_u}..{max_u}), v=({min_v}..{max_v})"
+        );
+    }
+
+    #[test]
+    fn w16b_offset_galley_refreshes_across_theme_font_polarity_switch() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_line_start_ms = 1_000;
+        state.active_line_end_ms = 3_500;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        let cfg = ui_theme::FontConfig::default();
+        ctx.set_fonts(ui_theme::build_font_definitions_for_polarity(&cfg, false));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let light_pal = theme::palette(ThemeSpec::Light);
+
+        // Render in Light mode first so `offset_galley` caches a Light-atlas galley.
+        let mut out_light = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_video_panel(
+                        ui, &mut state, &sup, &mut pb, &ZeroClock, &light_pal, &cat,
+                    );
+                });
+            },
+        );
+        out_light.textures_delta.clear();
+
+        // Switch ThemeController to Dark inside pass 1 so `apply_style` applies the Dark
+        // palette immediately while queuing `set_fonts(...)`, which wipes the Light font atlas on
+        // pass 2 while `(from_start, to_end, text_col, ppp)` stay identical.
+        let ctl = ui_theme::ThemeController::new(ThemeSpec::Dark, cfg.clone());
+        let mut last_out = None;
+        for pass in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    if pass == 0 {
+                        ctl.apply_style(ui.ctx());
+                        ui.ctx()
+                            .set_fonts(ui_theme::build_font_definitions_for_polarity(&cfg, false));
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_video_panel(
+                            ui,
+                            &mut state,
+                            &sup,
+                            &mut pb,
+                            &ZeroClock,
+                            ctl.palette(),
+                            &cat,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            last_out = Some(out);
+        }
+        let out_final = last_out.expect("pass 2 output");
+        assert_eq!(
+            ui_theme::galley_check::count_stale(&ctx, &out_final.shapes),
+            0,
+            "offset_galley must not become stale after theme font-atlas rebuild"
+        );
+        let galleys = ui_theme::galley_check::text_galleys(&out_final.shapes);
+        assert!(
+            galleys
+                .iter()
+                .any(|g| g.job.text.contains("ms; ") && g.job.text.ends_with("ms")),
+            "expected painted `+...ms; ...ms` offset galley in output shapes, got {:?}",
+            galleys
+                .iter()
+                .map(|g| g.job.text.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -3383,3 +3383,140 @@ fn w16_editbox_line_switch_reuses_single_scroll_area_and_resets_offset() {
         );
     }
 }
+
+#[test]
+fn w16b_narrow_video_dialog_fallback_never_overlaps_editbox_or_text() {
+    let vp = Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 850.0));
+    let panel = Rect::from_min_max(Pos2::new(388.0, 140.0), Pos2::new(1440.0, 326.0));
+    let text = Rect::from_min_max(Pos2::new(394.0, 232.0), Pos2::new(1434.0, 320.0));
+
+    const {
+        assert!(color_dialog::COLOR_DIALOG_SIZE.x + 16.0 <= 620.0);
+    }
+    for dlg_size in [
+        font_dialog::FONT_DIALOG_SIZE,
+        color_dialog::COLOR_DIALOG_SIZE,
+    ] {
+        let pos = compute_non_overlapping_pos(vp, panel, text, dlg_size);
+        let dlg_rect = Rect::from_min_size(pos, dlg_size);
+        assert!(
+            !dlg_rect.intersects(panel),
+            "narrow-Video fallback must not intersect EditBox panel: dlg={dlg_rect:?}, panel={panel:?}"
+        );
+        assert!(
+            !dlg_rect.intersects(text),
+            "narrow-Video fallback must not intersect text box: dlg={dlg_rect:?}, text={text:?}"
+        );
+        assert!(vp.contains_rect(dlg_rect));
+    }
+}
+
+#[test]
+fn w16b_vi_font_and_color_close_button_localized_and_rolls_back() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Color line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let vi = Catalog::for_locale(Locale::Vi);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let shared_ui = Rc::clone(&shared);
+    let mut fonts_inited = false;
+
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1440.0, 850.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !fonts_inited {
+                ui.ctx().set_fonts(fonts.clone());
+                fonts_inited = true;
+            }
+            let edit_rect = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1432.0, 460.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut d, ref mut st) = *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &vi);
+            });
+        });
+    h.run();
+
+    // 1. Font dialog exposes "Đóng cửa sổ" (NOT "Close window") and closes on click.
+    h.get_by_label("Phông chữ").click();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_label("Close window").is_none(),
+        "Font dialog must not expose hardcoded English Close window in vi_VN"
+    );
+    let font_close = h
+        .query_by_role_and_label(egui::accesskit::Role::Button, "Đóng cửa sổ")
+        .expect("VI Font dialog close button");
+    {
+        let g = shared.borrow();
+        let dlg_rect = g.1.font_dialog_rect().expect("Font dialog rect");
+        let ok_rect = h.get_by_label("Đồng ý").rect();
+        assert!(
+            ok_rect.bottom() <= dlg_rect.bottom() + 0.5,
+            "Font dialog footer clipped: ok={ok_rect:?}, dlg={dlg_rect:?}"
+        );
+    }
+    font_close.click();
+    h.run();
+    assert!(
+        !shared.borrow().1.has_open_helper_dialog(),
+        "clicking Đóng cửa sổ must close Font dialog"
+    );
+
+    // 2. Select Color dialog exposes "Đóng cửa sổ" (NOT "Close window"), widens ASS edit >= 88px,
+    //    and clicking Đóng cửa sổ closes AND rolls back live preview cleanly!
+    h.get_by_label("Màu chính (\\1c)").click();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_label("Close window").is_none(),
+        "Select Color dialog must not expose hardcoded English Close window in vi_VN"
+    );
+    let ass_edit = h
+        .query_by_role_and_label(egui::accesskit::Role::TextInput, "ASS:")
+        .expect("ASS TextInput");
+    assert!(
+        ass_edit.rect().width() >= 88.0,
+        "ASS hex input must be >= 88px wide so &HFFFFFF& never clips, got {}",
+        ass_edit.rect().width()
+    );
+    let pal_swatches: Vec<_> = h.get_all_by_label("Ô bảng màu").collect();
+    pal_swatches[2].click(); // Live-preview red
+    h.run();
+    assert!(
+        shared
+            .borrow()
+            .0
+            .effective_event_text(0)
+            .expect("ev0")
+            .contains("&H0000FF&")
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Đóng cửa sổ")
+        .click();
+    h.run();
+    {
+        let g = shared.borrow();
+        assert!(!g.1.has_open_helper_dialog());
+        assert_eq!(
+            g.0.effective_event_text(0),
+            Some("Color line"),
+            "closing Select Color via Đóng cửa sổ must roll back live preview"
+        );
+        assert!(!g.0.can_undo());
+    }
+}

@@ -5203,3 +5203,91 @@ fn w16_panel_perimeter_frames_and_6px_tactile_sash_splitters() {
         out.textures_delta.clear();
     }
 }
+
+#[test]
+fn w16b_toolbar_spring_hover_and_tooltip_work_with_accesskit_active() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.fonts_installed = true;
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    let mut out0 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.0),
+            ..Default::default()
+        },
+        |ui| {
+            shell_rc.borrow_mut().show(ui, None, None, &ZeroClock);
+        },
+    );
+    out0.textures_delta.clear();
+
+    let target_label = "Open subtitles (Ctrl+O)";
+    let update = out0
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit update emitted");
+    let (_, node) = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(target_label))
+        .expect("toolbar button node present in AccessKit update");
+    let b = node.bounds().expect("toolbar button bounds");
+    let btn_center = Pos2::new(
+        f64::midpoint(b.x0, b.x1) as f32,
+        f64::midpoint(b.y0, b.y1) as f32,
+    );
+
+    // Run 4 frames with pointer moved onto the button center on frame 0 and held still,
+    // while AccessKit is active (frame 2 runs egui's Popup sizing pass after tooltip_delay,
+    // frame 3 paints the visible tooltip).
+    let mut last_out = None;
+    for (frame, t) in [(0usize, 0.05_f64), (1, 0.35), (2, 0.70), (3, 0.75)] {
+        let events = if frame == 0 {
+            vec![egui::Event::PointerMoved(btn_center)]
+        } else {
+            Vec::new()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                shell_rc.borrow_mut().show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+        if frame == 3 {
+            last_out = Some(out);
+        }
+    }
+
+    let s = shell_rc.borrow();
+    assert!(
+        s.toolbar_strip.hover_t[1] > 0.0,
+        "AccessKit must not steal hover from toolbar spring: hover_t[1]={}",
+        s.toolbar_strip.hover_t[1]
+    );
+    let out_final = last_out.expect("frame 3 output");
+    let galleys = ui_theme::galley_check::text_galleys(&out_final.shapes);
+    assert!(
+        galleys.iter().any(|g| g.job.text.contains(target_label)),
+        "expected tooltip text {target_label:?} to render with AccessKit active, got {:?}",
+        galleys
+            .iter()
+            .map(|g| g.job.text.as_str())
+            .collect::<Vec<_>>()
+    );
+}

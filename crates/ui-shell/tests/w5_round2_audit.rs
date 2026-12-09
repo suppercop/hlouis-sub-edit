@@ -51,6 +51,8 @@ fn make_harness(shell: &Rc<RefCell<AppShell>>) -> Harness<'static> {
     let mut ctx_fonts_installed = false;
     Harness::builder()
         .with_size(Vec2::new(1280.0, 800.0))
+        // Hovering/clicking spring-animated toolbar buttons under AccessKit settles in ~11 steps.
+        .with_max_steps(16)
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             let mut s = shell_ui.borrow_mut();

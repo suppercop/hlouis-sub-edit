@@ -99,10 +99,10 @@ impl Default for MinPanelSizes {
     fn default() -> Self {
         Self {
             video_w: 240.0,
-            video_h: 180.0,
+            video_h: 320.0,
             audio_w: 280.0,
-            audio_h: 120.0,
-            edit_h: 132.0,
+            audio_h: 138.0,
+            edit_h: 164.0,
             grid_h: 140.0,
             splitter: 6.0,
         }
@@ -135,7 +135,7 @@ impl Default for DetachedVideoState {
 /// (`3.0`) in logical points; the canvas is `panel_w - video_chrome_w` wide.
 pub const VIDEO_PANEL_CHROME_W: f32 = 23.85;
 /// Height of the video panel taken by the seek bar and transport rows below the canvas.
-pub const VIDEO_PANEL_CHROME_H: f32 = 44.0;
+pub const VIDEO_PANEL_CHROME_H: f32 = 48.0;
 
 /// Proportional splitter state (`0.0..=1.0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -369,10 +369,11 @@ impl LayoutState {
     #[inline]
     fn compute_full_fast_or_slow(&self, w: f32, h: f32) -> ComputedLayout {
         let sp = self.mins.splitter;
-        let min_top_h = self.mins.audio_h + sp + self.mins.edit_h;
+        let min_top_h = fast_max(self.mins.video_h, self.mins.audio_h + sp + self.mins.edit_h);
         let min_total_h = min_top_h + sp + self.mins.grid_h;
         let min_total_w = self.mins.video_w + sp + self.mins.audio_w;
         let mins_non_neg = ((sp.to_bits()
+            | self.mins.video_h.to_bits()
             | self.mins.grid_h.to_bits()
             | self.mins.video_w.to_bits()
             | self.mins.audio_w.to_bits()
@@ -483,12 +484,15 @@ impl LayoutState {
         let show_video = self.mode.shows_video() && !self.detached_video.detached;
         let show_audio = self.mode.shows_audio();
 
-        let min_top_h = if show_audio {
+        let right_min_h = if show_audio {
             self.mins.audio_h + sp + self.mins.edit_h
-        } else if show_video {
-            self.mins.video_h.max(self.mins.edit_h)
         } else {
             self.mins.edit_h
+        };
+        let min_top_h = if show_video {
+            self.mins.video_h.max(right_min_h)
+        } else {
+            right_min_h
         };
         let pref_size = if show_video
             && let Some((pw, ph)) = self.preferred_video_size
@@ -927,5 +931,32 @@ mod tests {
         assert!(st.detached_video.h <= 120.0);
         assert!(st.detached_video.x >= 0.0 && st.detached_video.x + st.detached_video.w <= 180.01);
         assert!(st.detached_video.y >= 0.0 && st.detached_video.y + st.detached_video.h <= 120.01);
+    }
+
+    #[test]
+    fn w16b_hidpi_fixed_zoom_enforces_min_video_audio_edit_heights() {
+        // 2880x1800 @ 200% DPI -> 1440x900 logical viewport, 1080p at 37.5% fixed zoom.
+        let st = LayoutState {
+            preferred_video_size: Some((384.0, 250.5)),
+            ..LayoutState::default()
+        };
+        let out = st.compute(2880.0, 1800.0, 2.0);
+        let vid = out.video.expect("video");
+        let aud = out.audio.expect("audio");
+        assert!(
+            vid.h >= 320.0,
+            "video height must stay >= 320.0 to fit 11-tool toolbar + 48pt chrome, got {}",
+            vid.h
+        );
+        assert!(
+            aud.h >= 138.0,
+            "audio height must stay >= 138.0, got {}",
+            aud.h
+        );
+        assert!(
+            out.edit_box.h >= 164.0,
+            "edit_box height must stay >= 164.0, got {}",
+            out.edit_box.h
+        );
     }
 }

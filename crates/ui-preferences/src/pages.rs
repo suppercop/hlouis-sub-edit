@@ -1439,7 +1439,9 @@ fn show_fast_iface_two_col<const ROWS: usize>(
         avail.width().max(min_inner_w + 16.0)
     };
     let inner_w = outer_w - 16.0;
-    let col_w = ((inner_w - col_gap) * 0.5).max(col0_nat);
+    let col_w = ((inner_w - col_gap) * 0.5)
+        .max(col0_nat)
+        .min((inner_w - col_gap - col1_nat).max(col0_nat));
     let col0_off = 8.0_f32;
     let col1_off = 8.0 + col_w + col_gap;
     let outer_size = Vec2::new(outer_w, top_pad + inner_h + 8.0);
@@ -1944,6 +1946,45 @@ fn show_fast_iface_two_col<const ROWS: usize>(
     }
 }
 
+#[inline]
+fn grid_font_col_split(
+    inner_w: f32,
+    col_gap: f32,
+    spacing: &egui::style::Spacing,
+    cache: &InterfaceGalleyCache,
+    marker_idx: usize,
+    sel_galley: &Arc<Galley>,
+) -> (f32, f32, f32) {
+    let half_w = ((inner_w - col_gap) * 0.5).max(120.0);
+    let pad_x = spacing.button_padding.x;
+    let gap_x = spacing.item_spacing.x;
+    let arrow_w = 14.0_f32;
+    let chk_w = spacing.icon_width + spacing.icon_spacing + cache.highlight_visible.size().x;
+    let marker_combo_w =
+        (cache.marker_galleys[marker_idx].size().x + pad_x * 2.0 + arrow_w).clamp(76.0, 135.0);
+    let marker_row_w = cache.hidden_marker_lbl.size().x + gap_x + marker_combo_w;
+    let tint_w = spacing.icon_width
+        + spacing.icon_spacing
+        + cache.header_tint_lbl.size().x
+        + gap_x
+        + 28.0
+        + gap_x
+        + (cache.reset_btn.size().x + pad_x * 2.0);
+    let col0_req = chk_w.max(marker_row_w).max(tint_w);
+
+    let drag_w = spacing.interact_size.x.max(24.0);
+    let overhead = gap_x * 3.0 + drag_w;
+    let needed_combo = (sel_galley.size().x + pad_x * 2.0 + arrow_w).max(115.0);
+    let needed_col1 =
+        cache.grid_font_lbl.size().x + cache.grid_size_lbl.size().x + needed_combo + overhead;
+    let min_col0 = col0_req.min(half_w);
+    let col0_w = half_w.min((inner_w - col_gap - needed_col1).max(min_col0));
+    let col1_w = (inner_w - col_gap - col0_w).max(half_w);
+    let gr_max_w =
+        (col1_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - overhead).max(85.0);
+    (col0_w, col1_w, gr_max_w)
+}
+
 #[allow(clippy::too_many_lines)]
 fn show_interface_page_fast(
     ui: &mut Ui,
@@ -1999,11 +2040,17 @@ fn show_interface_page_fast(
     let ln_popup_id = ui.make_persistent_id(("prefs_tint_popup", "grid_linenum"));
 
     let avail_w = ui.available_width().max(280.0);
-    let approx_col_w = ((avail_w - 16.0 - 12.0) * 0.5).max(120.0);
+    let inner_w = (avail_w - 16.0).max(264.0);
+    let approx_col_w = ((inner_w - 12.0) * 0.5).max(120.0);
     let eb_max_w = (approx_col_w - cache.editbox_font_lbl.size().x - 8.0).max(90.0);
-    let gr_max_w =
-        (approx_col_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 56.0)
-            .max(85.0);
+    let (_, _, gr_max_w) = grid_font_col_split(
+        inner_w,
+        12.0,
+        ui.spacing(),
+        cache,
+        marker_idx,
+        &grid_face_galley,
+    );
 
     let g2 = [
         [
@@ -2467,9 +2514,22 @@ pub(crate) fn show_interface_page(
     let bundled_lbl = catalog
         .get("prefs-iface-font-bundled-default")
         .unwrap_or("HLouis Sans (Bundled)");
+    let marker_idx = match settings.interface.hidden_tag_marker {
+        HiddenTagMarker::AegisubCircle => 0,
+        HiddenTagMarker::SmallDot => 1,
+        HiddenTagMarker::AegisubSun => 2,
+        HiddenTagMarker::None => 3,
+    };
     ui_theme::fast_titled_group_box_a11y(ui, &grid_title, has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
-        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        let (col0_w, col1_w, gr_max_w) = grid_font_col_split(
+            inner_w,
+            col_gap,
+            ui.spacing(),
+            &cache,
+            marker_idx,
+            &grid_face_galley,
+        );
         let top = ui.cursor().top();
         let left = ui.cursor().left();
         let bottom_limit = (top + 300.0).max(ui.max_rect().bottom());
@@ -2477,15 +2537,15 @@ pub(crate) fn show_interface_page(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
                     egui::pos2(left, top),
-                    egui::pos2(left + col_w, bottom_limit),
+                    egui::pos2(left + col0_w, bottom_limit),
                 ))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         let mut c1 = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left + col_w + col_gap, top),
-                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
+                    egui::pos2(left + col0_w + col_gap, top),
+                    egui::pos2(left + col0_w + col_gap + col1_w, bottom_limit),
                 ))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
@@ -2503,12 +2563,6 @@ pub(crate) fn show_interface_page(
         );
 
         // Row 2: Hidden tag marker | Grid font + Size
-        let marker_idx = match settings.interface.hidden_tag_marker {
-            HiddenTagMarker::AegisubCircle => 0,
-            HiddenTagMarker::SmallDot => 1,
-            HiddenTagMarker::AegisubSun => 2,
-            HiddenTagMarker::None => 3,
-        };
         let marker_sel = Arc::clone(&cache.marker_galleys[marker_idx]);
         show_cached_closed_combo(
             &mut c0,
@@ -2547,8 +2601,7 @@ pub(crate) fn show_interface_page(
                 "grid_font_face",
                 &cache.grid_font_lbl,
                 &grid_face_galley,
-                (col_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 56.0)
-                    .max(85.0),
+                gr_max_w,
                 has_accesskit,
                 |ui| {
                     let families = installed_system_font_families();

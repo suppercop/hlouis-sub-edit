@@ -2280,6 +2280,7 @@ pub(crate) struct CrosshairGlyph {
 
 pub(crate) struct CrosshairGlyphAtlas {
     key: (u32, u64, Color32),
+    _texture: egui::TextureHandle,
     texture_id: TextureId,
     line_height: f32,
     glyphs: [CrosshairGlyph; 13],
@@ -2307,6 +2308,7 @@ const fn crosshair_glyph_index(b: u8) -> Option<usize> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn ensure_crosshair_glyph_atlas(
     painter: &egui::Painter,
     slot: &mut Option<std::sync::Arc<CrosshairGlyphAtlas>>,
@@ -2314,6 +2316,16 @@ fn ensure_crosshair_glyph_atlas(
     epoch: u64,
     text_col: Color32,
 ) -> std::sync::Arc<CrosshairGlyphAtlas> {
+    #[derive(Clone, Copy)]
+    struct PackedCell {
+        u0: usize,
+        v0: usize,
+        gw: usize,
+        gh: usize,
+        dst_x: usize,
+        dst_y: usize,
+    }
+
     let key = (ppp_bits, epoch, text_col);
     if let Some(atlas) = slot.as_ref()
         && atlas.key == key
@@ -2321,35 +2333,126 @@ fn ensure_crosshair_glyph_atlas(
         return std::sync::Arc::clone(atlas);
     }
     let font = egui::FontId::monospace(11.0);
-    let mut texture_id = TextureId::default();
     let mut line_height = 12.0_f32;
-    let glyphs = std::array::from_fn(|i| {
+    let galleys: [std::sync::Arc<egui::Galley>; 13] = std::array::from_fn(|i| {
         let mut s = String::with_capacity(1);
         s.push(char::from(CROSSHAIR_ATLAS_CHARS[i]));
         let g = painter.layout_no_wrap(s, font.clone(), text_col);
         line_height = line_height.max(g.size().y);
+        g
+    });
+
+    let font_img = painter.ctx().fonts_mut(|f| f.image());
+    let [fw, fh] = font_img.size;
+    let valid_font_img = fw > 0 && fh > 0 && font_img.pixels.len() >= fw.saturating_mul(fh);
+
+    let mut cells: [Option<PackedCell>; 13] = [None; 13];
+    let mut cur_x = 0usize;
+    let mut max_cell_h = 0usize;
+
+    if valid_font_img {
+        for (i, g) in galleys.iter().enumerate() {
+            let mut min_u = f32::INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut has_verts = false;
+            for row in &g.rows {
+                for v in &row.row.visuals.mesh.vertices {
+                    has_verts = true;
+                    min_u = min_u.min(v.uv.x);
+                    min_v = min_v.min(v.uv.y);
+                    max_u = max_u.max(v.uv.x);
+                    max_v = max_v.max(v.uv.y);
+                }
+            }
+            if has_verts && min_u.is_finite() && min_v.is_finite() && max_u > min_u && max_v > min_v
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let u0 = (min_u.floor().max(0.0) as usize).min(fw);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let v0 = (min_v.floor().max(0.0) as usize).min(fh);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let u1 = (max_u.ceil().max(0.0) as usize).min(fw);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let v1 = (max_v.ceil().max(0.0) as usize).min(fh);
+                let gw = u1.saturating_sub(u0);
+                let gh = v1.saturating_sub(v0);
+                if gw > 0 && gh > 0 {
+                    // 1 px transparent margin on all sides -> 2 px gutter between cells.
+                    let dst_x = cur_x + 1;
+                    let dst_y = 1;
+                    cur_x += gw + 2;
+                    max_cell_h = max_cell_h.max(gh + 2);
+                    cells[i] = Some(PackedCell {
+                        u0,
+                        v0,
+                        gw,
+                        gh,
+                        dst_x,
+                        dst_y,
+                    });
+                }
+            }
+        }
+    }
+
+    let packed_w = cur_x.max(16);
+    let packed_h = max_cell_h.max(16);
+    let mut packed_img = egui::ColorImage::filled([packed_w, packed_h], Color32::TRANSPARENT);
+    if valid_font_img {
+        for cell in cells.iter().flatten() {
+            for sy in 0..cell.gh {
+                let src_row = (cell.v0 + sy) * fw + cell.u0;
+                let dst_row = (cell.dst_y + sy) * packed_w + cell.dst_x;
+                packed_img.pixels[dst_row..dst_row + cell.gw]
+                    .copy_from_slice(&font_img.pixels[src_row..src_row + cell.gw]);
+            }
+        }
+    }
+
+    let tex = painter.ctx().load_texture(
+        "hlouis_crosshair_glyph_atlas",
+        packed_img,
+        egui::TextureOptions::LINEAR,
+    );
+    let texture_id = tex.id();
+    let atlas_width = packed_w as f32;
+    let atlas_height = packed_h as f32;
+
+    let glyphs = std::array::from_fn(|i| {
+        let g = &galleys[i];
         let advance = g.size().x;
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        for row in &g.rows {
-            let row_mesh = &row.row.visuals.mesh;
-            if !row_mesh.vertices.is_empty() {
-                texture_id = row_mesh.texture_id;
-                let base = u32::try_from(vertices.len()).unwrap_or(0);
-                let row_off = row.pos.to_vec2();
-                for v in &row_mesh.vertices {
-                    vertices.push(egui::epaint::Vertex {
-                        pos: v.pos + row_off,
-                        uv: v.uv,
-                        color: if v.color == Color32::PLACEHOLDER {
-                            text_col
-                        } else {
-                            v.color
-                        },
-                    });
-                }
-                for &ix in &row_mesh.indices {
-                    indices.push(base + ix);
+        if let Some(cell) = cells[i] {
+            let src_left = cell.u0 as f32;
+            let src_top = cell.v0 as f32;
+            let dst_left = cell.dst_x as f32;
+            let dst_top = cell.dst_y as f32;
+            for row in &g.rows {
+                let row_mesh = &row.row.visuals.mesh;
+                if !row_mesh.vertices.is_empty() {
+                    let base = u32::try_from(vertices.len()).unwrap_or(0);
+                    let row_off = row.pos.to_vec2();
+                    for v in &row_mesh.vertices {
+                        let uv = Pos2::new(
+                            ((dst_left + (v.uv.x - src_left)) / atlas_width).clamp(0.0, 1.0),
+                            ((dst_top + (v.uv.y - src_top)) / atlas_height).clamp(0.0, 1.0),
+                        );
+                        vertices.push(egui::epaint::Vertex {
+                            pos: v.pos + row_off,
+                            uv,
+                            color: if v.color == Color32::PLACEHOLDER {
+                                text_col
+                            } else {
+                                v.color
+                            },
+                        });
+                    }
+                    for &ix in &row_mesh.indices {
+                        indices.push(base + ix);
+                    }
                 }
             }
         }
@@ -2361,6 +2464,7 @@ fn ensure_crosshair_glyph_atlas(
     });
     let atlas = std::sync::Arc::new(CrosshairGlyphAtlas {
         key,
+        _texture: tex,
         texture_id,
         line_height,
         glyphs,

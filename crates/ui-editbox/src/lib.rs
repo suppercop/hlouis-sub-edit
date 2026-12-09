@@ -170,6 +170,18 @@ pub fn compute_non_overlapping_pos(
         return Pos2::new(x, y);
     }
 
+    if panel_rect.left() > viewport.left() + 48.0 {
+        if panel_rect.bottom() + 8.0 + dlg_size.y <= viewport.bottom() - 4.0 {
+            return Pos2::new(min_x, panel_rect.bottom() + 8.0);
+        }
+        if text_rect.bottom() + 8.0 + dlg_size.y <= viewport.bottom() - 4.0 {
+            return Pos2::new(min_x, text_rect.bottom() + 8.0);
+        }
+        if text_rect.top() - 8.0 - dlg_size.y >= viewport.top() + 4.0 {
+            return Pos2::new(min_x, text_rect.top() - dlg_size.y - 8.0);
+        }
+    }
+
     let x_centered = (panel_rect.center().x - dlg_size.x * 0.5).clamp(min_x, max_x);
     let above_space = text_rect.top() - viewport.top();
     let below_space = viewport.bottom() - text_rect.bottom();
@@ -196,6 +208,122 @@ pub fn compute_non_overlapping_pos(
         (text_rect.bottom() + 8.0).clamp(min_y, max_y)
     };
     Pos2::new(x_centered, y)
+}
+
+/// Renders a clean `28 px` floating-dialog caption bar matching `ui_theme::modal`, with a
+/// localized `[✕]` close button (`WidgetInfo::labeled(Role::Button, true, close_label)`) and
+/// a draggable title strip returning `(closed_x, drag_delta)`.
+pub(crate) fn show_floating_caption_bar(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    close_label: &str,
+    width: f32,
+    palette: &Palette,
+) -> (bool, Vec2) {
+    let bar_h = 28.0_f32;
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, bar_h), Sense::hover());
+    let close_rect = Rect::from_min_size(
+        Pos2::new(bar_rect.max.x - 40.0, bar_rect.min.y),
+        Vec2::new(40.0, bar_h),
+    );
+    let close_resp = ui.interact(close_rect, id.with("close_x"), Sense::click());
+    close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_label));
+    let closed_x = close_resp.clicked();
+    let x_pressed = close_resp.is_pointer_button_down_on();
+    let x_hovered = close_resp.hovered();
+
+    let panel_bg = rgba(palette.panel_bg);
+    let border_col = rgba(palette.border);
+    let text_primary = rgba(palette.text_primary);
+    let title_font = egui::TextStyle::Body.resolve(ui.style());
+    let title_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(title.to_owned(), title_font, text_primary));
+
+    {
+        let painter = ui.painter();
+        painter.rect_filled(
+            bar_rect,
+            CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            panel_bg,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(bar_rect.min.x, bar_rect.max.y),
+                Pos2::new(bar_rect.max.x, bar_rect.max.y),
+            ],
+            Stroke::new(1.0, border_col),
+        );
+
+        let x_color = if x_pressed || x_hovered {
+            let fill = if x_pressed {
+                Color32::from_rgb(177, 35, 22)
+            } else {
+                Color32::from_rgb(196, 43, 28)
+            };
+            painter.rect_filled(
+                close_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 4,
+                    sw: 0,
+                    se: 0,
+                },
+                fill,
+            );
+            Color32::WHITE
+        } else {
+            text_primary
+        };
+        let cx = close_rect.center();
+        let half = 4.5_f32;
+        let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
+        painter.line_segment(
+            [
+                Pos2::new(cx.x - half, cx.y - half),
+                Pos2::new(cx.x + half, cx.y + half),
+            ],
+            x_stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(cx.x + half, cx.y - half),
+                Pos2::new(cx.x - half, cx.y + half),
+            ],
+            x_stroke,
+        );
+
+        let title_clip = Rect::from_min_max(
+            Pos2::new(bar_rect.min.x + 10.0, bar_rect.min.y),
+            Pos2::new(
+                (close_rect.min.x - 6.0).max(bar_rect.min.x + 10.0),
+                bar_rect.max.y,
+            ),
+        );
+        let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+        painter.with_clip_rect(title_clip).galley(
+            Pos2::new(title_clip.min.x, text_y),
+            title_galley,
+            text_primary,
+        );
+    }
+
+    let drag_rect = Rect::from_min_max(
+        bar_rect.min,
+        Pos2::new(close_rect.min.x.max(bar_rect.min.x), bar_rect.max.y),
+    );
+    let drag_resp = ui.interact(drag_rect, id.with("title_drag"), Sense::drag());
+    let drag_delta = if drag_resp.dragged() {
+        drag_resp.drag_delta()
+    } else {
+        Vec2::ZERO
+    };
+    (closed_x, drag_delta)
 }
 
 #[inline]
