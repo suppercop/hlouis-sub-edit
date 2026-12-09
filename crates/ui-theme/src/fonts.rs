@@ -730,7 +730,7 @@ fn build_system_font_catalog_from_dirs(dirs: &[PathBuf]) -> SystemFontCatalog {
         if entry.family.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
             continue;
         }
-        let key = entry.family.to_ascii_lowercase();
+        let key = entry.family.to_lowercase();
         match by_lower.get(&key) {
             Some(existing) if existing.score >= entry.score => {}
             _ => {
@@ -799,7 +799,7 @@ pub fn is_system_font_installed(face: &str) -> bool {
     if is_bundled_face_name(face) {
         return true;
     }
-    let lower = face.trim().to_ascii_lowercase();
+    let lower = face.trim().to_lowercase();
     let catalog = system_font_catalog_arc();
     catalog
         .by_lower
@@ -817,14 +817,25 @@ fn is_bundled_face_name(face: &str) -> bool {
 }
 
 fn sanitize_custom_font_key(lower_face: &str) -> String {
-    let mut key = String::with_capacity("hlouis_sys_".len() + lower_face.len());
+    let mut key = String::with_capacity("hlouis_sys_".len() + lower_face.len() + 17);
     key.push_str("hlouis_sys_");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in lower_face.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
     for ch in lower_face.chars() {
         if ch.is_ascii_alphanumeric() {
             key.push(ch);
         } else {
             key.push('_');
         }
+    }
+    key.push('_');
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..16).rev() {
+        let nibble = usize::try_from((hash >> (shift * 4)) & 0x0f).unwrap_or(0);
+        key.push(char::from(HEX[nibble]));
     }
     key
 }
@@ -833,7 +844,7 @@ fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
     if is_bundled_face_name(face) {
         return None;
     }
-    let lower = face.trim().to_ascii_lowercase();
+    let lower = face.trim().to_lowercase();
     let catalog = system_font_catalog_arc();
     let Some(entry) = catalog.by_lower.get(&lower).filter(|e| e.path.is_file()) else {
         if let Some(cache) = CUSTOM_FONT_CACHE.get()
@@ -1005,4 +1016,63 @@ pub fn register_custom_font_families(
     defs.families.insert(grid_fam, grid_chain);
     defs.families.insert(edit_fam, edit_chain);
     install_font_definitions(ctx, defs);
+}
+
+/// Ensures `face` (if it resolves to an installed system TTF/OTF/TTC font) is registered on `ctx`
+/// under a dedicated preview [`FontFamily::Name`] so font picker dialogs can preview the selected
+/// typeface cleanly without affecting UI/Grid/`EditBox` font families.
+///
+/// Returns `None` when `face` resolves to the bundled `HLouis Sans` font or is not installed.
+/// Skips `ctx.set_fonts` when the preview family is already registered.
+pub fn ensure_preview_font_family(
+    ctx: &egui::Context,
+    face: &str,
+    dark_mode: bool,
+) -> Option<FontFamily> {
+    let (key, data) = load_cached_system_font(face)?;
+    let fam = FontFamily::Name(Arc::from(key.as_str()));
+    let bundled = bundled_ui_font_key(dark_mode);
+    let already_registered = if ctx.cumulative_pass_nr() > 0 {
+        ctx.fonts(|f| {
+            let defs = f.definitions();
+            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
+        })
+    } else {
+        read_ctx_font_defs(ctx).is_some_and(|defs| {
+            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
+        })
+    };
+    if already_registered {
+        return Some(fam);
+    }
+
+    let mut defs = read_ctx_font_defs(ctx)
+        .unwrap_or_else(|| build_fast_font_definitions_for_polarity(dark_mode));
+    ensure_bundled_font_data(&mut defs);
+    let prop_chain = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_else(|| vec![bundled.to_owned()]);
+    let chain = build_widget_family_chain(Some(key.as_str()), bundled, &prop_chain);
+    defs.font_data.insert(key, data);
+    defs.families.insert(fam.clone(), chain);
+    install_font_definitions(ctx, defs);
+    Some(fam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_custom_font_key_preserves_distinct_non_ascii_names() {
+        let a = sanitize_custom_font_key("メイリオ");
+        let b = sanitize_custom_font_key("ＭＳ ゴシック");
+        let c = sanitize_custom_font_key("____");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert_eq!(a, sanitize_custom_font_key("メイリオ"));
+    }
 }

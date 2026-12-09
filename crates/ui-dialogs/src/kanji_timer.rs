@@ -89,6 +89,8 @@ pub struct KanjiTimerState {
     cached_dst_prefix: String,
     cached_dst_plain: String,
     cached_dst_chars: Vec<char>,
+    cached_dst_tokens: Vec<String>,
+    cached_dst_inline_tags: Vec<(usize, String)>,
 }
 
 impl Default for KanjiTimerState {
@@ -113,6 +115,8 @@ impl Default for KanjiTimerState {
             cached_dst_prefix: String::new(),
             cached_dst_plain: String::new(),
             cached_dst_chars: Vec::new(),
+            cached_dst_tokens: Vec::new(),
+            cached_dst_inline_tags: Vec::new(),
         }
     }
 }
@@ -372,6 +376,8 @@ impl KanjiTimerState {
             self.cached_dst_prefix.clear();
             self.cached_dst_plain.clear();
             self.cached_dst_chars.clear();
+            self.cached_dst_tokens.clear();
+            self.cached_dst_inline_tags.clear();
             self.groups.clear();
             self.src_len = 0;
             self.dst_len = 0;
@@ -389,6 +395,8 @@ impl KanjiTimerState {
             self.cached_dst_prefix.clear();
             self.cached_dst_plain.clear();
             self.cached_dst_chars.clear();
+            self.cached_dst_tokens.clear();
+            self.cached_dst_inline_tags.clear();
             self.groups.clear();
             self.src_len = 0;
             self.dst_len = 0;
@@ -409,10 +417,12 @@ impl KanjiTimerState {
         }
         self.cached_pair_key = Some(key);
         self.cached_src_syllables = parse_karaoke_syllables(&self.all_lines[src_line_idx].text);
-        let (prefix, plain) = split_leading_override_and_plain(&self.all_lines[dst_line_idx].text);
-        self.cached_dst_prefix = prefix;
-        self.cached_dst_chars = plain.chars().collect();
-        self.cached_dst_plain = plain;
+        let parsed = parse_dest_segments(&self.all_lines[dst_line_idx].text);
+        self.cached_dst_prefix = parsed.leading_prefix;
+        self.cached_dst_plain = parsed.plain;
+        self.cached_dst_chars = parsed.chars;
+        self.cached_dst_tokens = parsed.tokens;
+        self.cached_dst_inline_tags = parsed.inline_tags;
         self.groups.clear();
         self.reset_default_selection();
     }
@@ -611,8 +621,22 @@ impl KanjiTimerState {
     /// Builds the ASS text string from current groups for the active pair.
     #[must_use]
     pub fn preview_output_text(&self) -> String {
+        let mut inline_idx = 0usize;
+        let inline_tags = &self.cached_dst_inline_tags;
+        let emit_tags_up_to = |pos: usize, idx: &mut usize, out: &mut String| {
+            while *idx < inline_tags.len() && inline_tags[*idx].0 <= pos {
+                out.push_str(&inline_tags[*idx].1);
+                *idx += 1;
+            }
+        };
         if self.groups.is_empty() && self.cached_src_syllables.is_empty() {
-            return format!("{}{}", self.cached_dst_prefix, self.cached_dst_plain);
+            let mut out = self.cached_dst_prefix.clone();
+            for (i, tok) in self.cached_dst_tokens.iter().enumerate() {
+                emit_tags_up_to(i, &mut inline_idx, &mut out);
+                out.push_str(tok);
+            }
+            emit_tags_up_to(usize::MAX, &mut inline_idx, &mut out);
+            return out;
         }
         let mut out = self.cached_dst_prefix.clone();
         for g in &self.groups {
@@ -630,15 +654,22 @@ impl KanjiTimerState {
             out.push_str(tag);
             out.push_str(&sum_dur.to_string());
             out.push('}');
-            for &ch in &self.cached_dst_chars[g.dst_start..g.dst_end] {
-                out.push(ch);
+            for i in g.dst_start..g.dst_end {
+                emit_tags_up_to(i, &mut inline_idx, &mut out);
+                if let Some(tok) = self.cached_dst_tokens.get(i) {
+                    out.push_str(tok);
+                } else if let Some(&ch) = self.cached_dst_chars.get(i) {
+                    out.push(ch);
+                }
             }
         }
-        if self.dst_cursor() < self.cached_dst_chars.len() {
-            for &ch in &self.cached_dst_chars[self.dst_cursor()..] {
-                out.push(ch);
+        if self.dst_cursor() < self.cached_dst_tokens.len() {
+            for i in self.dst_cursor()..self.cached_dst_tokens.len() {
+                emit_tags_up_to(i, &mut inline_idx, &mut out);
+                out.push_str(&self.cached_dst_tokens[i]);
             }
         }
+        emit_tags_up_to(usize::MAX, &mut inline_idx, &mut out);
         out
     }
 
@@ -846,50 +877,96 @@ pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
     syllables
 }
 
-/// Splits an untimed destination line into any leading non-karaoke override tags plus plain text.
-#[must_use]
-pub fn split_leading_override_and_plain(text: &str) -> (String, String) {
+struct ParsedDestSegments {
+    leading_prefix: String,
+    plain: String,
+    chars: Vec<char>,
+    tokens: Vec<String>,
+    inline_tags: Vec<(usize, String)>,
+}
+
+fn format_non_karaoke_override(items: &[OverrideItem], closed: bool) -> Option<String> {
+    let mut kept = String::new();
+    for item in items {
+        match item {
+            OverrideItem::Tag(tag) => {
+                if !matches!(tag.args, TagArgs::Karaoke { .. }) {
+                    kept.push('\\');
+                    kept.push_str(&tag.name);
+                    kept.push_str(&tag.raw_args);
+                }
+            }
+            OverrideItem::Comment(c) => kept.push_str(c),
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut block = String::with_capacity(kept.len() + 2);
+    block.push('{');
+    block.push_str(&kept);
+    if closed {
+        block.push('}');
+    }
+    Some(block)
+}
+
+fn parse_dest_segments(text: &str) -> ParsedDestSegments {
     let blocks = parse_text_blocks(text);
     let mut leading_prefix = String::new();
     let mut plain = String::new();
-    let mut seen_plain = false;
+    let mut chars = Vec::new();
+    let mut tokens = Vec::new();
+    let mut inline_tags = Vec::new();
 
     for block in blocks {
         match block {
             TextBlock::Override { items, closed } => {
-                let mut kept = String::new();
-                for item in items {
-                    match item {
-                        OverrideItem::Tag(tag) => {
-                            if !matches!(tag.args, TagArgs::Karaoke { .. }) {
-                                kept.push('\\');
-                                kept.push_str(&tag.name);
-                                kept.push_str(&tag.raw_args);
-                            }
-                        }
-                        OverrideItem::Comment(c) => kept.push_str(&c),
-                    }
-                }
-                if !kept.is_empty() && !seen_plain {
-                    leading_prefix.push('{');
-                    leading_prefix.push_str(&kept);
-                    if closed {
-                        leading_prefix.push('}');
+                if let Some(tag_block) = format_non_karaoke_override(&items, closed) {
+                    if tokens.is_empty() {
+                        leading_prefix.push_str(&tag_block);
+                    } else {
+                        inline_tags.push((tokens.len(), tag_block));
                     }
                 }
             }
             TextBlock::Plain(s) => {
-                seen_plain = true;
                 plain.push_str(&s);
+                for ch in s.chars() {
+                    chars.push(ch);
+                    tokens.push(ch.to_string());
+                }
             }
             TextBlock::Escape(esc) => {
-                seen_plain = true;
-                plain.push_str(esc.as_str());
+                let raw = esc.as_str();
+                plain.push_str(raw);
+                let marker = match esc {
+                    ass_core::EscapeKind::HardLineBreak | ass_core::EscapeKind::SoftLineBreak => {
+                        '\n'
+                    }
+                    ass_core::EscapeKind::HardSpace => ' ',
+                };
+                chars.push(marker);
+                tokens.push(raw.to_owned());
             }
             TextBlock::Drawing { .. } => {}
         }
     }
-    (leading_prefix, plain)
+
+    ParsedDestSegments {
+        leading_prefix,
+        plain,
+        chars,
+        tokens,
+        inline_tags,
+    }
+}
+
+/// Splits an untimed destination line into any leading non-karaoke override tags plus plain text.
+#[must_use]
+pub fn split_leading_override_and_plain(text: &str) -> (String, String) {
+    let parsed = parse_dest_segments(text);
+    (parsed.leading_prefix, parsed.plain)
 }
 
 /// Estimates destination character span length for the next source syllable using kanji/kana
@@ -977,7 +1054,6 @@ fn handle_kanji_timer_keys(ui: &Ui, state: &mut KanjiTimerState) {
     if !state.has_distinct_styles()
         || egui::Popup::is_any_open(ui.ctx())
         || ui.ctx().egui_wants_keyboard_input()
-        || ui.ctx().memory(|m| m.focused().is_some())
     {
         return;
     }
@@ -1047,7 +1123,7 @@ fn show_kanji_style_row(
                     let mut changed = false;
                     cols[col_idx].horizontal(|ui| {
                         ui.label(tr(catalog, lbl_key, lbl_fb));
-                        egui::ComboBox::from_id_salt(salt)
+                        let cb = egui::ComboBox::from_id_salt(salt)
                             .selected_text(&cur)
                             .width(170.0)
                             .show_ui(ui, |ui| {
@@ -1057,6 +1133,9 @@ fn show_kanji_style_row(
                                     }
                                 }
                             });
+                        if changed {
+                            cb.response.surrender_focus();
+                        }
                     });
                     if changed {
                         state.reset_on_style_change();
@@ -1065,7 +1144,7 @@ fn show_kanji_style_row(
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.checkbox(
+                let interp_resp = ui.checkbox(
                     &mut state.interpolate_kanji,
                     tr(
                         catalog,
@@ -1073,6 +1152,9 @@ fn show_kanji_style_row(
                         "Attempt to interpolate kanji/kana",
                     ),
                 );
+                if interp_resp.changed() {
+                    interp_resp.surrender_focus();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let total = state.pair_count();
                     let label = if total == 0 {
@@ -1157,17 +1239,17 @@ fn show_kanji_pairing_workspace(
                 .strong(),
             );
             ui.horizontal_wrapped(|ui| {
-                if state.cached_dst_chars.is_empty() {
+                if state.cached_dst_tokens.is_empty() {
                     ui.label(RichText::new("—").weak());
                 } else {
-                    for (idx, ch) in state.cached_dst_chars.iter().enumerate() {
+                    for (idx, tok) in state.cached_dst_tokens.iter().enumerate() {
                         let is_done = idx < dst_cursor;
                         let is_sel = idx >= dst_cursor && idx < dst_cursor + state.dst_len;
                         let (fill, border, fg) = chip_colors(palette, is_done, is_sel);
-                        let disp = if ch.is_whitespace() {
+                        let disp = if tok.chars().all(char::is_whitespace) {
                             "␣".to_string()
                         } else {
-                            ch.to_string()
+                            tok.clone()
                         };
                         egui::Frame::new()
                             .fill(fill)
@@ -1199,70 +1281,63 @@ fn show_kanji_pairing_workspace(
 fn show_kanji_toolbar(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {
     let can_pair = state.can_start();
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                can_pair,
-                egui::Button::new(tr(catalog, "dlg-kanji-accept", "Accept (Enter)")),
-            )
-            .clicked()
-        {
+        let accept_r = ui.add_enabled(
+            can_pair,
+            egui::Button::new(tr(catalog, "dlg-kanji-accept", "Accept (Enter)")),
+        );
+        if accept_r.clicked() {
+            accept_r.surrender_focus();
             let _ = state.accept_current_link();
         }
-        if ui
-            .add_enabled(
-                can_pair && !state.groups.is_empty(),
-                egui::Button::new(tr(catalog, "dlg-kanji-unlink", "Unlink (Backspace)")),
-            )
-            .clicked()
-        {
+        let unlink_r = ui.add_enabled(
+            can_pair && !state.groups.is_empty(),
+            egui::Button::new(tr(catalog, "dlg-kanji-unlink", "Unlink (Backspace)")),
+        );
+        if unlink_r.clicked() {
+            unlink_r.surrender_focus();
             let _ = state.unlink_last_group();
         }
-        if ui
-            .add_enabled(
-                can_pair,
-                egui::Button::new(tr(catalog, "dlg-kanji-auto-line", "Auto-Match Line")),
-            )
-            .clicked()
-        {
+        let auto_r = ui.add_enabled(
+            can_pair,
+            egui::Button::new(tr(catalog, "dlg-kanji-auto-line", "Auto-Match Line")),
+        );
+        if auto_r.clicked() {
+            auto_r.surrender_focus();
             let _ = state.auto_match_current_line();
         }
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                state.can_go_prev(),
-                egui::Button::new(tr(catalog, "dlg-kanji-prev", "Prev Line")),
-            )
-            .clicked()
-        {
+        let prev_r = ui.add_enabled(
+            state.can_go_prev(),
+            egui::Button::new(tr(catalog, "dlg-kanji-prev", "Prev Line")),
+        );
+        if prev_r.clicked() {
+            prev_r.surrender_focus();
             state.prev_pair();
         }
-        if ui
-            .add_enabled(
-                state.can_skip_source(),
-                egui::Button::new(tr(catalog, "dlg-kanji-skip-source", "Skip Source Line")),
-            )
-            .clicked()
-        {
+        let skip_s_r = ui.add_enabled(
+            state.can_skip_source(),
+            egui::Button::new(tr(catalog, "dlg-kanji-skip-source", "Skip Source Line")),
+        );
+        if skip_s_r.clicked() {
+            skip_s_r.surrender_focus();
             let _ = state.skip_source_line();
         }
-        if ui
-            .add_enabled(
-                state.can_skip_dest(),
-                egui::Button::new(tr(catalog, "dlg-kanji-skip-dest", "Skip Dest Line")),
-            )
-            .clicked()
-        {
+        let skip_d_r = ui.add_enabled(
+            state.can_skip_dest(),
+            egui::Button::new(tr(catalog, "dlg-kanji-skip-dest", "Skip Dest Line")),
+        );
+        if skip_d_r.clicked() {
+            skip_d_r.surrender_focus();
             let _ = state.skip_dest_line();
         }
-        if ui
-            .add_enabled(
-                state.can_go_next(),
-                egui::Button::new(tr(catalog, "dlg-kanji-next", "Accept & Next")),
-            )
-            .clicked()
-        {
+        let next_r = ui.add_enabled(
+            state.can_go_next(),
+            egui::Button::new(tr(catalog, "dlg-kanji-next", "Accept & Next")),
+        );
+        if next_r.clicked() {
+            next_r.surrender_focus();
             let _ = state.commit_current_pair_and_advance();
         }
     });
@@ -1727,5 +1802,66 @@ mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run();
         assert_eq!(st_cell.borrow().staged_updates.len(), before_staged);
+    }
+
+    #[test]
+    fn kanji_timer_keeps_shortcuts_after_button_click_and_preserves_breaks_and_midline_tags() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // 1. Escapes (\N) stay atomic and mid-line override tags stay attached without dropping.
+        let mut st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        st.load_lines(vec![
+            line(0, "Romaji", r"{\k10}a{\k15}b{\k20}c"),
+            line(1, "Kanji", r"{\an8}x\N{\i1}y"),
+        ]);
+        assert_eq!(st.cached_dst_tokens, vec!["x", r"\N", "y"]);
+        assert!(st.auto_match_current_line());
+        let edits = st.take_staged_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, r"{\an8}{\k10}x{\k15}\N{\k20}{\i1}y");
+
+        // 2. Clicking toolbar buttons (e.g. Skip Source Line) keeps Arrow/Enter shortcuts active.
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut ui_st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        ui_st.load_lines(vec![
+            line(0, "Romaji", r"{\k10}skip"),
+            line(1, "Romaji", r"{\k20}a{\k30}b"),
+            line(2, "Kanji", "あい"),
+        ]);
+        let st_cell = Rc::new(RefCell::new(ui_st));
+        let st_ui = Rc::clone(&st_cell);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(660.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    ui.ctx()
+                        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                    inited = true;
+                }
+                let mut s = st_ui.borrow_mut();
+                let _ = show_kanji_timer_dialog(ui, &mut s, &pal, &cat);
+            });
+        h.run();
+        h.get_by_label("Skip Source Line").click();
+        h.run();
+        h.key_press(egui::Key::ArrowRight);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(st_cell.borrow().groups.len(), 1);
+        assert_eq!(st_cell.borrow().groups[0].src_end, 2);
     }
 }

@@ -53,6 +53,41 @@ impl Default for ResampleExtraState {
     }
 }
 
+impl ResampleExtraState {
+    /// Resets transient source-override / manual-AR edits back to the given script metadata.
+    pub fn reset_from_script(
+        &mut self,
+        script_width: u32,
+        script_height: u32,
+        script_ycbcr_matrix: &str,
+        resample: &mut dialogs_model::ResampleDialog,
+    ) {
+        let sw = script_width.max(1);
+        let sh = script_height.max(1);
+        let ycbcr = if script_ycbcr_matrix.trim().is_empty() {
+            "None"
+        } else {
+            script_ycbcr_matrix
+        };
+        self.script_width = sw;
+        self.script_height = sh;
+        ycbcr.clone_into(&mut self.script_ycbcr_matrix);
+        self.source_x = sw;
+        self.source_y = sh;
+        self.source_override_active = false;
+        ycbcr.clone_into(&mut self.source_ycbcr_matrix);
+        self.manual_ar = false;
+
+        resample.dest_x = sw;
+        resample.dest_y = sh;
+        resample.source_override = None;
+        resample.margin_left = 0;
+        resample.margin_right = 0;
+        resample.margin_top = 0;
+        resample.margin_bottom = 0;
+    }
+}
+
 /// Live UI state for `Subtitle -> Styling Assistant...`.
 #[derive(Debug, Clone)]
 pub struct StylingAssistantState {
@@ -466,6 +501,9 @@ pub(crate) fn show_find_or_replace_dialog(
                     empty_lbl,
                     TOP_COMBO_W,
                 );
+                if resp.changed() {
+                    host.find_status_msg = None;
+                }
                 focus_first_on_open(ui, active_dlg, &resp);
             });
 
@@ -481,40 +519,56 @@ pub(crate) fn show_find_or_replace_dialog(
                                 .unwrap_or("Replace with:"),
                         ),
                     );
-                    let _ = unified_history_combo(
+                    if unified_history_combo(
                         ui,
                         "replace_with_hist",
                         &mut d.replacement,
                         &d.replace_history,
                         empty_lbl,
                         TOP_COMBO_W,
-                    );
+                    )
+                    .changed()
+                    {
+                        host.find_status_msg = None;
+                    }
                 });
             }
 
             ui.add_space(4.0);
-            ui.checkbox(
-                &mut d.case_sensitive,
-                catalog.get("dlg-find-match-case").unwrap_or("Match case"),
-            );
-            ui.checkbox(
-                &mut d.use_regex,
-                catalog
-                    .get("dlg-find-regex")
-                    .unwrap_or("Use regular expressions"),
-            );
-            ui.checkbox(
-                &mut host.find_skip_comments,
-                catalog
-                    .get("dlg-find-skip-comments")
-                    .unwrap_or("Skip Comments"),
-            );
-            ui.checkbox(
-                &mut d.skip_tags,
-                catalog
-                    .get("dlg-find-skip-tags")
-                    .unwrap_or("Skip Override Tags"),
-            );
+            let mut flags_changed = false;
+            flags_changed |= ui
+                .checkbox(
+                    &mut d.case_sensitive,
+                    catalog.get("dlg-find-match-case").unwrap_or("Match case"),
+                )
+                .changed();
+            flags_changed |= ui
+                .checkbox(
+                    &mut d.use_regex,
+                    catalog
+                        .get("dlg-find-regex")
+                        .unwrap_or("Use regular expressions"),
+                )
+                .changed();
+            flags_changed |= ui
+                .checkbox(
+                    &mut host.find_skip_comments,
+                    catalog
+                        .get("dlg-find-skip-comments")
+                        .unwrap_or("Skip Comments"),
+                )
+                .changed();
+            flags_changed |= ui
+                .checkbox(
+                    &mut d.skip_tags,
+                    catalog
+                        .get("dlg-find-skip-tags")
+                        .unwrap_or("Skip Override Tags"),
+                )
+                .changed();
+            if flags_changed {
+                host.find_status_msg = None;
+            }
         });
 
         ui.add_space(TOP_COL_GAP);
@@ -574,26 +628,38 @@ pub(crate) fn show_find_or_replace_dialog(
                     ui.set_max_width((BOT_LEFT_W - 16.0).max(100.0));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.radio_value(
-                            &mut d.field,
-                            DialogFieldKind::Text,
-                            catalog.get("dlg-field-text").unwrap_or("Text"),
-                        );
-                        ui.radio_value(
-                            &mut d.field,
-                            DialogFieldKind::Style,
-                            catalog.get("dlg-field-style").unwrap_or("Style"),
-                        );
-                        ui.radio_value(
-                            &mut d.field,
-                            DialogFieldKind::Actor,
-                            catalog.get("dlg-field-actor").unwrap_or("Actor"),
-                        );
-                        ui.radio_value(
-                            &mut d.field,
-                            DialogFieldKind::Effect,
-                            catalog.get("dlg-field-effect").unwrap_or("Effect"),
-                        );
+                        let mut scope_changed = false;
+                        scope_changed |= ui
+                            .radio_value(
+                                &mut d.field,
+                                DialogFieldKind::Text,
+                                catalog.get("dlg-field-text").unwrap_or("Text"),
+                            )
+                            .changed();
+                        scope_changed |= ui
+                            .radio_value(
+                                &mut d.field,
+                                DialogFieldKind::Style,
+                                catalog.get("dlg-field-style").unwrap_or("Style"),
+                            )
+                            .changed();
+                        scope_changed |= ui
+                            .radio_value(
+                                &mut d.field,
+                                DialogFieldKind::Actor,
+                                catalog.get("dlg-field-actor").unwrap_or("Actor"),
+                            )
+                            .changed();
+                        scope_changed |= ui
+                            .radio_value(
+                                &mut d.field,
+                                DialogFieldKind::Effect,
+                                catalog.get("dlg-field-effect").unwrap_or("Effect"),
+                            )
+                            .changed();
+                        if scope_changed {
+                            host.find_status_msg = None;
+                        }
                     });
                 },
             );
@@ -609,32 +675,47 @@ pub(crate) fn show_find_or_replace_dialog(
                     ui.set_max_width((BOT_RIGHT_W - 16.0).max(100.0));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.radio_value(
-                            &mut d.selected_only,
-                            false,
-                            catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
-                        );
-                        ui.radio_value(
-                            &mut d.selected_only,
-                            true,
-                            catalog
-                                .get("dlg-find-selected-rows")
-                                .unwrap_or("Selected rows"),
-                        );
+                        let mut limit_changed = false;
+                        limit_changed |= ui
+                            .radio_value(
+                                &mut d.selected_only,
+                                false,
+                                catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
+                            )
+                            .changed();
+                        limit_changed |= ui
+                            .radio_value(
+                                &mut d.selected_only,
+                                true,
+                                catalog
+                                    .get("dlg-find-selected-rows")
+                                    .unwrap_or("Selected rows"),
+                            )
+                            .changed();
+                        if limit_changed {
+                            host.find_status_msg = None;
+                        }
                     });
                 },
             );
         });
     });
 
-    if let Some(ref msg) = host.find_status_msg {
-        ui.add_space(3.0);
-        ui.add(egui::Label::new(RichText::new(msg).color(rgba(palette.text_secondary))).wrap());
-    } else if !d.query.is_empty()
+    if !d.query.is_empty()
         && let Err(err) = d.validate()
     {
+        let err_text = match err {
+            dialogs_model::ValidationError::InvalidRegex => catalog
+                .get("dlg-find-invalid-regex")
+                .unwrap_or("Invalid regular expression.")
+                .to_owned(),
+            other => other.to_string(),
+        };
         ui.add_space(3.0);
-        ui.add(egui::Label::new(RichText::new(err.to_string()).color(rgba(palette.error))).wrap());
+        ui.add(egui::Label::new(RichText::new(err_text).color(rgba(palette.error))).wrap());
+    } else if let Some(ref msg) = host.find_status_msg {
+        ui.add_space(3.0);
+        ui.add(egui::Label::new(RichText::new(msg).color(rgba(palette.text_secondary))).wrap());
     }
 
     out
@@ -1065,6 +1146,7 @@ pub(crate) fn show_styling_assistant_dialog(
                             && let Some(st) = sa.available_styles.get(idx)
                         {
                             sa.set_style_buf.clone_from(st);
+                            sa.request_focus = true;
                         }
                     });
             });
@@ -1128,12 +1210,18 @@ pub(crate) fn show_styling_assistant_dialog(
             });
 
             ui.add_space(4.0);
-            ui.checkbox(
-                &mut sa.seek_to_line,
-                catalog
-                    .get("dlg-sa-seek-video")
-                    .unwrap_or("Seek video to line start time"),
-            );
+            if ui
+                .checkbox(
+                    &mut sa.seek_to_line,
+                    catalog
+                        .get("dlg-sa-seek-video")
+                        .unwrap_or("Seek video to line start time"),
+                )
+                .changed()
+            {
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(ui.make_persistent_id("sa_set_style_input")));
+            }
 
             ui.add_space(4.0);
             ui.group(|ui| {
@@ -1152,6 +1240,9 @@ pub(crate) fn show_styling_assistant_dialog(
                         )
                         .clicked()
                     {
+                        ui.ctx().memory_mut(|m| {
+                            m.request_focus(ui.make_persistent_id("sa_set_style_input"));
+                        });
                         out = Some(DialogAction::StylingPlayAudio);
                     }
                     if ui
@@ -1162,6 +1253,9 @@ pub(crate) fn show_styling_assistant_dialog(
                         )
                         .clicked()
                     {
+                        ui.ctx().memory_mut(|m| {
+                            m.request_focus(ui.make_persistent_id("sa_set_style_input"));
+                        });
                         out = Some(DialogAction::StylingPlayVideo);
                     }
                 });
@@ -1490,12 +1584,17 @@ pub(crate) fn show_translation_assistant_dialog(
             );
             ui.small(catalog.get("dlg-ta-key-f8").unwrap_or("F8: Preview"));
             ui.add_space(4.0);
-            ui.checkbox(
-                &mut ta.enable_preview,
-                catalog
-                    .get("dlg-ta-enable-preview")
-                    .unwrap_or("Enable preview"),
-            );
+            if ui
+                .checkbox(
+                    &mut ta.enable_preview,
+                    catalog
+                        .get("dlg-ta-enable-preview")
+                        .unwrap_or("Enable preview"),
+                )
+                .changed()
+            {
+                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
+            }
         });
 
         cols[1].group(|ui| {
@@ -1513,6 +1612,7 @@ pub(crate) fn show_translation_assistant_dialog(
                 )
                 .clicked()
             {
+                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
                 out = Some(DialogAction::TranslationPlayAudio);
             }
             ui.add_space(4.0);
@@ -1524,6 +1624,7 @@ pub(crate) fn show_translation_assistant_dialog(
                 )
                 .clicked()
             {
+                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
                 out = Some(DialogAction::TranslationPlayVideo);
             }
         });

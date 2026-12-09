@@ -140,6 +140,23 @@ fn init_control_cache(idx: usize, ctrl: &LuaDialogControl, inputs: &mut LuaDialo
     }
 
     match ctrl.class {
+        LuaControlClass::Dropdown => {
+            let empty_unset = matches!(
+                ctrl.value,
+                LuaDialogValue::Text(ref s) if s.is_empty()
+            ) || matches!(ctrl.value, LuaDialogValue::None);
+            if empty_unset
+                && let Some(first) = ctrl.items.first()
+                && !ctrl.items.iter().any(String::is_empty)
+            {
+                let fallback = LuaDialogValue::Text(first.clone());
+                if let Some(name) = &ctrl.name {
+                    inputs.values.insert(name.clone(), fallback);
+                } else {
+                    inputs.anon_values.insert(idx, fallback);
+                }
+            }
+        }
         LuaControlClass::Color | LuaControlClass::ColorAlpha => {
             let raw = match &ctrl.value {
                 LuaDialogValue::Text(s) => s.as_str(),
@@ -482,7 +499,6 @@ pub fn show_lua_dialog(
     let max_cols = f32::from(u16::try_from(state.max_cols.clamp(1, 24)).unwrap_or(1));
     let unit_w = ((avail_w - item_gap * (max_cols - 1.0)) / max_cols).max(28.0);
 
-    let rows = &state.rows;
     let controls = &state.spec.controls;
     let inputs = &mut state.inputs;
 
@@ -491,34 +507,33 @@ pub fn show_lua_dialog(
         .max_height(380.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            for (row_idx, ctrl_indices) in rows.iter().enumerate() {
-                if ctrl_indices.len() == 1 {
-                    let idx = ctrl_indices[0];
-                    if let Some(ctrl) = controls.get(idx)
-                        && ctrl.x == 0
-                    {
-                        render_lua_control_cell(ui, row_idx, idx, ctrl, avail_w, inputs, catalog);
-                        continue;
-                    }
-                }
-                ui.horizontal(|ui| {
-                    let mut cursor_x = 0i32;
-                    for &idx in ctrl_indices {
-                        let Some(ctrl) = controls.get(idx) else {
-                            continue;
-                        };
-                        if ctrl.x > cursor_x {
-                            let gap_cols = f32::from(
-                                u16::try_from((ctrl.x - cursor_x).clamp(0, 24)).unwrap_or(0),
+            let needs_2d_grid = controls.iter().any(|c| c.height > 1);
+            if !needs_2d_grid {
+                for (row_idx, ctrl_indices) in state.rows.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mut cursor_x = 0i32;
+                        for &idx in ctrl_indices {
+                            let Some(ctrl) = controls.get(idx) else {
+                                continue;
+                            };
+                            if ctrl.x > cursor_x {
+                                let gap_cols = f32::from(
+                                    u16::try_from((ctrl.x - cursor_x).clamp(0, 24)).unwrap_or(0),
+                                );
+                                ui.add_space(gap_cols * (unit_w + item_gap));
+                            }
+                            let span =
+                                f32::from(u16::try_from(ctrl.width.clamp(1, 24)).unwrap_or(1));
+                            let cell_w = span * unit_w + (span - 1.0) * item_gap;
+                            render_lua_control_cell(
+                                ui, row_idx, idx, ctrl, cell_w, inputs, catalog,
                             );
-                            ui.add_space(gap_cols * (unit_w + item_gap));
+                            cursor_x = ctrl.x.saturating_add(ctrl.width.max(1));
                         }
-                        let span = f32::from(u16::try_from(ctrl.width.clamp(1, 24)).unwrap_or(1));
-                        let cell_w = span * unit_w + (span - 1.0) * item_gap;
-                        render_lua_control_cell(ui, row_idx, idx, ctrl, cell_w, inputs, catalog);
-                        cursor_x = ctrl.x.saturating_add(ctrl.width.max(1));
-                    }
-                });
+                    });
+                }
+            } else {
+                render_lua_2d_grid(ui, controls, avail_w, unit_w, item_gap, inputs, catalog);
             }
         });
 
@@ -695,9 +710,19 @@ fn render_lua_control_widget(
         }
         LuaControlClass::Dropdown => {
             let val = value_mut(ctrl, ctrl_idx, inputs);
+            let fallback_first = if !ctrl.items.iter().any(String::is_empty) {
+                ctrl.items.first().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
             let current = match val {
-                LuaDialogValue::Text(s) => s.clone(),
-                _ => ctrl.items.first().cloned().unwrap_or_default(),
+                LuaDialogValue::Text(s) if !s.is_empty() || fallback_first.is_empty() => s.clone(),
+                _ => {
+                    if !fallback_first.is_empty() {
+                        *val = LuaDialogValue::Text(fallback_first.clone());
+                    }
+                    fallback_first
+                }
             };
             ComboBox::from_id_salt(("auto_lua_combo", row_idx, ctrl_idx))
                 .selected_text(current)
@@ -814,7 +839,14 @@ fn render_color_widget(
         }
         LuaControlClass::ColorAlpha => {
             ui.horizontal(|ui| {
-                let mut col32 = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                // ASS coloralpha stores transparency (0 = opaque, 255 = transparent),
+                // whereas egui Color32 uses sRGBA opacity (255 = opaque, 0 = transparent).
+                let mut col32 = Color32::from_rgba_unmultiplied(
+                    rgba[0],
+                    rgba[1],
+                    rgba[2],
+                    ass_alpha_to_srgba(rgba[3]),
+                );
                 let sw = egui::color_picker::color_edit_button_srgba(
                     ui,
                     &mut col32,
@@ -822,7 +854,7 @@ fn render_color_widget(
                 );
                 if sw.changed() {
                     let arr = col32.to_srgba_unmultiplied();
-                    *rgba = arr;
+                    *rgba = [arr[0], arr[1], arr[2], srgba_to_ass_alpha(arr[3])];
                     let formatted = format_lua_color(*rgba, LuaControlClass::ColorAlpha);
                     hex.clone_from(&formatted);
                     *val = LuaDialogValue::Text(formatted);
@@ -858,6 +890,104 @@ fn render_color_widget(
             .inner
         }
         _ => ui.label(""),
+    }
+}
+
+#[inline]
+const fn ass_alpha_to_srgba(ass_alpha: u8) -> u8 {
+    255 - ass_alpha
+}
+
+#[inline]
+const fn srgba_to_ass_alpha(srgba_alpha: u8) -> u8 {
+    255 - srgba_alpha
+}
+
+fn control_min_height(ctrl: &LuaDialogControl, row_unit_h: f32) -> f32 {
+    match ctrl.class {
+        LuaControlClass::Textbox => {
+            #[allow(clippy::cast_precision_loss)]
+            let rows = usize::try_from(ctrl.height.clamp(3, 12)).unwrap_or(4) as f32;
+            (rows * 17.0 + 10.0).max(row_unit_h)
+        }
+        _ => row_unit_h,
+    }
+}
+
+fn render_lua_2d_grid(
+    ui: &mut Ui,
+    controls: &[LuaDialogControl],
+    avail_w: f32,
+    unit_w: f32,
+    item_gap: f32,
+    inputs: &mut LuaDialogInputs,
+    catalog: &Catalog,
+) {
+    if controls.is_empty() {
+        return;
+    }
+    let min_y = controls.iter().map(|c| c.y).min().unwrap_or(0);
+    let max_y_end = controls
+        .iter()
+        .map(|c| c.y.saturating_add(c.height.max(1)))
+        .max()
+        .unwrap_or(min_y + 1);
+    let n_rows = usize::try_from((max_y_end - min_y).clamp(1, 256)).unwrap_or(1);
+    let row_unit_h = ui.spacing().interact_size.y.max(22.0);
+    let gap_y = ui.spacing().item_spacing.y;
+
+    let mut row_heights = vec![row_unit_h; n_rows];
+    for ctrl in controls {
+        let r0 = usize::try_from((ctrl.y - min_y).max(0)).unwrap_or(0);
+        let span_h = usize::try_from(ctrl.height.max(1)).unwrap_or(1);
+        let r1 = (r0 + span_h).min(n_rows);
+        if r0 >= r1 {
+            continue;
+        }
+        let needed = control_min_height(ctrl, row_unit_h);
+        let current_sum: f32 =
+            row_heights[r0..r1].iter().sum::<f32>() + (r1 - r0 - 1) as f32 * gap_y;
+        if needed > current_sum {
+            row_heights[r1 - 1] += needed - current_sum;
+        }
+    }
+
+    let mut y_starts = Vec::with_capacity(n_rows);
+    let mut y_acc = 0.0_f32;
+    for (idx, &h) in row_heights.iter().enumerate() {
+        y_starts.push(y_acc);
+        y_acc += h;
+        if idx + 1 < n_rows {
+            y_acc += gap_y;
+        }
+    }
+
+    let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, y_acc), egui::Sense::hover());
+    for (idx, ctrl) in controls.iter().enumerate() {
+        let cx = ctrl.x.clamp(0, 23);
+        let span_x = ctrl.width.clamp(1, 24 - cx);
+        let fx = f32::from(u16::try_from(cx).unwrap_or(0));
+        let fspan = f32::from(u16::try_from(span_x).unwrap_or(1));
+        let cell_x = grid_rect.left() + fx * (unit_w + item_gap);
+        let cell_w = fspan * unit_w + (fspan - 1.0) * item_gap;
+
+        let r0 = usize::try_from((ctrl.y - min_y).max(0))
+            .unwrap_or(0)
+            .min(n_rows - 1);
+        let span_h = usize::try_from(ctrl.height.max(1)).unwrap_or(1);
+        let r1 = (r0 + span_h).min(n_rows).max(r0 + 1);
+        let top = grid_rect.top() + y_starts[r0];
+        let bottom = grid_rect.top() + y_starts[r1 - 1] + row_heights[r1 - 1];
+        let cell_rect =
+            egui::Rect::from_min_max(egui::pos2(cell_x, top), egui::pos2(cell_x + cell_w, bottom));
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(cell_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::TOP)),
+            |ui| {
+                render_lua_control_cell(ui, r0, idx, ctrl, cell_w, inputs, catalog);
+            },
+        );
     }
 }
 
@@ -1161,6 +1291,99 @@ mod tests {
             Some(&DialogAction::AutomationLuaSubmit(Some(
                 "&Apply".to_owned()
             )))
+        );
+    }
+
+    #[test]
+    fn lua_dialog_dropdown_defaults_first_item_coloralpha_inverts_ass_alpha_and_2d_grid_avoids_overlap()
+     {
+        // 1. Dropdown without explicit value defaults to first item instead of "".
+        let mut dd = make_ctrl(
+            LuaControlClass::Dropdown,
+            Some("mode"),
+            [0, 0, 1, 1],
+            "",
+            LuaDialogValue::Text(String::new()),
+        );
+        dd.items = vec!["FirstOption".to_owned(), "SecondOption".to_owned()];
+
+        let mut beside_tb = make_ctrl(
+            LuaControlClass::Checkbox,
+            Some("side_chk"),
+            [2, 1, 1, 1],
+            "Side Row 1",
+            LuaDialogValue::Bool(false),
+        );
+        beside_tb.height = 1;
+        let tb = make_ctrl(
+            LuaControlClass::Textbox,
+            Some("notes"),
+            [0, 0, 2, 3],
+            "",
+            LuaDialogValue::Text("Body".to_owned()),
+        );
+        let single_narrow = make_ctrl(
+            LuaControlClass::Edit,
+            Some("narrow"),
+            [0, 3, 1, 1],
+            "",
+            LuaDialogValue::Text("x".to_owned()),
+        );
+        let mut color_alpha = make_ctrl(
+            LuaControlClass::ColorAlpha,
+            Some("ca"),
+            [0, 4, 2, 1],
+            "",
+            LuaDialogValue::Text("#11223300".to_owned()),
+        );
+        color_alpha.name = Some("ca".to_owned());
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::AutomationLuaDialog);
+        host.lua_dialog.open(LuaDialogSpec {
+            title: "Grid Test".to_owned(),
+            controls: vec![dd, tb, beside_tb, single_narrow, color_alpha],
+            buttons: Vec::new(),
+            custom_buttons_provided: false,
+        });
+        // Dropdown value defaulted to first item cleanly.
+        assert_eq!(
+            host.lua_dialog.inputs.values.get("mode"),
+            Some(&LuaDialogValue::Text("FirstOption".to_owned()))
+        );
+        // ASS alpha #00 (opaque) converts to sRGBA 255 and round-trips back to 0.
+        assert_eq!(ass_alpha_to_srgba(0x00), 0xFF);
+        assert_eq!(srgba_to_ass_alpha(0xFF), 0x00);
+        assert_eq!(ass_alpha_to_srgba(0xFF), 0x00);
+
+        let state = Rc::new(RefCell::new((host, AppSettings::default())));
+        let state_ui = Rc::clone(&state);
+        let font_defs = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(500.0, 460.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(font_defs.clone());
+                    fonts_set = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings) = *g;
+                let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+            });
+        h.run_steps(2);
+        let side_rect = h.get_by_label("Side Row 1").rect();
+        assert!(
+            side_rect.min.x > 250.0,
+            "control at x=2,y=1 beside height=3 textbox must remain in column 2, got {side_rect:?}"
+        );
+        assert!(
+            side_rect.min.y < 100.0,
+            "control at y=1 beside height=3 textbox must stay at row 1 height, not pushed below textbox: {side_rect:?}"
         );
     }
 }

@@ -17,6 +17,11 @@ pub trait FontAvailability {
     /// Returns `true` if `family` is installed on the system.
     fn has_font(&self, family: &str) -> bool;
 
+    /// Returns `true` if a font matching `family`, `weight`, and `italic` style is installed.
+    fn has_font_styled(&self, family: &str, _weight: u16, _italic: bool) -> bool {
+        self.has_font(family)
+    }
+
     /// Returns any characters from `glyphs` not covered by `spec` (default empty for
     /// family-only providers).
     fn missing_glyphs(&self, _spec: &FontSpec, _glyphs: &BTreeSet<char>) -> Vec<char> {
@@ -29,11 +34,12 @@ pub trait FontAvailability {
     }
 }
 
-struct FamilyOnlyAdapter<'a>(&'a dyn FontAvailability);
+struct StyledProviderAdapter<'a>(&'a dyn FontAvailability);
 
-impl CoreFontProvider for FamilyOnlyAdapter<'_> {
+impl CoreFontProvider for StyledProviderAdapter<'_> {
     fn has_font(&self, spec: &FontSpec) -> bool {
-        self.0.has_font(&spec.family)
+        self.0
+            .has_font_styled(&spec.family, spec.weight, spec.italic)
     }
 
     fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
@@ -103,6 +109,9 @@ pub struct FontsCheckState {
     pub last_output_dir: Option<String>,
     /// Locale used to format cached `log_lines` from `report` (`None` if populated manually).
     pub report_locale: Option<Locale>,
+    /// When `true`, clicking `Start!` delegates scanning solely to the host's background worker
+    /// instead of ALSO blocking the UI thread with a duplicate synchronous `check_fonts` pass.
+    pub defer_start_check_to_host: bool,
 }
 
 impl FontsCheckState {
@@ -155,8 +164,14 @@ impl FontsCheckState {
         provider: &dyn FontAvailability,
         catalog: &Catalog,
     ) {
-        let adapter = FamilyOnlyAdapter(provider);
-        let report = check_fonts(script, &adapter);
+        let attached = fonts::collect_attached_fonts(script);
+        let adapter = StyledProviderAdapter(provider);
+        let mut report = check_fonts(script, &adapter);
+        if !attached.is_empty() {
+            report
+                .missing_fonts
+                .retain(|usage| !fonts::is_font_attached(&usage.spec, &attached));
+        }
         self.rebuild_log_from_report_localized(&report, catalog);
         self.report_locale = Some(catalog.locale());
         self.report = Some(report);
@@ -174,8 +189,9 @@ impl FontsCheckState {
                 .get("dlg-fonts-warning-prefix")
                 .unwrap_or("Warning: ");
             for warn in &report.warnings {
+                let detail = format_localized_warning(warn, catalog);
                 self.log_lines.push(FontsLogLine {
-                    text: format!("{prefix}{warn}"),
+                    text: format!("{prefix}{detail}"),
                     is_error: true,
                 });
             }
@@ -733,6 +749,7 @@ pub fn show_fonts_check(
     }
     if state.report.is_none() {
         if state.mode == FontsCollectorMode::CheckOnly
+            && !state.defer_start_check_to_host
             && let Some(prov) = provider
         {
             state.run_check_localized(script, prov, catalog);
@@ -1054,7 +1071,9 @@ pub fn show_fonts_check(
                 ],
             );
         if start_clicked {
-            if let Some(prov) = provider {
+            if !state.defer_start_check_to_host
+                && let Some(prov) = provider
+            {
                 state.run_check_localized(script, prov, catalog);
             }
             action = FontsCheckAction::Start;
@@ -1080,6 +1099,34 @@ pub fn show_fonts_check(
     }
 
     action
+}
+
+fn format_localized_warning(warn: &fonts::FontCheckWarning, catalog: &Catalog) -> String {
+    match warn {
+        fonts::FontCheckWarning::NoEventsSection => catalog
+            .get("dlg-fonts-warn-no-events")
+            .unwrap_or("the script has no [Events] section; no fonts were checked")
+            .to_owned(),
+        fonts::FontCheckWarning::NoRenderedText => catalog
+            .get("dlg-fonts-warn-no-text")
+            .unwrap_or("no dialogue line contains visible text; no fonts were checked")
+            .to_owned(),
+        fonts::FontCheckWarning::UnknownStyle { line, style } => {
+            let line_s = (line + 1).to_string();
+            let mut out = String::new();
+            if catalog.format_into(
+                "dlg-fonts-warn-unknown-style",
+                &[("line", line_s.as_str()), ("style", style.as_str())],
+                &mut out,
+            ) {
+                out
+            } else {
+                format!(
+                    "line {line_s} uses undefined style `{style}`; the default style's font was assumed"
+                )
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1276,6 +1323,71 @@ mod tests {
         assert!(
             win_width > 400.0 && win_width <= 720.0,
             "Fonts Collector stretched modal to {win_width} px with 300+ char log line"
+        );
+    }
+
+    #[test]
+    fn fonts_check_honors_weight_italic_embedded_fonts_and_localized_warnings() {
+        struct StyledOnlyRegular;
+        impl FontAvailability for StyledOnlyRegular {
+            fn has_font(&self, family: &str) -> bool {
+                family.eq_ignore_ascii_case("CustomSans")
+            }
+
+            fn has_font_styled(&self, family: &str, weight: u16, italic: bool) -> bool {
+                family.eq_ignore_ascii_case("CustomSans") && weight < 700 && !italic
+            }
+        }
+
+        // 1. Bold style variant must fail when only Regular (weight 400) is installed.
+        let bold_script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,CustomSans,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Bold line\n",
+        )
+        .value;
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let mut fc_state = FontsCheckState::default();
+        fc_state.run_check_localized(&bold_script, &StyledOnlyRegular, &cat_en);
+        let rep = fc_state.report.as_ref().expect("report");
+        assert_eq!(rep.missing_fonts.len(), 1);
+        assert!(fc_state.log_lines.iter().any(|l| l.text.contains("Bold")));
+
+        // 2. Embedded [Fonts] attachment prevents missing_fonts false positive.
+        let attached_script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,EmbeddedOnly,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\n\n\
+             [Fonts]\nfontname: EmbeddedOnly.ttf\n!!##\n",
+        )
+        .value;
+        fc_state.run_check_localized(&attached_script, &StyledOnlyRegular, &cat_en);
+        assert!(
+            fc_state
+                .report
+                .as_ref()
+                .expect("report")
+                .missing_fonts
+                .is_empty(),
+            "attached [Fonts] font must not be reported as missing"
+        );
+
+        // 3. Localized FontCheckWarning formatting works cleanly without panic.
+        let empty_script = ScriptFile::new_default();
+        fc_state.run_check_localized(&empty_script, &StyledOnlyRegular, &cat_vi);
+        assert!(!fc_state.log_lines.is_empty());
+        assert!(
+            format_localized_warning(
+                &fonts::FontCheckWarning::UnknownStyle {
+                    line: 2,
+                    style: "Ghost".to_owned(),
+                },
+                &cat_en
+            )
+            .contains("Ghost")
         );
     }
 }

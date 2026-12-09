@@ -19,6 +19,9 @@ syntax-highlight = { path = "../syntax-highlight" }
 theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
 
+[target.'cfg(windows)'.dependencies]
+win-colour-picker = { path = "../win-colour-picker" }
+
 [dev-dependencies]
 criterion.workspace = true
 egui_kittest = "0.37.0"

@@ -162,6 +162,7 @@ pub struct Palette {
     pub grid_zebra_bg: Rgba8,
     pub grid_comment_bg: Rgba8,
     pub grid_selected_bg: Rgba8,
+    pub grid_selected_comment_bg: Rgba8,
     pub grid_active_bg: Rgba8,
     pub grid_overlap: Rgba8,
     pub grid_cps_ok: Rgba8,
@@ -205,7 +206,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    const fn token_colors(&self) -> [Rgba8; 48] {
+    const fn token_colors(&self) -> [Rgba8; 49] {
         [
             self.window_bg,
             self.panel_bg,
@@ -226,6 +227,7 @@ impl Palette {
             self.grid_zebra_bg,
             self.grid_comment_bg,
             self.grid_selected_bg,
+            self.grid_selected_comment_bg,
             self.grid_active_bg,
             self.grid_overlap,
             self.grid_cps_ok,
@@ -282,6 +284,7 @@ impl Palette {
             ("grid_zebra_bg", self.grid_zebra_bg),
             ("grid_comment_bg", self.grid_comment_bg),
             ("grid_selected_bg", self.grid_selected_bg),
+            ("grid_selected_comment_bg", self.grid_selected_comment_bg),
             ("grid_active_bg", self.grid_active_bg),
             ("grid_overlap", self.grid_overlap),
             ("grid_cps_ok", self.grid_cps_ok),
@@ -370,6 +373,7 @@ const fn base_light() -> Palette {
         grid_zebra_bg: Rgba8::rgb(237, 236, 232),
         grid_comment_bg: Rgba8::rgb(224, 228, 240),
         grid_selected_bg: Rgba8::rgb(204, 232, 218),
+        grid_selected_comment_bg: Rgba8::rgb(198, 214, 242),
         grid_active_bg: Rgba8::rgb(222, 236, 246),
 
         // Distinct L* steps for deuteranopia/protanopia ΔE >= 20
@@ -441,6 +445,7 @@ const fn base_dark() -> Palette {
         grid_zebra_bg: Rgba8::rgb(37, 39, 44),
         grid_comment_bg: Rgba8::rgb(44, 48, 68),
         grid_selected_bg: Rgba8::rgb(34, 60, 52),
+        grid_selected_comment_bg: Rgba8::rgb(40, 52, 74),
         grid_active_bg: Rgba8::rgb(36, 46, 60),
 
         grid_cps_ok: Rgba8::rgb(108, 214, 168),
@@ -511,6 +516,7 @@ const fn base_aqua_splash() -> Palette {
         grid_zebra_bg: Rgba8::rgb(241, 245, 243),
         grid_comment_bg: Rgba8::rgb(226, 234, 244),
         grid_selected_bg: Rgba8::rgb(206, 236, 238),
+        grid_selected_comment_bg: Rgba8::rgb(200, 218, 244),
         grid_active_bg: Rgba8::rgb(218, 242, 243),
 
         // Tuned via CVD-safe Lab coordinates inside `enforce_rules`.
@@ -579,6 +585,7 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     p.grid_zebra_bg = w(p.grid_zebra_bg);
     p.grid_comment_bg = w(p.grid_comment_bg);
     p.grid_selected_bg = w(p.grid_selected_bg);
+    p.grid_selected_comment_bg = w(p.grid_selected_comment_bg);
     p.grid_active_bg = w(p.grid_active_bg);
     // Note: `grid_overlap` and `grid_cps_*` are synthesized with CVD-safe Lab coordinates in
     // `enforce_rules`, so we skip redundant warming here.
@@ -810,6 +817,19 @@ mod tests {
         );
         let dis_c = contrast(p.text_disabled, p.window_bg);
         assert!(dis_c >= 3.0, "{spec:?}: disabled contrast {dis_c:.2} < 3.0");
+        assert_ne!(
+            p.grid_selected_comment_bg, p.grid_selected_bg,
+            "{spec:?}: grid_selected_comment_bg must differ from grid_selected_bg"
+        );
+        assert_ne!(
+            p.grid_selected_comment_bg, p.grid_comment_bg,
+            "{spec:?}: grid_selected_comment_bg must differ from grid_comment_bg"
+        );
+        let sel_comment_c = contrast(p.text_primary, p.grid_selected_comment_bg);
+        assert!(
+            sel_comment_c >= 7.0,
+            "{spec:?}: grid_selected_comment_bg text contrast {sel_comment_c:.2} < 7.0"
+        );
         if spec.base_theme() == BaseTheme::Dark {
             for (bg_name, bg) in [
                 ("grid_selected_bg", p.grid_selected_bg),

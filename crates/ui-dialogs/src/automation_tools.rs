@@ -757,10 +757,7 @@ fn render_tracker_video_tab(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if st.tracking_active {
-            let tot = st.progress_total.max(1);
-            let frac = (f32::from(u16::try_from(st.progress_done.min(tot)).unwrap_or(1))
-                / f32::from(u16::try_from(tot).unwrap_or(1)))
-            .clamp(0.0, 1.0);
+            let frac = tracker_progress_fraction(st.progress_done, st.progress_total);
             ui.add(
                 ProgressBar::new(frac)
                     .desired_width(240.0)
@@ -1071,13 +1068,7 @@ fn render_tracker_results_bar(
     }
 
     let pose = st.tracked_poses[st.inspected_idx];
-    let conf_text = match pose.confidence {
-        TrackerConfidenceTier::Tracked(sc) => format!("Frame {} · Tracked ({sc:.2})", pose.frame),
-        TrackerConfidenceTier::Estimated(sc) => {
-            format!("Frame {} · Estimated ({sc:.2})", pose.frame)
-        }
-        TrackerConfidenceTier::Occluded => format!("Frame {} · Occluded (held)", pose.frame),
-    };
+    let conf_text = format_tracker_pose_status(pose.frame, pose.confidence, catalog);
     ui.horizontal(|ui| {
         if let Some((tw, th, ref pixels)) = st.verify_thumb_rgba
             && tw > 0
@@ -1425,4 +1416,77 @@ fn render_svg_import_grid(ui: &mut Ui, st: &mut SvgImportUiState, catalog: &Cata
             });
             ui.end_row();
         });
+}
+
+/// Computes normalized `[0.0, 1.0]` tracker progress without `u16` truncation above `65_535` frames.
+#[inline]
+#[must_use]
+pub fn tracker_progress_fraction(done: u32, total: u32) -> f32 {
+    let tot = total.max(1);
+    #[allow(clippy::cast_possible_truncation)]
+    let frac = (f64::from(done.min(tot)) / f64::from(tot)) as f32;
+    frac.clamp(0.0, 1.0)
+}
+
+fn format_tracker_pose_status(
+    frame: u32,
+    confidence: TrackerConfidenceTier,
+    catalog: &Catalog,
+) -> String {
+    let frame_s = frame.to_string();
+    let mut out = String::with_capacity(40);
+    match confidence {
+        TrackerConfidenceTier::Tracked(sc) => {
+            let score_s = format!("{sc:.2}");
+            if !catalog.format_into(
+                "dlg-auto-trk-pose-tracked",
+                &[("frame", frame_s.as_str()), ("score", score_s.as_str())],
+                &mut out,
+            ) {
+                out = format!("Frame {frame_s} \u{00b7} Tracked ({score_s})");
+            }
+        }
+        TrackerConfidenceTier::Estimated(sc) => {
+            let score_s = format!("{sc:.2}");
+            if !catalog.format_into(
+                "dlg-auto-trk-pose-estimated",
+                &[("frame", frame_s.as_str()), ("score", score_s.as_str())],
+                &mut out,
+            ) {
+                out = format!("Frame {frame_s} \u{00b7} Estimated ({score_s})");
+            }
+        }
+        TrackerConfidenceTier::Occluded => {
+            if !catalog.format_into(
+                "dlg-auto-trk-pose-occluded",
+                &[("frame", frame_s.as_str())],
+                &mut out,
+            ) {
+                out = format!("Frame {frame_s} \u{00b7} Occluded (held)");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_tracker_progress_handles_large_frame_counts_and_formats_poses() {
+        let p = tracker_progress_fraction(50_000, 100_000);
+        assert!(
+            (p - 0.5).abs() < 1e-6,
+            "expected 0.5 for >u16::MAX, got {p}"
+        );
+        assert!((tracker_progress_fraction(120_000, 100_000) - 1.0).abs() < 1e-6);
+        assert!((tracker_progress_fraction(0, 0) - 0.0).abs() < 1e-6);
+
+        let en = Catalog::for_locale(i18n_catalog::Locale::En);
+        let tracked = format_tracker_pose_status(42, TrackerConfidenceTier::Tracked(0.95), &en);
+        assert!(tracked.contains("42") && tracked.contains("0.95"));
+        let occluded = format_tracker_pose_status(7, TrackerConfidenceTier::Occluded, &en);
+        assert!(occluded.contains('7'));
+    }
 }

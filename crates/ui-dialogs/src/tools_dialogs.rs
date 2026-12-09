@@ -6,7 +6,7 @@ use crate::{
     ActiveDialog, DialogAction, DialogHostState, focus_first_on_open, labeled_drag_info,
     reserved_status_slot,
 };
-use dialogs_model::{DialogFieldKind, SelectActionKind, SelectMatchKind};
+use dialogs_model::{DialogFieldKind, SelectActionKind, SelectMatchKind, ValidationError};
 use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use i18n_catalog::Catalog;
 use theme::Palette;
@@ -64,6 +64,19 @@ impl Default for TransformFramerateDialogState {
             input_fps_lbl: String::with_capacity(12),
             output_fps_bits: None,
             output_fps_lbl: String::with_capacity(12),
+        }
+    }
+}
+
+impl TransformFramerateDialogState {
+    /// Synchronizes loaded video FPS / VFR capability, clearing hidden VFR flags whenever
+    /// the current source has no VFR timecodes so the FPS numeric inputs never stay locked.
+    pub fn sync_video(&mut self, video_fps: Option<f64>, has_video_vfr: bool) {
+        self.video_fps = video_fps;
+        self.has_video_vfr = has_video_vfr;
+        if !has_video_vfr {
+            self.use_video_vfr_input = false;
+            self.use_video_vfr_output = false;
         }
     }
 }
@@ -277,8 +290,15 @@ pub(crate) fn show_select_lines_dialog(
 
     ui.spacing_mut().item_spacing.y = prev_space_y;
 
-    let valid = d.validate().is_ok();
-    let err_msg = d.validate().err().map(|e| e.to_string());
+    let val_res = d.validate();
+    let valid = val_res.is_ok();
+    let err_msg = val_res.err().map(|e| match e {
+        ValidationError::InvalidRegex => catalog
+            .get("dlg-find-invalid-regex")
+            .unwrap_or("Invalid regular expression.")
+            .to_owned(),
+        other => other.to_string(),
+    });
     reserved_status_slot(ui, 12.0, |ui| {
         if let Some(msg) = err_msg {
             ui.colored_label(rgba(palette.error), msg);
@@ -412,6 +432,10 @@ pub(crate) fn show_transform_framerate_dialog(
 ) -> Option<DialogAction> {
     let mut out = None;
     let tf = &mut host.transform_fps;
+    if !tf.has_video_vfr {
+        tf.use_video_vfr_input = false;
+        tf.use_video_vfr_output = false;
+    }
 
     fps_row(ui, tf, true, catalog);
     ui.add_space(4.0);
@@ -767,5 +791,86 @@ mod tests {
         sync_frame_check_cache(&mut fc, &cat);
         assert_eq!(fc.row_line_bufs, vec!["7"]);
         assert_eq!(fc.row_frame_bufs, vec!["99"]);
+    }
+
+    #[test]
+    fn transform_framerate_clears_hidden_vfr_flags_when_switching_to_cfr_video() {
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cmds = commands::CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(crate::ActiveDialog::TransformFramerate);
+        host.transform_fps.sync_video(Some(23.976), true);
+        host.transform_fps.use_video_vfr_input = true;
+        host.transform_fps.use_video_vfr_output = true;
+
+        // Switching to a CFR video must clear both hidden VFR checkboxes and unlock FPS edits.
+        host.transform_fps.sync_video(Some(25.0), false);
+        assert!(!host.transform_fps.use_video_vfr_input);
+        assert!(!host.transform_fps.use_video_vfr_output);
+
+        // Even if a caller toggled `has_video_vfr = false` directly without `sync_video`,
+        // rendering the dialog clears stale hidden flags immediately.
+        host.transform_fps.use_video_vfr_input = true;
+        host.transform_fps.use_video_vfr_output = true;
+        let state = std::rc::Rc::new(std::cell::RefCell::new((
+            host,
+            settings::AppSettings::default(),
+        )));
+        let state_ui = std::rc::Rc::clone(&state);
+        let mut inited = false;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(crate::ActiveDialog::TransformFramerate.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings) = *g;
+                let _ = crate::show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+            });
+        h.run();
+        assert!(!state.borrow().0.transform_fps.use_video_vfr_input);
+        assert!(!state.borrow().0.transform_fps.use_video_vfr_output);
+    }
+
+    #[test]
+    fn select_lines_disables_ok_and_apply_on_invalid_regex() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cmds = commands::CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(crate::ActiveDialog::SelectLines);
+        host.models.select_lines.mode = SelectMatchKind::Regex;
+        host.models.select_lines.pattern = "[unclosed".to_owned();
+
+        let state = std::rc::Rc::new(std::cell::RefCell::new((
+            host,
+            settings::AppSettings::default(),
+        )));
+        let state_ui = std::rc::Rc::clone(&state);
+        let mut inited = false;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(crate::ActiveDialog::SelectLines.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings) = *g;
+                let _ = crate::show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+            });
+        h.run();
+        assert!(h.query_by_label("Invalid regular expression.").is_some());
+        assert!(h.get_by_label("OK").accesskit_node().is_disabled());
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     }
 }

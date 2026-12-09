@@ -11,7 +11,6 @@ workspace = true
 ass-core = { path = "../ass-core" }
 egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
-rfd = { workspace = true }
 style-editor = { path = "../style-editor" }
 styles-catalog = { path = "../styles-catalog" }
 theme = { path = "../theme" }
