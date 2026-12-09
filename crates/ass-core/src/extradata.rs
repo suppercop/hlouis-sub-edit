@@ -552,7 +552,7 @@ fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_ass, serialize_ass};
+    use crate::{UndoHistory, parse_ass, serialize_ass};
 
     #[test]
     fn roundtrips_aegisub_folddata_with_nested_folds_and_other_extradata() {

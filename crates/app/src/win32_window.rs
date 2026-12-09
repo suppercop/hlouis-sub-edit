@@ -145,7 +145,7 @@ fn try_trigger_fast_play_slot(
 }
 
 /// Logical fallback height (points) of the custom Windows caption strip before first layout sync (`+5%`, `W17-17`).
-pub const CAPTION_HEIGHT_LOGICAL: f32 = ui_shell::CAPTION_BAR_HEIGHT;
+pub const CAPTION_HEIGHT_LOGICAL: f32 = app_core::ui_shell::CAPTION_BAR_HEIGHT;
 /// Logical width (points) of each right-aligned caption button (`—`, `□`/`❐`, `✕`).
 pub const CAPTION_BUTTON_WIDTH_LOGICAL: f32 = 46.0;
 /// Logical height (points) of the top resize border when the window is not maximized.
@@ -1277,13 +1277,6 @@ mod native {
         found
     }
 
-    /// Finds the visible detached video viewport `HWND` on the current UI thread matching
-    /// `"Video"` without heap allocations.
-    #[must_use]
-    pub fn find_detached_video_hwnd(main_hwnd: isize) -> isize {
-        find_detached_video_hwnd_with_title(main_hwnd, "Video")
-    }
-
     /// Finds the visible detached video viewport `HWND` on the current UI thread matching the
     /// localized `expected_title` (or `"Video"` fallback) without heap allocations (`H05-02`).
     #[must_use]
@@ -2282,12 +2275,11 @@ mod native {
 pub use native::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
     capture_window_physical_geometry, drain_win32_global_hotkey_commands,
-    drain_win32_numpad_chords, find_detached_video_hwnd, find_detached_video_hwnd_with_title,
-    find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
-    is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
-    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
-    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
-    window_dpi_scale,
+    drain_win32_numpad_chords, find_detached_video_hwnd_with_title, find_main_hwnd,
+    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
+    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
+    show_crash_recovery_message_box, sync_fast_play_target, sync_global_hotkeys,
+    sync_modal_caption_state, take_display_changed, toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -2321,12 +2313,6 @@ mod stub {
     /// No-op on non-Windows hosts.
     #[must_use]
     pub const fn find_main_hwnd() -> isize {
-        0
-    }
-
-    /// No-op on non-Windows hosts.
-    #[must_use]
-    pub const fn find_detached_video_hwnd(_main_hwnd: isize) -> isize {
         0
     }
 
@@ -2422,12 +2408,11 @@ mod stub {
 pub use stub::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
     capture_window_physical_geometry, drain_win32_global_hotkey_commands,
-    drain_win32_numpad_chords, find_detached_video_hwnd, find_detached_video_hwnd_with_title,
-    find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
-    is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
-    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
-    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
-    window_dpi_scale,
+    drain_win32_numpad_chords, find_detached_video_hwnd_with_title, find_main_hwnd,
+    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
+    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
+    show_crash_recovery_message_box, sync_fast_play_target, sync_global_hotkeys,
+    sync_modal_caption_state, take_display_changed, toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(test)]

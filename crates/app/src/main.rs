@@ -7,7 +7,7 @@
 
 mod win32_window;
 
-use app_core::EditorApp;
+use app_core::{EditorApp, ui_shell};
 use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_control_and_error_flag};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};

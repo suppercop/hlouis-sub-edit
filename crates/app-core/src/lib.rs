@@ -25,6 +25,7 @@ pub mod tools_host;
 pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
+pub use ui_shell;
 
 use ass_core::serializer::write_event_line_into;
 use ass_core::{
