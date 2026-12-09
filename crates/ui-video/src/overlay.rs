@@ -63,10 +63,8 @@ pub(crate) fn rotate_z_screen_basis(
 pub(crate) struct ClipToScreenAffine {
     ox: f32,
     oy: f32,
-    m00: f32,
-    m01: f32,
-    m10: f32,
-    m11: f32,
+    sx: f32,
+    sy: f32,
 }
 
 impl ClipToScreenAffine {
@@ -83,35 +81,26 @@ impl ClipToScreenAffine {
         } else {
             1.0
         };
-        let sx = (inv_clip_scale / rx) as f32 * video_rect.width();
-        let sy = (inv_clip_scale / ry) as f32 * video_rect.height();
-        let (ox, m00) = if state.display.flip_h {
-            (video_rect.right(), -sx)
+        let scale_x = (inv_clip_scale / rx) as f32 * video_rect.width();
+        let scale_y = (inv_clip_scale / ry) as f32 * video_rect.height();
+        let (ox, sx) = if state.display.flip_h {
+            (video_rect.right(), -scale_x)
         } else {
-            (video_rect.left(), sx)
+            (video_rect.left(), scale_x)
         };
-        let (oy, m11) = if state.display.flip_v {
-            (video_rect.bottom(), -sy)
+        let (oy, sy) = if state.display.flip_v {
+            (video_rect.bottom(), -scale_y)
         } else {
-            (video_rect.top(), sy)
+            (video_rect.top(), scale_y)
         };
-        Self {
-            ox,
-            oy,
-            m00,
-            m01: 0.0,
-            m10: 0.0,
-            m11,
-        }
+        Self { ox, oy, sx, sy }
     }
 
     #[inline]
     pub(crate) fn map(self, pos: V2) -> Pos2 {
-        let x = pos.x as f32;
-        let y = pos.y as f32;
         Pos2::new(
-            self.ox + x * self.m00 + y * self.m01,
-            self.oy + x * self.m10 + y * self.m11,
+            self.ox + (pos.x as f32) * self.sx,
+            self.oy + (pos.y as f32) * self.sy,
         )
     }
 }
@@ -2190,6 +2179,7 @@ fn paint_dashed_segment(
 
 /// Paints toggleable script-space typesetting guides (`Crosshair`, `RuleOfThirds`, `SafeTitle`),
 /// respecting active rotation, flip, zoom, and pan. Zero heap allocations.
+#[inline]
 fn paint_script_guides(
     painter: &egui::Painter,
     video_rect: Rect,
@@ -2359,112 +2349,200 @@ fn paint_bspline_run_cold(
 fn paint_vector_clip_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
-    state: &VideoPanelState,
+    state: &mut VideoPanelState,
     palette: &Palette,
     outline_stroke: Stroke,
     handle_col: Color32,
     inv_ppp: f32,
 ) {
-    let verts = &state.vclip_path.vertices;
-    if !verts.is_empty() {
-        let ctrl_col = rgba(palette.warning);
-        let ctrl_border = Stroke::new(1.0 * inv_ppp, outline_stroke.color);
-        let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 170));
+    if !state.vclip_path.vertices.is_empty() {
         let affine = ClipToScreenAffine::from_state(state, video_rect);
+        let selected_vertex = state.vclip_selected_vertex;
+        let verts = &state.vclip_path.vertices;
+        let is_single_polyline = matches!(
+            verts[0].kind,
+            VectorVertexKind::Move | VectorVertexKind::Line
+        ) && verts[1..].iter().all(|v| v.kind == VectorVertexKind::Line);
 
-        let mut handles_mesh = Mesh::default();
-        handles_mesh.vertices.reserve(verts.len() * 4);
-        handles_mesh.indices.reserve(verts.len() * 6);
-
-        let mut contour_pts: Vec<Pos2> = Vec::with_capacity(verts.len() + 1);
-        let mut pending_c1: Option<Pos2> = None;
-        let mut pending_c2: Option<Pos2> = None;
-        let mut last_anchor: Option<Pos2> = None;
-
-        let mut i = 0usize;
-        while let Some(&v) = verts.get(i) {
-            match v.kind {
-                VectorVertexKind::Line => {
-                    let sp = affine.map(v.pos);
-                    push_handle_quad(&mut handles_mesh, sp, 2.5, handle_col);
-                    contour_pts.push(sp);
-                    last_anchor = Some(sp);
-                    pending_c1 = None;
-                    pending_c2 = None;
-                }
-                VectorVertexKind::Move => {
-                    let sp = affine.map(v.pos);
-                    push_handle_quad(&mut handles_mesh, sp, 2.5, handle_col);
-                    if contour_pts.len() >= 2 {
-                        let pts = std::mem::take(&mut contour_pts);
-                        painter.add(Shape::closed_line(pts, outline_stroke));
-                    } else {
-                        contour_pts.clear();
-                    }
-                    contour_pts.push(sp);
-                    last_anchor = Some(sp);
-                    pending_c1 = None;
-                    pending_c2 = None;
-                }
-                VectorVertexKind::BezierCtrl1 => {
-                    let sp = affine.map(v.pos);
-                    painter.circle_filled(sp, 3.5, ctrl_col);
-                    painter.circle_stroke(sp, 3.5, ctrl_border);
-                    if let Some(anchor) = last_anchor {
-                        paint_dashed_segment(painter, anchor, sp, 4.0, 3.0, tangent_stroke);
-                    }
-                    pending_c1 = Some(sp);
-                }
-                VectorVertexKind::BezierCtrl2 => {
-                    let sp = affine.map(v.pos);
-                    painter.circle_filled(sp, 3.5, ctrl_col);
-                    painter.circle_stroke(sp, 3.5, ctrl_border);
-                    pending_c2 = Some(sp);
-                }
-                VectorVertexKind::BezierEnd => {
-                    let sp = affine.map(v.pos);
-                    push_handle_quad(&mut handles_mesh, sp, 2.5, handle_col);
-                    if let Some(c2) = pending_c2 {
-                        paint_dashed_segment(painter, c2, sp, 4.0, 3.0, tangent_stroke);
-                    }
-                    if let (Some(p0), Some(c1), Some(c2)) = (last_anchor, pending_c1, pending_c2) {
-                        push_cubic_bezier_samples(&mut contour_pts, p0, c1, c2, sp);
-                    } else {
-                        contour_pts.push(sp);
-                    }
-                    last_anchor = Some(sp);
-                    pending_c1 = None;
-                    pending_c2 = None;
-                }
-                VectorVertexKind::Spline | VectorVertexKind::SplineExtend => {
-                    i = paint_bspline_run_cold(
-                        painter,
-                        verts,
-                        i,
-                        affine,
-                        outline_stroke,
-                        ctrl_col,
-                        ctrl_border,
-                        tangent_stroke,
-                        &mut contour_pts,
-                        &mut last_anchor,
-                        &mut pending_c1,
-                        &mut pending_c2,
-                    );
-                    continue;
-                }
-                VectorVertexKind::SplineClose => {}
+        if is_single_polyline {
+            let n = verts.len();
+            let mut contour_pts = vec![Pos2::ZERO; n];
+            let mesh_arc = state
+                .vclip_handles_mesh
+                .get_or_insert_with(|| std::sync::Arc::new(Mesh::default()));
+            if std::sync::Arc::strong_count(mesh_arc) != 1 {
+                *mesh_arc = std::sync::Arc::new(Mesh::default());
             }
-            i += 1;
-        }
+            let mesh = std::sync::Arc::make_mut(mesh_arc);
+            mesh.texture_id = TextureId::default();
+            let uv = egui::epaint::WHITE_UV;
+            let blank_v = egui::epaint::Vertex {
+                pos: Pos2::ZERO,
+                uv,
+                color: handle_col,
+            };
+            mesh.vertices.resize(n * 4, blank_v);
 
-        if contour_pts.len() >= 2 {
-            painter.add(Shape::closed_line(contour_pts, outline_stroke));
+            let target_indices = n * 6;
+            if mesh.indices.len() > target_indices {
+                mesh.indices.truncate(target_indices);
+            } else if mesh.indices.len() < target_indices {
+                let old_quads = mesh.indices.len() / 6;
+                mesh.indices.truncate(old_quads * 6);
+                mesh.indices.reserve(target_indices - mesh.indices.len());
+                for q in old_quads..n {
+                    let b = (q * 4) as u32;
+                    mesh.indices
+                        .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                }
+            }
+
+            let (quads, _) = mesh.vertices.as_chunks_mut::<4>();
+            for ((v, dst_pt), quad) in verts.iter().zip(&mut contour_pts).zip(quads) {
+                let sp = affine.map(v.pos);
+                *dst_pt = sp;
+                let x0 = sp.x - 2.5;
+                let x1 = sp.x + 2.5;
+                let y0 = sp.y - 2.5;
+                let y1 = sp.y + 2.5;
+                *quad = [
+                    egui::epaint::Vertex {
+                        pos: Pos2::new(x0, y0),
+                        uv,
+                        color: handle_col,
+                    },
+                    egui::epaint::Vertex {
+                        pos: Pos2::new(x1, y0),
+                        uv,
+                        color: handle_col,
+                    },
+                    egui::epaint::Vertex {
+                        pos: Pos2::new(x1, y1),
+                        uv,
+                        color: handle_col,
+                    },
+                    egui::epaint::Vertex {
+                        pos: Pos2::new(x0, y1),
+                        uv,
+                        color: handle_col,
+                    },
+                ];
+            }
+
+            if contour_pts.len() >= 2 {
+                painter.add(Shape::closed_line(contour_pts, outline_stroke));
+            }
+            painter.add(Shape::mesh(std::sync::Arc::clone(mesh_arc)));
+        } else {
+            let ctrl_col = rgba(palette.warning);
+            let ctrl_border = Stroke::new(1.0 * inv_ppp, outline_stroke.color);
+            let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 170));
+
+            let mesh_arc = state
+                .vclip_handles_mesh
+                .get_or_insert_with(|| std::sync::Arc::new(Mesh::default()));
+            if std::sync::Arc::strong_count(mesh_arc) != 1 {
+                *mesh_arc = std::sync::Arc::new(Mesh::default());
+            }
+            let handles_mesh = std::sync::Arc::make_mut(mesh_arc);
+            handles_mesh.texture_id = TextureId::default();
+            handles_mesh.vertices.clear();
+            handles_mesh.indices.clear();
+            handles_mesh.vertices.reserve(verts.len() * 4);
+            handles_mesh.indices.reserve(verts.len() * 6);
+
+            let mut contour_pts: Vec<Pos2> = Vec::with_capacity(verts.len() + 1);
+            let mut pending_c1: Option<Pos2> = None;
+            let mut pending_c2: Option<Pos2> = None;
+            let mut last_anchor: Option<Pos2> = None;
+
+            let mut i = 0usize;
+            while let Some(&v) = verts.get(i) {
+                match v.kind {
+                    VectorVertexKind::Line => {
+                        let sp = affine.map(v.pos);
+                        push_handle_quad(handles_mesh, sp, 2.5, handle_col);
+                        contour_pts.push(sp);
+                        last_anchor = Some(sp);
+                        pending_c1 = None;
+                        pending_c2 = None;
+                    }
+                    VectorVertexKind::Move => {
+                        let sp = affine.map(v.pos);
+                        push_handle_quad(handles_mesh, sp, 2.5, handle_col);
+                        if contour_pts.len() >= 2 {
+                            let pts = std::mem::take(&mut contour_pts);
+                            painter.add(Shape::closed_line(pts, outline_stroke));
+                        } else {
+                            contour_pts.clear();
+                        }
+                        contour_pts.push(sp);
+                        last_anchor = Some(sp);
+                        pending_c1 = None;
+                        pending_c2 = None;
+                    }
+                    VectorVertexKind::BezierCtrl1 => {
+                        let sp = affine.map(v.pos);
+                        painter.circle_filled(sp, 3.5, ctrl_col);
+                        painter.circle_stroke(sp, 3.5, ctrl_border);
+                        if let Some(anchor) = last_anchor {
+                            paint_dashed_segment(painter, anchor, sp, 4.0, 3.0, tangent_stroke);
+                        }
+                        pending_c1 = Some(sp);
+                    }
+                    VectorVertexKind::BezierCtrl2 => {
+                        let sp = affine.map(v.pos);
+                        painter.circle_filled(sp, 3.5, ctrl_col);
+                        painter.circle_stroke(sp, 3.5, ctrl_border);
+                        pending_c2 = Some(sp);
+                    }
+                    VectorVertexKind::BezierEnd => {
+                        let sp = affine.map(v.pos);
+                        push_handle_quad(handles_mesh, sp, 2.5, handle_col);
+                        if let Some(c2) = pending_c2 {
+                            paint_dashed_segment(painter, c2, sp, 4.0, 3.0, tangent_stroke);
+                        }
+                        if let (Some(p0), Some(c1), Some(c2)) =
+                            (last_anchor, pending_c1, pending_c2)
+                        {
+                            push_cubic_bezier_samples(&mut contour_pts, p0, c1, c2, sp);
+                        } else {
+                            contour_pts.push(sp);
+                        }
+                        last_anchor = Some(sp);
+                        pending_c1 = None;
+                        pending_c2 = None;
+                    }
+                    VectorVertexKind::Spline | VectorVertexKind::SplineExtend => {
+                        i = paint_bspline_run_cold(
+                            painter,
+                            verts,
+                            i,
+                            affine,
+                            outline_stroke,
+                            ctrl_col,
+                            ctrl_border,
+                            tangent_stroke,
+                            &mut contour_pts,
+                            &mut last_anchor,
+                            &mut pending_c1,
+                            &mut pending_c2,
+                        );
+                        continue;
+                    }
+                    VectorVertexKind::SplineClose => {}
+                }
+                i += 1;
+            }
+
+            if contour_pts.len() >= 2 {
+                painter.add(Shape::closed_line(contour_pts, outline_stroke));
+            }
+            if !handles_mesh.indices.is_empty() {
+                painter.add(Shape::mesh(std::sync::Arc::clone(mesh_arc)));
+            }
         }
-        if !handles_mesh.indices.is_empty() {
-            painter.add(Shape::mesh(handles_mesh));
-        }
-        if let Some(sel) = state.vclip_selected_vertex
+        if let Some(sel) = selected_vertex
             && let Some(v) = verts.get(sel)
             && v.kind != VectorVertexKind::SplineClose
         {

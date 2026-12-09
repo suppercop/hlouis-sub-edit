@@ -514,7 +514,7 @@ fn scan_override_line<'a>(
 #[must_use]
 pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontCheckReport {
     let (used_fonts, warnings) = collect_used_fonts_with_warnings(script);
-    let attached_fonts = collect_attached_fonts(script);
+    let mut attached_fonts = None;
     let mut missing_fonts = Vec::new();
     let mut missing_glyphs = Vec::new();
 
@@ -528,8 +528,11 @@ pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontChec
                     lines: usage.lines.clone(),
                 });
             }
-        } else if !is_font_attached(&usage.spec, &attached_fonts) {
-            missing_fonts.push(usage.clone());
+        } else {
+            let attached = attached_fonts.get_or_insert_with(|| collect_attached_fonts(script));
+            if !is_font_attached(&usage.spec, attached) {
+                missing_fonts.push(usage.clone());
+            }
         }
     }
 
@@ -862,6 +865,7 @@ fn parse_ascii_u32(s: &str) -> Option<u32> {
 /// Scans an `{...}` override block starting immediately after `{`, applying `\fn`, `\b`, `\i`,
 /// `\r`, and `\p` overrides in-place with zero heap allocations. Returns the byte index after `}`
 /// (or `text.len()` if unclosed).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn scan_override_block<'a>(
     text: &'a str,
@@ -958,7 +962,48 @@ fn scan_override_block_depth<'a>(
     len
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn apply_transform_override_tag_cold<'a>(
+    raw_tag: &'a str,
+    active_family: &mut &'a str,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    drawing_level: &mut u32,
+    line_idx: usize,
+    warnings: &mut Vec<FontCheckWarning>,
+    depth: u8,
+) {
+    let after_t = raw_tag[1..].trim_start();
+    if depth < 8
+        && let Some(paren_body) = after_t.strip_prefix('(')
+    {
+        let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
+        if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
+            let _ = scan_override_block_depth(
+                inner,
+                rel,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth + 1,
+            );
+        }
+    }
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
 fn apply_override_tag<'a>(
     raw_tag: &'a str,
     active_family: &mut &'a str,
@@ -1027,28 +1072,19 @@ fn apply_override_tag<'a>(
             }
         }
         b't' => {
-            let after_t = raw_tag[1..].trim_start();
-            if depth < 8
-                && let Some(paren_body) = after_t.strip_prefix('(')
-            {
-                let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
-                if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
-                    let _ = scan_override_block_depth(
-                        inner,
-                        rel,
-                        active_family,
-                        active_weight,
-                        active_italic,
-                        current_style,
-                        base_spec,
-                        styles,
-                        drawing_level,
-                        line_idx,
-                        warnings,
-                        depth + 1,
-                    );
-                }
-            }
+            apply_transform_override_tag_cold(
+                raw_tag,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth,
+            );
         }
         _ => {}
     }

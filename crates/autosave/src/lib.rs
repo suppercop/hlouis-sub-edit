@@ -568,22 +568,33 @@ fn write_atomic_inner(
     };
 
     if check_existing_dest {
-        // Fail fast if an existing target is a directory or marked read-only.
-        if let Ok(meta) = fs::metadata(dest) {
-            if meta.is_dir() {
-                return Err(AutosaveError::Io {
-                    path: dest.to_path_buf(),
-                    source: std::io::Error::new(
-                        ErrorKind::IsADirectory,
-                        "target path is a directory",
-                    ),
-                });
-            }
-            if meta.permissions().readonly() {
-                return Err(AutosaveError::ReadOnlyTarget {
-                    path: dest.to_path_buf(),
-                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-                });
+        // Fail fast if an existing target is a directory or marked read-only, using handle-free
+        // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
+        if let Ok(sym_meta) = fs::symlink_metadata(dest) {
+            let resolved = if sym_meta.file_type().is_symlink() {
+                fs::metadata(dest).ok()
+            } else {
+                Some(sym_meta)
+            };
+            if let Some(meta) = resolved {
+                if meta.is_dir() {
+                    return Err(AutosaveError::Io {
+                        path: dest.to_path_buf(),
+                        source: std::io::Error::new(
+                            ErrorKind::IsADirectory,
+                            "target path is a directory",
+                        ),
+                    });
+                }
+                if meta.permissions().readonly() {
+                    return Err(AutosaveError::ReadOnlyTarget {
+                        path: dest.to_path_buf(),
+                        source: std::io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "target is read-only",
+                        ),
+                    });
+                }
             }
         }
     }
@@ -711,6 +722,31 @@ fn autobackup_extension(saved_file: &Path) -> Cow<'_, str> {
     }
 }
 
+fn read_file_sequential(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        let cap = f
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
 /// Creates an Aegisub-style `<stem>.ORIGINAL.<ext>` autobackup of `saved_file` inside `backup_dir`.
 ///
 /// Copies the existing `saved_file` before an overwrite save so the original version is preserved.
@@ -718,11 +754,11 @@ fn autobackup_extension(saved_file: &Path) -> Cow<'_, str> {
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn create_autobackup(saved_file: &Path, backup_dir: &Path) -> Result<PathBuf, AutosaveError> {
-    let bytes = fs::read(saved_file).map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
-    let stem = saved_file.file_stem().map_or_else(
-        || "untitled".to_owned(),
-        |s| s.to_string_lossy().into_owned(),
-    );
+    let bytes = read_file_sequential(saved_file)
+        .map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
+    let stem = saved_file
+        .file_stem()
+        .map_or(Cow::Borrowed("untitled"), std::ffi::OsStr::to_string_lossy);
     let safe_stem = sanitize_stem_with_limit(&stem, MAX_BASE_STEM_BYTES);
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{safe_stem}.ORIGINAL.{ext}"));
@@ -744,13 +780,21 @@ pub fn create_autobackup_namespaced(
     let stem = namespaced_doc_stem(Some(saved_file), "untitled");
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{stem}.ORIGINAL.{ext}"));
-    if let Ok(meta) = fs::metadata(&dest)
-        && meta.is_file()
-        && meta.len() > 0
-    {
-        return Ok(dest);
+    if let Ok(sym_meta) = fs::symlink_metadata(&dest) {
+        let meta = if sym_meta.file_type().is_symlink() {
+            fs::metadata(&dest).ok()
+        } else {
+            Some(sym_meta)
+        };
+        if let Some(meta) = meta
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Ok(dest);
+        }
     }
-    let bytes = fs::read(saved_file).map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
+    let bytes = read_file_sequential(saved_file)
+        .map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
     write_atomic(&dest, &bytes)?;
     Ok(dest)
 }
@@ -1705,13 +1749,23 @@ impl Drop for AutosaveWorker {
     }
 }
 
+#[inline]
+fn cmp_autosave_os_names(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> CmpOrdering {
+    let a_key = a.to_str().and_then(parse_autosave_order_key);
+    let b_key = b.to_str().and_then(parse_autosave_order_key);
+    match (a_key, b_key) {
+        (Some(ak), Some(bk)) => ak.cmp(&bk).then_with(|| a.cmp(b)),
+        _ => a.cmp(b),
+    }
+}
+
 fn prune_old_autosaves(
     autosave_dir: &Path,
     safe_stem: &str,
     max_keep: usize,
     keep_target: Option<&Path>,
 ) -> Result<(), AutosaveError> {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<std::ffi::OsString> = Vec::new();
 
     for entry in
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?
@@ -1725,25 +1779,27 @@ fn prune_old_autosaves(
                 .is_some_and(|rest| rest.starts_with(".AUTOSAVE."))
             && has_ass_extension(name)
         {
-            files.push(entry.path());
+            files.push(fname);
         }
     }
 
     if files.len() > max_keep {
         let to_remove = files.len() - max_keep;
+        let keep_name = keep_target.and_then(Path::file_name);
         if to_remove == 1 {
-            // Steady-state fast path: find the single oldest file without sorting the whole Vec.
-            if let Some(oldest) = files
+            // Steady-state fast path: find the single oldest file without sorting or allocating paths.
+            if let Some(oldest_name) = files
                 .iter()
-                .filter(|p| keep_target.is_none_or(|kt| kt != p.as_path()))
-                .min_by(|a, b| cmp_autosave_paths(a, b))
+                .filter(|name| keep_name.is_none_or(|kn| kn != name.as_os_str()))
+                .min_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()))
             {
-                match fs::remove_file(oldest) {
+                let oldest_path = autosave_dir.join(oldest_name);
+                match fs::remove_file(&oldest_path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => {
                         return Err(AutosaveError::PruneFailed {
-                            path: oldest.clone(),
+                            path: oldest_path,
                             source: e,
                         });
                     }
@@ -1754,23 +1810,24 @@ fn prune_old_autosaves(
 
         // Order oldest first by numeric (epoch_ms, seq) with lexicographical fallback; explicitly
         // skip `keep_target` so a backward clock step can never prune the newly written autosave.
-        files.sort_by(|a, b| cmp_autosave_paths(a, b));
+        files.sort_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()));
         let mut first_failure: Option<AutosaveError> = None;
         let mut removed = 0usize;
-        for old in &files {
+        for old_name in &files {
             if removed >= to_remove {
                 break;
             }
-            if keep_target.is_some_and(|kt| kt == old.as_path()) {
+            if keep_name.is_some_and(|kn| kn == old_name.as_os_str()) {
                 continue;
             }
-            match fs::remove_file(old) {
+            let old_path = autosave_dir.join(old_name);
+            match fs::remove_file(&old_path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => removed += 1,
                 Err(e) => {
                     if first_failure.is_none() {
                         first_failure = Some(AutosaveError::PruneFailed {
-                            path: old.clone(),
+                            path: old_path,
                             source: e,
                         });
                     }

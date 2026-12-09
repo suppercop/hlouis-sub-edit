@@ -424,6 +424,7 @@ pub struct VideoPanelState {
     pub(crate) crosshair_epoch: ui_theme::GalleyEpoch,
     pub(crate) crosshair_glyph_atlas: Option<std::sync::Arc<overlay::CrosshairGlyphAtlas>>,
     pub(crate) crosshair_mesh_cache: Option<overlay::CrosshairMeshCache>,
+    pub(crate) vclip_handles_mesh: Option<std::sync::Arc<Mesh>>,
     loupe_buf: String,
     loupe_galley: Option<LoupeGalleyCache>,
     middle_pan_active: bool,
@@ -700,6 +701,7 @@ impl VideoPanelState {
             crosshair_epoch: ui_theme::GalleyEpoch::default(),
             crosshair_glyph_atlas: None,
             crosshair_mesh_cache: None,
+            vclip_handles_mesh: None,
             loupe_buf: String::with_capacity(64),
             loupe_galley: None,
             middle_pan_active: false,
@@ -1618,6 +1620,7 @@ fn paint_eyedropper_loupe(
 }
 
 /// Paints the active visual tool overlay onto `painter` inside `video_rect`.
+#[inline]
 pub fn paint_visual_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
@@ -6570,6 +6573,108 @@ mod tests {
         assert!(
             warm.2 < dark.2 - 10.0 && warm.0 >= dark.0 - 5.0,
             "EyeComfort must warm shimmer blue relative to Dark: dark={dark:?} warm={warm:?}"
+        );
+    }
+
+    #[test]
+    fn vector_clip_handles_mesh_reuses_arc_in_place_and_is_cow_safe_when_retained() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.active_tool = ActiveVisualTool::VectorClip;
+        for i in 0..8u32 {
+            state
+                .vclip_path
+                .append_line(visual_tools::Vec2::new(f64::from(i) * 80.0, 200.0));
+        }
+        state.dragging_vertex = Some(3);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(640.0, 360.0));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+
+        let extract_handles_mesh = |out: &egui::FullOutput| -> std::sync::Arc<egui::Mesh> {
+            let mut shapes = Vec::new();
+            for cs in &out.shapes {
+                flatten_shapes(&cs.shape, &mut shapes);
+            }
+            shapes
+                .into_iter()
+                .find_map(|s| match s {
+                    egui::epaint::Shape::Mesh(m) if m.vertices.len() == 32 => {
+                        Some(std::sync::Arc::clone(m))
+                    }
+                    _ => None,
+                })
+                .expect("expected 8-handle vector clip mesh (32 vertices)")
+        };
+
+        // Frame 1 -> dropped before Frame 2: must reuse the exact same Arc allocation in-place.
+        let (ptr1, v3_before) = {
+            let mut out1 = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+                });
+            });
+            out1.textures_delta.clear();
+            let m1 = extract_handles_mesh(&out1);
+            (std::sync::Arc::as_ptr(&m1) as usize, m1.vertices[12].pos)
+        };
+
+        assert!(drag_vector_clip_vertex_step(
+            &mut state,
+            vr,
+            Pos2::new(vr.left() + 300.0, vr.top() + 260.0)
+        ));
+
+        let mut out2 = ctx.run_ui(raw_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let painter = ui.painter_at(vr);
+                paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+            });
+        });
+        out2.textures_delta.clear();
+        let m2 = extract_handles_mesh(&out2);
+        let ptr2 = std::sync::Arc::as_ptr(&m2) as usize;
+        let v3_after_drag1 = m2.vertices[12].pos;
+        assert_eq!(
+            ptr1, ptr2,
+            "dropped prior frame must reuse cached Arc<Mesh> allocation in place"
+        );
+        assert!(
+            v3_after_drag1.distance(v3_before) > 10.0,
+            "reused mesh must reflect updated vertex coordinates"
+        );
+
+        // Keep `out2` / `m2` alive while dragging again and rendering Frame 3:
+        // must COW-allocate a fresh Arc<Mesh> without mutating `m2`.
+        assert!(drag_vector_clip_vertex_step(
+            &mut state,
+            vr,
+            Pos2::new(vr.left() + 500.0, vr.top() + 80.0)
+        ));
+        let mut out3 = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let painter = ui.painter_at(vr);
+                paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+            });
+        });
+        out3.textures_delta.clear();
+        let m3 = extract_handles_mesh(&out3);
+        let ptr3 = std::sync::Arc::as_ptr(&m3) as usize;
+        assert_ne!(
+            ptr2, ptr3,
+            "retained prior frame mesh must trigger fresh Arc<Mesh> allocation"
+        );
+        assert_eq!(
+            m2.vertices[12].pos, v3_after_drag1,
+            "retained prior frame mesh must never be mutated by subsequent frames"
+        );
+        assert!(
+            m3.vertices[12].pos.distance(v3_after_drag1) > 10.0,
+            "new frame mesh must reflect second drag step"
         );
     }
 }

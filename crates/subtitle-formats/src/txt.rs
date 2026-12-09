@@ -122,9 +122,25 @@ pub fn open_txt(
 
 #[inline]
 fn is_plain_single_line_ass(bytes: &[u8]) -> bool {
-    !bytes
-        .iter()
-        .any(|&b| b == b'{' || b == b'\\' || b == b'\r' || b == b'\n')
+    !bytes.iter().any(|&b| b <= b'\r' || b == b'{' || b == b'\\')
+}
+
+#[inline]
+fn push_txt_row(out: &mut String, is_comment: bool, write_actors: bool, actor: &str, text: &str) {
+    let extra = (usize::from(is_comment) * 2)
+        + if write_actors { actor.len() + 2 } else { 0 }
+        + text.len()
+        + 1;
+    out.reserve(extra);
+    if is_comment {
+        out.push_str("# ");
+    }
+    if write_actors {
+        out.push_str(actor);
+        out.push_str(": ");
+    }
+    out.push_str(text);
+    out.push('\n');
 }
 
 /// Appends ASS text to `out` after stripping `{=id}` prefixes and `{...}` override blocks
@@ -257,37 +273,33 @@ pub fn write_txt(script: &ScriptFile) -> String {
     let mut out = String::with_capacity(64 + num_events * 48);
     out.push_str("# Exported by hlouis-sub-edit\n");
 
-    let mut stripped = String::with_capacity(128);
+    let mut stripped = String::new();
     for ev in script.events() {
         let raw = ev.text();
         if raw.is_empty() {
             continue;
         }
         if is_plain_single_line_ass(raw.as_bytes()) {
-            if ev.kind() == EventKind::Comment {
-                out.push_str("# ");
-            }
-            if write_actors {
-                out.push_str(ev.name());
-                out.push_str(": ");
-            }
-            out.push_str(raw);
-            out.push('\n');
+            push_txt_row(
+                &mut out,
+                ev.kind() == EventKind::Comment,
+                write_actors,
+                ev.name(),
+                raw,
+            );
             continue;
         }
         strip_ass_blocks_with_breaks_into(raw, "\n", false, &mut stripped);
         if stripped.is_empty() {
             continue;
         }
-        if ev.kind() == EventKind::Comment {
-            out.push_str("# ");
-        }
-        if write_actors {
-            out.push_str(ev.name());
-            out.push_str(": ");
-        }
-        out.push_str(&stripped);
-        out.push('\n');
+        push_txt_row(
+            &mut out,
+            ev.kind() == EventKind::Comment,
+            write_actors,
+            ev.name(),
+            &stripped,
+        );
     }
 
     out
