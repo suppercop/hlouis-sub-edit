@@ -169,15 +169,6 @@ impl VideoDisplayState {
     }
 
     #[inline]
-    fn sanitize_dpi(&self) -> f64 {
-        if self.dpi_scale.is_finite() {
-            self.dpi_scale.max(0.25)
-        } else {
-            1.0
-        }
-    }
-
-    #[inline]
     fn sanitize_zoom(&self) -> f64 {
         if self.zoom.is_finite() && self.zoom > 0.0 {
             self.zoom
@@ -232,7 +223,7 @@ impl VideoDisplayState {
         let vw = Self::sanitize_dim(self.video_w);
         let vh = Self::sanitize_dim(self.video_h);
         let (base_w, base_h) = self.base_dimensions();
-        let scale = self.sanitize_zoom() / self.sanitize_dpi();
+        let scale = self.sanitize_zoom();
         let draw_w = base_w * scale;
         let draw_h = base_h * scale;
         let vp_w = Self::sanitize_viewport(self.viewport_w);
@@ -274,8 +265,7 @@ impl VideoDisplayState {
             Rotation::Deg0 | Rotation::Deg180 => (uw, uh),
             Rotation::Deg90 | Rotation::Deg270 => (uh, uw),
         };
-        let dpi = self.dpi_scale.max(0.25);
-        let scale = self.zoom / dpi;
+        let scale = self.zoom;
         let draw_w = base_w * scale;
         let draw_h = base_h * scale;
         let vp_w = self.viewport_w;
@@ -285,7 +275,7 @@ impl VideoDisplayState {
 
         // Combine all domain checks with bitwise `&` so there is only one predicted-taken branch.
         // Tree-reduce the finiteness sum to minimize FP add latency.
-        let finite_sum = ((draw_w + draw_h) + (x + y)) + ((vw + vh) + self.dpi_scale);
+        let finite_sum = ((draw_w + draw_h) + (x + y)) + (vw + vh);
         let valid = custom_ok
             & (vw > 0.0)
             & (vh > 0.0)
@@ -422,7 +412,7 @@ impl VideoDisplayState {
         let clamped = new_zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
         let old_zoom = self.zoom;
         // Fast algebraic path: when display dimensions are finite and in normal bounds,
-        // `new_rect.w / old_rect.w == clamped / old_zoom` cancels `base_w` and `dpi` symbolically:
+        // `new_rect.w / old_rect.w == clamped / old_zoom` cancels `base_w` symbolically:
         //   pan' = pan * ratio + (anchor - viewport * 0.5) * (1.0 - ratio)
         // reducing 4 FP divisions and 2 `video_rect_fast()` calls to a single division and
         // breaking any branch dependency on `self.pan`.
@@ -431,7 +421,6 @@ impl VideoDisplayState {
             & (self.video_h >= 1.0)
             & (self.viewport_w >= 0.0)
             & (self.viewport_h >= 0.0)
-            & (0.25..=64.0).contains(&self.dpi_scale)
             & ((self.video_w + self.video_h) + (self.viewport_w + self.viewport_h)).is_finite();
         if fast_ok {
             let ratio = clamped / old_zoom;
@@ -461,11 +450,10 @@ impl VideoDisplayState {
     pub fn fit_to_viewport(&mut self) {
         self.pan = Vec2::new(0.0, 0.0);
         let (base_w, base_h) = self.base_dimensions();
-        let dpi = self.sanitize_dpi();
         let vp_w = Self::sanitize_viewport(self.viewport_w);
         let vp_h = Self::sanitize_viewport(self.viewport_h);
-        let zx = vp_w * dpi / base_w.max(1e-6);
-        let zy = vp_h * dpi / base_h.max(1e-6);
+        let zx = vp_w / base_w.max(1e-6);
+        let zy = vp_h / base_h.max(1e-6);
         self.zoom = zx.min(zy).clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
     }
 
@@ -876,5 +864,43 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn w17_fixed_zoom_logical_dips_match_across_dpi_scales() {
+        for dpi in [1.0_f64, 1.5, 2.0] {
+            let mut st_375 = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+            st_375.dpi_scale = dpi;
+            st_375.zoom = 0.375;
+            let r_375 = st_375.video_rect();
+            assert!(
+                (r_375.w - 720.0).abs() < 1e-6 && (r_375.h - 405.0).abs() < 1e-6,
+                "dpi={dpi}: 37.5% of 1920x1080 must be 720x405 logical DIPs, got {}x{}",
+                r_375.w,
+                r_375.h
+            );
+
+            let mut st_100 = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+            st_100.dpi_scale = dpi;
+            st_100.zoom = MAX_ZOOM_FACTOR;
+            let r_100 = st_100.video_rect();
+            assert!(
+                (r_100.w - 1920.0).abs() < 1e-6 && (r_100.h - 1080.0).abs() < 1e-6,
+                "dpi={dpi}: 100% must stay 1920x1080 logical DIPs, got {}x{}",
+                r_100.w,
+                r_100.h
+            );
+
+            let mut st_fit = VideoDisplayState::new(1920.0, 1080.0, 960.0, 600.0);
+            st_fit.dpi_scale = dpi;
+            st_fit.fit_to_viewport();
+            let r_fit = st_fit.video_rect();
+            assert!(
+                (r_fit.w - 960.0).abs() < 1e-6 && (r_fit.h - 540.0).abs() < 1e-6,
+                "dpi={dpi}: fit must stay 960x540 logical DIPs, got {}x{}",
+                r_fit.w,
+                r_fit.h
+            );
+        }
     }
 }
