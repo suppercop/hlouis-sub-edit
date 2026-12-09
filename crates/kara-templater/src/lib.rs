@@ -24,12 +24,13 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ass_core::{AssEvent, AssStyle, AssTime, EventKind, ScriptFile};
 use karaskel::{
     FuriganaEntry, KaraskelOutput, KaraskelSyllable, PreprocessedLine, ScriptMeta, TemplateClass,
-    TemplateKind, TextExtents, collect_head, preprocess_script_into,
+    TemplateKind, TextExtents, collect_head, compute_line_pos, preprocess_script_into,
 };
 use mlua::{Function, Lua, Table, Value};
 use template_doctor::{Diagnostic, Severity, lint_script};
@@ -42,7 +43,7 @@ use crate::sandbox::{
     SYL_FIELD_KDUR, SYL_FIELD_LEFT, SYL_FIELD_MID_TIME, SYL_FIELD_POSTSPACE, SYL_FIELD_PRESPACE,
     SYL_FIELD_RIGHT, SYL_FIELD_START_TIME, SYL_FIELD_STYLE, SYL_FIELD_TAG, SYL_FIELD_TEXT,
     SYL_FIELD_TEXT_SPACESTRIPPED, SYL_FIELD_TEXT_STRIPPED, SYL_FIELD_WIDTH, SYL_FIELD_X,
-    SYL_FIELD_Y, SandboxState, create_sandbox, install_tenv_helpers, reset_syl_isfuri,
+    SYL_FIELD_Y, SandboxState, create_sandbox_with_cancel, install_tenv_helpers, reset_syl_isfuri,
     set_char_globals, set_furi_globals, set_line_globals, set_syl_globals,
 };
 
@@ -93,6 +94,8 @@ pub struct EngineConfig {
     pub font_bytes: HashMap<String, Vec<u8>>,
     /// Optional lazy callback to load font bytes only when `Yutils` looks up a font.
     pub font_loader: Option<FontBytesLoader>,
+    /// Optional external cancellation signal checked in Lua hooks, stdlib loops, and line loops.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -106,6 +109,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("video", &self.video)
             .field("font_bytes_len", &self.font_bytes.len())
             .field("has_font_loader", &self.font_loader.is_some())
+            .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -121,7 +125,21 @@ impl Default for EngineConfig {
             video: None,
             font_bytes: HashMap::new(),
             font_loader: None,
+            cancel: None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CancelToken<'a> {
+    lua: &'a Cell<bool>,
+    ext: Option<&'a AtomicBool>,
+}
+
+impl CancelToken<'_> {
+    #[inline]
+    fn is_cancelled(self) -> bool {
+        self.lua.get() || self.ext.is_some_and(|c| c.load(Ordering::Relaxed))
     }
 }
 
@@ -1233,7 +1251,7 @@ fn set_used_expr_inline_vars(
 }
 
 #[inline]
-fn syl_x_coord(line: &PreprocessedLine, syl: &KaraskelSyllable) -> f64 {
+pub(crate) fn syl_x_coord(line: &PreprocessedLine, syl: &KaraskelSyllable) -> f64 {
     match line.alignment {
         1 | 4 | 7 => line.left + syl.left,
         3 | 6 | 9 => line.left + syl.right,
@@ -1732,12 +1750,44 @@ impl KaraTemplater {
         self.apply_impl::<true>(script, extents)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Runs Karaoke Templater with an explicit external cancellation token.
+    ///
+    /// Mutations are committed atomically to `script` only on completion; flipping `cancel` to
+    /// `true` returns [`KaraError::Cancelled`] and leaves `script` untouched.
+    ///
+    /// # Errors
+    /// Returns [`KaraError::Cancelled`] if cancelled, or any lint/Lua/sandbox error from [`Self::apply`].
+    pub fn apply_with_cancel(
+        &self,
+        script: &mut ScriptFile,
+        extents: &dyn TextExtents,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunReport, KaraError> {
+        self.apply_impl_with_cancel::<true>(script, extents, cancel)
+    }
+
     pub(crate) fn apply_impl<const FAST: bool>(
         &self,
         script: &mut ScriptFile,
         extents: &dyn TextExtents,
     ) -> Result<RunReport, KaraError> {
+        self.apply_impl_with_cancel::<FAST>(script, extents, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn apply_impl_with_cancel<const FAST: bool>(
+        &self,
+        script: &mut ScriptFile,
+        extents: &dyn TextExtents,
+        ext_cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<RunReport, KaraError> {
+        let effective_cancel = ext_cancel.or_else(|| self.config.cancel.clone());
+        if effective_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(KaraError::Cancelled);
+        }
         let lint_diagnostics = if self.config.abort_on_lint_errors {
             let diags = lint_script(script);
             let err_count = diags
@@ -1770,6 +1820,7 @@ impl KaraTemplater {
         let mut code_syl: Vec<usize> = Vec::new();
         let mut code_char: Vec<usize> = Vec::new();
         let mut code_furi: Vec<usize> = Vec::new();
+        let mut tpl_once: Vec<usize> = Vec::new();
         let mut tpl_pre_line: Vec<usize> = Vec::new();
         let mut tpl_line: Vec<usize> = Vec::new();
         let mut tpl_syl_group: Vec<usize> = Vec::new();
@@ -1808,8 +1859,9 @@ impl KaraTemplater {
                         }
                     }
                     match pt.class {
+                        TemplateClass::Once => tpl_once.push(i),
                         TemplateClass::PreLine => tpl_pre_line.push(i),
-                        TemplateClass::Line | TemplateClass::Once => tpl_line.push(i),
+                        TemplateClass::Line => tpl_line.push(i),
                         TemplateClass::Syl | TemplateClass::Char | TemplateClass::Furi => {
                             tpl_syl_group.push(i);
                         }
@@ -1855,11 +1907,15 @@ impl KaraTemplater {
             }
         }
 
-        // When Lua runs, work on a staged clone so any Lua/sandbox error leaves `script` intact.
-        // Pure-Rust runs are infallible past the loop-limit check above, so mutate in place.
-        let mut staged: Option<ScriptFile> = needs_lua_vm.then(|| script.clone());
+        // When Lua runs or external cancellation is active, work on a staged clone so any abort
+        // leaves `script` intact. Pure-Rust zero-cancel runs mutate in place.
+        let mut staged: Option<ScriptFile> =
+            (needs_lua_vm || effective_cancel.is_some()).then(|| script.clone());
         let working: &mut ScriptFile = staged.as_mut().unwrap_or(script);
         let stripped_fx_lines = strip_fx_lines(working);
+        if self.config.generate_furigana {
+            ensure_furigana_styles_if_needed(working, &parsed_templates);
+        }
 
         // Case-insensitive style lookup (linear scan for small style tables avoids allocation;
         // zero-alloc ASCII case-insensitive map avoids per-line / per-text_extents String allocs).
@@ -1913,7 +1969,7 @@ impl KaraTemplater {
         }
         let mut need_aegisub_scope = !FAST;
         let lua_ctx: Option<(Lua, LuaEnvTables, SandboxState)> = if needs_lua_vm {
-            let (lua, sb) = create_sandbox(&self.config)?;
+            let (lua, sb) = create_sandbox_with_cancel(&self.config, effective_cancel.clone())?;
             let analysis = if FAST {
                 let code_iter = parsed_templates
                     .iter()
@@ -2008,8 +2064,13 @@ impl KaraTemplater {
 
         // 5-6. Execute `code once` and template line loop (wrapping in `lua.scope` only when
         // `aegisub.text_extents` / dynamic Lua access may run so minimal code scripts skip scope overhead).
+        let ext_cancel_ref = effective_cancel.as_deref();
         let (generated, karaoke_source_indices, processed_karaoke_lines, logs) =
             if let Some((ref lua, ref tables, ref sb)) = lua_ctx {
+                let cancel_tok = CancelToken {
+                    lua: &sb.cancelled,
+                    ext: ext_cancel_ref,
+                };
                 let run_once_and_lines =
                     || -> Result<(Vec<AssEvent>, Vec<usize>, usize), KaraError> {
                         for &idx in &code_once {
@@ -2017,7 +2078,7 @@ impl KaraTemplater {
                             if fxgroup_enabled(Some(&tables.fxgroup), pt.fxgroup.as_deref())
                                 && let Some(f) = compiled_codes.get(&pt.line_index)
                             {
-                                call_code_fn(f, pt.line_index, &sb.cancelled)?;
+                                call_code_fn(f, pt.line_index, cancel_tok)?;
                             }
                         }
                         run_line_loop::<FAST>(
@@ -2033,13 +2094,14 @@ impl KaraTemplater {
                             &code_syl,
                             &code_char,
                             &code_furi,
+                            &tpl_once,
                             &tpl_pre_line,
                             &tpl_line,
                             &tpl_syl_group,
                             &all_mixins,
                             Some(lua),
                             Some(tables),
-                            &sb.cancelled,
+                            cancel_tok,
                             &compiled_exprs,
                             &expr_sources,
                             &compiled_codes,
@@ -2128,7 +2190,7 @@ impl KaraTemplater {
                             Ok(res)
                         })
                         .map_err(|e| {
-                            if sb.cancelled.get() {
+                            if cancel_tok.is_cancelled() {
                                 KaraError::Cancelled
                             } else {
                                 KaraError::SandboxInit(e.to_string())
@@ -2142,6 +2204,10 @@ impl KaraTemplater {
                 (gen_events, src_idx, proc_lines, collected_logs)
             } else {
                 let no_cancel = Cell::new(false);
+                let cancel_tok = CancelToken {
+                    lua: &no_cancel,
+                    ext: ext_cancel_ref,
+                };
                 let (gen_events, src_idx, proc_lines) = run_line_loop::<FAST>(
                     working,
                     extents,
@@ -2155,13 +2221,14 @@ impl KaraTemplater {
                     &code_syl,
                     &code_char,
                     &code_furi,
+                    &tpl_once,
                     &tpl_pre_line,
                     &tpl_line,
                     &tpl_syl_group,
                     &all_mixins,
                     None,
                     None,
-                    &no_cancel,
+                    cancel_tok,
                     &compiled_exprs,
                     &expr_sources,
                     &compiled_codes,
@@ -2199,6 +2266,97 @@ impl KaraTemplater {
 }
 
 #[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
+/// Synthesizes `<Style>-furigana` styles (half fontsize/outline/shadow) before `karaskel`
+/// preprocessing when furigana syllables (`|`) or `template furi` rules exist and the style is
+/// missing, matching Aegisub's `karaskel.lua` behavior.
+fn ensure_furigana_styles_if_needed(script: &mut ScriptFile, parsed_templates: &[ParsedTemplate]) {
+    let has_furi_tpl = parsed_templates
+        .iter()
+        .any(|pt| pt.is_furi || pt.class == TemplateClass::Furi);
+    let has_furi_pipe = script.events_section().is_some_and(|es| {
+        es.events()
+            .any(|e| e.kind() == EventKind::Dialogue && e.text().contains('|'))
+    });
+    if !has_furi_tpl && !has_furi_pipe {
+        return;
+    }
+
+    let mut needed_bases: Vec<String> = Vec::new();
+    if let Some(ev_sec) = script.events_section() {
+        for ev in ev_sec.events() {
+            if ev.kind() == EventKind::Dialogue && ev.text().contains('|') {
+                let eff_trim = ev.effect().trim();
+                if (eff_trim.is_empty() || eff_trim.eq_ignore_ascii_case("karaoke"))
+                    && !needed_bases
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(ev.style()))
+                {
+                    needed_bases.push(ev.style().to_owned());
+                }
+            }
+        }
+    }
+    for pt in parsed_templates {
+        if (pt.is_furi || pt.class == TemplateClass::Furi)
+            && !pt.style.is_empty()
+            && !pt.all
+            && !needed_bases
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&pt.style))
+        {
+            needed_bases.push(pt.style.clone());
+        }
+    }
+    if needed_bases.is_empty() {
+        return;
+    }
+
+    let existing_styles: Vec<AssStyle> = script.styles().cloned().collect();
+    let fallback = AssStyle::default();
+    let mut to_insert: Vec<AssStyle> = Vec::new();
+    for base_name in &needed_bases {
+        if ends_with_ascii_ci(base_name, "-furigana") {
+            continue;
+        }
+        let base_style = existing_styles
+            .iter()
+            .rev()
+            .find(|s| s.name().eq_ignore_ascii_case(base_name))
+            .or_else(|| existing_styles.first())
+            .unwrap_or(&fallback);
+        let canonical_base = base_style.name();
+        if ends_with_ascii_ci(canonical_base, "-furigana") {
+            continue;
+        }
+        let target_name = format!("{canonical_base}-furigana");
+        let already_exists = existing_styles
+            .iter()
+            .chain(to_insert.iter())
+            .any(|s| s.name().eq_ignore_ascii_case(&target_name));
+        if !already_exists {
+            let mut furi = base_style.clone();
+            furi.set_name(target_name);
+            furi.set_fontsize(base_style.fontsize() * 0.5);
+            furi.set_outline(base_style.outline() * 0.5);
+            furi.set_shadow(base_style.shadow() * 0.5);
+            to_insert.push(furi);
+        }
+    }
+    if !to_insert.is_empty() {
+        let styles_sec = script.ensure_styles_section_mut();
+        for furi_style in to_insert {
+            styles_sec.insert_style(styles_sec.style_count(), furi_style);
+        }
+    }
+}
+
+#[inline]
 fn lua_style_flag(val: &Value) -> i32 {
     let on = match *val {
         Value::Boolean(b) => b,
@@ -2210,9 +2368,16 @@ fn lua_style_flag(val: &Value) -> i32 {
 }
 
 #[inline]
-fn call_code_fn(f: &Function, line_index: usize, cancelled: &Cell<bool>) -> Result<(), KaraError> {
+fn call_code_fn(
+    f: &Function,
+    line_index: usize,
+    cancelled: CancelToken<'_>,
+) -> Result<(), KaraError> {
+    if cancelled.is_cancelled() {
+        return Err(KaraError::Cancelled);
+    }
     f.call::<()>(()).map_err(|e| {
-        if cancelled.get() {
+        if cancelled.is_cancelled() {
             KaraError::Cancelled
         } else {
             KaraError::LuaError {
@@ -2309,13 +2474,14 @@ fn run_line_loop<const FAST: bool>(
     code_syl: &[usize],
     code_char: &[usize],
     code_furi: &[usize],
+    tpl_once: &[usize],
     tpl_pre_line: &[usize],
     tpl_line: &[usize],
     tpl_syl_group: &[usize],
     all_mixins: &[usize],
     lua_ref: Option<&Lua>,
     tables_ref: Option<&LuaEnvTables>,
-    cancelled: &Cell<bool>,
+    cancelled: CancelToken<'_>,
     compiled_exprs: &[Option<Function>],
     expr_sources: &[(usize, String)],
     compiled_codes: &HashMap<usize, Function>,
@@ -2359,7 +2525,96 @@ fn run_line_loop<const FAST: bool>(
     let mut line_syl_tpls: Vec<usize> = Vec::with_capacity(tpl_syl_group.len());
     let mut style_char_cache: HashMap<String, HashMap<char, karaskel::TextMetric>> = HashMap::new();
 
+    // Execute `template once` rules ONCE per script (outside the dialogue line loop).
+    for &t_idx in tpl_once {
+        if cancelled.is_cancelled() {
+            return Err(KaraError::Cancelled);
+        }
+        let pt = &parsed_templates[t_idx];
+        if !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref()) {
+            continue;
+        }
+        let Some(orig_ev) = working
+            .events_section()
+            .and_then(|s| s.get_event(pt.line_index))
+        else {
+            continue;
+        };
+        let line_style = if let Some(map) = styles_map {
+            map.get(orig_ev.style()).unwrap_or(default_style_ref)
+        } else {
+            styles_list
+                .iter()
+                .rev()
+                .copied()
+                .find(|s| s.name().eq_ignore_ascii_case(orig_ev.style()))
+                .unwrap_or(default_style_ref)
+        };
+        let pos = compute_line_pos(
+            meta.res_x,
+            meta.res_y,
+            line_style.alignment(),
+            f64::from(line_style.margin_l()),
+            f64::from(line_style.margin_r()),
+            f64::from(line_style.margin_v()),
+            f64::from(line_style.margin_v()),
+            0.0,
+            0.0,
+        );
+        let once_line =
+            PreprocessedLine::synthetic_blank(pt.line_index, pt.start_ms, pt.end_ms, pos);
+        if let Some(lua) = lua_ref
+            && let Some(tables) = tables_ref
+            && need_lua_tables
+        {
+            set_line_globals(lua, tables, &once_line, orig_ev, line_style, karaskel_out);
+            ctl_state.borrow_mut().line_tbl_dirty_from_ctl = false;
+        }
+        mixins_buf.clear();
+        for &m_idx in all_mixins {
+            let m = &parsed_templates[m_idx];
+            if style_matches(m, orig_ev.style()) {
+                mixins_buf.push(m);
+            }
+        }
+        run_template_unit::<FAST>(
+            lua_ref,
+            tables_ref,
+            cancelled,
+            pt,
+            &mixins_buf,
+            compiled_exprs,
+            expr_sources,
+            &mut unit_vars_buf,
+            ctl_state,
+            retime_redefined,
+            loop_vars_may_mutate,
+            need_lua_tables,
+            &once_line,
+            orig_ev,
+            line_style,
+            1,
+            ln.max(1),
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            None,
+            meta,
+            karaskel_out,
+            &mut last_globals,
+            &mut out_buf,
+            &mut generated,
+        )?;
+    }
+
     for (li_zero, line) in karaskel_out.lines.iter().enumerate() {
+        if cancelled.is_cancelled() {
+            return Err(KaraError::Cancelled);
+        }
         let li = li_zero + 1;
         let Some(orig_ev) = working
             .events_section()
@@ -3383,7 +3638,7 @@ fn evaluate_segments_pure(
 fn run_template_unit<const FAST: bool>(
     lua: Option<&Lua>,
     tables: Option<&LuaEnvTables>,
-    cancelled: &Cell<bool>,
+    cancelled: CancelToken<'_>,
     pt: &ParsedTemplate,
     mixins: &[&ParsedTemplate],
     compiled_exprs: &[Option<Function>],
@@ -3483,6 +3738,9 @@ fn run_template_unit<const FAST: bool>(
         };
 
         while j <= maxj {
+            if cancelled.is_cancelled() {
+                return Err(KaraError::Cancelled);
+            }
             if pt.notime {
                 ctl.start_ms = pt.start_ms;
                 ctl.end_ms = pt.end_ms;
@@ -3578,6 +3836,9 @@ fn run_template_unit<const FAST: bool>(
 
     let mut prev_ctl_changed = false;
     while j <= maxj {
+        if cancelled.is_cancelled() {
+            return Err(KaraError::Cancelled);
+        }
         iterations += 1;
         if iterations > MAX_TEMPLATE_LOOPS {
             return Err(KaraError::LuaError {
@@ -3959,12 +4220,12 @@ fn write_scalar_lua_val(val: &Value, out: &mut String) {
 
 #[inline]
 fn map_lua_exec_err(
-    cancelled: &Cell<bool>,
+    cancelled: CancelToken<'_>,
     line_index: usize,
     ctx: &str,
     err: &mlua::Error,
 ) -> KaraError {
-    if cancelled.get() {
+    if cancelled.is_cancelled() {
         KaraError::Cancelled
     } else {
         KaraError::LuaError {
@@ -3977,7 +4238,7 @@ fn map_lua_exec_err(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_segments<const FAST: bool>(
     lua: Option<&Lua>,
-    cancelled: &Cell<bool>,
+    cancelled: CancelToken<'_>,
     pt: &ParsedTemplate,
     compiled_exprs: &[Option<Function>],
     expr_sources: &[(usize, String)],

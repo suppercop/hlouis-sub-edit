@@ -503,43 +503,9 @@ pub fn open_microdvd(
     Ok((script, warnings))
 }
 
-/// Strips ASS `{...}` override blocks and converts `\N`/`\n` to `|` for `MicroDVD` output.
+/// Strips ASS `{...}` override blocks and converts `\N`/`\n` to `|`, `\h` to `' '` for `MicroDVD`.
 fn write_microdvd_text(text: &str, out: &mut String) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut in_tag = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'{' {
-            in_tag = true;
-            i += 1;
-            continue;
-        }
-        if b == b'}' && in_tag {
-            in_tag = false;
-            i += 1;
-            continue;
-        }
-        if in_tag {
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
-            out.push('|');
-            i += 2;
-            continue;
-        }
-        if b == b'\r' || b == b'\n' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < bytes.len() && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r' | b'\n') {
-            i += 1;
-        }
-        out.push_str(&text[start..i]);
-    }
+    crate::txt::append_stripped_ass_blocks_with_breaks(text, "|", true, out);
 }
 
 /// Serializes `script` to `MicroDVD` (`.sub`) format with `{1}{1}<fps>` header,

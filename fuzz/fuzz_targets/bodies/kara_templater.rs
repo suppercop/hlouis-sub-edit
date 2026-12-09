@@ -33,6 +33,7 @@ pub fn run(data: &[u8]) {
         video: None,
         font_bytes: HashMap::new(),
         font_loader: None,
+        ..EngineConfig::default()
     };
     let engine = KaraTemplater::new(cfg);
     if engine.apply(&mut script, &FuzzExtents).is_ok() {

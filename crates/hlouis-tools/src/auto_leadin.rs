@@ -121,7 +121,8 @@ pub fn apply_auto_leadin(
         if b_start_cs > a_end_cs {
             let interdur_cs = b_start_cs.saturating_sub(a_end_cs);
             let before = curr.text().to_owned();
-            let after = format!("{{\\k{interdur_cs}}}{before}");
+            let plen = ass_core::extradata::event_extradata_prefix_len(&before);
+            let after = format!("{}{{\\k{interdur_cs}}}{}", &before[..plen], &before[plen..]);
             cmds.push(EditCommand::ModifyEventTime(EventTimeChange {
                 index: curr_idx,
                 before_start: curr.start(),
@@ -209,5 +210,17 @@ mod tests {
         let ev1_undo = s.events_section().expect("sec").get_event(1).expect("ev1");
         assert_eq!(ev1_undo.start().as_cs(), 185);
         assert_eq!(ev1_undo.text(), "Line B");
+    }
+
+    #[test]
+    fn auto_leadin_preserves_leading_extradata_prefix() {
+        let mut s = script_with_times(&[(0, 100, "Prev"), (150, 300, "{=1}Plain")]);
+        let (cmd, rep) = apply_auto_leadin(&s, &[0, 1]).expect("ok").expect("edit");
+        assert_eq!(rep.modified_lines, 1);
+        cmd.apply(&mut s).expect("apply");
+        assert_eq!(
+            s.events_section().unwrap().get_event(1).unwrap().text(),
+            r"{=1}{\k50}Plain"
+        );
     }
 }

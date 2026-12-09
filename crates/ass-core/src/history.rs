@@ -799,7 +799,10 @@ fn revert_batch_range(
 #[inline]
 fn script_has_extradata(script: &ScriptFile) -> bool {
     script.sections.iter().any(|sec| {
-        matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER))
+        matches!(
+            sec,
+            Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER)
+        )
     })
 }
 

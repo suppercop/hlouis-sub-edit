@@ -2429,3 +2429,239 @@ aegisub.register_macro("Test/DropdownDefault", "", run)
         "DROPDOWN_EMPTY_OK"
     );
 }
+
+#[test]
+fn sandbox_blocks_string_dump_locks_string_metatable_and_guards_all_table_dos() {
+    let script = sample_script();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "sec_sandbox.lua",
+        r#"
+script_name = "Sec Sandbox"
+local function run(subs, sel)
+    assert(string.dump == nil, "string.dump must be nil")
+    assert(("").dump == nil, "('').dump must be nil")
+    assert(getmetatable("") == false, "getmetatable('') must be locked (false)")
+    assert(not pcall(function() getmetatable("").__index = {} end), "string mt mutation must fail")
+
+    -- string.rep empty fast-return and >1M count rejection
+    assert(string.rep("", 2000000000) == "")
+    assert(not pcall(function() return string.rep("x", 2000000) end))
+
+    -- table.concat oversized range / output cap
+    local big = {}
+    for i = 1, 2000 do big[i] = string.rep("A", 16384) end
+    assert(not pcall(function() return table.concat(big) end), "table.concat >32MiB must error")
+    assert(not pcall(function() return table.concat({"a"}, ",", 1, 2000000000) end), "table.concat huge j must error")
+    assert(table.concat({"x", "y"}, "-") == "x-y")
+
+    -- table.remove / table.foreach / table.maxn valid & bounded
+    local arr = {10, 20, 30}
+    assert(table.remove(arr, 2) == 20 and #arr == 2)
+    assert(not pcall(function() table.remove(arr, 0/0) end))
+    local sum = 0
+    table.foreach({a = 2, b = 3}, function(_, v) sum = sum + v end)
+    assert(sum == 5)
+    assert(table.maxn({[5] = "ok"}) == 5)
+
+    local l = subs[sel[1]]
+    l.text = "SEC_SANDBOX_OK"
+    subs[sel[1]] = l
+end
+aegisub.register_macro("Test/SecSandbox", "", run)
+"#,
+    )
+    .expect("load sec sandbox");
+    let macro_id = host.macros()[0].macro_id.clone();
+    let (_, step) = host
+        .start_macro(
+            &macro_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start sec")
+        .step_initial()
+        .expect("run sec");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    assert_eq!(out.script.events().next().unwrap().text(), "SEC_SANDBOX_OK");
+}
+
+#[test]
+fn subs_append_empty_table_noop_selection_clear_vs_nil_and_button_ids_cap() {
+    let script = sample_script();
+    let initial_count = script.events().count();
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "subs_sel_dialog.lua",
+        r#"
+script_name = "Subs & Sel & Dialog"
+aegisub.register_macro("Test/EmptyAppendClearSel", "", function(subs, sel)
+    subs.append({})
+    return {}
+end)
+aegisub.register_macro("Test/NilSel", "", function(subs, sel)
+    return nil
+end)
+aegisub.register_macro("Test/HugeButtonIds", "", function(subs, sel)
+    local ids = {}
+    for i = 1, 100000 do
+        ids["role_" .. i] = "btn_" .. i
+    end
+    aegisub.dialog.display({{ class = "label", label = "hi" }}, {"OK"}, ids)
+end)
+"#,
+    )
+    .expect("load script");
+
+    let clear_id = host.macros()[0].macro_id.clone();
+    let (_, step_clear) = host
+        .start_macro(
+            &clear_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start clear")
+        .step_initial()
+        .expect("run clear");
+    let MacroStep::Finished(out_clear) = step_clear else {
+        panic!("expected Finished");
+    };
+    assert_eq!(out_clear.script.events().count(), initial_count);
+    assert_eq!(out_clear.selected_events, Some(vec![]));
+
+    let nil_id = host.macros()[1].macro_id.clone();
+    let (_, step_nil) = host
+        .start_macro(&nil_id, &script, &[0], Some(0), MacroRunContext::default())
+        .expect("start nil")
+        .step_initial()
+        .expect("run nil");
+    let MacroStep::Finished(out_nil) = step_nil else {
+        panic!("expected Finished");
+    };
+    assert_eq!(out_nil.selected_events, None);
+
+    let big_ids_id = host.macros()[2].macro_id.clone();
+    let t0 = std::time::Instant::now();
+    let err = host
+        .start_macro(
+            &big_ids_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start huge ids")
+        .step_initial()
+        .unwrap_err();
+    assert!(
+        matches!(err, AutomationError::InvalidDialogSpec(_)),
+        "{err:?}"
+    );
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn re_not_bol_eol_nosub_gmatch_escaped_amp_and_coroutine_include_recovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inc_path = dir.path().join("inc_mod.lua");
+    std::fs::write(&inc_path, "this is invalid lua syntax !!!").expect("write broken inc");
+
+    let script = sample_script();
+    let policy = AutomationSandboxPolicy {
+        allowed_include_dirs: vec![dir.path().to_path_buf()],
+        ..AutomationSandboxPolicy::default()
+    };
+    let mut host = AutomationHost::new(policy, false);
+    host.load_script_source(
+        "re_inc_yield.lua",
+        r#"
+script_name = "RE & Include & Yield"
+aegisub.register_macro("Test/ReFlags", "", function(subs, sel)
+    local re = require("aegisub.re")
+    assert(re.find("abc", "^abc", re.NOT_BOL) == nil, "NOT_BOL must block start-of-string ^")
+    assert(re.find("abc def", "^abc|def", re.NOT_BOL)[1].str == "def")
+    local ml_bol = re.find("abc\ndef", "^def", re.NEWLINE_ALT, re.NOT_BOL)
+    assert(ml_bol and ml_bol[1].str == "def" and ml_bol[1].first == 5)
+
+    assert(re.find("abc", "abc$", re.NOT_EOL) == nil, "NOT_EOL must block end-of-string $")
+    local ml_eol = re.find("abc\ndef", "abc$", re.NEWLINE_ALT, re.NOT_EOL)
+    assert(ml_eol and ml_eol[1].str == "abc" and ml_eol[1].first == 1)
+
+    -- NOSUB in gmatch yields whole match rather than capture group
+    local gm = {}
+    for w in re.gmatch("a1 b2", "([a-z])(\\d)", re.NOSUB) do
+        gm[#gm + 1] = w
+    end
+    assert(table.concat(gm, ",") == "a1,b2", "NOSUB gmatch got: " .. table.concat(gm, ","))
+
+    -- \& expands to literal &
+    local out, cnt = re.sub("hi", "hi", "\\&\\1&")
+    assert(out == "&hi" and cnt == 1, "expected &hi, got: " .. tostring(out))
+end)
+aegisub.register_macro("Test/BadYield", "", function()
+    coroutine.yield("unexpected")
+end)
+aegisub.register_macro("Test/IncRecover", "", function()
+    local ok = pcall(include, "inc_mod.lua")
+    if ok then return {1} end
+    return nil
+end)
+"#,
+    )
+    .expect("load script");
+
+    let re_id = host.macros()[0].macro_id.clone();
+    let (_, re_step) = host
+        .start_macro(&re_id, &script, &[0], Some(0), MacroRunContext::default())
+        .expect("start re")
+        .step_initial()
+        .expect("run re");
+    assert!(matches!(re_step, MacroStep::Finished(_)));
+
+    let yield_id = host.macros()[1].macro_id.clone();
+    let yield_err = host
+        .start_macro(
+            &yield_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start yield")
+        .step_initial()
+        .unwrap_err();
+    assert!(
+        matches!(yield_err, AutomationError::InvalidScript(_)),
+        "{yield_err:?}"
+    );
+
+    // First include fails syntax; must NOT stay cached as loaded=true.
+    let inc_id = host.macros()[2].macro_id.clone();
+    let (_, inc1) = host
+        .start_macro(&inc_id, &script, &[0], Some(0), MacroRunContext::default())
+        .expect("start inc1")
+        .step_initial()
+        .expect("run inc1");
+    let MacroStep::Finished(out1) = inc1 else {
+        panic!("expected Finished");
+    };
+    assert_eq!(out1.selected_events, None);
+
+    // Fix include file on disk -> second run in same VM succeeds!
+    std::fs::write(&inc_path, "return true").expect("write valid inc");
+    let (_, inc2) = host
+        .start_macro(&inc_id, &script, &[0], Some(0), MacroRunContext::default())
+        .expect("start inc2")
+        .step_initial()
+        .expect("run inc2");
+    let MacroStep::Finished(out2) = inc2 else {
+        panic!("expected Finished");
+    };
+    assert_eq!(out2.selected_events, Some(vec![0]));
+}

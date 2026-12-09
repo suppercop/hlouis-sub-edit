@@ -281,7 +281,7 @@ pub fn split_selected_by_karaoke(
         }
         let n_inserts = iter.len();
         for (offset, (start, end, text)) in iter.enumerate() {
-            let mut next_ev = ev.clone();
+            let mut next_ev = ev.clone_with_new_id();
             next_ev.set_start(start);
             next_ev.set_end(end);
             next_ev.set_text(text);
@@ -342,7 +342,7 @@ pub fn split_line(
     }
 
     for (offset, (start, end, text)) in iter.enumerate() {
-        let mut next_ev = ev.clone();
+        let mut next_ev = ev.clone_with_new_id();
         next_ev.set_start(start);
         next_ev.set_end(end);
         next_ev.set_text(text);
@@ -419,9 +419,11 @@ fn split_at_time(ev: &AssEvent, time: AssTime) -> Vec<(AssTime, AssTime, String)
     if time <= ev.start() || time >= ev.end() {
         return Vec::new();
     }
+    let text = ev.text();
+    let plen = ass_core::extradata::event_extradata_prefix_len(text);
     vec![
-        (ev.start(), time, ev.text().to_owned()),
-        (time, ev.end(), ev.text().to_owned()),
+        (ev.start(), time, text.to_owned()),
+        (time, ev.end(), text[plen..].to_owned()),
     ]
 }
 
@@ -1020,5 +1022,40 @@ mod tests {
             ms < budget_ms,
             "10k split+join took {ms:.2} ms (budget < {budget_ms:.0} ms)"
         );
+    }
+
+    #[test]
+    fn split_at_time_and_split_karaoke_do_not_duplicate_extradata_prefix() {
+        let mut s_time = ScriptFile::new_default();
+        s_time
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "{=7}Hello",
+            ));
+        let cmd = split_line(&s_time, 0, SplitMode::AtTime(AssTime::from_cs(100))).expect("split");
+        cmd.apply(&mut s_time).expect("apply");
+        let texts: Vec<_> = s_time.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["{=7}Hello", "Hello"]);
+
+        let mut s_kara = ScriptFile::new_default();
+        s_kara
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                r"{=7}{\k40}A{\k60}B",
+            ));
+        let sel = BTreeSet::from([0]);
+        split_selected_by_karaoke(&s_kara, &sel)
+            .expect("split kara")
+            .apply(&mut s_kara)
+            .expect("apply kara");
+        let evs: Vec<_> = s_kara.events().collect();
+        assert_eq!(evs.len(), 2);
+        assert!(evs[0].text().starts_with("{=7}"));
+        assert!(!evs[1].text().starts_with("{=7}"));
+        assert_ne!(evs[0].id(), evs[1].id());
     }
 }

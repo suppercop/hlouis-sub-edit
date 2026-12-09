@@ -191,6 +191,16 @@ impl SubsState {
         lua_sel: &[isize],
         lua_act: Option<isize>,
     ) -> (Option<Vec<usize>>, Option<usize>) {
+        self.lua_opt_to_events_selection((!lua_sel.is_empty()).then_some(lua_sel), lua_act)
+    }
+
+    /// Distinguishes returned empty selection `{}` (`Some(vec![])`) from omitted/`nil` (`None`).
+    #[must_use]
+    pub(crate) fn lua_opt_to_events_selection(
+        &self,
+        lua_sel: Option<&[isize]>,
+        lua_act: Option<isize>,
+    ) -> (Option<Vec<usize>>, Option<usize>) {
         let offset = self.event_offset();
         let ev_count = self.events.len();
         let translate = |idx1: isize| -> Option<usize> {
@@ -201,14 +211,12 @@ impl SubsState {
             let ev_idx = z.checked_sub(offset)?;
             (ev_idx < ev_count).then_some(ev_idx)
         };
-        let sel = if lua_sel.is_empty() {
-            None
-        } else {
-            let mut out: Vec<usize> = lua_sel.iter().copied().filter_map(translate).collect();
+        let sel = lua_sel.map(|items| {
+            let mut out: Vec<usize> = items.iter().copied().filter_map(translate).collect();
             out.sort_unstable();
             out.dedup();
-            Some(out)
-        };
+            out
+        });
         let act = lua_act.and_then(translate);
         (sel, act)
     }
@@ -1081,8 +1089,17 @@ fn build_append_fn(lua: &Lua, handle: SubsInner) -> mlua::Result<mlua::Function>
                     item.type_name()
                 ))));
             };
-            let is_batch = t.raw_get::<Value>("class")?.is_nil() && t.raw_len() > 0;
-            let count = if is_batch { t.raw_len() } else { 1 };
+            let has_class = !t.raw_get::<Value>("class")?.is_nil();
+            let raw_len = t.raw_len();
+            let is_empty_batch = !has_class
+                && raw_len == 0
+                && t.metatable().is_none()
+                && t.pairs::<Value, Value>().next().is_none();
+            if is_empty_batch {
+                continue;
+            }
+            let is_batch = !has_class && raw_len > 0;
+            let count = if is_batch { raw_len } else { 1 };
             total_incoming = total_incoming.saturating_add(count);
             if count > MAX_SUBS_BATCH || initial_len.saturating_add(total_incoming) > MAX_SUBS_BATCH
             {
