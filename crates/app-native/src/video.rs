@@ -2504,6 +2504,9 @@ impl VideoProvider for NativeVideo {
             );
         }
     }
+    fn notify_display_change(&mut self) {
+        Self::notify_display_change(self);
+    }
     fn last_subtitle_epoch(&self) -> u64 {
         self.subtitle_epoch.unwrap_or(0)
     }

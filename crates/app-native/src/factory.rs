@@ -17,6 +17,7 @@ pub struct NativeFactory {
     audio_cache_ram_mb: Option<u32>,
     worker_threads: u32,
     hw_accel_d3d11va: bool,
+    spectrum_quality: u8,
     gpu: Option<egui_wgpu::RenderState>,
     gpu_error_flag: Option<Arc<AtomicBool>>,
     audio_control: NativeAudioControl,
@@ -29,6 +30,7 @@ impl Default for NativeFactory {
             audio_cache_ram_mb: None,
             worker_threads: 0,
             hw_accel_d3d11va: true,
+            spectrum_quality: 1,
             gpu: None,
             gpu_error_flag: None,
             audio_control: NativeAudioControl::default(),
@@ -158,6 +160,10 @@ impl MediaFactory for NativeFactory {
         NativeFactory::set_hw_accel_d3d11va(self, enabled);
     }
 
+    fn set_spectrum_quality(&mut self, quality: u8) {
+        self.spectrum_quality = quality;
+    }
+
     fn list_video_tracks(&self, path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
         let tracks = media::list_video_tracks(path).map_err(|e| e.to_string())?;
         Ok(to_video_track_entries(tracks))
@@ -205,14 +211,16 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options(
             path,
             -1,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
-        )?))
+        )?;
+        audio.set_spectrum_quality(self.spectrum_quality);
+        Ok(Box::new(audio))
     }
 
     fn list_audio_tracks(&self, path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
@@ -230,14 +238,16 @@ impl MediaFactory for NativeFactory {
         track: i32,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options(
             path,
             track,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
-        )?))
+        )?;
+        audio.set_spectrum_quality(self.spectrum_quality);
+        Ok(Box::new(audio))
     }
 }
 

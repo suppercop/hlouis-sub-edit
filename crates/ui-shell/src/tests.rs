@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 }
 

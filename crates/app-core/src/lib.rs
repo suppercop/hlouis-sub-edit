@@ -4956,7 +4956,7 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
-    /// Canonical display title (`"HLouisSub Beta 16"`) derived from the single app name/version constants.
+    /// Canonical display title (`"HLouisSub Beta 17"`) derived from the single app name/version constants.
     #[must_use]
     pub fn app_display_title() -> String {
         format!(

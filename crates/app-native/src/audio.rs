@@ -583,10 +583,20 @@ fn blit_spectrum_chunk(
     }
 }
 
+const fn decode_spectrum_quality(q: u8) -> SpectrumQuality {
+    match q {
+        0 => SpectrumQuality::Regular,
+        1 => SpectrumQuality::Better,
+        2 => SpectrumQuality::High,
+        _ => SpectrumQuality::Insane,
+    }
+}
+
 struct Scratch {
     chunk: Option<SpectrumChunk>,
     spectrum_rx: Option<Receiver<SpectrumChunk>>,
     last_spectrum_req: Option<SpectrumRequest>,
+    spectrum_quality: Option<SpectrumQuality>,
     cached_lut: Option<(LutKey, ColorLut)>,
     rgba: Vec<u8>,
     pcm: Vec<i16>,
@@ -1827,6 +1837,7 @@ impl NativeAudio {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -2508,6 +2519,15 @@ impl AudioProvider for NativeAudio {
     fn request_spectrum_audio(&self, center_ms: i64) {
         self.request_preview(self.frames_for_ms(center_ms));
     }
+    fn set_spectrum_quality(&mut self, quality: u8) {
+        let q = decode_spectrum_quality(quality);
+        let mut sc = self.scratch.borrow_mut();
+        if sc.spectrum_quality != Some(q) {
+            sc.spectrum_quality = Some(q);
+            sc.chunk = None;
+            sc.last_spectrum_req = None;
+        }
+    }
     fn tile_pcm_reader(&self) -> Option<spectrum::TilePcmReader> {
         self.loaded
             .as_ref()
@@ -2744,7 +2764,11 @@ impl AudioProvider for NativeAudio {
         if width_px == 0 || height_px == 0 || end_ms <= start_ms {
             return false;
         }
-        let quality = SpectrumQuality::Better;
+        let quality = self
+            .scratch
+            .borrow()
+            .spectrum_quality
+            .unwrap_or(SpectrumQuality::Better);
         let hop = quality.base_hop() as u64;
         let want_s = self.frames_for_ms(start_ms.max(0)).min(l.total_frames);
         if want_s >= l.total_frames {
@@ -3267,6 +3291,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -3571,6 +3596,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -3719,6 +3745,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -3789,6 +3816,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -4080,6 +4108,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -4278,6 +4307,7 @@ mod tests {
                     chunk: None,
                     spectrum_rx: Some(spec_rx),
                     last_spectrum_req: None,
+                    spectrum_quality: None,
                     cached_lut: None,
                     rgba: Vec::new(),
                     pcm: Vec::new(),
@@ -4498,6 +4528,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -4643,6 +4674,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -4770,6 +4802,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -4857,6 +4890,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: Some(spec_rx),
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -5255,6 +5289,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -5541,6 +5576,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -5711,6 +5747,7 @@ mod tests {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
+                spectrum_quality: None,
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),

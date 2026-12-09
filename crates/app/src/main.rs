@@ -2035,7 +2035,7 @@ mod tests {
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
         let mut caption_cache = None;
         let mut caption_logo = None;
-        let title = "Untitled.ass - HLouisSub Beta 16";
+        let title = "Untitled.ass - HLouisSub Beta 17";
         let mut rendered_h = 0.0_f32;
         let mut out = ctx.run_ui(
             egui::RawInput {

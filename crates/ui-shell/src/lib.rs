@@ -1111,7 +1111,7 @@ impl AppShell {
     /// Application display name (single source of truth for window title).
     pub const APP_NAME: &'static str = "HLouisSub";
     /// Application version label (single source of truth for window title).
-    pub const APP_VERSION_LABEL: &'static str = "Beta 16";
+    pub const APP_VERSION_LABEL: &'static str = "Beta 17";
     /// Legacy alias kept in sync with [`Self::APP_VERSION_LABEL`].
     pub const APP_VERSION: &'static str = Self::APP_VERSION_LABEL;
 
@@ -1142,7 +1142,7 @@ impl AppShell {
         );
     }
 
-    /// Returns the window title (`"<script name> - HLouisSub Beta 16"`, prefixed with `"*"` when
+    /// Returns the window title (`"<script name> - HLouisSub Beta 17"`, prefixed with `"*"` when
     /// modified). Indexing progress is rendered in the media viewports rather than the title bar.
     #[must_use]
     pub fn window_title(&self) -> String {
