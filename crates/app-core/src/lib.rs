@@ -182,6 +182,7 @@ fn resolve_autosave_config(settings: &AppSettings) -> AutosaveConfig {
 }
 
 /// Complete wired desktop editor application controller.
+#[allow(clippy::struct_excessive_bools)]
 pub struct EditorApp {
     pub shell: AppShell,
     pub current_path: Option<PathBuf>,
@@ -6555,7 +6556,7 @@ fn count_section_lines(sec: &Section) -> usize {
 fn acquire_upright_video_rgba<'a>(
     video: &'a mut dyn VideoProvider,
     frame: u32,
-    rot_deg: u16,
+    rot_deg: i32,
     owned_buf: &'a mut Vec<u8>,
 ) -> Option<(&'a [u8], usize, usize)> {
     let coded_w = video.width();

@@ -1780,10 +1780,7 @@ impl AppShell {
             Some(c) if is_aqua && c == LIGHT_DEFAULT_HEADER => {
                 Some(warm_c32([0xBB, 0xE4, 0xE6, 255]))
             }
-            Some(c)
-                if (is_light_base && c == LIGHT_DEFAULT_HEADER && warm_strength > 0)
-                    || c != LIGHT_DEFAULT_HEADER =>
-            {
+            Some(c) if c != LIGHT_DEFAULT_HEADER || (is_light_base && warm_strength > 0) => {
                 Some(warm_c32(c))
             }
             _ => None,
@@ -1792,10 +1789,7 @@ impl AppShell {
             Some(c) if is_aqua && c == LIGHT_DEFAULT_LINE_NUM => {
                 Some(warm_c32([0xE2, 0xE9, 0xC5, 255]))
             }
-            Some(c)
-                if (is_light_base && c == LIGHT_DEFAULT_LINE_NUM && warm_strength > 0)
-                    || c != LIGHT_DEFAULT_LINE_NUM =>
-            {
+            Some(c) if c != LIGHT_DEFAULT_LINE_NUM || (is_light_base && warm_strength > 0) => {
                 Some(warm_c32(c))
             }
             _ => None,
@@ -5859,6 +5853,7 @@ fn fmt_whole_u32(val: u32, buf: &mut [u8; 16]) -> &str {
     std::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
+#[allow(clippy::too_many_lines)]
 fn is_app_core_owned_command(cmd_id: &str) -> bool {
     matches!(
         cmd_id,
@@ -6232,9 +6227,9 @@ impl AppShell {
             scratch.clear();
             if let Some(ram) = ram_mib {
                 #[allow(clippy::cast_sign_loss)]
-                let ram_mb = ram.min(1_048_576.0).round() as u32;
+                let rounded_rss = ram.min(1_048_576.0).round() as u32;
                 let mut ram_buf = [0u8; 16];
-                let ram_s = fmt_whole_u32(ram_mb, &mut ram_buf);
+                let ram_s = fmt_whole_u32(rounded_rss, &mut ram_buf);
                 if !self.catalog.format_into(
                     "status-perf-overlay",
                     &[("fps", fps_s), ("ms", ms_s), ("ram", ram_s)],

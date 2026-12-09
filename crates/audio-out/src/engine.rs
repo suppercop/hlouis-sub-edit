@@ -557,6 +557,7 @@ enum SharedAttachState {
 }
 
 /// Pull-model renderer running on the audio thread. Allocates only in [`Engine::new`].
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
     rt_spatial: Option<crate::hlouis_spatial::RtSpatialRenderer>,
@@ -1460,7 +1461,7 @@ impl Engine {
         written
     }
 
-    #[inline(always)]
+    #[inline]
     fn post_process_output(
         &mut self,
         out: &mut [f32],
