@@ -5821,7 +5821,7 @@ extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *
                 return -202;
             fg.ctx->iformat = ts;
             if (!FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
-                !bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                !AudioStreamNeedsCodecParams(fg.ctx, -1))
                 return -203;
 
             AVStream *vs = avformat_new_stream(fg.ctx, nullptr);
@@ -5834,12 +5834,12 @@ extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *
             vs->time_base = AVRational{1, 90000};
             if (FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
                 FormatNeedsMpegtsStreamProbe(fg.ctx, true, false) ||
-                bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                AudioStreamNeedsCodecParams(fg.ctx, -1))
                 return -205;
 
             const int64_t orig_probe = fg.ctx->probesize;
             {
-                bs_shim_hooks::ScopedMpegtsProbeBump bump(fg.ctx, FormatNeedsMpegtsStreamProbe(fg.ctx, false, true));
+                ScopedMpegtsProbeBump bump(fg.ctx, FormatNeedsMpegtsStreamProbe(fg.ctx, false, true));
                 if (bump.Bumped || fg.ctx->probesize != orig_probe)
                     return -206;
             }
@@ -5852,12 +5852,12 @@ extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *
             as->codecpar->sample_rate = 48000;
             as->codecpar->ch_layout = AV_CHANNEL_LAYOUT_STEREO;
             if (!FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
-                !bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, static_cast<int>(as->index)))
+                !AudioStreamNeedsCodecParams(fg.ctx, static_cast<int>(as->index)))
                 return -208;
 
             as->codecpar->codec_id = AV_CODEC_ID_AAC;
             if (FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
-                bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                AudioStreamNeedsCodecParams(fg.ctx, -1))
                 return -209;
         }
 

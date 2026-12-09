@@ -261,10 +261,8 @@ pub fn duplicate_selected_with_active(
             if let Some(ev) = sec.get_event(orig_idx) {
                 let final_idx = insert_base + offset;
                 let mut dup = ev.clone_with_new_id();
-                let plen = ass_core::extradata::event_extradata_prefix_len(dup.text());
-                if plen > 0 {
-                    let stripped = dup.text()[plen..].to_owned();
-                    dup.set_text(stripped);
+                if dup.text().as_bytes().starts_with(b"{=") {
+                    strip_leading_extradata_prefix(&mut dup);
                 }
                 items.push((final_idx, dup));
                 new_selected.push(final_idx);
@@ -962,10 +960,8 @@ pub fn paste_lines(
         let mut ev = parse_ass_event_line(line).unwrap_or_else(|| {
             AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
         });
-        let plen = ass_core::extradata::event_extradata_prefix_len(ev.text());
-        if plen > 0 {
-            let stripped = ev.text()[plen..].to_owned();
-            ev.set_text(stripped);
+        if ev.text().as_bytes().starts_with(b"{=") {
+            strip_leading_extradata_prefix(&mut ev);
         }
         items.push((insert_at + offset, ev));
         offset += 1;
@@ -974,6 +970,16 @@ pub fn paste_lines(
         Ok(EditCommand::Batch(Vec::new()))
     } else {
         Ok(EditCommand::InsertEvents(items))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_leading_extradata_prefix(ev: &mut AssEvent) {
+    let plen = ass_core::extradata::event_extradata_prefix_len(ev.text());
+    if plen > 0 {
+        let stripped = ev.text()[plen..].to_owned();
+        ev.set_text(stripped);
     }
 }
 

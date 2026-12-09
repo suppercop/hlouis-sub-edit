@@ -229,7 +229,7 @@ fn detect_line_ending(text: &str) -> LineEnding {
 fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<LineEnding>)> {
     struct LineIter<'a> {
         rest: &'a str,
-        fast_lf_only: bool,
+        cr_only: bool,
     }
     impl<'a> Iterator for LineIter<'a> {
         type Item = (&'a str, Option<LineEnding>);
@@ -238,46 +238,40 @@ fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<Li
             if self.rest.is_empty() {
                 return None;
             }
-            if self.fast_lf_only {
+            if !self.cr_only {
                 if let Some(pos) = self.rest.find('\n') {
-                    let line = &self.rest[..pos];
+                    let (line, le) = if pos > 0 && self.rest.as_bytes()[pos - 1] == b'\r' {
+                        (&self.rest[..pos - 1], LineEnding::CrLf)
+                    } else {
+                        (&self.rest[..pos], LineEnding::Lf)
+                    };
                     self.rest = &self.rest[pos + 1..];
+                    return Some((line, Some(le)));
+                }
+                if let Some(cr) = self.rest.find('\r') {
+                    let line = &self.rest[..cr];
+                    self.rest = &self.rest[cr + 1..];
+                    self.cr_only = true;
                     return Some((line, Some(LineEnding::Lf)));
                 }
                 let line = self.rest;
                 self.rest = "";
                 return Some((line, None));
             }
-            let bytes = self.rest.as_bytes();
-            let mut pos = 0usize;
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                if b == b'\r' {
-                    let line = &self.rest[..pos];
-                    let (le, step) = if bytes.get(pos + 1) == Some(&b'\n') {
-                        (LineEnding::CrLf, 2)
-                    } else {
-                        (LineEnding::Lf, 1)
-                    };
-                    self.rest = &self.rest[pos + step..];
-                    return Some((line, Some(le)));
-                }
-                if b == b'\n' {
-                    let line = &self.rest[..pos];
-                    self.rest = &self.rest[pos + 1..];
-                    return Some((line, Some(LineEnding::Lf)));
-                }
-                pos += 1;
+            if let Some(cr) = self.rest.find('\r') {
+                let line = &self.rest[..cr];
+                self.rest = &self.rest[cr + 1..];
+                Some((line, Some(LineEnding::Lf)))
+            } else {
+                let line = self.rest;
+                self.rest = "";
+                Some((line, None))
             }
-            let line = self.rest;
-            self.rest = "";
-            Some((line, None))
         }
     }
-    let fast_lf_only = !has_cr(text.as_bytes());
     LineIter {
         rest: text,
-        fast_lf_only,
+        cr_only: false,
     }
 }
 

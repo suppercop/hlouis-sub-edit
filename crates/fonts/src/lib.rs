@@ -939,91 +939,119 @@ fn scan_override_block_depth<'a>(
             pos += 1;
         }
         let raw_tag = &text[tag_start..pos];
-        if raw_tag.is_empty() {
-            continue;
-        }
-        let tb = raw_tag.as_bytes();
-        match tb[0] {
-            b'f' if tb.len() >= 2 && tb[1] == b'n' => {
-                let val = raw_tag[2..].trim();
-                if val.is_empty() {
-                    *active_family = &current_style.family;
-                } else {
-                    *active_family = val.strip_prefix('@').unwrap_or(val);
-                }
-            }
-            b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *active_weight = current_style.weight;
-                } else if let Some(v) = parse_ascii_i32(val) {
-                    *active_weight = ass_bold_to_weight(v);
-                }
-            }
-            b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *active_italic = current_style.italic;
-                } else if let Some(v) = parse_ascii_i32(val) {
-                    *active_italic = v != 0;
-                }
-            }
-            b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *current_style = base_spec;
-                } else {
-                    let clean_name = val.strip_prefix('*').unwrap_or(val);
-                    if let Some(idx) = styles.lookup(clean_name) {
-                        *current_style = &styles.specs[idx];
-                    } else {
-                        warnings.push(FontCheckWarning::UnknownStyle {
-                            line: line_idx,
-                            style: clean_name.to_owned(),
-                        });
-                        *current_style = base_spec;
-                    }
-                }
-                *active_family = &current_style.family;
-                *active_weight = current_style.weight;
-                *active_italic = current_style.italic;
-            }
-            b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *drawing_level = 0;
-                } else if let Some(v) = parse_ascii_u32(val) {
-                    *drawing_level = v;
-                }
-            }
-            b't' => {
-                let after_t = raw_tag[1..].trim_start();
-                if depth < 8
-                    && let Some(paren_body) = after_t.strip_prefix('(')
-                {
-                    let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
-                    if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
-                        let _ = scan_override_block_depth(
-                            inner,
-                            rel,
-                            active_family,
-                            active_weight,
-                            active_italic,
-                            current_style,
-                            base_spec,
-                            styles,
-                            drawing_level,
-                            line_idx,
-                            warnings,
-                            depth + 1,
-                        );
-                    }
-                }
-            }
-            _ => {}
+        if !raw_tag.is_empty() {
+            apply_override_tag(
+                raw_tag,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth,
+            );
         }
     }
     len
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_override_tag<'a>(
+    raw_tag: &'a str,
+    active_family: &mut &'a str,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    drawing_level: &mut u32,
+    line_idx: usize,
+    warnings: &mut Vec<FontCheckWarning>,
+    depth: u8,
+) {
+    let tb = raw_tag.as_bytes();
+    match tb[0] {
+        b'f' if tb.len() >= 2 && tb[1] == b'n' => {
+            let val = raw_tag[2..].trim();
+            if val.is_empty() {
+                *active_family = &current_style.family;
+            } else {
+                *active_family = val.strip_prefix('@').unwrap_or(val);
+            }
+        }
+        b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *active_weight = current_style.weight;
+            } else if let Some(v) = parse_ascii_i32(val) {
+                *active_weight = ass_bold_to_weight(v);
+            }
+        }
+        b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *active_italic = current_style.italic;
+            } else if let Some(v) = parse_ascii_i32(val) {
+                *active_italic = v != 0;
+            }
+        }
+        b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *current_style = base_spec;
+            } else {
+                let clean_name = val.strip_prefix('*').unwrap_or(val);
+                if let Some(idx) = styles.lookup(clean_name) {
+                    *current_style = &styles.specs[idx];
+                } else {
+                    warnings.push(FontCheckWarning::UnknownStyle {
+                        line: line_idx,
+                        style: clean_name.to_owned(),
+                    });
+                    *current_style = base_spec;
+                }
+            }
+            *active_family = &current_style.family;
+            *active_weight = current_style.weight;
+            *active_italic = current_style.italic;
+        }
+        b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *drawing_level = 0;
+            } else if let Some(v) = parse_ascii_u32(val) {
+                *drawing_level = v;
+            }
+        }
+        b't' => {
+            let after_t = raw_tag[1..].trim_start();
+            if depth < 8
+                && let Some(paren_body) = after_t.strip_prefix('(')
+            {
+                let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
+                if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
+                    let _ = scan_override_block_depth(
+                        inner,
+                        rel,
+                        active_family,
+                        active_weight,
+                        active_italic,
+                        current_style,
+                        base_spec,
+                        styles,
+                        drawing_level,
+                        line_idx,
+                        warnings,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cold]

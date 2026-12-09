@@ -55,8 +55,8 @@ pub struct AssBitmap<'a> {
 
 mod ffi {
     use super::{
-        AssBitmap, RenderError, RenderStats, blend_rgb_swar, extract_loaded_header, fast_div_255,
-        find_events_section_header, find_format_line,
+        AssBitmap, RenderError, RenderStats, blend_rgb_swar, extract_fonts_section_signature,
+        extract_loaded_header, fast_div_255, find_events_section_header, find_format_line,
     };
     use libass_sys::{
         ASS_Event, ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library,
