@@ -1784,7 +1784,7 @@ fn flush_syl(
     *cur_has_k = false;
     *cur_hl_start = hl_end;
     *cur_text_start = out.text_arena.len();
-    (contiguous, inline_alignment)
+    contiguous
 }
 
 #[allow(clippy::too_many_lines)]
