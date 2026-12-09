@@ -111,14 +111,23 @@ fn encode_uniform(
         65536 * 255 / 219
     };
     let (coeff, scale, offset) = if depth == 10 {
-        let coeff = coeff
-            .map(|c| i32::try_from((i64::from(c) * 65536 + 32768) / i64::from(scale)).unwrap_or(0));
-        let offset = if config.full_range {
-            0
+        let coeff = if config.full_range {
+            coeff.map(|c| {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    ((i64::from(c) * 1020 + 511) / 1023) as i32
+                }
+            })
         } else {
-            326 * scale - 400 * 65536
+            coeff
         };
-        (coeff, scale, offset)
+        let scale_10 = if config.full_range {
+            (65536 * 1020 + 511) / 1023
+        } else {
+            scale
+        };
+        let offset_10 = if config.full_range { 0 } else { 64 };
+        (coeff, scale_10, offset_10)
     } else {
         (
             coeff.map(|c| (c + 4) >> 3),
@@ -592,14 +601,15 @@ impl VideoTexture {
         device: &Device,
         queue: &Queue,
         prev: Option<[&[u8]; 2]>,
-        curr: [&[u8]; 2],
         next: Option<[&[u8]; 2]>,
         strides: [u32; 2],
         deinterlace: DeinterlaceField,
     ) -> bool {
-        let use_temporal_planes =
-            deinterlace != DeinterlaceField::Off && (prev.is_some() || next.is_some());
-        if use_temporal_planes {
+        let (use_temporal_planes, temporal_pair) = match (prev, next) {
+            (Some(p), Some(n)) if deinterlace != DeinterlaceField::Off => (true, Some((p, n))),
+            _ => (false, None),
+        };
+        if let Some((prev_planes, next_planes)) = temporal_pair {
             let input = TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
             let size = self.size;
             let chroma_size = self.chroma_size;
@@ -615,8 +625,6 @@ impl VideoTexture {
                     texture(device, "video next chroma", chroma_size, uv_fmt, input),
                 ],
             });
-            let prev_planes = prev.unwrap_or(curr);
-            let next_planes = next.unwrap_or(curr);
             upload(queue, &temporal.prev[0], prev_planes[0], strides[0]);
             upload(queue, &temporal.prev[1], prev_planes[1], strides[1]);
             upload(queue, &temporal.next[0], next_planes[0], strides[0]);
@@ -687,7 +695,7 @@ impl VideoTexture {
         upload(queue, &self.planes[1], curr[1], strides[1]);
 
         let use_temporal_planes =
-            self.sync_temporal_planes(device, queue, prev, curr, next, strides, config.deinterlace);
+            self.sync_temporal_planes(device, queue, prev, next, strides, config.deinterlace);
 
         if let Some(overlay) = overlay {
             if !self
@@ -1608,6 +1616,129 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,210)\\bord0\\sh
         assert!(
             top_max > 150 && bot_max > 150,
             "top={top_max} bot={bot_max}"
+        );
+    }
+
+    #[test]
+    fn h14_01_p010_sdr_limited_range_endpoints_map_exactly_and_preserve_10bit_precision() {
+        // Verify uniform y_scale / y_offset first (deterministic even without GPU adapter).
+        let cfg = VideoColorConfig {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: false,
+            primaries: 1,
+            transfer: 1,
+            matrix: ColorSpaceMatrix::Bt709,
+            hdr_output: HdrOutputMode::EncodedPassthrough,
+            deinterlace: DeinterlaceField::Off,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            dither: false,
+        };
+        let words = encode_uniform(cfg, 10, [OverlayRect::default(); MAX_OVERLAY_BANDS], false);
+        let y_scale = i32::from_le_bytes(words[16..20].try_into().unwrap());
+        let y_offset = i32::from_le_bytes(words[20..24].try_into().unwrap());
+        assert_eq!(y_scale, 65536 * 255 / 219);
+        assert_eq!(y_offset, 64);
+
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        let (w, h) = (8u32, 8u32);
+        let mut tex = VideoTexture::new(&device, w, h, 10);
+
+        let (y_blk, uv_blk) = make_solid_p010(w, h, 64, 512, 512);
+        tex.upload_configured(
+            &device,
+            &queue,
+            [&y_blk, &uv_blk],
+            [w * 2, w * 2],
+            None,
+            cfg,
+        );
+        let rgba_blk = read_output_bytes(&device, &queue, tex.output(), 4);
+        assert_eq!(
+            &rgba_blk[..4],
+            &[0, 0, 0, 255],
+            "10-bit black Y=64 must be (0,0,0)"
+        );
+
+        let (y_wht, uv_wht) = make_solid_p010(w, h, 940, 512, 512);
+        tex.upload_configured(
+            &device,
+            &queue,
+            [&y_wht, &uv_wht],
+            [w * 2, w * 2],
+            None,
+            cfg,
+        );
+        let rgba_wht = read_output_bytes(&device, &queue, tex.output(), 4);
+        assert_eq!(
+            &rgba_wht[..4],
+            &[255, 255, 255, 255],
+            "10-bit white Y=940 must be (255,255,255)"
+        );
+
+        // BT.709 limited-range saturated red (R=255, G=0, B=0) -> Y=250, U=409, V=960
+        let (y_red, uv_red) = make_solid_p010(w, h, 250, 409, 960);
+        tex.upload_configured(
+            &device,
+            &queue,
+            [&y_red, &uv_red],
+            [w * 2, w * 2],
+            None,
+            cfg,
+        );
+        let rgba_red = read_output_bytes(&device, &queue, tex.output(), 4);
+        assert_eq!(&rgba_red[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn h14_03_single_temporal_neighbor_does_not_enable_gpu_temporal_bwdif() {
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        let (w, h) = (16u32, 16u32);
+        let mut tex = VideoTexture::new(&device, w, h, 8);
+        let y_prev = vec![200u8; (w * h) as usize];
+        let uv_prev = vec![128u8; ((w / 2) * (h / 2) * 2) as usize];
+        let mut y_curr = vec![16u8; (w * h) as usize];
+        for row in (1..h as usize).step_by(2) {
+            for x in 4..12 {
+                y_curr[row * w as usize + x] = 230;
+            }
+        }
+        let cfg = VideoColorConfig {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: true,
+            primaries: 1,
+            transfer: 1,
+            matrix: ColorSpaceMatrix::Bt709,
+            hdr_output: HdrOutputMode::EncodedPassthrough,
+            deinterlace: DeinterlaceField::TopFieldFirst,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            dither: false,
+        };
+        tex.upload_with_temporal(
+            &device,
+            &queue,
+            Some([&y_prev, &uv_prev]),
+            [&y_curr, &uv_prev],
+            None,
+            [w, w],
+            None,
+            cfg,
+        );
+        assert!(
+            !tex.has_temporal_buffers(),
+            "single temporal neighbor (next == None) must fall back to spatial ESTDIF"
+        );
+        let rgba = read_output_bytes(&device, &queue, tex.output(), 4);
+        assert!(
+            rgba[(3 * w as usize + 8) * 4] < 32,
+            "interpolated odd row must not leak combing tooth from curr when next == None"
         );
     }
 }

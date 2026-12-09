@@ -238,7 +238,7 @@ fn sample_chroma_bilinear_f(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: 
 }
 
 fn luma10(pixel: vec2<i32>) -> i32 {
-    return (i32(load_luma_u32(pixel) >> 6u) + 2) >> 2u;
+    return i32(load_luma_u32(pixel) >> 6u);
 }
 
 fn chroma10_row(cx: i32, row: i32, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<i32> {
@@ -248,7 +248,7 @@ fn chroma10_row(cx: i32, row: i32, tile_base: vec2<i32>, chroma_dim: vec2<i32>) 
     } else {
         c = vec2<i32>(round(load_chroma_wg_f(vec2(cx, row), tile_base, chroma_dim) * 1023.0));
     }
-    return c << vec2(5u);
+    return c;
 }
 
 fn rgb10(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<i32> {
@@ -258,10 +258,11 @@ fn rgb10(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<
     let a = chroma10_row(cx, max(0, y), tile_base, chroma_dim);
     let b = chroma10_row(cx, min(last_row, y + 1), tile_base, chroma_dim);
     let weight = select(3, 1, (pixel.y & 1) != 0);
-    let uv = clamp((a * (4 - weight) + b * weight + 256) >> vec2(9u), vec2(0), vec2(255));
-    let offsets = (uv.yxxy * color.coefficients >> vec4(16u)) - (color.coefficients >> vec4(9u));
-    let yuv = vec3(luma10(pixel)) + vec3(offsets.x, offsets.z + offsets.w, offsets.y);
-    return (yuv * color.y_scale + vec3(color.y_offset + 32768)) >> vec3(16u);
+    let uv10 = clamp((a * (4 - weight) + b * weight + 2) >> vec2(2u), vec2(0), vec2(1023)) - vec2(512);
+    let y_term = (luma10(pixel) - color.y_offset) * color.y_scale;
+    let c_terms = uv10.yxxy * color.coefficients;
+    let rgb_fixed = vec3(y_term) + vec3(c_terms.x, c_terms.z + c_terms.w, c_terms.y);
+    return (rgb_fixed + vec3(131072)) >> vec3(18u);
 }
 
 fn rgb8(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<i32> {

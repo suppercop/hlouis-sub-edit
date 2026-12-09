@@ -728,6 +728,10 @@ fn planar_format(
 }
 
 impl VideoProvider for BestSourceProvider {
+    fn selected_track(&self) -> Option<i32> {
+        Some(self.track())
+    }
+
     fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
         Some(&self.time_map)
     }
@@ -1006,5 +1010,67 @@ mod tests {
         assert_eq!((info.fps_num, info.fps_den), (24_000, 1_001));
         assert_eq!(info.frame_pts_ms, vec![0, 42, 83, 125, 167]);
         assert!(tmap.pts_ns.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn h13_07_bestsource_selected_track_reports_open_stream_index() {
+        let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+                    |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                let exe = native.join("tools").join("ffmpeg.exe");
+                exe.exists().then_some(exe)
+            });
+        let Some(ffmpeg) = ffmpeg else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis-w17-bs-track-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let clip = dir.join("multi_video.mkv");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=32x32:r=24:d=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=32x32:r=24:d=0.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed generating clip");
+        let cancel = AtomicBool::new(false);
+        let opts = BestSourceOptions {
+            track: 1,
+            threads: 1,
+            cache: IndexCache::Disabled,
+        };
+        let provider = BestSourceProvider::open_with_progress(&clip, &opts, &cancel, |_, _| {})
+            .expect("open track 1");
+        assert_eq!(provider.selected_track(), Some(1));
+        drop(provider);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

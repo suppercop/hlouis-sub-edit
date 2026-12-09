@@ -639,7 +639,7 @@ pub fn deinterlace_plane_u8_into(
     };
 
     let has_temporal =
-        !std::ptr::eq(prev.as_ptr(), curr.as_ptr()) || !std::ptr::eq(next.as_ptr(), curr.as_ptr());
+        !std::ptr::eq(prev.as_ptr(), curr.as_ptr()) && !std::ptr::eq(next.as_ptr(), curr.as_ptr());
 
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = is_x86_feature_detected!("avx2");
@@ -706,6 +706,35 @@ pub fn deinterlace_plane_u16_into(
     field: DeinterlaceField,
     dst: &mut [u8],
 ) {
+    deinterlace_plane_u16_depth_into(
+        prev,
+        curr,
+        next,
+        width,
+        height,
+        stride_bytes,
+        shift,
+        10,
+        field,
+        dst,
+    );
+}
+
+/// Deinterlaces a high-bit-depth (`9..=16` bits) little-endian luma plane into `dst` (`stride_bytes`
+/// in bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn deinterlace_plane_u16_depth_into(
+    prev: &[u8],
+    curr: &[u8],
+    next: &[u8],
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    shift: u32,
+    bit_depth: u8,
+    field: DeinterlaceField,
+    dst: &mut [u8],
+) {
     let Some(row_bytes) = width.checked_mul(2) else {
         return;
     };
@@ -734,25 +763,30 @@ pub fn deinterlace_plane_u16_into(
         return;
     };
 
+    let depth = u32::from(bit_depth.clamp(1, 16));
+    let max_u16 = u16::try_from((1u32 << depth) - 1).unwrap_or(u16::MAX);
+    let max_val = f32::from(max_u16);
+    let inv_max = 1.0 / max_val;
+
     let has_temporal =
-        !std::ptr::eq(prev.as_ptr(), curr.as_ptr()) || !std::ptr::eq(next.as_ptr(), curr.as_ptr());
+        !std::ptr::eq(prev.as_ptr(), curr.as_ptr()) && !std::ptr::eq(next.as_ptr(), curr.as_ptr());
     let prev_v = PlaneU16 {
         data: prev,
         stride: stride_bytes,
         shift,
-        inv_max: 1.0 / 1023.0,
+        inv_max,
     };
     let curr_v = PlaneU16 {
         data: curr,
         stride: stride_bytes,
         shift,
-        inv_max: 1.0 / 1023.0,
+        inv_max,
     };
     let next_v = PlaneU16 {
         data: next,
         stride: stride_bytes,
         shift,
-        inv_max: 1.0 / 1023.0,
+        inv_max,
     };
 
     for y in 0..height {
@@ -775,7 +809,7 @@ pub fn deinterlace_plane_u16_into(
                 has_temporal,
             );
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let code = ((v * 1023.0).round().clamp(0.0, 1023.0) as u16) << shift;
+            let code = ((v * max_val).round().clamp(0.0, max_val) as u16) << shift;
             let bytes = code.to_le_bytes();
             let px_off = off + x * 2;
             dst[px_off] = bytes[0];
@@ -1054,6 +1088,79 @@ mod tests {
                         "mismatch has_temporal={has_t} ({col_x},{row_y}): got={got} expected={expected}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn h14_03_half_missing_temporal_neighbor_does_not_leak_curr_combing() {
+        let (w, h) = (32usize, 16usize);
+        let prev = vec![0u8; w * h];
+        let mut curr = vec![0u8; w * h];
+        for y in (1..h).step_by(2) {
+            for x in 10..20 {
+                curr[y * w + x] = 240;
+            }
+        }
+        // `prev != curr` while `next == curr` must use spatial ESTDIF, never leaking odd-row teeth.
+        let out = deinterlace_plane_u8(
+            &prev,
+            &curr,
+            &curr,
+            w,
+            h,
+            w,
+            DeinterlaceField::TopFieldFirst,
+        );
+        for y in (1..h).step_by(2) {
+            for x in 10..20 {
+                assert_eq!(
+                    out[y * w + x],
+                    0,
+                    "half-temporal leaked combing tooth at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn h14_10_u16_depth_preserves_12bit_values_above_1023() {
+        let (w, h) = (24usize, 16usize);
+        let stride = w * 2;
+        let mut frame = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Kept even rows = uniform 3600 (above 1023!), odd rows have combed notch.
+                let code = if y % 2 == 0 {
+                    3600u16
+                } else if (6..16).contains(&x) {
+                    200u16
+                } else {
+                    3600u16
+                };
+                let b = code.to_le_bytes();
+                frame[y * stride + x * 2] = b[0];
+                frame[y * stride + x * 2 + 1] = b[1];
+            }
+        }
+        let mut dst = vec![0u8; stride * h];
+        deinterlace_plane_u16_depth_into(
+            &frame,
+            &frame,
+            &frame,
+            w,
+            h,
+            stride,
+            0,
+            12,
+            DeinterlaceField::TopFieldFirst,
+            &mut dst,
+        );
+        for y in (1..h).step_by(2) {
+            for x in 6..16 {
+                let off = y * stride + x * 2;
+                let v = u16::from_le_bytes([dst[off], dst[off + 1]]);
+                assert_eq!(v, 3600, "12-bit code clamped or combed at ({x},{y}): {v}");
             }
         }
     }
