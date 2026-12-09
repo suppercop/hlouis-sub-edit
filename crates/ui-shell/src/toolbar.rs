@@ -1,4 +1,4 @@
-//! Cached 27-icon multi-color Cyber-HUD main toolbar atlas (7 clusters, 6 dividers),
+//! Cached 25-icon multi-color Cyber-HUD main toolbar atlas (6 clusters, 5 dividers),
 //! `LINEAR` UV-inset rendering, iOS spring physics, and dynamic hotkey tooltips (`0` steady-frame
 //! heap allocations and `0` idle repaints).
 
@@ -13,9 +13,9 @@ use ui_theme::{
     spring_icon_rect, step_spring_button,
 };
 
-/// Exact number of main toolbar buttons (7 clusters, 6 vertical dividers).
-pub(crate) const TOOLBAR_ICON_COUNT: usize = 27;
-const CLUSTER_DIVIDER_COUNT: usize = 6;
+/// Exact number of main toolbar buttons (6 clusters, 5 vertical dividers).
+pub(crate) const TOOLBAR_ICON_COUNT: usize = 25;
+const CLUSTER_DIVIDER_COUNT: usize = 5;
 const TOOLBAR_ICON_PAD_PX: usize = 2;
 const BTN_GAP: f32 = 2.0;
 /// `6 px` horizontal margin left + `1 px` rule + `6 px` horizontal margin right.
@@ -28,9 +28,10 @@ pub(crate) struct ToolbarContextFlags {
     pub(crate) can_undo: bool,
     pub(crate) can_redo: bool,
     pub(crate) has_video: bool,
+    pub(crate) has_keyframes: bool,
     pub(crate) has_active_line: bool,
-    pub(crate) detached_video: bool,
     pub(crate) spellcheck_enabled: bool,
+    pub(crate) hide_overrides_mode: u8,
 }
 
 impl ToolbarContextFlags {
@@ -38,11 +39,14 @@ impl ToolbarContextFlags {
     const fn disabled_and_active_masks(self) -> (u32, u32) {
         let mut disabled = 0u32;
         if !self.has_video || !self.has_active_line {
-            disabled |= (1 << ToolbarIcon::JumpStart as u32) | (1 << ToolbarIcon::JumpEnd as u32);
+            disabled |= (1 << ToolbarIcon::JumpStart as u32)
+                | (1 << ToolbarIcon::JumpEnd as u32)
+                | (1 << ToolbarIcon::SnapStart as u32)
+                | (1 << ToolbarIcon::SnapEnd as u32)
+                | (1 << ToolbarIcon::ShiftToFrame as u32);
         }
-        if !self.has_video {
-            disabled |=
-                (1 << ToolbarIcon::SaveScreenshot as u32) | (1 << ToolbarIcon::SaveRawFrame as u32);
+        if !self.has_active_line || (!self.has_video && !self.has_keyframes) {
+            disabled |= 1 << ToolbarIcon::SnapScene as u32;
         }
         if !self.can_undo {
             disabled |= 1 << ToolbarIcon::Undo as u32;
@@ -52,11 +56,11 @@ impl ToolbarContextFlags {
         }
 
         let mut active = 0u32;
-        if self.detached_video {
-            active |= 1 << ToolbarIcon::DetachVideo as u32;
-        }
         if self.spellcheck_enabled {
             active |= 1 << ToolbarIcon::SpellChecker as u32;
+        }
+        if self.hide_overrides_mode != 0 {
+            active |= 1 << ToolbarIcon::CycleTags as u32;
         }
         (disabled, active)
     }
@@ -69,36 +73,33 @@ pub(crate) enum ToolbarIcon {
     NewSubtitles = 0,
     OpenSubtitles = 1,
     SaveSubtitles = 2,
-    // Cluster 2 — Jump & Media (3)
-    JumpStart = 3,
-    JumpEnd = 4,
-    DetachVideo = 5,
-    // Cluster 3 — Lossless Video Screenshots (2)
-    SaveScreenshot = 6,
-    SaveRawFrame = 7,
-    // Cluster 4 — Undo / Redo & Find (3)
-    Undo = 8,
-    Redo = 9,
-    FindReplace = 10,
-    // Cluster 5 — Styles & Script (4)
-    StylesManager = 11,
-    Properties = 12,
-    Attachments = 13,
-    FontsCollector = 14,
-    // Cluster 6 — Timing, Translation & Quality Tools (8)
-    SelectLines = 15,
-    SpellChecker = 16,
-    ShiftTimes = 17,
-    TimingPostProcessor = 18,
-    KanjiTimer = 19,
-    TranslationAssistant = 20,
-    StylingAssistant = 21,
-    ResampleResolution = 22,
-    // Cluster 7 — Automation, Sign Tracker, Karaoke & Preferences (4)
-    AutomationManager = 23,
-    SignMotionTracker = 24,
-    KaraokeTemplates = 25,
-    Preferences = 26,
+    // Cluster 2 — Video Jump & Timing Snap (7)
+    JumpTo = 3,
+    JumpStart = 4,
+    JumpEnd = 5,
+    SnapStart = 6,
+    SnapEnd = 7,
+    SnapScene = 8,
+    ShiftToFrame = 9,
+    // Cluster 3 — Time Adjust, Undo / Redo & Find (5)
+    ShiftTimes = 10,
+    TimingPostProcessor = 11,
+    Undo = 12,
+    Redo = 13,
+    FindReplace = 14,
+    // Cluster 4 — Styles, Properties, Fonts, Spell & Resample (5)
+    StylesManager = 15,
+    Properties = 16,
+    FontsCollector = 17,
+    SpellChecker = 18,
+    ResampleResolution = 19,
+    // Cluster 5 — Automation & Karaoke Templater (2)
+    AutomationManager = 20,
+    KaraokeTemplates = 21,
+    // Cluster 6 — Sign Tracker, Tag Hiding Cycle & Preferences (3)
+    SignMotionTracker = 22,
+    CycleTags = 23,
+    Preferences = 24,
 }
 
 pub(crate) struct ToolbarButtonDef {
@@ -111,7 +112,7 @@ pub(crate) struct ToolbarButtonDef {
 }
 
 pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
-    // Cluster 1 — Subtitle File (3, no Open Video)
+    // Cluster 1 — Subtitle File (3)
     ToolbarButtonDef {
         icon: ToolbarIcon::NewSubtitles,
         cmd_id: "subtitle/new",
@@ -133,13 +134,20 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         fallback_en: "Save subtitles",
         sep_before: false,
     },
-    // Cluster 2 — Jump & Media (3)
+    // Cluster 2 — Video Jump & Timing Snap (7)
+    ToolbarButtonDef {
+        icon: ToolbarIcon::JumpTo,
+        cmd_id: "video/jump",
+        ftl_key: "tb-main-jump-to",
+        fallback_en: "Jump to...",
+        sep_before: true,
+    },
     ToolbarButtonDef {
         icon: ToolbarIcon::JumpStart,
         cmd_id: "video/jump/start",
         ftl_key: "tb-main-jump-start",
         fallback_en: "Jump Video to Start",
-        sep_before: true,
+        sep_before: false,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::JumpEnd,
@@ -149,34 +157,54 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::DetachVideo,
-        cmd_id: "video/detach",
-        ftl_key: "tb-main-detach",
-        fallback_en: "Detach Video",
+        icon: ToolbarIcon::SnapStart,
+        cmd_id: "time/snap/start_video",
+        ftl_key: "tb-main-snap-start",
+        fallback_en: "Snap Start to Video",
         sep_before: false,
     },
-    // Cluster 3 — Lossless Native-Res Video Screenshots (2)
     ToolbarButtonDef {
-        icon: ToolbarIcon::SaveScreenshot,
-        cmd_id: "video/frame/save",
-        ftl_key: "tb-main-save-frame",
-        fallback_en: "Save Video Screenshot (with Subtitles)",
+        icon: ToolbarIcon::SnapEnd,
+        cmd_id: "time/snap/end_video",
+        ftl_key: "tb-main-snap-end",
+        fallback_en: "Snap End to Video",
+        sep_before: false,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SnapScene,
+        cmd_id: "time/snap/scene",
+        ftl_key: "tb-main-snap-scene",
+        fallback_en: "Snap to Scene",
+        sep_before: false,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::ShiftToFrame,
+        cmd_id: "time/frame/current",
+        ftl_key: "tb-main-shift-to-frame",
+        fallback_en: "Shift to Current Frame",
+        sep_before: false,
+    },
+    // Cluster 3 — Time Adjust, Undo / Redo & Find (5)
+    ToolbarButtonDef {
+        icon: ToolbarIcon::ShiftTimes,
+        cmd_id: "time/shift",
+        ftl_key: "tb-main-shift-times",
+        fallback_en: "Shift Times",
         sep_before: true,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::SaveRawFrame,
-        cmd_id: "video/frame/save/raw",
-        ftl_key: "tb-main-save-frame-raw",
-        fallback_en: "Save Raw Video Frame (without Subtitles)",
+        icon: ToolbarIcon::TimingPostProcessor,
+        cmd_id: "tool/timing_processor",
+        ftl_key: "tb-main-postprocess",
+        fallback_en: "Timing Post-Processor",
         sep_before: false,
     },
-    // Cluster 4 — Undo / Redo & Find (3)
     ToolbarButtonDef {
         icon: ToolbarIcon::Undo,
         cmd_id: "edit/undo",
         ftl_key: "tb-main-undo",
         fallback_en: "Undo",
-        sep_before: true,
+        sep_before: false,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::Redo,
@@ -192,7 +220,7 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         fallback_en: "Find & Replace",
         sep_before: false,
     },
-    // Cluster 5 — Styles & Script (4)
+    // Cluster 4 — Styles, Properties, Fonts, Spell & Resample (5)
     ToolbarButtonDef {
         icon: ToolbarIcon::StylesManager,
         cmd_id: "tool/styles_manager",
@@ -204,14 +232,7 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         icon: ToolbarIcon::Properties,
         cmd_id: "subtitle/properties",
         ftl_key: "tb-main-properties",
-        fallback_en: "Properties",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Attachments,
-        cmd_id: "subtitle/attachment",
-        ftl_key: "tb-main-attachments",
-        fallback_en: "Attachment List",
+        fallback_en: "Script Properties",
         sep_before: false,
     },
     ToolbarButtonDef {
@@ -221,54 +242,11 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         fallback_en: "Fonts Collector",
         sep_before: false,
     },
-    // Cluster 6 — Timing, Translation & Quality Tools (8)
-    ToolbarButtonDef {
-        icon: ToolbarIcon::SelectLines,
-        cmd_id: "tool/line/select",
-        ftl_key: "tb-main-select-lines",
-        fallback_en: "Select Lines",
-        sep_before: true,
-    },
     ToolbarButtonDef {
         icon: ToolbarIcon::SpellChecker,
         cmd_id: "subtitle/spellcheck",
         ftl_key: "tb-main-spellcheck",
         fallback_en: "Spell Checker",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::ShiftTimes,
-        cmd_id: "time/shift",
-        ftl_key: "tb-main-shift-times",
-        fallback_en: "Shift Times",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::TimingPostProcessor,
-        cmd_id: "tool/timing_processor",
-        ftl_key: "tb-main-postprocess",
-        fallback_en: "Timing Post-Processor",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::KanjiTimer,
-        cmd_id: "tool/kanji_timer",
-        ftl_key: "tb-main-kanji-timer",
-        fallback_en: "Kanji Timer",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::TranslationAssistant,
-        cmd_id: "tool/translation_assistant",
-        ftl_key: "tb-main-translation",
-        fallback_en: "Translation Assistant",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::StylingAssistant,
-        cmd_id: "tool/styling_assistant",
-        ftl_key: "tb-main-styling",
-        fallback_en: "Styling Assistant",
         sep_before: false,
     },
     ToolbarButtonDef {
@@ -278,7 +256,7 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         fallback_en: "Resample Resolution",
         sep_before: false,
     },
-    // Cluster 7 — Automation, Sign Tracker, Karaoke & Preferences (4)
+    // Cluster 5 — Automation & Karaoke Templater (2)
     ToolbarButtonDef {
         icon: ToolbarIcon::AutomationManager,
         cmd_id: "automation/manager",
@@ -287,17 +265,25 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         sep_before: true,
     },
     ToolbarButtonDef {
+        icon: ToolbarIcon::KaraokeTemplates,
+        cmd_id: "automation/kara_templater",
+        ftl_key: "tb-main-karaoke-templater",
+        fallback_en: "Apply Karaoke Template",
+        sep_before: false,
+    },
+    // Cluster 6 — Sign Tracker, Tag Hiding Cycle & Preferences (3)
+    ToolbarButtonDef {
         icon: ToolbarIcon::SignMotionTracker,
         cmd_id: "automation/motion_tracker",
         ftl_key: "tb-main-tracker",
         fallback_en: "Sign & Motion Tracker",
-        sep_before: false,
+        sep_before: true,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::KaraokeTemplates,
-        cmd_id: "automation/kara_templater",
-        ftl_key: "tb-main-karaoke-templater",
-        fallback_en: "Apply Karaoke Templates",
+        icon: ToolbarIcon::CycleTags,
+        cmd_id: "grid/tag_cycle_hiding",
+        ftl_key: "tb-main-cycle-tags",
+        fallback_en: "Cycle Tag Hiding Mode",
         sep_before: false,
     },
     ToolbarButtonDef {
@@ -349,7 +335,7 @@ fn toolbar_atlas_dims_for_ppp(ppp: f32) -> (usize, usize) {
 }
 
 pub(crate) struct ToolbarStripCache {
-    tooltip_key: Option<(Locale, u64)>,
+    tooltip_key: Option<(Locale, u64, u8)>,
     tooltips: [String; TOOLBAR_ICON_COUNT],
     atlas: Option<egui::TextureHandle>,
     atlas_key: Option<(usize, bool, [u32; 9])>,
@@ -379,14 +365,41 @@ impl Default for ToolbarStripCache {
 }
 
 impl ToolbarStripCache {
-    pub(crate) fn sync_tooltips(&mut self, catalog: &Catalog, commands: &CommandRegistry) {
-        let key = (catalog.locale(), commands.custom_bindings_hash());
+    pub(crate) fn sync_tooltips(
+        &mut self,
+        catalog: &Catalog,
+        commands: &CommandRegistry,
+        hide_overrides_mode: u8,
+    ) {
+        let key = (
+            catalog.locale(),
+            commands.custom_bindings_hash(),
+            hide_overrides_mode,
+        );
         if self.tooltip_key == Some(key) {
             return;
         }
         let is_vi = catalog.locale() == Locale::Vi;
         for (i, def) in TOOLBAR_BUTTONS.iter().enumerate() {
-            let base = catalog.get(def.ftl_key).unwrap_or(def.fallback_en);
+            let base = if def.icon == ToolbarIcon::CycleTags {
+                let (state_key, state_fallback) = match hide_overrides_mode {
+                    0 => (
+                        "tb-main-cycle-tags-show",
+                        "Cycle Tag Hiding Mode: Show Tags",
+                    ),
+                    2 => (
+                        "tb-main-cycle-tags-hide",
+                        "Cycle Tag Hiding Mode: Hide Tags",
+                    ),
+                    _ => (
+                        "tb-main-cycle-tags-simplify",
+                        "Cycle Tag Hiding Mode: Simplify Tags",
+                    ),
+                };
+                catalog.get(state_key).unwrap_or(state_fallback)
+            } else {
+                catalog.get(def.ftl_key).unwrap_or(def.fallback_en)
+            };
             let slot = &mut self.tooltips[i];
             slot.clear();
             slot.push_str(base);
@@ -503,7 +516,7 @@ impl ToolbarStripCache {
         self.mesh_key = Some(mesh_key);
     }
 
-    /// Renders all 27 toolbar icons across 7 clusters (+ 6 dividers) centered inside `strip_h`.
+    /// Renders all 25 toolbar icons across 6 clusters (+ 5 dividers) centered inside `strip_h`.
     /// Returns `(clicked_command_id, allocated_strip_rect)`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
@@ -517,7 +530,7 @@ impl ToolbarStripCache {
         strip_h: f32,
         flags: ToolbarContextFlags,
     ) -> (Option<&'static str>, Rect) {
-        self.sync_tooltips(catalog, commands);
+        self.sync_tooltips(catalog, commands, flags.hide_overrides_mode);
         let (atlas_id, cell_px) = ensure_toolbar_icon_atlas(
             ui.ctx(),
             &mut self.atlas,
@@ -528,8 +541,8 @@ impl ToolbarStripCache {
         );
         self.atlas_cell_px = cell_px;
 
-        let btn_side = (strip_h - 7.0).clamp(24.0, 26.0);
-        let icon_side = (btn_side - 6.0).clamp(18.0, 20.0);
+        let btn_side = (strip_h - 7.0).clamp(23.5, 26.0);
+        let icon_side = (btn_side - 6.0).clamp(17.5, 20.0);
         let (btn_xs, sep_xs, total_w) = compute_strip_positions(btn_side);
         let eff_h = strip_h.max(btn_side + 2.0);
         let (strip_rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, eff_h), Sense::click());
@@ -554,7 +567,7 @@ impl ToolbarStripCache {
                 (None, None, false)
             };
 
-        // Hit-test pointer against the 27 button boxes only when hovered or pressed.
+        // Hit-test pointer against the 25 button boxes only when hovered or pressed.
         let mut strip_hovered_idx: Option<usize> = None;
         let pointer_pos = resp.hover_pos().or_else(|| {
             resp.is_pointer_button_down_on()
@@ -576,7 +589,7 @@ impl ToolbarStripCache {
         let hovered_idx = a11y_hovered.or(strip_hovered_idx);
         let pointer_down = resp.is_pointer_button_down_on() || a11y_pointer_down;
 
-        // Paint 6 subtle 1 px cluster dividers with 6 px horizontal margin.
+        // Paint 5 subtle 1 px cluster dividers with 6 px horizontal margin.
         {
             let p = ui.painter();
             let sep_col = rgba(pal.border);
@@ -759,55 +772,57 @@ pub(crate) fn build_toolbar_icon_atlas(inner_px: usize, pal: &Palette) -> egui::
             ToolbarIcon::NewSubtitles => draw_menu_icon(&mut s, MenuIcon::NewSubtitles, pal),
             ToolbarIcon::OpenSubtitles => draw_menu_icon(&mut s, MenuIcon::OpenSubtitles, pal),
             ToolbarIcon::SaveSubtitles => draw_menu_icon(&mut s, MenuIcon::SaveSubtitles, pal),
+            ToolbarIcon::JumpTo => draw_menu_icon(&mut s, MenuIcon::JumpTo, pal),
             ToolbarIcon::JumpStart => draw_menu_icon(&mut s, MenuIcon::JumpToStart, pal),
             ToolbarIcon::JumpEnd => draw_menu_icon(&mut s, MenuIcon::JumpToEnd, pal),
-            ToolbarIcon::DetachVideo => draw_menu_icon(&mut s, MenuIcon::DetachVideo, pal),
-            ToolbarIcon::SaveScreenshot => {
-                // Multi-color Cyber-HUD frame + subtitle bar + camera shutter lens
-                s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.2, c.cyber_fill);
-                s.stroke_rect(1.8, 3.0, 14.2, 13.0, 1.2, 1.15, c.fg);
-                s.fill_circle(8.0, 7.3, 2.3, c.cyber);
-                s.fill_circle(8.0, 7.3, 0.9, c.warn);
-                s.fill_rect(3.8, 10.6, 12.2, 12.1, 0.5, c.emerald);
-                s.fill_circle(12.2, 4.9, 1.0, c.warn);
+            ToolbarIcon::SnapStart => draw_menu_icon(&mut s, MenuIcon::SnapStartToVideo, pal),
+            ToolbarIcon::SnapEnd => draw_menu_icon(&mut s, MenuIcon::SnapEndToVideo, pal),
+            ToolbarIcon::SnapScene => draw_menu_icon(&mut s, MenuIcon::SnapToScene, pal),
+            ToolbarIcon::ShiftToFrame => {
+                draw_menu_icon(&mut s, MenuIcon::ShiftToCurrentFrame, pal);
             }
-            ToolbarIcon::SaveRawFrame => {
-                // Multi-color Cyber-HUD raw video frame (empty center viewfinder, no subtitle bar)
-                s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.2, c.panel_fill);
-                s.stroke_rect(1.8, 3.0, 14.2, 13.0, 1.2, 1.15, c.blue);
-                s.stroke_circle(8.0, 8.0, 2.7, 1.2, c.fg);
-                s.fill_circle(8.0, 8.0, 1.1, c.warn);
-                s.fill_circle(12.2, 4.9, 1.0, c.err);
+            ToolbarIcon::ShiftTimes => draw_menu_icon(&mut s, MenuIcon::ShiftTimes, pal),
+            ToolbarIcon::TimingPostProcessor => {
+                draw_menu_icon(&mut s, MenuIcon::TimingPostProcessor, pal);
             }
             ToolbarIcon::Undo => draw_menu_icon(&mut s, MenuIcon::Undo, pal),
             ToolbarIcon::Redo => draw_menu_icon(&mut s, MenuIcon::Redo, pal),
             ToolbarIcon::FindReplace => draw_menu_icon(&mut s, MenuIcon::FindReplace, pal),
             ToolbarIcon::StylesManager => draw_menu_icon(&mut s, MenuIcon::StylesManager, pal),
             ToolbarIcon::Properties => draw_menu_icon(&mut s, MenuIcon::Properties, pal),
-            ToolbarIcon::Attachments => draw_menu_icon(&mut s, MenuIcon::Attachments, pal),
             ToolbarIcon::FontsCollector => draw_menu_icon(&mut s, MenuIcon::FontsCollector, pal),
-            ToolbarIcon::SelectLines => draw_menu_icon(&mut s, MenuIcon::SelectLines, pal),
             ToolbarIcon::SpellChecker => draw_menu_icon(&mut s, MenuIcon::SpellCheck, pal),
-            ToolbarIcon::ShiftTimes => draw_menu_icon(&mut s, MenuIcon::ShiftTimes, pal),
-            ToolbarIcon::TimingPostProcessor => {
-                draw_menu_icon(&mut s, MenuIcon::TimingPostProcessor, pal);
-            }
-            ToolbarIcon::KanjiTimer => draw_menu_icon(&mut s, MenuIcon::KanjiTimer, pal),
-            ToolbarIcon::TranslationAssistant => {
-                draw_menu_icon(&mut s, MenuIcon::TranslationAssistant, pal);
-            }
-            ToolbarIcon::StylingAssistant => {
-                draw_menu_icon(&mut s, MenuIcon::StylingAssistant, pal);
-            }
             ToolbarIcon::ResampleResolution => {
                 draw_menu_icon(&mut s, MenuIcon::ResampleResolution, pal);
             }
             ToolbarIcon::AutomationManager => {
                 draw_menu_icon(&mut s, MenuIcon::AutomationManager, pal);
             }
-            ToolbarIcon::SignMotionTracker => draw_menu_icon(&mut s, MenuIcon::MotionTracker, pal),
             ToolbarIcon::KaraokeTemplates => {
                 draw_menu_icon(&mut s, MenuIcon::KaraokeTemplater, pal);
+            }
+            ToolbarIcon::SignMotionTracker => draw_menu_icon(&mut s, MenuIcon::MotionTracker, pal),
+            ToolbarIcon::CycleTags => {
+                // Multi-color Cyber-HUD `{...}` tag cycle badge + arrow accents
+                s.fill_rect(1.6, 2.4, 14.4, 13.6, 2.0, c.cyber_fill);
+                s.stroke_rect(1.6, 2.4, 14.4, 13.6, 2.0, 1.0, c.cyber);
+                // Left curly brace `{`
+                s.line(6.2, 4.4, 4.7, 5.2, 1.35, c.fg);
+                s.line(4.7, 5.2, 4.7, 7.2, 1.35, c.fg);
+                s.line(4.7, 7.2, 3.6, 8.0, 1.35, c.fg);
+                s.line(3.6, 8.0, 4.7, 8.8, 1.35, c.fg);
+                s.line(4.7, 8.8, 4.7, 10.8, 1.35, c.fg);
+                s.line(4.7, 10.8, 6.2, 11.6, 1.35, c.fg);
+                // Right curly brace `}`
+                s.line(9.8, 4.4, 11.3, 5.2, 1.35, c.fg);
+                s.line(11.3, 5.2, 11.3, 7.2, 1.35, c.fg);
+                s.line(11.3, 7.2, 12.4, 8.0, 1.35, c.fg);
+                s.line(12.4, 8.0, 11.3, 8.8, 1.35, c.fg);
+                s.line(11.3, 8.8, 11.3, 10.8, 1.35, c.fg);
+                s.line(11.3, 10.8, 9.8, 11.6, 1.35, c.fg);
+                // Cycle status dots (show/simplify/hide accents)
+                s.fill_circle(8.0, 6.3, 1.0, c.warn);
+                s.fill_circle(8.0, 9.8, 1.05, c.emerald);
             }
             ToolbarIcon::Preferences => draw_menu_icon(&mut s, MenuIcon::Preferences, pal),
         }

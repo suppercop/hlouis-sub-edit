@@ -191,18 +191,30 @@ impl I18n {
 
 fn build_plain_cache(source: &'static str) -> PlainMap {
     let mut map = HashMap::with_capacity_and_hasher(128, BuildHasherDefault::default());
+    let mut cur_plain: Option<(&'static str, &'static str)> = None;
     for raw_line in source.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
+        if raw_line.len() > trimmed_start.len() {
+            // Multiline continuation belongs to the previous message; delegate it to FluentBundle.
+            cur_plain = None;
+            continue;
+        }
+        if let Some((k, v)) = cur_plain.take() {
+            map.insert(k, v);
+        }
+        if let Some((k, v)) = raw_line.split_once('=') {
             let key = k.trim();
             let val = v.trim();
             if !key.is_empty() && !val.is_empty() && !val.as_bytes().contains(&b'{') {
-                map.insert(key, val);
+                cur_plain = Some((key, val));
             }
         }
+    }
+    if let Some((k, v)) = cur_plain.take() {
+        map.insert(k, v);
     }
     map
 }
@@ -336,5 +348,23 @@ mod tests {
     fn bad_arg_name_triggers_debug_assert() {
         let i18n = I18n::new(Locale::En).expect("init i18n");
         let _ = i18n.tr_args("status-indexing", &[("wrong_arg", FluentValue::from(42))]);
+    }
+
+    #[test]
+    fn h07_13_build_plain_cache_skips_multiline_entries() {
+        let sample = "\
+single-plain = Ready
+multi-inline = First line
+    Second line
+after-multi = Done
+";
+        let plain = build_plain_cache(sample);
+        assert_eq!(plain.get("single-plain").copied(), Some("Ready"));
+        assert_eq!(
+            plain.get("multi-inline").copied(),
+            None,
+            "multiline FTL entry must not be truncated into single-line plain cache"
+        );
+        assert_eq!(plain.get("after-multi").copied(), Some("Done"));
     }
 }

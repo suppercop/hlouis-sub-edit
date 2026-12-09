@@ -420,7 +420,9 @@ impl AppShell {
                     self.dialogs.open = None;
                     return;
                 }
-                let _ = self.doc.flush_amend();
+                if !self.flush_amend_or_error() {
+                    return;
+                }
                 let sel: Vec<usize> = self.doc.selection().to_vec();
                 let scope = if selected_only {
                     Some(sel.as_slice())
@@ -482,7 +484,9 @@ impl AppShell {
                 .push("dialog/template_doctor/fix_all_safe".to_owned());
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         let fixed = fix_all_safe(self.doc.script());
         if fixed.fixed_lines > 0 {
             if let Err(err) = self.doc.commit(
@@ -537,7 +541,9 @@ impl AppShell {
             self.dialogs.open = None;
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
         let report = clean_whitespace(self.doc.script(), &sel, opts);
         if report.changed_count > 0 {
@@ -591,7 +597,7 @@ impl AppShell {
                     self.pending_commands
                         .push("dialog/automation/cancel_sign_tracker".to_owned());
                 }
-                self.sort_targets_second = false;
+                self.cleanup_active_dialog_on_close();
                 self.dialogs.open = None;
             }
             DialogAction::ApplyShiftTimes => {
@@ -617,16 +623,24 @@ impl AppShell {
                             }
                         }
                     }
-                    if !cmds.is_empty()
-                        && let Ok(_) = self.doc.commit(
+                    if cmds.is_empty() {
+                        self.dialogs.open = None;
+                    } else {
+                        match self.doc.commit(
                             "kanji timer",
                             ass_core::EditCommand::Batch(cmds),
                             document::CommitType::TEXT,
-                        )
-                    {
-                        self.sync_grid_after_structural_edit();
+                        ) {
+                            Ok(_) => {
+                                self.sync_grid_after_structural_edit();
+                                self.dialogs.open = None;
+                            }
+                            Err(err) => {
+                                let err_s = err.to_string();
+                                self.record_dialog_error(err_s);
+                            }
+                        }
                     }
-                    self.dialogs.open = None;
                 }
             }
             DialogAction::ApplyTransformFramerate => {
@@ -678,18 +692,22 @@ impl AppShell {
                     .get("status-recovery-requested")
                     .unwrap_or("Requested crash recovery.")
                     .to_owned();
-                self.dialogs.open = None;
+                if !self.hosted_by_app_core {
+                    self.dialogs.open = None;
+                }
             }
             DialogAction::DiscardCrashFiles => {
-                self.dialogs.recovery_files.clear();
                 self.pending_commands
                     .push("dialog/recovery/discard".to_owned());
-                self.status_message = self
-                    .catalog
-                    .get("status-recovery-discarded")
-                    .unwrap_or("Discarded crash recovery snapshots.")
-                    .to_owned();
-                self.dialogs.open = None;
+                if !self.hosted_by_app_core {
+                    self.dialogs.recovery_files.clear();
+                    self.status_message = self
+                        .catalog
+                        .get("status-recovery-discarded")
+                        .unwrap_or("Discarded crash recovery snapshots.")
+                        .to_owned();
+                    self.dialogs.open = None;
+                }
             }
             DialogAction::StyleManager(_)
             | DialogAction::ApplyStyleEditor
@@ -761,6 +779,7 @@ impl AppShell {
                 self.forward_dialog_command("dialog/translation/play_video", false);
             }
             DialogAction::UnsavedSave => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.open = None;
                 self.pending_commands
                     .push("file/unsaved/save_and_continue".to_owned());
@@ -930,7 +949,9 @@ impl AppShell {
             self.pending_commands.push(cmd_id.to_owned());
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         match cmd_id {
             "automation/auto_leadin" => {
                 match apply_auto_leadin(self.doc.script(), self.doc.selection()) {
@@ -1027,7 +1048,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/fadeworks", true);
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         match apply_fadeworks(
             self.doc.script(),
             self.doc.selection(),
@@ -1061,7 +1084,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/blur_glow", true);
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         match apply_blur_and_glow(
             self.doc.script(),
             self.doc.selection(),
@@ -1097,7 +1122,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/clip_shape", true);
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         match apply_clip_shape(
             self.doc.script(),
             self.doc.selection(),
@@ -1130,7 +1157,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/svg_import", true);
             return;
         }
-        let _ = self.doc.flush_amend();
+        if !self.flush_amend_or_error() {
+            return;
+        }
         let active_ev = self
             .doc
             .active_line()
@@ -1186,6 +1215,14 @@ impl AppShell {
         }
     }
 
+    fn flush_amend_or_error(&mut self) -> bool {
+        if let Err(err) = self.doc.flush_amend() {
+            self.record_dialog_error(err.to_string());
+            return false;
+        }
+        true
+    }
+
     fn handle_browse_svg_file(&mut self) {
         if self.hosted_by_app_core {
             self.forward_dialog_command("dialog/automation/browse_svg", false);
@@ -1194,13 +1231,33 @@ impl AppShell {
         if self.headless_no_rfd {
             return;
         }
+        let svg_filter = self
+            .catalog
+            .get("dlg-svg-vector-filter")
+            .unwrap_or("SVG Vector");
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("SVG Vector", &["svg"])
+            .add_filter(svg_filter, &["svg"])
             .pick_file()
-            && let Ok(xml) = std::fs::read_to_string(&path)
         {
-            self.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
-            self.dialogs.svg_import.svg_xml = xml;
+            match std::fs::read_to_string(&path) {
+                Ok(xml) => {
+                    self.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
+                    self.dialogs.svg_import.svg_xml = xml;
+                }
+                Err(err) => {
+                    let path_disp = path.display().to_string();
+                    let err_s = err.to_string();
+                    let mut msg = String::new();
+                    if !self.catalog.format_into(
+                        "err-read-svg-failed",
+                        &[("path", &path_disp), ("error", &err_s)],
+                        &mut msg,
+                    ) {
+                        msg = format!("Failed to read SVG '{path_disp}': {err_s}");
+                    }
+                    self.record_dialog_error(msg);
+                }
+            }
         }
     }
 }

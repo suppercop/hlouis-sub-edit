@@ -314,6 +314,13 @@ fn encode_key_name(name: &str) -> Option<u16> {
     }
 }
 
+/// Normalizes legacy Aegisub or alternate spec command IDs onto canonical catalog IDs
+/// (for instance `"grid/tags/cycle"` -> `"grid/tag_cycle_hiding"`).
+#[must_use]
+pub fn canonicalize_command_id(name: &str) -> &str {
+    canonicalize_aegisub_command(name)
+}
+
 fn canonicalize_aegisub_command(name: &str) -> &str {
     // Only remap legacy Aegisub names whose catalog ID intentionally differs. Distinct split
     // variants (`edit/line/split/before`, `edit/line/split/after`, `edit/line/split/video`) map
@@ -321,6 +328,7 @@ fn canonicalize_aegisub_command(name: &str) -> &str {
     match name {
         "subtitle/save_as" => "subtitle/save/as",
         "tool/style_manager" => "tool/styles_manager",
+        "grid/tags/cycle" => "grid/tag_cycle_hiding",
         other => other,
     }
 }
@@ -2590,5 +2598,41 @@ mod tests {
         assert_eq!(after_meta.ftl_name, "cmd-edit-line-split-after");
         assert!(ftl_get(before_meta.ftl_name, false).is_some());
         assert!(ftl_get(after_meta.ftl_name, true).is_some());
+    }
+
+    #[test]
+    fn h05_20_cycle_tag_hiding_command_unified_and_aliased() {
+        let reg = CommandRegistry::new_default();
+        assert!(
+            reg.get("grid/tag_cycle_hiding").is_some(),
+            "canonical command grid/tag_cycle_hiding must exist"
+        );
+        assert!(
+            reg.get("grid/tags/cycle").is_none(),
+            "alias grid/tags/cycle must not create duplicate catalog entry"
+        );
+        assert_eq!(
+            canonicalize_command_id("grid/tags/cycle"),
+            "grid/tag_cycle_hiding"
+        );
+        assert_eq!(
+            COMMANDS
+                .iter()
+                .filter(|c| c.id == "grid/tag_cycle_hiding" || c.id == "grid/tags/cycle")
+                .count(),
+            1
+        );
+        let raw = r#"{
+            "Always": {
+                "grid/tags/cycle": [{"modifiers": ["Ctrl", "Alt"], "key": "T"}]
+            }
+        }"#;
+        let mut custom = CommandRegistry::new_default();
+        assert_eq!(custom.import_aegisub_hotkey_json(raw).expect("import"), 1);
+        let chord = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "T").expect("chord");
+        assert_eq!(
+            custom.lookup(HotkeyContext::Always, chord),
+            Some("grid/tag_cycle_hiding")
+        );
     }
 }

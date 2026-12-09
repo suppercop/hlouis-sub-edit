@@ -10,22 +10,55 @@ fn parse_ftl_keys(raw: &str) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
     let mut keys = BTreeSet::new();
     let mut duplicates = Vec::new();
     let mut empties = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim().to_owned();
-            let val = v.trim();
-            if val.is_empty() {
+    let mut cur_key: Option<String> = None;
+    let mut cur_has_val = false;
+    let flush = |keys: &mut BTreeSet<String>,
+                 dups: &mut Vec<String>,
+                 empties: &mut Vec<String>,
+                 cur_key: &mut Option<String>,
+                 cur_has_val: &mut bool| {
+        if let Some(key) = cur_key.take() {
+            if !*cur_has_val {
                 empties.push(key.clone());
             }
             if !keys.insert(key.clone()) {
-                duplicates.push(key);
+                dups.push(key);
+            }
+        }
+        *cur_has_val = false;
+    };
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_indented = raw_line.len() > raw_line.trim_start().len();
+        if is_indented && cur_key.is_some() {
+            cur_has_val = true;
+            continue;
+        }
+        if let Some((k, v)) = raw_line.split_once('=') {
+            flush(
+                &mut keys,
+                &mut duplicates,
+                &mut empties,
+                &mut cur_key,
+                &mut cur_has_val,
+            );
+            let key = k.trim().to_owned();
+            if !key.is_empty() {
+                cur_has_val = !v.trim().is_empty();
+                cur_key = Some(key);
             }
         }
     }
+    flush(
+        &mut keys,
+        &mut duplicates,
+        &mut empties,
+        &mut cur_key,
+        &mut cur_has_val,
+    );
     (keys, duplicates, empties)
 }
 
