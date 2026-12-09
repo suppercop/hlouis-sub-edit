@@ -115,7 +115,7 @@ mod clipboard_win32 {
     struct OwnedGlobalMem(isize);
 
     impl OwnedGlobalMem {
-        const fn disarm(mut self) -> isize {
+        fn disarm(mut self) -> isize {
             let h = self.0;
             self.0 = 0;
             h

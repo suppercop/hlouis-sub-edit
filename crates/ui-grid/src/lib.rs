@@ -1948,7 +1948,7 @@ fn hydrate_row_text(
 
 /// Single-pass lazy hydration helper: fuses `format_grid_row_text`, `compute_text_cps_with_options`,
 /// and `is_cps_exempt_line` into one scan over `raw`, storing up to 4 marker offsets inline.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn hydrate_row_text_with_options(
     raw: &str,
     is_comment: bool,

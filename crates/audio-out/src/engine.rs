@@ -1460,6 +1460,57 @@ impl Engine {
         written
     }
 
+    #[inline(always)]
+    fn post_process_output(
+        &mut self,
+        out: &mut [f32],
+        written: usize,
+        step: f32,
+        unity_gain: bool,
+        eq_bypassed: bool,
+        emitted_before: u64,
+    ) {
+        if written == 0 {
+            return;
+        }
+        let has_bed_gain = (self.bed_gain - 1.0).abs() > 1e-6;
+        let active = &mut out[..written * self.dev_ch];
+
+        // Apply spatial bed gain *prior* to GraphicEq's soft-limiter (or via `soft_limit` when EQ
+        // is bypassed), then run 10-band EQ and user volume scaling before end-of-range fade.
+        if has_bed_gain {
+            for s in active.iter_mut() {
+                *s *= self.bed_gain;
+                if eq_bypassed {
+                    *s = crate::layout::soft_limit(*s);
+                }
+            }
+        }
+
+        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp,
+        // and apply the end-of-range fade last so IIR biquad tails taper cleanly to 0.0.
+        if !eq_bypassed {
+            self.eq.process(active, self.dev_ch, self.dev_rate);
+            if !unity_gain {
+                apply_gain_in_place(active, self.dev_ch, self.gain, step);
+                if has_bed_gain {
+                    for s in active.iter_mut() {
+                        *s = crate::layout::soft_limit(*s);
+                    }
+                }
+            }
+        }
+
+        if self.end_fade_frames > 0 && self.target > 0 {
+            let fade_len = (self.end_fade_frames as u64).min(self.target);
+            let fade_start = self.target - fade_len;
+            let chunk_end = emitted_before + written as u64;
+            if chunk_end > fade_start {
+                apply_end_fade(active, self.dev_ch, emitted_before, fade_start, fade_len);
+            }
+        }
+    }
+
     /// Renders one interleaved device buffer and publishes the clock for it.
     pub(crate) fn render(&mut self, shared: &Shared, out: &mut [f32], cb_ns: u64, latency_ns: u64) {
         self.apply_commands(shared, cb_ns, latency_ns);
@@ -1475,7 +1526,6 @@ impl Engine {
         };
         let eq_bypassed = self.eq.is_bit_identical_bypass();
         let unity_gain = self.gain.to_bits() == 1.0f32.to_bits() && step == 0.0;
-        let has_bed_gain = (self.bed_gain - 1.0).abs() > 1e-6;
 
         // Zero-copy fast path for 1.0x same-rate same-channel passthrough with EQ bypassed.
         let written = if self.playing
@@ -1496,47 +1546,7 @@ impl Engine {
             out[written * self.dev_ch..].fill(0.0);
         }
 
-        // Apply spatial bed gain *prior* to GraphicEq's soft-limiter (or via `soft_limit` when EQ
-        // is bypassed), then run 10-band EQ and user volume scaling before end-of-range fade.
-        if written > 0 && has_bed_gain {
-            let active = &mut out[..written * self.dev_ch];
-            for s in active.iter_mut() {
-                *s *= self.bed_gain;
-                if eq_bypassed {
-                    *s = crate::layout::soft_limit(*s);
-                }
-            }
-        }
-
-        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp,
-        // and apply the end-of-range fade last so IIR biquad tails taper cleanly to 0.0.
-        if !eq_bypassed && written > 0 {
-            let active = &mut out[..written * self.dev_ch];
-            self.eq.process(active, self.dev_ch, self.dev_rate);
-            if !unity_gain {
-                apply_gain_in_place(active, self.dev_ch, self.gain, step);
-                if has_bed_gain {
-                    for s in active.iter_mut() {
-                        *s = crate::layout::soft_limit(*s);
-                    }
-                }
-            }
-        }
-
-        if self.end_fade_frames > 0 && written > 0 && self.target > 0 {
-            let fade_len = (self.end_fade_frames as u64).min(self.target);
-            let fade_start = self.target - fade_len;
-            let chunk_end = emitted_before + written as u64;
-            if chunk_end > fade_start {
-                apply_end_fade(
-                    &mut out[..written * self.dev_ch],
-                    self.dev_ch,
-                    emitted_before,
-                    fade_start,
-                    fade_len,
-                );
-            }
-        }
+        self.post_process_output(out, written, step, unity_gain, eq_bypassed, emitted_before);
 
         let latency_src_frames =
             (latency_ns as f64 * 1e-9) * f64::from(self.src_rate.max(1)) * self.active_speed;

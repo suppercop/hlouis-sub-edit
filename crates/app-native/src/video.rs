@@ -639,19 +639,7 @@ impl NativeVideo {
                 }
             }
             PlayerEvent::PlaybackEnded => {}
-            PlayerEvent::Frame(frame) => {
-                if let Some(PlayerEvent::PacketReady { info, position }) =
-                    events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
-                {
-                    self.refine(&info, Some(position), false, out);
-                }
-                if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
-                {
-                    self.finish_frame(frame, false);
-                } else {
-                    self.queue_frame(frame);
-                }
-            }
+            PlayerEvent::Frame(frame) => self.handle_decoded_frame_event(frame, events, out),
             PlayerEvent::AssError(e) => {
                 if self.last_ass_error.as_deref() != Some(e.as_str()) {
                     out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));
@@ -659,6 +647,73 @@ impl NativeVideo {
                 }
             }
             PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
+        }
+    }
+
+    fn handle_decoded_frame_event(
+        &mut self,
+        frame: ReadyFrame,
+        events: &mut std::iter::Peekable<std::vec::IntoIter<PlayerEvent>>,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        if let Some(PlayerEvent::PacketReady { info, position }) =
+            events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
+        {
+            self.refine(&info, Some(position), false, out);
+        }
+        if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
+        {
+            self.finish_frame(frame, false);
+        } else {
+            self.queue_frame(frame);
+        }
+    }
+
+    fn wait_exact_frame_for_snapshot(&mut self, frame: u32) {
+        self.send_frame_request(frame, false, false);
+        let _ = self.handle.wait_frame_arrival(
+            frame as usize,
+            self.frame_request,
+            std::time::Duration::from_millis(250),
+        );
+        let mut deferred = std::mem::take(&mut self.deferred_events);
+        let mut events = self.handle.drain_events().into_iter().peekable();
+        while let Some(evt) = events.next() {
+            self.handle_player_event(evt, &mut events, &mut deferred);
+        }
+        self.adopt_uploaded_frame();
+        self.deferred_events = deferred;
+        if self
+            .latest
+            .as_ref()
+            .is_none_or(|f| f.frame_index != frame as usize)
+            && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
+                gpu.wait_completed(
+                    self.min_accepted_request,
+                    std::time::Duration::from_millis(100),
+                )
+            })
+        {
+            match outcome {
+                GpuSubmitOutcome::Frame {
+                    frame: uploaded,
+                    show,
+                } => {
+                    let accept = show
+                        && self
+                            .latest
+                            .as_ref()
+                            .is_none_or(|cur| uploaded.request >= cur.request);
+                    self.finish_frame(uploaded, accept);
+                }
+                GpuSubmitOutcome::FallbackToSoftware {
+                    frame: uploaded,
+                    reason,
+                } => {
+                    self.trigger_gpu_software_fallback(Some(uploaded), reason);
+                }
+                GpuSubmitOutcome::Queued => {}
+            }
         }
     }
 
@@ -2146,51 +2201,7 @@ impl VideoProvider for NativeVideo {
     }
     fn capture_snapshot_rgba(&mut self, frame: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
         if !self.presented_frame_exact(frame) {
-            self.send_frame_request(frame, false, false);
-            let _ = self.handle.wait_frame_arrival(
-                frame as usize,
-                self.frame_request,
-                std::time::Duration::from_millis(250),
-            );
-            let mut deferred = std::mem::take(&mut self.deferred_events);
-            let mut events = self.handle.drain_events().into_iter().peekable();
-            while let Some(evt) = events.next() {
-                self.handle_player_event(evt, &mut events, &mut deferred);
-            }
-            self.adopt_uploaded_frame();
-            self.deferred_events = deferred;
-            if self
-                .latest
-                .as_ref()
-                .is_none_or(|f| f.frame_index != frame as usize)
-                && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
-                    gpu.wait_completed(
-                        self.min_accepted_request,
-                        std::time::Duration::from_millis(100),
-                    )
-                })
-            {
-                match outcome {
-                    GpuSubmitOutcome::Frame {
-                        frame: uploaded,
-                        show,
-                    } => {
-                        let accept = show
-                            && self
-                                .latest
-                                .as_ref()
-                                .is_none_or(|cur| uploaded.request >= cur.request);
-                        self.finish_frame(uploaded, accept);
-                    }
-                    GpuSubmitOutcome::FallbackToSoftware {
-                        frame: uploaded,
-                        reason,
-                    } => {
-                        self.trigger_gpu_software_fallback(Some(uploaded), reason);
-                    }
-                    GpuSubmitOutcome::Queued => {}
-                }
-            }
+            self.wait_exact_frame_for_snapshot(frame);
         }
         if let Some(ref f) = self.latest
             && f.frame_index == frame as usize

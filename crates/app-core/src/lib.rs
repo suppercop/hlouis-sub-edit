@@ -1426,12 +1426,14 @@ impl EditorApp {
             init_autosave_slice_preamble(
                 &mut self.autosave_slice,
                 script,
-                self.shell.doc.instance_id(),
-                self.shell.doc.non_text_revision(),
-                ev_sec_idx,
-                stem,
-                commit,
-                now_ns,
+                AutosaveSliceParams {
+                    doc_instance_id: self.shell.doc.instance_id(),
+                    non_text_revision: self.shell.doc.non_text_revision(),
+                    ev_sec_idx,
+                    stem,
+                    commit,
+                    now_ns,
+                },
             );
             return Ok(true);
         }
@@ -6471,58 +6473,11 @@ impl EditorApp {
             .playback
             .as_ref()
             .map_or(0, playback::PlaybackController::current_frame);
-        let coded_w = self.video.width();
-        let coded_h = self.video.height();
         let rot_deg = self.effective_display_rotation_deg();
         let mut owned_buf = Vec::new();
-        let (rgba, w, h): (&[u8], usize, usize) = if let Some((sw, sh, snap)) =
-            self.video.capture_snapshot_rgba(frame, true)
-            && !snap.is_empty()
-        {
-            let (rw, rh, rot) = if sw == coded_w && sh == coded_h && rot_deg != 0 {
-                sign_tracker_host::rotate_rgba_cw_u8(sw, sh, snap, rot_deg)
-            } else {
-                (sw, sh, snap)
-            };
-            owned_buf = rot;
-            (&owned_buf, rw as usize, rh as usize)
-        } else if let Some(raw) = self.video.raw_frame_rgba(frame) {
-            if rot_deg != 0 {
-                let (rw, rh, rot) =
-                    sign_tracker_host::rotate_rgba_cw_u8(coded_w, coded_h, raw.to_vec(), rot_deg);
-                owned_buf = rot;
-                (&owned_buf, rw as usize, rh as usize)
-            } else {
-                (raw, coded_w as usize, coded_h as usize)
-            }
-        } else if let Some(cached) = self.video.frame_rgba(frame) {
-            if rot_deg != 0 {
-                let (rw, rh, rot) = sign_tracker_host::rotate_rgba_cw_u8(
-                    coded_w,
-                    coded_h,
-                    cached.to_vec(),
-                    rot_deg,
-                );
-                owned_buf = rot;
-                (&owned_buf, rw as usize, rh as usize)
-            } else {
-                (cached, coded_w as usize, coded_h as usize)
-            }
-        } else if let Some(mut src) = self.video.raw_frame_source()
-            && src.read_raw_rgba_frame(frame, &mut owned_buf)
-            && !owned_buf.is_empty()
-        {
-            let sw = src.width();
-            let sh = src.height();
-            let (rw, rh, rot) = sign_tracker_host::rotate_rgba_cw_u8(
-                sw,
-                sh,
-                std::mem::take(&mut owned_buf),
-                rot_deg,
-            );
-            owned_buf = rot;
-            (&owned_buf, rw as usize, rh as usize)
-        } else {
+        let Some((rgba, w, h)) =
+            acquire_upright_video_rgba(self.video.as_mut(), frame, rot_deg, &mut owned_buf)
+        else {
             return Err(AppError::Media(
                 self.shell
                     .catalog
@@ -6531,15 +6486,6 @@ impl EditorApp {
                     .to_owned(),
             ));
         };
-        if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
-            return Err(AppError::Media(
-                self.shell
-                    .catalog
-                    .get("status-video-frame-unavailable")
-                    .unwrap_or("current video frame is not available")
-                    .to_owned(),
-            ));
-        }
         let result = align_to_video::align_to_video(
             rgba,
             w,
@@ -6606,16 +6552,84 @@ fn count_section_lines(sec: &Section) -> usize {
     }
 }
 
-fn init_autosave_slice_preamble(
-    slice: &mut AutosaveSliceState,
-    script: &ScriptFile,
+fn acquire_upright_video_rgba<'a>(
+    video: &'a mut dyn VideoProvider,
+    frame: u32,
+    rot_deg: u16,
+    owned_buf: &'a mut Vec<u8>,
+) -> Option<(&'a [u8], usize, usize)> {
+    let coded_w = video.width();
+    let coded_h = video.height();
+    let (rgba, w, h): (&[u8], usize, usize) = if let Some((sw, sh, snap)) =
+        video.capture_snapshot_rgba(frame, true)
+        && !snap.is_empty()
+    {
+        let (rw, rh, rot) = if sw == coded_w && sh == coded_h && rot_deg != 0 {
+            sign_tracker_host::rotate_rgba_cw_u8(sw, sh, snap, rot_deg)
+        } else {
+            (sw, sh, snap)
+        };
+        *owned_buf = rot;
+        (owned_buf.as_slice(), rw as usize, rh as usize)
+    } else if let Some(raw) = video.raw_frame_rgba(frame) {
+        if rot_deg != 0 {
+            let (rw, rh, rot) =
+                sign_tracker_host::rotate_rgba_cw_u8(coded_w, coded_h, raw.to_vec(), rot_deg);
+            *owned_buf = rot;
+            (owned_buf.as_slice(), rw as usize, rh as usize)
+        } else {
+            (raw, coded_w as usize, coded_h as usize)
+        }
+    } else if let Some(cached) = video.frame_rgba(frame) {
+        if rot_deg != 0 {
+            let (rw, rh, rot) =
+                sign_tracker_host::rotate_rgba_cw_u8(coded_w, coded_h, cached.to_vec(), rot_deg);
+            *owned_buf = rot;
+            (owned_buf.as_slice(), rw as usize, rh as usize)
+        } else {
+            (cached, coded_w as usize, coded_h as usize)
+        }
+    } else if let Some(mut src) = video.raw_frame_source()
+        && src.read_raw_rgba_frame(frame, owned_buf)
+        && !owned_buf.is_empty()
+    {
+        let sw = src.width();
+        let sh = src.height();
+        let (rw, rh, rot) =
+            sign_tracker_host::rotate_rgba_cw_u8(sw, sh, std::mem::take(owned_buf), rot_deg);
+        *owned_buf = rot;
+        (owned_buf.as_slice(), rw as usize, rh as usize)
+    } else {
+        return None;
+    };
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return None;
+    }
+    Some((rgba, w, h))
+}
+
+struct AutosaveSliceParams {
     doc_instance_id: u64,
     non_text_revision: u64,
     ev_sec_idx: usize,
     stem: String,
     commit: u64,
     now_ns: u64,
+}
+
+fn init_autosave_slice_preamble(
+    slice: &mut AutosaveSliceState,
+    script: &ScriptFile,
+    params: AutosaveSliceParams,
 ) {
+    let AutosaveSliceParams {
+        doc_instance_id,
+        non_text_revision,
+        ev_sec_idx,
+        stem,
+        commit,
+        now_ns,
+    } = params;
     let Some(Section::Events(ev_sec)) = script.sections.get(ev_sec_idx) else {
         return;
     };

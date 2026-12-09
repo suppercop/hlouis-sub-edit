@@ -1260,6 +1260,60 @@ fn apply_live_vector_clip(
     );
 }
 
+fn apply_live_perspective_multi(
+    app: &mut EditorApp,
+    active: usize,
+    tags: &edit_ops::visual::PerspectiveTags,
+) {
+    app.visual_drag.multi_preview_desc.clear();
+    app.visual_drag
+        .multi_preview_desc
+        .push_str("visual perspective");
+    let baseline_count = app.visual_drag.baselines.len();
+    if app.visual_drag.multi_preview.len() != baseline_count {
+        app.visual_drag.multi_preview.clear();
+        app.visual_drag.multi_preview.extend(
+            app.visual_drag
+                .baselines
+                .iter()
+                .map(|(i, t)| (*i, t.clone())),
+        );
+    }
+    let baselines = std::mem::take(&mut app.visual_drag.baselines);
+    let mut preview = std::mem::take(&mut app.visual_drag.multi_preview);
+    for (pos, (idx, base_text)) in baselines.iter().enumerate() {
+        apply_perspective_tags_into(
+            base_text,
+            tags,
+            &mut app.visual_drag.tag_scratch,
+            &mut app.visual_drag.persp_scratch,
+            &mut app.visual_drag.text_scratch,
+        );
+        preview[pos].0 = *idx;
+        preview[pos].1.clone_from(&app.visual_drag.text_scratch);
+        if *idx == active {
+            app.shell
+                .editbox
+                .text_buf
+                .clone_from(&app.visual_drag.text_scratch);
+        }
+        if let Some(ev) = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(*idx))
+        {
+            app.shell
+                .grid
+                .sync_row_text_only(*idx, ev, &app.visual_drag.text_scratch);
+        }
+    }
+    app.visual_drag.baselines = baselines;
+    app.visual_drag.multi_preview = preview;
+    app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
+}
+
 fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::PerspectiveTags) {
     if !app.visual_drag.active_drag {
         begin_drag_session(app);
@@ -1269,53 +1323,7 @@ fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::Perspect
     };
 
     if app.visual_drag.baselines.len() > 1 {
-        app.visual_drag.multi_preview_desc.clear();
-        app.visual_drag
-            .multi_preview_desc
-            .push_str("visual perspective");
-        let baseline_count = app.visual_drag.baselines.len();
-        if app.visual_drag.multi_preview.len() != baseline_count {
-            app.visual_drag.multi_preview.clear();
-            app.visual_drag.multi_preview.extend(
-                app.visual_drag
-                    .baselines
-                    .iter()
-                    .map(|(i, t)| (*i, t.clone())),
-            );
-        }
-        let baselines = std::mem::take(&mut app.visual_drag.baselines);
-        let mut preview = std::mem::take(&mut app.visual_drag.multi_preview);
-        for (pos, (idx, base_text)) in baselines.iter().enumerate() {
-            apply_perspective_tags_into(
-                base_text,
-                tags,
-                &mut app.visual_drag.tag_scratch,
-                &mut app.visual_drag.persp_scratch,
-                &mut app.visual_drag.text_scratch,
-            );
-            preview[pos].0 = *idx;
-            preview[pos].1.clone_from(&app.visual_drag.text_scratch);
-            if *idx == active {
-                app.shell
-                    .editbox
-                    .text_buf
-                    .clone_from(&app.visual_drag.text_scratch);
-            }
-            if let Some(ev) = app
-                .shell
-                .doc
-                .script()
-                .events_section()
-                .and_then(|s| s.get_event(*idx))
-            {
-                app.shell
-                    .grid
-                    .sync_row_text_only(*idx, ev, &app.visual_drag.text_scratch);
-            }
-        }
-        app.visual_drag.baselines = baselines;
-        app.visual_drag.multi_preview = preview;
-        app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
+        apply_live_perspective_multi(app, active, tags);
         return;
     }
 

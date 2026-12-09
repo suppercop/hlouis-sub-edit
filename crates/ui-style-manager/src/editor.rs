@@ -358,21 +358,41 @@ fn localized_border_label(border_style: BorderStyle, catalog: &Catalog) -> &str 
     }
 }
 
+#[derive(Clone, Copy)]
+struct EditorColumnCtx<'a> {
+    script: &'a ScriptFile,
+    catalog: &'a Catalog,
+    warning_color: Color32,
+    error_color: Color32,
+    border: Color32,
+}
+
+#[derive(Clone, Copy)]
+struct StylePreviewParams<'a> {
+    col_w: f32,
+    script_play_res_y: u32,
+    preview_target: Option<&'a dyn StylePreviewTarget>,
+}
+
 fn show_left_column(
     ui: &mut Ui,
     state: &mut StyleEditorState,
-    script: &ScriptFile,
+    ctx: EditorColumnCtx<'_>,
     available_fonts: &[String],
     name_valid: bool,
-    warning_color: Color32,
-    error_color: Color32,
-    catalog: &Catalog,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    show_name_group(ui, state, name_valid, error_color, catalog);
-    show_font_group(ui, state, script, available_fonts, warning_color, catalog);
-    show_colors_group(ui, state, catalog);
-    show_margins_and_alignment_row(ui, state, catalog);
+    show_name_group(ui, state, name_valid, ctx.error_color, ctx.catalog);
+    show_font_group(
+        ui,
+        state,
+        ctx.script,
+        available_fonts,
+        ctx.warning_color,
+        ctx.catalog,
+    );
+    show_colors_group(ui, state, ctx.catalog);
+    show_margins_and_alignment_row(ui, state, ctx.catalog);
 }
 
 fn show_name_group(
@@ -706,26 +726,13 @@ fn show_margins_and_alignment_row(ui: &mut Ui, state: &mut StyleEditorState, cat
 fn show_right_column(
     ui: &mut Ui,
     state: &mut StyleEditorState,
-    script: &ScriptFile,
-    col_w: f32,
-    script_play_res_y: u32,
-    preview_target: Option<&dyn StylePreviewTarget>,
-    border: Color32,
-    catalog: &Catalog,
+    ctx: EditorColumnCtx<'_>,
+    preview: StylePreviewParams<'_>,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    show_outline_group(ui, state, catalog);
-    show_misc_group(ui, state, catalog);
-    show_preview_group(
-        ui,
-        state,
-        script,
-        col_w,
-        script_play_res_y,
-        preview_target,
-        border,
-        catalog,
-    );
+    show_outline_group(ui, state, ctx.catalog);
+    show_misc_group(ui, state, ctx.catalog);
+    show_preview_group(ui, state, ctx, preview);
 }
 
 fn show_outline_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
@@ -916,13 +923,20 @@ fn show_misc_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog)
 fn show_preview_group(
     ui: &mut Ui,
     state: &mut StyleEditorState,
-    script: &ScriptFile,
-    col_w: f32,
-    script_play_res_y: u32,
-    preview_target: Option<&dyn StylePreviewTarget>,
-    border: Color32,
-    catalog: &Catalog,
+    ctx: EditorColumnCtx<'_>,
+    preview: StylePreviewParams<'_>,
 ) {
+    let EditorColumnCtx {
+        script,
+        catalog,
+        border,
+        ..
+    } = ctx;
+    let StylePreviewParams {
+        col_w,
+        script_play_res_y,
+        preview_target,
+    } = preview;
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         let prev_lbl = ui.label(
@@ -1020,6 +1034,13 @@ pub fn show_style_editor(
         .filter(|&y| y > 0)
         .unwrap_or(1080);
 
+    let col_ctx = EditorColumnCtx {
+        script,
+        catalog,
+        warning_color,
+        error_color,
+        border,
+    };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = col_gap;
         ui.allocate_ui_with_layout(
@@ -1027,16 +1048,7 @@ pub fn show_style_editor(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(left_w);
-                show_left_column(
-                    ui,
-                    state,
-                    script,
-                    available_fonts,
-                    name_valid,
-                    warning_color,
-                    error_color,
-                    catalog,
-                );
+                show_left_column(ui, state, col_ctx, available_fonts, name_valid);
             },
         );
         ui.allocate_ui_with_layout(
@@ -1047,12 +1059,12 @@ pub fn show_style_editor(
                 show_right_column(
                     ui,
                     state,
-                    script,
-                    right_w,
-                    script_play_res_y,
-                    preview_target,
-                    border,
-                    catalog,
+                    col_ctx,
+                    StylePreviewParams {
+                        col_w: right_w,
+                        script_play_res_y,
+                        preview_target,
+                    },
                 );
             },
         );

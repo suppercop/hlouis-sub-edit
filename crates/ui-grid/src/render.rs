@@ -1585,8 +1585,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             };
                             shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
                         }
-                        if let Some(ref cell_galley) =
-                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
@@ -1648,8 +1647,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
                             }
                         }
-                        if let Some(ref cell_galley) =
-                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
@@ -1683,7 +1681,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 true,
                                 text_col,
                             );
-                        } else if let Some(ref cell_galley) =
+                        } else if let Some(cell_galley) =
                             valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
@@ -1723,7 +1721,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 true,
                                 text_col,
                             );
-                        } else if let Some(ref cell_galley) =
+                        } else if let Some(cell_galley) =
                             valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
@@ -1747,8 +1745,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         }
                     }
                     GridColumn::Start | GridColumn::End => {
-                        if let Some(ref cell_galley) =
-                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
                             let gx = cx + ((col_w - gsize.x) * 0.5).max(1.0);
@@ -1784,8 +1781,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         if s.is_empty() {
                             continue;
                         }
-                        if let Some(ref cell_galley) =
-                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
                             let gsize = cell_galley.size();
                             let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
