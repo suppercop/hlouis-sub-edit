@@ -9,6 +9,7 @@
 //! - Zero heap allocation per line (single-pass byte/UTF-8 scanner).
 
 use ass_core::AssEvent;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Options controlling CPS and character counting (matches Aegisub 3.5.1 preferences).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +135,7 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
                     pos += 1;
                 }
             } else {
+                let run_start = pos;
                 cur_line_len += usize::from(cls);
                 pos += 1;
                 // 4x unrolled inner loop: 1 branch per 4 ASCII bytes, zero unsafe.
@@ -156,6 +158,17 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
                     }
                     cur_line_len += usize::from(v);
                     pos += 1;
+                }
+                if pos < len && bytes[pos] >= 0x80 {
+                    // Back up one non-control ASCII byte so NFD combining marks or joiners
+                    // immediately following it (e.g. `e\u{0301}`) stay in one grapheme cluster.
+                    if pos > run_start && !bytes[pos - 1].is_ascii_control() {
+                        pos -= 1;
+                        cur_line_len -= usize::from(table[usize::from(bytes[pos])]);
+                    }
+                    let run_end = find_plain_run_end(bytes, pos + 1);
+                    cur_line_len += count_grapheme_run(&text[pos..run_end], options);
+                    pos = run_end;
                 }
             }
             continue;
@@ -237,33 +250,13 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
             continue;
         }
 
-        // Non-ASCII UTF-8 fast paths when `ignore_punctuation == false` (avoids `str` boundary
-        // checks and Unicode table lookups for Latin-Extended / Vietnamese / Cyrillic / Greek).
-        if !options.ignore_punctuation && (0xC2..=0xDF).contains(&b) && pos + 1 < len {
-            // Whitespace in U+0080..=U+07FF: U+0085 (0xC2 0x85) and U+00A0 (0xC2 0xA0).
-            let is_ws = b == 0xC2 && matches!(bytes[pos + 1], 0x85 | 0xA0);
-            if !(in_drawing || (options.ignore_whitespace && is_ws)) {
-                cur_line_len += 1;
-            }
-            pos += 2;
-            continue;
+        // Non-ASCII UTF-8 plain-text run up to the next `{`, `\`, or EOF: count extended
+        // grapheme clusters (UAX #29, zero heap allocation).
+        let run_end = find_plain_run_end(bytes, pos + 1);
+        if !in_drawing {
+            cur_line_len += count_grapheme_run(&text[pos..run_end], options);
         }
-        if b == 0xE1 && pos + 2 < len && bytes[pos + 1] != 0x9A {
-            // U+1000..=U+1FFF (except 0xE1 0x9A 0x80 = U+1680 OGHAM SPACE MARK): includes all
-            // Vietnamese precomposed vowels (U+1E00..=U+1EFF), no whitespace or punctuation.
-            if !in_drawing {
-                cur_line_len += 1;
-            }
-            pos += 3;
-            continue;
-        }
-
-        // General UTF-8 fallback (U+2000+, U+3000+, U+FF00+, U+1680, Latin-1 punct, 4-byte scalars).
-        let ch = text[pos..].chars().next().unwrap_or('\0');
-        if !in_drawing && should_count_unicode(ch, options) {
-            cur_line_len += 1;
-        }
-        pos += ch.len_utf8();
+        pos = run_end;
     }
 
     total_chars += cur_line_len;
@@ -272,6 +265,30 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
     }
 
     (total_chars, max_line_len, line_count)
+}
+
+#[inline]
+fn find_plain_run_end(bytes: &[u8], mut end: usize) -> usize {
+    let len = bytes.len();
+    while end < len {
+        let b = bytes[end];
+        if b == b'{' || b == b'\\' {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+#[inline]
+fn count_grapheme_run(run: &str, options: CpsOptions) -> usize {
+    let mut count = 0usize;
+    for grapheme in run.graphemes(true) {
+        if should_count_grapheme(grapheme, options) {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Scans an override tag block (without outer braces) for `\p<digits>`, bare `\p`, and `\r`
@@ -338,11 +355,15 @@ fn update_drawing_mode(tag_block: &[u8], in_drawing: &mut bool) {
 }
 
 #[inline]
-fn should_count_unicode(ch: char, options: CpsOptions) -> bool {
-    if options.ignore_whitespace && ch.is_whitespace() {
+fn should_count_grapheme(grapheme: &str, options: CpsOptions) -> bool {
+    if options.ignore_whitespace && grapheme.chars().all(char::is_whitespace) {
         return false;
     }
-    if options.ignore_punctuation && is_unicode_punctuation(ch) {
+    if options.ignore_punctuation
+        && let Some(first) = grapheme.chars().next()
+        && is_unicode_punctuation(first)
+        && !grapheme.chars().any(char::is_alphanumeric)
+    {
         return false;
     }
     true

@@ -28,7 +28,7 @@ pub mod tools_dialogs;
 
 pub use assistants::{
     ResampleExtraState, StylingAssistantState, TranslationAssistantState,
-    split_leading_override_tags,
+    split_leading_override_tags, split_translation_segments,
 };
 pub use audio_eq::{
     AudioEqUiState, CURVE_SAMPLES, curve_frequency_hz, evaluate_response_curve,
@@ -667,6 +667,7 @@ pub enum ActiveDialog {
 impl ActiveDialog {
     /// Returns the localized window title for this dialog (never generic `"Dialog"`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn title(self, catalog: &Catalog) -> String {
         let (key, fallback) = match self {
             Self::ShiftTimes => ("dlg-shift-title", "Shift Times"),
@@ -742,6 +743,28 @@ impl ActiveDialog {
             Self::Help(HelpTopic::AudioEqualizer) => {
                 ("dlg-help-audio-eq-title", "Help · Audio Equalizer")
             }
+            Self::Help(HelpTopic::PrefsGeneral) => (
+                "dlg-help-prefs-general-title",
+                "Help · Preferences (General)",
+            ),
+            Self::Help(HelpTopic::PrefsAudio) => {
+                ("dlg-help-prefs-audio-title", "Help · Preferences (Audio)")
+            }
+            Self::Help(HelpTopic::PrefsVideo) => {
+                ("dlg-help-prefs-video-title", "Help · Preferences (Video)")
+            }
+            Self::Help(HelpTopic::PrefsInterface) => (
+                "dlg-help-prefs-interface-title",
+                "Help · Preferences (Interface)",
+            ),
+            Self::Help(HelpTopic::PrefsSpelling) => (
+                "dlg-help-prefs-spelling-title",
+                "Help · Preferences (Spelling)",
+            ),
+            Self::Help(HelpTopic::PrefsAdvanced) => (
+                "dlg-help-prefs-advanced-title",
+                "Help · Preferences (Advanced)",
+            ),
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
             Self::AutomationManager => ("dlg-auto-mgr-title", "Automation Manager"),
             Self::AutomationLuaDialog => ("dlg-auto-lua-title", "Automation Macro"),
@@ -820,8 +843,9 @@ impl ActiveDialog {
         match self {
             Self::StyleManager => Vec2::new(848.0, 477.0),
             Self::Hotkeys => Vec2::new(780.0, 540.0),
-            Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
-            Self::StyleEditor => Vec2::new(720.0, 405.0),
+            Self::Preferences => Vec2::new(880.0, 495.0),
+            Self::MkvImport => Vec2::new(768.0, 432.0),
+            Self::StyleEditor => Vec2::new(816.0, 459.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::OpenAutosave => Vec2::new(680.0, 380.0),
             Self::Properties => Vec2::new(500.0, 520.0),
@@ -995,29 +1019,40 @@ impl Default for StyleEditorDraft {
         Self {
             name: "Default".to_owned(),
             font_name: "Arial".to_owned(),
-            font_size: 48.0,
+            font_size: 68.0,
             bold: false,
             italic: false,
             underline: false,
             strikeout: false,
             primary_color: [255, 255, 255, 0],
-            secondary_color: [255, 210, 60, 0],
-            outline_color: [20, 24, 32, 0],
-            shadow_color: [0, 0, 0, 128],
-            margin_l: 10,
-            margin_r: 10,
-            margin_v: 10,
+            secondary_color: [255, 0, 0, 0],
+            outline_color: [0, 0, 0, 0],
+            shadow_color: [0, 0, 0, 0],
+            margin_l: 96,
+            margin_r: 96,
+            margin_v: 55,
             alignment: 2,
-            outline: 2.0,
-            shadow: 2.0,
+            outline: 3.5,
+            shadow: 1.5,
             opaque_box: false,
             scale_x: 100.0,
             scale_y: 100.0,
             rotation: 0.0,
             spacing: 0.0,
             encoding: 1,
-            sample_text: "The quick brown fox / Tiếng Việt".to_owned(),
+            sample_text: "HLouisSub\\N0123 日本語".to_owned(),
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct AboutLogoTex(Option<egui::TextureHandle>);
+
+impl std::fmt::Debug for AboutLogoTex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AboutLogoTex")
+            .field(&self.0.is_some())
+            .finish()
     }
 }
 
@@ -1026,6 +1061,10 @@ impl Default for StyleEditorDraft {
 #[allow(clippy::struct_excessive_bools)]
 pub struct DialogHostState {
     pub open: Option<ActiveDialog>,
+    /// Independent stacked contextual Help overlay rendered above [`Self::open`] without
+    /// replacing or closing the underlying modal dialog.
+    pub open_help: Option<HelpTopic>,
+    about_logo_tex: AboutLogoTex,
     pub models: DialogsState,
     pub properties_extra: PropertiesExtraState,
     pub prefs_page: PrefsPage,
@@ -1098,6 +1137,11 @@ pub struct DialogHostState {
     pub choose_audio_track: ChooseAudioTrackState,
     pub custom_ar_input: String,
     pub custom_ar_error: Option<String>,
+    help_overlay_rendered_pass: Option<u64>,
+    help_overlay_last_pass: u64,
+    help_overlay_topic: Option<HelpTopic>,
+    help_prev_focus: Option<egui::Id>,
+    last_skip_ws_setting: Option<bool>,
 }
 
 impl Default for DialogHostState {
@@ -1114,6 +1158,8 @@ impl DialogHostState {
         models.style_manager.selected_script_style = Some("Default".to_owned());
         Self {
             open: None,
+            open_help: None,
+            about_logo_tex: AboutLogoTex(None),
             models,
             properties_extra: PropertiesExtraState::default(),
             prefs_page: PrefsPage::General,
@@ -1195,6 +1241,11 @@ impl DialogHostState {
             choose_audio_track: ChooseAudioTrackState::default(),
             custom_ar_input: "16:9".to_owned(),
             custom_ar_error: None,
+            help_overlay_rendered_pass: None,
+            help_overlay_last_pass: 0,
+            help_overlay_topic: None,
+            help_prev_focus: None,
+            last_skip_ws_setting: None,
         }
     }
 }
@@ -2414,8 +2465,287 @@ fn toggle_tpp_style(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_stacked_help_title_bar(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    close_label: &str,
+    def_width: f32,
+    panel_bg: Color32,
+    border_col: Color32,
+    text_primary: Color32,
+) -> (bool, Vec2) {
+    let bar_w = if ui.is_sizing_pass() {
+        def_width
+    } else {
+        ui.available_width().max(def_width)
+    };
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
+
+    let close_rect = egui::Rect::from_min_size(
+        egui::Pos2::new(bar_rect.max.x - 46.0, bar_rect.min.y),
+        Vec2::new(46.0, 30.0),
+    );
+    let close_resp = ui.interact(close_rect, id.with("close_x"), Sense::click());
+    close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_label));
+    let closed_x = close_resp.clicked();
+    let x_pressed = close_resp.is_pointer_button_down_on();
+    let x_hovered = close_resp.hovered();
+
+    let title_font = TextStyle::Body.resolve(ui.style());
+    let title_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(title.to_owned(), title_font, text_primary));
+
+    {
+        let painter = ui.painter();
+        painter.rect_filled(
+            bar_rect,
+            egui::CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            panel_bg,
+        );
+        painter.line_segment(
+            [
+                egui::Pos2::new(bar_rect.min.x, bar_rect.max.y),
+                egui::Pos2::new(bar_rect.max.x, bar_rect.max.y),
+            ],
+            Stroke::new(1.0, border_col),
+        );
+
+        let x_color = if x_pressed || x_hovered {
+            let fill = if x_pressed {
+                Color32::from_rgb(177, 35, 22)
+            } else {
+                Color32::from_rgb(196, 43, 28)
+            };
+            painter.rect_filled(
+                close_rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                },
+                fill,
+            );
+            Color32::WHITE
+        } else {
+            text_primary
+        };
+        let cx = close_rect.center();
+        let half = 5.0;
+        let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
+        painter.line_segment(
+            [
+                egui::Pos2::new(cx.x - half, cx.y - half),
+                egui::Pos2::new(cx.x + half, cx.y + half),
+            ],
+            x_stroke,
+        );
+        painter.line_segment(
+            [
+                egui::Pos2::new(cx.x + half, cx.y - half),
+                egui::Pos2::new(cx.x - half, cx.y + half),
+            ],
+            x_stroke,
+        );
+
+        let title_clip = egui::Rect::from_min_max(
+            egui::Pos2::new(bar_rect.min.x + 12.0, bar_rect.min.y),
+            egui::Pos2::new(
+                (close_rect.min.x - 8.0).max(bar_rect.min.x + 12.0),
+                bar_rect.max.y,
+            ),
+        );
+        let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+        painter.with_clip_rect(title_clip).galley(
+            egui::Pos2::new(title_clip.min.x, text_y),
+            title_galley,
+            text_primary,
+        );
+    }
+
+    let drag_rect = egui::Rect::from_min_max(
+        bar_rect.min,
+        egui::Pos2::new(close_rect.min.x.max(bar_rect.min.x), bar_rect.max.y),
+    );
+    let drag_resp = ui.interact(drag_rect, id.with("title_drag"), Sense::drag());
+    let drag_delta = if drag_resp.dragged() {
+        drag_resp.drag_delta()
+    } else {
+        Vec2::ZERO
+    };
+    (closed_x, drag_delta)
+}
+
+/// Renders the independent foreground stacked `Help` overlay modal when `host.open_help` is
+/// `Some(topic)`, blocking clicks and `Escape` to the underlying modal while keeping
+/// `host.open` preserved and focused after closing. Returns `true` if the overlay remains open.
+#[allow(clippy::too_many_lines)]
+pub fn show_help_overlay_modal(
+    ctx: &egui::Context,
+    host: &mut DialogHostState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> bool {
+    let Some(topic) = host.open_help else {
+        return false;
+    };
+    let cur_pass = ctx.cumulative_pass_nr();
+    if host.help_overlay_rendered_pass == Some(cur_pass) {
+        return true;
+    }
+    host.help_overlay_rendered_pass = Some(cur_pass);
+
+    let just_opened = cur_pass.saturating_sub(host.help_overlay_last_pass) > 1
+        || host.help_overlay_topic != Some(topic);
+    if just_opened {
+        if host.help_overlay_topic.is_none() {
+            host.help_prev_focus = ctx.memory(egui::Memory::focused);
+        }
+        host.help_overlay_topic = Some(topic);
+    }
+
+    let screen = ctx.content_rect();
+    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
+    let is_light = palette.dialog_bg.r > 128;
+    if has_screen {
+        let scrim_resp = egui::Area::new(egui::Id::unique("hlouis_stacked_help_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let dim = if is_light {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 26)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 56)
+                };
+                ui.painter().rect_filled(screen, 0.0, dim);
+            });
+        ctx.move_to_top(scrim_resp.response.layer_id);
+    }
+
+    let max_win = if has_screen {
+        Vec2::new(
+            (screen.width() - 8.0).clamp(1.0, screen.width().max(1.0)),
+            (screen.height() - 8.0).clamp(1.0, screen.height().max(1.0)),
+        )
+    } else {
+        Vec2::new(1280.0, 720.0)
+    };
+    let def_size = ActiveDialog::Help(topic).default_size();
+    let init_size = def_size.min(max_win);
+    let win_id = egui::Id::unique("hlouis_stacked_help_win");
+    let pos_id = win_id.with("pos");
+    let default_raw = if has_screen {
+        screen.center() - init_size * 0.5 + Vec2::new(16.0, 16.0)
+    } else {
+        egui::Pos2::new(76.0, 76.0)
+    };
+    let default_pos = ui_theme::clamp_window_pos(screen, default_raw, init_size);
+    let win_pos = if just_opened {
+        default_pos
+    } else {
+        let saved = ctx
+            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
+            .unwrap_or(default_pos);
+        ui_theme::clamp_window_pos(screen, saved, init_size)
+    };
+
+    let title = ActiveDialog::Help(topic).title(catalog);
+    let close_label = catalog.get("dlg-close-window").unwrap_or("Close window");
+    let frame = egui::Frame::window(ctx.global_style().as_ref())
+        .fill(rgba(palette.dialog_bg))
+        .stroke(Stroke::new(1.0, rgba(palette.border)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(44),
+        })
+        .inner_margin(egui::Margin::ZERO);
+
+    let mut closed_x = false;
+    let mut drag_delta = Vec2::ZERO;
+    let mut body_action: Option<DialogAction> = None;
+
+    let win_resp = egui::Window::new(&title)
+        .id(win_id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .current_pos(win_pos)
+        .default_size(init_size)
+        .max_size(max_win)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ctx.move_to_top(ui.layer_id());
+            ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+
+            let (x_hit, bar_drag) = paint_stacked_help_title_bar(
+                ui,
+                win_id,
+                &title,
+                close_label,
+                init_size.x,
+                rgba(palette.panel_bg),
+                rgba(palette.border),
+                rgba(palette.text_primary),
+            );
+            closed_x = x_hit;
+            drag_delta = bar_drag;
+
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    let spacing = ui.spacing_mut();
+                    spacing.button_padding = Vec2::new(10.0, 4.0);
+                    spacing.item_spacing = Vec2::new(6.0, 5.0);
+                    spacing.interact_size = Vec2::new(26.0, 22.0);
+                    body_action = properties_help::show_help_dialog_with_focus(
+                        ui,
+                        topic,
+                        catalog,
+                        just_opened,
+                    );
+                });
+        });
+
+    if let Some(resp) = win_resp {
+        ctx.move_to_top(resp.response.layer_id);
+    }
+
+    if closed_x || body_action == Some(DialogAction::Close) {
+        host.open_help = None;
+        host.help_overlay_topic = None;
+        host.help_overlay_last_pass = 0;
+        ctx.data_mut(|d| d.remove::<egui::Pos2>(pos_id));
+        if let Some(prev_focus) = host.help_prev_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(prev_focus));
+        }
+        false
+    } else {
+        host.help_overlay_last_pass = cur_pass;
+        let next_pos = ui_theme::clamp_window_pos(screen, win_pos + drag_delta, init_size);
+        ctx.data_mut(|d| d.insert_temp(pos_id, next_pos));
+        true
+    }
+}
+
 /// Renders whichever dialog is currently open in `host.open`, returning any confirmed [`DialogAction`].
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+///
+/// When `host.open_help` is `Some(topic)`, the underlying dialog is kept open and disabled while
+/// [`show_help_overlay_modal`] renders the stacked foreground Help window on top.
+#[allow(clippy::too_many_arguments)]
 pub fn show_active_dialog(
     ui: &mut Ui,
     host: &mut DialogHostState,
@@ -2425,7 +2755,66 @@ pub fn show_active_dialog(
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
-    let active = host.open?;
+    if host.last_skip_ws_setting != Some(settings.interface.skip_whitespace_translation) {
+        host.translation_assistant.skip_whitespace = settings.interface.skip_whitespace_translation;
+        host.last_skip_ws_setting = Some(settings.interface.skip_whitespace_translation);
+    }
+
+    let Some(active) = host.open else {
+        if host.open_help.is_some() {
+            show_help_overlay_modal(ui.ctx(), host, palette, catalog);
+        }
+        return None;
+    };
+
+    let help_blocking = host.open_help.is_some();
+    let out = if help_blocking {
+        ui.add_enabled_ui(false, |ui| {
+            show_active_dialog_inner(
+                ui,
+                active,
+                host,
+                settings,
+                commands,
+                style_preview,
+                palette,
+                catalog,
+            )
+        })
+        .inner
+    } else {
+        show_active_dialog_inner(
+            ui,
+            active,
+            host,
+            settings,
+            commands,
+            style_preview,
+            palette,
+            catalog,
+        )
+    };
+
+    if let Some(DialogAction::OpenHelp(topic)) = out {
+        host.open_help = Some(topic);
+    }
+    if host.open_help.is_some() {
+        show_help_overlay_modal(ui.ctx(), host, palette, catalog);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn show_active_dialog_inner(
+    ui: &mut Ui,
+    active: ActiveDialog,
+    host: &mut DialogHostState,
+    settings: &mut AppSettings,
+    commands: &CommandRegistry,
+    style_preview: Option<&dyn StylePreviewRenderer>,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<DialogAction> {
     let enabled = ui.is_enabled();
     let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
         ui.input(|i| {
@@ -3801,9 +4190,28 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::About => {
-            ui.label(
-                RichText::new(format!("HLouis Sub Edit v{}", env!("CARGO_PKG_VERSION"))).strong(),
-            );
+            const LOGO_96_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-96.rgba");
+            let tex = host.about_logo_tex.0.get_or_insert_with(|| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], LOGO_96_RGBA);
+                ui.ctx()
+                    .load_texture("hlouis_about_logo_96", image, egui::TextureOptions::LINEAR)
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::from_texture((tex.id(), egui::Vec2::splat(48.0)))
+                        .fit_to_exact_size(egui::Vec2::splat(48.0)),
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("HLouis Sub Edit").strong());
+                    ui.label(
+                        RichText::new("Beta 16")
+                            .small()
+                            .color(rgba(palette.text_secondary)),
+                    );
+                });
+            });
+            ui.add_space(4.0);
             ui.label(catalog.get("dlg-about-desc-1").unwrap_or(
                 "High-performance pure-Rust subtitle editor (egui/eframe + libass + FFMS2 + BestSource + Lua 5.1).",
             ));
@@ -4576,6 +4984,12 @@ mod tests {
             ActiveDialog::Help(HelpTopic::KaraokeTemplater),
             ActiveDialog::Help(HelpTopic::Automation),
             ActiveDialog::Help(HelpTopic::AudioEqualizer),
+            ActiveDialog::Help(HelpTopic::PrefsGeneral),
+            ActiveDialog::Help(HelpTopic::PrefsAudio),
+            ActiveDialog::Help(HelpTopic::PrefsVideo),
+            ActiveDialog::Help(HelpTopic::PrefsInterface),
+            ActiveDialog::Help(HelpTopic::PrefsSpelling),
+            ActiveDialog::Help(HelpTopic::PrefsAdvanced),
             ActiveDialog::UnsavedChangesPrompt,
             ActiveDialog::AutomationManager,
             ActiveDialog::AutomationLuaDialog,
@@ -5150,10 +5564,8 @@ mod tests {
                 let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
             });
         h.run();
-        assert!(
-            h.query_by_label(&format!("HLouis Sub Edit v{}", env!("CARGO_PKG_VERSION")))
-                .is_some()
-        );
+        assert!(h.query_by_label("HLouis Sub Edit").is_some());
+        assert!(h.query_by_label("Beta 16").is_some());
         assert!(
             h.query_by_label("Licensed under BSD-3-Clause. Third-party notices (FFmpeg/LGPLv2+, FFMS2, BestSource, libass, Hunspell, HarfBuzz, FriBidi, Lua 5.1) in THIRD_PARTY.md / licenses/.")
                 .is_some()
@@ -6407,6 +6819,197 @@ mod tests {
         assert_eq!(
             state.borrow().2,
             Some(DialogAction::ApplyHlouisClean(expected_opts))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stacked_help_overlay_preserves_underlying_dialog_and_focus_on_close_and_esc() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+
+        // 1. Opening open_help while Preferences is active keeps Preferences open; Close and Esc dismiss ONLY open_help.
+        {
+            let state = Rc::new(RefCell::new(DialogHostState::new()));
+            {
+                let mut h = state.borrow_mut();
+                h.open = Some(ActiveDialog::Preferences);
+                h.open_help = Some(HelpTopic::PrefsGeneral);
+            }
+            let state_ui = Rc::clone(&state);
+            let cat_c = cat.clone();
+            let pal_c = pal.clone();
+            let cmds_c = cmds.clone();
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(880.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut h = state_ui.borrow_mut();
+                    let mut s = AppSettings::default();
+                    let _ = show_active_dialog(ui, &mut h, &mut s, &cmds_c, None, &pal_c, &cat_c);
+                });
+            harness.run();
+            assert!(
+                harness
+                    .query_by_label_contains("General Preferences Help")
+                    .is_some()
+            );
+
+            harness.get_by_label("Close").click();
+            harness.run();
+            assert_eq!(state.borrow().open_help, None);
+            assert_eq!(state.borrow().open, Some(ActiveDialog::Preferences));
+
+            // Re-open stacked Help and dismiss with Escape -> only open_help closes!
+            state.borrow_mut().open_help = Some(HelpTopic::PrefsAudio);
+            harness.run();
+            assert!(
+                harness
+                    .query_by_label_contains("Audio & Timing Preferences Help")
+                    .is_some()
+            );
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert_eq!(state.borrow().open_help, None);
+            assert_eq!(state.borrow().open, Some(ActiveDialog::Preferences));
+        }
+
+        // 2. Clicking [Help] inside a dialog (Properties / ShiftTimes) sets open_help without replacing open,
+        //    and restores underlying focus when closed.
+        {
+            let state = Rc::new(RefCell::new((
+                DialogHostState::new(),
+                AppSettings::default(),
+                None::<DialogAction>,
+            )));
+            state.borrow_mut().0.open = Some(ActiveDialog::ShiftTimes);
+            let state_ui = Rc::clone(&state);
+            let cat_c = cat.clone();
+            let pal_c = pal.clone();
+            let cmds_c = cmds.clone();
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(720.0, 480.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut h, ref mut s, ref mut last) = *g;
+                    if let Some(act) = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c) {
+                        *last = Some(act);
+                    }
+                });
+            harness.run();
+            harness.get_by_label("Help").click();
+            harness.run();
+            assert_eq!(
+                state.borrow().0.open,
+                Some(ActiveDialog::ShiftTimes),
+                "clicking Help must not close or replace ShiftTimes"
+            );
+            assert_eq!(state.borrow().0.open_help, Some(HelpTopic::ShiftTimes));
+            assert!(
+                harness
+                    .query_by_label_contains("Shift Times Help")
+                    .is_some()
+            );
+
+            // Pressing Escape while stacked Help is open must NOT close ShiftTimes!
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert_eq!(state.borrow().0.open_help, None);
+            assert_eq!(state.borrow().0.open, Some(ActiveDialog::ShiftTimes));
+        }
+
+        // 3. All 6 HelpTopic::Prefs* topics render non-empty localized titles & bodies in EN & VI.
+        let prefs_topics = [
+            HelpTopic::PrefsGeneral,
+            HelpTopic::PrefsAudio,
+            HelpTopic::PrefsVideo,
+            HelpTopic::PrefsInterface,
+            HelpTopic::PrefsSpelling,
+            HelpTopic::PrefsAdvanced,
+        ];
+        let vi = Catalog::for_locale(Locale::Vi);
+        for topic in prefs_topics {
+            for c in [&cat, &vi] {
+                let title = ActiveDialog::Help(topic).title(c);
+                assert!(!title.trim().is_empty(), "empty title for {topic:?}");
+                let mut h = DialogHostState::new();
+                h.open = Some(ActiveDialog::Help(topic));
+                let h_rc = Rc::new(RefCell::new(h));
+                let h_ui = Rc::clone(&h_rc);
+                let c_c = c.clone();
+                let pal_c = pal.clone();
+                let cmds_c = cmds.clone();
+                let mut harness = Harness::builder()
+                    .with_size(Vec2::new(560.0, 420.0))
+                    .with_accessibility_check(false)
+                    .build_ui(move |ui| {
+                        ui.ctx()
+                            .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                        let mut host = h_ui.borrow_mut();
+                        let mut s = AppSettings::default();
+                        let _ =
+                            show_active_dialog(ui, &mut host, &mut s, &cmds_c, None, &pal_c, &c_c);
+                    });
+                harness.run();
+                assert!(
+                    harness.query_by_label("Close").is_some()
+                        || harness.query_by_label("Đóng").is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn translation_assistant_skip_whitespace_steps_over_blank_segments_and_lines() {
+        let mut ta = TranslationAssistantState::default();
+        assert!(ta.skip_whitespace);
+
+        let raw = r"{\pos(10,20)}   {\i1}First{\i0}   {\b1}Second";
+        ta.load_line_text(0, 3, raw);
+        assert_eq!(ta.block_index, 1);
+        assert_eq!(ta.leading_tags, r"{\i1}");
+        assert_eq!(ta.plain_original, "First");
+
+        // Advancing forward skips segment 2 ("   ") and lands on segment 3 ("Second").
+        assert!(ta.step_segment(true));
+        assert_eq!(ta.block_index, 3);
+        assert_eq!(ta.leading_tags, r"{\b1}");
+        assert_eq!(ta.plain_original, "Second");
+        assert!(!ta.step_segment(true));
+
+        // Stepping backward skips segment 2 ("   ") back to segment 1 ("First").
+        assert!(ta.step_segment(false));
+        assert_eq!(ta.block_index, 1);
+        assert_eq!(ta.plain_original, "First");
+        assert!(!ta.step_segment(false));
+
+        // With skip_whitespace = false, whitespace-only segments are visited.
+        ta.skip_whitespace = false;
+        ta.load_line_text(0, 3, raw);
+        assert_eq!(ta.block_index, 0);
+        assert_eq!(ta.plain_original, "   ");
+        assert!(ta.step_segment(true));
+        assert_eq!(ta.block_index, 1);
+        assert!(ta.step_segment(true));
+        assert_eq!(ta.block_index, 2);
+        assert_eq!(ta.plain_original, "   ");
+
+        // Line-level helper skips tag-only / whitespace-only lines when enabled.
+        let lines = [r"{\pos(1,2)}One", r"{\i1}  {\i0}", "   ", "Two"];
+        ta.skip_whitespace = true;
+        assert_eq!(
+            ta.next_translatable_line(lines.len(), 0, true, |i| lines.get(i).copied()),
+            Some(3)
+        );
+        ta.skip_whitespace = false;
+        assert_eq!(
+            ta.next_translatable_line(lines.len(), 0, true, |i| lines.get(i).copied()),
+            Some(1)
         );
     }
 }

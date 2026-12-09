@@ -11,6 +11,7 @@
 #[cfg(all(feature = "lua51", feature = "luajit"))]
 compile_error!("Enable only one of `lua51` or `luajit`");
 
+mod lua_pattern;
 mod parser;
 mod sandbox;
 #[cfg(test)]

@@ -72,6 +72,8 @@ pub enum CommandId {
     EditLinePaste,
     EditLinePasteOver,
     EditLineRecombine,
+    EditLineSplitAfter,
+    EditLineSplitBefore,
     EditLineSplitByKaraoke,
     EditLineSplitByVideo,
     EditLineSplitEstimate,
@@ -278,6 +280,8 @@ impl CommandId {
             Self::EditLinePaste => "edit/line/paste",
             Self::EditLinePasteOver => "edit/line/paste/over",
             Self::EditLineRecombine => "edit/line/recombine",
+            Self::EditLineSplitAfter => "edit/line/split/after",
+            Self::EditLineSplitBefore => "edit/line/split/before",
             Self::EditLineSplitByKaraoke => "edit/line/split/by_karaoke",
             Self::EditLineSplitByVideo => "edit/line/split/video",
             Self::EditLineSplitEstimate => "edit/line/split/estimate",
@@ -437,10 +441,10 @@ pub(crate) fn map_aegisub_command(name: &str) -> Option<CommandId> {
                     "join/concatenate" => Some(CommandId::EditLineJoinConcat),
                     "join/keep_first" => Some(CommandId::EditLineJoinKeepFirst),
                     "recombine" => Some(CommandId::EditLineRecombine),
+                    "split/after" => Some(CommandId::EditLineSplitAfter),
+                    "split/before" => Some(CommandId::EditLineSplitBefore),
                     "split/by_karaoke" => Some(CommandId::EditLineSplitByKaraoke),
-                    "split/video" | "split/before" | "split/after" => {
-                        Some(CommandId::EditLineSplitByVideo)
-                    }
+                    "split/video" => Some(CommandId::EditLineSplitByVideo),
                     "split/estimate" => Some(CommandId::EditLineSplitEstimate),
                     "split/preserve" => Some(CommandId::EditLineSplitPreserve),
                     _ => None,

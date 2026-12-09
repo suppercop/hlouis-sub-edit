@@ -18,19 +18,84 @@ pub fn serialize_ass(script: &ScriptFile) -> String {
 
 /// Serializes `script` into a caller-provided reusable buffer (cleared first).
 pub fn serialize_ass_into(script: &ScriptFile, out: &mut String) {
+    serialize_sections_impl(
+        script.has_bom,
+        script.line_ending,
+        script.line_endings.as_deref(),
+        script.trailing_newline,
+        estimate_capacity(script),
+        script.sections.iter(),
+        out,
+    );
+}
+
+/// Serializes `script`'s metadata with caller-provided sections (for zero-clone section overrides).
+#[must_use]
+pub fn serialize_ass_with_sections(
+    script: &ScriptFile,
+    sections: &[&Section],
+    line_endings_valid: bool,
+) -> String {
+    let mut out = String::with_capacity(estimate_sections_capacity(sections.iter().copied()));
+    serialize_ass_with_sections_into(script, sections, line_endings_valid, &mut out);
+    out
+}
+
+/// Serializes `script`'s metadata with caller-provided sections into UTF-8 bytes.
+#[must_use]
+pub fn serialize_ass_with_sections_bytes(
+    script: &ScriptFile,
+    sections: &[&Section],
+    line_endings_valid: bool,
+) -> Vec<u8> {
+    serialize_ass_with_sections(script, sections, line_endings_valid).into_bytes()
+}
+
+/// Serializes `script`'s metadata with caller-provided sections into a reusable buffer.
+pub fn serialize_ass_with_sections_into(
+    script: &ScriptFile,
+    sections: &[&Section],
+    line_endings_valid: bool,
+    out: &mut String,
+) {
+    serialize_sections_impl(
+        script.has_bom,
+        script.line_ending,
+        script
+            .line_endings
+            .as_deref()
+            .filter(|_| line_endings_valid),
+        script.trailing_newline,
+        estimate_sections_capacity(sections.iter().copied()),
+        sections.iter().copied(),
+        out,
+    );
+}
+
+fn serialize_sections_impl<'a, I>(
+    has_bom: bool,
+    default_line_ending: crate::model::LineEnding,
+    per_line_endings: Option<&[crate::model::LineEnding]>,
+    trailing_newline: bool,
+    cap: usize,
+    sections: I,
+    out: &mut String,
+) where
+    I: IntoIterator<Item = &'a Section>,
+{
     out.clear();
-    out.reserve(estimate_capacity(script));
-    if script.has_bom {
+    out.reserve(cap);
+    if has_bom {
         out.push('\u{FEFF}');
     }
 
     let mut nl = NewlineWriter {
-        default: script.line_ending,
-        per_line: script.line_endings.as_deref(),
+        default: default_line_ending,
+        per_line: per_line_endings,
         line_idx: 0,
     };
 
-    for section in &script.sections {
+    for section in sections {
         match section {
             Section::Preamble(lines) => {
                 for line in lines {
@@ -53,7 +118,7 @@ pub fn serialize_ass_into(script: &ScriptFile, out: &mut String) {
         }
     }
 
-    if script.trailing_newline && nl.line_idx > 0 {
+    if trailing_newline && nl.line_idx > 0 {
         nl.finish(out);
     }
 }
@@ -65,8 +130,15 @@ pub fn serialize_ass_bytes(script: &ScriptFile) -> Vec<u8> {
 }
 
 fn estimate_capacity(script: &ScriptFile) -> usize {
+    estimate_sections_capacity(&script.sections)
+}
+
+fn estimate_sections_capacity<'a, I>(sections: I) -> usize
+where
+    I: IntoIterator<Item = &'a Section>,
+{
     let mut cap = 512usize;
-    for sec in &script.sections {
+    for sec in sections {
         match sec {
             Section::Events(ev) => {
                 cap = cap.saturating_add(

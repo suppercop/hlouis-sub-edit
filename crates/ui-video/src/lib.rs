@@ -9,22 +9,24 @@
 //! - Dense seek bar with keyframe tick marks and a crisp small slider thumb.
 //! - Classic Aegisub playback row: Play, Play line (`[▶]`), Pause/Stop, `AUTO` scroll toggle,
 //!   compact time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), playback-speed
-//!   combo (`0.25x`..`4x`, default `1x`), and Zoom combo (`Fit`, `12.5%`..`800%`).
+//!   combo (`0.25x`..`4x`, default `1x`), and Zoom combo (`Fit`, `25%`..`100%`).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use egui::{
-    Color32, ColorImage, FontId, Mesh, Pos2, Rect, RichText, Role, Sense, Shape, Stroke,
-    TextureHandle, TextureId, TextureOptions, Ui, Vec2, WidgetInfo,
+    Color32, ColorImage, CornerRadius, FontId, Margin, Mesh, Pos2, Rect, RichText, Role, Sense,
+    Shape, Stroke, TextureHandle, TextureId, TextureOptions, Ui, Vec2, WidgetInfo,
 };
 use i18n_catalog::Catalog;
 use playback::{Clock, PlaybackController};
 use std::fmt::Write as _;
 use theme::{Palette, Rgba8};
-use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
-use ui_theme::{one_px_stroke, rgba, snap_px};
+use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
+use ui_theme::{
+    one_px_stroke, paint_spring_pill, rgba, snap_px, spring_icon_rect, step_spring_button,
+};
 pub use video_geometry::AspectRatioMode;
 use video_geometry::{AEGISUB_ZOOM_TENTHS, Rotation, VideoDisplayState};
 pub mod overlay;
@@ -38,7 +40,7 @@ pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
 
 const ZOOM_PRESETS_TENTHS: &[u16] = AEGISUB_ZOOM_TENTHS;
 
-/// Returns all fixed zoom preset percentages in tenths of a percent (`12.5%` .. `800%`).
+/// Returns all fixed zoom preset percentages in tenths of a percent (`25%` .. `100%`).
 #[must_use]
 pub const fn zoom_presets_tenths() -> &'static [u16] {
     ZOOM_PRESETS_TENTHS
@@ -384,7 +386,7 @@ pub struct VideoPanelState {
     /// When `ZoomMode::Fit`, scales video proportionally to fill the panel canvas; when
     /// `ZoomMode::Fixed`, uses [`Self::zoom_tenths`] directly.
     pub zoom_mode: ZoomMode,
-    /// Zoom percentage × 10 (e.g. `125` = `12.5%`, `375` = `37.5%`, `1000` = `100%`).
+    /// Zoom percentage × 10 (e.g. `250` = `25%`, `375` = `37.5%`, `1000` = `100%`).
     pub zoom_tenths: u16,
     /// Preview is displaying an approximate frame while its source is being indexed or sought.
     pub frame_accuracy: FrameAccuracy,
@@ -404,14 +406,18 @@ pub struct VideoPanelState {
     uploaded_key: Option<(u32, u64)>,
     texture_uploads: u64,
     last_sampled_image: Option<std::sync::Arc<ColorImage>>,
-    // Cached 13-slot icon atlas (0 per-frame allocations / tessellation).
+    // Cached 32-slot padded Cyber-HUD icon atlas (`LINEAR` + 0.5 px UV inset, 0 allocs/frame).
     icon_atlas: Option<TextureHandle>,
-    icon_atlas_key: Option<(u32, Rgba8, Rgba8, Rgba8)>,
+    icon_atlas_key: Option<(u32, Rgba8, Rgba8, Rgba8, Rgba8)>,
+    icon_atlas_cell_px: usize,
     frame_time_buf: String,
     offset_buf: String,
+    pos_tip_buf: String,
     speed_buf: String,
     speed_tip_buf: String,
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
+    offset_galley: Option<std::sync::Arc<egui::Galley>>,
+    offset_galley_key: Option<(i64, i64, Color32, u32)>,
     max_texture_side: Option<usize>,
     seek_drag_active: bool,
     pub(crate) crosshair_buf: String,
@@ -435,6 +441,10 @@ pub struct VideoPanelState {
     pub left_toolbar_width: f32,
     /// Optional video indexing progress in `0.0..=1.0` (`None` when idle or complete).
     pub indexing_progress: Option<f32>,
+    /// Show in-canvas visual typesetting handles only while hovering canvas/toolbar or dragging.
+    pub visual_tools_on_hover_only: bool,
+    /// Show keyframe tick marks along the video seek slider.
+    pub show_keyframes_slider: bool,
 }
 
 impl Default for VideoPanelState {
@@ -506,12 +516,16 @@ impl VideoPanelState {
         self.draw_size_for_tenths(self.zoom_tenths)
     }
 
-    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`125..=1000`).
+    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`250..=1000`).
     #[must_use]
     pub fn draw_size_for_tenths(&self, tenths: u16) -> (f32, f32) {
         let (_vw, vh) = self.display_video_dims();
         let video_aspect = self.effective_display_aspect().max(0.01);
-        let scale = (f32::from(tenths.clamp(125, 1000)) / 1000.0).clamp(0.125, 1.0);
+        let clamped = tenths.clamp(
+            video_geometry::MIN_ZOOM_TENTHS,
+            video_geometry::MAX_ZOOM_TENTHS,
+        );
+        let scale = (f32::from(clamped) / 1000.0).clamp(0.25, 1.0);
         match self.display.rotation {
             Rotation::Deg0 | Rotation::Deg180 => (vh * scale * video_aspect, vh * scale),
             Rotation::Deg90 | Rotation::Deg270 => (vh * scale, (vh / video_aspect) * scale),
@@ -604,11 +618,15 @@ impl VideoPanelState {
             last_sampled_image: None,
             icon_atlas: None,
             icon_atlas_key: None,
+            icon_atlas_cell_px: 22,
             frame_time_buf: String::with_capacity(32),
             offset_buf: String::with_capacity(32),
+            pos_tip_buf: String::with_capacity(96),
             speed_buf: String::with_capacity(12),
             speed_tip_buf: String::with_capacity(32),
             last_readout_key: None,
+            offset_galley: None,
+            offset_galley_key: None,
             max_texture_side: None,
             seek_drag_active: false,
             crosshair_buf: String::with_capacity(24),
@@ -626,6 +644,8 @@ impl VideoPanelState {
             tracker_drag_last_video: None,
             left_toolbar_width: 20.85,
             indexing_progress: None,
+            visual_tools_on_hover_only: true,
+            show_keyframes_slider: true,
         }
     }
 
@@ -703,7 +723,7 @@ impl VideoPanelState {
     }
 }
 
-const VISUAL_ICON_SLOTS: usize = 16;
+pub(crate) const VISUAL_ICON_SLOTS: usize = 32;
 const SLOT_PLAY: usize = 8;
 const SLOT_PLAY_LINE: usize = 9;
 const SLOT_PAUSE: usize = 10;
@@ -712,68 +732,107 @@ const SLOT_AUTO_OFF: usize = 12;
 const SLOT_EYEDROPPER: usize = 13;
 const SLOT_GUIDES: usize = 14;
 const SLOT_PERSPECTIVE: usize = 15;
+pub(crate) const SLOT_SUB_POS: usize = 16;
+pub(crate) const SLOT_SUB_MOVE: usize = 17;
+pub(crate) const SLOT_SUB_T1: usize = 18;
+pub(crate) const SLOT_SUB_T2: usize = 19;
+pub(crate) const SLOT_SUB_CLEAR_T: usize = 20;
+pub(crate) const SLOT_SUB_CLIP: usize = 21;
+pub(crate) const SLOT_SUB_ICLIP: usize = 22;
+pub(crate) const SLOT_VCLIP_DRAG: usize = 23;
+pub(crate) const SLOT_VCLIP_LINE: usize = 24;
+pub(crate) const SLOT_VCLIP_BICUBIC: usize = 25;
+pub(crate) const SLOT_VCLIP_CONVERT: usize = 26;
+pub(crate) const SLOT_VCLIP_INSERT: usize = 27;
+pub(crate) const SLOT_VCLIP_REMOVE: usize = 28;
+pub(crate) const SLOT_VCLIP_FREEHAND: usize = 29;
+pub(crate) const SLOT_VCLIP_SMOOTH: usize = 30;
 
 #[inline]
 pub(crate) fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+#[inline]
+const fn is_light_palette(pal: &Palette) -> bool {
+    (pal.panel_bg.r as u16 + pal.panel_bg.g as u16 + pal.panel_bg.b as u16) >= 384
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn shade_color(c: Color32, delta: i16) -> Color32 {
+    let clamp = |v: u8| -> u8 { (i16::from(v) + delta).clamp(0, 255) as u8 };
+    Color32::from_rgba_unmultiplied(clamp(c.r()), clamp(c.g()), clamp(c.b()), c.a())
+}
+
+#[inline]
+#[allow(clippy::cast_sign_loss)]
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        (f32::from(ca) + (f32::from(cb) - f32::from(ca)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        a.a(),
+    )
+}
+
 fn paint_visual_tool_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
-    let blue = rgba(pal.focus_ring);
-    let blue_soft = with_alpha(blue, 72);
-    let red = rgba(pal.error);
-    let green = rgba(pal.grid_cps_ok);
-    let amber = rgba(pal.warning);
-    let purple = rgba(pal.audio_keyframe);
-    let purple_soft = with_alpha(purple, 64);
+    let ic = IconColors::from_palette(pal);
     let inverse = rgba(pal.text_inverse);
 
-    // 0: Standard pointer (Cross)
+    // 0: Standard pointer (Cross) — crisp Cyber-HUD cursor + handle tail
     {
         let mut s = atlas.slot(0);
-        s.fill_tri([3.5, 2.0], [3.5, 13.5], [7.2, 10.2], blue);
-        s.fill_tri([3.5, 2.0], [7.2, 10.2], [12.0, 10.2], blue);
-        s.line(7.4, 10.0, 10.2, 14.2, 1.8, blue);
+        s.fill_tri([3.4, 2.0], [3.4, 12.8], [7.2, 9.8], ic.cyber);
+        s.fill_tri([3.4, 2.0], [7.2, 9.8], [12.0, 9.6], ic.blue);
+        s.line(7.4, 9.8, 10.6, 14.2, 1.75, ic.fg);
     }
     // 1: Drag subtitles (4-way move arrows)
     {
         let mut s = atlas.slot(1);
-        s.line(3.5, 8.0, 12.5, 8.0, 1.7, blue);
-        s.line(8.0, 3.5, 8.0, 12.5, 1.7, blue);
-        s.fill_tri([8.0, 1.5], [5.4, 4.6], [10.6, 4.6], red);
-        s.fill_tri([8.0, 14.5], [5.4, 11.4], [10.6, 11.4], red);
-        s.fill_tri([1.5, 8.0], [4.6, 5.4], [4.6, 10.6], red);
-        s.fill_tri([14.5, 8.0], [11.4, 5.4], [11.4, 10.6], red);
+        s.line(3.6, 8.0, 12.4, 8.0, 1.65, ic.cyber);
+        s.line(8.0, 3.6, 8.0, 12.4, 1.65, ic.cyber);
+        s.fill_tri([8.0, 1.4], [5.4, 4.6], [10.6, 4.6], ic.warn);
+        s.fill_tri([8.0, 14.6], [5.4, 11.4], [10.6, 11.4], ic.warn);
+        s.fill_tri([1.4, 8.0], [4.6, 5.4], [4.6, 10.6], ic.blue);
+        s.fill_tri([14.6, 8.0], [11.4, 5.4], [11.4, 10.6], ic.blue);
+        s.fill_circle(8.0, 8.0, 1.4, ic.fg);
     }
     // 2: Rotate Z (circular arc + arrowhead + pivot)
     {
         let mut s = atlas.slot(2);
-        s.arc(8.0, 8.0, 5.2, 5.2, -0.4, 4.3, 1.9, green);
-        s.fill_tri([12.8, 3.6], [9.2, 2.8], [11.6, 6.4], green);
-        s.fill_circle(8.0, 8.0, 2.1, red);
+        s.arc(8.0, 8.0, 5.2, 5.2, -0.4, 4.3, 1.85, ic.emerald);
+        s.fill_tri([13.0, 3.5], [9.3, 2.6], [11.8, 6.4], ic.cyber);
+        s.fill_circle(8.0, 8.0, 2.0, ic.err);
     }
     // 3: Rotate X/Y (3D orbit ellipse + tilted axis)
     {
         let mut s = atlas.slot(3);
-        s.stroke_ellipse(8.0, 8.0, 6.0, 3.2, 1.6, amber);
-        s.line(5.8, 2.2, 10.2, 13.8, 1.7, blue);
-        s.fill_circle(8.0, 8.0, 1.8, red);
+        s.stroke_ellipse(8.0, 8.0, 6.0, 3.2, 1.55, ic.warn);
+        s.line(5.8, 2.2, 10.2, 13.8, 1.65, ic.cyber);
+        s.fill_circle(8.0, 8.0, 1.75, ic.err);
     }
     // 4: Scale (duotone box + expand arrow)
     {
         let mut s = atlas.slot(4);
-        s.fill_rect(2.2, 2.2, 9.5, 9.5, 1.2, blue_soft);
-        s.stroke_rect(2.2, 2.2, 9.5, 9.5, 1.2, 1.5, blue);
-        s.line(8.8, 8.8, 13.4, 13.4, 1.8, green);
-        s.fill_tri([14.2, 14.2], [10.2, 13.8], [13.8, 10.2], red);
+        s.fill_rect(2.2, 2.2, 9.6, 9.6, 1.2, ic.blue_fill);
+        s.stroke_rect(2.2, 2.2, 9.6, 9.6, 1.2, 1.45, ic.blue);
+        s.line(8.8, 8.8, 13.2, 13.2, 1.75, ic.emerald);
+        s.fill_tri([14.2, 14.2], [10.2, 13.8], [13.8, 10.2], ic.warn);
     }
     // 5: Rect clip (duotone frame + 4 corner nodes)
     {
         let mut s = atlas.slot(5);
-        s.fill_rect(3.0, 3.5, 13.0, 12.5, 0.8, purple_soft);
-        s.stroke_rect(3.0, 3.5, 13.0, 12.5, 0.8, 1.5, purple);
+        s.fill_rect(3.0, 3.5, 13.0, 12.5, 0.8, ic.violet_fill);
+        s.stroke_rect(3.0, 3.5, 13.0, 12.5, 0.8, 1.45, ic.violet);
         for (cx, cy) in [(3.0, 3.5), (13.0, 3.5), (3.0, 12.5), (13.0, 12.5)] {
-            s.fill_rect(cx - 1.6, cy - 1.6, cx + 1.6, cy + 1.6, 0.4, red);
+            s.fill_rect(cx - 1.55, cy - 1.55, cx + 1.55, cy + 1.55, 0.4, ic.cyber);
         }
     }
     // 6: Vector clip (bezier polygon + control nodes)
@@ -783,70 +842,73 @@ fn paint_visual_tool_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
         for i in 0..pts.len() {
             let a = pts[i];
             let b = pts[(i + 1) % pts.len()];
-            s.line(a.0, a.1, b.0, b.1, 1.5, amber);
+            s.line(a.0, a.1, b.0, b.1, 1.45, ic.warn);
         }
         for (cx, cy) in pts {
-            s.fill_rect(cx - 1.6, cy - 1.6, cx + 1.6, cy + 1.6, 0.5, blue);
+            s.fill_rect(cx - 1.55, cy - 1.55, cx + 1.55, cy + 1.55, 0.45, ic.cyber);
         }
     }
-    // 7: Help (`?` inside soft circle, pure vector)
+    // 7: Help (`?` inside Cyber-HUD badge, pure vector)
     {
         let mut s = atlas.slot(7);
-        s.fill_circle(8.0, 8.0, 6.4, blue);
-        s.arc(8.0, 6.1, 2.2, 2.0, -2.7, 0.9, 1.6, inverse);
-        s.line(9.2, 7.6, 8.0, 9.2, 1.6, inverse);
-        s.fill_circle(8.0, 11.7, 1.1, inverse);
+        s.fill_circle(8.0, 8.0, 6.3, ic.blue);
+        s.stroke_circle(8.0, 8.0, 6.3, 1.0, ic.cyber);
+        s.arc(8.0, 6.0, 2.1, 1.9, -2.7, 0.9, 1.55, inverse);
+        s.line(9.2, 7.5, 8.0, 9.1, 1.55, inverse);
+        s.fill_circle(8.0, 11.7, 1.1, ic.warn);
     }
 }
 
 fn paint_playback_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
-    let fg = rgba(pal.text_primary);
-    let muted = rgba(pal.text_disabled);
-    let red = rgba(pal.error);
-    let blue = rgba(pal.focus_ring);
+    let ic = IconColors::from_palette(pal);
 
     // 8: Play
     {
         let mut s = atlas.slot(SLOT_PLAY);
-        s.fill_tri([4.5, 3.0], [13.0, 8.0], [4.5, 13.0], fg);
+        s.fill_tri([4.4, 2.8], [13.2, 8.0], [4.4, 13.2], ic.emerald);
     }
     // 9: Play current line (`[▶]`)
     {
         let mut s = atlas.slot(SLOT_PLAY_LINE);
-        s.line(2.2, 3.2, 2.2, 12.8, 1.4, red);
-        s.line(2.2, 3.2, 4.4, 3.2, 1.4, red);
-        s.line(2.2, 12.8, 4.4, 12.8, 1.4, red);
-        s.line(13.8, 3.2, 13.8, 12.8, 1.4, red);
-        s.line(11.6, 3.2, 13.8, 3.2, 1.4, red);
-        s.line(11.6, 12.8, 13.8, 12.8, 1.4, red);
-        s.fill_tri([5.8, 4.6], [11.2, 8.0], [5.8, 11.4], fg);
+        s.line(2.2, 3.2, 2.2, 12.8, 1.4, ic.cyber);
+        s.line(2.2, 3.2, 4.4, 3.2, 1.4, ic.cyber);
+        s.line(2.2, 12.8, 4.4, 12.8, 1.4, ic.cyber);
+        s.line(13.8, 3.2, 13.8, 12.8, 1.4, ic.cyber);
+        s.line(11.6, 3.2, 13.8, 3.2, 1.4, ic.cyber);
+        s.line(11.6, 12.8, 13.8, 12.8, 1.4, ic.cyber);
+        s.fill_tri([5.6, 4.6], [11.2, 8.0], [5.6, 11.4], ic.emerald);
     }
     // 10: Pause
     {
         let mut s = atlas.slot(SLOT_PAUSE);
-        s.fill_rect(4.2, 3.4, 6.8, 12.6, 0.5, fg);
-        s.fill_rect(9.2, 3.4, 11.8, 12.6, 0.5, fg);
+        s.fill_rect(4.2, 3.4, 6.8, 12.6, 0.6, ic.warn);
+        s.fill_rect(9.2, 3.4, 11.8, 12.6, 0.6, ic.warn);
     }
     // 11 & 12: AUTO sync icon (on / off)
-    for (slot, col) in [(SLOT_AUTO_ON, blue), (SLOT_AUTO_OFF, muted)] {
+    for (slot, ring, dot) in [
+        (SLOT_AUTO_ON, ic.cyber, ic.emerald),
+        (SLOT_AUTO_OFF, ic.muted, ic.muted),
+    ] {
         let mut s = atlas.slot(slot);
-        s.arc(8.0, 8.0, 4.8, 4.8, -0.5, 4.6, 1.6, col);
-        s.fill_tri([12.8, 4.2], [9.4, 3.2], [11.6, 6.8], col);
-        s.fill_circle(8.0, 8.0, 1.8, col);
+        s.arc(8.0, 8.0, 4.8, 4.8, -0.5, 4.6, 1.55, ring);
+        s.fill_tri([12.8, 4.2], [9.4, 3.2], [11.6, 6.8], ring);
+        s.fill_circle(8.0, 8.0, 1.85, dot);
     }
     // 13: Eyedropper pipette
     {
         let mut s = atlas.slot(SLOT_EYEDROPPER);
-        s.line(3.2, 12.8, 10.6, 5.4, 1.8, fg);
-        s.line(8.8, 3.6, 12.4, 7.2, 1.6, fg);
-        s.fill_circle(11.8, 4.2, 2.3, red);
+        s.line(3.2, 12.8, 10.6, 5.4, 1.75, ic.fg);
+        s.line(8.8, 3.6, 12.4, 7.2, 1.55, ic.cyber);
+        s.fill_circle(11.8, 4.2, 2.3, ic.err);
+        s.fill_circle(3.0, 13.2, 1.2, ic.cyber);
     }
     // 14: Script guides grid
     {
         let mut s = atlas.slot(SLOT_GUIDES);
-        s.stroke_rect(2.5, 2.5, 13.5, 13.5, 0.5, 1.3, blue);
-        s.line(8.0, 2.5, 8.0, 13.5, 1.2, fg);
-        s.line(2.5, 8.0, 13.5, 8.0, 1.2, fg);
+        s.fill_rect(2.5, 2.5, 13.5, 13.5, 0.6, ic.cyber_fill);
+        s.stroke_rect(2.5, 2.5, 13.5, 13.5, 0.6, 1.35, ic.cyber);
+        s.line(8.0, 2.5, 8.0, 13.5, 1.15, ic.warn);
+        s.line(2.5, 8.0, 13.5, 8.0, 1.15, ic.warn);
     }
     // 15: Perspective quad
     {
@@ -855,19 +917,141 @@ fn paint_playback_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
         for i in 0..4 {
             let a = q[i];
             let b = q[(i + 1) % 4];
-            s.line(a[0], a[1], b[0], b[1], 1.5, fg);
+            s.line(a[0], a[1], b[0], b[1], 1.45, ic.cyber);
+        }
+        for pt in q {
+            s.fill_circle(pt[0], pt[1], 1.45, ic.warn);
         }
     }
 }
 
-fn ensure_visual_icon_atlas(
+fn paint_subtoolbar_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
+    let ic = IconColors::from_palette(pal);
+    // 16: Drag \pos pin
+    {
+        let mut s = atlas.slot(SLOT_SUB_POS);
+        s.stroke_circle(8.0, 8.0, 4.4, 1.35, ic.cyber);
+        s.line(2.2, 8.0, 13.8, 8.0, 1.2, ic.fg);
+        s.line(8.0, 2.2, 8.0, 13.8, 1.2, ic.fg);
+        s.fill_circle(8.0, 8.0, 1.8, ic.warn);
+    }
+    // 17: Drag \move arrow
+    {
+        let mut s = atlas.slot(SLOT_SUB_MOVE);
+        s.fill_circle(3.4, 11.4, 2.1, ic.emerald);
+        s.line(4.8, 10.0, 11.2, 4.4, 1.6, ic.cyber);
+        s.fill_tri([13.2, 2.8], [8.8, 3.6], [11.8, 6.8], ic.warn);
+    }
+    // 18: t1 start bracket
+    {
+        let mut s = atlas.slot(SLOT_SUB_T1);
+        s.line(3.4, 3.0, 3.4, 13.0, 1.7, ic.emerald);
+        s.line(3.4, 3.0, 6.2, 3.0, 1.5, ic.emerald);
+        s.line(3.4, 13.0, 6.2, 13.0, 1.5, ic.emerald);
+        s.fill_tri([8.0, 5.0], [13.2, 8.0], [8.0, 11.0], ic.cyber);
+    }
+    // 19: t2 end bracket
+    {
+        let mut s = atlas.slot(SLOT_SUB_T2);
+        s.line(12.6, 3.0, 12.6, 13.0, 1.7, ic.warn);
+        s.line(9.8, 3.0, 12.6, 3.0, 1.5, ic.warn);
+        s.line(9.8, 13.0, 12.6, 13.0, 1.5, ic.warn);
+        s.fill_tri([8.0, 5.0], [2.8, 8.0], [8.0, 11.0], ic.cyber);
+    }
+    // 20: Clear move timestamps
+    {
+        let mut s = atlas.slot(SLOT_SUB_CLEAR_T);
+        s.stroke_circle(8.0, 8.0, 5.4, 1.35, ic.muted);
+        s.line(5.2, 5.2, 10.8, 10.8, 1.65, ic.err);
+        s.line(10.8, 5.2, 5.2, 10.8, 1.65, ic.err);
+    }
+    // 21: Standard Clip
+    {
+        let mut s = atlas.slot(SLOT_SUB_CLIP);
+        s.fill_rect(3.0, 3.0, 13.0, 13.0, 1.0, ic.cyber_fill);
+        s.stroke_rect(3.0, 3.0, 13.0, 13.0, 1.0, 1.5, ic.cyber);
+    }
+    // 22: Inverse Clip (\iclip)
+    {
+        let mut s = atlas.slot(SLOT_SUB_ICLIP);
+        s.stroke_rect(2.4, 2.4, 13.6, 13.6, 0.8, 1.4, ic.violet);
+        s.line(3.2, 12.8, 12.8, 3.2, 1.65, ic.err);
+    }
+    // 23: VClip Drag
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_DRAG);
+        s.line(2.8, 12.4, 8.2, 7.0, 1.5, ic.cyber);
+        s.fill_rect(6.8, 5.4, 11.4, 10.0, 0.7, ic.warn);
+        s.fill_circle(12.2, 3.8, 1.4, ic.emerald);
+    }
+    // 24: VClip Line
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_LINE);
+        s.line(3.2, 12.4, 12.8, 3.6, 1.65, ic.cyber);
+        s.fill_circle(3.2, 12.4, 1.8, ic.warn);
+        s.fill_circle(12.8, 3.6, 1.8, ic.warn);
+    }
+    // 25: VClip Bicubic
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_BICUBIC);
+        s.arc(8.0, 12.0, 5.5, 7.2, -3.0, -0.15, 1.6, ic.emerald);
+        s.fill_circle(2.8, 11.4, 1.6, ic.cyber);
+        s.fill_circle(13.2, 11.4, 1.6, ic.cyber);
+        s.fill_circle(8.0, 4.6, 1.5, ic.warn);
+    }
+    // 26: VClip Convert
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_CONVERT);
+        s.line(3.0, 5.2, 12.0, 5.2, 1.5, ic.cyber);
+        s.fill_tri([13.6, 5.2], [10.4, 3.0], [10.4, 7.4], ic.cyber);
+        s.line(4.0, 10.8, 13.0, 10.8, 1.5, ic.violet);
+        s.fill_tri([2.4, 10.8], [5.6, 8.6], [5.6, 13.0], ic.violet);
+    }
+    // 27: VClip Insert
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_INSERT);
+        s.line(2.2, 10.0, 13.8, 10.0, 1.4, ic.muted);
+        s.line(8.0, 2.8, 8.0, 9.6, 1.7, ic.emerald);
+        s.line(4.6, 6.2, 11.4, 6.2, 1.7, ic.emerald);
+    }
+    // 28: VClip Remove
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_REMOVE);
+        s.line(2.2, 10.6, 13.8, 10.6, 1.4, ic.muted);
+        s.line(5.0, 3.4, 11.0, 8.6, 1.7, ic.err);
+        s.line(11.0, 3.4, 5.0, 8.6, 1.7, ic.err);
+    }
+    // 29: VClip Freehand
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_FREEHAND);
+        s.line(3.2, 12.8, 11.6, 4.4, 1.8, ic.warn);
+        s.fill_tri([2.2, 13.8], [3.0, 10.6], [5.4, 13.0], ic.cyber);
+    }
+    // 30: VClip Smooth
+    {
+        let mut s = atlas.slot(SLOT_VCLIP_SMOOTH);
+        s.arc(5.5, 8.2, 3.2, 3.8, -3.1, 0.0, 1.55, ic.cyber);
+        s.arc(10.8, 7.8, 3.2, 3.8, 0.0, 3.1, 1.55, ic.emerald);
+    }
+}
+
+pub(crate) fn ensure_visual_icon_atlas(
     ctx: &egui::Context,
     state: &mut VideoPanelState,
     ppp: f32,
     pal: &Palette,
-) -> TextureId {
+) -> (TextureId, usize) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_sign_loss)]
+    let inner_px = ((18.0 * safe_ppp).round() as usize).clamp(18, 48);
+    let pad_px = 2usize;
     let key = (
-        ppp.to_bits(),
+        safe_ppp.to_bits(),
+        pal.panel_bg,
         pal.toolbar_bg,
         pal.text_primary,
         pal.focus_ring,
@@ -875,37 +1059,38 @@ fn ensure_visual_icon_atlas(
     if state.icon_atlas_key == Some(key)
         && let Some(ref tex) = state.icon_atlas
     {
-        return tex.id();
+        return (tex.id(), state.icon_atlas_cell_px);
     }
 
-    #[allow(clippy::cast_sign_loss)]
-    let slot_px = (16.0 * ppp.max(1.0)).round().clamp(16.0, 48.0) as usize;
-    let mut atlas = IconAtlasBuilder::new(VISUAL_ICON_SLOTS, slot_px);
+    let mut atlas = IconAtlasBuilder::new_padded(VISUAL_ICON_SLOTS, inner_px, pad_px);
+    let cell_px = atlas.cell_px();
     paint_visual_tool_icons(&mut atlas, pal);
     paint_playback_icons(&mut atlas, pal);
+    paint_subtoolbar_icons(&mut atlas, pal);
 
     let img = atlas.into_color_image();
-    if let Some(ref mut tex) = state.icon_atlas {
-        tex.set(img, TextureOptions::NEAREST);
-        state.icon_atlas_key = Some(key);
+    let id = if let Some(ref mut tex) = state.icon_atlas {
+        tex.set(img, TextureOptions::LINEAR);
         tex.id()
     } else {
-        let tex = ctx.load_texture("hlouis_visual_icons", img, TextureOptions::NEAREST);
-        let id = tex.id();
+        let tex = ctx.load_texture("hlouis_visual_icons", img, TextureOptions::LINEAR);
+        let tid = tex.id();
         state.icon_atlas = Some(tex);
-        state.icon_atlas_key = Some(key);
-        id
-    }
+        tid
+    };
+    state.icon_atlas_key = Some(key);
+    state.icon_atlas_cell_px = cell_px;
+    (id, cell_px)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn visual_atlas_button(
     ui: &mut Ui,
     atlas_id: TextureId,
+    cell_px: usize,
     slot: usize,
     selected: bool,
     pal: &Palette,
-    ppp: f32,
     tooltip: &str,
     btn_side: f32,
 ) -> bool {
@@ -916,40 +1101,30 @@ fn visual_atlas_button(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, tooltip));
-    let p = ui.painter();
-    let bg = if selected {
-        rgba(pal.selection_bg)
-    } else if resp.hovered() {
-        rgba(pal.hover)
-    } else {
-        rgba(pal.toolbar_bg)
-    };
-    p.rect_filled(rect, 2.5, bg);
-    if selected || resp.hovered() {
-        let bd_col = if selected {
-            rgba(pal.focus_ring)
-        } else {
-            rgba(pal.border)
-        };
-        p.rect_stroke(
-            rect,
-            2.5,
-            Stroke::new(if selected { 1.3 } else { 1.0 }, bd_col),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let icon_side = side.min(16.0);
-    let half = icon_side * 0.5;
-    let icon_min = Pos2::new(
-        snap_px(rect.center().x - half, ppp),
-        snap_px(rect.center().y - half, ppp),
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled
+        && (resp.is_pointer_button_down_on()
+            || (resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space))));
+    let spring = step_spring_button(ui, resp.id.with("spring"), enabled, hovered, pressed);
+    paint_spring_pill(
+        ui.painter(),
+        rect,
+        3.0,
+        pal,
+        spring.hover_t,
+        selected,
+        enabled,
     );
-    let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(icon_side));
-    p.image(
+    let icon_side = side.min(16.0);
+    let icon_rect = spring_icon_rect(rect, Vec2::splat(icon_side), spring);
+    #[allow(clippy::cast_sign_loss)]
+    let alpha = (spring.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    ui.painter().image(
         atlas_id,
         icon_rect,
-        slot_uv(slot, VISUAL_ICON_SLOTS),
-        Color32::WHITE,
+        slot_uv_inset(slot, VISUAL_ICON_SLOTS, cell_px),
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
     );
     let clicked = resp.clicked();
     if resp.hovered() {
@@ -958,40 +1133,43 @@ fn visual_atlas_button(
     clicked
 }
 
-/// Paints a plain, borderless playback icon button from the cached atlas (0 allocations).
+/// Paints a spring-animated playback icon button from the cached LINEAR UV-inset atlas (0 allocs).
+#[allow(clippy::too_many_arguments)]
 fn playback_atlas_button(
     ui: &mut Ui,
     atlas_id: TextureId,
+    cell_px: usize,
     slot: usize,
     active: bool,
     pal: &Palette,
-    ppp: f32,
+    btn_h: f32,
     tooltip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(19.0, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, btn_h), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
-    let p = ui.painter();
-    if active {
-        p.rect_filled(rect, 2.0, rgba(pal.selection_bg));
-        p.rect_stroke(
-            rect,
-            2.0,
-            Stroke::new(1.0, rgba(pal.focus_ring)),
-            egui::StrokeKind::Inside,
-        );
-    } else if resp.hovered() {
-        p.rect_filled(rect, 2.0, rgba(pal.hover));
-    }
-    let icon_min = Pos2::new(
-        snap_px(rect.center().x - 8.0, ppp),
-        snap_px(rect.center().y - 8.0, ppp),
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled
+        && (resp.is_pointer_button_down_on()
+            || (resp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space))));
+    let spring = step_spring_button(ui, resp.id.with("spring"), enabled, hovered, pressed);
+    paint_spring_pill(
+        ui.painter(),
+        rect,
+        3.0,
+        pal,
+        spring.hover_t,
+        active,
+        enabled,
     );
-    let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(16.0));
-    p.image(
+    let icon_rect = spring_icon_rect(rect, Vec2::splat(16.0), spring);
+    #[allow(clippy::cast_sign_loss)]
+    let alpha = (spring.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    ui.painter().image(
         atlas_id,
         icon_rect,
-        slot_uv(slot, VISUAL_ICON_SLOTS),
-        Color32::WHITE,
+        slot_uv_inset(slot, VISUAL_ICON_SLOTS, cell_px),
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
     );
     let clicked = resp.clicked();
     if resp.hovered() {
@@ -1381,12 +1559,92 @@ pub fn paint_visual_overlay(
     palette: &Palette,
     pixels_per_point: f32,
 ) {
-    overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point);
+    overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point, true);
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[inline]
+fn lerp_channel_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0);
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn paint_indexing_shimmer_mesh(painter: &egui::Painter, rect: Rect, time_sec: f64) {
+    const SEGMENTS: usize = 12;
+    if !rect.is_finite() || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((SEGMENTS + 1) * 2);
+    mesh.indices.reserve(SEGMENTS * 6);
+    let uv = egui::epaint::WHITE_UV;
+    let safe_t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let wave_pos = ((safe_t * 1.15).fract() as f32) * 1.4 - 0.2;
+
+    for i in 0..=SEGMENTS {
+        let u = (i as f32) / (SEGMENTS as f32);
+        let x = rect.left() + u * rect.width();
+        let base = if u < 0.42 {
+            let t = u / 0.42;
+            [
+                lerp_channel_u8(12, 24, t),
+                lerp_channel_u8(102, 166, t),
+                lerp_channel_u8(212, 248, t),
+            ]
+        } else if u < 0.85 {
+            let t = (u - 0.42) / 0.43;
+            [
+                lerp_channel_u8(24, 68, t),
+                lerp_channel_u8(166, 224, t),
+                lerp_channel_u8(248, 255, t),
+            ]
+        } else {
+            let t = (u - 0.85) / 0.15;
+            [
+                lerp_channel_u8(68, 184, t),
+                lerp_channel_u8(224, 248, t),
+                255,
+            ]
+        };
+        let d = ((u - wave_pos) / 0.18).abs();
+        let shimmer = if d < 1.0 {
+            0.5 + 0.5 * (d * std::f32::consts::PI).cos()
+        } else {
+            0.0
+        };
+        let top_col = Color32::from_rgb(
+            lerp_channel_u8(base[0], 235, shimmer * 0.72 + 0.12),
+            lerp_channel_u8(base[1], 252, shimmer * 0.72 + 0.12),
+            lerp_channel_u8(base[2], 255, shimmer * 0.72 + 0.12),
+        );
+        let bot_col = Color32::from_rgb(
+            lerp_channel_u8(base[0], 210, shimmer * 0.48),
+            lerp_channel_u8(base[1], 246, shimmer * 0.48),
+            lerp_channel_u8(base[2], 255, shimmer * 0.48),
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (i * 2) as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv,
+            color: bot_col,
+        });
+        if i > 0 {
+            let p = idx - 2;
+            mesh.indices
+                .extend_from_slice(&[p, idx, p + 1, p + 1, idx, idx + 1]);
+        }
+    }
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
 }
 
 fn zoom_label_static(tenths: u16) -> Option<&'static str> {
     match tenths {
-        125 => Some("12.5%"),
         250 => Some("25%"),
         375 => Some("37.5%"),
         500 => Some("50%"),
@@ -1454,7 +1712,7 @@ pub fn format_playback_speed_into(speed: f64, buf: &mut String) -> bool {
 }
 
 /// Steps `current` zoom (in tenths of a percent, e.g. `500` = `50%`) to the next preset up or
-/// down, clamped cleanly to `[125 ..= 1000]` (`12.5% ..= 100%`).
+/// down, clamped cleanly to `[250 ..= 1000]` (`25% ..= 100%`).
 #[must_use]
 pub fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
     video_geometry::step_zoom_tenths(current, zoom_in)
@@ -1496,15 +1754,15 @@ pub fn show_video_panel(
     let gap = ui.spacing().item_spacing.x;
     let canvas_w = (ui.available_width() - left_w - gap).max(120.0);
 
-    let atlas_id = ensure_visual_icon_atlas(ui.ctx(), state, ppp, palette);
+    let (atlas_id, cell_px) = ensure_visual_icon_atlas(ui.ctx(), state, ppp, palette);
 
     ui.horizontal(|ui| {
-        // Left vertical visual tool toolbar: exact `left_toolbar_width` strip with horizontally centered icons.
-        ui.allocate_ui_with_layout(
+        // Left vertical visual tool toolbar: Group A (8 tools) + 1 px divider + Group B (3 utilities).
+        let left_tb_inner = ui.allocate_ui_with_layout(
             Vec2::new(left_w, canvas_h),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = (24.0 - tool_btn_side).max(2.0);
                 for (slot, tool, key, fallback) in [
                     (
                         0usize,
@@ -1553,66 +1811,95 @@ pub fn show_video_panel(
                     if visual_atlas_button(
                         ui,
                         atlas_id,
+                        cell_px,
                         slot,
                         state.active_tool == tool,
                         palette,
-                        ppp,
                         tip,
                         tool_btn_side,
                     ) {
                         state.set_active_tool(tool);
                     }
                 }
+                let persp_tip = catalog
+                    .get("tb-vis-perspective")
+                    .unwrap_or("Perspective Quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)");
                 if visual_atlas_button(
                     ui,
                     atlas_id,
+                    cell_px,
                     SLOT_PERSPECTIVE,
                     state.active_tool == ActiveVisualTool::Perspective,
                     palette,
-                    ppp,
-                    "Perspective quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)",
+                    persp_tip,
                     tool_btn_side,
                 ) {
                     state.set_active_tool(ActiveVisualTool::Perspective);
                 }
+
+                // 1 px subtle horizontal divider (6 px vertical gap) separating Group A (tools 1..=8)
+                // from Group B (Eyedropper, Guides, Quick Help).
+                let (div_rect, _) = ui.allocate_exact_size(Vec2::new(left_w, 6.0), Sense::hover());
+                let div_y = snap_px(div_rect.center().y, ppp);
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(div_rect.left() + 3.0, div_y),
+                        Pos2::new(div_rect.right() - 3.0, div_y),
+                    ],
+                    one_px_stroke(palette.border, ppp),
+                );
+
+                let eye_tip = catalog
+                    .get("tb-vis-eyedropper")
+                    .unwrap_or("Color Eyedropper (I)");
                 if visual_atlas_button(
                     ui,
                     atlas_id,
+                    cell_px,
                     SLOT_EYEDROPPER,
                     state.eyedropper_active,
                     palette,
-                    ppp,
-                    "Color eyedropper (I)",
+                    eye_tip,
                     tool_btn_side,
                 ) {
                     state.eyedropper_active = !state.eyedropper_active;
                 }
-                let mode_lbl = match state.guide_mode {
-                    VideoGuideMode::None => "Toggle typesetting guides (G)",
-                    VideoGuideMode::Crosshair => "Guides: Crosshair (G)",
-                    VideoGuideMode::RuleOfThirds => "Guides: Rule of Thirds (G)",
-                    VideoGuideMode::SafeTitle => "Guides: Safe Title 90%/80% (G)",
+                let (guide_key, guide_fallback) = match state.guide_mode {
+                    VideoGuideMode::None => ("tb-vis-guides-none", "Toggle Typesetting Guides (G)"),
+                    VideoGuideMode::Crosshair => {
+                        ("tb-vis-guides-crosshair", "Guides: Crosshair (G)")
+                    }
+                    VideoGuideMode::RuleOfThirds => {
+                        ("tb-vis-guides-thirds", "Guides: Rule of Thirds (G)")
+                    }
+                    VideoGuideMode::SafeTitle => {
+                        ("tb-vis-guides-safetitle", "Guides: Safe Title 90%/80% (G)")
+                    }
                 };
+                let mode_lbl = catalog.get(guide_key).unwrap_or(guide_fallback);
                 if visual_atlas_button(
                     ui,
                     atlas_id,
+                    cell_px,
                     SLOT_GUIDES,
                     state.guide_mode != VideoGuideMode::None,
                     palette,
-                    ppp,
                     mode_lbl,
                     tool_btn_side,
                 ) {
                     state.guide_mode = state.guide_mode.next();
                 }
+                let help_tip = catalog
+                    .get("tb-vis-help")
+                    .unwrap_or("Toggle Visual Typesetting Tool Help");
                 if visual_atlas_button(
                     ui,
                     atlas_id,
+                    cell_px,
                     7,
                     state.show_visual_help,
                     palette,
-                    ppp,
-                    "Toggle visual typesetting tool help",
+                    help_tip,
                     tool_btn_side,
                 ) {
                     state.show_visual_help = !state.show_visual_help;
@@ -1624,7 +1911,11 @@ pub fn show_video_panel(
         // Main true-colour video canvas filling the panel cleanly at aspect ratio.
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
-        let (vw, vh) = state.display_video_dims();
+        let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+            ppp
+        } else {
+            1.0
+        };
         let compute_draw_size = |st: &VideoPanelState| -> (f32, f32) {
             if st.zoom_mode == ZoomMode::Fit {
                 let video_aspect = st.effective_display_aspect();
@@ -1636,10 +1927,7 @@ pub fn show_video_panel(
                 }
             } else {
                 let (dw, dh) = st.fixed_zoom_draw_size();
-                let cap = (rect.width() / dw.max(1.0))
-                    .min(rect.height() / dh.max(1.0))
-                    .min(1.0);
-                (dw * cap, dh * cap)
+                (dw / safe_ppp, dh / safe_ppp)
             }
         };
         let (mut draw_w, mut draw_h) = compute_draw_size(state);
@@ -1702,12 +1990,16 @@ pub fn show_video_panel(
             if resp.hovered() && scroll_y.abs() > 0.5 {
                 if ctrl {
                     let (base_1x_w, _) = state.draw_size_for_tenths(1000);
-                    let old_scale =
-                        (f64::from(draw_w) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
+                    let base_logical_1x_w = (base_1x_w / safe_ppp).max(1.0);
+                    let old_raw_scale = f64::from(draw_w) / f64::from(base_logical_1x_w);
+                    let old_scale = old_raw_scale.clamp(0.25, 1.0);
                     let cur_tenths = if state.zoom_mode == ZoomMode::Fixed {
-                        state.zoom_tenths.clamp(125, 1000)
+                        state.zoom_tenths.clamp(
+                            video_geometry::MIN_ZOOM_TENTHS,
+                            video_geometry::MAX_ZOOM_TENTHS,
+                        )
                     } else {
-                        video_geometry::zoom_factor_to_tenths(old_scale)
+                        video_geometry::zoom_factor_to_tenths(old_raw_scale)
                     };
                     let next_tenths = step_zoom_preset(cur_tenths, scroll_y > 0.0);
                     let anchor = hp.unwrap_or_else(|| rect.center());
@@ -1715,10 +2007,10 @@ pub fn show_video_panel(
                     state.zoom_mode = ZoomMode::Fixed;
                     let (nw, nh) = compute_draw_size(state);
                     let next_scale =
-                        (f64::from(nw) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
+                        (f64::from(nw) / f64::from(base_logical_1x_w)).clamp(0.25, 1.0);
                     state.display.viewport_w = f64::from(rect.width().max(1.0));
                     state.display.viewport_h = f64::from(rect.height().max(1.0));
-                    state.display.dpi_scale = 1.0;
+                    state.display.dpi_scale = f64::from(safe_ppp);
                     state.display.zoom = old_scale;
                     state.display.zoom_around_point(
                         next_scale,
@@ -1742,18 +2034,24 @@ pub fn show_video_panel(
             }
         }
 
-        let pan = Vec2::new(
-            if state.display.pan.x.is_finite() {
-                state.display.pan.x as f32
-            } else {
-                0.0
-            },
-            if state.display.pan.y.is_finite() {
-                state.display.pan.y as f32
-            } else {
-                0.0
-            },
-        );
+        if !state.display.pan.x.is_finite() {
+            state.display.pan.x = 0.0;
+        }
+        if !state.display.pan.y.is_finite() {
+            state.display.pan.y = 0.0;
+        }
+        let max_pan = ((Vec2::new(draw_w, draw_h) - rect.size()) * 0.5).max(Vec2::ZERO);
+        state.display.pan.x = state
+            .display
+            .pan
+            .x
+            .clamp(-f64::from(max_pan.x), f64::from(max_pan.x));
+        state.display.pan.y = state
+            .display
+            .pan
+            .y
+            .clamp(-f64::from(max_pan.y), f64::from(max_pan.y));
+        let pan = Vec2::new(state.display.pan.x as f32, state.display.pan.y as f32);
         let video_rect = Rect::from_center_size(rect.center() + pan, Vec2::new(draw_w, draw_h));
         state.last_canvas_rect = rect;
         state.last_video_rect = video_rect;
@@ -1882,7 +2180,21 @@ pub fn show_video_panel(
             state.dragging_vertex = None;
         }
 
-        paint_visual_overlay(&painter, video_rect, vw, vh, state, palette, ppp);
+        let ptr_hover = hover_pos.or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
+        let left_tb_rect = left_tb_inner.response.rect;
+        let canvas_or_tb_hovered = resp.hovered()
+            || left_tb_inner.response.hovered()
+            || ptr_hover.is_some_and(|p| rect.contains(p) || left_tb_rect.contains(p));
+        let active_tool_interaction = state.overlay.is_dragging()
+            || state.dragging_vertex.is_some()
+            || state.tracker_drag_idx.is_some()
+            || state.tracker_overlay.is_some()
+            || state.eyedropper_active
+            || resp.is_pointer_button_down_on()
+            || resp.dragged();
+        let draw_tools =
+            !state.visual_tools_on_hover_only || canvas_or_tb_hovered || active_tool_interaction;
+        overlay::paint_visual_overlay_impl(&painter, video_rect, state, palette, ppp, draw_tools);
 
         if state.eyedropper_active
             && let Some(pos) = hover_pos
@@ -1896,7 +2208,9 @@ pub fn show_video_panel(
     });
 
     // Sub-toolbar for Drag / RectClip / VectorClip modes.
-    if let Some(sub_act) = overlay::show_tool_sub_toolbar(ui, state, catalog) {
+    if let Some(sub_act) =
+        overlay::show_tool_sub_toolbar(ui, state, atlas_id, cell_px, palette, catalog)
+    {
         action = action.or(Some(sub_act));
     }
 
@@ -1904,8 +2218,8 @@ pub fn show_video_panel(
     let seek_w = (ui.available_width() - 4.0).max(80.0);
     let (seek_rect, seek_resp) =
         ui.allocate_exact_size(Vec2::new(seek_w, 16.0), Sense::click_and_drag());
-    seek_resp
-        .widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(frame), "Video seek bar"));
+    let seek_label = catalog.get("vid-seek-bar").unwrap_or("Video seek bar");
+    seek_resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(frame), seek_label));
     let sp = ui.painter_at(seek_rect);
     let track_rect = Rect::from_min_max(
         Pos2::new(seek_rect.left() + 2.0, seek_rect.center().y - 3.5),
@@ -1922,38 +2236,9 @@ pub fn show_video_panel(
         if fill_w > 0.5 {
             let prog_rect =
                 Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
-            sp.rect_filled(prog_rect, 0.5, Color32::from_rgb(24, 92, 168));
-            if frac < 1.0 {
-                let sweep_w = (fill_w * 0.25).clamp(4.0, 28.0).min(fill_w);
-                let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) * 6.0).sin();
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let lead_alpha = (110.0 + 95.0 * pulse) as u8;
-                let lead_rect = Rect::from_min_max(
-                    Pos2::new(
-                        (prog_rect.right() - sweep_w).max(prog_rect.left()),
-                        prog_rect.top(),
-                    ),
-                    prog_rect.max,
-                );
-                sp.rect_filled(
-                    lead_rect,
-                    0.5,
-                    Color32::from_rgba_unmultiplied(92, 210, 255, lead_alpha),
-                );
-                let tip_w = 2.0_f32.min(fill_w);
-                let tip_rect = Rect::from_min_max(
-                    Pos2::new(
-                        (prog_rect.right() - tip_w).max(prog_rect.left()),
-                        prog_rect.top(),
-                    ),
-                    prog_rect.max,
-                );
-                sp.rect_filled(tip_rect, 0.5, Color32::from_rgb(176, 240, 255));
-                ui.ctx().request_repaint();
-            }
-        } else if frac < 1.0 {
-            ui.ctx().request_repaint();
+            paint_indexing_shimmer_mesh(&sp, prog_rect, ui.input(|i| i.time));
         }
+        ui.ctx().request_repaint();
     }
     sp.rect_stroke(
         track_rect,
@@ -1965,44 +2250,46 @@ pub fn show_video_panel(
     // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
-    let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
-    let pb_kfs = pb.keyframes();
-    let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
-        supplier.keyframes()
-    } else {
-        Some(pb_kfs)
-    };
-    if let Some(kfs) = kfs_slice {
-        let step = (kfs.len() / 320).max(1);
-        for &kf_f in kfs.iter().step_by(step) {
-            if kf_f < total {
-                let frac = (kf_f as f32) / (max_f as f32);
-                let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                sp.line_segment(
-                    [
-                        Pos2::new(tx, track_rect.top() + 1.0),
-                        Pos2::new(tx, track_rect.bottom() - 1.0),
-                    ],
-                    tick_stroke,
-                );
+    if state.show_keyframes_slider {
+        let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
+        let pb_kfs = pb.keyframes();
+        let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
+            supplier.keyframes()
+        } else {
+            Some(pb_kfs)
+        };
+        if let Some(kfs) = kfs_slice {
+            let step = (kfs.len() / 320).max(1);
+            for &kf_f in kfs.iter().step_by(step) {
+                if kf_f < total {
+                    let frac = (kf_f as f32) / (max_f as f32);
+                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
+                    sp.line_segment(
+                        [
+                            Pos2::new(tx, track_rect.top() + 1.0),
+                            Pos2::new(tx, track_rect.bottom() - 1.0),
+                        ],
+                        tick_stroke,
+                    );
+                }
             }
-        }
-    } else {
-        let kf_stride = (total / 160).max(1);
-        let mut kf_f = 0u32;
-        while kf_f < total {
-            if supplier.is_keyframe(kf_f) {
-                let frac = (kf_f as f32) / (max_f as f32);
-                let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                sp.line_segment(
-                    [
-                        Pos2::new(tx, track_rect.top() + 1.0),
-                        Pos2::new(tx, track_rect.bottom() - 1.0),
-                    ],
-                    tick_stroke,
-                );
+        } else {
+            let kf_stride = (total / 160).max(1);
+            let mut kf_f = 0u32;
+            while kf_f < total {
+                if supplier.is_keyframe(kf_f) {
+                    let frac = (kf_f as f32) / (max_f as f32);
+                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
+                    sp.line_segment(
+                        [
+                            Pos2::new(tx, track_rect.top() + 1.0),
+                            Pos2::new(tx, track_rect.bottom() - 1.0),
+                        ],
+                        tick_stroke,
+                    );
+                }
+                kf_f = kf_f.saturating_add(kf_stride);
             }
-            kf_f = kf_f.saturating_add(kf_stride);
         }
     }
 
@@ -2064,38 +2351,41 @@ pub fn show_video_panel(
         state.seek_drag_active = false;
     }
 
-    // Row 2 below seek bar (Aegisub exact order, vertically centered in consistent row height):
-    // Play | Play line | Pause | AUTO | stretched time & offset | optional speed badge | zoom.
-    let row2_h = ui.spacing().interact_size.y.max(20.0);
+    // Row 2 below seek bar: Play | Play line | Pause | AUTO | equal-height time & offset boxes | combos.
+    let control_h = ui.spacing().interact_size.y.clamp(22.0, 23.0);
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width().max(80.0), row2_h),
+        Vec2::new(ui.available_width().max(80.0), control_h),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().interact_size.y = control_h;
+            ui.spacing_mut().button_padding.y = 2.0;
 
-            if playback_atlas_button(ui, atlas_id, SLOT_PLAY, false, palette, ppp, "Play video") {
+            let play_tip = catalog.get("vid-play-tip").unwrap_or("Play video");
+            if playback_atlas_button(
+                ui, atlas_id, cell_px, SLOT_PLAY, false, palette, control_h, play_tip,
+            ) {
                 pb.toggle_play(clock);
                 action = Some(VideoPanelAction::PlayToggle);
             }
+            let play_line_tip = catalog
+                .get("vid-play-line-tip")
+                .unwrap_or("Play current line");
             if playback_atlas_button(
                 ui,
                 atlas_id,
+                cell_px,
                 SLOT_PLAY_LINE,
                 false,
                 palette,
-                ppp,
-                "Play current line",
+                control_h,
+                play_line_tip,
             ) {
                 action = Some(VideoPanelAction::PlayLine);
             }
+            let pause_tip = catalog.get("vid-pause-tip").unwrap_or("Pause / Stop video");
             if playback_atlas_button(
-                ui,
-                atlas_id,
-                SLOT_PAUSE,
-                false,
-                palette,
-                ppp,
-                "Pause / Stop video",
+                ui, atlas_id, cell_px, SLOT_PAUSE, false, palette, control_h, pause_tip,
             ) {
                 if pb.is_playing() {
                     pb.toggle_play(clock);
@@ -2107,14 +2397,18 @@ pub fn show_video_panel(
             } else {
                 SLOT_AUTO_OFF
             };
+            let autoscroll_tip = catalog
+                .get("vid-autoscroll-tip")
+                .unwrap_or("Autoscroll video to active line");
             if playback_atlas_button(
                 ui,
                 atlas_id,
+                cell_px,
                 auto_slot,
                 state.auto_scroll_video,
                 palette,
-                ppp,
-                "Auto-seek video to active line",
+                control_h,
+                autoscroll_tip,
             ) {
                 state.auto_scroll_video = !state.auto_scroll_video;
             }
@@ -2131,7 +2425,7 @@ pub fn show_video_panel(
                 + combo_w;
             let boxes_total_w = (ui.available_width() - right_controls_w - gap).max(88.0);
             let each_box_w = ((boxes_total_w - gap) * 0.5).floor().max(44.0);
-            let box_h = row2_h;
+            let box_h = control_h;
 
             let can_seek = supplier.total_frames() > 1;
             let cur_ms = pb.current_time_ms();
@@ -2167,6 +2461,9 @@ pub fn show_video_panel(
                 let _ = write!(state.offset_buf, "{from_start:+}ms; {to_end:+}ms");
                 state.last_readout_key = Some(rkey);
             }
+            let pos_tip = catalog
+                .get("vid-pos-frame-tip")
+                .unwrap_or("Video position and frame number");
             let tf_resp = ui
                 .allocate_ui_with_layout(
                     Vec2::new(each_box_w, box_h),
@@ -2177,20 +2474,27 @@ pub fn show_video_panel(
                             egui::TextEdit::singleline(&mut state.frame_time_buf)
                                 .id(time_box_id)
                                 .font(FontId::proportional(11.0))
+                                .min_size(Vec2::new(each_box_w, box_h))
+                                .align(egui::Align2::LEFT_CENTER)
+                                .margin(Margin::symmetric(6, 2))
                                 .desired_width(f32::INFINITY),
                         )
                     },
                 )
                 .inner;
-            tf_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::TextInput, can_seek, "Video time and frame")
-            });
-            let tf_resp = if state.is_approximate() {
-                tf_resp.on_hover_text(
-                    catalog
+            tf_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, can_seek, pos_tip));
+            let tf_resp = if tf_resp.hovered() {
+                let hover_msg = if state.is_approximate() {
+                    let approx = catalog
                         .get("status-video-approximate")
-                        .unwrap_or("status-video-approximate"),
-                )
+                        .unwrap_or("status-video-approximate");
+                    state.pos_tip_buf.clear();
+                    let _ = write!(state.pos_tip_buf, "{pos_tip}\n{approx}");
+                    state.pos_tip_buf.as_str()
+                } else {
+                    pos_tip
+                };
+                tf_resp.on_hover_text(hover_msg)
             } else {
                 tf_resp
             };
@@ -2207,31 +2511,100 @@ pub fn show_video_panel(
                 state.last_readout_key = None;
             }
 
-            ui.allocate_ui_with_layout(
-                Vec2::new(each_box_w, box_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut state.offset_buf)
-                            .font(FontId::proportional(11.0))
-                            .desired_width(f32::INFINITY),
-                    )
-                },
-            )
-            .inner
-            .on_hover_text("Offset from active line start / end")
-            .widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::TextInput,
-                    false,
-                    "Offset from active line start / end",
-                )
-            });
+            // Right read-only box (`offset_buf`): raised 3D surface readout card (exact same
+            // dimensions & vertical alignment as `frame_time_buf`, crisp readable tabular text).
+            let (off_rect, off_resp) =
+                ui.allocate_exact_size(Vec2::new(each_box_w, box_h), Sense::hover());
+            let offset_tip = catalog
+                .get("vid-offset-subs-tip")
+                .unwrap_or("Time of this frame relative to start and end of current subs");
+            off_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, false, offset_tip));
+            if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+                let off_val = state.offset_buf.as_str();
+                ui.ctx().accesskit_node_builder(off_resp.id, |node| {
+                    node.set_label(offset_tip);
+                    node.set_value(off_val);
+                });
+            }
+            if ui.is_rect_visible(off_rect) {
+                let is_light = is_light_palette(palette);
+                let panel_bg = rgba(palette.panel_bg);
+                let card_fill = if is_light {
+                    shade_color(panel_bg, 10)
+                } else {
+                    shade_color(panel_bg, 14)
+                };
+                let top_bevel = if is_light {
+                    with_alpha(rgba(palette.text_inverse), 185)
+                } else {
+                    with_alpha(rgba(palette.text_primary), 34)
+                };
+                let card_bd = blend_color(rgba(palette.border), rgba(palette.text_primary), 0.16);
+                let text_col = rgba(palette.text_primary);
+                let p = ui.painter();
+                let cr = CornerRadius::same(3);
+                p.rect_filled(off_rect, cr, card_fill);
+                p.rect_stroke(
+                    off_rect,
+                    cr,
+                    Stroke::new(1.0, card_bd),
+                    egui::StrokeKind::Inside,
+                );
+                // Top & left crisp inner highlight bevel so the readout card rises subtly off the dock.
+                let bevel_y = snap_px(off_rect.top() + 1.0, ppp);
+                let bevel_x = snap_px(off_rect.left() + 1.0, ppp);
+                p.line_segment(
+                    [
+                        Pos2::new(off_rect.left() + 2.0, bevel_y),
+                        Pos2::new(off_rect.right() - 2.0, bevel_y),
+                    ],
+                    Stroke::new(1.0, top_bevel),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(bevel_x, off_rect.top() + 2.0),
+                        Pos2::new(bevel_x, off_rect.bottom() - 2.0),
+                    ],
+                    Stroke::new(1.0, top_bevel),
+                );
+                let from_start = cur_ms.saturating_sub(state.active_line_start_ms);
+                let to_end = cur_ms.saturating_sub(state.active_line_end_ms);
+                let gkey = (from_start, to_end, text_col, ppp.to_bits());
+                let galley = if state.offset_galley_key == Some(gkey)
+                    && let Some(ref existing) = state.offset_galley
+                {
+                    std::sync::Arc::clone(existing)
+                } else {
+                    let built = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            state.offset_buf.clone(),
+                            FontId::proportional(11.0),
+                            text_col,
+                        )
+                    });
+                    state.offset_galley = Some(std::sync::Arc::clone(&built));
+                    state.offset_galley_key = Some(gkey);
+                    built
+                };
+                let text_clip = off_rect.shrink2(Vec2::new(6.0, 2.0));
+                let ty = off_rect.center().y - galley.size().y * 0.5;
+                p.with_clip_rect(text_clip).galley(
+                    Pos2::new(off_rect.left() + 6.0, ty),
+                    galley,
+                    text_col,
+                );
+            }
+            if off_resp.hovered() {
+                let _ = off_resp.on_hover_text(offset_tip);
+            }
 
             if state.second_sub_switch_visible {
                 let active = state.show_second_sub_on_video;
-                let label = if active { "2nd" } else { "Main" };
+                let label = if active {
+                    catalog.get("vid-second-sub-second").unwrap_or("2nd")
+                } else {
+                    catalog.get("vid-second-sub-main").unwrap_or("Main")
+                };
                 let bg = if active {
                     rgba(palette.selection_bg)
                 } else {
@@ -2250,12 +2623,11 @@ pub fn show_video_panel(
                 let btn = egui::Button::new(RichText::new(label).size(10.5).color(text_col))
                     .fill(bg)
                     .stroke(Stroke::new(1.0, border_col))
-                    .min_size(Vec2::new(second_sub_w, 18.0));
-                if ui
-                    .add(btn)
-                    .on_hover_text("Switch video subtitle preview (Main / 2nd)")
-                    .clicked()
-                {
+                    .min_size(Vec2::new(second_sub_w, control_h));
+                let switch_tip = catalog
+                    .get("vid-second-sub-switch-tip")
+                    .unwrap_or("Switch video subtitle preview (Main / 2nd)");
+                if ui.add(btn).on_hover_text(switch_tip).clicked() {
                     let next = !state.show_second_sub_on_video;
                     state.show_second_sub_on_video = next;
                     action = Some(VideoPanelAction::SetSecondSubVideo(next));
@@ -2265,7 +2637,7 @@ pub fn show_video_panel(
             let speed_text = format_speed_combo(state.playback_speed, &mut state.speed_buf);
             let speed_combo = egui::ComboBox::from_id_salt("video_playback_speed_combo")
                 .width(combo_w)
-                .selected_text(RichText::new(speed_text).small())
+                .selected_text(RichText::new(speed_text).size(11.0))
                 .show_ui(ui, |ui| {
                     for &(spd, lbl) in PLAYBACK_SPEED_PRESETS {
                         let selected = (playback::snap_playback_speed(state.playback_speed) - spd)
@@ -2304,18 +2676,19 @@ pub fn show_video_panel(
                     .on_hover_text(state.speed_tip_buf.as_str());
             }
 
+            let fit_label = catalog.get("vid-zoom-fit").unwrap_or("Fit");
             let zoom_text = if state.zoom_mode == ZoomMode::Fit {
-                std::borrow::Cow::Borrowed("Fit")
+                std::borrow::Cow::Borrowed(fit_label)
             } else {
                 format_zoom_tenths(state.zoom_tenths)
             };
             let zoom_a11y_val = zoom_text.clone();
             let zoom_combo = egui::ComboBox::from_id_salt("video_zoom_combo")
                 .width(combo_w)
-                .selected_text(RichText::new(zoom_text).small())
+                .selected_text(RichText::new(zoom_text).size(11.0))
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(state.zoom_mode == ZoomMode::Fit, "Fit")
+                        .selectable_label(state.zoom_mode == ZoomMode::Fit, fit_label)
                         .clicked()
                     {
                         state.zoom_mode = ZoomMode::Fit;
@@ -2334,12 +2707,16 @@ pub fn show_video_panel(
                         }
                     }
                 });
+            let zoom_tip = catalog.get("vid-zoom-tip").unwrap_or("Video zoom");
             if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
                 ui.ctx()
                     .accesskit_node_builder(zoom_combo.response.id, |node| {
-                        node.set_label("Zoom");
+                        node.set_label(zoom_tip);
                         node.set_value(zoom_a11y_val.as_ref());
                     });
+            }
+            if zoom_combo.response.hovered() {
+                let _ = zoom_combo.response.on_hover_text(zoom_tip);
             }
         },
     );
@@ -3036,12 +3413,14 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        assert_eq!(zoom_presets_tenths(), &[125, 250, 375, 500, 750, 1000]);
+        assert_eq!(zoom_presets_tenths(), &[250, 375, 500, 750, 1000]);
         assert_eq!(step_zoom_preset(750, true), 1000);
         assert_eq!(step_zoom_preset(1000, true), 1000);
         assert_eq!(step_zoom_preset(1000, false), 750);
-        assert_eq!(step_zoom_preset(125, false), 125);
-        assert_eq!(zoom_label_static(125), Some("12.5%"));
+        assert_eq!(step_zoom_preset(250, false), 250);
+        assert_eq!(step_zoom_preset(125, false), 250);
+        assert_eq!(zoom_label_static(125), None);
+        assert_eq!(zoom_label_static(250), Some("25%"));
         assert_eq!(zoom_label_static(500), Some("50%"));
         assert_eq!(zoom_label_static(1000), Some("100%"));
         assert_eq!(zoom_label_static(2000), None);
@@ -3065,6 +3444,7 @@ mod tests {
 
         let mut harness = Harness::builder()
             .with_size(Vec2::new(720.0, 420.0))
+            .with_max_steps(16)
             .with_accessibility_check(false)
             .build_ui(move |ui| {
                 if let Some(act) =
@@ -3185,7 +3565,7 @@ mod tests {
         ctx.set_fonts(ui_theme::build_font_definitions(
             &ui_theme::FontConfig::default(),
         ));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 600.0));
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3196,6 +3576,12 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+        assert!(
+            (state.last_video_rect.width() - 480.0).abs() < 0.2
+                && (state.last_video_rect.height() - expected_h).abs() < 0.2,
+            "fixed zoom must not cap to canvas_rect: {:?}",
+            state.last_video_rect.size()
+        );
         let diff = state.last_video_rect.center() - state.last_canvas_rect.center();
         assert!(
             (diff.x - 25.0).abs() < 0.5 && (diff.y + 15.0).abs() < 0.5,
@@ -3376,7 +3762,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn ctrl_wheel_cursor_anchored_zoom_to_100pct_and_middle_pan_work() {
-        let mut state = VideoPanelState::new(1280, 720);
+        let mut state = VideoPanelState::new(2560, 1440);
         state.zoom_mode = ZoomMode::Fixed;
         state.zoom_tenths = 250;
         let sup = DummySupplier::new();
@@ -3388,7 +3774,7 @@ mod tests {
         ctx.set_fonts(ui_theme::build_font_definitions(
             &ui_theme::FontConfig::default(),
         ));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
 
         // Frame 1: initialize canvas/video_rect at 25%.
         let mut out0 = ctx.run_ui(
@@ -3569,6 +3955,7 @@ mod tests {
         let pb_ui = pb_cell.clone();
         let mut harness = Harness::builder()
             .with_size(Vec2::new(720.0, 420.0))
+            .with_max_steps(16)
             .with_accessibility_check(false)
             .build_ui(move |ui| {
                 let mut st = state_ui.borrow_mut();
@@ -3796,19 +4183,22 @@ mod tests {
             harness.run_steps(2);
 
             let time_rect = harness
-                .get_by_role_and_label(egui::accesskit::Role::TextInput, "Video time and frame")
+                .get_by_role_and_label(
+                    egui::accesskit::Role::TextInput,
+                    "Video position and frame number",
+                )
                 .rect();
             let offset_rect = harness
                 .get_by_role_and_label(
                     egui::accesskit::Role::TextInput,
-                    "Offset from active line start / end",
+                    "Time of this frame relative to start and end of current subs",
                 )
                 .rect();
             let speed_rect = harness
                 .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Playback Speed")
                 .rect();
             let zoom_rect = harness
-                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Zoom")
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Video zoom")
                 .rect();
 
             assert!(
@@ -4330,6 +4720,7 @@ mod tests {
 
         let mut harness = Harness::builder()
             .with_size(Vec2::new(720.0, 420.0))
+            .with_max_steps(16)
             .with_accessibility_check(false)
             .build_ui(move |ui| {
                 if !inited {
@@ -4358,7 +4749,10 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "Play video")
             .rect();
         let tf_r = harness
-            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Video time and frame")
+            .get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                "Video position and frame number",
+            )
             .rect();
         // #7: Row 2 controls vertically centered together.
         assert!(
@@ -4414,27 +4808,28 @@ mod tests {
         };
 
         let shapes_none = collect(&mut state, &mut pb);
-        let sweep_col = Color32::from_rgb(24, 92, 168);
+        let is_cyan_mesh = |s: &egui::epaint::Shape| {
+            matches!(
+                s,
+                egui::epaint::Shape::Mesh(m)
+                    if m.vertices.len() >= 10
+                        && m.vertices.iter().any(|v| v.color.b() > 200 && v.color.g() >= 96)
+            )
+        };
         assert!(
-            !shapes_none
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-            "indexing_progress=None must not paint seekbar indexing sweep"
+            !shapes_none.iter().any(is_cyan_mesh),
+            "indexing_progress=None must not paint seekbar indexing shimmer mesh"
         );
 
         state.indexing_progress = Some(0.6);
         let shapes_some = collect(&mut state, &mut pb);
         assert!(
-            shapes_some
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-            "indexing_progress=Some(0.6) must paint seekbar progress fill"
+            shapes_some.iter().any(is_cyan_mesh),
+            "indexing_progress=Some(0.6) must paint vivid cyan/azure shimmer egui::Mesh"
         );
         assert!(
-            shapes_some
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(176, 240, 255))),
-            "indexing_progress=Some(0.6) must paint bright leading-edge sweep"
+            ctx.has_requested_repaint(),
+            "indexing_progress=Some(_) must request repaint for shimmer wave"
         );
     }
 
@@ -4660,6 +5055,313 @@ mod tests {
                     .iter()
                     .any(|g| g.job.text == state.crosshair_buf),
                 "crosshair readout must not emit Shape::Text / HarfRust galley"
+            );
+        }
+    }
+
+    #[test]
+    fn w16_fixed_zoom_divides_by_ppp_and_clamps_pan() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.zoom_mode = ZoomMode::Fixed;
+        state.zoom_tenths = 1000;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.set_pixels_per_point(2.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        // 100% on ppp=2.0 renders at 960x540 logical (= 1920x1080 physical), NOT capped to canvas.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        assert!((state.last_video_rect.width() - 960.0).abs() < 0.5);
+        assert!((state.last_video_rect.height() - 540.0).abs() < 0.5);
+        let w_100 = state.last_video_rect.width();
+
+        // Set pan within 100% overflow bounds, then check 75% (720x405) is strictly smaller AND clamps pan.
+        state.display.pan = V2::new(60.0, -30.0);
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(state.display.pan.x > 10.0);
+
+        state.zoom_tenths = 750;
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out3.textures_delta.clear();
+        assert!((state.last_video_rect.width() - 720.0).abs() < 0.5);
+        assert!(state.last_video_rect.width() < w_100);
+        assert!((state.display.pan.x).abs() < 1e-4 && (state.display.pan.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn w16_left_toolbar_uses_24pt_vertical_pitch() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let state = VideoPanelState::new(1280, 720);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+        let pb_rc = std::rc::Rc::new(std::cell::RefCell::new(pb));
+        let state_ui = std::rc::Rc::clone(&state_rc);
+        let pb_ui = std::rc::Rc::clone(&pb_rc);
+        let pal_ui = pal.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 420.0))
+            .with_max_steps(16)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = state_ui.borrow_mut();
+                let mut pbc = pb_ui.borrow_mut();
+                let _ = show_video_panel(ui, &mut st, &sup, &mut pbc, &ZeroClock, &pal_ui, &cat_ui);
+            });
+        harness.run_steps(2);
+
+        let r0 = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                cat.get("tb-vis-standard").unwrap_or("Standard mode"),
+            )
+            .rect();
+        let r1 = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                cat.get("tb-vis-drag").unwrap_or("Drag subtitles (\\pos)"),
+            )
+            .rect();
+        let pitch = r1.center().y - r0.center().y;
+        assert!(
+            (pitch - 24.0).abs() <= 0.5,
+            "expected 24.0 pt vertical pitch on left toolbar, got {pitch}"
+        );
+    }
+
+    #[test]
+    fn w16_visual_tools_hover_only_and_keyframes_slider_flags() {
+        fn flatten_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+            if let egui::epaint::Shape::Vec(v) = shape {
+                for s in v {
+                    flatten_shapes(s, out);
+                }
+            } else {
+                out.push(shape.clone());
+            }
+        }
+
+        let mut state = VideoPanelState::new(1280, 720);
+        assert!(state.visual_tools_on_hover_only);
+        assert!(state.show_keyframes_slider);
+        state.active_tool = ActiveVisualTool::Drag;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0, 48, 96], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let handle_col = rgba(pal.overlay_handle);
+        let kf_col = rgba(pal.audio_keyframe);
+
+        let run_shapes =
+            |st: &mut VideoPanelState, pb_c: &mut PlaybackController, hover: Option<Pos2>| {
+                let events = hover.map_or_default(|p| vec![egui::Event::PointerMoved(p)]);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = show_video_panel(ui, st, &sup, pb_c, &ZeroClock, &pal, &cat);
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                let mut shapes = Vec::new();
+                for cs in &out.shapes {
+                    flatten_shapes(&cs.shape, &mut shapes);
+                }
+                shapes
+            };
+
+        // Not hovered + visual_tools_on_hover_only=true -> Drag handle is hidden, keyframe ticks shown.
+        let s_idle = run_shapes(&mut state, &mut pb, None);
+        assert!(
+            !s_idle.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual tool handles must be hidden when pointer is outside canvas/toolbar"
+        );
+        assert!(
+            s_idle.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == kf_col)),
+            "show_keyframes_slider=true must paint seekbar keyframe ticks"
+        );
+
+        // Hover over canvas -> Drag handle appears.
+        let center = state.last_canvas_rect.center();
+        let s_hover = run_shapes(&mut state, &mut pb, Some(center));
+        assert!(
+            s_hover.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual tool handles must paint when pointer hovers canvas"
+        );
+
+        // Disable hover-only and keyframes slider -> handles always paint, keyframe ticks suppressed.
+        state.visual_tools_on_hover_only = false;
+        state.show_keyframes_slider = false;
+        let s_always = run_shapes(&mut state, &mut pb, Some(Pos2::new(715.0, 415.0)));
+        assert!(
+            s_always.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual_tools_on_hover_only=false must always paint handles"
+        );
+        assert!(
+            !s_always.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == kf_col)),
+            "show_keyframes_slider=false must suppress seekbar keyframe ticks"
+        );
+    }
+
+    #[test]
+    fn w16_video_toolbar_spring_divider_equal_height_and_raised_offset_card() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for (spec, locale) in [
+            (ThemeSpec::Light, Locale::En),
+            (ThemeSpec::Dark, Locale::Vi),
+        ] {
+            let state = Rc::new(RefCell::new(VideoPanelState::new(1280, 720)));
+            let sup = DummySupplier::new();
+            let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+            let pb = Rc::new(RefCell::new(PlaybackController::new(
+                tc,
+                240,
+                vec![0, 24],
+                PlaybackConfig::default(),
+            )));
+            let pal = theme::palette(spec);
+            let cat = Catalog::for_locale(locale);
+            let cat_ui = cat.clone();
+            let st_ui = Rc::clone(&state);
+            let pb_ui = Rc::clone(&pb);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut inited_fonts = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(760.0, 440.0))
+                .with_max_steps(16)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited_fonts {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited_fonts = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let mut pbc = pb_ui.borrow_mut();
+                    let _ =
+                        show_video_panel(ui, &mut st, &sup, &mut pbc, &ZeroClock, &pal, &cat_ui);
+                });
+            harness.run_steps(2);
+
+            let pos_lbl = cat
+                .get("vid-pos-frame-tip")
+                .unwrap_or("Video position and frame number");
+            let off_lbl = cat
+                .get("vid-offset-subs-tip")
+                .unwrap_or("Time of this frame relative to start and end of current subs");
+            let zoom_lbl = cat.get("vid-zoom-tip").unwrap_or("Video zoom");
+            let speed_lbl = cat.get("menu-playback-speed").unwrap_or("Playback Speed");
+
+            let r_time = harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, pos_lbl)
+                .rect();
+            let r_off = harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, off_lbl)
+                .rect();
+            let r_speed = harness
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, speed_lbl)
+                .rect();
+            let r_zoom = harness
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, zoom_lbl)
+                .rect();
+
+            for (name, r) in [("offset", r_off), ("speed", r_speed), ("zoom", r_zoom)] {
+                assert!(
+                    (r_time.height() - r.height()).abs() <= 0.5,
+                    "{spec:?}/{locale:?}: time height ({}) vs {name} height ({}) > 0.5 px",
+                    r_time.height(),
+                    r.height()
+                );
+                assert!(
+                    (r_time.center().y - r.center().y).abs() <= 0.6,
+                    "{spec:?}/{locale:?}: time center_y ({}) vs {name} center_y ({})",
+                    r_time.center().y,
+                    r.center().y
+                );
+            }
+
+            // Divider sits between Group A (Perspective = #8) and Group B (Eyedropper = #9).
+            let persp_tip = cat
+                .get("tb-vis-perspective")
+                .unwrap_or("Perspective Quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)");
+            let eye_tip = cat
+                .get("tb-vis-eyedropper")
+                .unwrap_or("Color Eyedropper (I)");
+            let r_persp = harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, persp_tip)
+                .rect();
+            let r_eye = harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, eye_tip)
+                .rect();
+            assert!(
+                r_eye.top() - r_persp.bottom() >= 7.0,
+                "expected 1 px divider gap between Perspective and Eyedropper, got {}",
+                r_eye.top() - r_persp.bottom()
+            );
+
+            // Settle check: idle frame after initial pass requests 0 repaints.
+            harness.run();
+            assert!(
+                !harness.ctx.has_requested_repaint(),
+                "settled VideoPanel must request 0 idle repaints"
             );
         }
     }

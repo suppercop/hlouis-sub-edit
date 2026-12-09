@@ -442,10 +442,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
     app.factory = Some(Box::new(StubMediaFactory));
     app.new_script();
     assert!(!app.shell.doc.is_dirty());
-    assert_eq!(
-        app.shell.window_title(),
-        "Untitled.ass - HLouisSub Beta 15b"
-    );
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
 
     let ctx = egui::Context::default();
     app.open_video(Path::new("episode01.mkv"), &ctx)
@@ -464,10 +461,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
         !app.shell.doc.is_dirty(),
         "opening video/audio alone must not mark the script dirty"
     );
-    assert_eq!(
-        app.shell.window_title(),
-        "Untitled.ass - HLouisSub Beta 15b"
-    );
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
     assert!(app.request_close());
 }
 
@@ -549,12 +543,12 @@ fn insert_before_and_after_gap_touching_overlapping() {
         .events_section()
         .and_then(|s| s.get_event(1))
         .expect("inserted");
-    assert_eq!(inserted.start().as_cs(), 200);
+    assert_eq!(inserted.start().as_cs(), 300);
     assert_eq!(inserted.end().as_cs(), 500);
     assert_eq!(inserted.style(), "Alt");
     assert_eq!(inserted.layer(), 5);
 
-    // Gap after: [100..200], [500..600] -> active=0 -> [200..500], active becomes 1
+    // Gap after: [100..200], [500..600] -> active=0 -> [200..400] (default duration cap), active becomes 1
     let mut app = app_with_events(&[(100, 200, "Sign", 3, "A"), (500, 600, "Alt", 5, "B")]);
     app.shell.doc.set_selection(Some(0), &[0]);
     app.execute_command("subtitle/insert/after")
@@ -569,7 +563,7 @@ fn insert_before_and_after_gap_touching_overlapping() {
         .and_then(|s| s.get_event(1))
         .expect("inserted");
     assert_eq!(inserted.start().as_cs(), 200);
-    assert_eq!(inserted.end().as_cs(), 500);
+    assert_eq!(inserted.end().as_cs(), 400);
     assert_eq!(inserted.style(), "Sign");
     assert_eq!(inserted.layer(), 3);
 
@@ -587,7 +581,7 @@ fn insert_before_and_after_gap_touching_overlapping() {
         .expect("ev");
     assert_eq!((ev.start().as_cs(), ev.end().as_cs()), (300, 300));
 
-    // 3. Overlapping: [100..400], [300..500] -> zero-length at boundary
+    // 3. Overlapping: [100..400], [300..500] -> keeps default duration ending/starting at active boundary
     let mut app = app_with_events(&[(100, 400, "Default", 0, "A"), (300, 500, "Default", 0, "B")]);
     app.shell.doc.set_selection(Some(1), &[1]);
     app.execute_command("subtitle/insert/before")
@@ -599,7 +593,7 @@ fn insert_before_and_after_gap_touching_overlapping() {
         .events_section()
         .and_then(|s| s.get_event(1))
         .expect("ev");
-    assert_eq!((ev.start().as_cs(), ev.end().as_cs()), (300, 300));
+    assert_eq!((ev.start().as_cs(), ev.end().as_cs()), (100, 300));
 
     let mut app = app_with_events(&[(100, 400, "Default", 0, "A"), (300, 500, "Default", 0, "B")]);
     app.shell.doc.set_selection(Some(0), &[0]);
@@ -612,7 +606,7 @@ fn insert_before_and_after_gap_touching_overlapping() {
         .events_section()
         .and_then(|s| s.get_event(1))
         .expect("ev");
-    assert_eq!((ev.start().as_cs(), ev.end().as_cs()), (400, 400));
+    assert_eq!((ev.start().as_cs(), ev.end().as_cs()), (400, 600));
 }
 
 #[test]

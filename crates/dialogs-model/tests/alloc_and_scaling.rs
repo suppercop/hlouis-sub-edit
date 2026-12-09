@@ -1,6 +1,8 @@
 //! Zero-allocation field update + validation & scaling tests for `dialogs-model`.
 
-use dialogs_model::{DialogsState, StyleManagerAction};
+use dialogs_model::{
+    DialogsState, StyleManagerAction, is_whitespace_only_outside_tags, next_translatable_index,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,6 +54,12 @@ fn hot_path_field_updates_and_validation_zero_alloc() {
         assert!(state.fonts_check.validate().is_ok());
         assert!(state.jump_to.set_frame(i).is_ok());
         assert!(state.properties.validate().is_ok());
+        let _ = std::hint::black_box(is_whitespace_only_outside_tags(r"{\pos(1,2)}   {\i1}ok"));
+        let _ = std::hint::black_box(next_translatable_index(3, 0, true, true, |idx| match idx {
+            0 => Some("one"),
+            1 => Some("   "),
+            _ => Some("two"),
+        }));
     }
     COUNTING.with(|c| c.set(false));
     let after = allocs();

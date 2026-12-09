@@ -11,8 +11,8 @@ use theme::Palette;
 use ui_theme::rgba;
 
 pub use ui_theme::{
-    exact_color_edit_button_srgb_localized, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv,
-    sv_pointer_to_srgb,
+    exact_color_edit_button_srgb_localized, exact_color_edit_button_srgb_sized_localized,
+    hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
 };
 
 /// Well-known ASS Windows charset encoding presets (including `-1` = Auto/Default).
@@ -78,20 +78,26 @@ pub enum StyleEditorAction {
     },
     /// Cancel and close the editor without saving changes.
     Cancel,
+    /// Open the Styles Manager / Style Editor help overlay without closing the editor.
+    OpenHelp,
 }
+
+const DEFAULT_PREVIEW_BG_RGB: [u8; 3] = [110, 133, 156];
 
 /// Persistent UI state for the full Style Editor dialog.
 #[derive(Debug)]
 pub struct StyleEditorState {
     pub target: StyleEditTarget,
     pub draft: StyleDraft,
+    /// Live filter text inside the installed-only Font family `ComboBox` popup.
+    pub font_search: String,
     /// When renaming a script style, propagate the rename to event `Style` fields and `\r` tags.
     pub propagate_rename: bool,
     /// Whether the editor was opened from the Styles Manager (so closing returns there).
     pub return_to_manager: bool,
-    /// Preview backdrop mode (checkerboard or solid RGB).
+    /// Preview backdrop mode (tinted checkerboard by default, or checkerboard/solid).
     pub preview_backdrop: PreviewBackdrop,
-    /// Cached solid RGB when toggling solid backdrop.
+    /// Cached backdrop RGB for the steel-blue preview checkerboard / color button.
     pub preview_solid_rgb: [u8; 3],
     /// Inline validation / apply error message.
     pub error_message: Option<String>,
@@ -115,10 +121,11 @@ impl StyleEditorState {
                 original_name: style.name().to_owned(),
             },
             draft: StyleDraft::from_style(style),
+            font_search: String::new(),
             propagate_rename: true,
             return_to_manager,
-            preview_backdrop: PreviewBackdrop::Checkerboard,
-            preview_solid_rgb: [28, 36, 52],
+            preview_backdrop: PreviewBackdrop::TintedCheckerboard(DEFAULT_PREVIEW_BG_RGB),
+            preview_solid_rgb: DEFAULT_PREVIEW_BG_RGB,
             error_message: None,
             preview_cache: StylePreviewCache::default(),
         }
@@ -137,10 +144,11 @@ impl StyleEditorState {
                 index,
             },
             draft: StyleDraft::from_style(style),
+            font_search: String::new(),
             propagate_rename: false,
             return_to_manager: true,
-            preview_backdrop: PreviewBackdrop::Checkerboard,
-            preview_solid_rgb: [28, 36, 52],
+            preview_backdrop: PreviewBackdrop::TintedCheckerboard(DEFAULT_PREVIEW_BG_RGB),
+            preview_solid_rgb: DEFAULT_PREVIEW_BG_RGB,
             error_message: None,
             preview_cache: StylePreviewCache::default(),
         }
@@ -161,6 +169,7 @@ impl StyleEditorState {
             original_name: style.name().to_owned(),
         };
         self.draft = StyleDraft::from_style(&style);
+        self.font_search.clear();
         self.propagate_rename = true;
         self.return_to_manager = return_to_manager;
         self.error_message = None;
@@ -214,62 +223,78 @@ impl StyleEditorState {
     }
 }
 
-/// Formats `AssColor` as `&HAABBGGRR` into a 10-byte stack buffer (zero heap allocations).
-#[inline]
-fn format_ass_color_stack(col: AssColor, buf: &mut [u8; 10]) -> &str {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    buf[0] = b'&';
-    buf[1] = b'H';
-    buf[2] = HEX[usize::from(col.alpha >> 4)];
-    buf[3] = HEX[usize::from(col.alpha & 0x0F)];
-    buf[4] = HEX[usize::from(col.b >> 4)];
-    buf[5] = HEX[usize::from(col.b & 0x0F)];
-    buf[6] = HEX[usize::from(col.g >> 4)];
-    buf[7] = HEX[usize::from(col.g & 0x0F)];
-    buf[8] = HEX[usize::from(col.r >> 4)];
-    buf[9] = HEX[usize::from(col.r & 0x0F)];
-    std::str::from_utf8(buf).unwrap_or("&H00000000")
+fn enforce_installed_font(fontname: &mut String, available_fonts: &[String]) {
+    if available_fonts.is_empty() {
+        return;
+    }
+    let trimmed = fontname.trim();
+    if let Some(exact) = available_fonts
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case(trimmed))
+    {
+        if fontname != exact {
+            exact.clone_into(fontname);
+        }
+        return;
+    }
+    if let Some(arial) = available_fonts
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case("Arial"))
+    {
+        arial.clone_into(fontname);
+    } else {
+        available_fonts[0].clone_into(fontname);
+    }
 }
 
-fn ass_color_row(
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let q = needle.trim();
+    if q.is_empty() {
+        return true;
+    }
+    if q.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(q.len())
+            .any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(&q.to_lowercase())
+    }
+}
+
+fn show_color_column(
     ui: &mut Ui,
-    label: &str,
-    alpha_prefix: &str,
+    title: &str,
     alpha_a11y_suffix: &str,
     col: &mut AssColor,
-    border: Color32,
+    swatch_w: f32,
     catalog: &Catalog,
 ) {
-    ui.horizontal(|ui| {
-        let lbl = ui.label(label);
+    ui.vertical_centered(|ui| {
+        ui.label(title);
         let mut rgb = [col.r, col.g, col.b];
-        if exact_color_edit_button_srgb_localized(ui, label.trim(), &mut rgb, catalog)
-            .labelled_by(lbl.id)
-            .changed()
+        if exact_color_edit_button_srgb_sized_localized(
+            ui,
+            title,
+            &mut rgb,
+            Vec2::new(swatch_w, 22.0),
+            catalog,
+        )
+        .changed()
         {
             col.r = rgb[0];
             col.g = rgb[1];
             col.b = rgb[2];
         }
-        let alpha_resp = ui.add(
-            egui::DragValue::new(&mut col.alpha)
-                .prefix(alpha_prefix)
-                .range(0..=255),
+        let alpha_resp = ui.add_sized(
+            Vec2::new(swatch_w, 20.0),
+            egui::DragValue::new(&mut col.alpha).range(0..=255),
         );
-        let trimmed = label.trim().trim_end_matches(':');
         alpha_resp.widget_info(|| {
             let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(col.alpha));
-            info.label = Some(format!("{trimmed} {alpha_a11y_suffix}"));
+            info.label = Some(format!("{title} {alpha_a11y_suffix}"));
             info
         });
-        let preview_alpha = 255u8.saturating_sub(col.alpha);
-        let swatch = Color32::from_rgba_unmultiplied(col.r, col.g, col.b, preview_alpha);
-        let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, 2.0, swatch);
-        ui.painter()
-            .rect_stroke(r, 2.0, Stroke::new(0.5, border), egui::StrokeKind::Inside);
-        let mut hex_buf = [0u8; 10];
-        ui.monospace(format_ass_color_stack(*col, &mut hex_buf));
     });
 }
 
@@ -289,8 +314,602 @@ fn localized_encoding_label(code: i32, catalog: &Catalog) -> Cow<'static, str> {
     Cow::Owned(format!("{code} - Custom"))
 }
 
-/// Renders the full Style Editor dialog contents into `ui`.
-#[allow(clippy::too_many_lines)]
+fn localized_border_label(border_style: BorderStyle, catalog: &Catalog) -> &str {
+    match border_style {
+        BorderStyle::OutlineAndShadow => catalog
+            .get("dlg-style-ed-border-opt-outline")
+            .unwrap_or("Outline"),
+        BorderStyle::OpaqueBox => catalog
+            .get("dlg-style-ed-border-opt-opaque")
+            .unwrap_or("Opaque box"),
+        BorderStyle::ShadowBox => catalog
+            .get("dlg-style-ed-border-opt-shadow")
+            .unwrap_or("Shadow box"),
+    }
+}
+
+fn show_left_column(
+    ui: &mut Ui,
+    state: &mut StyleEditorState,
+    available_fonts: &[String],
+    name_valid: bool,
+    error_color: Color32,
+    catalog: &Catalog,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    show_name_group(ui, state, name_valid, error_color, catalog);
+    show_font_group(ui, state, available_fonts, catalog);
+    show_colors_group(ui, state, catalog);
+    show_margins_and_alignment_row(ui, state, catalog);
+}
+
+fn show_name_group(
+    ui: &mut Ui,
+    state: &mut StyleEditorState,
+    name_valid: bool,
+    error_color: Color32,
+    catalog: &Catalog,
+) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        let name_lbl = ui.label(
+            RichText::new(catalog.get("dlg-style-ed-name").unwrap_or("Style name:")).strong(),
+        );
+        ui.add(egui::TextEdit::singleline(&mut state.draft.name).desired_width(f32::INFINITY))
+            .labelled_by(name_lbl.id);
+
+        if let StyleEditTarget::Storage {
+            ref catalog_name, ..
+        } = state.target
+        {
+            let mut badge = String::new();
+            if !catalog.format_into(
+                "dlg-style-ed-storage-badge",
+                &[("name", catalog_name)],
+                &mut badge,
+            ) {
+                badge = format!("[Storage: {catalog_name}]");
+            }
+            ui.weak(badge);
+        }
+
+        if let StyleEditTarget::Script { ref original_name } = state.target
+            && state.draft.name.trim() != original_name.as_str()
+        {
+            let mut rename_lbl = String::new();
+            if !catalog.format_into(
+                "dlg-style-ed-propagate-rename",
+                &[("name", original_name)],
+                &mut rename_lbl,
+            ) {
+                rename_lbl =
+                    format!("Update all lines using '{original_name}' (including \\r tags)");
+            }
+            ui.checkbox(&mut state.propagate_rename, rename_lbl);
+        }
+
+        if !name_valid {
+            ui.colored_label(
+                error_color,
+                catalog
+                    .get("dlg-style-ed-invalid-name")
+                    .unwrap_or("Style name cannot be empty or contain commas."),
+            );
+        } else if let Some(ref err) = state.error_message {
+            ui.colored_label(error_color, err);
+        }
+    });
+}
+
+fn show_font_group(
+    ui: &mut Ui,
+    state: &mut StyleEditorState,
+    available_fonts: &[String],
+    catalog: &Catalog,
+) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(catalog.get("dlg-style-ed-font-group").unwrap_or("Font")).strong());
+        ui.horizontal(|ui| {
+            let size_w = 56.0;
+            let combo_w = (ui.available_width() - size_w - 8.0).clamp(130.0, 245.0);
+            let hint = catalog
+                .get("dlg-style-ed-font-filter-hint")
+                .unwrap_or("Filter fonts...");
+            egui::ComboBox::from_id_salt("style_ed_font_combo")
+                .selected_text(state.draft.fontname.as_str())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    if available_fonts.is_empty() {
+                        let _ = ui.selectable_label(true, &state.draft.fontname);
+                        return;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.font_search)
+                            .hint_text(hint)
+                            .desired_width(combo_w.max(180.0)),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("style_ed_font_list_scroll")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for fam in available_fonts {
+                                if !contains_ignore_case(fam, &state.font_search) {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut state.draft.fontname, fam.clone(), fam);
+                            }
+                        });
+                });
+            let sz_resp = ui.add_sized(
+                Vec2::new(size_w, 22.0),
+                egui::DragValue::new(&mut state.draft.fontsize)
+                    .speed(0.5)
+                    .range(1.0..=1000.0),
+            );
+            let sz_a11y = catalog.get("dlg-style-ed-size").unwrap_or("Size:");
+            sz_resp
+                .widget_info(|| labeled_drag_info(ui.is_enabled(), state.draft.fontsize, sz_a11y));
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut state.draft.bold,
+                catalog.get("dlg-style-ed-bold").unwrap_or("Bold"),
+            );
+            ui.checkbox(
+                &mut state.draft.italic,
+                catalog.get("dlg-style-ed-italic").unwrap_or("Italic"),
+            );
+            ui.checkbox(
+                &mut state.draft.underline,
+                catalog.get("dlg-style-ed-underline").unwrap_or("Underline"),
+            );
+            ui.checkbox(
+                &mut state.draft.strike_out,
+                catalog.get("dlg-style-ed-strikeout").unwrap_or("Strikeout"),
+            );
+        });
+    });
+}
+
+fn show_colors_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-colors-section")
+                    .unwrap_or("Colors"),
+            )
+            .strong(),
+        );
+        let alpha_a11y = catalog.get("dlg-style-ed-alpha-a11y").unwrap_or("Alpha");
+        let primary_lbl = catalog.get("dlg-style-ed-hdr-primary").unwrap_or("Primary");
+        let secondary_lbl = catalog
+            .get("dlg-style-ed-hdr-secondary")
+            .unwrap_or("Secondary");
+        let outline_col_lbl = catalog.get("dlg-style-ed-hdr-outline").unwrap_or("Outline");
+        let shadow_col_lbl = catalog.get("dlg-style-ed-hdr-shadow").unwrap_or("Shadow");
+        ui.columns(4, |cols| {
+            let swatch_w = (cols[0].available_width() - 4.0).clamp(48.0, 66.0);
+            show_color_column(
+                &mut cols[0],
+                primary_lbl,
+                alpha_a11y,
+                &mut state.draft.primary_color,
+                swatch_w,
+                catalog,
+            );
+            show_color_column(
+                &mut cols[1],
+                secondary_lbl,
+                alpha_a11y,
+                &mut state.draft.secondary_color,
+                swatch_w,
+                catalog,
+            );
+            show_color_column(
+                &mut cols[2],
+                outline_col_lbl,
+                alpha_a11y,
+                &mut state.draft.outline_color,
+                swatch_w,
+                catalog,
+            );
+            show_color_column(
+                &mut cols[3],
+                shadow_col_lbl,
+                alpha_a11y,
+                &mut state.draft.back_color,
+                swatch_w,
+                catalog,
+            );
+        });
+    });
+}
+
+fn show_margin_column(ui: &mut Ui, header: &str, a11y_label: &str, value: &mut i32, box_w: f32) {
+    ui.vertical_centered(|ui| {
+        ui.label(header);
+        let resp = ui.add_sized(
+            Vec2::new(box_w, 22.0),
+            egui::DragValue::new(value).range(0..=9999),
+        );
+        resp.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(*value), a11y_label));
+    });
+}
+
+fn show_margins_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-margins-group")
+                    .unwrap_or("Margins"),
+            )
+            .strong(),
+        );
+        let left_hdr = catalog
+            .get("dlg-style-ed-margin-left-hdr")
+            .unwrap_or("Left");
+        let right_hdr = catalog
+            .get("dlg-style-ed-margin-right-hdr")
+            .unwrap_or("Right");
+        let vert_hdr = catalog
+            .get("dlg-style-ed-margin-vert-hdr")
+            .unwrap_or("Vert");
+        let left_a11y = catalog
+            .get("dlg-style-ed-margin-l-a11y")
+            .unwrap_or("Margin Left");
+        let right_a11y = catalog
+            .get("dlg-style-ed-margin-r-a11y")
+            .unwrap_or("Margin Right");
+        let vert_a11y = catalog
+            .get("dlg-style-ed-margin-v-a11y")
+            .unwrap_or("Margin Vertical");
+        ui.columns(3, |mcols| {
+            let box_w = (mcols[0].available_width() - 4.0).clamp(38.0, 56.0);
+            show_margin_column(
+                &mut mcols[0],
+                left_hdr,
+                left_a11y,
+                &mut state.draft.margin_l,
+                box_w,
+            );
+            show_margin_column(
+                &mut mcols[1],
+                right_hdr,
+                right_a11y,
+                &mut state.draft.margin_r,
+                box_w,
+            );
+            show_margin_column(
+                &mut mcols[2],
+                vert_hdr,
+                vert_a11y,
+                &mut state.draft.margin_v,
+                box_w,
+            );
+        });
+    });
+}
+
+fn show_alignment_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-align-group")
+                    .unwrap_or("Alignment"),
+            )
+            .strong(),
+        );
+        for row in ALIGNMENT_GRID {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (an, label) in row {
+                    ui.radio_value(&mut state.draft.alignment, an, label);
+                }
+            });
+        }
+    });
+}
+
+fn show_margins_and_alignment_row(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    let sub_gap = 6.0;
+    let total_sub_w = ui.available_width();
+    let margins_w = ((total_sub_w - sub_gap) * 0.58).max(150.0);
+    let align_w = (total_sub_w - sub_gap - margins_w).max(110.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = sub_gap;
+        ui.allocate_ui_with_layout(
+            Vec2::new(margins_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(margins_w);
+                show_margins_group(ui, state, catalog);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(align_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(align_w);
+                show_alignment_group(ui, state, catalog);
+            },
+        );
+    });
+}
+
+fn show_right_column(
+    ui: &mut Ui,
+    state: &mut StyleEditorState,
+    preview_target: Option<&dyn StylePreviewTarget>,
+    border: Color32,
+    catalog: &Catalog,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    show_outline_group(ui, state, catalog);
+    show_misc_group(ui, state, catalog);
+    show_preview_group(ui, state, preview_target, border, catalog);
+}
+
+fn show_outline_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-outline-section")
+                    .unwrap_or("Outline"),
+            )
+            .strong(),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let ol_lbl = ui.label(
+                catalog
+                    .get("dlg-style-ed-outline-lbl")
+                    .unwrap_or("Outline:"),
+            );
+            let outline_r = ui.add_sized(
+                Vec2::new(54.0, 22.0),
+                egui::DragValue::new(&mut state.draft.outline)
+                    .speed(0.1)
+                    .range(0.0..=500.0)
+                    .fixed_decimals(2),
+            );
+            outline_r.widget_info(|| {
+                labeled_drag_info(
+                    ui.is_enabled(),
+                    state.draft.outline,
+                    catalog
+                        .get("dlg-style-ed-outline-a11y")
+                        .unwrap_or("Outline width"),
+                )
+            });
+            outline_r.labelled_by(ol_lbl.id);
+
+            let shadow_lbl = ui.label(catalog.get("dlg-style-ed-shadow-lbl").unwrap_or("Shadow:"));
+            let shadow_r = ui.add_sized(
+                Vec2::new(54.0, 22.0),
+                egui::DragValue::new(&mut state.draft.shadow)
+                    .speed(0.1)
+                    .range(0.0..=500.0)
+                    .fixed_decimals(2),
+            );
+            shadow_r.widget_info(|| {
+                labeled_drag_info(
+                    ui.is_enabled(),
+                    state.draft.shadow,
+                    catalog
+                        .get("dlg-style-ed-shadow-a11y")
+                        .unwrap_or("Shadow depth"),
+                )
+            });
+            shadow_r.labelled_by(shadow_lbl.id);
+
+            let border_lbl = ui.label(
+                catalog
+                    .get("dlg-style-ed-border-style-lbl")
+                    .unwrap_or("Border style:"),
+            );
+            let combo_w = ui.available_width().clamp(96.0, 140.0);
+            let selected = localized_border_label(state.draft.border_style, catalog);
+            egui::ComboBox::from_id_salt("style_ed_border_combo")
+                .selected_text(selected)
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for bs in [
+                        BorderStyle::OutlineAndShadow,
+                        BorderStyle::OpaqueBox,
+                        BorderStyle::ShadowBox,
+                    ] {
+                        let lbl = localized_border_label(bs, catalog);
+                        ui.selectable_value(&mut state.draft.border_style, bs, lbl);
+                    }
+                })
+                .response
+                .labelled_by(border_lbl.id);
+        });
+    });
+}
+
+fn show_misc_drag_cell(
+    ui: &mut Ui,
+    label_text: &str,
+    a11y_label: &str,
+    current_value: f64,
+    drag: egui::DragValue<'_>,
+) {
+    let lbl = ui.label(label_text);
+    let resp = ui.add_sized(Vec2::new(76.0, 22.0), drag);
+    resp.widget_info(|| labeled_drag_info(ui.is_enabled(), current_value, a11y_label));
+    resp.labelled_by(lbl.id);
+}
+
+fn show_misc_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-misc-group")
+                    .unwrap_or("Miscellaneous"),
+            )
+            .strong(),
+        );
+        egui::Grid::new("style_ed_misc_grid")
+            .num_columns(4)
+            .spacing(Vec2::new(8.0, 5.0))
+            .show(ui, |ui| {
+                show_misc_drag_cell(
+                    ui,
+                    catalog.get("dlg-style-ed-scale-x").unwrap_or("Scale X%:"),
+                    catalog
+                        .get("dlg-style-ed-scale-x-a11y")
+                        .unwrap_or("Scale X percent"),
+                    state.draft.scale_x,
+                    egui::DragValue::new(&mut state.draft.scale_x)
+                        .speed(0.5)
+                        .range(0.0..=10_000.0)
+                        .fixed_decimals(2),
+                );
+                show_misc_drag_cell(
+                    ui,
+                    catalog.get("dlg-style-ed-scale-y").unwrap_or("Scale Y%:"),
+                    catalog
+                        .get("dlg-style-ed-scale-y-a11y")
+                        .unwrap_or("Scale Y percent"),
+                    state.draft.scale_y,
+                    egui::DragValue::new(&mut state.draft.scale_y)
+                        .speed(0.5)
+                        .range(0.0..=10_000.0)
+                        .fixed_decimals(2),
+                );
+                ui.end_row();
+
+                show_misc_drag_cell(
+                    ui,
+                    catalog.get("dlg-style-ed-rotation").unwrap_or("Rotation:"),
+                    catalog
+                        .get("dlg-style-ed-rotation-a11y")
+                        .unwrap_or("Rotation angle"),
+                    state.draft.angle,
+                    egui::DragValue::new(&mut state.draft.angle)
+                        .speed(0.5)
+                        .range(-3600.0..=3600.0)
+                        .fixed_decimals(2),
+                );
+                show_misc_drag_cell(
+                    ui,
+                    catalog.get("dlg-style-ed-spacing").unwrap_or("Spacing:"),
+                    catalog
+                        .get("dlg-style-ed-spacing-a11y")
+                        .unwrap_or("Letter spacing"),
+                    state.draft.spacing,
+                    egui::DragValue::new(&mut state.draft.spacing)
+                        .speed(0.1)
+                        .range(-1000.0..=1000.0)
+                        .fixed_decimals(3),
+                );
+                ui.end_row();
+            });
+
+        ui.horizontal(|ui| {
+            let enc_lbl = ui.label(catalog.get("dlg-style-ed-encoding").unwrap_or("Encoding:"));
+            let enc_label = localized_encoding_label(state.draft.encoding, catalog);
+            let combo_w = ui.available_width().max(160.0);
+            egui::ComboBox::from_id_salt("style_ed_encoding_combo")
+                .selected_text(enc_label.as_ref())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for &(code, label) in ENCODING_PRESETS {
+                        let disp = if code == -1 {
+                            catalog.get("dlg-style-ed-enc-auto").unwrap_or(label)
+                        } else {
+                            label
+                        };
+                        ui.selectable_value(&mut state.draft.encoding, code, disp);
+                    }
+                })
+                .response
+                .labelled_by(enc_lbl.id);
+        });
+    });
+}
+
+fn show_preview_group(
+    ui: &mut Ui,
+    state: &mut StyleEditorState,
+    preview_target: Option<&dyn StylePreviewTarget>,
+    border: Color32,
+    catalog: &Catalog,
+) {
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        let prev_lbl = ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-style-ed-preview-group")
+                    .unwrap_or("Preview"),
+            )
+            .strong(),
+        );
+        let preview_w = 440u32;
+        let preview_h = 92u32;
+        let tex_id = state.preview_cache.ensure_texture(
+            ui.ctx(),
+            &state.draft,
+            state.preview_backdrop,
+            preview_w,
+            preview_h,
+            preview_target,
+        );
+        let display_w = ui.available_width().max(220.0);
+        let display_h = (display_w * (preview_h as f32 / preview_w as f32)).clamp(74.0, 92.0);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(display_w, display_h), egui::Sense::hover());
+        ui.painter().image(
+            tex_id,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.horizontal(|ui| {
+            let swatch_w = 36.0;
+            let text_w = (ui.available_width() - swatch_w - 6.0).max(120.0);
+            ui.add(egui::TextEdit::singleline(&mut state.draft.preview_text).desired_width(text_w))
+                .labelled_by(prev_lbl.id);
+            let bg_a11y = catalog
+                .get("dlg-style-ed-preview-bg-a11y")
+                .unwrap_or("Preview backdrop color");
+            if exact_color_edit_button_srgb_sized_localized(
+                ui,
+                bg_a11y,
+                &mut state.preview_solid_rgb,
+                Vec2::new(swatch_w, 22.0),
+                catalog,
+            )
+            .changed()
+            {
+                state.preview_backdrop =
+                    PreviewBackdrop::TintedCheckerboard(state.preview_solid_rgb);
+            }
+        });
+    });
+}
+
+/// Renders the full Aegisub-style 2-column non-scrolling Style Editor dialog contents into `ui`.
 pub fn show_style_editor(
     ui: &mut Ui,
     state: &mut StyleEditorState,
@@ -300,543 +919,63 @@ pub fn show_style_editor(
     palette: &Palette,
     catalog: &Catalog,
 ) -> StyleEditorAction {
+    enforce_installed_font(&mut state.draft.fontname, available_fonts);
+
     let mut action = StyleEditorAction::None;
     let border = rgba(palette.border);
     let error_color = rgba(palette.error);
     let trimmed_name = state.draft.name.trim();
     let name_valid = !trimmed_name.is_empty() && !trimmed_name.contains(',');
 
-    ScrollArea::vertical()
-        .id_salt("hlouis_style_editor_scroll")
-        .auto_shrink([false, true])
-        .max_height(340.0)
-        .show(ui, |ui| {
-            // 1. Style name & rename propagation
-            ui.horizontal(|ui| {
-                let lbl = ui.label(catalog.get("dlg-style-ed-name").unwrap_or("Style name:"));
-                ui.text_edit_singleline(&mut state.draft.name)
-                    .labelled_by(lbl.id);
-                if let StyleEditTarget::Storage {
-                    ref catalog_name, ..
-                } = state.target
-                {
-                    let mut badge = String::new();
-                    if !catalog.format_into(
-                        "dlg-style-ed-storage-badge",
-                        &[("name", catalog_name)],
-                        &mut badge,
-                    ) {
-                        badge = format!("[Storage: {catalog_name}]");
-                    }
-                    ui.weak(badge);
-                }
-            });
-            if let StyleEditTarget::Script { ref original_name } = state.target
-                && state.draft.name.trim() != original_name.as_str()
-            {
-                let mut rename_lbl = String::new();
-                if !catalog.format_into(
-                    "dlg-style-ed-propagate-rename",
-                    &[("name", original_name)],
-                    &mut rename_lbl,
-                ) {
-                    rename_lbl =
-                        format!("Update all lines using '{original_name}' (including \\r tags)");
-                }
-                ui.checkbox(&mut state.propagate_rename, rename_lbl);
-            }
+    let avail_w = ui.available_width().max(560.0);
+    let col_gap = 10.0;
+    let left_w = ((avail_w - col_gap) * 0.42).clamp(260.0, 340.0);
+    let right_w = (avail_w - col_gap - left_w).max(290.0);
 
-            if !name_valid {
-                ui.colored_label(
-                    error_color,
-                    catalog
-                        .get("dlg-style-ed-invalid-name")
-                        .unwrap_or("Style name cannot be empty or contain commas."),
-                );
-            } else if let Some(ref err) = state.error_message {
-                ui.colored_label(error_color, err);
-            }
-
-            // 2. Font family, size, style flags
-            ui.group(|ui| {
-                ui.label(
-                    RichText::new(catalog.get("dlg-style-ed-font-group").unwrap_or("Font"))
-                        .strong(),
-                );
-                ui.horizontal(|ui| {
-                    let fam_lbl =
-                        ui.label(catalog.get("dlg-style-ed-family").unwrap_or("Family:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.draft.fontname).desired_width(170.0),
-                    )
-                    .labelled_by(fam_lbl.id);
-                    if !available_fonts.is_empty() {
-                        egui::ComboBox::from_id_salt("style_ed_font_picker")
-                            .selected_text(
-                                catalog.get("dlg-style-ed-pick-font").unwrap_or("Pick..."),
-                            )
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for fam in available_fonts {
-                                    ui.selectable_value(
-                                        &mut state.draft.fontname,
-                                        fam.clone(),
-                                        fam,
-                                    );
-                                }
-                            })
-                            .response
-                            .labelled_by(fam_lbl.id);
-                    }
-                    let sz_lbl = ui.label(catalog.get("dlg-style-ed-size").unwrap_or("Size:"));
-                    ui.add(
-                        egui::DragValue::new(&mut state.draft.fontsize)
-                            .speed(0.5)
-                            .range(1.0..=1000.0),
-                    )
-                    .labelled_by(sz_lbl.id);
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut state.draft.bold,
-                        catalog.get("dlg-style-ed-bold").unwrap_or("Bold"),
-                    );
-                    ui.checkbox(
-                        &mut state.draft.italic,
-                        catalog.get("dlg-style-ed-italic").unwrap_or("Italic"),
-                    );
-                    ui.checkbox(
-                        &mut state.draft.underline,
-                        catalog.get("dlg-style-ed-underline").unwrap_or("Underline"),
-                    );
-                    ui.checkbox(
-                        &mut state.draft.strike_out,
-                        catalog.get("dlg-style-ed-strikeout").unwrap_or("Strikeout"),
-                    );
-                });
-            });
-
-            // 3. Colours & Alpha + Alignment & Margins side-by-side
-            let alpha_pfx = catalog.get("dlg-style-ed-alpha-prefix").unwrap_or("Alpha: ");
-            let alpha_a11y = catalog.get("dlg-style-ed-alpha-a11y").unwrap_or("Alpha");
-            ui.columns(2, |cols| {
-                cols[0].group(|ui| {
-                    ui.label(
-                        RichText::new(
-                            catalog
-                                .get("dlg-style-ed-colours-group")
-                                .unwrap_or("Colours & Alpha (0=opaque, 255=transp.)"),
-                        )
-                        .strong(),
-                    );
-                    ass_color_row(
-                        ui,
-                        catalog.get("dlg-style-ed-col-primary").unwrap_or("Primary:  "),
-                        alpha_pfx,
-                        alpha_a11y,
-                        &mut state.draft.primary_color,
-                        border,
-                        catalog,
-                    );
-                    ass_color_row(
-                        ui,
-                        catalog
-                            .get("dlg-style-ed-col-secondary")
-                            .unwrap_or("Secondary:"),
-                        alpha_pfx,
-                        alpha_a11y,
-                        &mut state.draft.secondary_color,
-                        border,
-                        catalog,
-                    );
-                    ass_color_row(
-                        ui,
-                        catalog.get("dlg-style-ed-col-outline").unwrap_or("Outline:  "),
-                        alpha_pfx,
-                        alpha_a11y,
-                        &mut state.draft.outline_color,
-                        border,
-                        catalog,
-                    );
-                    ass_color_row(
-                        ui,
-                        catalog.get("dlg-style-ed-col-shadow").unwrap_or("Shadow:   "),
-                        alpha_pfx,
-                        alpha_a11y,
-                        &mut state.draft.back_color,
-                        border,
-                        catalog,
-                    );
-                });
-
-                cols[1].group(|ui| {
-                    ui.label(
-                        RichText::new(
-                            catalog
-                                .get("dlg-style-ed-align-group")
-                                .unwrap_or("Alignment (\\an)"),
-                        )
-                        .strong(),
-                    );
-                    for row in ALIGNMENT_GRID {
-                        ui.horizontal(|ui| {
-                            for (an, label) in row {
-                                ui.radio_value(&mut state.draft.alignment, an, label);
-                            }
-                        });
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(
-                            catalog.get("dlg-style-ed-margins-group").unwrap_or("Margins"),
-                        )
-                        .strong(),
-                    );
-                    ui.horizontal(|ui| {
-                        let left_prefix = catalog.get("dlg-style-ed-margin-l").unwrap_or("L: ");
-                        let ml = ui.add(
-                            egui::DragValue::new(&mut state.draft.margin_l)
-                                .prefix(left_prefix)
-                                .range(0..=9999),
-                        );
-                        ml.widget_info(|| {
-                            labeled_drag_info(
-                                ui.is_enabled(),
-                                f64::from(state.draft.margin_l),
-                                catalog
-                                    .get("dlg-style-ed-margin-l-a11y")
-                                    .unwrap_or("Margin Left"),
-                            )
-                        });
-                        let right_prefix = catalog.get("dlg-style-ed-margin-r").unwrap_or("R: ");
-                        let mr = ui.add(
-                            egui::DragValue::new(&mut state.draft.margin_r)
-                                .prefix(right_prefix)
-                                .range(0..=9999),
-                        );
-                        mr.widget_info(|| {
-                            labeled_drag_info(
-                                ui.is_enabled(),
-                                f64::from(state.draft.margin_r),
-                                catalog
-                                    .get("dlg-style-ed-margin-r-a11y")
-                                    .unwrap_or("Margin Right"),
-                            )
-                        });
-                        let vert_prefix = catalog.get("dlg-style-ed-margin-v").unwrap_or("V: ");
-                        let mv = ui.add(
-                            egui::DragValue::new(&mut state.draft.margin_v)
-                                .prefix(vert_prefix)
-                                .range(0..=9999),
-                        );
-                        mv.widget_info(|| {
-                            labeled_drag_info(
-                                ui.is_enabled(),
-                                f64::from(state.draft.margin_v),
-                                catalog
-                                    .get("dlg-style-ed-margin-v-a11y")
-                                    .unwrap_or("Margin Vertical"),
-                            )
-                        });
-                    });
-                });
-            });
-
-            // 4. Outline, Shadow, BorderStyle (1/3/4) & Transform / Encoding (-1..255)
-            ui.group(|ui| {
-                ui.label(
-                    RichText::new(
-                        catalog
-                            .get("dlg-style-ed-outline-group")
-                            .unwrap_or("Outline, Shadow & Border Style"),
-                    )
-                    .strong(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    let ol_p = catalog
-                        .get("dlg-style-ed-outline-prefix")
-                        .unwrap_or("Outline: ");
-                    let outline_r = ui.add(
-                        egui::DragValue::new(&mut state.draft.outline)
-                            .prefix(ol_p)
-                            .speed(0.1)
-                            .range(0.0..=500.0),
-                    );
-                    outline_r.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.outline,
-                            catalog
-                                .get("dlg-style-ed-outline-a11y")
-                                .unwrap_or("Outline width"),
-                        )
-                    });
-                    let sh_p = catalog
-                        .get("dlg-style-ed-shadow-prefix")
-                        .unwrap_or("Shadow: ");
-                    let shadow_r = ui.add(
-                        egui::DragValue::new(&mut state.draft.shadow)
-                            .prefix(sh_p)
-                            .speed(0.1)
-                            .range(0.0..=500.0),
-                    );
-                    shadow_r.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.shadow,
-                            catalog
-                                .get("dlg-style-ed-shadow-a11y")
-                                .unwrap_or("Shadow depth"),
-                        )
-                    });
-                    ui.label(catalog.get("dlg-style-ed-border-lbl").unwrap_or("Border:"));
-                    ui.radio_value(
-                        &mut state.draft.border_style,
-                        BorderStyle::OutlineAndShadow,
-                        catalog
-                            .get("dlg-style-ed-border-outline")
-                            .unwrap_or("1: Outline + Shadow"),
-                    );
-                    ui.radio_value(
-                        &mut state.draft.border_style,
-                        BorderStyle::OpaqueBox,
-                        catalog
-                            .get("dlg-style-ed-border-opaque")
-                            .unwrap_or("3: Opaque Box"),
-                    );
-                    ui.radio_value(
-                        &mut state.draft.border_style,
-                        BorderStyle::ShadowBox,
-                        catalog
-                            .get("dlg-style-ed-border-shadow")
-                            .unwrap_or("4: Shadow Box"),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let horiz_scale_prefix =
-                        catalog.get("dlg-style-ed-scale-x").unwrap_or("Scale X%: ");
-                    let sx = ui.add(
-                        egui::DragValue::new(&mut state.draft.scale_x)
-                            .prefix(horiz_scale_prefix)
-                            .range(0.0..=10_000.0),
-                    );
-                    sx.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.scale_x,
-                            catalog
-                                .get("dlg-style-ed-scale-x-a11y")
-                                .unwrap_or("Scale X percent"),
-                        )
-                    });
-                    let vert_scale_prefix =
-                        catalog.get("dlg-style-ed-scale-y").unwrap_or("Scale Y%: ");
-                    let sy = ui.add(
-                        egui::DragValue::new(&mut state.draft.scale_y)
-                            .prefix(vert_scale_prefix)
-                            .range(0.0..=10_000.0),
-                    );
-                    sy.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.scale_y,
-                            catalog
-                                .get("dlg-style-ed-scale-y-a11y")
-                                .unwrap_or("Scale Y percent"),
-                        )
-                    });
-                    let rot_p = catalog
-                        .get("dlg-style-ed-rotation")
-                        .unwrap_or("Rotation: ");
-                    let rot = ui.add(
-                        egui::DragValue::new(&mut state.draft.angle)
-                            .prefix(rot_p)
-                            .speed(0.5)
-                            .range(-3600.0..=3600.0),
-                    );
-                    rot.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.angle,
-                            catalog
-                                .get("dlg-style-ed-rotation-a11y")
-                                .unwrap_or("Rotation angle"),
-                        )
-                    });
-                    let spacing_prefix = catalog.get("dlg-style-ed-spacing").unwrap_or("Spacing: ");
-                    let sp = ui.add(
-                        egui::DragValue::new(&mut state.draft.spacing)
-                            .prefix(spacing_prefix)
-                            .speed(0.1)
-                            .range(-1000.0..=1000.0),
-                    );
-                    sp.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            state.draft.spacing,
-                            catalog
-                                .get("dlg-style-ed-spacing-a11y")
-                                .unwrap_or("Letter spacing"),
-                        )
-                    });
-                });
-                ui.horizontal(|ui| {
-                    let enc_lbl = ui.label(
-                        catalog.get("dlg-style-ed-encoding").unwrap_or("Encoding:"),
-                    );
-                    let enc_label = localized_encoding_label(state.draft.encoding, catalog);
-                    egui::ComboBox::from_id_salt("style_ed_encoding_combo")
-                        .selected_text(enc_label.as_ref())
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for &(code, label) in ENCODING_PRESETS {
-                                let disp = if code == -1 {
-                                    catalog.get("dlg-style-ed-enc-auto").unwrap_or(label)
-                                } else {
-                                    label
-                                };
-                                ui.selectable_value(&mut state.draft.encoding, code, disp);
-                            }
-                        })
-                        .response
-                        .labelled_by(enc_lbl.id);
-                    let code_p = catalog.get("dlg-style-ed-enc-code").unwrap_or("Code: ");
-                    let code_r = ui.add(
-                        egui::DragValue::new(&mut state.draft.encoding)
-                            .prefix(code_p)
-                            .range(-1..=255),
-                    );
-                    code_r.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(state.draft.encoding),
-                            catalog
-                                .get("dlg-style-ed-enc-code-a11y")
-                                .unwrap_or("Encoding code"),
-                        )
-                    });
-                });
-            });
-
-            // 5. Live RGBA Preview rendered through SubtitleRenderer trait
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    let prev_lbl = ui.label(
-                        RichText::new(
-                            catalog
-                                .get("dlg-style-ed-live-preview")
-                                .unwrap_or("Live Preview"),
-                        )
-                        .strong(),
-                    );
-                    ui.text_edit_singleline(&mut state.draft.preview_text)
-                        .labelled_by(prev_lbl.id);
-                    let mut use_solid = matches!(state.preview_backdrop, PreviewBackdrop::Solid(_));
-                    if ui
-                        .checkbox(
-                            &mut use_solid,
-                            catalog.get("dlg-style-ed-solid-bg").unwrap_or("Solid bg"),
-                        )
-                        .changed()
-                    {
-                        state.preview_backdrop = if use_solid {
-                            PreviewBackdrop::Solid(state.preview_solid_rgb)
-                        } else {
-                            PreviewBackdrop::Checkerboard
-                        };
-                    }
-                    if use_solid
-                        && exact_color_edit_button_srgb_localized(
-                            ui,
-                            "preview_solid_bg",
-                            &mut state.preview_solid_rgb,
-                            catalog,
-                        )
-                        .changed()
-                    {
-                        state.preview_backdrop = PreviewBackdrop::Solid(state.preview_solid_rgb);
-                    }
-                });
-
-                let preview_w = 480u32;
-                let preview_h = 92u32;
-                let tex_id = state.preview_cache.ensure_texture(
-                    ui.ctx(),
-                    &state.draft,
-                    state.preview_backdrop,
-                    preview_w,
-                    preview_h,
-                    preview_target,
-                );
-                let display_w = ui.available_width().clamp(240.0, 560.0);
-                let display_h = display_w * (preview_h as f32 / preview_w as f32);
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(display_w, display_h), egui::Sense::hover());
-                ui.painter().image(
-                    tex_id,
-                    rect,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter()
-                    .rect_stroke(rect, 2.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-
-                let border_num = state.draft.border_style as i32;
-                let border_str = border_num.to_string();
-                let size_str = state.draft.fontsize.to_string();
-                let align_str = state.draft.alignment.to_string();
-                let ol_str = format!("{:.1}", state.draft.outline);
-                let sh_str = format!("{:.1}", state.draft.shadow);
-                let enc_str = state.draft.encoding.to_string();
-                let mut summary = String::new();
-                if !catalog.format_into(
-                    "dlg-style-ed-preview-summary",
-                    &[
-                        ("font", &state.draft.fontname),
-                        ("size", &size_str),
-                        ("align", &align_str),
-                        ("border", &border_str),
-                        ("outline", &ol_str),
-                        ("shadow", &sh_str),
-                        ("encoding", &enc_str),
-                    ],
-                    &mut summary,
-                ) {
-                    summary = format!(
-                        "{} {}pt | \\an{} | BorderStyle={} | Outline {:.1} | Shadow {:.1} | Encoding {}",
-                        state.draft.fontname,
-                        state.draft.fontsize,
-                        state.draft.alignment,
-                        border_num,
-                        state.draft.outline,
-                        state.draft.shadow,
-                        state.draft.encoding
-                    );
-                }
-                ui.small(summary);
-            });
-        });
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = col_gap;
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(left_w);
+                show_left_column(ui, state, available_fonts, name_valid, error_color, catalog);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(right_w);
+                show_right_column(ui, state, preview_target, border, catalog);
+            },
+        );
+    });
 
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-    let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-    let [ok_c, apply_c, cancel_c] = ui_theme::dialog_footer_buttons(
+    let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
+    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+    let [ok_c, cancel_c, apply_c, help_c] = ui_theme::dialog_footer_buttons(
         ui,
         [
             (ok_lbl, name_valid, true),
-            (apply_lbl, name_valid, false),
             (cancel_lbl, true, false),
+            (apply_lbl, name_valid, false),
+            (help_lbl, true, false),
         ],
     );
     if ok_c {
         action = state.build_commit_action(script, true);
-    } else if apply_c {
-        action = state.build_commit_action(script, false);
     } else if cancel_c
         || (!egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
     {
         action = StyleEditorAction::Cancel;
+    } else if apply_c {
+        action = state.build_commit_action(script, false);
+    } else if help_c {
+        action = StyleEditorAction::OpenHelp;
     }
 
     action
@@ -1023,11 +1162,183 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label("Tên kiểu:").is_some());
         assert!(harness.query_by_label("Phông chữ").is_some());
-        assert!(harness.query_by_label("Xem trước trực tiếp").is_some());
+        assert!(harness.query_by_label("Xem trước").is_some());
+        assert!(harness.query_by_label("Màu sắc").is_some());
+        assert!(harness.query_by_label("Khác").is_some());
+        assert!(harness.query_by_label("Trợ giúp").is_some());
         assert!(
             harness
                 .query_by_label("Tên kiểu không được để trống hoặc chứa dấu phẩy.")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn default_ass_style_matches_aegisub_1080p_spec() {
+        let st = AssStyle::default();
+        assert_eq!(st.name(), "Default");
+        assert_eq!(st.fontname(), "Arial");
+        assert!((st.fontsize() - 68.0).abs() < f64::EPSILON);
+        assert_eq!(st.primary_colour(), "&H00FFFFFF");
+        assert_eq!(st.secondary_colour(), "&H000000FF");
+        assert_eq!(st.outline_colour(), "&H00000000");
+        assert_eq!(st.back_colour(), "&H00000000");
+        assert_eq!(st.bold(), 0);
+        assert_eq!(st.italic(), 0);
+        assert_eq!(st.underline(), 0);
+        assert_eq!(st.strike_out(), 0);
+        assert!((st.scale_x() - 100.0).abs() < f64::EPSILON);
+        assert!((st.scale_y() - 100.0).abs() < f64::EPSILON);
+        assert!((st.spacing() - 0.0).abs() < f64::EPSILON);
+        assert!((st.angle() - 0.0).abs() < f64::EPSILON);
+        assert_eq!(st.border_style(), 1);
+        assert!((st.outline() - 3.5).abs() < f64::EPSILON);
+        assert!((st.shadow() - 1.5).abs() < f64::EPSILON);
+        assert_eq!(st.alignment(), 2);
+        assert_eq!(st.margin_l(), 96);
+        assert_eq!(st.margin_r(), 96);
+        assert_eq!(st.margin_v(), 55);
+        assert_eq!(st.encoding(), 1);
+
+        let draft = StyleDraft::from_style(&st);
+        assert_eq!(draft.preview_text, "HLouisSub\\N0123 日本語");
+        let ed = StyleEditorState::default();
+        assert_eq!(ed.preview_solid_rgb, [110, 133, 156]);
+        assert_eq!(
+            ed.preview_backdrop,
+            PreviewBackdrop::TintedCheckerboard([110, 133, 156])
+        );
+    }
+
+    #[test]
+    fn style_editor_two_column_no_scroll_and_ok_cancel_apply_help_footer() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        let script = ScriptFile::new_default();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(StyleEditorState::default()));
+        let last_act = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let act_ui = std::rc::Rc::clone(&last_act);
+        let avail_fonts = vec!["Arial".to_owned(), "Segoe UI".to_owned()];
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(800.0, 415.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let act = show_style_editor(ui, &mut st, &script, &avail_fonts, None, &pal, &cat);
+                if !matches!(act, StyleEditorAction::None) {
+                    act_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+
+        // 2-column Aegisub group alignment: Font (left column) sits beside Outline (right column),
+        // and footer [OK] [Cancel] [Apply] [Help] sits cleanly left-to-right at the bottom.
+        let font_rect = harness.get_by_label("Font").rect();
+        let colors_rect = harness.get_by_label("Colors").rect();
+        let outline_rect = harness
+            .query_all_by_value("Outline")
+            .find(|n| n.rect().top() < colors_rect.top())
+            .expect("top-right Outline group header")
+            .rect();
+        let misc_rect = harness.get_by_label("Miscellaneous").rect();
+        let preview_rect = harness.get_by_label("Preview").rect();
+        assert!(
+            outline_rect.left() > font_rect.right(),
+            "Outline must sit in right column beside Font (font={font_rect:?}, outline={outline_rect:?})"
+        );
+        assert!(
+            misc_rect.top() >= outline_rect.bottom() - 2.0
+                && preview_rect.top() >= misc_rect.bottom() - 2.0,
+            "Right column must stack Outline -> Miscellaneous -> Preview"
+        );
+
+        let ok_r = harness.get_by_label("OK").rect();
+        let cancel_r = harness.get_by_label("Cancel").rect();
+        let apply_r = harness.get_by_label("Apply").rect();
+        let help_r = harness.get_by_label("Help").rect();
+        assert!(
+            ok_r.right() <= cancel_r.left()
+                && cancel_r.right() <= apply_r.left()
+                && apply_r.right() <= help_r.left(),
+            "Footer order must be [OK] [Cancel] [Apply] [Help], got ok={ok_r:?} cancel={cancel_r:?} apply={apply_r:?} help={help_r:?}"
+        );
+        assert!(
+            help_r.bottom() <= 415.0,
+            "Entire 2-column Style Editor must fit without vertical scrolling (help_r={help_r:?})"
+        );
+
+        // Clicking Help emits OpenHelp cleanly.
+        harness.get_by_label("Help").click();
+        harness.run();
+        assert!(
+            matches!(last_act.borrow().last(), Some(StyleEditorAction::OpenHelp)),
+            "Clicking Help must emit StyleEditorAction::OpenHelp, got {:?}",
+            *last_act.borrow()
+        );
+    }
+
+    #[test]
+    fn style_editor_only_allows_installed_fonts_and_drops_uninstalled_font_on_reopen() {
+        use egui_kittest::Harness;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        let mut script = ScriptFile::new_default();
+        if let Some(st) = script
+            .styles_section_mut()
+            .and_then(|sec| sec.get_style_mut(0))
+        {
+            st.set_fontname("UninstalledCustomFont999");
+        }
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut state = StyleEditorState::default();
+        state.load_from_script(&script, Some("Default"), false);
+        assert_eq!(state.draft.fontname, "UninstalledCustomFont999");
+
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let installed_fonts = vec![
+            "Arial".to_owned(),
+            "Segoe UI".to_owned(),
+            "Tahoma".to_owned(),
+        ];
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(820.0, 445.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let _ = show_style_editor(ui, &mut st, &script, &installed_fonts, None, &pal, &cat);
+            });
+        harness.run();
+
+        // Uninstalled font immediately snapped to Arial (installed fallback) and never retained.
+        assert_eq!(st_rc.borrow().draft.fontname, "Arial");
+
+        // When Arial itself is absent, snaps to first installed font.
+        let mut state2 = StyleEditorState::default();
+        state2.draft.fontname = "GoneFont".to_owned();
+        let fallback_only = vec!["Calibri".to_owned(), "Tahoma".to_owned()];
+        enforce_installed_font(&mut state2.draft.fontname, &fallback_only);
+        assert_eq!(state2.draft.fontname, "Calibri");
     }
 }

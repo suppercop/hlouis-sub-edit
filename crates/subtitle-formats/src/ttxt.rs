@@ -5,7 +5,8 @@
 //! output.
 
 use crate::SubtitleFormatError;
-use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
+use crate::non_ass::recombine_dialogues;
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use std::fmt::Write as _;
 
 /// Sentinel end time (`9:59:59.99`, matching Aegisub's `36000000 - 10` ms) assigned to a
@@ -483,13 +484,9 @@ fn ass_to_ttxt_plain_into(text: &str, out: &mut String) {
 /// matching Aegisub 3.5.1 `subtitle_format_ttxt.cpp`.
 #[must_use]
 pub fn write_ttxt(script: &ScriptFile) -> String {
-    let mut dialogues: Vec<&AssEvent> = script
-        .events()
-        .filter(|ev| ev.kind() == EventKind::Dialogue)
-        .collect();
-    dialogues.sort_by_key(|ev| (ev.start(), ev.end()));
+    let cues = recombine_dialogues(script);
 
-    let mut out = String::with_capacity(640 + dialogues.len() * 96);
+    let mut out = String::with_capacity(640 + cues.len() * 96);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<TextStream version=\"1.1\">\n");
     out.push_str("  <TextStreamHeader width=\"400\" height=\"60\" layer=\"0\" translation_x=\"0\" translation_y=\"0\">\n");
@@ -507,21 +504,21 @@ pub fn write_ttxt(script: &ScriptFile) -> String {
     let mut plain = String::with_capacity(128);
     let mut prev_end: Option<AssTime> = None;
 
-    for ev in &dialogues {
+    for ev in cues.iter() {
         if let Some(pe) = prev_end
-            && pe != ev.start()
+            && pe < ev.start
         {
             out.push_str("  <TextSample sampleTime=\"");
             format_ttxt_time(pe, &mut out);
             out.push_str("\" xml:space=\"preserve\"></TextSample>\n");
         }
         out.push_str("  <TextSample sampleTime=\"");
-        format_ttxt_time(ev.start(), &mut out);
+        format_ttxt_time(ev.start, &mut out);
         out.push_str("\" xml:space=\"preserve\">");
-        ass_to_ttxt_plain_into(ev.text(), &mut plain);
+        ass_to_ttxt_plain_into(ev.text, &mut plain);
         xml_escape_into(&plain, &mut out);
         out.push_str("</TextSample>\n");
-        prev_end = Some(ev.end());
+        prev_end = Some(ev.end);
     }
 
     if let Some(last_end) = prev_end {

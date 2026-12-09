@@ -10,18 +10,47 @@
 
 pub mod color_picker;
 pub mod file_icons;
+pub mod fonts;
 pub mod icon_atlas;
 pub mod menu_icons;
 pub mod modal;
+pub mod spring;
+
+pub use icon_atlas::{
+    IconAtlasBuilder, IconColors, IconSlot, slot_uv, slot_uv_grid_inset, slot_uv_inset,
+};
+pub use spring::{
+    SPRING_DAMPING, SPRING_DISABLED_OPACITY, SPRING_HOVER_SCALE, SPRING_PRESS_SCALE,
+    SPRING_PRESS_SINK_PX, SPRING_STIFFNESS, SpringVisuals, paint_spring_pill,
+    paint_spring_pill_shapes, show_spring_atlas_button, spring_icon_rect, step_spring_button,
+};
 
 pub use color_picker::{
-    exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized, hsv_to_srgb,
-    hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+    exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized,
+    exact_color_edit_button_srgb_sized_localized, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv,
+    sv_pointer_to_srgb,
 };
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
 };
-pub use menu_icons::{MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas, draw_menu_icon};
+pub use fonts::{
+    BUNDLED_MONO_FONT_BYTES, BUNDLED_MONO_FONT_NAME, BUNDLED_UI_DARK_FONT_BYTES,
+    BUNDLED_UI_DARK_FONT_NAME, BUNDLED_UI_FONT_BYTES, BUNDLED_UI_FONT_NAME,
+    BUNDLED_UI_LIGHT_FONT_BYTES, BUNDLED_UI_LIGHT_FONT_NAME, DEFAULT_UI_FONT_NAME,
+    EDIT_BOX_FONT_FAMILY_NAME, FontConfig, GRID_FONT_FAMILY_NAME, active_font_definitions,
+    apply_background_font_definitions, apply_polarity_to_font_definitions,
+    build_fast_font_definitions, build_fast_font_definitions_for_polarity, build_font_definitions,
+    build_font_definitions_for_polarity, bundled_ui_font_key, default_cjk_vi_fallback_candidates,
+    default_windows_mono_font_candidates, default_windows_ui_font_candidates,
+    install_font_definitions, installed_system_font_families, is_system_font_installed,
+    refresh_installed_system_font_families, register_custom_font_families,
+    spawn_background_font_loader, spawn_background_font_loader_for_polarity,
+    sync_ctx_font_polarity,
+};
+pub use menu_icons::{
+    MENU_ATLAS_COLS, MENU_ATLAS_ROWS, MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas,
+    build_menu_icon_atlas_padded, draw_menu_icon,
+};
 pub use modal::{
     clamp_window_pos, dialog_button, dialog_button_enabled, dialog_footer_buttons,
     dialog_footer_right, fast_dialog_button, fast_dialog_footer_buttons_a11y,
@@ -32,30 +61,14 @@ pub use modal::{
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style,
-    TextStyle, Vec2, Visuals,
+    Color32, CornerRadius, FontDefinitions, FontId, Margin, Stroke, Style, TextStyle, Vec2, Visuals,
 };
 use settings::{AppearancePrefs, ThemeMode};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 
 /// Maximum animation duration (seconds) allowed across the UI (`<= 150 ms`).
 pub const MAX_ANIMATION_SECS: f32 = 0.12;
-
-/// Font family entry name for the bundled `HLouis Sans` UI font (full Vietnamese + Latin coverage).
-pub const BUNDLED_UI_FONT_NAME: &str = "hlouis_sans";
-
-/// Bundled `HLouis Sans` Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-HLouisFonts.txt`).
-pub const BUNDLED_UI_FONT_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/HLouisSans-Regular.ttf");
-
-/// Font family entry name for the bundled `HLouis Mono` edit-box/syntax font.
-pub const BUNDLED_MONO_FONT_NAME: &str = "hlouis_mono";
-
-/// Bundled `HLouis Mono` Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-HLouisFonts.txt`).
-pub const BUNDLED_MONO_FONT_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/HLouisMono-Regular.ttf");
 
 /// Converts [`theme::Rgba8`] into [`egui::Color32`] with zero allocations.
 #[inline]
@@ -90,166 +103,6 @@ pub fn snap_px(coord: f32, pixels_per_point: f32) -> f32 {
 pub fn one_px_stroke(color: Rgba8, pixels_per_point: f32) -> Stroke {
     let ppp = sanitize_ppp(pixels_per_point);
     Stroke::new(1.0 / ppp, rgba(color))
-}
-
-/// Configurable UI, grid, and edit-box font sizes plus optional system font search paths.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FontConfig {
-    pub ui_size: f32,
-    pub grid_size: f32,
-    pub edit_box_size: f32,
-    pub small_size: f32,
-    pub heading_size: f32,
-    /// Optional explicit font files to load (UI proportional, monospace, CJK/Vietnamese fallback).
-    pub proportional_paths: Vec<PathBuf>,
-    pub monospace_paths: Vec<PathBuf>,
-    pub fallback_paths: Vec<PathBuf>,
-}
-
-impl Default for FontConfig {
-    fn default() -> Self {
-        Self {
-            ui_size: 12.0,
-            grid_size: 12.0,
-            edit_box_size: 13.0,
-            small_size: 10.5,
-            heading_size: 14.0,
-            proportional_paths: default_windows_ui_font_candidates(),
-            monospace_paths: default_windows_mono_font_candidates(),
-            fallback_paths: default_cjk_vi_fallback_candidates(),
-        }
-    }
-}
-
-/// Default Windows 10/11 proportional UI font search order (cleanly skipped on non-Windows).
-#[must_use]
-pub fn default_windows_ui_font_candidates() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ]
-}
-
-/// Default Windows 10/11 monospace edit-box font search order.
-#[must_use]
-pub fn default_windows_mono_font_candidates() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from(r"C:\Windows\Fonts\CascadiaMono.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
-    ]
-}
-
-/// Default CJK + Vietnamese fallback font chain.
-#[must_use]
-pub fn default_cjk_vi_fallback_candidates() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from(r"C:\Windows\Fonts\meiryo.ttc"),
-        PathBuf::from(r"C:\Windows\Fonts\YuGothR.ttc"),
-        PathBuf::from(r"C:\Windows\Fonts\malgun.ttf"),
-        PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-    ]
-}
-
-fn insert_first_available_font(
-    defs: &mut FontDefinitions,
-    name: &str,
-    paths: &[PathBuf],
-    families: &[FontFamily],
-    front: bool,
-) {
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            defs.font_data
-                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            for family in families {
-                if let Some(list) = defs.families.get_mut(family) {
-                    if front {
-                        list.insert(0, name.to_owned());
-                    } else {
-                        list.push(name.to_owned());
-                    }
-                }
-            }
-            break;
-        }
-    }
-}
-
-/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled `HLouis Sans`
-/// and `HLouis Mono` fonts (zero disk I/O), so Frame 1 renders immediately with full ASCII,
-/// monospace syntax, and Vietnamese coverage.
-#[must_use]
-pub fn build_fast_font_definitions() -> FontDefinitions {
-    let mut defs = FontDefinitions::default();
-
-    // Always install bundled HLouis Sans as primary proportional UI font and HLouis Mono as
-    // primary monospace font (with HLouis Sans fallback for Vietnamese/UI symbols).
-    defs.font_data.insert(
-        BUNDLED_UI_FONT_NAME.to_owned(),
-        Arc::new(FontData::from_static(BUNDLED_UI_FONT_BYTES)),
-    );
-    defs.font_data.insert(
-        BUNDLED_MONO_FONT_NAME.to_owned(),
-        Arc::new(FontData::from_static(BUNDLED_MONO_FONT_BYTES)),
-    );
-    if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
-        list.insert(0, BUNDLED_UI_FONT_NAME.to_owned());
-    }
-    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
-        list.insert(0, BUNDLED_MONO_FONT_NAME.to_owned());
-        let fallback_idx = list.len().min(1);
-        list.insert(fallback_idx, BUNDLED_UI_FONT_NAME.to_owned());
-    }
-    defs
-}
-
-/// Spawns a low-overhead background thread to read optional system/CJK fallback fonts into
-/// [`FontDefinitions`] without stalling Frame-1 startup.
-#[must_use]
-pub fn spawn_background_font_loader(cfg: FontConfig) -> std::sync::mpsc::Receiver<FontDefinitions> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("hlouis-fonts".to_owned())
-        .spawn(move || {
-            let defs = build_font_definitions(&cfg);
-            let _ = tx.send(defs);
-        });
-    rx
-}
-
-/// Builds [`FontDefinitions`] with bundled `HLouis Sans` (`Proportional` #1) and `HLouis Mono`
-/// (`Monospace` #1), optional proportional/monospace system fallback fonts, and a shared CJK
-/// fallback chain (read once from disk and shared between proportional and monospace families).
-#[must_use]
-pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
-    let mut defs = build_fast_font_definitions();
-
-    insert_first_available_font(
-        &mut defs,
-        "hlouis_ui_fallback",
-        &cfg.proportional_paths,
-        &[FontFamily::Proportional],
-        false,
-    );
-    insert_first_available_font(
-        &mut defs,
-        "hlouis_mono_fallback",
-        &cfg.monospace_paths,
-        &[FontFamily::Monospace],
-        false,
-    );
-    insert_first_available_font(
-        &mut defs,
-        "hlouis_cjk_vi",
-        &cfg.fallback_paths,
-        &[FontFamily::Proportional, FontFamily::Monospace],
-        false,
-    );
-    defs
 }
 
 /// Resolves [`AppearancePrefs`] + system polarity + current minute-of-day (`0..1440`) into a
@@ -581,26 +434,45 @@ impl ThemeController {
         self.set_spec(next)
     }
 
-    /// Applies the current theme style to `ctx`.
+    /// Applies the current theme style to `ctx` and switches bundled `HLouis Sans` font polarity
+    /// (`Light` vs `Dark`) with zero disk I/O whenever theme polarity changed.
     pub fn apply_style(&self, ctx: &egui::Context) {
-        let style = build_style(&self.palette, is_dark_spec(self.spec), &self.fonts);
+        let dark = is_dark_spec(self.spec);
+        let style = build_style(&self.palette, dark, &self.fonts);
         ctx.set_global_style(style);
+        let _ = sync_ctx_font_polarity(ctx, dark);
     }
 
-    /// Installs fonts into `ctx` (call once at startup or when font config changes).
+    /// Alias for [`Self::apply_style`], applying palette visuals and polarity-matched UI fonts.
+    pub fn apply(&self, ctx: &egui::Context) {
+        self.apply_style(ctx);
+    }
+
+    /// Installs polarity-matched fonts into `ctx` (call once at startup or when font config changes).
     pub fn install_fonts(&self, ctx: &egui::Context) {
-        ctx.set_fonts(build_font_definitions(&self.fonts));
+        install_font_definitions(
+            ctx,
+            build_font_definitions_for_polarity(&self.fonts, is_dark_spec(self.spec)),
+        );
     }
 
-    /// Installs bundled `HLouis Sans` and `HLouis Mono` synchronously for instant Frame-1 rendering
-    /// and loads optional disk fallback fonts on a background thread.
+    /// Installs bundled dual-weight `HLouis Sans` and `HLouis Mono` synchronously for instant
+    /// Frame-1 rendering and loads optional disk fallback fonts on a background thread.
     #[must_use]
     pub fn install_fast_startup_fonts(
         &self,
         ctx: &egui::Context,
     ) -> std::sync::mpsc::Receiver<FontDefinitions> {
-        ctx.set_fonts(build_fast_font_definitions());
-        spawn_background_font_loader(self.fonts.clone())
+        let dark = is_dark_spec(self.spec);
+        install_font_definitions(ctx, build_fast_font_definitions_for_polarity(dark));
+        spawn_background_font_loader_for_polarity(self.fonts.clone(), dark)
+    }
+
+    /// Applies background-loaded [`FontDefinitions`] to `ctx`, aligning the bundled `HLouis Sans`
+    /// weight to the controller's current polarity (in case the theme changed while loading) and
+    /// preserving any custom Grid / `EditBox` font overrides.
+    pub fn apply_received_fonts(&self, ctx: &egui::Context, defs: FontDefinitions) {
+        apply_background_font_definitions(ctx, defs, is_dark_spec(self.spec));
     }
 }
 
@@ -714,12 +586,16 @@ mod tests {
 
     #[test]
     fn bundled_hlouis_fonts_are_primary_proportional_and_mono() {
-        // Both bundled font payloads must be non-empty TrueType SFNT files (0x00010000).
-        assert!(BUNDLED_UI_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+        use egui::FontFamily;
+
+        // All bundled font payloads must be non-empty TrueType SFNT files (0x00010000).
+        assert!(BUNDLED_UI_LIGHT_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+        assert!(BUNDLED_UI_DARK_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
         assert!(BUNDLED_MONO_FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00]));
 
         let defs = build_font_definitions(&FontConfig::default());
-        assert!(defs.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(defs.font_data.contains_key(BUNDLED_UI_LIGHT_FONT_NAME));
+        assert!(defs.font_data.contains_key(BUNDLED_UI_DARK_FONT_NAME));
         assert!(defs.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert!(
             !defs.font_data.contains_key("hlouis_cjk_vi_p"),
@@ -729,7 +605,10 @@ mod tests {
             .families
             .get(&FontFamily::Proportional)
             .expect("proportional family");
-        assert_eq!(prop.first().map(String::as_str), Some(BUNDLED_UI_FONT_NAME));
+        assert_eq!(
+            prop.first().map(String::as_str),
+            Some(BUNDLED_UI_LIGHT_FONT_NAME)
+        );
         let mono = defs
             .families
             .get(&FontFamily::Monospace)
@@ -738,7 +617,7 @@ mod tests {
             mono.first().map(String::as_str),
             Some(BUNDLED_MONO_FONT_NAME)
         );
-        assert!(mono.iter().any(|name| name == BUNDLED_UI_FONT_NAME));
+        assert!(mono.iter().any(|name| name == BUNDLED_UI_LIGHT_FONT_NAME));
 
         // Verify egui actually parses and shapes both custom TTFs (ASCII, timecodes, Vietnamese).
         let ctx = egui::Context::default();
@@ -760,6 +639,181 @@ mod tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w16_dual_weight_fonts_switch_between_light_and_dark_with_matching_line_height() {
+        use egui::FontFamily;
+
+        let prop_head = |ctx: &egui::Context| -> Option<String> {
+            ctx.fonts(|f| {
+                f.definitions()
+                    .families
+                    .get(&FontFamily::Proportional)
+                    .and_then(|v| v.first())
+                    .cloned()
+            })
+        };
+        let measure_height = |ctx: &egui::Context| -> f32 {
+            let mut h = 0.0_f32;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                h = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        "0:01:50.38 Tiếng Việt".to_owned(),
+                        FontId::proportional(12.0),
+                        Color32::WHITE,
+                    )
+                    .rect
+                    .height()
+                });
+            });
+            out.textures_delta.clear();
+            h
+        };
+
+        let empty_cfg = FontConfig {
+            proportional_paths: Vec::new(),
+            monospace_paths: Vec::new(),
+            fallback_paths: Vec::new(),
+            ..FontConfig::default()
+        };
+
+        // Polarity predicate matches Light/AquaSplash/EyeComfort{Light,Aqua} vs Dark/EyeComfort{Dark}.
+        assert!(!is_dark_spec(ThemeSpec::Light));
+        assert!(!is_dark_spec(ThemeSpec::AquaSplash));
+        assert!(!is_dark_spec(ThemeSpec::EyeComfort {
+            base: BaseTheme::Light,
+            strength: 50,
+        }));
+        assert!(!is_dark_spec(ThemeSpec::EyeComfort {
+            base: BaseTheme::AquaSplash,
+            strength: 50,
+        }));
+        assert!(is_dark_spec(ThemeSpec::Dark));
+        assert!(is_dark_spec(ThemeSpec::EyeComfort {
+            base: BaseTheme::Dark,
+            strength: 50,
+        }));
+
+        // Start in Light theme -> Proportional[0] == "hlouis_sans_light".
+        let mut ctrl = ThemeController::new(ThemeSpec::Light, empty_cfg);
+        let ctx = egui::Context::default();
+        let rx = ctrl.install_fast_startup_fonts(&ctx);
+        let light_height = measure_height(&ctx);
+        assert_eq!(prop_head(&ctx).as_deref(), Some(BUNDLED_UI_LIGHT_FONT_NAME));
+
+        // Live switch to Dark -> apply() swaps Proportional[0] to "hlouis_sans_dark" with zero disk I/O.
+        assert!(ctrl.set_spec(ThemeSpec::Dark));
+        ctrl.apply(&ctx);
+        let dark_height = measure_height(&ctx);
+        assert_eq!(prop_head(&ctx).as_deref(), Some(BUNDLED_UI_DARK_FONT_NAME));
+        assert!(
+            (light_height - dark_height).abs() < 0.01,
+            "HLouisSans-Light and HLouisSans-Regular must have identical line height: light={light_height}, dark={dark_height}"
+        );
+
+        // Async background font arrival after switching to Dark must stay aligned to Dark!
+        let bg_defs = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("bg fonts");
+        ctrl.apply_received_fonts(&ctx, bg_defs);
+        let _ = measure_height(&ctx);
+        assert_eq!(prop_head(&ctx).as_deref(), Some(BUNDLED_UI_DARK_FONT_NAME));
+
+        // Switch to AquaSplash -> back to Light weight.
+        assert!(ctrl.set_spec(ThemeSpec::AquaSplash));
+        ctrl.apply_style(&ctx);
+        let _ = measure_height(&ctx);
+        assert_eq!(prop_head(&ctx).as_deref(), Some(BUNDLED_UI_LIGHT_FONT_NAME));
+    }
+
+    #[test]
+    fn w16_system_font_discovery_and_custom_widget_families() {
+        use egui::FontFamily;
+        use std::sync::Arc;
+
+        let families = installed_system_font_families();
+        assert_eq!(
+            families.first().map(String::as_str),
+            Some(DEFAULT_UI_FONT_NAME)
+        );
+        // Sorted after option 0 (case-insensitive order).
+        for win in families.get(1..).unwrap_or(&[]).windows(2) {
+            assert!(
+                win[0].to_ascii_lowercase() <= win[1].to_ascii_lowercase(),
+                "system font list not sorted: {} > {}",
+                win[0],
+                win[1]
+            );
+        }
+
+        // Calling register_custom_font_families BEFORE first Context::run() must never panic!
+        let ctx = egui::Context::default();
+        install_font_definitions(&ctx, build_fast_font_definitions_for_polarity(false));
+        register_custom_font_families(&ctx, "", DEFAULT_UI_FONT_NAME, false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let grid_fam = FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME));
+        let edit_fam = FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME));
+        assert_eq!(
+            ctx.fonts(|f| {
+                f.definitions()
+                    .families
+                    .get(&grid_fam)
+                    .and_then(|v| v.first())
+                    .cloned()
+            })
+            .as_deref(),
+            Some(BUNDLED_UI_LIGHT_FONT_NAME)
+        );
+        assert_eq!(
+            ctx.fonts(|f| {
+                f.definitions()
+                    .families
+                    .get(&edit_fam)
+                    .and_then(|v| v.first())
+                    .cloned()
+            })
+            .as_deref(),
+            Some(BUNDLED_UI_LIGHT_FONT_NAME)
+        );
+
+        // If at least one system font is installed (e.g. Arial / Segoe UI on Windows), verify it binds
+        // as primary for hlouis_grid while preserving bundled HLouis Sans as fallback behind it.
+        if let Some(sys_face) = families.get(1) {
+            register_custom_font_families(&ctx, sys_face, "NonExistentFaceW16", true);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+            ctx.fonts(|f| {
+                let defs = f.definitions();
+                let grid_list = defs.families.get(&grid_fam).expect("grid family");
+                assert!(
+                    grid_list
+                        .first()
+                        .is_some_and(|k| k.starts_with("hlouis_sys_")),
+                    "expected custom system font primary, got {grid_list:?}"
+                );
+                assert_eq!(
+                    grid_list.get(1).map(String::as_str),
+                    Some(BUNDLED_UI_DARK_FONT_NAME)
+                );
+                // Missing font cleanly falls back to bundled dark weight.
+                let edit_list = defs.families.get(&edit_fam).expect("edit family");
+                assert_eq!(
+                    edit_list.first().map(String::as_str),
+                    Some(BUNDLED_UI_DARK_FONT_NAME)
+                );
+            });
+        }
+
+        // Refreshing live catalog preserves DEFAULT_UI_FONT_NAME at index 0 and reports missing fonts false.
+        let refreshed = refresh_installed_system_font_families();
+        assert_eq!(
+            refreshed.first().map(String::as_str),
+            Some(DEFAULT_UI_FONT_NAME)
+        );
+        assert!(is_system_font_installed(DEFAULT_UI_FONT_NAME));
+        assert!(!is_system_font_installed("NonExistentFaceW16"));
     }
 
     #[test]
@@ -1038,8 +1092,11 @@ mod tests {
 
     #[test]
     fn fast_startup_fonts_load_bundled_hlouis_fonts_without_disk_paths() {
+        use egui::FontFamily;
+
         let fast = build_fast_font_definitions();
-        assert!(fast.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(fast.font_data.contains_key(BUNDLED_UI_LIGHT_FONT_NAME));
+        assert!(fast.font_data.contains_key(BUNDLED_UI_DARK_FONT_NAME));
         assert!(fast.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert!(!fast.font_data.contains_key("hlouis_ui_fallback"));
         assert!(!fast.font_data.contains_key("hlouis_mono_fallback"));
@@ -1049,7 +1106,7 @@ mod tests {
                 .get(&FontFamily::Proportional)
                 .and_then(|v| v.first())
                 .map(String::as_str),
-            Some(BUNDLED_UI_FONT_NAME)
+            Some(BUNDLED_UI_LIGHT_FONT_NAME)
         );
         assert_eq!(
             fast.families
@@ -1061,7 +1118,7 @@ mod tests {
         assert!(
             fast.families
                 .get(&FontFamily::Monospace)
-                .is_some_and(|v| v.iter().any(|name| name == BUNDLED_UI_FONT_NAME))
+                .is_some_and(|v| v.iter().any(|name| name == BUNDLED_UI_LIGHT_FONT_NAME))
         );
 
         let controller = ThemeController::new(
@@ -1078,10 +1135,11 @@ mod tests {
         let full = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("background font loader must deliver FontDefinitions");
-        assert!(full.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(full.font_data.contains_key(BUNDLED_UI_LIGHT_FONT_NAME));
+        assert!(full.font_data.contains_key(BUNDLED_UI_DARK_FONT_NAME));
         assert!(full.font_data.contains_key(BUNDLED_MONO_FONT_NAME));
         assert_eq!(
-            build_font_definitions(&controller.fonts).families,
+            build_font_definitions_for_polarity(&controller.fonts, true).families,
             full.families
         );
     }

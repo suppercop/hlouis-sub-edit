@@ -715,7 +715,7 @@ impl Default for AssStyle {
         Self {
             name: "Default".to_owned(),
             fontname: "Arial".to_owned(),
-            fontsize: 48.0,
+            fontsize: 68.0,
             primary_colour: "&H00FFFFFF".to_owned(),
             secondary_colour: "&H000000FF".to_owned(),
             outline_colour: "&H00000000".to_owned(),
@@ -729,14 +729,30 @@ impl Default for AssStyle {
             spacing: 0.0,
             angle: 0.0,
             border_style: 1,
+            outline: 3.5,
+            shadow: 1.5,
+            alignment: 2,
+            margin_l: 96,
+            margin_r: 96,
+            margin_v: 55,
+            encoding: 1,
+            raw_line: None,
+        }
+    }
+}
+
+impl AssStyle {
+    /// Legacy ASS/SSA parser fallback used when an imported `Style:` line omits columns.
+    #[must_use]
+    pub fn parser_fallback() -> Self {
+        Self {
+            fontsize: 48.0,
             outline: 2.0,
             shadow: 2.0,
-            alignment: 2,
             margin_l: 10,
             margin_r: 10,
             margin_v: 10,
-            encoding: 1,
-            raw_line: None,
+            ..Self::default()
         }
     }
 }

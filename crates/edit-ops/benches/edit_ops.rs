@@ -1,8 +1,8 @@
 use ass_core::ScriptFile;
 use criterion::{Criterion, criterion_group, criterion_main};
 use edit_ops::{
-    CpsOptions, SortKey, copy_lines, delete_selected, event_metrics, paste_lines, stable_sort,
-    stable_sort_in_place,
+    CpsOptions, SortKey, copy_lines, delete_selected, duplicate_selected, event_metrics,
+    paste_lines, stable_sort, stable_sort_in_place,
 };
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -95,6 +95,35 @@ fn bench_edit_ops(c: &mut Criterion) {
             let s = copy_lines(black_box(&script), black_box(&copy_5k)).expect("copy");
             black_box(s.len())
         });
+    });
+
+    let clip_2k: String = clip_5k.lines().take(2_000).collect::<Vec<_>>().join("\n");
+    let dup_2k: Vec<usize> = (1_000..3_000).collect();
+
+    c.bench_function("paste_2k_into_20k_apply_undo", |b| {
+        b.iter_batched_ref(
+            || (script.clone(), ass_core::UndoHistory::default()),
+            |(s, hist)| {
+                let cmd = paste_lines(black_box(s), 100, black_box(&clip_2k)).expect("paste 2k");
+                hist.execute(s, cmd).expect("apply paste 2k");
+                hist.undo(s).expect("undo paste 2k");
+                black_box(s.events().count());
+            },
+            criterion::BatchSize::LargeInput,
+        );
+    });
+
+    c.bench_function("duplicate_2k_of_20k_apply_undo", |b| {
+        b.iter_batched_ref(
+            || (script.clone(), ass_core::UndoHistory::default()),
+            |(s, hist)| {
+                let cmd = duplicate_selected(black_box(s), black_box(&dup_2k)).expect("dup 2k");
+                hist.execute(s, cmd).expect("apply dup 2k");
+                hist.undo(s).expect("undo dup 2k");
+                black_box(s.events().count());
+            },
+            criterion::BatchSize::LargeInput,
+        );
     });
 }
 

@@ -36,6 +36,7 @@ pub enum SortKey {
     Actor,
     Effect,
     Layer,
+    Text,
 }
 
 /// Field mask for [`paste_over`] (mirrors Aegisub `src/dialog_paste_over.cpp`).
@@ -122,11 +123,12 @@ fn normalize_selection(selected: &[usize], count: usize) -> Vec<usize> {
 /// Builds a new empty dialogue event with Aegisub-compatible timing, style, and layer for
 /// inserting before (`after == false`) or after (`after == true`) `active` in `script`.
 ///
-/// - **Before**: `[prev.end, active.start]`, or `[active.start - default, active.start]` (clamped
-///   to `>= 0`) for the first line. If `prev.end > active.start` (overlap), produces a zero-length
-///   line at `active.start`.
-/// - **After**: `[active.end, next.start]`, or `[active.end, active.end + default]` for the last
-///   line. If `next.start < active.end` (overlap), produces a zero-length line at `active.end`.
+/// - **Before**: `[max(prev.end, active.start - default), active.start]`, or
+///   `[active.start - default, active.start]` (clamped `>= 0`) for the first line or when `prev`
+///   overlaps `active.start` (matching Aegisub: never fills huge gaps or collapses to 0 s when
+///   neighbors overlap).
+/// - **After**: `[active.end, min(next.start, active.end + default)]`, or
+///   `[active.end, active.end + default]` for the last line or when `next` overlaps `active.end`.
 /// - **Empty script**: `[0, default]` with style `"Default"` and layer `0`.
 #[must_use]
 pub fn build_inserted_event(
@@ -151,21 +153,23 @@ pub fn build_inserted_event(
 
     let (start, end) = if after {
         let s = cur.end();
-        let e = if idx + 1 < count {
-            let next_start = sec.get_event(idx + 1).map_or(s, AssEvent::start);
-            if next_start < s { s } else { next_start }
-        } else {
-            AssTime::from_cs(s.as_cs().saturating_add(default_cs))
-        };
+        let mut e = AssTime::from_cs(s.as_cs().saturating_add(default_cs));
+        if idx + 1 < count
+            && let Some(next_ev) = sec.get_event(idx + 1)
+            && next_ev.start() >= s
+        {
+            e = e.min(next_ev.start());
+        }
         (s, e)
     } else {
         let e = cur.start();
-        let s = if idx > 0 {
-            let prev_end = sec.get_event(idx - 1).map_or(e, AssEvent::end);
-            if prev_end > e { e } else { prev_end }
-        } else {
-            AssTime::from_cs(e.as_cs().saturating_sub(default_cs))
-        };
+        let mut s = AssTime::from_cs(e.as_cs().saturating_sub(default_cs));
+        if idx > 0
+            && let Some(prev_ev) = sec.get_event(idx - 1)
+            && prev_ev.end() <= e
+        {
+            s = s.max(prev_ev.end());
+        }
         (s, e)
     };
 
@@ -220,7 +224,67 @@ pub fn insert_after(
     })
 }
 
-/// Duplicates each selected event directly after itself (matches Aegisub `edit/line/duplicate`).
+/// Duplicates selected events into contiguous blocks immediately after each contiguous run
+/// (matching Aegisub `edit/line/duplicate`), returning `(cmd, new_selected_indices, new_active)`.
+///
+/// Emits a single `O(N)` [`EditCommand::InsertEvents`] (or empty `Batch` if selection is empty)
+/// rather than per-row `InsertEvent` shifts.
+///
+/// # Errors
+/// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
+pub fn duplicate_selected_with_active(
+    script: &ScriptFile,
+    selected: &[usize],
+    active: Option<usize>,
+) -> Result<(EditCommand, Vec<usize>, Option<usize>), EditOpsError> {
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
+    if idxs.is_empty() {
+        return Ok((EditCommand::Batch(Vec::new()), Vec::new(), None));
+    }
+
+    let mut items = Vec::with_capacity(idxs.len());
+    let mut new_selected = Vec::with_capacity(idxs.len());
+    let mut new_active = None;
+    let mut prior_copies = 0usize;
+    let mut run_start = 0usize;
+
+    while run_start < idxs.len() {
+        let mut run_end = run_start;
+        while run_end + 1 < idxs.len() && idxs[run_end + 1] == idxs[run_end] + 1 {
+            run_end += 1;
+        }
+        let insert_base = idxs[run_end] + 1 + prior_copies;
+        for (offset, &orig_idx) in idxs[run_start..=run_end].iter().enumerate() {
+            if let Some(ev) = sec.get_event(orig_idx) {
+                let final_idx = insert_base + offset;
+                items.push((final_idx, ev.clone_with_new_id()));
+                new_selected.push(final_idx);
+                if active == Some(orig_idx) {
+                    new_active = Some(final_idx);
+                }
+            }
+        }
+        prior_copies += run_end - run_start + 1;
+        run_start = run_end + 1;
+    }
+
+    if new_active.is_none() {
+        new_active = new_selected.first().copied();
+    }
+
+    let cmd = if items.is_empty() {
+        EditCommand::Batch(Vec::new())
+    } else {
+        EditCommand::InsertEvents(items)
+    };
+    Ok((cmd, new_selected, new_active))
+}
+
+/// Duplicates selected events into contiguous blocks after each contiguous selection run
+/// (matching Aegisub `edit/line/duplicate`) via a single `O(N)` `EditCommand::InsertEvents`.
 ///
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
@@ -228,21 +292,7 @@ pub fn duplicate_selected(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    let sec = script
-        .events_section()
-        .ok_or(EditOpsError::MissingEventsSection)?;
-    let idxs = normalize_selection(selected, sec.event_count());
-    let mut cmds = Vec::with_capacity(idxs.len());
-    // Insert from bottom to top so earlier indices remain valid.
-    for &idx in idxs.iter().rev() {
-        if let Some(ev) = sec.get_event(idx) {
-            cmds.push(EditCommand::InsertEvent {
-                index: idx + 1,
-                event: ev.clone_with_new_id(),
-            });
-        }
-    }
-    Ok(EditCommand::Batch(cmds))
+    Ok(duplicate_selected_with_active(script, selected, None)?.0)
 }
 
 /// Deletes all selected events atomically in O(N) time without O(N²) element shifts.
@@ -715,13 +765,14 @@ fn compute_sorted_all_direct(
                     .collect(),
             )
         }
-        SortKey::Style | SortKey::Actor | SortKey::Effect => {
+        SortKey::Style | SortKey::Actor | SortKey::Effect | SortKey::Text => {
             let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(count);
             for (idx, ev) in sec.events().enumerate() {
                 let k = match key {
                     SortKey::Style => ev.style_bytes(),
                     SortKey::Actor => ev.name_bytes(),
                     SortKey::Effect => ev.effect_bytes(),
+                    SortKey::Text => ev.text().as_bytes(),
                     _ => &[],
                 };
                 keyed.push((k, idx));
@@ -781,7 +832,7 @@ fn compute_sorted_slots(
                     .collect(),
             )
         }
-        SortKey::Style | SortKey::Actor | SortKey::Effect => {
+        SortKey::Style | SortKey::Actor | SortKey::Effect | SortKey::Text => {
             let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(slots.len());
             for &idx in slots {
                 if let Some(ev) = sec.get_event(idx) {
@@ -789,6 +840,7 @@ fn compute_sorted_slots(
                         SortKey::Style => ev.style_bytes(),
                         SortKey::Actor => ev.name_bytes(),
                         SortKey::Effect => ev.effect_bytes(),
+                        SortKey::Text => ev.text().as_bytes(),
                         _ => &[],
                     };
                     keyed.push((k, idx));
@@ -894,7 +946,7 @@ pub fn paste_lines(
         });
     }
     let est = (clipboard.len() / 64).max(4);
-    let mut cmds = Vec::with_capacity(est);
+    let mut items = Vec::with_capacity(est);
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
     let mut offset = 0usize;
     for line in body.lines() {
@@ -904,13 +956,14 @@ pub fn paste_lines(
         let ev = parse_ass_event_line(line).unwrap_or_else(|| {
             AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
         });
-        cmds.push(EditCommand::InsertEvent {
-            index: insert_at + offset,
-            event: ev,
-        });
+        items.push((insert_at + offset, ev));
         offset += 1;
     }
-    Ok(EditCommand::Batch(cmds))
+    if items.is_empty() {
+        Ok(EditCommand::Batch(Vec::new()))
+    } else {
+        Ok(EditCommand::InsertEvents(items))
+    }
 }
 
 /// Builds an atomic [`EditCommand`] inserting parsed clipboard lines at `insert_at`, returning
@@ -923,13 +976,10 @@ pub fn paste_lines_nonempty(
     insert_at: usize,
     clipboard: &str,
 ) -> Result<Option<EditCommand>, EditOpsError> {
-    let EditCommand::Batch(cmds) = paste_lines(script, insert_at, clipboard)? else {
-        unreachable!("paste_lines always returns EditCommand::Batch");
-    };
-    if cmds.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(EditCommand::Batch(cmds)))
+    match paste_lines(script, insert_at, clipboard)? {
+        EditCommand::Batch(v) if v.is_empty() => Ok(None),
+        EditCommand::InsertEvents(v) if v.is_empty() => Ok(None),
+        cmd => Ok(Some(cmd)),
     }
 }
 
@@ -1348,6 +1398,103 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
     }
 
     #[test]
+    fn cps_counts_graphemes_like_aegisub() {
+        let opts = CpsOptions::default();
+
+        // NFC vs NFD equivalence + identical CPS
+        let precomposed_vi = event_metrics(
+            &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Việt"),
+            opts,
+        );
+        let decomposed_vi = event_metrics(
+            &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Vie\u{0323}\u{0302}t"),
+            opts,
+        );
+        assert_eq!(precomposed_vi.char_count, 4);
+        assert_eq!(decomposed_vi.char_count, 4);
+        assert!((precomposed_vi.cps - decomposed_vi.cps).abs() < f64::EPSILON);
+
+        // Thai combining marks (vowel + tone mark = 1 grapheme; 7 graphemes vs 10 code points)
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "ก\u{0E35}\u{0E48}"),
+                opts
+            )
+            .char_count,
+            1
+        );
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "ภาษาไทย"),
+                opts
+            )
+            .char_count,
+            7
+        );
+
+        // Hindi / Devanagari combining marks & conjuncts
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "ह\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}"
+                ),
+                opts
+            )
+            .char_count,
+            2
+        );
+
+        // ZWJ family/compound emoji + skin-tone modifier + regional indicator flag
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "👩\u{200D}💻 👨\u{200D}👩\u{200D}👧 👍🏽 🇻🇳"
+                ),
+                opts
+            )
+            .char_count,
+            4
+        );
+
+        // Mixed `{tags}` + NFD Vietnamese + `\N` + ignore_whitespace / ignore_punctuation
+        let mixed = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "{\\an8}Vie\u{0323}\u{0302}t, nam!\\Ne\u{0301}…",
+        );
+        let no_punct = CpsOptions {
+            ignore_whitespace: true,
+            ignore_punctuation: true,
+            ..opts
+        };
+        let keep_ws = CpsOptions {
+            ignore_whitespace: false,
+            ignore_punctuation: false,
+            ..opts
+        };
+        assert_eq!(event_metrics(&mixed, no_punct).char_count, 8);
+        assert_eq!(event_metrics(&mixed, keep_ws).char_count, 12);
+
+        // Hangul Jamo decomposed syllable ("한") + tag/escape boundaries
+        assert_eq!(
+            event_metrics(
+                &AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    "{\\b1}\u{1112}\u{1161}\u{11AB}{\\b0}\\Ne\u{0301}"
+                ),
+                opts
+            )
+            .char_count,
+            2
+        );
+    }
+
+    #[test]
     fn partial_selection_sort_and_undo_with_history() {
         let mut script = sample_script();
         let mut history = ass_core::UndoHistory::default();
@@ -1382,6 +1529,192 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         assert_eq!(
             paste_lines_nonempty(&script, 0, "   \r\n\t  ").expect("paste nonempty"),
             None
+        );
+    }
+
+    #[test]
+    fn insert_after_caps_to_default_duration() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Active",
+        ));
+        // 5-minute gap before next event
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(32_000),
+            AssTime::from_cs(32_500),
+            "Far next",
+        ));
+
+        let ev = build_inserted_event(&script, 0, true, 5_000);
+        assert_eq!(ev.start(), AssTime::from_cs(200));
+        assert_eq!(ev.end(), AssTime::from_cs(700));
+
+        // When next starts sooner than default_duration, clamp to next.start().
+        script
+            .ensure_events_section_mut()
+            .get_event_mut(1)
+            .expect("ev1")
+            .set_start(AssTime::from_cs(350));
+        let ev_short = build_inserted_event(&script, 0, true, 5_000);
+        assert_eq!(ev_short.start(), AssTime::from_cs(200));
+        assert_eq!(ev_short.end(), AssTime::from_cs(350));
+    }
+
+    #[test]
+    fn insert_after_overlapping_next_keeps_default() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(500),
+            "Active",
+        ));
+        // Overlaps active.end (300 < 500)
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(700),
+            "Overlapping next",
+        ));
+
+        let ev = build_inserted_event(&script, 0, true, 5_000);
+        assert_eq!(ev.start(), AssTime::from_cs(500));
+        assert_eq!(ev.end(), AssTime::from_cs(1_000));
+    }
+
+    #[test]
+    fn insert_before_caps_to_default_duration() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Far prev",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(30_000),
+            AssTime::from_cs(30_500),
+            "Active",
+        ));
+
+        let ev = build_inserted_event(&script, 1, false, 5_000);
+        assert_eq!(ev.start(), AssTime::from_cs(29_500));
+        assert_eq!(ev.end(), AssTime::from_cs(30_000));
+
+        // Overlapping prev (prev.end > active.start) must NOT collapse to 0 s!
+        script
+            .ensure_events_section_mut()
+            .get_event_mut(0)
+            .expect("ev0")
+            .set_end(AssTime::from_cs(30_400));
+        let ev_ov = build_inserted_event(&script, 1, false, 5_000);
+        assert_eq!(ev_ov.start(), AssTime::from_cs(29_500));
+        assert_eq!(ev_ov.end(), AssTime::from_cs(30_000));
+    }
+
+    #[test]
+    fn duplicate_contiguous_block_inserts_copies_after_block() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for t in ["A", "B", "C", "D"] {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                t,
+            ));
+        }
+        let (cmd, new_sel, new_active) =
+            duplicate_selected_with_active(&script, &[0, 1], Some(1)).expect("dup block");
+        assert!(matches!(cmd, EditCommand::InsertEvents(ref v) if v.len() == 2));
+        assert_eq!(new_sel, vec![2, 3]);
+        assert_eq!(new_active, Some(3));
+
+        let mut hist = ass_core::UndoHistory::default();
+        hist.execute(&mut script, cmd).expect("apply dup block");
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["A", "B", "A", "B", "C", "D"]);
+
+        hist.undo(&mut script).expect("undo dup block");
+        let reverted: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(reverted, vec!["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn duplicate_two_separate_blocks() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for t in ["A", "B", "C", "D", "E", "F"] {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                t,
+            ));
+        }
+        // Unsorted + duplicate indices inside two separate blocks: [0, 1] and [3, 4].
+        let (cmd, new_sel, new_active) =
+            duplicate_selected_with_active(&script, &[4, 1, 0, 3, 1], Some(3)).expect("dup 2");
+        assert_eq!(new_sel, vec![2, 3, 7, 8]);
+        assert_eq!(new_active, Some(7));
+
+        let mut hist = ass_core::UndoHistory::default();
+        hist.execute(&mut script, cmd).expect("apply dup 2");
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(
+            texts,
+            vec!["A", "B", "A", "B", "C", "D", "E", "D", "E", "F"]
+        );
+
+        hist.undo(&mut script).expect("undo dup 2");
+        let reverted: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(reverted, vec!["A", "B", "C", "D", "E", "F"]);
+    }
+
+    #[test]
+    fn paste_and_duplicate_batch_equal_old_result() {
+        let script = sample_script();
+        let paste_cmd = paste_lines(&script, 1, "Clip 1\nClip 2\nClip 3").expect("paste");
+        assert!(matches!(paste_cmd, EditCommand::InsertEvents(ref v) if v.len() == 3));
+        assert!(matches!(
+            paste_lines_nonempty(&script, 1, "Clip 1\nClip 2").expect("paste nonempty"),
+            Some(EditCommand::InsertEvents(ref v)) if v.len() == 2
+        ));
+
+        let mut s_new = script.clone();
+        let mut hist = ass_core::UndoHistory::default();
+        hist.execute(&mut s_new, paste_cmd).expect("apply paste");
+        let texts: Vec<&str> = s_new.events().map(AssEvent::text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Second line",
+                "Clip 1",
+                "Clip 2",
+                "Clip 3",
+                "First line",
+                "Third line",
+            ]
+        );
+        hist.undo(&mut s_new).expect("undo paste");
+        assert_eq!(
+            s_new.events().map(AssEvent::text).collect::<Vec<_>>(),
+            script.events().map(AssEvent::text).collect::<Vec<_>>()
+        );
+
+        // Single-element duplicate stays identical to legacy behavior and roundtrips via Undo.
+        let mut s_dup = script.clone();
+        let dup_cmd = duplicate_selected(&s_dup, &[1]).expect("dup single");
+        assert!(matches!(dup_cmd, EditCommand::InsertEvents(ref v) if v.len() == 1));
+        hist.execute(&mut s_dup, dup_cmd).expect("apply single dup");
+        assert_eq!(
+            s_dup.events().map(AssEvent::text).collect::<Vec<_>>(),
+            vec!["Second line", "First line", "First line", "Third line"]
+        );
+        hist.undo(&mut s_dup).expect("undo single dup");
+        assert_eq!(
+            s_dup.events().map(AssEvent::text).collect::<Vec<_>>(),
+            script.events().map(AssEvent::text).collect::<Vec<_>>()
         );
     }
 }

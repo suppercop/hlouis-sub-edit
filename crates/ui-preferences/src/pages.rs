@@ -1,0 +1,3159 @@
+//! Pages 2–6 of the 6-page non-scrolling Preferences dialog (`Audio`, `Video`, `Interface`,
+//! `Spelling`, and `Advanced`), keeping zero per-frame allocations on cached controls and
+//! zero outer scrollbars across all pages.
+
+use crate::{
+    PreferencesDialogState, apply_live_theme, fast_checkbox, paint_galley, paint_gen_check,
+    paint_gen_drag, pick_folder, show_cached_hh_mm_row, show_cached_tint_row,
+    show_labeled_cached_drag,
+};
+use egui::{
+    Color32, DragValue, Galley, Popup, PopupCloseBehavior, RichText, ScrollArea, Sense, TextStyle,
+    Ui, Vec2,
+};
+use i18n_catalog::{Catalog, Locale};
+use settings::{AppSettings, HiddenTagMarker};
+use std::sync::Arc;
+use ui_theme::{DEFAULT_UI_FONT_NAME, installed_system_font_families};
+
+#[inline]
+pub(crate) fn localized_fallback<'a>(
+    catalog: &'a Catalog,
+    key: &str,
+    en: &'a str,
+    vi: &'a str,
+) -> &'a str {
+    catalog
+        .get(key)
+        .unwrap_or(if catalog.locale() == Locale::Vi {
+            vi
+        } else {
+            en
+        })
+}
+
+fn two_col_group(ui: &mut Ui, title: &str, add_cols: impl FnOnce(&mut Ui, &mut Ui)) {
+    let col_gap = 12.0_f32;
+    let avail_w = ui.available_width().max(320.0);
+    ui_theme::titled_group_box(ui, title, |ui| {
+        let inner_w = ui.available_width().max(280.0);
+        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        let bottom_limit = (top + 600.0).max(ui.max_rect().bottom());
+        let mut left_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + col_w, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        left_ui.set_min_width(col_w);
+        left_ui.set_max_width(col_w);
+        left_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let right_x = left + col_w + col_gap;
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(right_x, top),
+                    egui::pos2(right_x + col_w, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        right_ui.set_min_width(col_w);
+        right_ui.set_max_width(col_w);
+        right_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        add_cols(&mut left_ui, &mut right_ui);
+        let used_bottom = left_ui.min_rect().max.y.max(right_ui.min_rect().max.y);
+        let used_h = (used_bottom - top).max(0.0);
+        let _ = ui.allocate_exact_size(Vec2::new(avail_w.min(inner_w), used_h), Sense::hover());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Page 2: Audio (non-scrolling 2-column layout)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Group 1 — Audio & Spectrum Mode
+    let sec_display = catalog
+        .get("prefs-audio-section-display")
+        .unwrap_or("Audio & Spectrum Mode");
+    two_col_group(ui, sec_display, |left, right| {
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-lead-in")
+                    .unwrap_or("Lead-in (ms):"),
+            );
+            ui.add(DragValue::new(&mut settings.audio.lead_in_ms).range(0..=10_000))
+                .labelled_by(lbl.id);
+        });
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-lead-out")
+                    .unwrap_or("Lead-out (ms):"),
+            );
+            ui.add(DragValue::new(&mut settings.audio.lead_out_ms).range(0..=10_000))
+                .labelled_by(lbl.id);
+        });
+
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-cutoff")
+                    .unwrap_or("Spectrum cutoff (Hz, 0 = full):"),
+            );
+            ui.add(DragValue::new(&mut settings.audio.spectrum_cutoff).range(0..=24_000))
+                .labelled_by(lbl.id);
+        });
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-spectrum-scheme")
+                    .unwrap_or("Spectrum colour scheme:"),
+            );
+            let schemes = [
+                (
+                    0u8,
+                    catalog
+                        .get("prefs-audio-scheme-icy-blue")
+                        .unwrap_or("Icy Blue"),
+                ),
+                (
+                    1u8,
+                    catalog
+                        .get("prefs-audio-scheme-green")
+                        .unwrap_or("Emerald Green"),
+                ),
+                (
+                    2u8,
+                    catalog
+                        .get("prefs-audio-scheme-perceptual")
+                        .unwrap_or("Perceptual (Inferno)"),
+                ),
+                (
+                    3u8,
+                    catalog
+                        .get("prefs-audio-scheme-theme")
+                        .unwrap_or("Theme Palette"),
+                ),
+            ];
+            let sel_lbl = schemes
+                .iter()
+                .find(|(v, _)| *v == settings.audio.spectrum_scheme)
+                .map_or(schemes[0].1, |(_, l)| *l);
+            egui::ComboBox::from_id_salt("prefs_audio_spectrum_scheme")
+                .selected_text(sel_lbl)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in schemes {
+                        ui.selectable_value(&mut settings.audio.spectrum_scheme, val, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+    });
+
+    ui.add_space(4.0);
+
+    // Group 2 — Timing & Controls (6x2)
+    let sec_timing = catalog
+        .get("prefs-audio-section-timing")
+        .unwrap_or("Timing & Snapping");
+    two_col_group(ui, sec_timing, |left, right| {
+        left.checkbox(
+            &mut settings.audio.smart_timing,
+            catalog
+                .get("prefs-audio-smart-timing")
+                .unwrap_or("Smart timing"),
+        );
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-timing-default-dur")
+                    .unwrap_or("Default new line duration (ms):"),
+            );
+            ui.add(DragValue::new(&mut settings.timing.default_duration_ms).range(100..=60_000))
+                .labelled_by(lbl.id);
+        });
+
+        left.checkbox(
+            &mut settings.audio.wheel_default_zoom,
+            catalog
+                .get("prefs-audio-wheel-zoom")
+                .unwrap_or("Mouse wheel defaults to zooming"),
+        );
+        right.checkbox(
+            &mut settings.audio.lock_scroll_on_cursor,
+            catalog
+                .get("prefs-audio-lock-scroll")
+                .unwrap_or("Lock scroll on cursor"),
+        );
+
+        left.checkbox(
+            &mut settings.audio.auto_snap_keyframes,
+            catalog
+                .get("prefs-audio-snap-keyframes")
+                .unwrap_or("Auto-snap to keyframes"),
+        );
+        right.checkbox(
+            &mut settings.audio.snap_to_lines,
+            catalog
+                .get("prefs-audio-snap-lines")
+                .unwrap_or("Auto-snap to neighbouring line boundaries"),
+        );
+
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-snap-dist")
+                    .unwrap_or("Snap distance (px):"),
+            );
+            ui.add(DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64))
+                .labelled_by(lbl.id);
+        });
+        right.checkbox(
+            &mut settings.audio.play_on_video_step,
+            catalog
+                .get("prefs-audio-play-video-step")
+                .unwrap_or("Play audio when stepping video frames"),
+        );
+
+        left.checkbox(
+            &mut settings.audio.left_drag_moves_end,
+            catalog
+                .get("prefs-audio-left-drag-end")
+                .unwrap_or("Dragging left mouse button moves end time"),
+        );
+        right.checkbox(
+            &mut settings.audio.medusa_hotkeys,
+            catalog
+                .get("prefs-audio-medusa")
+                .unwrap_or("Enable Medusa numpad hotkeys"),
+        );
+
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-inactive-lines")
+                    .unwrap_or("Show inactive lines:"),
+            );
+            let modes = [
+                (
+                    0u8,
+                    catalog
+                        .get("prefs-audio-inactive-none")
+                        .unwrap_or("Don't show"),
+                ),
+                (
+                    1u8,
+                    catalog
+                        .get("prefs-audio-inactive-prev")
+                        .unwrap_or("Previous line only"),
+                ),
+                (
+                    2u8,
+                    catalog
+                        .get("prefs-audio-inactive-prev-next")
+                        .unwrap_or("Previous and next lines"),
+                ),
+                (
+                    3u8,
+                    catalog
+                        .get("prefs-audio-inactive-all")
+                        .unwrap_or("All inactive lines"),
+                ),
+            ];
+            let sel_lbl = modes
+                .iter()
+                .find(|(v, _)| *v == settings.audio.inactive_lines_mode)
+                .map_or(modes[1].1, |(_, l)| *l);
+            egui::ComboBox::from_id_salt("prefs_audio_inactive_lines")
+                .selected_text(sel_lbl)
+                .width(138.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in modes {
+                        ui.selectable_value(&mut settings.audio.inactive_lines_mode, val, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+        right.add_enabled(
+            settings.audio.inactive_lines_mode != 0,
+            egui::Checkbox::new(
+                &mut settings.audio.include_commented_inactive,
+                catalog
+                    .get("prefs-audio-include-commented")
+                    .unwrap_or("Include commented lines in inactive display"),
+            ),
+        );
+    });
+
+    ui.add_space(4.0);
+
+    // Group 3 — Display Visual Options (2x2)
+    let sec_overlays = catalog
+        .get("prefs-audio-section-overlays")
+        .unwrap_or("Timeline Overlays");
+    two_col_group(ui, sec_overlays, |left, right| {
+        left.checkbox(
+            &mut settings.audio.draw_keyframes_dialogue,
+            catalog
+                .get("prefs-audio-draw-kf-dialogue")
+                .unwrap_or("Draw keyframes in dialogue mode"),
+        );
+        right.checkbox(
+            &mut settings.audio.draw_keyframes_karaoke,
+            catalog
+                .get("prefs-audio-draw-kf-karaoke")
+                .unwrap_or("Draw keyframes in karaoke mode"),
+        );
+        left.checkbox(
+            &mut settings.audio.draw_cursor_time,
+            catalog
+                .get("prefs-audio-draw-cursor-time")
+                .unwrap_or("Draw cursor time label"),
+        );
+        right.checkbox(
+            &mut settings.audio.draw_video_position,
+            catalog
+                .get("prefs-audio-draw-video-pos")
+                .unwrap_or("Draw current video frame position"),
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Page 3: Video (non-scrolling 2-column layout; Cache & Indexing moved to Advanced)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Group 1 — Display & Controls (3x2)
+    let sec_playback = catalog
+        .get("prefs-video-section-playback")
+        .unwrap_or("Playback & Viewport");
+    two_col_group(ui, sec_playback, |left, right| {
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-default-zoom")
+                    .unwrap_or("Default video zoom on open:"),
+            );
+            let fit_lbl = catalog.get("prefs-video-zoom-fit").unwrap_or("Fit to pane");
+            // 12.5% removed in W16; supported range is Fit to pane (8) and 25%..=100% (1..=7).
+            let zoom_choices: [(u8, &str); 8] = [
+                (8, fit_lbl),
+                (1, "25%"),
+                (2, "37.5%"),
+                (3, "50%"),
+                (4, "62.5%"),
+                (5, "75%"),
+                (6, "87.5%"),
+                (7, "100%"),
+            ];
+            let cur_idx = if settings.video.default_zoom_idx == 0 {
+                1
+            } else if settings.video.default_zoom_idx > 8 {
+                7
+            } else {
+                settings.video.default_zoom_idx
+            };
+            let sel_lbl = zoom_choices
+                .iter()
+                .find(|(idx, _)| *idx == cur_idx)
+                .map_or(fit_lbl, |(_, t)| *t);
+            egui::ComboBox::from_id_salt("prefs_video_default_zoom")
+                .selected_text(sel_lbl)
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    for (idx, text) in zoom_choices {
+                        ui.selectable_value(&mut settings.video.default_zoom_idx, idx, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-fast-jump")
+                    .unwrap_or("Fast jump step (frames):"),
+            );
+            ui.add(DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000))
+                .labelled_by(lbl.id);
+        });
+
+        left.checkbox(
+            &mut settings.video.auto_open_audio,
+            catalog
+                .get("prefs-video-auto-open-audio")
+                .unwrap_or("Automatically open audio when opening video"),
+        );
+        right.checkbox(
+            &mut settings.video.show_keyframes_slider,
+            catalog
+                .get("prefs-video-show-kf-slider")
+                .unwrap_or("Show keyframes on video seek slider"),
+        );
+
+        left.checkbox(
+            &mut settings.video.visual_tools_on_hover_only,
+            catalog
+                .get("prefs-video-vis-hover-only")
+                .unwrap_or("Show visual tools toolbar only when hovering video"),
+        );
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-screenshot-path")
+                    .unwrap_or("Screenshot save folder:"),
+            );
+            let presets = ["?video", "?script", "Desktop", "Pictures"];
+            let cur = if settings.video.screenshot_path.is_empty() {
+                "?video"
+            } else {
+                settings.video.screenshot_path.as_str()
+            };
+            egui::ComboBox::from_id_salt("prefs_video_screenshot_path")
+                .selected_text(cur)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for p in presets {
+                        ui.selectable_value(&mut settings.video.screenshot_path, p.to_owned(), p);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Group 2 — Script Resolution
+    let sec_script = catalog
+        .get("prefs-video-section-script")
+        .unwrap_or("Script Resolution & Capture");
+    ui_theme::titled_group_box(ui, sec_script, |ui| {
+        let col_gap = 12.0_f32;
+        let inner_w = ui.available_width().max(280.0);
+        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                ui.checkbox(
+                    &mut settings.video.use_first_video_res,
+                    catalog
+                        .get("prefs-video-use-first-res")
+                        .unwrap_or("Match new script resolution to first opened video"),
+                );
+            });
+            ui.add_space(col_gap);
+            ui.add_enabled_ui(!settings.video.use_first_video_res, |ui| {
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(
+                        catalog
+                            .get("prefs-video-default-res")
+                            .unwrap_or("Default script resolution:"),
+                    );
+                    let rx = ui
+                        .add(DragValue::new(&mut settings.video.default_res_x).range(64..=16_384))
+                        .labelled_by(lbl.id);
+                    rx.widget_info(|| {
+                        let mut info = egui::WidgetInfo::drag_value(
+                            !settings.video.use_first_video_res,
+                            f64::from(settings.video.default_res_x),
+                        );
+                        info.label = Some("Default script width".to_owned());
+                        info
+                    });
+                    ui.label("×");
+                    let ry = ui
+                        .add(DragValue::new(&mut settings.video.default_res_y).range(64..=16_384))
+                        .labelled_by(lbl.id);
+                    ry.widget_info(|| {
+                        let mut info = egui::WidgetInfo::drag_value(
+                            !settings.video.use_first_video_res,
+                            f64::from(settings.video.default_res_y),
+                        );
+                        info.label = Some("Default script height".to_owned());
+                        info
+                    });
+                });
+            });
+        });
+
+        ui.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-check-res")
+                    .unwrap_or("When script & video resolution differ:"),
+            );
+            let res_choices = [
+                (
+                    0u8,
+                    catalog
+                        .get("prefs-video-res-never")
+                        .unwrap_or("Never check"),
+                ),
+                (
+                    1u8,
+                    catalog
+                        .get("prefs-video-res-ask")
+                        .unwrap_or("Ask to match or resample"),
+                ),
+                (
+                    2u8,
+                    catalog
+                        .get("prefs-video-res-auto")
+                        .unwrap_or("Auto-set on blank script, ask otherwise"),
+                ),
+                (
+                    3u8,
+                    catalog
+                        .get("prefs-video-res-resample")
+                        .unwrap_or("Auto-resample to video resolution"),
+                ),
+            ];
+            let sel_lbl = res_choices
+                .iter()
+                .find(|(v, _)| *v == settings.video.check_script_res)
+                .map_or(res_choices[2].1, |(_, t)| *t);
+            egui::ComboBox::from_id_salt("prefs_video_check_res")
+                .selected_text(sel_lbl)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in res_choices {
+                        ui.selectable_value(&mut settings.video.check_script_res, val, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Page 4: Interface (4 groups, zero-alloc cached galleys on steady frames)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct InterfaceGalleyCache {
+    pub(crate) theme_group: Arc<Galley>,
+    pub(crate) eye_schedule: Arc<Galley>,
+    pub(crate) eye_from: Arc<Galley>,
+    pub(crate) eye_to: Arc<Galley>,
+    pub(crate) colon: Arc<Galley>,
+
+    pub(crate) editbox_group: Arc<Galley>,
+    pub(crate) call_tips: Arc<Galley>,
+    pub(crate) overwrite_time: Arc<Galley>,
+    pub(crate) shift_enter_soft: Arc<Galley>,
+    pub(crate) syntax_hl: Arc<Galley>,
+    pub(crate) editbox_font_lbl: Arc<Galley>,
+    pub(crate) editbox_font_size_lbl: Arc<Galley>,
+    pub(crate) skip_ws_trans: Arc<Galley>,
+
+    pub(crate) cps_group: Arc<Galley>,
+    pub(crate) max_chars_lbl: Arc<Galley>,
+    pub(crate) cps_pair_lbl: Arc<Galley>,
+    pub(crate) cps_slash: Arc<Galley>,
+    pub(crate) ignore_ws: Arc<Galley>,
+    pub(crate) ignore_punct: Arc<Galley>,
+
+    pub(crate) grid_group: Arc<Galley>,
+    pub(crate) highlight_visible: Arc<Galley>,
+    pub(crate) hide_karaoke_markers: Arc<Galley>,
+    pub(crate) hidden_marker_lbl: Arc<Galley>,
+    pub(crate) marker_labels: [&'static str; 4],
+    pub(crate) marker_galleys: [Arc<Galley>; 4],
+    pub(crate) grid_font_lbl: Arc<Galley>,
+    pub(crate) grid_size_lbl: Arc<Galley>,
+    pub(crate) header_tint_lbl: Arc<Galley>,
+    pub(crate) linenum_tint_lbl: Arc<Galley>,
+    pub(crate) reset_btn: Arc<Galley>,
+    pub(crate) bundled_font_galley: Arc<Galley>,
+    pub(crate) custom_edit_face: Option<(String, Arc<Galley>)>,
+    pub(crate) custom_grid_face: Option<(String, Arc<Galley>)>,
+}
+
+impl InterfaceGalleyCache {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn build(ui: &Ui, catalog: &Catalog) -> Self {
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let button_font = TextStyle::Button.resolve(style);
+        let grp_font = egui::FontId::proportional(11.5);
+        let bundled_lbl = catalog
+            .get("prefs-iface-font-bundled-default")
+            .unwrap_or("HLouis Sans (Bundled)");
+        let marker_labels = [
+            catalog
+                .get("prefs-iface-marker-circle")
+                .unwrap_or("Aegisub circle"),
+            catalog.get("prefs-iface-marker-dot").unwrap_or("Small dot"),
+            catalog
+                .get("prefs-iface-marker-sun")
+                .unwrap_or("Aegisub sun"),
+            catalog.get("prefs-iface-marker-none").unwrap_or("None"),
+        ];
+        ui.ctx().fonts_mut(|f| {
+            let shift_txt = if catalog.locale() == Locale::Vi {
+                catalog
+                    .get("prefs-iface-shift-enter-soft")
+                    .unwrap_or(r"Shift+Enter thêm \n")
+            } else {
+                r"Shift+Enter adds \n"
+            };
+            let skip_ws_txt = if catalog.locale() == Locale::Vi {
+                "Bỏ qua khoảng trắng trong Trợ lý dịch"
+            } else {
+                "Skip whitespace in Translation Assistant"
+            };
+            let hl_vis_txt = if catalog.locale() == Locale::Vi {
+                catalog
+                    .get("prefs-iface-highlight-visible")
+                    .unwrap_or("Làm nổi bật dòng đang hiện")
+            } else {
+                "Highlight visible subtitles"
+            };
+            let hide_kar_txt = if catalog.locale() == Locale::Vi {
+                "Ẩn ký hiệu khối chỉ có karaoke"
+            } else {
+                "Hide markers for karaoke-only blocks"
+            };
+            let shift_enter_soft = f.layout(
+                shift_txt.to_owned(),
+                body_font.clone(),
+                Color32::PLACEHOLDER,
+                305.0,
+            );
+            let skip_ws_trans = f.layout(
+                skip_ws_txt.to_owned(),
+                body_font.clone(),
+                Color32::PLACEHOLDER,
+                305.0,
+            );
+            let highlight_visible = f.layout(
+                hl_vis_txt.to_owned(),
+                body_font.clone(),
+                Color32::PLACEHOLDER,
+                305.0,
+            );
+            let hide_karaoke_markers = f.layout(
+                hide_kar_txt.to_owned(),
+                body_font.clone(),
+                Color32::PLACEHOLDER,
+                305.0,
+            );
+
+            let mut layout = |text: &str, font: &egui::FontId| {
+                f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            };
+            let font_sz_txt = localized_fallback(
+                catalog,
+                "prefs-iface-font-size-short",
+                "Font size (pt):",
+                "Cỡ chữ (pt):",
+            );
+            let cps_pair_txt = localized_fallback(
+                catalog,
+                "prefs-iface-cps-pair",
+                "CPS warning / error:",
+                "Cảnh báo / lỗi CPS:",
+            );
+            let size_short_txt = localized_fallback(catalog, "dlg-style-ed-size", "Size:", "Cỡ:");
+            let cps_group_txt = localized_fallback(
+                catalog,
+                "prefs-iface-section-cps",
+                "Character Counter & CPS",
+                "Bộ đếm ký tự & CPS",
+            );
+            let ignore_ws_txt = if catalog.locale() == Locale::Vi {
+                "Bỏ qua khoảng trắng"
+            } else {
+                "Ignore whitespace"
+            };
+            let ignore_punct_txt = if catalog.locale() == Locale::Vi {
+                "Bỏ qua dấu câu"
+            } else {
+                "Ignore punctuation"
+            };
+
+            Self {
+                theme_group: layout(
+                    localized_fallback(
+                        catalog,
+                        "prefs-iface-eye-schedule-group",
+                        "Eye Comfort Schedule",
+                        "Lịch Bảo vệ mắt",
+                    ),
+                    &grp_font,
+                ),
+                eye_schedule: layout(
+                    catalog
+                        .get("prefs-eye-comfort-schedule")
+                        .unwrap_or("Schedule Eye Comfort automatically"),
+                    &body_font,
+                ),
+                eye_from: layout(
+                    catalog.get("prefs-eye-comfort-from").unwrap_or("From:"),
+                    &body_font,
+                ),
+                eye_to: layout(
+                    catalog.get("prefs-eye-comfort-to").unwrap_or("To:"),
+                    &body_font,
+                ),
+                colon: layout(":", &button_font),
+
+                editbox_group: layout(
+                    catalog
+                        .get("prefs-iface-section-editbox")
+                        .unwrap_or("Edit Box"),
+                    &grp_font,
+                ),
+                call_tips: layout(
+                    if catalog.locale() == Locale::Vi {
+                        catalog
+                            .get("prefs-iface-enable-call-tips")
+                            .unwrap_or("Hiện gợi ý thẻ ASS")
+                    } else {
+                        "Enable call tips"
+                    },
+                    &body_font,
+                ),
+                overwrite_time: layout(
+                    if catalog.locale() == Locale::Vi {
+                        catalog
+                            .get("prefs-iface-overwrite-time")
+                            .unwrap_or("Ghi đè trong ô thời gian")
+                    } else {
+                        "Overwrite in time boxes"
+                    },
+                    &body_font,
+                ),
+                shift_enter_soft,
+                syntax_hl: layout(
+                    if catalog.locale() == Locale::Vi {
+                        catalog
+                            .get("prefs-iface-syntax-hl")
+                            .unwrap_or("Bật tô màu cú pháp")
+                    } else {
+                        "Enable syntax highlighting"
+                    },
+                    &body_font,
+                ),
+                editbox_font_lbl: layout(
+                    catalog
+                        .get("prefs-iface-editbox-font-face")
+                        .unwrap_or("Edit Box font:"),
+                    &body_font,
+                ),
+                editbox_font_size_lbl: layout(font_sz_txt, &body_font),
+                skip_ws_trans,
+
+                cps_group: layout(cps_group_txt, &grp_font),
+                max_chars_lbl: layout(
+                    if catalog.locale() == Locale::Vi {
+                        catalog
+                            .get("prefs-iface-max-chars")
+                            .unwrap_or("Số ký tự tối đa mỗi dòng:")
+                    } else {
+                        "Max characters per line:"
+                    },
+                    &body_font,
+                ),
+                cps_pair_lbl: layout(cps_pair_txt, &body_font),
+                cps_slash: layout("/", &body_font),
+                ignore_ws: layout(ignore_ws_txt, &body_font),
+                ignore_punct: layout(ignore_punct_txt, &body_font),
+
+                grid_group: layout(
+                    catalog.get("prefs-iface-grid").unwrap_or("Subtitle Grid"),
+                    &grp_font,
+                ),
+                highlight_visible,
+                hide_karaoke_markers,
+                hidden_marker_lbl: layout(
+                    catalog
+                        .get("prefs-iface-hidden-marker")
+                        .unwrap_or("Hidden tag marker:"),
+                    &body_font,
+                ),
+                marker_labels,
+                marker_galleys: [
+                    layout(marker_labels[0], &button_font),
+                    layout(marker_labels[1], &button_font),
+                    layout(marker_labels[2], &button_font),
+                    layout(marker_labels[3], &button_font),
+                ],
+                grid_font_lbl: layout(
+                    catalog
+                        .get("prefs-iface-grid-font-face")
+                        .unwrap_or("Grid font:"),
+                    &body_font,
+                ),
+                grid_size_lbl: layout(size_short_txt, &body_font),
+                header_tint_lbl: layout(
+                    catalog
+                        .get("prefs-iface-header-tint")
+                        .unwrap_or("Grid header tint:"),
+                    &body_font,
+                ),
+                linenum_tint_lbl: layout(
+                    catalog
+                        .get("prefs-iface-linenum-tint")
+                        .unwrap_or("Line-number column tint:"),
+                    &body_font,
+                ),
+                reset_btn: layout(
+                    catalog.get("btn-reset-plain").unwrap_or("Reset"),
+                    &button_font,
+                ),
+                bundled_font_galley: layout(bundled_lbl, &button_font),
+                custom_edit_face: None,
+                custom_grid_face: None,
+            }
+        })
+    }
+
+    fn face_galley(&mut self, ui: &Ui, face: &str, is_grid: bool) -> Arc<Galley> {
+        if face.is_empty() || face.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+            return Arc::clone(&self.bundled_font_galley);
+        }
+        let slot = if is_grid {
+            &mut self.custom_grid_face
+        } else {
+            &mut self.custom_edit_face
+        };
+        if let Some((ref cached, ref g)) = *slot
+            && cached == face
+        {
+            return Arc::clone(g);
+        }
+        let btn_font = TextStyle::Button.resolve(ui.style());
+        let g = ui
+            .ctx()
+            .fonts_mut(|f| f.layout_no_wrap(face.to_owned(), btn_font, Color32::PLACEHOLDER));
+        *slot = Some((face.to_owned(), Arc::clone(&g)));
+        g
+    }
+}
+
+fn show_cached_closed_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &Arc<Galley>,
+    selected_galley: &Arc<Galley>,
+    max_box_w: f32,
+    has_accesskit: bool,
+    popup_content: impl FnOnce(&mut Ui),
+) {
+    let popup_id = ui.make_persistent_id(("pref_cached_combo_popup", id_salt));
+    let is_open = Popup::is_id_open(ui.ctx(), popup_id);
+    let pad = ui.spacing().button_padding;
+    let gap = ui.spacing().item_spacing.x;
+    let arrow_w = 14.0_f32;
+    let box_w = (selected_galley.size().x + pad.x * 2.0 + arrow_w)
+        .max(76.0)
+        .min(max_box_w);
+    let box_h = (selected_galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
+    let row_h = box_h.max(label.size().y);
+    let total_w = label.size().x + gap + box_w;
+
+    let (_, row_rect) = ui.allocate_space(Vec2::new(total_w, row_h));
+    let lbl_pos = egui::pos2(row_rect.min.x, row_rect.center().y - label.size().y * 0.5);
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            row_rect.min.x + label.size().x + gap,
+            row_rect.center().y - box_h * 0.5,
+        ),
+        Vec2::new(box_w, box_h),
+    );
+    let combo_id = ui.scope_id().with(("pref_combo_box", id_salt));
+    let resp = ui.interact(box_rect, combo_id, Sense::click());
+    if has_accesskit || resp.clicked() || resp.gained_focus() {
+        let lbl_id = ui.scope_id().with(("pref_combo_lbl", id_salt));
+        if has_accesskit {
+            let lr = ui.interact(
+                egui::Rect::from_min_size(lbl_pos, label.size()),
+                lbl_id,
+                Sense::hover(),
+            );
+            lr.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label.text())
+            });
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::ComboBox,
+                ui.is_enabled(),
+                selected_galley.text(),
+            )
+        });
+    }
+    if resp.clicked() {
+        Popup::toggle_id(ui.ctx(), popup_id);
+    }
+    if ui.is_rect_visible(row_rect) {
+        let painter = ui.painter();
+        painter.galley(lbl_pos, Arc::clone(label), ui.visuals().text_color());
+        let visuals = ui.style().interact(&resp);
+        painter.rect(
+            box_rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_clip = egui::Rect::from_min_max(
+            egui::pos2(box_rect.min.x + pad.x, box_rect.min.y),
+            egui::pos2(
+                (box_rect.max.x - arrow_w).max(box_rect.min.x + pad.x),
+                box_rect.max.y,
+            ),
+        );
+        let text_pos = egui::pos2(
+            text_clip.min.x,
+            box_rect.center().y - selected_galley.size().y * 0.5,
+        );
+        painter
+            .with_clip_rect(ui.painter().clip_rect().intersect(text_clip))
+            .galley(text_pos, Arc::clone(selected_galley), visuals.text_color());
+        let cx = box_rect.max.x - arrow_w * 0.5 - 2.0;
+        let cy = box_rect.center().y;
+        let st = egui::Stroke::new(1.2, visuals.text_color());
+        painter.line_segment(
+            [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
+            st,
+        );
+        painter.line_segment(
+            [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
+            st,
+        );
+    }
+    if is_open {
+        Popup::menu(&resp)
+            .id(popup_id)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(popup_content);
+    }
+}
+
+enum IfaceCell<'a> {
+    Empty,
+    Check {
+        label: &'a Arc<Galley>,
+        checked: &'a mut bool,
+    },
+    DragU32 {
+        slot: usize,
+        label: &'a Arc<Galley>,
+        num_galley: Arc<Galley>,
+        value: &'a mut u32,
+        min: f64,
+        max: f64,
+    },
+    Combo {
+        popup_id: egui::Id,
+        label: &'a Arc<Galley>,
+        sel_galley: &'a Arc<Galley>,
+        max_box_w: f32,
+    },
+    ComboDragU32 {
+        popup_id: egui::Id,
+        c_label: &'a Arc<Galley>,
+        c_sel_galley: &'a Arc<Galley>,
+        c_max_box_w: f32,
+        slot: usize,
+        d_label: &'a Arc<Galley>,
+        d_num_galley: Arc<Galley>,
+        d_value: &'a mut u32,
+        d_min: f64,
+        d_max: f64,
+    },
+    CpsPair {
+        label: &'a Arc<Galley>,
+        slash: &'a Arc<Galley>,
+        g_warn: Arc<Galley>,
+        g_err: Arc<Galley>,
+        warn: &'a mut u32,
+        err: &'a mut u32,
+    },
+    Tint {
+        popup_id: egui::Id,
+        label: &'a Arc<Galley>,
+        reset_lbl: &'a Arc<Galley>,
+        default_rgba: [u8; 4],
+        color_opt: &'a mut Option<[u8; 4]>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_iface_combo_clipped(
+    ui: &Ui,
+    wv: &egui::style::WidgetVisuals,
+    origin: egui::Pos2,
+    row_h: f32,
+    gap_x: f32,
+    pad_x: f32,
+    box_sz: Vec2,
+    label: &Arc<Galley>,
+    sel: &Arc<Galley>,
+) {
+    let painter = ui.painter();
+    let lbl_y = origin.y + (row_h - label.size().y) * 0.5;
+    painter.galley(
+        egui::pos2(origin.x, lbl_y),
+        Arc::clone(label),
+        ui.visuals().text_color(),
+    );
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            origin.x + label.size().x + gap_x,
+            origin.y + (row_h - box_sz.y) * 0.5,
+        ),
+        box_sz,
+    );
+    painter.rect(
+        box_rect,
+        wv.corner_radius,
+        wv.weak_bg_fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let arrow_w = 14.0_f32;
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(box_rect.min.x + pad_x, box_rect.min.y),
+        egui::pos2(
+            (box_rect.max.x - arrow_w).max(box_rect.min.x + pad_x),
+            box_rect.max.y,
+        ),
+    );
+    painter
+        .with_clip_rect(painter.clip_rect().intersect(text_clip))
+        .galley(
+            egui::pos2(text_clip.min.x, box_rect.center().y - sel.size().y * 0.5),
+            Arc::clone(sel),
+            wv.text_color(),
+        );
+    let cx = box_rect.max.x - arrow_w * 0.5 - 2.0;
+    let cy = box_rect.center().y;
+    let st = egui::Stroke::new(1.2, wv.text_color());
+    painter.line_segment(
+        [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
+        st,
+    );
+    painter.line_segment(
+        [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
+        st,
+    );
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn drag_update_u32(ui: &Ui, slot: usize, target: &mut u32, min: f64, max: f64, delta: f64) {
+    if delta == 0.0 {
+        return;
+    }
+    let id = ui.scope_id().with(("pref_drag_box", slot));
+    let precise = ui
+        .data_mut(|d| d.get_temp::<f64>(id))
+        .unwrap_or(f64::from(*target))
+        + delta;
+    ui.data_mut(|d| d.insert_temp::<f64>(id, precise));
+    *target = precise.round().clamp(min, max).max(0.0) as u32;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+fn show_fast_eye_group(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    cache: &InterfaceGalleyCache,
+) -> bool {
+    let spacing = ui.spacing();
+    let pad = spacing.button_padding;
+    let gap_x = spacing.item_spacing.x;
+    let icon_w = spacing.icon_width;
+    let icon_gap = spacing.icon_spacing;
+    let interact_y = spacing.interact_size.y;
+
+    let from_m = settings.appearance.eye_comfort_from_min;
+    let to_m = settings.appearance.eye_comfort_to_min;
+    let f_hh = u64::from((from_m / 60).min(23));
+    let f_mm = u64::from((from_m % 60).min(59));
+    let t_hh = u64::from((to_m / 60).min(23));
+    let t_mm = u64::from((to_m % 60).min(59));
+
+    let g_fh = state.chrome_cache.numeric_galley_fmt(ui, 6, f_hh, true);
+    let g_fm = state.chrome_cache.numeric_galley_fmt(ui, 7, f_mm, true);
+    let g_th = state.chrome_cache.numeric_galley_fmt(ui, 8, t_hh, true);
+    let g_tm = state.chrome_cache.numeric_galley_fmt(ui, 9, t_mm, true);
+
+    let box_fh = Vec2::new(
+        (g_fh.size().x + pad.x * 2.0).max(28.0),
+        (g_fh.size().y + pad.y * 2.0).max(interact_y),
+    );
+    let box_fm = Vec2::new(
+        (g_fm.size().x + pad.x * 2.0).max(28.0),
+        (g_fm.size().y + pad.y * 2.0).max(interact_y),
+    );
+    let box_th = Vec2::new(
+        (g_th.size().x + pad.x * 2.0).max(28.0),
+        (g_th.size().y + pad.y * 2.0).max(interact_y),
+    );
+    let box_tm = Vec2::new(
+        (g_tm.size().x + pad.x * 2.0).max(28.0),
+        (g_tm.size().y + pad.y * 2.0).max(interact_y),
+    );
+
+    let chk_w = icon_w + icon_gap + cache.eye_schedule.size().x;
+    let from_w =
+        cache.eye_from.size().x + gap_x + box_fh.x + 2.0 + cache.colon.size().x + 2.0 + box_fm.x;
+    let to_w =
+        cache.eye_to.size().x + gap_x + box_th.x + 2.0 + cache.colon.size().x + 2.0 + box_tm.x;
+    let min_inner_w = cache
+        .theme_group
+        .size()
+        .x
+        .max(chk_w + 14.0 + from_w + 10.0 + to_w);
+    let avail = ui.available_rect_before_wrap();
+    let outer_w = if ui.is_sizing_pass() || !avail.right().is_finite() {
+        min_inner_w + 16.0
+    } else {
+        avail.width().max(min_inner_w + 16.0)
+    };
+    let title_h = cache.theme_group.size().y.clamp(12.0, 32.0);
+    let top_pad = (title_h + 4.0).ceil();
+    let row_h = interact_y.max(cache.eye_schedule.size().y).max(box_fh.y);
+    let outer_size = Vec2::new(outer_w, top_pad + row_h + 8.0);
+    let (outer_rect, resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
+
+    let y0 = outer_rect.min.y + top_pad;
+    let mut x = outer_rect.min.x + 8.0;
+    let chk_rect = egui::Rect::from_min_size(egui::pos2(x, y0), Vec2::new(chk_w, row_h));
+    x += chk_w + 14.0;
+    let from_lbl_pos = egui::pos2(x, y0 + (row_h - cache.eye_from.size().y) * 0.5);
+    x += cache.eye_from.size().x + gap_x;
+    let fh_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_fh.y) * 0.5), box_fh);
+    x += box_fh.x + 2.0;
+    let colon1_pos = egui::pos2(x, y0 + (row_h - cache.colon.size().y) * 0.5);
+    x += cache.colon.size().x + 2.0;
+    let fm_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_fm.y) * 0.5), box_fm);
+    x += box_fm.x + 10.0;
+    let to_lbl_pos = egui::pos2(x, y0 + (row_h - cache.eye_to.size().y) * 0.5);
+    x += cache.eye_to.size().x + gap_x;
+    let th_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_th.y) * 0.5), box_th);
+    x += box_th.x + 2.0;
+    let colon2_pos = egui::pos2(x, y0 + (row_h - cache.colon.size().y) * 0.5);
+    x += cache.colon.size().x + 2.0;
+    let tm_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_tm.y) * 0.5), box_tm);
+
+    let sched_on = settings.appearance.eye_comfort_schedule_enabled;
+    let hover_pos = resp.hover_pos();
+    let clicked = resp.clicked();
+    let dragging = resp.dragged() || resp.is_pointer_button_down_on();
+    let act_pos = hover_pos.or_else(|| resp.interact_pointer_pos());
+    let mut theme_changed = false;
+
+    let hov_chk = hover_pos.is_some_and(|p| chk_rect.contains(p));
+    let hov_fh = sched_on && hover_pos.is_some_and(|p| fh_rect.contains(p));
+    let hov_fm = sched_on && hover_pos.is_some_and(|p| fm_rect.contains(p));
+    let hov_th = sched_on && hover_pos.is_some_and(|p| th_rect.contains(p));
+    let hov_tm = sched_on && hover_pos.is_some_and(|p| tm_rect.contains(p));
+
+    if hov_fh {
+        state.active_drag_slot = Some(6);
+    } else if hov_fm {
+        state.active_drag_slot = Some(7);
+    } else if hov_th {
+        state.active_drag_slot = Some(8);
+    } else if hov_tm {
+        state.active_drag_slot = Some(9);
+    }
+
+    if clicked && act_pos.is_some_and(|p| chk_rect.contains(p)) {
+        settings.appearance.eye_comfort_schedule_enabled = !sched_on;
+        theme_changed = true;
+    } else if sched_on && (clicked || dragging) {
+        let delta = if dragging {
+            f64::from(resp.drag_delta().x - resp.drag_delta().y)
+        } else {
+            0.0
+        };
+        let mut drag_hm =
+            |target_mins: &mut u16, rect: egui::Rect, slot: usize, is_hour: bool| -> bool {
+                if !act_pos.is_some_and(|p| rect.contains(p)) {
+                    return false;
+                }
+                state.active_drag_slot = Some(slot);
+                if clicked {
+                    state.pending_drag_focus_slot = Some(slot);
+                }
+                if delta != 0.0 {
+                    let mut h = (*target_mins / 60).min(23);
+                    let mut m = (*target_mins % 60).min(59);
+                    let max_v = if is_hour { 23.0 } else { 59.0 };
+                    let id = ui.scope_id().with(("pref_time_box", slot));
+                    let base = if is_hour { f64::from(h) } else { f64::from(m) };
+                    let p = ui.data_mut(|d| d.get_temp::<f64>(id)).unwrap_or(base) + delta;
+                    ui.data_mut(|d| d.insert_temp::<f64>(id, p));
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let clamped = p.round().clamp(0.0, max_v) as u16;
+                    if is_hour {
+                        h = clamped;
+                    } else {
+                        m = clamped;
+                    }
+                    *target_mins = (h * 60 + m).min(1_439);
+                    return true;
+                }
+                false
+            };
+        if drag_hm(
+            &mut settings.appearance.eye_comfort_from_min,
+            fh_rect,
+            6,
+            true,
+        ) || drag_hm(
+            &mut settings.appearance.eye_comfort_from_min,
+            fm_rect,
+            7,
+            false,
+        ) || drag_hm(
+            &mut settings.appearance.eye_comfort_to_min,
+            th_rect,
+            8,
+            true,
+        ) || drag_hm(
+            &mut settings.appearance.eye_comfort_to_min,
+            tm_rect,
+            9,
+            false,
+        ) {
+            theme_changed = true;
+        }
+        ui.ctx().request_repaint();
+    }
+
+    if ui.is_rect_visible(outer_rect) {
+        let visuals = ui.visuals();
+        let painter = ui.painter();
+        let w_inactive = &visuals.widgets.inactive;
+        let w_hovered = &visuals.widgets.hovered;
+        let w_disabled = &visuals.widgets.noninteractive;
+        let text_enabled = visuals.text_color();
+        let text_disabled = w_disabled.fg_stroke.color;
+
+        paint_gen_check(
+            painter,
+            if hov_chk { w_hovered } else { w_inactive },
+            chk_rect.min,
+            row_h,
+            icon_w,
+            icon_gap,
+            settings.appearance.eye_comfort_schedule_enabled,
+            Some(&cache.eye_schedule),
+        );
+        let sub_col = if sched_on {
+            text_enabled
+        } else {
+            text_disabled
+        };
+        painter.galley(from_lbl_pos, Arc::clone(&cache.eye_from), sub_col);
+        painter.galley(colon1_pos, Arc::clone(&cache.colon), sub_col);
+        painter.galley(to_lbl_pos, Arc::clone(&cache.eye_to), sub_col);
+        painter.galley(colon2_pos, Arc::clone(&cache.colon), sub_col);
+
+        for (r, g, hov) in [
+            (fh_rect, &g_fh, hov_fh),
+            (fm_rect, &g_fm, hov_fm),
+            (th_rect, &g_th, hov_th),
+            (tm_rect, &g_tm, hov_tm),
+        ] {
+            let wv = if !sched_on {
+                w_disabled
+            } else if hov {
+                w_hovered
+            } else {
+                w_inactive
+            };
+            painter.rect(
+                r,
+                wv.corner_radius,
+                wv.weak_bg_fill,
+                wv.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(
+                    r.center().x - g.size().x * 0.5,
+                    r.center().y - g.size().y * 0.5,
+                ),
+                Arc::clone(g),
+                wv.text_color(),
+            );
+        }
+        ui_theme::paint_titled_group_frame(ui, outer_rect, &cache.theme_group, text_enabled, false);
+    }
+
+    theme_changed
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_fast_iface_two_col<const ROWS: usize>(
+    ui: &mut Ui,
+    title_galley: &Arc<Galley>,
+    active_drag_slot: &mut Option<usize>,
+    pending_focus_slot: &mut Option<usize>,
+    mut grid: [[IfaceCell<'_>; 2]; ROWS],
+) {
+    let spacing = ui.spacing();
+    let pad = spacing.button_padding;
+    let gap_x = spacing.item_spacing.x;
+    let gap_y = spacing.item_spacing.y;
+    let col_gap = 12.0_f32;
+    let interact_sz = spacing.interact_size;
+    let icon_w = spacing.icon_width;
+    let icon_gap = spacing.icon_spacing;
+    let swatch_w = 28.0_f32;
+    let swatch_h = interact_sz.y.max(18.0);
+    let arrow_w = 14.0_f32;
+
+    let mut row_hs = [0.0_f32; ROWS];
+    let mut cell_ws = [[0.0_f32; 2]; ROWS];
+    let mut col0_nat = 0.0_f32;
+    let mut col1_nat = 0.0_f32;
+
+    for (r, row) in grid.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let (w, h) = match cell {
+                IfaceCell::Empty => (0.0, 0.0),
+                IfaceCell::Check { label, .. } => (
+                    icon_w + icon_gap + label.size().x,
+                    label.size().y.max(icon_w).max(interact_sz.y),
+                ),
+                IfaceCell::DragU32 {
+                    label, num_galley, ..
+                } => {
+                    let bw = (num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let bh = (num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    (label.size().x + gap_x + bw, bh.max(label.size().y))
+                }
+                IfaceCell::Combo {
+                    label,
+                    sel_galley,
+                    max_box_w,
+                    ..
+                } => {
+                    let bw = (sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                        .max(76.0)
+                        .min(*max_box_w);
+                    let bh = (sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    (label.size().x + gap_x + bw, bh.max(label.size().y))
+                }
+                IfaceCell::ComboDragU32 {
+                    c_label,
+                    c_sel_galley,
+                    c_max_box_w,
+                    d_label,
+                    d_num_galley,
+                    ..
+                } => {
+                    let cw = (c_sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                        .max(76.0)
+                        .min(*c_max_box_w);
+                    let ch = (c_sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let dh = (d_num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    (
+                        c_label.size().x + gap_x + cw + gap_x + d_label.size().x + gap_x + dw,
+                        ch.max(dh).max(c_label.size().y).max(d_label.size().y),
+                    )
+                }
+                IfaceCell::CpsPair {
+                    label,
+                    slash,
+                    g_warn,
+                    g_err,
+                    ..
+                } => {
+                    let w1 = (g_warn.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let w2 = (g_err.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let bh = (g_warn.size().y.max(g_err.size().y) + pad.y * 2.0).max(interact_sz.y);
+                    (
+                        label.size().x + gap_x + w1 + gap_x + slash.size().x + gap_x + w2,
+                        bh.max(label.size().y),
+                    )
+                }
+                IfaceCell::Tint {
+                    label, reset_lbl, ..
+                } => {
+                    let rw = reset_lbl.size().x + pad.x * 2.0;
+                    (
+                        icon_w + icon_gap + label.size().x + gap_x + swatch_w + gap_x + rw,
+                        swatch_h.max(label.size().y),
+                    )
+                }
+            };
+            cell_ws[r][c] = w;
+            row_hs[r] = row_hs[r].max(h);
+            if c == 0 {
+                col0_nat = col0_nat.max(w);
+            } else {
+                col1_nat = col1_nat.max(w);
+            }
+        }
+    }
+
+    let title_h = title_galley.size().y.clamp(12.0, 32.0);
+    let top_pad = (title_h + 4.0).ceil();
+    let mut row_ys_rel = [0.0_f32; ROWS];
+    let mut inner_h = 0.0_f32;
+    for r in 0..ROWS {
+        if r > 0 {
+            inner_h += gap_y;
+        }
+        row_ys_rel[r] = inner_h;
+        inner_h += row_hs[r];
+    }
+
+    let avail = ui.available_rect_before_wrap();
+    let min_inner_w = title_galley.size().x.max(col0_nat + col_gap + col1_nat);
+    let outer_w = if ui.is_sizing_pass() || !avail.right().is_finite() {
+        min_inner_w + 16.0
+    } else {
+        avail.width().max(min_inner_w + 16.0)
+    };
+    let inner_w = outer_w - 16.0;
+    let col_w = ((inner_w - col_gap) * 0.5).max(col0_nat);
+    let col0_off = 8.0_f32;
+    let col1_off = 8.0 + col_w + col_gap;
+    let outer_size = Vec2::new(outer_w, top_pad + inner_h + 8.0);
+    let (outer_rect, resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
+
+    let hover_pos = resp.hover_pos();
+    let clicked = resp.clicked();
+    let dragging = resp.dragged() || resp.is_pointer_button_down_on();
+    let drag_delta = if dragging {
+        f64::from(resp.drag_delta().x - resp.drag_delta().y)
+    } else {
+        0.0
+    };
+    let act_pos = hover_pos.or_else(|| resp.interact_pointer_pos());
+    let mut hovered_part: Option<(usize, usize, u8)> = None;
+
+    let origin_at = |r: usize, c: usize| {
+        egui::pos2(
+            outer_rect.min.x + if c == 0 { col0_off } else { col1_off },
+            outer_rect.min.y + top_pad + row_ys_rel[r],
+        )
+    };
+
+    for (r, row) in grid.iter_mut().enumerate() {
+        let rh = row_hs[r];
+        for (c, cell) in row.iter_mut().enumerate() {
+            let origin = origin_at(r, c);
+            match cell {
+                IfaceCell::Empty => {}
+                IfaceCell::Check { checked, .. } => {
+                    let rect = egui::Rect::from_min_size(origin, Vec2::new(cell_ws[r][c], rh));
+                    if hover_pos.is_some_and(|p| rect.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                    }
+                    if clicked && act_pos.is_some_and(|p| rect.contains(p)) {
+                        **checked = !**checked;
+                    }
+                }
+                IfaceCell::DragU32 {
+                    slot,
+                    label,
+                    num_galley,
+                    value,
+                    min,
+                    max,
+                } => {
+                    let bw = (num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let bh = (num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    let box_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            origin.x + label.size().x + gap_x,
+                            origin.y + (rh - bh) * 0.5,
+                        ),
+                        Vec2::new(bw, bh),
+                    );
+                    if hover_pos.is_some_and(|p| box_rect.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                        *active_drag_slot = Some(*slot);
+                    }
+                    if (clicked || dragging) && act_pos.is_some_and(|p| box_rect.contains(p)) {
+                        *active_drag_slot = Some(*slot);
+                        if clicked {
+                            *pending_focus_slot = Some(*slot);
+                        }
+                        drag_update_u32(ui, *slot, value, *min, *max, drag_delta);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                IfaceCell::Combo {
+                    popup_id,
+                    label,
+                    sel_galley,
+                    max_box_w,
+                } => {
+                    let bw = (sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                        .max(76.0)
+                        .min(*max_box_w);
+                    let bh = (sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    let box_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            origin.x + label.size().x + gap_x,
+                            origin.y + (rh - bh) * 0.5,
+                        ),
+                        Vec2::new(bw, bh),
+                    );
+                    if hover_pos.is_some_and(|p| box_rect.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                    }
+                    if clicked && act_pos.is_some_and(|p| box_rect.contains(p)) {
+                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                IfaceCell::ComboDragU32 {
+                    popup_id,
+                    c_label,
+                    c_sel_galley,
+                    c_max_box_w,
+                    slot,
+                    d_label,
+                    d_num_galley,
+                    d_value,
+                    d_min,
+                    d_max,
+                } => {
+                    let cw = (c_sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                        .max(76.0)
+                        .min(*c_max_box_w);
+                    let ch = (c_sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    let c_box = egui::Rect::from_min_size(
+                        egui::pos2(
+                            origin.x + c_label.size().x + gap_x,
+                            origin.y + (rh - ch) * 0.5,
+                        ),
+                        Vec2::new(cw, ch),
+                    );
+                    let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let dh = (d_num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                    let dx = c_box.max.x + gap_x + d_label.size().x + gap_x;
+                    let d_box = egui::Rect::from_min_size(
+                        egui::pos2(dx, origin.y + (rh - dh) * 0.5),
+                        Vec2::new(dw, dh),
+                    );
+                    if hover_pos.is_some_and(|p| c_box.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                    } else if hover_pos.is_some_and(|p| d_box.contains(p)) {
+                        hovered_part = Some((r, c, 1));
+                        *active_drag_slot = Some(*slot);
+                    }
+                    if clicked && act_pos.is_some_and(|p| c_box.contains(p)) {
+                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        ui.ctx().request_repaint();
+                    } else if (clicked || dragging) && act_pos.is_some_and(|p| d_box.contains(p)) {
+                        *active_drag_slot = Some(*slot);
+                        if clicked {
+                            *pending_focus_slot = Some(*slot);
+                        }
+                        drag_update_u32(ui, *slot, d_value, *d_min, *d_max, drag_delta);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                IfaceCell::CpsPair {
+                    label,
+                    slash,
+                    g_warn,
+                    g_err,
+                    warn,
+                    err,
+                } => {
+                    let w1 = (g_warn.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let w2 = (g_err.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let bh = (g_warn.size().y.max(g_err.size().y) + pad.y * 2.0).max(interact_sz.y);
+                    let x1 = origin.x + label.size().x + gap_x;
+                    let b1 = egui::Rect::from_min_size(
+                        egui::pos2(x1, origin.y + (rh - bh) * 0.5),
+                        Vec2::new(w1, bh),
+                    );
+                    let x2 = x1 + w1 + gap_x + slash.size().x + gap_x;
+                    let b2 = egui::Rect::from_min_size(
+                        egui::pos2(x2, origin.y + (rh - bh) * 0.5),
+                        Vec2::new(w2, bh),
+                    );
+                    if hover_pos.is_some_and(|p| b1.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                        *active_drag_slot = Some(13);
+                    } else if hover_pos.is_some_and(|p| b2.contains(p)) {
+                        hovered_part = Some((r, c, 1));
+                        *active_drag_slot = Some(14);
+                    }
+                    if (clicked || dragging) && act_pos.is_some_and(|p| b1.contains(p)) {
+                        *active_drag_slot = Some(13);
+                        if clicked {
+                            *pending_focus_slot = Some(13);
+                        }
+                        drag_update_u32(ui, 13, warn, 1.0, 100.0, drag_delta);
+                        ui.ctx().request_repaint();
+                    } else if (clicked || dragging) && act_pos.is_some_and(|p| b2.contains(p)) {
+                        *active_drag_slot = Some(14);
+                        if clicked {
+                            *pending_focus_slot = Some(14);
+                        }
+                        let wmin = f64::from(**warn);
+                        drag_update_u32(ui, 14, err, wmin, 200.0, drag_delta);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                IfaceCell::Tint {
+                    popup_id,
+                    label,
+                    reset_lbl,
+                    default_rgba,
+                    color_opt,
+                } => {
+                    let chk_w = icon_w + icon_gap + label.size().x;
+                    let reset_w = reset_lbl.size().x + pad.x * 2.0;
+                    let chk_rect = egui::Rect::from_min_size(origin, Vec2::new(chk_w, rh));
+                    let sw_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + chk_w + gap_x, origin.y + (rh - swatch_h) * 0.5),
+                        Vec2::new(swatch_w, swatch_h),
+                    );
+                    let rs_rect = egui::Rect::from_min_size(
+                        egui::pos2(sw_rect.max.x + gap_x, origin.y + (rh - swatch_h) * 0.5),
+                        Vec2::new(reset_w, swatch_h),
+                    );
+                    let active = color_opt.is_some();
+                    if hover_pos.is_some_and(|p| chk_rect.contains(p)) {
+                        hovered_part = Some((r, c, 0));
+                    } else if hover_pos.is_some_and(|p| sw_rect.contains(p)) {
+                        hovered_part = Some((r, c, 1));
+                    } else if active && hover_pos.is_some_and(|p| rs_rect.contains(p)) {
+                        hovered_part = Some((r, c, 2));
+                    }
+                    if clicked && act_pos.is_some_and(|p| chk_rect.contains(p)) {
+                        **color_opt = if active { None } else { Some(*default_rgba) };
+                    } else if clicked && act_pos.is_some_and(|p| sw_rect.contains(p)) {
+                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        ui.ctx().request_repaint();
+                    } else if active && clicked && act_pos.is_some_and(|p| rs_rect.contains(p)) {
+                        **color_opt = None;
+                    }
+                }
+            }
+        }
+    }
+
+    if ui.is_rect_visible(outer_rect) {
+        let visuals = ui.visuals();
+        let painter = ui.painter();
+        let text_enabled = visuals.text_color();
+        let w_inactive = &visuals.widgets.inactive;
+        let w_hovered = &visuals.widgets.hovered;
+        let w_disabled = &visuals.widgets.noninteractive;
+
+        for (r, row) in grid.iter().enumerate() {
+            let rh = row_hs[r];
+            for (c, cell) in row.iter().enumerate() {
+                let origin = origin_at(r, c);
+                let hov_part =
+                    hovered_part.and_then(|(hr, hc, pt)| (hr == r && hc == c).then_some(pt));
+                match cell {
+                    IfaceCell::Empty => {}
+                    IfaceCell::Check { label, checked } => {
+                        paint_gen_check(
+                            painter,
+                            if hov_part == Some(0) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            origin,
+                            rh,
+                            icon_w,
+                            icon_gap,
+                            **checked,
+                            Some(*label),
+                        );
+                    }
+                    IfaceCell::DragU32 {
+                        label, num_galley, ..
+                    } => {
+                        let bw = (num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                        let bh = (num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                        paint_gen_drag(
+                            painter,
+                            if hov_part == Some(0) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            text_enabled,
+                            origin,
+                            rh,
+                            interact_sz.y,
+                            gap_x,
+                            Vec2::new(bw, bh),
+                            Some(*label),
+                            num_galley,
+                        );
+                    }
+                    IfaceCell::Combo {
+                        label,
+                        sel_galley,
+                        max_box_w,
+                        ..
+                    } => {
+                        let bw = (sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                            .max(76.0)
+                            .min(*max_box_w);
+                        let bh = (sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                        paint_iface_combo_clipped(
+                            ui,
+                            if hov_part == Some(0) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            origin,
+                            rh,
+                            gap_x,
+                            pad.x,
+                            Vec2::new(bw, bh),
+                            label,
+                            sel_galley,
+                        );
+                    }
+                    IfaceCell::ComboDragU32 {
+                        c_label,
+                        c_sel_galley,
+                        c_max_box_w,
+                        d_label,
+                        d_num_galley,
+                        ..
+                    } => {
+                        let cw = (c_sel_galley.size().x + pad.x * 2.0 + arrow_w)
+                            .max(76.0)
+                            .min(*c_max_box_w);
+                        let ch = (c_sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                        paint_iface_combo_clipped(
+                            ui,
+                            if hov_part == Some(0) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            origin,
+                            rh,
+                            gap_x,
+                            pad.x,
+                            Vec2::new(cw, ch),
+                            c_label,
+                            c_sel_galley,
+                        );
+                        let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                        let dh = (d_num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
+                        let dx = origin.x + c_label.size().x + gap_x + cw + gap_x;
+                        paint_gen_drag(
+                            painter,
+                            if hov_part == Some(1) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            text_enabled,
+                            egui::pos2(dx, origin.y),
+                            rh,
+                            interact_sz.y,
+                            gap_x,
+                            Vec2::new(dw, dh),
+                            Some(*d_label),
+                            d_num_galley,
+                        );
+                    }
+                    IfaceCell::CpsPair {
+                        label,
+                        slash,
+                        g_warn,
+                        g_err,
+                        ..
+                    } => {
+                        let w1 = (g_warn.size().x + pad.x * 2.0).max(interact_sz.x);
+                        let w2 = (g_err.size().x + pad.x * 2.0).max(interact_sz.x);
+                        let bh =
+                            (g_warn.size().y.max(g_err.size().y) + pad.y * 2.0).max(interact_sz.y);
+                        painter.galley(
+                            egui::pos2(origin.x, origin.y + (rh - label.size().y) * 0.5),
+                            Arc::clone(label),
+                            text_enabled,
+                        );
+                        let x1 = origin.x + label.size().x + gap_x;
+                        let b1 = egui::Rect::from_min_size(
+                            egui::pos2(x1, origin.y + (rh - bh) * 0.5),
+                            Vec2::new(w1, bh),
+                        );
+                        let wv1 = if hov_part == Some(0) {
+                            w_hovered
+                        } else {
+                            w_inactive
+                        };
+                        painter.rect(
+                            b1,
+                            wv1.corner_radius,
+                            wv1.weak_bg_fill,
+                            wv1.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                b1.center().x - g_warn.size().x * 0.5,
+                                b1.center().y - g_warn.size().y * 0.5,
+                            ),
+                            Arc::clone(g_warn),
+                            wv1.text_color(),
+                        );
+                        let sx = x1 + w1 + gap_x;
+                        painter.galley(
+                            egui::pos2(sx, origin.y + (rh - slash.size().y) * 0.5),
+                            Arc::clone(slash),
+                            text_enabled,
+                        );
+                        let x2 = sx + slash.size().x + gap_x;
+                        let b2 = egui::Rect::from_min_size(
+                            egui::pos2(x2, origin.y + (rh - bh) * 0.5),
+                            Vec2::new(w2, bh),
+                        );
+                        let wv2 = if hov_part == Some(1) {
+                            w_hovered
+                        } else {
+                            w_inactive
+                        };
+                        painter.rect(
+                            b2,
+                            wv2.corner_radius,
+                            wv2.weak_bg_fill,
+                            wv2.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                b2.center().x - g_err.size().x * 0.5,
+                                b2.center().y - g_err.size().y * 0.5,
+                            ),
+                            Arc::clone(g_err),
+                            wv2.text_color(),
+                        );
+                    }
+                    IfaceCell::Tint {
+                        label,
+                        reset_lbl,
+                        default_rgba,
+                        color_opt,
+                        ..
+                    } => {
+                        let active = color_opt.is_some();
+                        paint_gen_check(
+                            painter,
+                            if hov_part == Some(0) {
+                                w_hovered
+                            } else {
+                                w_inactive
+                            },
+                            origin,
+                            rh,
+                            icon_w,
+                            icon_gap,
+                            active,
+                            Some(*label),
+                        );
+                        let chk_w = icon_w + icon_gap + label.size().x;
+                        let reset_w = reset_lbl.size().x + pad.x * 2.0;
+                        let sw_rect = egui::Rect::from_min_size(
+                            egui::pos2(origin.x + chk_w + gap_x, origin.y + (rh - swatch_h) * 0.5),
+                            Vec2::new(swatch_w, swatch_h),
+                        );
+                        let eff = color_opt.unwrap_or(*default_rgba);
+                        let sv = if hov_part == Some(1) {
+                            w_hovered
+                        } else {
+                            w_inactive
+                        };
+                        painter.rect(
+                            sw_rect,
+                            sv.corner_radius,
+                            Color32::from_rgba_unmultiplied(eff[0], eff[1], eff[2], eff[3]),
+                            sv.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let rs_rect = egui::Rect::from_min_size(
+                            egui::pos2(sw_rect.max.x + gap_x, origin.y + (rh - swatch_h) * 0.5),
+                            Vec2::new(reset_w, swatch_h),
+                        );
+                        let rv = if !active {
+                            w_disabled
+                        } else if hov_part == Some(2) {
+                            w_hovered
+                        } else {
+                            w_inactive
+                        };
+                        painter.rect(
+                            rs_rect,
+                            rv.corner_radius,
+                            rv.weak_bg_fill,
+                            rv.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                rs_rect.center().x - reset_lbl.size().x * 0.5,
+                                rs_rect.center().y - reset_lbl.size().y * 0.5,
+                            ),
+                            Arc::clone(reset_lbl),
+                            if active {
+                                rv.text_color()
+                            } else {
+                                visuals.weak_text_color()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        ui_theme::paint_titled_group_frame(ui, outer_rect, title_galley, text_enabled, false);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_interface_page_fast(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    theme_ctl: &mut ui_theme::ThemeController,
+    cache: &mut InterfaceGalleyCache,
+) {
+    ui.spacing_mut().item_spacing.y = 3.0;
+    if show_fast_eye_group(ui, state, settings, cache) {
+        apply_live_theme(state, ui, settings, theme_ctl);
+    }
+    ui.add_space(3.0);
+
+    let g_edit_pt = state.chrome_cache.numeric_galley(
+        ui,
+        11,
+        u64::from(settings.appearance.edit_box_font_size),
+    );
+    let g_max_chars =
+        state
+            .chrome_cache
+            .numeric_galley(ui, 12, u64::from(settings.interface.max_chars_per_line));
+    let g_cps_warn =
+        state
+            .chrome_cache
+            .numeric_galley(ui, 13, u64::from(settings.interface.cps_warn_threshold));
+    if settings.interface.cps_error_threshold < settings.interface.cps_warn_threshold {
+        settings.interface.cps_error_threshold = settings.interface.cps_warn_threshold;
+    }
+    let g_cps_err = state.chrome_cache.numeric_galley(
+        ui,
+        14,
+        u64::from(settings.interface.cps_error_threshold),
+    );
+    let g_grid_pt =
+        state
+            .chrome_cache
+            .numeric_galley(ui, 10, u64::from(settings.appearance.grid_font_size));
+
+    let eb_face_galley = cache.face_galley(ui, &settings.appearance.edit_box_font_face, false);
+    let grid_face_galley = cache.face_galley(ui, &settings.appearance.grid_font_face, true);
+    let marker_idx = match settings.interface.hidden_tag_marker {
+        HiddenTagMarker::AegisubCircle => 0,
+        HiddenTagMarker::SmallDot => 1,
+        HiddenTagMarker::AegisubSun => 2,
+        HiddenTagMarker::None => 3,
+    };
+    let eb_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face"));
+    let mk_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "hidden_tag_marker"));
+    let gr_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "grid_font_face"));
+    let hdr_popup_id = ui.make_persistent_id(("prefs_tint_popup", "grid_hdr"));
+    let ln_popup_id = ui.make_persistent_id(("prefs_tint_popup", "grid_linenum"));
+
+    let avail_w = ui.available_width().max(280.0);
+    let approx_col_w = ((avail_w - 16.0 - 12.0) * 0.5).max(120.0);
+    let eb_max_w = (approx_col_w - cache.editbox_font_lbl.size().x - 8.0).max(90.0);
+    let gr_max_w =
+        (approx_col_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 56.0)
+            .max(85.0);
+
+    let g2 = [
+        [
+            IfaceCell::Check {
+                label: &cache.call_tips,
+                checked: &mut settings.interface.enable_call_tips,
+            },
+            IfaceCell::Check {
+                label: &cache.overwrite_time,
+                checked: &mut settings.interface.overwrite_time_boxes,
+            },
+        ],
+        [
+            IfaceCell::Check {
+                label: &cache.shift_enter_soft,
+                checked: &mut settings.interface.shift_enter_adds_soft_break,
+            },
+            IfaceCell::Check {
+                label: &cache.syntax_hl,
+                checked: &mut settings.interface.enable_syntax_highlighting,
+            },
+        ],
+        [
+            IfaceCell::Combo {
+                popup_id: eb_popup_id,
+                label: &cache.editbox_font_lbl,
+                sel_galley: &eb_face_galley,
+                max_box_w: eb_max_w,
+            },
+            IfaceCell::DragU32 {
+                slot: 11,
+                label: &cache.editbox_font_size_lbl,
+                num_galley: g_edit_pt,
+                value: &mut settings.appearance.edit_box_font_size,
+                min: 6.0,
+                max: 72.0,
+            },
+        ],
+        [
+            IfaceCell::Check {
+                label: &cache.skip_ws_trans,
+                checked: &mut settings.interface.skip_whitespace_translation,
+            },
+            IfaceCell::Empty,
+        ],
+    ];
+    show_fast_iface_two_col(
+        ui,
+        &cache.editbox_group,
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        g2,
+    );
+    ui.add_space(3.0);
+
+    let g3 = [
+        [
+            IfaceCell::DragU32 {
+                slot: 12,
+                label: &cache.max_chars_lbl,
+                num_galley: g_max_chars,
+                value: &mut settings.interface.max_chars_per_line,
+                min: 1.0,
+                max: 500.0,
+            },
+            IfaceCell::CpsPair {
+                label: &cache.cps_pair_lbl,
+                slash: &cache.cps_slash,
+                g_warn: g_cps_warn,
+                g_err: g_cps_err,
+                warn: &mut settings.interface.cps_warn_threshold,
+                err: &mut settings.interface.cps_error_threshold,
+            },
+        ],
+        [
+            IfaceCell::Check {
+                label: &cache.ignore_ws,
+                checked: &mut settings.interface.ignore_whitespace,
+            },
+            IfaceCell::Check {
+                label: &cache.ignore_punct,
+                checked: &mut settings.interface.ignore_punctuation,
+            },
+        ],
+    ];
+    show_fast_iface_two_col(
+        ui,
+        &cache.cps_group,
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        g3,
+    );
+    ui.add_space(3.0);
+
+    let g4 = [
+        [
+            IfaceCell::Check {
+                label: &cache.highlight_visible,
+                checked: &mut settings.interface.highlight_visible_subtitles,
+            },
+            IfaceCell::Check {
+                label: &cache.hide_karaoke_markers,
+                checked: &mut settings.interface.hide_karaoke_only_markers,
+            },
+        ],
+        [
+            IfaceCell::Combo {
+                popup_id: mk_popup_id,
+                label: &cache.hidden_marker_lbl,
+                sel_galley: &cache.marker_galleys[marker_idx],
+                max_box_w: 135.0,
+            },
+            IfaceCell::ComboDragU32 {
+                popup_id: gr_popup_id,
+                c_label: &cache.grid_font_lbl,
+                c_sel_galley: &grid_face_galley,
+                c_max_box_w: gr_max_w,
+                slot: 10,
+                d_label: &cache.grid_size_lbl,
+                d_num_galley: g_grid_pt,
+                d_value: &mut settings.appearance.grid_font_size,
+                d_min: 6.0,
+                d_max: 72.0,
+            },
+        ],
+        [
+            IfaceCell::Tint {
+                popup_id: hdr_popup_id,
+                label: &cache.header_tint_lbl,
+                reset_lbl: &cache.reset_btn,
+                default_rgba: [165, 207, 231, 255],
+                color_opt: &mut settings.interface.grid_header_color,
+            },
+            IfaceCell::Tint {
+                popup_id: ln_popup_id,
+                label: &cache.linenum_tint_lbl,
+                reset_lbl: &cache.reset_btn,
+                default_rgba: [196, 236, 201, 255],
+                color_opt: &mut settings.interface.grid_line_num_color,
+            },
+        ],
+    ];
+    show_fast_iface_two_col(
+        ui,
+        &cache.grid_group,
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        g4,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn show_interface_page(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    theme_ctl: &mut ui_theme::ThemeController,
+    catalog: &Catalog,
+) {
+    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    let mut cache = state
+        .chrome_cache
+        .interface
+        .take()
+        .unwrap_or_else(|| InterfaceGalleyCache::build(ui, catalog));
+
+    let any_popup_open = Popup::is_id_open(
+        ui.ctx(),
+        ui.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face")),
+    ) || Popup::is_id_open(
+        ui.ctx(),
+        ui.make_persistent_id(("pref_cached_combo_popup", "hidden_tag_marker")),
+    ) || Popup::is_id_open(
+        ui.ctx(),
+        ui.make_persistent_id(("pref_cached_combo_popup", "grid_font_face")),
+    ) || Popup::is_id_open(
+        ui.ctx(),
+        ui.make_persistent_id(("prefs_tint_popup", "grid_hdr")),
+    ) || Popup::is_id_open(
+        ui.ctx(),
+        ui.make_persistent_id(("prefs_tint_popup", "grid_linenum")),
+    );
+
+    if !has_accesskit && state.active_drag_slot.is_none() && !any_popup_open {
+        show_interface_page_fast(ui, state, settings, theme_ctl, &mut cache);
+        state.chrome_cache.interface = Some(cache);
+        return;
+    }
+
+    let focused_id = ui.memory(egui::Memory::focused);
+
+    ui.spacing_mut().item_spacing.y = 3.0;
+    let mut theme_changed = false;
+
+    // Group 1 — Eye Comfort Schedule (From/To ALWAYS inline on the SAME row, dimmed when OFF!)
+    let theme_title = Arc::clone(&cache.theme_group);
+    ui_theme::fast_titled_group_box_a11y(ui, &theme_title, has_accesskit, |ui| {
+        ui.horizontal(|ui| {
+            let prev_sched = settings.appearance.eye_comfort_schedule_enabled;
+            fast_checkbox(
+                ui,
+                &mut settings.appearance.eye_comfort_schedule_enabled,
+                &cache.eye_schedule,
+            );
+            if settings.appearance.eye_comfort_schedule_enabled != prev_sched {
+                theme_changed = true;
+            }
+            ui.add_space(10.0);
+            let sched_on = settings.appearance.eye_comfort_schedule_enabled;
+            ui.add_enabled_ui(sched_on, |ui| {
+                if show_cached_hh_mm_row(
+                    ui,
+                    &mut state.chrome_cache,
+                    &mut state.active_drag_slot,
+                    &mut state.pending_drag_focus_slot,
+                    has_accesskit,
+                    focused_id,
+                    6,
+                    7,
+                    &cache.eye_from,
+                    &cache.colon,
+                    &mut settings.appearance.eye_comfort_from_min,
+                ) {
+                    theme_changed = true;
+                }
+                ui.add_space(6.0);
+                if show_cached_hh_mm_row(
+                    ui,
+                    &mut state.chrome_cache,
+                    &mut state.active_drag_slot,
+                    &mut state.pending_drag_focus_slot,
+                    has_accesskit,
+                    focused_id,
+                    8,
+                    9,
+                    &cache.eye_to,
+                    &cache.colon,
+                    &mut settings.appearance.eye_comfort_to_min,
+                ) {
+                    theme_changed = true;
+                }
+            });
+        });
+    });
+
+    if theme_changed {
+        apply_live_theme(state, ui, settings, theme_ctl);
+    }
+
+    ui.add_space(3.0);
+
+    // Group 2 — Edit Box (4 rows x 2 cols)
+    let eb_title = Arc::clone(&cache.editbox_group);
+    let eb_face_galley = cache.face_galley(ui, &settings.appearance.edit_box_font_face, false);
+    let col_gap = 12.0_f32;
+    ui_theme::fast_titled_group_box_a11y(ui, &eb_title, has_accesskit, |ui| {
+        let inner_w = ui.available_width().max(280.0);
+        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        let bottom_limit = (top + 300.0).max(ui.max_rect().bottom());
+        let mut c0 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + col_w, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut c1 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left + col_w + col_gap, top),
+                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        // Row 1
+        fast_checkbox(
+            &mut c0,
+            &mut settings.interface.enable_call_tips,
+            &cache.call_tips,
+        );
+        fast_checkbox(
+            &mut c1,
+            &mut settings.interface.overwrite_time_boxes,
+            &cache.overwrite_time,
+        );
+        // Row 2
+        fast_checkbox(
+            &mut c0,
+            &mut settings.interface.shift_enter_adds_soft_break,
+            &cache.shift_enter_soft,
+        );
+        fast_checkbox(
+            &mut c1,
+            &mut settings.interface.enable_syntax_highlighting,
+            &cache.syntax_hl,
+        );
+        // Row 3: Edit Box font dropdown | Font size (pt)
+        let bundled_lbl = catalog
+            .get("prefs-iface-font-bundled-default")
+            .unwrap_or("HLouis Sans (Bundled)");
+        show_cached_closed_combo(
+            &mut c0,
+            "edit_box_font_face",
+            &cache.editbox_font_lbl,
+            &eb_face_galley,
+            (col_w - cache.editbox_font_lbl.size().x - 8.0).max(90.0),
+            has_accesskit,
+            |ui| {
+                let families = installed_system_font_families();
+                ScrollArea::vertical()
+                    .id_salt("prefs_eb_font_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for fam in &families {
+                            let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+                                bundled_lbl
+                            } else {
+                                fam.as_str()
+                            };
+                            let is_sel = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+                                settings.appearance.edit_box_font_face.is_empty()
+                                    || settings
+                                        .appearance
+                                        .edit_box_font_face
+                                        .eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME)
+                            } else {
+                                settings.appearance.edit_box_font_face == *fam
+                            };
+                            if ui.selectable_label(is_sel, shown).clicked() {
+                                fam.clone_into(&mut settings.appearance.edit_box_font_face);
+                                apply_live_theme(state, ui, settings, theme_ctl);
+                                ui.close();
+                            }
+                        }
+                    });
+            },
+        );
+        let v_edit_pt = u64::from(settings.appearance.edit_box_font_size);
+        show_labeled_cached_drag(
+            &mut c1,
+            &mut state.chrome_cache,
+            &mut state.active_drag_slot,
+            &mut state.pending_drag_focus_slot,
+            has_accesskit,
+            focused_id,
+            11,
+            Some(&cache.editbox_font_size_lbl),
+            &mut settings.appearance.edit_box_font_size,
+            v_edit_pt,
+            6..=72,
+        );
+        // Row 4
+        fast_checkbox(
+            &mut c0,
+            &mut settings.interface.skip_whitespace_translation,
+            &cache.skip_ws_trans,
+        );
+        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
+        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+    });
+
+    ui.add_space(3.0);
+
+    // Group 3 — Character Counter & CPS (2x2)
+    let cps_title = Arc::clone(&cache.cps_group);
+    ui_theme::fast_titled_group_box_a11y(ui, &cps_title, has_accesskit, |ui| {
+        let inner_w = ui.available_width().max(280.0);
+        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        let bottom_limit = (top + 200.0).max(ui.max_rect().bottom());
+        let mut c0 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + col_w, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut c1 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left + col_w + col_gap, top),
+                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+
+        let v_chars = u64::from(settings.interface.max_chars_per_line);
+        show_labeled_cached_drag(
+            &mut c0,
+            &mut state.chrome_cache,
+            &mut state.active_drag_slot,
+            &mut state.pending_drag_focus_slot,
+            has_accesskit,
+            focused_id,
+            12,
+            Some(&cache.max_chars_lbl),
+            &mut settings.interface.max_chars_per_line,
+            v_chars,
+            1..=500,
+        );
+        c1.horizontal(|ui| {
+            paint_galley(ui, &cache.cps_pair_lbl);
+            let v_warn = u64::from(settings.interface.cps_warn_threshold);
+            show_labeled_cached_drag(
+                ui,
+                &mut state.chrome_cache,
+                &mut state.active_drag_slot,
+                &mut state.pending_drag_focus_slot,
+                has_accesskit,
+                focused_id,
+                13,
+                None,
+                &mut settings.interface.cps_warn_threshold,
+                v_warn,
+                1..=100,
+            );
+            paint_galley(ui, &cache.cps_slash);
+            let warn_min = settings.interface.cps_warn_threshold;
+            if settings.interface.cps_error_threshold < warn_min {
+                settings.interface.cps_error_threshold = warn_min;
+            }
+            let v_err = u64::from(settings.interface.cps_error_threshold);
+            show_labeled_cached_drag(
+                ui,
+                &mut state.chrome_cache,
+                &mut state.active_drag_slot,
+                &mut state.pending_drag_focus_slot,
+                has_accesskit,
+                focused_id,
+                14,
+                None,
+                &mut settings.interface.cps_error_threshold,
+                v_err,
+                warn_min..=200,
+            );
+        });
+        fast_checkbox(
+            &mut c0,
+            &mut settings.interface.ignore_whitespace,
+            &cache.ignore_ws,
+        );
+        fast_checkbox(
+            &mut c1,
+            &mut settings.interface.ignore_punctuation,
+            &cache.ignore_punct,
+        );
+        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
+        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+    });
+
+    ui.add_space(3.0);
+
+    // Group 4 — Subtitle Grid (3x2)
+    let grid_title = Arc::clone(&cache.grid_group);
+    let grid_face_galley = cache.face_galley(ui, &settings.appearance.grid_font_face, true);
+    let bundled_lbl = catalog
+        .get("prefs-iface-font-bundled-default")
+        .unwrap_or("HLouis Sans (Bundled)");
+    ui_theme::fast_titled_group_box_a11y(ui, &grid_title, has_accesskit, |ui| {
+        let inner_w = ui.available_width().max(280.0);
+        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        let bottom_limit = (top + 300.0).max(ui.max_rect().bottom());
+        let mut c0 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + col_w, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut c1 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left + col_w + col_gap, top),
+                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+
+        // Row 1
+        fast_checkbox(
+            &mut c0,
+            &mut settings.interface.highlight_visible_subtitles,
+            &cache.highlight_visible,
+        );
+        fast_checkbox(
+            &mut c1,
+            &mut settings.interface.hide_karaoke_only_markers,
+            &cache.hide_karaoke_markers,
+        );
+
+        // Row 2: Hidden tag marker | Grid font + Size
+        let marker_idx = match settings.interface.hidden_tag_marker {
+            HiddenTagMarker::AegisubCircle => 0,
+            HiddenTagMarker::SmallDot => 1,
+            HiddenTagMarker::AegisubSun => 2,
+            HiddenTagMarker::None => 3,
+        };
+        let marker_sel = Arc::clone(&cache.marker_galleys[marker_idx]);
+        show_cached_closed_combo(
+            &mut c0,
+            "hidden_tag_marker",
+            &cache.hidden_marker_lbl,
+            &marker_sel,
+            135.0,
+            has_accesskit,
+            |ui| {
+                for (i, m) in [
+                    HiddenTagMarker::AegisubCircle,
+                    HiddenTagMarker::SmallDot,
+                    HiddenTagMarker::AegisubSun,
+                    HiddenTagMarker::None,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if ui
+                        .selectable_label(
+                            settings.interface.hidden_tag_marker == m,
+                            cache.marker_labels[i],
+                        )
+                        .clicked()
+                    {
+                        settings.interface.hidden_tag_marker = m;
+                        ui.close();
+                    }
+                }
+            },
+        );
+
+        c1.horizontal(|ui| {
+            show_cached_closed_combo(
+                ui,
+                "grid_font_face",
+                &cache.grid_font_lbl,
+                &grid_face_galley,
+                (col_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 56.0)
+                    .max(85.0),
+                has_accesskit,
+                |ui| {
+                    let families = installed_system_font_families();
+                    ScrollArea::vertical()
+                        .id_salt("prefs_grid_font_scroll")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for fam in &families {
+                                let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+                                    bundled_lbl
+                                } else {
+                                    fam.as_str()
+                                };
+                                let is_sel = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+                                    settings.appearance.grid_font_face.is_empty()
+                                        || settings
+                                            .appearance
+                                            .grid_font_face
+                                            .eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME)
+                                } else {
+                                    settings.appearance.grid_font_face == *fam
+                                };
+                                if ui.selectable_label(is_sel, shown).clicked() {
+                                    fam.clone_into(&mut settings.appearance.grid_font_face);
+                                    apply_live_theme(state, ui, settings, theme_ctl);
+                                    ui.close();
+                                }
+                            }
+                        });
+                },
+            );
+            let v_grid_pt = u64::from(settings.appearance.grid_font_size);
+            show_labeled_cached_drag(
+                ui,
+                &mut state.chrome_cache,
+                &mut state.active_drag_slot,
+                &mut state.pending_drag_focus_slot,
+                has_accesskit,
+                focused_id,
+                10,
+                Some(&cache.grid_size_lbl),
+                &mut settings.appearance.grid_font_size,
+                v_grid_pt,
+                6..=72,
+            );
+        });
+
+        // Row 3: Grid header tint | Line-number column tint
+        show_cached_tint_row(
+            &mut c0,
+            "grid_hdr",
+            &cache.header_tint_lbl,
+            &cache.reset_btn,
+            [165, 207, 231, 255],
+            &mut settings.interface.grid_header_color,
+            catalog,
+        );
+        show_cached_tint_row(
+            &mut c1,
+            "grid_linenum",
+            &cache.linenum_tint_lbl,
+            &cache.reset_btn,
+            [196, 236, 201, 255],
+            &mut settings.interface.grid_line_num_color,
+            catalog,
+        );
+
+        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
+        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+    });
+
+    state.chrome_cache.interface = Some(cache);
+}
+
+// ---------------------------------------------------------------------------
+// Page 5: Spelling (Clean 2-group layout, no prose notes, quick add/filter chips)
+// ---------------------------------------------------------------------------
+
+const SPELL_LANGUAGES: [(&str, &str, &str); 3] = [
+    (
+        "auto",
+        "prefs-spell-lang-auto",
+        "Automatic (Vietnamese / English)",
+    ),
+    ("vi", "prefs-spell-lang-vi", "Vietnamese"),
+    ("en", "prefs-spell-lang-en", "English"),
+];
+
+const TONE_STYLES: [(&str, &str, &str); 3] = [
+    (
+        "traditional",
+        "prefs-spell-tone-trad",
+        "Traditional (hòa, hóa, khỏe, thủy, tùy)",
+    ),
+    (
+        "modern",
+        "prefs-spell-tone-modern",
+        "Modern (hoà, hoá, khoẻ, thuỷ, tuỳ)",
+    ),
+    ("both", "prefs-spell-tone-both", "Accept both"),
+];
+
+fn code_combo(
+    ui: &mut Ui,
+    id: &str,
+    label_id: egui::Id,
+    value: &mut String,
+    choices: &[(&str, &str, &str)],
+    width: f32,
+    catalog: &Catalog,
+) {
+    let selected = choices
+        .iter()
+        .find(|(code, _, _)| code.eq_ignore_ascii_case(value))
+        .map_or(value.as_str(), |&(_, key, fallback)| {
+            catalog.get(key).unwrap_or(fallback)
+        });
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(width)
+        .show_ui(ui, |ui| {
+            for &(code, key, fallback) in choices {
+                let label = catalog.get(key).unwrap_or(fallback);
+                if ui
+                    .selectable_label(code.eq_ignore_ascii_case(value), label)
+                    .clicked()
+                {
+                    code.clone_into(value);
+                }
+            }
+        })
+        .response
+        .labelled_by(label_id);
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn show_spelling_page(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    catalog: &Catalog,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Group 1 — Spell Check & Tone Normalization
+    let sec_spell = catalog
+        .get("prefs-spell-section-general")
+        .unwrap_or("Spell Checker");
+    ui_theme::titled_group_box(ui, sec_spell, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut settings.spellcheck.enabled,
+                catalog
+                    .get("prefs-spell-enabled")
+                    .unwrap_or("Check spelling while typing"),
+            );
+            ui.add_space(16.0);
+            let lbl = ui.label(catalog.get("prefs-spell-language").unwrap_or("Language:"));
+            code_combo(
+                ui,
+                "prefs_spell_language",
+                lbl.id,
+                &mut settings.spellcheck.language,
+                &SPELL_LANGUAGES,
+                210.0,
+                catalog,
+            );
+        });
+
+        ui.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-spell-tone-style")
+                    .unwrap_or("Vietnamese tone mark style:"),
+            );
+            code_combo(
+                ui,
+                "prefs_spell_tone_style",
+                lbl.id,
+                &mut settings.spellcheck.tone_style,
+                &TONE_STYLES,
+                275.0,
+                catalog,
+            );
+        });
+
+        ui.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-spell-dict-dir")
+                    .unwrap_or("Custom Hunspell dictionary folder (.aff/.dic):"),
+            );
+            let mut buf = settings.spellcheck.dict_dir.clone().unwrap_or_default();
+            let resp = ui
+                .add(egui::TextEdit::singleline(&mut buf).desired_width(195.0))
+                .labelled_by(lbl.id);
+            if resp.changed() {
+                let trimmed = buf.trim();
+                settings.spellcheck.dict_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+            if ui.button(browse_lbl).clicked()
+                && let Some(folder) = pick_folder(state, lbl.id.value().to_string().as_str())
+            {
+                settings.spellcheck.dict_dir = Some(folder.display().to_string());
+            }
+            let clear_lbl = catalog.get("btn-clear").unwrap_or("Clear");
+            if ui
+                .add_enabled(
+                    settings.spellcheck.dict_dir.is_some(),
+                    egui::Button::new(clear_lbl),
+                )
+                .clicked()
+            {
+                settings.spellcheck.dict_dir = None;
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Group 2 — Personal Dictionary (N words)
+    let count_str = settings.spellcheck.user_dictionary.len().to_string();
+    let mut dict_hdr = String::new();
+    if !catalog.format_into(
+        "prefs-spell-user-dict-count",
+        &[("count", &count_str)],
+        &mut dict_hdr,
+    ) {
+        dict_hdr = format!(
+            "Personal dictionary ({} words)",
+            settings.spellcheck.user_dictionary.len()
+        );
+    }
+
+    ui_theme::titled_group_box(ui, &dict_hdr, |ui| {
+        let mut commit_word = false;
+        ui.horizontal(|ui| {
+            let hint = localized_fallback(
+                catalog,
+                "prefs-spell-dict-filter-hint",
+                "Quick add or filter word...",
+                "Thêm nhanh hoặc lọc từ...",
+            );
+            let te_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.dict_word_input)
+                    .id_salt("prefs_spell_quick_add")
+                    .hint_text(hint)
+                    .desired_width(240.0),
+            );
+            if te_resp.lost_focus()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                commit_word = true;
+            }
+            let trimmed = state.dict_word_input.trim();
+            let add_lbl = catalog.get("btn-add").unwrap_or("Add");
+            if ui
+                .add_enabled(!trimmed.is_empty(), egui::Button::new(add_lbl))
+                .clicked()
+            {
+                commit_word = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let clear_lbl = catalog
+                    .get("prefs-spell-user-dict-clear")
+                    .unwrap_or("Clear All");
+                if ui
+                    .add_enabled(
+                        !settings.spellcheck.user_dictionary.is_empty(),
+                        egui::Button::new(clear_lbl),
+                    )
+                    .clicked()
+                {
+                    settings.spellcheck.user_dictionary.clear();
+                }
+            });
+        });
+
+        if commit_word {
+            let trimmed = state.dict_word_input.trim();
+            if !trimmed.is_empty()
+                && !settings
+                    .spellcheck
+                    .user_dictionary
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(trimmed))
+            {
+                settings.spellcheck.user_dictionary.push(trimmed.to_owned());
+            }
+            state.dict_word_input.clear();
+        }
+
+        ui.add_space(4.0);
+        let filter_q = state.dict_word_input.trim().to_ascii_lowercase();
+        let mut remove_idx: Option<usize> = None;
+
+        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if settings.spellcheck.user_dictionary.is_empty() {
+                ui.set_min_height(110.0);
+                ui.label(
+                    RichText::new(
+                        catalog.get("prefs-spell-user-dict-empty").unwrap_or(
+                            "No custom words saved yet. Right-click a highlighted word in the Edit Box to add it.",
+                        ),
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else {
+                let paint_chips = |ui: &mut Ui, remove_idx: &mut Option<usize>| {
+                    let chip_fill = ui.visuals().widgets.inactive.weak_bg_fill;
+                    let chip_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, word) in settings.spellcheck.user_dictionary.iter().enumerate() {
+                            if !filter_q.is_empty()
+                                && !word.to_ascii_lowercase().contains(&filter_q)
+                            {
+                                continue;
+                            }
+                            egui::Frame::NONE
+                                .fill(chip_fill)
+                                .stroke(chip_stroke)
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(word);
+                                        let rm = ui.small_button("×");
+                                        rm.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                format!("Remove {word}"),
+                                            )
+                                        });
+                                        if rm.clicked() {
+                                            *remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                };
+
+                if settings.spellcheck.user_dictionary.len() > 20 {
+                    ScrollArea::vertical()
+                        .id_salt("prefs_spell_user_dict_chips_scroll")
+                        .min_scrolled_height(135.0)
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            paint_chips(ui, &mut remove_idx);
+                        });
+                } else {
+                    ui.set_min_height(135.0);
+                    paint_chips(ui, &mut remove_idx);
+                }
+            }
+        });
+
+        if let Some(idx) = remove_idx {
+            settings.spellcheck.user_dictionary.remove(idx);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Page 6: Advanced (3 compact groups, non-scrolling, native folder Browse...)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn show_advanced_page(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    catalog: &Catalog,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Group 1 — Cache, Indexing & Engine
+    let sec_engine = catalog
+        .get("prefs-adv-engine-heading")
+        .unwrap_or("Engine, Memory & Diagnostics");
+    two_col_group(ui, sec_engine, |left, right| {
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-frame-cache")
+                    .unwrap_or("Video frame cache (MiB):"),
+            );
+            ui.add(DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
+                .labelled_by(lbl.id);
+        });
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-adv-audio-ram")
+                    .unwrap_or("Audio cache RAM (MiB):"),
+            );
+            ui.add(DragValue::new(&mut settings.audio.cache_ram_mb).range(32..=4096))
+                .labelled_by(lbl.id);
+        });
+
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-video-index-cache")
+                    .unwrap_or("Persistent video index cache cap (MiB):"),
+            );
+            ui.add(DragValue::new(&mut settings.video.index_cache_max_mb).range(128..=65_536))
+                .labelled_by(lbl.id);
+        });
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-adv-worker-threads")
+                    .unwrap_or("Worker threads (0 = Auto):"),
+            );
+            ui.add(DragValue::new(&mut settings.advanced.worker_threads).range(0..=64))
+                .labelled_by(lbl.id);
+        });
+
+        left.checkbox(
+            &mut settings.advanced.hardware_decode,
+            catalog
+                .get("prefs-adv-hw-decode")
+                .unwrap_or("Enable hardware video decoding (D3D11VA / DXVA2)"),
+        );
+        right.checkbox(
+            &mut settings.video.idle_preindex_siblings,
+            catalog
+                .get("prefs-video-preindex-siblings")
+                .unwrap_or("Pre-index sibling videos in folder while idle"),
+        );
+
+        left.checkbox(
+            &mut settings.appearance.show_performance_overlay,
+            catalog
+                .get("prefs-iface-perf-overlay")
+                .unwrap_or("Show performance overlay in status bar"),
+        );
+    });
+
+    ui.add_space(4.0);
+
+    // Group 2 — Automation 4 (.lua)
+    let sec_auto = catalog
+        .get("prefs-adv-auto-heading")
+        .unwrap_or("Automation 4 (.lua)");
+    ui_theme::titled_group_box(ui, sec_auto, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut settings.automation.safe_sandbox,
+                catalog
+                    .get("prefs-adv-safe-sandbox")
+                    .unwrap_or("Safe Lua sandbox"),
+            );
+            ui.add_space(8.0);
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-adv-trace-level")
+                    .unwrap_or("Automation log trace level:"),
+            );
+            let trace_levels = [
+                (0u8, catalog.get("prefs-adv-trace-0").unwrap_or("0 - Fatal")),
+                (1u8, catalog.get("prefs-adv-trace-1").unwrap_or("1 - Error")),
+                (
+                    2u8,
+                    catalog.get("prefs-adv-trace-2").unwrap_or("2 - Warning"),
+                ),
+                (3u8, catalog.get("prefs-adv-trace-3").unwrap_or("3 - Info")),
+                (4u8, catalog.get("prefs-adv-trace-4").unwrap_or("4 - Debug")),
+                (5u8, catalog.get("prefs-adv-trace-5").unwrap_or("5 - Trace")),
+            ];
+            let sel_lbl = trace_levels
+                .iter()
+                .find(|(v, _)| *v == settings.automation.trace_level)
+                .map_or(trace_levels[3].1, |(_, l)| *l);
+            egui::ComboBox::from_id_salt("prefs_adv_trace_level")
+                .selected_text(sel_lbl)
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in trace_levels {
+                        ui.selectable_value(&mut settings.automation.trace_level, val, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                catalog
+                    .get("prefs-adv-autoload-dirs")
+                    .unwrap_or("Extra .lua autoload folders:"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_autoload_dir)
+                    .hint_text(
+                        catalog
+                            .get("prefs-adv-autoload-hint")
+                            .unwrap_or("Folder path..."),
+                    )
+                    .desired_width(170.0),
+            );
+            let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+            if ui.button(browse_lbl).clicked()
+                && let Some(folder) = pick_folder(state, "Extra .lua autoload folder")
+            {
+                let dir_str = folder.display().to_string();
+                if !settings.automation.autoload_dirs.contains(&dir_str) {
+                    settings.automation.autoload_dirs.push(dir_str);
+                }
+            }
+            let add_lbl = catalog.get("btn-add").unwrap_or("Add");
+            let trimmed = state.new_autoload_dir.trim();
+            if ui
+                .add_enabled(!trimmed.is_empty(), egui::Button::new(add_lbl))
+                .clicked()
+            {
+                let dir_str = trimmed.to_owned();
+                if !settings.automation.autoload_dirs.contains(&dir_str) {
+                    settings.automation.autoload_dirs.push(dir_str);
+                }
+                state.new_autoload_dir.clear();
+            }
+        });
+
+        if !settings.automation.autoload_dirs.is_empty() {
+            let mut remove_dir_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                let chip_fill = ui.visuals().widgets.inactive.weak_bg_fill;
+                let chip_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                for (idx, dir) in settings.automation.autoload_dirs.iter().enumerate() {
+                    egui::Frame::NONE
+                        .fill(chip_fill)
+                        .stroke(chip_stroke)
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.small(dir);
+                                if ui.small_button("×").clicked() {
+                                    remove_dir_idx = Some(idx);
+                                }
+                            });
+                        });
+                }
+            });
+            if let Some(idx) = remove_dir_idx {
+                settings.automation.autoload_dirs.remove(idx);
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // Group 3 — Storage Directories (3 compact rows with native Browse...)
+    let sec_paths = catalog
+        .get("prefs-adv-paths-heading")
+        .unwrap_or("Storage Directories");
+    let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+    ui_theme::titled_group_box(ui, sec_paths, |ui| {
+        egui::Grid::new("prefs_adv_paths_grid")
+            .num_columns(3)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (salt, key, fb, field) in [
+                    (
+                        "autosave_dir",
+                        "prefs-adv-autosave-dir",
+                        "Autosave folder:",
+                        &mut settings.paths.autosave_dir,
+                    ),
+                    (
+                        "autobackup_dir",
+                        "prefs-adv-autobackup-dir",
+                        "Autobackup folder:",
+                        &mut settings.paths.autobackup_dir,
+                    ),
+                    (
+                        "styles_dir",
+                        "prefs-adv-styles-dir",
+                        "Styles catalog folder:",
+                        &mut settings.paths.styles_catalog_dir,
+                    ),
+                ] {
+                    let lbl_str = catalog.get(key).unwrap_or(fb);
+                    let lbl = ui.label(lbl_str);
+                    ui.add(
+                        egui::TextEdit::singleline(field)
+                            .id_salt(salt)
+                            .desired_width(250.0),
+                    )
+                    .labelled_by(lbl.id);
+                    if ui.push_id(salt, |ui| ui.button(browse_lbl)).inner.clicked()
+                        && let Some(folder) = pick_folder(state, lbl_str)
+                    {
+                        *field = folder.display().to_string();
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}

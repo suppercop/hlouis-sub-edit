@@ -3,6 +3,107 @@
 
 use egui::{Color32, ColorImage, Vec2};
 use std::f32::consts::TAU;
+use theme::{Palette, Rgba8};
+
+#[inline]
+const fn mix_rgba_u8(a: Rgba8, b: Rgba8, num: u16, den: u16) -> Rgba8 {
+    let inv = den.saturating_sub(num);
+    let safe_den = if den == 0 { 1 } else { den };
+    #[allow(clippy::cast_possible_truncation)]
+    let r = ((a.r as u16 * inv + b.r as u16 * num) / safe_den) as u8;
+    #[allow(clippy::cast_possible_truncation)]
+    let g = ((a.g as u16 * inv + b.g as u16 * num) / safe_den) as u8;
+    #[allow(clippy::cast_possible_truncation)]
+    let b_ch = ((a.b as u16 * inv + b.b as u16 * num) / safe_den) as u8;
+    Rgba8 {
+        r,
+        g,
+        b: b_ch,
+        a: 255,
+    }
+}
+
+/// Shared multi-color Cyber-HUD vector icon tokens derived strictly from [`theme::Palette`]
+/// (zero hard-coded RGB colors, preserving Eye Comfort warmth and `>= 3.0:1` graphical contrast
+/// in both Light and Dark themes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconColors {
+    pub fg: Color32,
+    pub muted: Color32,
+    pub panel_fill: Color32,
+    pub cyber: Color32,
+    pub cyber_fill: Color32,
+    pub blue: Color32,
+    pub blue_fill: Color32,
+    pub emerald: Color32,
+    pub emerald_fill: Color32,
+    pub violet: Color32,
+    pub violet_fill: Color32,
+    pub warn: Color32,
+    pub warn_fill: Color32,
+    pub err: Color32,
+    pub err_fill: Color32,
+}
+
+impl IconColors {
+    /// Derives high-contrast Cyber-HUD multi-color tokens from `palette`.
+    #[must_use]
+    pub fn from_palette(palette: &Palette) -> Self {
+        let is_dark_surface = u16::from(palette.menu_bg.r)
+            + u16::from(palette.menu_bg.g)
+            + u16::from(palette.menu_bg.b)
+            < 384;
+        let adapt = |c: Rgba8, light_mix_num: u16| -> Rgba8 {
+            if is_dark_surface {
+                mix_rgba_u8(c, palette.text_primary, 1, 6)
+            } else {
+                mix_rgba_u8(c, palette.text_primary, light_mix_num, 10)
+            }
+        };
+        let to_c32 = |c: Rgba8, alpha: u8| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha);
+
+        let base_cyan = mix_rgba_u8(palette.focus_ring, palette.grid_cps_ok, 1, 3);
+        let cyber_rgba = if is_dark_surface {
+            mix_rgba_u8(base_cyan, palette.text_primary, 1, 5)
+        } else {
+            mix_rgba_u8(
+                palette.focus_ring,
+                mix_rgba_u8(base_cyan, palette.text_primary, 2, 5),
+                1,
+                2,
+            )
+        };
+        let blue_rgba = adapt(palette.focus_ring, 3);
+        let emerald_rgba = adapt(palette.grid_cps_ok, 4);
+        let violet_rgba = adapt(palette.syntax_karaoke, 3);
+        let warn_rgba = adapt(palette.warning, 3);
+        let err_rgba = adapt(palette.error, 2);
+        let fg_rgba = if is_dark_surface {
+            mix_rgba_u8(palette.text_primary, palette.focus_ring, 1, 10)
+        } else {
+            palette.text_primary
+        };
+        let fill_a = if is_dark_surface { 58 } else { 44 };
+
+        Self {
+            fg: to_c32(fg_rgba, 255),
+            muted: to_c32(palette.text_secondary, 255),
+            panel_fill: to_c32(palette.text_primary, if is_dark_surface { 26 } else { 18 }),
+            cyber: to_c32(cyber_rgba, 255),
+            cyber_fill: to_c32(cyber_rgba, fill_a),
+            blue: to_c32(blue_rgba, 255),
+            blue_fill: to_c32(blue_rgba, fill_a),
+            emerald: to_c32(emerald_rgba, 255),
+            emerald_fill: to_c32(emerald_rgba, fill_a),
+            violet: to_c32(violet_rgba, 255),
+            violet_fill: to_c32(violet_rgba, fill_a),
+            warn: to_c32(warn_rgba, 255),
+            warn_fill: to_c32(warn_rgba, 56),
+            err: to_c32(err_rgba, 255),
+            err_fill: to_c32(err_rgba, 54),
+        }
+    }
+}
 
 #[inline]
 fn mix_premul_f32(src_f: f32, dc: u8, cov: f32, dst_weight: f32) -> u8 {
@@ -14,9 +115,13 @@ fn mix_premul_f32(src_f: f32, dc: u8, cov: f32, dst_weight: f32) -> u8 {
 
 /// Normalized `16×16` icon rasterizer that writes directly into a horizontal sprite-atlas buffer.
 pub struct IconAtlasBuilder {
+    inner_px: usize,
+    pad_px: usize,
     slot_px: usize,
     slot_count: usize,
+    cols: usize,
     atlas_w: usize,
+    atlas_h: usize,
     pixels: Vec<Color32>,
 }
 
@@ -28,11 +133,63 @@ impl IconAtlasBuilder {
         let slot_count = slot_count.max(1);
         let atlas_w = slot_px.saturating_mul(slot_count);
         Self {
+            inner_px: slot_px,
+            pad_px: 0,
             slot_px,
             slot_count,
+            cols: slot_count,
             atlas_w,
+            atlas_h: slot_px,
             pixels: vec![Color32::TRANSPARENT; atlas_w.saturating_mul(slot_px)],
         }
+    }
+
+    /// Creates a linear-filtering-safe horizontal sprite atlas where each cell has `inner_px` of
+    /// icon artwork surrounded by a `pad_px`-pixel (`>= 2 px`) completely transparent border on all
+    /// four sides (`cell_px = inner_px + 2 * pad_px`). Zero neighbor texel bleed at `1.15x` and
+    /// fractional DPI when paired with [`slot_uv_inset`].
+    #[must_use]
+    pub fn new_padded(slot_count: usize, inner_px: usize, pad_px: usize) -> Self {
+        let slot_count = slot_count.max(1);
+        Self::new_grid_padded(slot_count, inner_px, pad_px, slot_count)
+    }
+
+    /// Creates a `LINEAR`-filtering-safe 2D grid sprite atlas with `cols` columns so large icon
+    /// sets stay compact and strictly within GPU `max_texture_side` limits (`<= 2048 px`).
+    #[must_use]
+    pub fn new_grid_padded(slot_count: usize, inner_px: usize, pad_px: usize, cols: usize) -> Self {
+        let inner_px = inner_px.clamp(16, 64);
+        let pad_px = pad_px.clamp(2, 8);
+        let cell_px = inner_px.saturating_add(pad_px.saturating_mul(2));
+        let slot_count = slot_count.max(1);
+        let cols = cols.max(1).min(slot_count);
+        let rows = slot_count.div_ceil(cols);
+        let atlas_w = cell_px.saturating_mul(cols);
+        let atlas_h = cell_px.saturating_mul(rows);
+        Self {
+            inner_px,
+            pad_px,
+            slot_px: cell_px,
+            slot_count,
+            cols,
+            atlas_w,
+            atlas_h,
+            pixels: vec![Color32::TRANSPARENT; atlas_w.saturating_mul(atlas_h)],
+        }
+    }
+
+    /// Returns the total pixel side length (`inner_px + 2 * pad_px`) of each atlas cell.
+    #[inline]
+    #[must_use]
+    pub const fn cell_px(&self) -> usize {
+        self.slot_px
+    }
+
+    /// Returns the transparent border padding (`px`) around all four sides of each cell.
+    #[inline]
+    #[must_use]
+    pub const fn pad_px(&self) -> usize {
+        self.pad_px
     }
 
     /// Returns a drawing handle scoped to icon `slot` (`0..slot_count`) in `0..16` logical coords.
@@ -48,9 +205,9 @@ impl IconAtlasBuilder {
     #[must_use]
     pub fn into_color_image(self) -> ColorImage {
         #[allow(clippy::cast_precision_loss)]
-        let source_size = Vec2::new(self.atlas_w as f32, self.slot_px as f32);
+        let source_size = Vec2::new(self.atlas_w as f32, self.atlas_h as f32);
         ColorImage {
-            size: [self.atlas_w, self.slot_px],
+            size: [self.atlas_w, self.atlas_h],
             source_size,
             pixels: self.pixels,
         }
@@ -81,30 +238,50 @@ impl IconSlot<'_> {
         {
             return;
         }
-        let n = self.builder.slot_px;
+        let cell_px = self.builder.slot_px;
+        let inner_px = self.builder.inner_px;
+        let pad_px = self.builder.pad_px;
         #[allow(clippy::cast_precision_loss)]
-        let n_f = n as f32;
-        let scale = 16.0 / n_f;
-        let inv_scale = n_f / 16.0;
+        let inner_f = inner_px as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let pad_px_f = pad_px as f32;
+        let scale = 16.0 / inner_f;
+        let inv_scale = inner_f / 16.0;
         let aa = scale * 0.65;
         let inv_aa = 1.0 / aa;
         let pad = aa + scale;
+        #[allow(clippy::cast_precision_loss)]
+        let lo_bound = pad_px as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let hi_bound = (cell_px - pad_px) as f32;
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let px0 = ((min_x - pad) * inv_scale).floor().clamp(0.0, n_f) as usize;
+        let px0 = (pad_px_f + (min_x - pad) * inv_scale)
+            .floor()
+            .clamp(lo_bound, hi_bound) as usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let py0 = ((min_y - pad) * inv_scale).floor().clamp(0.0, n_f) as usize;
+        let py0 = (pad_px_f + (min_y - pad) * inv_scale)
+            .floor()
+            .clamp(lo_bound, hi_bound) as usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let px1 = ((max_x + pad) * inv_scale).ceil().clamp(0.0, n_f) as usize;
+        let px1 = (pad_px_f + (max_x + pad) * inv_scale)
+            .ceil()
+            .clamp(lo_bound, hi_bound) as usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let py1 = ((max_y + pad) * inv_scale).ceil().clamp(0.0, n_f) as usize;
+        let py1 = (pad_px_f + (max_y + pad) * inv_scale)
+            .ceil()
+            .clamp(lo_bound, hi_bound) as usize;
 
         if px0 >= px1 || py0 >= py1 {
             return;
         }
 
         let atlas_w = self.builder.atlas_w;
-        let slot_offset = self.slot * n;
+        let cols = self.builder.cols.max(1);
+        let slot_col = self.slot % cols;
+        let slot_row = self.slot / cols;
+        let slot_x_offset = slot_col * cell_px;
+        let slot_y_offset = slot_row * cell_px;
         let pixels = &mut self.builder.pixels;
         let src_r = f32::from(color.r());
         let src_g = f32::from(color.g());
@@ -115,13 +292,13 @@ impl IconSlot<'_> {
 
         for py in py0..py1 {
             #[allow(clippy::cast_precision_loss)]
-            let row_f = py as f32;
+            let row_f = (py as f32) - pad_px_f;
             let y0 = (row_f + 0.25) * scale;
             let y1 = (row_f + 0.75) * scale;
-            let row_base = py * atlas_w + slot_offset;
+            let row_base = (slot_y_offset + py) * atlas_w + slot_x_offset;
             for px in px0..px1 {
                 #[allow(clippy::cast_precision_loss)]
-                let col_f = px as f32;
+                let col_f = (px as f32) - pad_px_f;
                 let x0 = (col_f + 0.25) * scale;
                 let x1 = (col_f + 0.75) * scale;
 
@@ -460,6 +637,50 @@ pub fn slot_uv(slot: usize, slot_count: usize) -> egui::Rect {
     egui::Rect::from_min_max(egui::Pos2::new(u0, 0.0), egui::Pos2::new(u1, 1.0))
 }
 
+/// Computes a `LINEAR`-filtering-safe UV rectangle for `slot` out of `slot_count` in a horizontal
+/// sprite atlas whose cells are `cell_px` square, applying a `0.5 px` half-texel inset on all four
+/// edges so bilinear sampling never bleeds across adjacent cells at `1.15x` or fractional DPI.
+#[inline]
+#[must_use]
+pub fn slot_uv_inset(slot: usize, slot_count: usize, cell_px: usize) -> egui::Rect {
+    slot_uv_grid_inset(slot, slot_count, slot_count, cell_px)
+}
+
+/// Computes a `LINEAR`-filtering-safe UV rectangle for `slot` out of `slot_count` in a 2D grid
+/// sprite atlas with `cols` columns whose cells are `cell_px` square, applying a `0.5 px`
+/// half-texel inset on all four edges so bilinear sampling never bleeds across adjacent cells.
+#[inline]
+#[must_use]
+pub fn slot_uv_grid_inset(
+    slot: usize,
+    slot_count: usize,
+    cols: usize,
+    cell_px: usize,
+) -> egui::Rect {
+    let count = slot_count.max(1);
+    let clamped = slot.min(count - 1);
+    let cols = cols.max(1).min(count);
+    let rows = count.div_ceil(cols);
+    let cpx = cell_px.max(2);
+    let col = clamped % cols;
+    let row = clamped / cols;
+    #[allow(clippy::cast_precision_loss)]
+    let cell_f = cpx as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let atlas_w = (cols * cpx) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let atlas_h = (rows * cpx) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let x_base = (col * cpx) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let y_base = (row * cpx) as f32;
+    let u0 = (x_base + 0.5) / atlas_w;
+    let u1 = (x_base + cell_f - 0.5) / atlas_w;
+    let v0 = (y_base + 0.5) / atlas_h;
+    let v1 = (y_base + cell_f - 0.5) / atlas_h;
+    egui::Rect::from_min_max(egui::Pos2::new(u0, v0), egui::Pos2::new(u1, v1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +767,58 @@ mod tests {
         assert_eq!(img.pixels[0], Color32::TRANSPARENT);
         assert_eq!(img.pixels[16 * 32 + 16], fg);
         assert!(img.pixels.contains(&accent));
+    }
+
+    #[test]
+    fn padded_atlas_has_two_px_transparent_border_and_half_texel_uv_inset() {
+        let mut atlas = IconAtlasBuilder::new_padded(3, 20, 2);
+        assert_eq!(atlas.pad_px(), 2);
+        assert_eq!(atlas.cell_px(), 24);
+        // Fill full 0..16 range on slot 1 (neighbor slots 0 and 2 remain empty/different).
+        atlas
+            .slot(1)
+            .fill_rect(0.0, 0.0, 16.0, 16.0, 0.0, Color32::WHITE);
+        let img = atlas.into_color_image();
+        assert_eq!(img.size, [72, 24]);
+
+        // Every cell border pixel within `pad_px = 2` around slot 1 must be strictly transparent.
+        for y in 0..24 {
+            for x in 24..48 {
+                let is_pad = !(26..46).contains(&x) || !(2..22).contains(&y);
+                if is_pad {
+                    assert_eq!(
+                        img.pixels[y * 72 + x],
+                        Color32::TRANSPARENT,
+                        "pad border pixel ({x},{y}) leaked"
+                    );
+                }
+            }
+        }
+        assert_eq!(img.pixels[12 * 72 + 36], Color32::WHITE);
+
+        let uv = slot_uv_inset(1, 3, 24);
+        assert!((uv.min.x - (24.5 / 72.0)).abs() < 1e-6);
+        assert!((uv.max.x - (47.5 / 72.0)).abs() < 1e-6);
+        assert!((uv.min.y - (0.5 / 24.0)).abs() < 1e-6);
+        assert!((uv.max.y - (23.5 / 24.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn padded_grid_atlas_renders_multi_row_cells_and_insets_uvs() {
+        let mut atlas = IconAtlasBuilder::new_grid_padded(5, 20, 2, 2);
+        // Slot 4 is at col=0, row=2 inside a 2x3 grid of 24x24 cells -> 48x72 image.
+        atlas
+            .slot(4)
+            .fill_rect(2.0, 2.0, 14.0, 14.0, 1.0, Color32::WHITE);
+        let img = atlas.into_color_image();
+        assert_eq!(img.size, [48, 72]);
+        assert_eq!(img.pixels[60 * 48 + 12], Color32::WHITE);
+        assert_eq!(img.pixels[12 * 48 + 12], Color32::TRANSPARENT);
+
+        let uv = slot_uv_grid_inset(4, 5, 2, 24);
+        assert!((uv.min.x - (0.5 / 48.0)).abs() < 1e-6);
+        assert!((uv.max.x - (23.5 / 48.0)).abs() < 1e-6);
+        assert!((uv.min.y - (48.5 / 72.0)).abs() < 1e-6);
+        assert!((uv.max.y - (71.5 / 72.0)).abs() < 1e-6);
     }
 }

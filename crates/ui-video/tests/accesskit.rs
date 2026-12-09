@@ -73,20 +73,26 @@ fn video_panel_exposes_accesskit_labels_for_tools_and_transport() {
     }
 
     for button_label in [
-        "Perspective quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)",
-        "Toggle visual typesetting tool help",
+        "Perspective Quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)",
+        "Color Eyedropper (I)",
+        "Toggle Typesetting Guides (G)",
+        "Toggle Visual Typesetting Tool Help",
         "Play video",
         "Play current line",
         "Pause / Stop video",
-        "Auto-seek video to active line",
+        "Autoscroll video to active line",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, button_label);
     }
 
     let _ = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Video seek bar");
-    let _ = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Video time and frame");
     let _ = harness.get_by_role_and_label(
         egui::accesskit::Role::TextInput,
-        "Offset from active line start / end",
+        "Video position and frame number",
     );
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::TextInput,
+        "Time of this frame relative to start and end of current subs",
+    );
+    let _ = harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Video zoom");
 }

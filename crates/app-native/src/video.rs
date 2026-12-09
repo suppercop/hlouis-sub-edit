@@ -40,6 +40,7 @@ impl AudioGate {
 }
 
 /// Frame source + libass compositor running on a background worker thread.
+#[allow(clippy::struct_excessive_bools)]
 pub struct NativeVideo {
     handle: VideoPlayerHandle,
     gate: Arc<AudioGate>,
@@ -62,6 +63,9 @@ pub struct NativeVideo {
     last_ass_error: Option<String>,
     subtitle_epoch: Option<u64>,
     playback_snapshot: bool,
+    has_loaded_static_header: bool,
+    worker_threads: u32,
+    hw_accel_d3d11va: bool,
     video_path: std::path::PathBuf,
     track: i32,
     index_cache_max_mb: u64,
@@ -72,6 +76,11 @@ pub struct NativeVideo {
 impl Drop for NativeVideo {
     fn drop(&mut self) {
         self.scene_cancel.store(true, Ordering::Release);
+        let latest = self.latest.take();
+        let gpu = self.gpu.take();
+        if latest.is_some() || gpu.is_some() {
+            crate::reaper::retire((latest, gpu));
+        }
     }
 }
 
@@ -140,17 +149,47 @@ impl NativeVideo {
         instant_open: bool,
         index_preferences: (bool, u64),
     ) -> Result<Self, String> {
+        Self::open_track_with_gpu_and_prefs(
+            path,
+            track,
+            ctx,
+            ass_text,
+            gate,
+            gpu,
+            instant_open,
+            index_preferences,
+            0,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_track_with_gpu_and_prefs(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        instant_open: bool,
+        index_preferences: (bool, u64),
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
+    ) -> Result<Self, String> {
         let has_gpu = gpu.is_some();
+        let has_loaded_static_header = !ass_text.trim().is_empty();
         // Start the worker (cached index open + libass init + frame 0 decode) before compiling
         // the wgpu YUV pipeline so GPU pipeline setup overlaps with file and index I/O.
-        let handle = VideoPlayerHandle::spawn_inner(
+        let handle = VideoPlayerHandle::spawn_with_prefs(
             ass_text,
             index_preferences.0,
             index_preferences.1,
             ctx.clone(),
-            has_gpu,
+            has_gpu && hw_accel_d3d11va,
             instant_open,
             PlaybackDrive::Transport,
+            worker_threads,
+            hw_accel_d3d11va,
         )
         .map_err(|e| e.to_string())?;
         let _ = handle.set_frame_cache_max_mb(256);
@@ -184,12 +223,84 @@ impl NativeVideo {
             last_ass_error: None,
             subtitle_epoch: None,
             playback_snapshot: false,
+            has_loaded_static_header,
+            worker_threads,
+            hw_accel_d3d11va,
             video_path: path.to_path_buf(),
             track,
             index_cache_max_mb: index_preferences.1,
             scene_cancel: Arc::new(AtomicBool::new(false)),
             deferred_events: Vec::new(),
         })
+    }
+
+    /// Configured decoder worker thread count (`0` = automatic).
+    #[must_use]
+    pub const fn worker_threads(&self) -> u32 {
+        self.worker_threads
+    }
+
+    /// Whether D3D11VA hardware-accelerated decoding is enabled.
+    #[must_use]
+    pub const fn hw_accel_d3d11va(&self) -> bool {
+        self.hw_accel_d3d11va
+    }
+
+    /// Invalidates the cached static header state so the next playback subtitle update performs a
+    /// full script sync (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`).
+    pub fn invalidate_static_subtitle_header(&mut self) {
+        self.has_loaded_static_header = false;
+        self.playback_snapshot = false;
+    }
+
+    /// Epoch-guarded fast playback push updating only `[Events]` when the player already has a
+    /// matching loaded static header (`true`), or returning `false` if a full script reload is
+    /// required first.
+    pub fn set_playback_events_raw_with_epoch(&mut self, events_raw: String, epoch: u64) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
+        if !self.has_loaded_static_header {
+            return false;
+        }
+        if self
+            .handle
+            .queue_ass_events_raw_with_epoch(events_raw, epoch)
+            .is_ok()
+        {
+            self.subtitle_epoch = Some(epoch);
+            self.playback_snapshot = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Zero-clone `Arc<ScriptFile>` playback subtitle push preserving the worker's loaded static
+    /// header when headers match.
+    pub fn set_playback_subtitles_arc_with_epoch(
+        &mut self,
+        script: Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
+        let edit = edit.map(|(index, text)| (index, text.to_owned()));
+        let res = if reuse_snapshot && self.playback_snapshot {
+            self.handle.queue_ass_edit(edit)
+        } else {
+            self.handle.queue_ass_script_arc(script, edit)
+        };
+        if res.is_err() {
+            return false;
+        }
+        self.subtitle_epoch = Some(epoch);
+        self.playback_snapshot = true;
+        self.has_loaded_static_header = true;
+        true
     }
 
     /// Dynamically updates the worker paused frame cache and `BestSource` memory cap (`#91`).
@@ -624,28 +735,6 @@ fn hlg_inv_oetf(e: f32) -> f32 {
     }
 }
 
-fn bt2390_map_nits(nits: f32, max_src_nits: f32, target_white_nits: f32) -> f32 {
-    let peak = max_src_nits.max(target_white_nits);
-    if peak <= target_white_nits + 1.0 {
-        return nits.clamp(0.0, target_white_nits);
-    }
-    let max_lum = pq_oetf_from_nits(peak).max(1e-6);
-    let max_tgt = pq_oetf_from_nits(target_white_nits);
-    let e1 = (pq_oetf_from_nits(nits) / max_lum).clamp(0.0, 1.0);
-    let max_t = (max_tgt / max_lum).clamp(0.0, 1.0);
-    let ks = (1.5 * max_t - 0.5).max(0.0);
-    let mut e2 = e1;
-    if e1 >= ks && (1.0 - ks) > 1e-6 {
-        let t = ((e1 - ks) / (1.0 - ks)).clamp(0.0, 1.0);
-        let t2 = t * t;
-        let t3 = t2 * t;
-        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-            + (-2.0 * t3 + 3.0 * t2) * max_t;
-    }
-    pq_eotf_nits(e2 * max_lum)
-}
-
 #[inline]
 fn srgb_to_linear_chan(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
@@ -686,31 +775,33 @@ struct YuvPlaneView<'a> {
     depth: u32,
 }
 
-fn sample_yuv_sdr_passthrough(
-    planes: &YuvPlaneView<'_>,
-    px: usize,
-    py: usize,
-    config: &render::yuv::VideoColorConfig,
-    overlay: Option<&render::SubtitleOverlay>,
-) -> Option<[u8; 4]> {
-    let [rv, bu, gu, gv] = config.coefficients;
-    let coeff = [rv, bu, -gu, -gv].map(|value| {
-        if config.full_range {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                (i64::from(value) * 224 / 255) as i32
-            }
-        } else {
-            value
-        }
-    });
-    let scale = if config.full_range {
-        65_536
-    } else {
-        65_536 * 255 / 219
-    };
+struct SdrParams {
+    coeff10: [i32; 4],
+    offset10: i32,
+    coeff8: [i32; 4],
+    scale8: i32,
+    offset8: i32,
+    scale: i32,
+}
 
-    let code = if planes.depth == 10 {
+impl SdrParams {
+    fn from_config(config: &render::yuv::VideoColorConfig) -> Self {
+        let [rv, bu, gu, gv] = config.coefficients;
+        let coeff = [rv, bu, -gu, -gv].map(|value| {
+            if config.full_range {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (i64::from(value) * 224 / 255) as i32
+                }
+            } else {
+                value
+            }
+        });
+        let scale = if config.full_range {
+            65_536
+        } else {
+            65_536 * 255 / 219
+        };
         let coeff10 = coeff.map(|c| {
             i32::try_from((i64::from(c) * 65_536 + 32_768) / i64::from(scale)).unwrap_or(0)
         });
@@ -719,6 +810,30 @@ fn sample_yuv_sdr_passthrough(
         } else {
             326 * scale - 400 * 65_536
         };
+        let coeff8 = coeff.map(|c| (c + 4) >> 3);
+        let scale8 = (scale + 4) >> 3;
+        let offset8 = if config.full_range { 0 } else { 16 };
+        Self {
+            coeff10,
+            offset10,
+            coeff8,
+            scale8,
+            offset8,
+            scale,
+        }
+    }
+}
+
+fn sample_yuv_sdr_passthrough(
+    planes: &YuvPlaneView<'_>,
+    px: usize,
+    py: usize,
+    config: &render::yuv::VideoColorConfig,
+    overlay: Option<&render::SubtitleOverlay>,
+) -> Option<[u8; 4]> {
+    let params = SdrParams::from_config(config);
+
+    let code = if planes.depth == 10 {
         let y_raw = read_luma_raw(planes.luma, planes.stride_y, px, py, true)?;
         let luma10 = (i32::try_from(y_raw >> 6).ok()? + 2) >> 2;
         let cx = (px >> 1).min(planes.ch_w - 1);
@@ -729,31 +844,29 @@ fn sample_yuv_sdr_passthrough(
         let row1 = usize::try_from((y_idx + 1).min(last_row).max(0)).ok()?;
         let a_raw = read_chroma_raw(planes.chroma, planes.stride_uv, cx, row0, true)?;
         let b_raw = read_chroma_raw(planes.chroma, planes.stride_uv, cx, row1, true)?;
-        let a = [
+        let uv0 = [
             i32::try_from(a_raw[0] >> 6).ok()? << 5,
             i32::try_from(a_raw[1] >> 6).ok()? << 5,
         ];
-        let b = [
+        let uv1 = [
             i32::try_from(b_raw[0] >> 6).ok()? << 5,
             i32::try_from(b_raw[1] >> 6).ok()? << 5,
         ];
         let weight = if (py & 1) != 0 { 1 } else { 3 };
-        let u = ((a[0] * (4 - weight) + b[0] * weight + 256) >> 9).clamp(0, 255);
-        let v = ((a[1] * (4 - weight) + b[1] * weight + 256) >> 9).clamp(0, 255);
-        let off_r = ((v * coeff10[0]) >> 16) - (coeff10[0] >> 9);
-        let off_g = (((v * coeff10[2]) >> 16) - (coeff10[2] >> 9))
-            + (((u * coeff10[3]) >> 16) - (coeff10[3] >> 9));
-        let off_b = ((u * coeff10[1]) >> 16) - (coeff10[1] >> 9);
+        let cb = ((uv0[0] * (4 - weight) + uv1[0] * weight + 256) >> 9).clamp(0, 255);
+        let cr = ((uv0[1] * (4 - weight) + uv1[1] * weight + 256) >> 9).clamp(0, 255);
+        let off_r = ((cr * params.coeff10[0]) >> 16) - (params.coeff10[0] >> 9);
+        let off_g = (((cr * params.coeff10[2]) >> 16) - (params.coeff10[2] >> 9))
+            + (((cb * params.coeff10[3]) >> 16) - (params.coeff10[3] >> 9));
+        let off_b = ((cb * params.coeff10[1]) >> 16) - (params.coeff10[1] >> 9);
         [
-            ((luma10 + off_r) * scale + offset10 + 32_768) >> 16,
-            ((luma10 + off_g) * scale + offset10 + 32_768) >> 16,
-            ((luma10 + off_b) * scale + offset10 + 32_768) >> 16,
+            ((luma10 + off_r) * params.scale + params.offset10 + 32_768) >> 16,
+            ((luma10 + off_g) * params.scale + params.offset10 + 32_768) >> 16,
+            ((luma10 + off_b) * params.scale + params.offset10 + 32_768) >> 16,
         ]
     } else {
-        let coeff8 = coeff.map(|c| (c + 4) >> 3);
-        let scale8 = (scale + 4) >> 3;
-        let offset8 = if config.full_range { 0 } else { 16 };
-        let y = i32::try_from(read_luma_raw(planes.luma, planes.stride_y, px, py, false)?).ok()?;
+        let luma =
+            i32::try_from(read_luma_raw(planes.luma, planes.stride_y, px, py, false)?).ok()?;
         let uv = read_chroma_raw(
             planes.chroma,
             planes.stride_uv,
@@ -761,13 +874,13 @@ fn sample_yuv_sdr_passthrough(
             (py >> 1).min(planes.ch_h - 1),
             false,
         )?;
-        let u = i32::try_from(uv[0]).ok()? - 128;
-        let v = i32::try_from(uv[1]).ok()? - 128;
-        let val = ((y - offset8) * scale8) >> 13;
+        let cb = i32::try_from(uv[0]).ok()? - 128;
+        let cr = i32::try_from(uv[1]).ok()? - 128;
+        let val = ((luma - params.offset8) * params.scale8) >> 13;
         [
-            val + ((v * coeff8[0]) >> 13),
-            val + ((v * coeff8[2]) >> 13) + ((u * coeff8[3]) >> 13),
-            val + ((u * coeff8[1]) >> 13),
+            val + ((cr * params.coeff8[0]) >> 13),
+            val + ((cr * params.coeff8[2]) >> 13) + ((cb * params.coeff8[3]) >> 13),
+            val + ((cb * params.coeff8[1]) >> 13),
         ]
     };
 
@@ -855,88 +968,6 @@ fn sample_bilinear_yuv_norm(
     Some((y_raw, uv_raw))
 }
 
-#[allow(clippy::excessive_precision)]
-fn decode_yuv_to_nits(
-    y_raw: f32,
-    uv_raw: [f32; 2],
-    is_10: bool,
-    config: &render::yuv::VideoColorConfig,
-    sdr_white_nits: f32,
-) -> ([f32; 3], bool, bool) {
-    let effective_matrix = match config.matrix {
-        render::yuv::ColorSpaceMatrix::Unspecified if config.primaries == 9 => 9u32,
-        other => other.to_u32(),
-    };
-    let is_dovi5 = effective_matrix == 15;
-    let full_range = is_dovi5 || config.full_range;
-    let (luma_norm, chroma_b, chroma_r) = if full_range {
-        let uv_center = if is_10 { 512.0 / 1023.0 } else { 128.0 / 255.0 };
-        (y_raw, uv_raw[0] - uv_center, uv_raw[1] - uv_center)
-    } else if is_10 {
-        (
-            (y_raw - 64.0 / 1023.0) * (1023.0 / 876.0),
-            (uv_raw[0] - 512.0 / 1023.0) * (1023.0 / 896.0),
-            (uv_raw[1] - 512.0 / 1023.0) * (1023.0 / 896.0),
-        )
-    } else {
-        (
-            (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
-            (uv_raw[0] - 128.0 / 255.0) * (255.0 / 224.0),
-            (uv_raw[1] - 128.0 / 255.0) * (255.0 / 224.0),
-        )
-    };
-    let is_2020_cs =
-        is_dovi5 || effective_matrix == 9 || effective_matrix == 10 || config.primaries == 9;
-    let (kr, kb) = if effective_matrix == 4 || effective_matrix == 6 {
-        (0.299f32, 0.114f32)
-    } else if is_2020_cs {
-        (0.2627f32, 0.0593f32)
-    } else {
-        (0.2126f32, 0.0722f32)
-    };
-    let kg = 1.0 - kr - kb;
-
-    let rgb_nits = if is_dovi5 {
-        let i_v = luma_norm.clamp(0.0, 1.0);
-        let lp = (i_v + 0.097_569 * chroma_b + 0.205_226 * chroma_r).clamp(0.0, 1.0);
-        let mp = (i_v - 0.113_876 * chroma_b + 0.133_217 * chroma_r).clamp(0.0, 1.0);
-        let sp = (i_v + 0.032_615 * chroma_b - 0.676_887 * chroma_r).clamp(0.0, 1.0);
-        let l = pq_eotf_nits(lp);
-        let m = pq_eotf_nits(mp);
-        let s = pq_eotf_nits(sp);
-        [
-            3.436_606_7 * l - 2.506_452_1 * m + 0.069_845_4 * s,
-            -0.791_329_6 * l + 1.983_600_5 * m - 0.192_270_9 * s,
-            -0.025_949_9 * l - 0.098_913_7 * m + 1.124_863_6 * s,
-        ]
-    } else {
-        let red_coeff = 2.0 * (1.0 - kr);
-        let blue_coeff = 2.0 * (1.0 - kb);
-        let red_green = -2.0 * kr * (1.0 - kr) / kg;
-        let blue_green = -2.0 * kb * (1.0 - kb) / kg;
-        let rgb_enc = [
-            (luma_norm + red_coeff * chroma_r).clamp(0.0, 1.0),
-            (luma_norm + blue_green * chroma_b + red_green * chroma_r).clamp(0.0, 1.0),
-            (luma_norm + blue_coeff * chroma_b).clamp(0.0, 1.0),
-        ];
-        if config.transfer == 16 {
-            rgb_enc.map(pq_eotf_nits)
-        } else if config.transfer == 18 {
-            let scene = rgb_enc.map(hlg_inv_oetf);
-            let ys = (scene[0] * kr + scene[1] * kg + scene[2] * kb).max(0.0);
-            let gain = if ys > 1e-7 {
-                1000.0 * ys.powf(0.2)
-            } else {
-                0.0
-            };
-            scene.map(|c| c * gain)
-        } else {
-            rgb_enc.map(|c| srgb_to_linear_chan(c) * sdr_white_nits)
-        }
-    };
-    (rgb_nits, is_dovi5, is_2020_cs)
-}
-
 #[allow(clippy::cast_precision_loss)]
 fn sample_yuv_hdr_to_srgb(
     planes: &YuvPlaneView<'_>,
@@ -946,68 +977,639 @@ fn sample_yuv_hdr_to_srgb(
     overlay: Option<&render::SubtitleOverlay>,
 ) -> Option<[u8; 4]> {
     let (y_raw, uv_raw) = sample_bilinear_yuv_norm(planes, px, py)?;
-    let sdr_white_nits = match config.hdr_output {
-        render::yuv::HdrOutputMode::ScRgbHdr { sdr_white_nits, .. } if sdr_white_nits > 0.0 => {
-            sdr_white_nits
-        }
-        _ => 203.0,
-    };
-    let raw_peak = config.mastering_max_nits.max(config.max_cll as f32);
-    let src_peak_nits = if raw_peak > 0.0 {
-        raw_peak.clamp(203.0, 10_000.0)
-    } else {
-        1000.0
-    };
-    let (rgb_nits, is_dovi5, is_2020_cs) =
-        decode_yuv_to_nits(y_raw, uv_raw, planes.depth == 10, config, sdr_white_nits);
+    let params = HdrParams::from_config(config, planes.depth == 10);
+    let sub = overlay.and_then(|ov| sample_overlay_rgba(ov, px, py));
+    Some(params.yuv_to_srgb_pixel(y_raw, uv_raw, sub))
+}
 
-    let mut rgb_lin = if is_dovi5 || config.transfer == 16 || config.transfer == 18 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HdrTransferKind {
+    Sdr,
+    Dovi5,
+    Pq,
+    Hlg,
+}
+
+#[allow(clippy::cast_precision_loss)]
+#[derive(Clone, Copy)]
+struct HdrParams {
+    depth: u8,
+    hdr_kind: HdrTransferKind,
+    is_2020_cs: bool,
+    full_range: bool,
+    sdr_white_nits: f32,
+    kr: f32,
+    kg: f32,
+    kb: f32,
+    red_coeff: f32,
+    blue_coeff: f32,
+    red_green: f32,
+    blue_green: f32,
+    w_luma: [f32; 3],
+    bt_peak: f32,
+    bt_max_lum: f32,
+    bt_max_t: f32,
+    bt_ks: f32,
+}
+
+impl HdrParams {
+    fn from_config(config: &render::yuv::VideoColorConfig, is_10: bool) -> Self {
+        let sdr_white_nits = match config.hdr_output {
+            render::yuv::HdrOutputMode::ScRgbHdr { sdr_white_nits, .. } if sdr_white_nits > 0.0 => {
+                sdr_white_nits
+            }
+            _ => 203.0,
+        };
+        let raw_peak = config.mastering_max_nits.max(config.max_cll as f32);
+        let src_peak_nits = if raw_peak > 0.0 {
+            raw_peak.clamp(203.0, 10_000.0)
+        } else {
+            1000.0
+        };
+        let effective_matrix = match config.matrix {
+            render::yuv::ColorSpaceMatrix::Unspecified if config.primaries == 9 => 9u32,
+            other => other.to_u32(),
+        };
+        let hdr_kind = if effective_matrix == 15 {
+            HdrTransferKind::Dovi5
+        } else if config.transfer == 16 {
+            HdrTransferKind::Pq
+        } else if config.transfer == 18 {
+            HdrTransferKind::Hlg
+        } else {
+            HdrTransferKind::Sdr
+        };
+        let full_range = hdr_kind == HdrTransferKind::Dovi5 || config.full_range;
+        let is_2020_cs = hdr_kind == HdrTransferKind::Dovi5
+            || effective_matrix == 9
+            || effective_matrix == 10
+            || config.primaries == 9;
+        let (kr, kb) = if effective_matrix == 4 || effective_matrix == 6 {
+            (0.299f32, 0.114f32)
+        } else if is_2020_cs {
+            (0.2627f32, 0.0593f32)
+        } else {
+            (0.2126f32, 0.0722f32)
+        };
+        let kg = 1.0 - kr - kb;
         let w_luma = if is_2020_cs {
             [0.2627f32, 0.6780, 0.0593]
         } else {
             [0.2126f32, 0.7152, 0.0722]
         };
-        let clamped = rgb_nits.map(|c| c.max(0.0));
-        let lum =
-            (clamped[0] * w_luma[0] + clamped[1] * w_luma[1] + clamped[2] * w_luma[2]).max(1e-6);
-        let sdr_lum = bt2390_map_nits(lum, src_peak_nits, 203.0);
-        let k = sdr_lum / (lum * 203.0);
-        clamped.map(|c| c * k)
-    } else {
-        rgb_nits.map(|c| c.max(0.0) / sdr_white_nits.max(1.0))
-    };
-
-    if is_2020_cs {
-        rgb_lin = bt2020_to_bt709(rgb_lin);
-    }
-    let l7 = (rgb_lin[0] * 0.2126 + rgb_lin[1] * 0.7152 + rgb_lin[2] * 0.0722).clamp(0.0, 1.0);
-    let min_c = rgb_lin[0].min(rgb_lin[1].min(rgb_lin[2]));
-    if min_c < 0.0 {
-        let desat = (l7 / (l7 - min_c).max(1e-6)).clamp(0.0, 1.0);
-        rgb_lin = rgb_lin.map(|c| l7 + (c - l7) * desat);
-    }
-    let max_c = rgb_lin[0].max(rgb_lin[1].max(rgb_lin[2]));
-    if max_c > 1.0 {
-        let comp = ((1.0 - l7) / (max_c - l7).max(1e-6)).clamp(0.0, 1.0);
-        rgb_lin = rgb_lin.map(|c| l7 + (c - l7) * comp);
-    }
-    if let Some(sub) = overlay.and_then(|ov| sample_overlay_rgba(ov, px, py)) {
-        let sub_a = f32::from(sub[3]) / 255.0;
-        if sub_a > 1e-5 {
-            let inv_a = 1.0 - sub_a;
-            rgb_lin = [
-                srgb_to_linear_chan(f32::from(sub[0]) / 255.0 / sub_a) * sub_a + rgb_lin[0] * inv_a,
-                srgb_to_linear_chan(f32::from(sub[1]) / 255.0 / sub_a) * sub_a + rgb_lin[1] * inv_a,
-                srgb_to_linear_chan(f32::from(sub[2]) / 255.0 / sub_a) * sub_a + rgb_lin[2] * inv_a,
-            ];
+        let bt_peak = src_peak_nits.max(203.0);
+        let bt_max_lum = pq_oetf_from_nits(bt_peak).max(1e-6);
+        let bt_max_tgt = pq_oetf_from_nits(203.0);
+        let bt_max_t = (bt_max_tgt / bt_max_lum).clamp(0.0, 1.0);
+        let bt_ks = (1.5 * bt_max_t - 0.5).max(0.0);
+        Self {
+            depth: if is_10 { 10 } else { 8 },
+            hdr_kind,
+            is_2020_cs,
+            full_range,
+            sdr_white_nits,
+            kr,
+            kg,
+            kb,
+            red_coeff: 2.0 * (1.0 - kr),
+            blue_coeff: 2.0 * (1.0 - kb),
+            red_green: -2.0 * kr * (1.0 - kr) / kg,
+            blue_green: -2.0 * kb * (1.0 - kb) / kg,
+            w_luma,
+            bt_peak,
+            bt_max_lum,
+            bt_max_t,
+            bt_ks,
         }
     }
-    Some([
-        f32_to_u8(linear_to_srgb_chan(rgb_lin[0])),
-        f32_to_u8(linear_to_srgb_chan(rgb_lin[1])),
-        f32_to_u8(linear_to_srgb_chan(rgb_lin[2])),
-        255,
-    ])
+
+    #[inline]
+    #[allow(clippy::excessive_precision)]
+    fn sample_rgb_nits(&self, y_raw: f32, uv_raw: [f32; 2]) -> [f32; 3] {
+        let is_10 = self.depth == 10;
+        let (luma_norm, chroma_b, chroma_r) = if self.full_range {
+            let uv_center = if is_10 { 512.0 / 1023.0 } else { 128.0 / 255.0 };
+            (y_raw, uv_raw[0] - uv_center, uv_raw[1] - uv_center)
+        } else if is_10 {
+            (
+                (y_raw - 64.0 / 1023.0) * (1023.0 / 876.0),
+                (uv_raw[0] - 512.0 / 1023.0) * (1023.0 / 896.0),
+                (uv_raw[1] - 512.0 / 1023.0) * (1023.0 / 896.0),
+            )
+        } else {
+            (
+                (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
+                (uv_raw[0] - 128.0 / 255.0) * (255.0 / 224.0),
+                (uv_raw[1] - 128.0 / 255.0) * (255.0 / 224.0),
+            )
+        };
+        if self.hdr_kind == HdrTransferKind::Dovi5 {
+            let i_v = luma_norm.clamp(0.0, 1.0);
+            let lp = (i_v + 0.097_569 * chroma_b + 0.205_226 * chroma_r).clamp(0.0, 1.0);
+            let mp = (i_v - 0.113_876 * chroma_b + 0.133_217 * chroma_r).clamp(0.0, 1.0);
+            let sp = (i_v + 0.032_615 * chroma_b - 0.676_887 * chroma_r).clamp(0.0, 1.0);
+            let lms_l = pq_eotf_nits(lp);
+            let lms_m = pq_eotf_nits(mp);
+            let lms_s = pq_eotf_nits(sp);
+            return [
+                3.436_606_7 * lms_l - 2.506_452_1 * lms_m + 0.069_845_4 * lms_s,
+                -0.791_329_6 * lms_l + 1.983_600_5 * lms_m - 0.192_270_9 * lms_s,
+                -0.025_949_9 * lms_l - 0.098_913_7 * lms_m + 1.124_863_6 * lms_s,
+            ];
+        }
+        let rgb_enc = [
+            (luma_norm + self.red_coeff * chroma_r).clamp(0.0, 1.0),
+            (luma_norm + self.blue_green * chroma_b + self.red_green * chroma_r).clamp(0.0, 1.0),
+            (luma_norm + self.blue_coeff * chroma_b).clamp(0.0, 1.0),
+        ];
+        match self.hdr_kind {
+            HdrTransferKind::Pq => rgb_enc.map(pq_eotf_nits),
+            HdrTransferKind::Hlg => {
+                let scene = rgb_enc.map(hlg_inv_oetf);
+                let ys = (scene[0] * self.kr + scene[1] * self.kg + scene[2] * self.kb).max(0.0);
+                let gain = if ys > 1e-7 {
+                    1000.0 * ys.powf(0.2)
+                } else {
+                    0.0
+                };
+                scene.map(|c| c * gain)
+            }
+            HdrTransferKind::Sdr | HdrTransferKind::Dovi5 => {
+                rgb_enc.map(|c| srgb_to_linear_chan(c) * self.sdr_white_nits)
+            }
+        }
+    }
+
+    #[inline]
+    fn tone_map_and_blend_srgb(&self, rgb_nits: [f32; 3], sub: Option<[u8; 4]>) -> [u8; 4] {
+        let mut rgb_lin = if self.hdr_kind == HdrTransferKind::Sdr {
+            rgb_nits.map(|c| c.max(0.0) / self.sdr_white_nits.max(1.0))
+        } else {
+            let clamped = rgb_nits.map(|c| c.max(0.0));
+            let lum = (clamped[0] * self.w_luma[0]
+                + clamped[1] * self.w_luma[1]
+                + clamped[2] * self.w_luma[2])
+                .max(1e-6);
+            let sdr_lum = if self.bt_peak <= 204.0 {
+                lum.clamp(0.0, 203.0)
+            } else {
+                let e1 = (pq_oetf_from_nits(lum) / self.bt_max_lum).clamp(0.0, 1.0);
+                let mut e2 = e1;
+                if e1 >= self.bt_ks && (1.0 - self.bt_ks) > 1e-6 {
+                    let interp = ((e1 - self.bt_ks) / (1.0 - self.bt_ks)).clamp(0.0, 1.0);
+                    let t2 = interp * interp;
+                    let t3 = t2 * interp;
+                    e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * self.bt_ks
+                        + (t3 - 2.0 * t2 + interp) * (1.0 - self.bt_ks)
+                        + (-2.0 * t3 + 3.0 * t2) * self.bt_max_t;
+                }
+                pq_eotf_nits(e2 * self.bt_max_lum)
+            };
+            let k = sdr_lum / (lum * 203.0);
+            clamped.map(|c| c * k)
+        };
+
+        if self.is_2020_cs {
+            rgb_lin = bt2020_to_bt709(rgb_lin);
+        }
+        let l7 = (rgb_lin[0] * 0.2126 + rgb_lin[1] * 0.7152 + rgb_lin[2] * 0.0722).clamp(0.0, 1.0);
+        let min_c = rgb_lin[0].min(rgb_lin[1].min(rgb_lin[2]));
+        if min_c < 0.0 {
+            let desat = (l7 / (l7 - min_c).max(1e-6)).clamp(0.0, 1.0);
+            rgb_lin = rgb_lin.map(|c| l7 + (c - l7) * desat);
+        }
+        let max_c = rgb_lin[0].max(rgb_lin[1].max(rgb_lin[2]));
+        if max_c > 1.0 {
+            let comp = ((1.0 - l7) / (max_c - l7).max(1e-6)).clamp(0.0, 1.0);
+            rgb_lin = rgb_lin.map(|c| l7 + (c - l7) * comp);
+        }
+        if let Some(sub) = sub {
+            let sub_a = f32::from(sub[3]) / 255.0;
+            if sub_a > 1e-5 {
+                let inv_a = 1.0 - sub_a;
+                rgb_lin = [
+                    srgb_to_linear_chan(f32::from(sub[0]) / 255.0 / sub_a) * sub_a
+                        + rgb_lin[0] * inv_a,
+                    srgb_to_linear_chan(f32::from(sub[1]) / 255.0 / sub_a) * sub_a
+                        + rgb_lin[1] * inv_a,
+                    srgb_to_linear_chan(f32::from(sub[2]) / 255.0 / sub_a) * sub_a
+                        + rgb_lin[2] * inv_a,
+                ];
+            }
+        }
+        [
+            f32_to_u8(linear_to_srgb_chan(rgb_lin[0])),
+            f32_to_u8(linear_to_srgb_chan(rgb_lin[1])),
+            f32_to_u8(linear_to_srgb_chan(rgb_lin[2])),
+            255,
+        ]
+    }
+
+    #[inline]
+    fn yuv_to_srgb_pixel(&self, y_raw: f32, uv_raw: [f32; 2], sub: Option<[u8; 4]>) -> [u8; 4] {
+        let rgb_nits = self.sample_rgb_nits(y_raw, uv_raw);
+        self.tone_map_and_blend_srgb(rgb_nits, sub)
+    }
+}
+
+fn overlay_hits_row(overlay: &render::SubtitleOverlay, py: u32) -> bool {
+    if overlay.regions().is_empty() {
+        let r = overlay.rect();
+        r.width() > 0 && py >= r.y && py < r.bottom
+    } else {
+        overlay
+            .regions()
+            .iter()
+            .any(|reg| reg.rect.width() > 0 && py >= reg.rect.y && py < reg.rect.bottom)
+    }
+}
+
+fn blend_overlay_rect_sdr(
+    rgba: &[u8],
+    rect: render::OverlayRect,
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    let rw = rect.width() as usize;
+    let rh = rect.height() as usize;
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let x0 = (rect.x as usize).min(w);
+    let x1 = (rect.right as usize).min(w);
+    let y0 = (rect.y as usize).min(h);
+    let y1 = (rect.bottom as usize).min(h);
+    let rx0 = rect.x as usize;
+    let ry0 = rect.y as usize;
+    for py in y0..y1 {
+        let ly = py - ry0;
+        let Some(src_row) = rgba.get((ly * rw) * 4..((ly + 1) * rw) * 4) else {
+            break;
+        };
+        let dst_row_off = py * w * 4;
+        for px in x0..x1 {
+            let lx = px - rx0;
+            let s_off = lx * 4;
+            let sa = src_row[s_off + 3];
+            if sa == 0 {
+                continue;
+            }
+            let d_off = dst_row_off + px * 4;
+            if sa == 255 {
+                out[d_off] = src_row[s_off];
+                out[d_off + 1] = src_row[s_off + 1];
+                out[d_off + 2] = src_row[s_off + 2];
+                out[d_off + 3] = 255;
+            } else {
+                let sub_a = f32::from(sa) / 255.0;
+                let inv_a = 1.0 - sub_a;
+                out[d_off] = f32_to_u8(
+                    f32::from(src_row[s_off]) / 255.0 + (f32::from(out[d_off]) / 255.0) * inv_a,
+                );
+                out[d_off + 1] = f32_to_u8(
+                    f32::from(src_row[s_off + 1]) / 255.0
+                        + (f32::from(out[d_off + 1]) / 255.0) * inv_a,
+                );
+                out[d_off + 2] = f32_to_u8(
+                    f32::from(src_row[s_off + 2]) / 255.0
+                        + (f32::from(out[d_off + 2]) / 255.0) * inv_a,
+                );
+                out[d_off + 3] = 255;
+            }
+        }
+    }
+}
+
+fn render_yuv_sdr_p010_full(
+    planes: &YuvPlaneView<'_>,
+    width: usize,
+    height: usize,
+    params: &SdrParams,
+    out: &mut [u8],
+) -> Option<()> {
+    let last_ch_x = planes.ch_w.checked_sub(1)?;
+    let last_ch_row = planes.ch_h.checked_sub(1)?;
+    let luma_row_bytes = width.checked_mul(2)?;
+    let chroma_row_bytes = (width.saturating_sub(1) >> 1)
+        .min(last_ch_x)
+        .saturating_add(1)
+        .checked_mul(4)?;
+    let last_row = i32::try_from(last_ch_row).ok()?;
+    for py in 0..height {
+        let luma_off = py.checked_mul(planes.stride_y)?;
+        let luma_row = planes
+            .luma
+            .get(luma_off..luma_off.checked_add(luma_row_bytes)?)?;
+        let py_i = i32::try_from(py).ok()?;
+        let y_idx = (py_i * 2 - 1) >> 2;
+        let row0 = usize::try_from(y_idx.max(0)).ok()?;
+        let row1 = usize::try_from((y_idx + 1).min(last_row).max(0)).ok()?;
+        let chroma_off0 = row0.checked_mul(planes.stride_uv)?;
+        let chroma_off1 = row1.checked_mul(planes.stride_uv)?;
+        let c0_row = planes
+            .chroma
+            .get(chroma_off0..chroma_off0.checked_add(chroma_row_bytes)?)?;
+        let c1_row = planes
+            .chroma
+            .get(chroma_off1..chroma_off1.checked_add(chroma_row_bytes)?)?;
+        let weight = if (py & 1) != 0 { 1 } else { 3 };
+        let inv_weight = 4 - weight;
+        let dst_row = &mut out[py * width * 4..(py + 1) * width * 4];
+        for px in 0..width {
+            let y_off = px * 2;
+            let y_raw = u32::from(u16::from_le_bytes([luma_row[y_off], luma_row[y_off + 1]]));
+            let luma10 = (i32::try_from(y_raw >> 6).ok()? + 2) >> 2;
+            let cx = (px >> 1).min(last_ch_x);
+            let chroma_byte_off = cx * 4;
+            let a0 = i32::from(
+                u16::from_le_bytes([c0_row[chroma_byte_off], c0_row[chroma_byte_off + 1]]) >> 6,
+            ) << 5;
+            let a1 = i32::from(
+                u16::from_le_bytes([c0_row[chroma_byte_off + 2], c0_row[chroma_byte_off + 3]]) >> 6,
+            ) << 5;
+            let b0 = i32::from(
+                u16::from_le_bytes([c1_row[chroma_byte_off], c1_row[chroma_byte_off + 1]]) >> 6,
+            ) << 5;
+            let b1 = i32::from(
+                u16::from_le_bytes([c1_row[chroma_byte_off + 2], c1_row[chroma_byte_off + 3]]) >> 6,
+            ) << 5;
+            let cb = ((a0 * inv_weight + b0 * weight + 256) >> 9).clamp(0, 255);
+            let cr = ((a1 * inv_weight + b1 * weight + 256) >> 9).clamp(0, 255);
+            let off_r = ((cr * params.coeff10[0]) >> 16) - (params.coeff10[0] >> 9);
+            let off_g = (((cr * params.coeff10[2]) >> 16) - (params.coeff10[2] >> 9))
+                + (((cb * params.coeff10[3]) >> 16) - (params.coeff10[3] >> 9));
+            let off_b = ((cb * params.coeff10[1]) >> 16) - (params.coeff10[1] >> 9);
+            let red =
+                (((luma10 + off_r) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
+            let green =
+                (((luma10 + off_g) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
+            let blue =
+                (((luma10 + off_b) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
+            let d_off = px * 4;
+            dst_row[d_off] = u8::try_from(red).unwrap_or(0);
+            dst_row[d_off + 1] = u8::try_from(green).unwrap_or(0);
+            dst_row[d_off + 2] = u8::try_from(blue).unwrap_or(0);
+            dst_row[d_off + 3] = 255;
+        }
+    }
+    Some(())
+}
+
+fn render_yuv_sdr_nv12_full(
+    planes: &YuvPlaneView<'_>,
+    width: usize,
+    height: usize,
+    params: &SdrParams,
+    out: &mut [u8],
+) -> Option<()> {
+    let last_ch_x = planes.ch_w.checked_sub(1)?;
+    let last_ch_row = planes.ch_h.checked_sub(1)?;
+    let chroma_row_bytes = (width.saturating_sub(1) >> 1)
+        .min(last_ch_x)
+        .saturating_add(1)
+        .checked_mul(2)?;
+    for py in 0..height {
+        let luma_off = py.checked_mul(planes.stride_y)?;
+        let luma_row = planes.luma.get(luma_off..luma_off.checked_add(width)?)?;
+        let cy = (py >> 1).min(last_ch_row);
+        let chroma_row_off = cy.checked_mul(planes.stride_uv)?;
+        let c_row = planes
+            .chroma
+            .get(chroma_row_off..chroma_row_off.checked_add(chroma_row_bytes)?)?;
+        let dst_row = &mut out[py * width * 4..(py + 1) * width * 4];
+        for (px, &luma_byte) in luma_row.iter().enumerate().take(width) {
+            let luma = i32::from(luma_byte);
+            let uv_off = (px >> 1).min(last_ch_x) * 2;
+            let cb = i32::from(c_row[uv_off]) - 128;
+            let cr = i32::from(c_row[uv_off + 1]) - 128;
+            let val = ((luma - params.offset8) * params.scale8) >> 13;
+            let red = (val + ((cr * params.coeff8[0]) >> 13)).clamp(0, 255);
+            let green = (val + ((cr * params.coeff8[2]) >> 13) + ((cb * params.coeff8[3]) >> 13))
+                .clamp(0, 255);
+            let blue = (val + ((cb * params.coeff8[1]) >> 13)).clamp(0, 255);
+            let d_off = px * 4;
+            dst_row[d_off] = u8::try_from(red).unwrap_or(0);
+            dst_row[d_off + 1] = u8::try_from(green).unwrap_or(0);
+            dst_row[d_off + 2] = u8::try_from(blue).unwrap_or(0);
+            dst_row[d_off + 3] = 255;
+        }
+    }
+    Some(())
+}
+
+fn render_yuv_sdr_passthrough_full(
+    planes: &YuvPlaneView<'_>,
+    width: usize,
+    height: usize,
+    config: &render::yuv::VideoColorConfig,
+    overlay: Option<&render::SubtitleOverlay>,
+    out: &mut [u8],
+) -> Option<()> {
+    let params = SdrParams::from_config(config);
+    if planes.depth == 10 {
+        render_yuv_sdr_p010_full(planes, width, height, &params, out)?;
+    } else {
+        render_yuv_sdr_nv12_full(planes, width, height, &params, out)?;
+    }
+    if let Some(ov) = overlay {
+        if ov.regions().is_empty() {
+            blend_overlay_rect_sdr(ov.rgba(), ov.rect(), width, height, out);
+        } else {
+            for reg in ov.regions() {
+                if let Some(len) = (reg.rect.width() as usize)
+                    .checked_mul(reg.rect.height() as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    && let Some(slice) = ov.rgba().get(reg.rgba_offset..reg.rgba_offset + len)
+                {
+                    blend_overlay_rect_sdr(slice, reg.rect, width, height, out);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn render_yuv_hdr_to_srgb_full(
+    planes: &YuvPlaneView<'_>,
+    width: usize,
+    height: usize,
+    config: &render::yuv::VideoColorConfig,
+    overlay: Option<&render::SubtitleOverlay>,
+    out: &mut [u8],
+) -> Option<()> {
+    let is_10 = planes.depth == 10;
+    let params = HdrParams::from_config(config, is_10);
+    let last_ch_x = planes.ch_w.checked_sub(1)?;
+    let last_ch_row = planes.ch_h.checked_sub(1)?;
+    let denom = if is_10 { 1023.0 } else { 255.0 };
+    let luma_row_bytes = if is_10 { width.checked_mul(2)? } else { width };
+    let chroma_row_bytes = planes.ch_w.checked_mul(if is_10 { 4 } else { 2 })?;
+
+    for py in 0..height {
+        let luma_off = py.checked_mul(planes.stride_y)?;
+        let luma_row = planes
+            .luma
+            .get(luma_off..luma_off.checked_add(luma_row_bytes)?)?;
+        let pos_y = ((py as f32) * 0.5 - 0.25).max(0.0);
+        let by = pos_y.floor() as usize;
+        let fy = pos_y - pos_y.floor();
+        let y0 = by.min(last_ch_row);
+        let y1 = (by + 1).min(last_ch_row);
+        let chroma_off0 = y0.checked_mul(planes.stride_uv)?;
+        let chroma_off1 = y1.checked_mul(planes.stride_uv)?;
+        let c0_row = planes
+            .chroma
+            .get(chroma_off0..chroma_off0.checked_add(chroma_row_bytes)?)?;
+        let c1_row = planes
+            .chroma
+            .get(chroma_off1..chroma_off1.checked_add(chroma_row_bytes)?)?;
+        let row_ov =
+            overlay.filter(|ov| u32::try_from(py).is_ok_and(|py_u| overlay_hits_row(ov, py_u)));
+        let dst_row = &mut out[py * width * 4..(py + 1) * width * 4];
+
+        for px in 0..width {
+            let y_raw = if is_10 {
+                let raw = u32::from(u16::from_le_bytes([luma_row[px * 2], luma_row[px * 2 + 1]]));
+                ((raw >> 6) as f32) / denom
+            } else {
+                f32::from(luma_row[px]) / denom
+            };
+            let pos_x = ((px as f32) * 0.5 - 0.25).max(0.0);
+            let bx = pos_x.floor() as usize;
+            let fx = pos_x - pos_x.floor();
+            let x0 = bx.min(last_ch_x);
+            let x1 = (bx + 1).min(last_ch_x);
+            let (c00, c10, c01, c11) = if is_10 {
+                let sample = |row: &[u8], cx: usize| -> [f32; 2] {
+                    let byte_off = cx * 4;
+                    let u_raw = u16::from_le_bytes([row[byte_off], row[byte_off + 1]]) >> 6;
+                    let v_raw = u16::from_le_bytes([row[byte_off + 2], row[byte_off + 3]]) >> 6;
+                    [f32::from(u_raw) / 1023.0, f32::from(v_raw) / 1023.0]
+                };
+                (
+                    sample(c0_row, x0),
+                    sample(c0_row, x1),
+                    sample(c1_row, x0),
+                    sample(c1_row, x1),
+                )
+            } else {
+                let sample = |row: &[u8], cx: usize| -> [f32; 2] {
+                    let byte_off = cx * 2;
+                    [
+                        f32::from(row[byte_off]) / 255.0,
+                        f32::from(row[byte_off + 1]) / 255.0,
+                    ]
+                };
+                (
+                    sample(c0_row, x0),
+                    sample(c0_row, x1),
+                    sample(c1_row, x0),
+                    sample(c1_row, x1),
+                )
+            };
+            let uv_raw = [
+                (c00[0] + (c10[0] - c00[0]) * fx) * (1.0 - fy)
+                    + (c01[0] + (c11[0] - c01[0]) * fx) * fy,
+                (c00[1] + (c10[1] - c00[1]) * fx) * (1.0 - fy)
+                    + (c01[1] + (c11[1] - c01[1]) * fx) * fy,
+            ];
+            let sub = row_ov.and_then(|ov| sample_overlay_rgba(ov, px, py));
+            let rgba = params.yuv_to_srgb_pixel(y_raw, uv_raw, sub);
+            let d_off = px * 4;
+            dst_row[d_off..d_off + 4].copy_from_slice(&rgba);
+        }
+    }
+    Some(())
+}
+
+/// Renders an entire [`ReadyYuv`] frame into a tightly-packed native source-resolution (`w * h * 4`)
+/// RGBA8 buffer, hoisting per-frame color constants outside the pixel loops.
+fn render_ready_yuv_full_rgba(
+    frame: &ReadyFrame,
+    yuv: &crate::video_player::ReadyYuv,
+    w: usize,
+    h: usize,
+    include_overlay: bool,
+) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let total_bytes = w.checked_mul(h)?.checked_mul(4)?;
+    let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
+    let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
+    let overlay = if include_overlay {
+        yuv.overlay.as_deref()
+    } else {
+        None
+    };
+    let mut out = vec![0u8; total_bytes];
+    if matches!(
+        config.hdr_output,
+        render::yuv::HdrOutputMode::EncodedPassthrough
+    ) {
+        render_yuv_sdr_passthrough_full(&planes, w, h, &config, overlay, &mut out)?;
+    } else {
+        render_yuv_hdr_to_srgb_full(&planes, w, h, &config, overlay, &mut out)?;
+    }
+    Some(out)
+}
+
+/// Rotates a tightly-packed `(w x h)` RGBA8 buffer clockwise by `rot_deg` (`0`, `90`, `180`, `270`).
+fn rotate_rgba_cw(w: u32, h: u32, rgba: Vec<u8>, rot_deg: i32) -> (u32, u32, Vec<u8>) {
+    let norm = rot_deg.rem_euclid(360);
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || rgba.len() != wu.saturating_mul(hu).saturating_mul(4) {
+        return (w, h, rgba);
+    }
+    match norm {
+        90 => {
+            let mut out = vec![0u8; rgba.len()];
+            for y in 0..hu {
+                let dst_x = hu - 1 - y;
+                let src_row = y * wu * 4;
+                for x in 0..wu {
+                    let s = src_row + x * 4;
+                    let d = (x * hu + dst_x) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        180 => {
+            let mut out = vec![0u8; rgba.len()];
+            for y in 0..hu {
+                let dst_row = (hu - 1 - y) * wu * 4;
+                let src_row = y * wu * 4;
+                for x in 0..wu {
+                    let s = src_row + x * 4;
+                    let d = dst_row + (wu - 1 - x) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (w, h, out)
+        }
+        270 => {
+            let mut out = vec![0u8; rgba.len()];
+            for y in 0..hu {
+                let src_row = y * wu * 4;
+                for x in 0..wu {
+                    let dst_y = wu - 1 - x;
+                    let s = src_row + x * 4;
+                    let d = (dst_y * hu + y) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        _ => (w, h, rgba),
+    }
 }
 
 fn resolve_yuv_plane_view<'a>(
@@ -1118,6 +1720,99 @@ impl VideoProvider for NativeVideo {
             .filter(|frame| frame.yuv.is_none())
             .map(ReadyFrame::software_rgba)
     }
+    fn capture_snapshot_rgba(&mut self, frame: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.presented_frame_exact(frame) {
+            self.send_frame_request(frame, false, false);
+            let _ = self.handle.wait_frame_arrival(
+                frame as usize,
+                self.frame_request,
+                std::time::Duration::from_millis(250),
+            );
+            let mut deferred = std::mem::take(&mut self.deferred_events);
+            let mut events = self.handle.drain_events().into_iter().peekable();
+            while let Some(evt) = events.next() {
+                self.handle_player_event(evt, &mut events, &mut deferred);
+            }
+            self.adopt_uploaded_frame();
+            self.deferred_events = deferred;
+            if self
+                .latest
+                .as_ref()
+                .is_none_or(|f| f.frame_index != frame as usize)
+                && let Some((uploaded, current)) = self.gpu.as_mut().and_then(|gpu| {
+                    gpu.wait_completed(
+                        self.min_accepted_request,
+                        std::time::Duration::from_millis(100),
+                    )
+                })
+            {
+                let show = current
+                    && self
+                        .latest
+                        .as_ref()
+                        .is_none_or(|cur| uploaded.request >= cur.request);
+                self.finish_frame(uploaded, show);
+            }
+        }
+        if let Some(ref f) = self.latest
+            && f.frame_index == frame as usize
+        {
+            if let Some(ref yuv) = f.yuv {
+                let w = usize::try_from(f.width).ok()?;
+                let h = usize::try_from(f.height).ok()?;
+                let rgba = render_ready_yuv_full_rgba(f, yuv, w, h, !raw)?;
+                return Some(rotate_rgba_cw(
+                    f.width,
+                    f.height,
+                    rgba,
+                    self.display_rotation_deg,
+                ));
+            }
+            let expected = usize::try_from(self.width)
+                .ok()
+                .and_then(|w| {
+                    usize::try_from(self.height)
+                        .ok()
+                        .and_then(|h| w.checked_mul(h))
+                })
+                .and_then(|px| px.checked_mul(4));
+            if !raw
+                && f.width == self.width
+                && f.height == self.height
+                && expected.is_some_and(|exp| exp > 0 && f.software_rgba().len() == exp)
+            {
+                let rgba = f.software_rgba().to_vec();
+                return Some(rotate_rgba_cw(
+                    self.width,
+                    self.height,
+                    rgba,
+                    self.display_rotation_deg,
+                ));
+            }
+        }
+        if !raw {
+            return None;
+        }
+        let expected = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))?;
+        let mut src = self.raw_frame_source()?;
+        let mut buf = Vec::new();
+        if src.read_raw_rgba_frame(frame, &mut buf) && buf.len() == expected {
+            return Some(rotate_rgba_cw(
+                self.width,
+                self.height,
+                buf,
+                self.display_rotation_deg,
+            ));
+        }
+        None
+    }
     fn frame_image(&self, _frame: u32) -> Option<&Arc<egui::ColorImage>> {
         self.latest.as_ref()?.preview_image.as_ref()
     }
@@ -1173,16 +1868,20 @@ impl VideoProvider for NativeVideo {
         self.send_frame_request(frame, true, self.gpu.is_some());
     }
     fn set_subtitles(&mut self, ass_text: String) {
+        let non_empty = !ass_text.trim().is_empty();
         if self.handle.queue_ass_memory(ass_text).is_ok() {
             self.playback_snapshot = false;
+            self.has_loaded_static_header = non_empty;
         }
     }
     fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        let non_empty = !ass_text.trim().is_empty();
         if self.subtitle_epoch.is_none_or(|last| epoch > last)
             && self.handle.queue_ass_memory(ass_text).is_ok()
         {
             self.subtitle_epoch = Some(epoch);
             self.playback_snapshot = false;
+            self.has_loaded_static_header = non_empty;
         }
     }
     fn set_subtitles_events_raw_with_epoch(&mut self, events_text: String, epoch: u64) -> bool {
@@ -1218,7 +1917,29 @@ impl VideoProvider for NativeVideo {
         }
         self.subtitle_epoch = Some(epoch);
         self.playback_snapshot = true;
+        self.has_loaded_static_header = true;
         true
+    }
+    fn invalidate_static_subtitle_header(&mut self) {
+        NativeVideo::invalidate_static_subtitle_header(self);
+    }
+    fn set_playback_events_raw_with_epoch(&mut self, events_raw: String, epoch: u64) -> bool {
+        NativeVideo::set_playback_events_raw_with_epoch(self, events_raw, epoch)
+    }
+    fn set_playback_subtitles_arc_with_epoch(
+        &mut self,
+        script: Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        NativeVideo::set_playback_subtitles_arc_with_epoch(
+            self,
+            script,
+            edit,
+            reuse_snapshot,
+            epoch,
+        )
     }
     fn display_rotation_deg(&self) -> i32 {
         self.display_rotation_deg
@@ -1589,6 +2310,45 @@ mod tests {
         provider.set_subtitles_with_epoch(String::new(), 6);
         assert!(!provider.playback_snapshot);
         assert_eq!(provider.last_subtitle_epoch(), 6);
+    }
+
+    #[test]
+    fn opus4_native_video_playback_events_raw_requires_loaded_header_then_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        // Empty initial ASS means no static header is loaded yet -> falls back (`false`).
+        assert!(!provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A\n".to_owned(),
+            1
+        ));
+
+        // Loading full script marks header ready.
+        let script = Arc::new(ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value);
+        assert!(provider.set_playback_subtitles_arc_with_epoch(script, None, false, 2));
+        // Now fast events-only playback push returns `true` and advances epoch without setting `playback_snapshot`.
+        assert!(provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,B\n".to_owned(),
+            3
+        ));
+        assert_eq!(provider.last_subtitle_epoch(), 3);
+        assert!(!provider.playback_snapshot);
+
+        // Stale epoch is accepted as no-op (`true`), invalidating header makes next newer push return `false`.
+        assert!(provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Old\n".to_owned(),
+            2
+        ));
+        provider.invalidate_static_subtitle_header();
+        assert!(!provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,C\n".to_owned(),
+            4
+        ));
     }
 
     #[test]
@@ -2112,5 +2872,216 @@ mod tests {
                 && p010_px[3] == 255,
             "stride-padded P010 mid-gray should sample near 128, got {p010_px:?}"
         );
+    }
+
+    fn make_test_overlay_and_tiny_preview() -> (
+        Arc<render::SubtitleOverlay>,
+        usize,
+        usize,
+        Arc<egui::ColorImage>,
+    ) {
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        let mut ass_renderer = render::AssSubRenderer::new(W, H).unwrap();
+        let ass_script = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\
+                          [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                          Style: Default,Arial,48,&H0000FF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1\n\
+                          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                          Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\p1\\pos(960,540)}m 0 0 l 80 0 80 40 0 40{\\p0}\n";
+        ass_renderer.load_ass_memory(ass_script).unwrap();
+        let overlay = ass_renderer
+            .subtitle_overlay(1_000, W, H)
+            .expect("1080p subtitle overlay");
+        let ov_rect = overlay.rect();
+        assert!(ov_rect.width() > 0 && ov_rect.height() > 0);
+        let sub_x = (ov_rect.x + ov_rect.width() / 2) as usize;
+        let sub_y = (ov_rect.y + ov_rect.height() / 2) as usize;
+        let tiny_preview = Arc::new(egui::ColorImage::filled(
+            [160, 90],
+            egui::Color32::from_rgb(200, 10, 10),
+        ));
+        (overlay, sub_x, sub_y, tiny_preview)
+    }
+
+    #[test]
+    fn task_a_native_1080p_nv12_snapshots_ignore_small_preview_and_rotate() {
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        const WU: usize = W as usize;
+        const HU: usize = H as usize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        provider.width = W;
+        provider.height = H;
+
+        let (overlay, sub_x, sub_y, tiny_preview) = make_test_overlay_and_tiny_preview();
+        let mut nv12_planes = vec![235u8; WU * HU];
+        nv12_planes.extend(std::iter::repeat_n(128u8, WU * (HU / 2)));
+        let nv12_frame = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 5,
+            pts_ms: 200,
+            source_pts: None,
+            exact: true,
+            width: W,
+            height: H,
+            rgba: Vec::new(),
+            preview_image: Some(tiny_preview),
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                strides: [W, W],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    colorspace: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(nv12_planes)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: Some(overlay),
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let nv12_yuv = nv12_frame.yuv.as_ref().unwrap();
+        let nv12_sub = render_ready_yuv_full_rgba(&nv12_frame, nv12_yuv, WU, HU, true).unwrap();
+        let nv12_raw = render_ready_yuv_full_rgba(&nv12_frame, nv12_yuv, WU, HU, false).unwrap();
+        assert_eq!(nv12_sub.len(), 8_294_400);
+        assert_eq!(nv12_raw.len(), 8_294_400);
+        let sub_off = (sub_y * WU + sub_x) * 4;
+        assert!(
+            nv12_sub[sub_off + 1] > 200 && nv12_sub[sub_off] < 32,
+            "NV12 snapshot with overlay must include green subtitle at ({sub_x},{sub_y})"
+        );
+        assert_eq!(&nv12_raw[sub_off..sub_off + 4], &[255, 255, 255, 255]);
+        assert_eq!(&nv12_raw[0..4], &[255, 255, 255, 255]);
+
+        provider.latest = Some(nv12_frame);
+        let (sw, sh, snap_sub) = provider.capture_snapshot_rgba(5, false).unwrap();
+        assert_eq!((sw, sh), (W, H));
+        assert_eq!(snap_sub.len(), 8_294_400);
+        let (rw, rh, snap_raw) = provider.capture_snapshot_rgba(5, true).unwrap();
+        assert_eq!((rw, rh), (W, H));
+        assert_eq!(snap_raw, nv12_raw);
+
+        provider.display_rotation_deg = 90;
+        let (rot_w, rot_h, rot_snap) = provider.capture_snapshot_rgba(5, false).unwrap();
+        assert_eq!((rot_w, rot_h), (H, W));
+        assert_eq!(rot_snap.len(), 8_294_400);
+        let rot_x = HU - 1 - sub_y;
+        let rot_y = sub_x;
+        let rot_off = (rot_y * HU + rot_x) * 4;
+        assert!(
+            rot_snap[rot_off + 1] > 200 && rot_snap[rot_off] < 32,
+            "rotated 90deg snapshot must move subtitle pixel to ({rot_x},{rot_y})"
+        );
+    }
+
+    #[test]
+    fn task_a_native_1080p_p010_hdr_snapshots_ignore_small_preview() {
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        const WU: usize = W as usize;
+        const HU: usize = H as usize;
+
+        let (overlay, sub_x, sub_y, tiny_preview) = make_test_overlay_and_tiny_preview();
+        let sub_off = (sub_y * WU + sub_x) * 4;
+        let mut p010_planes = vec![0u8; WU * HU * 2 + (WU / 2) * (HU / 2) * 4];
+        for px_pair in p010_planes[..WU * HU * 2].as_chunks_mut::<2>().0 {
+            px_pair.copy_from_slice(&(512u16 << 6).to_le_bytes());
+        }
+        for uv_chunk in p010_planes[WU * HU * 2..].as_chunks_mut::<2>().0 {
+            uv_chunk.copy_from_slice(&(512u16 << 6).to_le_bytes());
+        }
+        let p010_frame = ReadyFrame {
+            generation: 2,
+            request: 2,
+            frame_index: 6,
+            pts_ms: 240,
+            source_pts: None,
+            exact: true,
+            width: W,
+            height: H,
+            rgba: Vec::new(),
+            preview_image: Some(tiny_preview),
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 10,
+                strides: [W * 2, W * 2],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 9,
+                    transfer: 16,
+                },
+                props: media::VideoFrameProps {
+                    colorspace: 9,
+                    primaries: 9,
+                    transfer: 16,
+                    mastering_max_nits: 1000.0,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: render::yuv::HdrOutputMode::ToneMapSdr,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(p010_planes)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: Some(overlay),
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let p010_yuv = p010_frame.yuv.as_ref().unwrap();
+        let p010_sub = render_ready_yuv_full_rgba(&p010_frame, p010_yuv, WU, HU, true).unwrap();
+        let p010_raw = render_ready_yuv_full_rgba(&p010_frame, p010_yuv, WU, HU, false).unwrap();
+        assert_eq!(p010_sub.len(), 8_294_400);
+        assert_eq!(p010_raw.len(), 8_294_400);
+        assert!(
+            p010_sub[sub_off + 1] > 200 && p010_sub[sub_off] < 32,
+            "P010 HDR snapshot with overlay must include green subtitle"
+        );
+        assert_eq!(&p010_sub[0..4], &p010_raw[0..4]);
+        assert_eq!(&p010_raw[sub_off..sub_off + 4], &p010_raw[0..4]);
+    }
+
+    #[test]
+    fn task_a_rotate_rgba_cw_covers_all_quadrants() {
+        let src: Vec<u8> = (0..6u8).flat_map(|i| [i, i * 10, 0, 255]).collect();
+        let (w0, h0, r0) = rotate_rgba_cw(3, 2, src.clone(), 0);
+        assert_eq!((w0, h0, r0), (3, 2, src.clone()));
+        let (w90, h90, r90) = rotate_rgba_cw(3, 2, src.clone(), 90);
+        assert_eq!((w90, h90), (2, 3));
+        assert_eq!(r90[0], 3);
+        assert_eq!(r90[4], 0);
+        let (w180, h180, r180) = rotate_rgba_cw(3, 2, src.clone(), 180);
+        assert_eq!((w180, h180), (3, 2));
+        assert_eq!(r180[0], 5);
+        assert_eq!(r180[20], 0);
+        let (w270, h270, r270) = rotate_rgba_cw(3, 2, src, 270);
+        assert_eq!((w270, h270), (2, 3));
+        assert_eq!(r270[0], 2);
+        assert_eq!(r270[4 * 4], 0);
     }
 }

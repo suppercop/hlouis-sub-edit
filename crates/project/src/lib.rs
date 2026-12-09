@@ -271,13 +271,77 @@ fn insert_missing_str(
     }
 }
 
+/// Result of computing `[Aegisub Project Garbage]` updates without cloning `[Events]` or `[Styles]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GarbageSectionPatch {
+    Unchanged,
+    Removed(usize),
+    Replaced {
+        index: usize,
+        section: KeyValueSection,
+        invalidate_line_endings: bool,
+    },
+    Inserted {
+        index: usize,
+        section: KeyValueSection,
+    },
+}
+
+/// Computes an out-of-place [`GarbageSectionPatch`] for `script` and `links` without cloning `[Events]`.
+#[must_use]
+pub fn patch_project_garbage(script: &ScriptFile, links: &ProjectLinks) -> GarbageSectionPatch {
+    let existing = script
+        .sections
+        .iter()
+        .rposition(|s| matches!(s, Section::AegisubGarbage(_)));
+    let Some(index) = existing else {
+        if links.is_empty() {
+            return GarbageSectionPatch::Unchanged;
+        }
+        let insert_pos = script
+            .sections
+            .iter()
+            .rposition(|s| matches!(s, Section::ScriptInfo(_)))
+            .map_or(0, |i| i + 1);
+        let mut sec = KeyValueSection {
+            header: "[Aegisub Project Garbage]".to_owned(),
+            entries: vec![KeyValueEntry::Blank],
+        };
+        let (_, has_content) = write_project_links_in_section(&mut sec, links);
+        return if has_content {
+            GarbageSectionPatch::Inserted {
+                index: insert_pos,
+                section: sec,
+            }
+        } else {
+            GarbageSectionPatch::Unchanged
+        };
+    };
+
+    let Some(Section::AegisubGarbage(orig)) = script.sections.get(index) else {
+        return GarbageSectionPatch::Unchanged;
+    };
+    let mut sec = orig.clone();
+    let (line_count_changed, has_content) = write_project_links_in_section(&mut sec, links);
+    if !has_content {
+        GarbageSectionPatch::Removed(index)
+    } else if sec == *orig {
+        GarbageSectionPatch::Unchanged
+    } else {
+        GarbageSectionPatch::Replaced {
+            index,
+            section: sec,
+            invalidate_line_endings: line_count_changed,
+        }
+    }
+}
+
 /// Writes `links` into `[Aegisub Project Garbage]` on `script`, preserving all unknown keys
 /// and leaving untouched entries byte-identical (never touching `[Events]`).
 ///
 /// Legacy `Audio URI` entries are removed on write (canonicalized to `Audio File` when
 /// `links.audio_file` is `Some`, or cleared completely when `None`) so cleared audio is never
 /// resurrected on subsequent reads.
-#[allow(clippy::too_many_lines)]
 pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
     // If nothing to write and section doesn't exist, keep script completely untouched.
     if links.is_empty() && script.aegisub_garbage().is_none() {
@@ -286,6 +350,19 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
 
     let initial_sections = script.sections.len();
     let sec = ensure_garbage_section_mut(script);
+    let (line_count_changed, has_content) = write_project_links_in_section(sec, links);
+    if !has_content {
+        script
+            .sections
+            .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
+        script.line_endings = None;
+    } else if script.sections.len() != initial_sections || line_count_changed {
+        script.line_endings = None;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_project_links_in_section(sec: &mut KeyValueSection, links: &ProjectLinks) -> (bool, bool) {
     let mut seen: u16 = 0;
     let before_retain = sec.entries.len();
 
@@ -446,14 +523,7 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         .entries
         .iter()
         .any(|e| !matches!(e, KeyValueEntry::Blank));
-    if !has_content {
-        script
-            .sections
-            .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
-        script.line_endings = None;
-    } else if script.sections.len() != initial_sections || line_count_changed {
-        script.line_endings = None;
-    }
+    (line_count_changed, has_content)
 }
 
 #[inline]
@@ -958,6 +1028,144 @@ fn split_unc_root(s: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+/// Extracts `(server, share)` from a regular (`\\server\share\...`, `//server/share/...`)
+/// or extended (`\\?\UNC\server\share\...`) UNC path without allocating or hitting I/O.
+#[inline]
+fn extract_unc_root(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    // Match `\\?\UNC\...` or `//?/UNC/...` (case-insensitive for `UNC`).
+    if bytes.len() >= 8
+        && ((bytes[0] == b'\\' && bytes[1] == b'\\' && bytes[3] == b'\\')
+            || (bytes[0] == b'/' && bytes[1] == b'/' && bytes[3] == b'/'))
+        && bytes[2] == b'?'
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && (bytes[7] == b'\\' || bytes[7] == b'/')
+    {
+        let tail = &path[8..];
+        if tail.starts_with(['\\', '/']) {
+            return None;
+        }
+        let (server, share, _) = split_unc_root(tail)?;
+        if server.is_empty() || share.is_empty() || server == "." || server == "?" {
+            return None;
+        }
+        return Some((server, share));
+    }
+
+    // Reject extended local (`\\?\C:\...`) and device (`\\.\...`) namespaces.
+    if path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+        || path.starts_with("//?/")
+        || path.starts_with("//./")
+    {
+        return None;
+    }
+
+    let tail = path
+        .strip_prefix(r"\\")
+        .or_else(|| path.strip_prefix("//"))?;
+    // A 3rd leading slash (e.g. `///tmp/a`) is not a UNC host.
+    if tail.starts_with(['\\', '/']) {
+        return None;
+    }
+    let (server, share, _) = split_unc_root(tail)?;
+    if server.is_empty() || share.is_empty() || server == "." || server == "?" {
+        return None;
+    }
+    Some((server, share))
+}
+
+#[inline]
+fn is_webdav_host_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'@' {
+            continue;
+        }
+        let after = &bytes[idx + 1..];
+        if after.len() >= 3
+            && after[..3].eq_ignore_ascii_case(b"ssl")
+            && (after.len() == 3 || after[3] == b'@')
+        {
+            return true;
+        }
+        let digit_end = after.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digit_end > 0 && (digit_end == after.len() || after[digit_end] == b'@') {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn contains_webdav_indicator(raw: &str) -> bool {
+    let has_drive_prefix = {
+        let b = raw.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    let is_posix_root = raw.starts_with('/') && !raw.starts_with("//");
+    let mut after_scheme = false;
+    for (idx, seg) in raw.split(['\\', '/']).filter(|s| !s.is_empty()).enumerate() {
+        if seg.eq_ignore_ascii_case("DavWWWRoot") {
+            return true;
+        }
+        // Check `@SSL` in any segment (either trailing `@SSL` or `@SSL@...`).
+        if let Some(pos) = seg.as_bytes().iter().position(|&b| b == b'@') {
+            let after = &seg.as_bytes()[pos + 1..];
+            if after.len() >= 3
+                && after[..3].eq_ignore_ascii_case(b"ssl")
+                && (after.len() == 3 || after[3] == b'@')
+            {
+                return true;
+            }
+        }
+        // Check `@<digits>` in a host-like component (leading host, URI authority, or WebDAV host).
+        let is_host_candidate = after_scheme || (!has_drive_prefix && !is_posix_root && idx == 0);
+        if is_host_candidate && is_webdav_host_segment(seg) {
+            return true;
+        }
+        after_scheme = seg.ends_with(':');
+    }
+    false
+}
+
+/// Returns `true` if `path` is a remote UNC path (`\\server\share`, `//server/share`), an
+/// extended/device Windows namespace (`\\?\...`, `\\.\...`), or contains `WebDAV` redirector
+/// indicators (`@SSL`, `@<port>` in a host component, or `DavWWWRoot`, case-insensitive).
+///
+/// Pure string/path classification: performs zero filesystem or network I/O.
+#[must_use]
+pub fn is_remote_or_device_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    contains_webdav_indicator(raw.as_ref())
+}
+
+/// Returns `true` if both `script_path` and `target_path` are UNC paths (regular `\\server\share`
+/// / `//server/share` or extended `\\?\UNC\server\share`) whose non-empty `server` and `share`
+/// match case-insensitively.
+///
+/// Pure string/path classification: performs zero filesystem or network I/O.
+#[must_use]
+pub fn shares_same_unc_root(script_path: &std::path::Path, target_path: &std::path::Path) -> bool {
+    let script_raw = script_path.to_string_lossy();
+    let target_raw = target_path.to_string_lossy();
+    match (
+        extract_unc_root(script_raw.as_ref()),
+        extract_unc_root(target_raw.as_ref()),
+    ) {
+        (Some((s1, h1)), Some((s2, h2))) => {
+            s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2)
+        }
+        _ => false,
+    }
+}
+
 /// Splits an absolute Windows drive (`C:\...`), UNC (`\\server\share\...`), or POSIX (`/...`)
 /// path into `(borrowed_root, normalized_components)`. Returns `None` for relative paths.
 fn split_win_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
@@ -1191,6 +1399,176 @@ Audio URI: ep01.mka
         assert_eq!(
             resolve_project_path("/home/user/subs", "/media/ep01.mkv"),
             "/media/ep01.mkv"
+        );
+    }
+
+    #[test]
+    fn remote_and_device_path_classifier_covers_unc_device_webdav_and_local() {
+        use std::path::Path;
+
+        // Remote UNC / forward UNC / extended / device paths -> true.
+        assert!(is_remote_or_device_path(Path::new(r"\\nas\anime\ep01.mkv")));
+        assert!(is_remote_or_device_path(Path::new("//nas/anime/ep01.mkv")));
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\?\UNC\nas\anime\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(r"\\?\C:\subs\ep01.ass")));
+        assert!(is_remote_or_device_path(Path::new(r"\\.\pipe\aegisub")));
+        assert!(is_remote_or_device_path(Path::new(r"\\.\PhysicalDrive0")));
+
+        // WebDAV indicators -> true (case-insensitive).
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\webdav.example.com@SSL\DavWWWRoot\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\webdav.example.com@8080\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"webdav.example.com@ssl\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"webdav.example.com@8443\share\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"C:\cache\davwwwroot\ep01.mkv"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            "http://example.com@8080/subs/ep01.mkv"
+        )));
+
+        // Normal local drive, relative, and POSIX paths -> false.
+        assert!(!is_remote_or_device_path(Path::new(r"C:\foo\bar.mkv")));
+        assert!(!is_remote_or_device_path(Path::new(
+            r"D:\Shows\studio\ep@60fps.mkv"
+        )));
+        assert!(!is_remote_or_device_path(Path::new(
+            r"E:\Media\demo@2026\bar.mkv"
+        )));
+        assert!(!is_remote_or_device_path(Path::new(r"raws\ep01.mkv")));
+        assert!(!is_remote_or_device_path(Path::new("../video/ep01.mkv")));
+        assert!(!is_remote_or_device_path(Path::new("/tmp/a.mkv")));
+    }
+
+    #[test]
+    fn shares_same_unc_root_matches_regular_and_extended_unc_case_insensitively() {
+        use std::path::Path;
+
+        // Regular & mixed-case & forward UNC & extended `\\?\UNC\` on same server+share.
+        assert!(shares_same_unc_root(
+            Path::new(r"\\NAS\Anime\Subs\ep01.ass"),
+            Path::new(r"\\nas\anime\Raws\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new("//NAS/Anime/Subs/ep01.ass"),
+            Path::new(r"\\nas\ANIME\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new(r"\\?\UNC\Nas\Anime\ep01.ass"),
+            Path::new(r"\\nas\anime\ep01.mkv")
+        ));
+        assert!(shares_same_unc_root(
+            Path::new(r"\\?\unc\NAS\Anime\a.ass"),
+            Path::new(r"//nas/anime/b.mkv")
+        ));
+
+        // Different share or different server -> false.
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS\Anime\ep01.ass"),
+            Path::new(r"\\NAS\Raws\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS1\Anime\ep01.ass"),
+            Path::new(r"\\NAS2\Anime\ep01.mkv")
+        ));
+
+        // Extended local, device, drive, missing-share UNC, POSIX paths -> false.
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\?\C:\subs\ep01.ass"),
+            Path::new(r"\\?\C:\subs\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\.\pipe\a"),
+            Path::new(r"\\.\pipe\b")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"C:\subs\ep01.ass"),
+            Path::new(r"C:\subs\ep01.mkv")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new(r"\\NAS"),
+            Path::new(r"\\NAS\")
+        ));
+        assert!(!shares_same_unc_root(
+            Path::new("///local/a"),
+            Path::new("///local/b")
+        ));
+    }
+
+    #[test]
+    fn patch_project_garbage_matches_write_project_links_byte_for_byte() {
+        use ass_core::{parse_ass, serialize_ass, serialize_ass_with_sections};
+
+        fn assert_patch_parity(raw: &str, links: &ProjectLinks) {
+            let script = parse_ass(raw).value;
+            let mut cloned = script.clone();
+            write_project_links(&mut cloned, links);
+            let expected = serialize_ass(&cloned);
+
+            let actual = match patch_project_garbage(&script, links) {
+                GarbageSectionPatch::Unchanged => serialize_ass(&script),
+                GarbageSectionPatch::Removed(idx) => {
+                    let secs: Vec<&Section> = script
+                        .sections
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| (i != idx).then_some(s))
+                        .collect();
+                    serialize_ass_with_sections(&script, &secs, false)
+                }
+                GarbageSectionPatch::Replaced {
+                    index,
+                    section,
+                    invalidate_line_endings,
+                } => {
+                    let wrapped = Section::AegisubGarbage(section);
+                    let secs: Vec<&Section> = script
+                        .sections
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| if i == index { &wrapped } else { s })
+                        .collect();
+                    serialize_ass_with_sections(&script, &secs, !invalidate_line_endings)
+                }
+                GarbageSectionPatch::Inserted { index, section } => {
+                    let wrapped = Section::AegisubGarbage(section);
+                    let mut secs: Vec<&Section> = Vec::with_capacity(script.sections.len() + 1);
+                    secs.extend(script.sections[..index].iter());
+                    secs.push(&wrapped);
+                    secs.extend(script.sections[index..].iter());
+                    serialize_ass_with_sections(&script, &secs, false)
+                }
+            };
+            assert_eq!(actual, expected);
+        }
+
+        let no_garbage = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        assert_patch_parity(no_garbage, &ProjectLinks::default());
+        let with_active = ProjectLinks {
+            active_line: Some(0),
+            scroll_position: Some(0),
+            ..ProjectLinks::default()
+        };
+        assert_patch_parity(no_garbage, &with_active);
+
+        let existing_garbage = "[Script Info]\nTitle: Test\n\n[Aegisub Project Garbage]\nActive Line: 3\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n";
+        assert_patch_parity(existing_garbage, &with_active);
+        assert_patch_parity(existing_garbage, &ProjectLinks::default());
+        assert_patch_parity(
+            existing_garbage,
+            &ProjectLinks {
+                active_line: Some(3),
+                ..ProjectLinks::default()
+            },
         );
     }
 }

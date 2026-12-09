@@ -222,6 +222,7 @@ pub fn start_mkv_preview_job(app: &mut EditorApp, track_num: u64) {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
+    app.shell.mkv_dialog.cancel_flag = Arc::new(AtomicBool::new(false));
     let mut worker_picker = app.shell.mkv_dialog.picker.clone();
     let wake = app.wake_ctx.clone();
     let cancel_t = Arc::clone(&cancel);
@@ -517,7 +518,6 @@ fn poll_scan_job(app: &mut EditorApp) {
         return;
     }
     let dismissed = job.cancel.load(Ordering::Relaxed)
-        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
         || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
     if dismissed {
         if let Some(mut cancelled_job) = app.transport.mkv_scan_job.take() {
@@ -600,7 +600,6 @@ fn poll_preview_job(app: &mut EditorApp) {
         return;
     };
     let dismissed = job.cancel.load(Ordering::Relaxed)
-        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
         || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
     if dismissed {
         if let Some(mut cancelled_job) = app.transport.mkv_preview_job.take() {
@@ -615,8 +614,7 @@ fn poll_preview_job(app: &mut EditorApp) {
             if let Some(mut done_job) = app.transport.mkv_preview_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
-            if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
-                || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
+            if app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
                 || app.mkv_source_path.as_ref() != Some(&res.path)
                 || res.track_number != expected_track
             {
@@ -669,7 +667,6 @@ fn poll_import_job(app: &mut EditorApp) {
         return;
     }
     let dismissed = job.cancel.load(Ordering::Relaxed)
-        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
         || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
     if dismissed {
         if let Some(mut cancelled_job) = app.transport.mkv_import_job.take() {
@@ -725,6 +722,50 @@ fn poll_import_job(app: &mut EditorApp) {
                 retire_handle(app, done_job.handle.take());
             }
             app.shell.mkv_dialog.in_progress = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::ScriptFile;
+    use mkv_import::TrackPickerModel;
+    use ui_mkv_import::MkvImportDialogState;
+
+    #[test]
+    fn mkv_preview_works_after_cancel_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_mkv = dir.path().join("sample.mkv");
+        std::fs::write(&bad_mkv, b"not an mkv").expect("write");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.mkv_source_path = Some(bad_mkv.clone());
+        app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+        app.shell.mkv_dialog = MkvImportDialogState::from_picker(TrackPickerModel::default());
+
+        // Cancel reading sets the current cancel_flag so callers and active jobs observe cancellation.
+        cancel_mkv_jobs(&mut app);
+        assert!(app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed));
+
+        // Simulate stale shared cancel flag left true before a preview request.
+        app.shell
+            .mkv_dialog
+            .cancel_flag
+            .store(true, Ordering::Relaxed);
+        start_mkv_preview_job(&mut app, 1);
+        assert!(app.transport.mkv_preview_job.is_some());
+        assert!(!app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed));
+
+        // Even if the UI flag flips before delivery, poll_preview_job relies on job.cancel only.
+        app.shell
+            .mkv_dialog
+            .cancel_flag
+            .store(true, Ordering::Relaxed);
+        poll_preview_job(&mut app);
+        // Either finished with logged error or still waiting on job.cancel == false (never aborted by shared flag).
+        if let Some(ref job) = app.transport.mkv_preview_job {
+            assert!(!job.cancel.load(Ordering::Relaxed));
         }
     }
 }

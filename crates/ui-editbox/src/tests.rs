@@ -1194,6 +1194,7 @@ fn colour_swatch_uses_script_styles_to_disambiguate_rnd_style_reset() {
         let mut g = cell.borrow_mut();
         let caret = r"{\1c&H112233&\rnd2}".len() - 1;
         g.1.colour_swatches[0] = Color32::from_rgb(0x44, 0x55, 0x66);
+        g.1.color_picker_override = Some(Color32::from_rgb(0x44, 0x55, 0x66));
         g.1.last_cursor_byte = caret;
         g.1.last_sel_start_byte = caret;
         g.1.last_sel_end_byte = caret;
@@ -1802,19 +1803,35 @@ fn w15_row_heights_match_bar_row_height_and_row3_single_line() {
             let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
         });
 
+    let comment_rect = harness.get_by_label("Comment").rect();
     let start_rect = harness.get_by_label("Start").rect();
     let bold_rect = harness.get_by_label("Bold").rect();
     let show_orig_rect = harness.get_by_label("Show Original").rect();
+    let text_rect = harness.get_by_label("Subtitle Text").rect();
+    // Outer top margin >= 5.0 px above Row 1.
+    assert!(
+        comment_rect.top() >= 5.0 - 0.5,
+        "EditBox top padding should be >= 5.0 px (comment={comment_rect:?})"
+    );
     // Row 3 stays strictly on one horizontal line centered with Bold and Show Original.
     assert!(
         (bold_rect.center().y - show_orig_rect.center().y).abs() < 2.0,
         "Row 3 controls must stay on a single line (bold={bold_rect:?}, show_orig={show_orig_rect:?})"
     );
-    // Row 2 -> Row 3 pitch matches 1.0 * bar_row_height (+ 2.0 spacing).
+    // Vertical gaps between Row 1 -> Row 2 -> Row 3 -> Subtitle Text are >= 5.0 px (EDITBOX_ROW_GAP_Y = 6.0),
+    // and Row 2 -> Row 3 pitch matches bar_h + EDITBOX_ROW_GAP_Y (= 30.0).
+    let gap_1_2 = start_rect.top() - comment_rect.bottom();
+    let gap_2_3 = bold_rect.top() - start_rect.bottom();
+    let gap_3_text = text_rect.top() - bold_rect.bottom();
+    assert!(
+        gap_1_2 >= 5.0 && gap_2_3 >= 5.0 && gap_3_text >= 5.0,
+        "EditBox vertical gaps must be >= 5.0 px (g12={gap_1_2}, g23={gap_2_3}, g3t={gap_3_text})"
+    );
     assert!(
         bold_rect.top() > start_rect.top()
-            && (bold_rect.center().y - start_rect.center().y - 26.0).abs() < 4.0,
-        "Row 2..3 pitch should track 24px bar_row_height (start={start_rect:?}, bold={bold_rect:?})"
+            && (bold_rect.center().y - start_rect.center().y - (24.0 + EDITBOX_ROW_GAP_Y)).abs()
+                < 4.0,
+        "Row 2..3 pitch should track bar_row_height + EDITBOX_ROW_GAP_Y (start={start_rect:?}, bold={bold_rect:?})"
     );
 }
 
@@ -2388,4 +2405,981 @@ fn b20_time_mode_focus_baseline_and_11_char_widget_edit() {
     harness.get_by_label("Start").type_text("0");
     harness.run();
     assert_eq!(shared.borrow().1.start_buf, "00:00:00.00");
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn w16_editbox_square_numeric_boxes_and_max_chars_tint() {
+    fn collect_shapes(s: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        if let egui::epaint::Shape::Vec(v) = s {
+            for c in v {
+                collect_shapes(c, out);
+            }
+        } else {
+            out.push(s.clone());
+        }
+    }
+    let mut ev = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Hello");
+    ev.set_layer(2);
+    ev.set_margin_l(5);
+    ev.set_margin_r(6);
+    ev.set_margin_v(7);
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().push_event(ev);
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    assert_eq!(state.max_chars_per_line, 40);
+    assert!(state.enable_call_tips);
+    assert!(state.overwrite_time_boxes);
+    assert!(state.enable_syntax_highlighting);
+    assert!(state.ignore_whitespace);
+    assert!(state.ignore_punctuation);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let run_once = |doc: &mut DocumentController, st: &mut EditBoxState| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1024.0, 260.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+
+    // 1) Normal <= 40 chars and <= 2 digit numeric boxes -> exact square `bar_row_height x bar_row_height`.
+    let out1 = run_once(&mut doc, &mut state);
+    let upd1 = out1
+        .platform_output
+        .accesskit_update
+        .expect("accesskit update");
+    let find_bounds = |upd: &egui::accesskit::TreeUpdate, label: &str| -> egui::Rect {
+        let b = upd
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect(label);
+        egui::Rect::from_min_max(
+            Pos2::new(b.x0 as f32, b.y0 as f32),
+            Pos2::new(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let side = state.bar_row_height;
+    for lbl in [
+        "Layer",
+        "Left margin",
+        "Right margin",
+        "Vertical margin",
+        "Maximum line length",
+    ] {
+        let r = find_bounds(&upd1, lbl);
+        assert!(
+            (r.width() - side).abs() < 0.5 && (r.height() - side).abs() < 0.5,
+            "{lbl} must be exact square {side}x{side}, got {r:?}"
+        );
+    }
+
+    // Subtitle text editor uses custom EDIT_BOX_FONT_FAMILY_NAME when registered.
+    let galleys = ui_theme::galley_check::text_galleys(&out1.shapes);
+    let txt_gal = galleys
+        .iter()
+        .find(|g| g.job.text == "Hello")
+        .expect("subtitle text galley");
+    assert!(
+        txt_gal.job.sections.iter().all(|s| matches!(
+            &s.format.font_id.family,
+            FontFamily::Name(n) if n.as_ref() == ui_theme::EDIT_BOX_FONT_FAMILY_NAME
+        )),
+        "EditBox text editor must use EDIT_BOX_FONT_FAMILY_NAME"
+    );
+
+    // 2) >= 3 digits expands width smoothly, and > max_chars_per_line (40) tints counter box with theme warning.
+    commit_field_for_selection(&mut doc, 0, "wide margin", |ev| {
+        ev.set_margin_l(120);
+        ev.set_text("A".repeat(45));
+    });
+    state.sync_active_line(&doc, None);
+    let out2 = run_once(&mut doc, &mut state);
+    let upd2 = out2
+        .platform_output
+        .accesskit_update
+        .expect("accesskit update 2");
+    let ml_r = find_bounds(&upd2, "Left margin");
+    assert!(
+        ml_r.width() > side + 2.0 && (ml_r.height() - side).abs() < 0.5,
+        "3-digit Left margin must expand width while keeping height={side}: {ml_r:?}"
+    );
+    let max_len_r = find_bounds(&upd2, "Maximum line length");
+    let warn_col = rgba(pal.warning);
+    let mut shapes2 = Vec::new();
+    for cs in &out2.shapes {
+        collect_shapes(&cs.shape, &mut shapes2);
+    }
+    assert!(
+        shapes2.iter().any(|s| matches!(
+            s,
+            egui::epaint::Shape::Rect(r)
+                if (r.rect.center() - max_len_r.center()).length() < 1.0
+                    && r.stroke.color == warn_col
+        )),
+        "exceeding max_chars_per_line must paint warning border/tint around Row 1 counter"
+    );
+}
+
+#[test]
+fn w16_editbox_call_tip_lookup_for_ass_tags() {
+    let required_tags = [
+        "pos", "move", "org", "fad", "fade", "t", "clip", "iclip", "blur", "be", "bord", "xbord",
+        "ybord", "shad", "xshad", "yshad", "fn", "fs", "fscx", "fscy", "fsp", "frz", "frx", "fry",
+        "fax", "fay", "an", "a", "c", "1c", "2c", "3c", "4c", "alpha", "1a", "2a", "3a", "4a", "k",
+        "kf", "ko", "K", "r", "p", "pbo", "q", "b", "i", "u", "s",
+    ];
+    for tag in required_tags {
+        let sample = match tag {
+            "fn" => r"{\fnArial}",
+            "r" => r"{\rDefault}",
+            _ => &format!(r"{{\{tag}1}}"),
+        };
+        let tip = lookup_ass_call_tip(sample, sample.len() - 1)
+            .unwrap_or_else(|| panic!("missing call tip for ASS tag \\{tag} in {sample}"));
+        assert!(!tip.0.is_empty() && !tip.1.is_empty());
+    }
+
+    // Outside `{...}` returns None; nested `\t(0,500,\fscx120)` differentiates outer `\t` vs inner `\fscx`.
+    let nested = r"{\t(0,500,\fscx120)}Hello";
+    assert!(lookup_ass_call_tip(nested, nested.len()).is_none());
+    let t_caret = r"{\t(0,50".len();
+    assert!(
+        lookup_ass_call_tip(nested, t_caret)
+            .expect("t tip")
+            .0
+            .starts_with(r"\t(")
+    );
+    let fscx_caret = r"{\t(0,500,\fscx12".len();
+    assert!(
+        lookup_ass_call_tip(nested, fscx_caret)
+            .expect("fscx tip")
+            .0
+            .starts_with(r"\fscx")
+    );
+    // Partial prefix `\bl` must not falsely trigger `\b`.
+    assert!(lookup_ass_call_tip(r"{\bl}", 4).is_none());
+
+    // Render focused EditBox inside `{\pos(100,200)}` -> tooltip paints without stealing focus.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\pos(100,200)}Hi",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let ctx = egui::Context::default();
+    ctx.set_fonts(fonts);
+    let mut run_focus = |st: &mut EditBoxState| {
+        st.last_cursor_byte = 6; // inside \pos(
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(800.0, 240.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let edit_id = ui.make_persistent_id(("edit_box", 0u8));
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    let _ = show_edit_box(ui, &mut doc, st, None, &pal, &cat);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let _ = run_focus(&mut state);
+    set_focused_ccursor(&ctx, 6);
+    let _ = run_focus(&mut state);
+    let out_tip = run_focus(&mut state);
+    assert!(state.text_has_focus, "call-tip must never steal focus");
+    let galleys = ui_theme::galley_check::text_galleys(&out_tip.shapes);
+    let texts: Vec<&str> = galleys.iter().map(|g| g.job.text.as_str()).collect();
+    assert_eq!(
+        state.last_cursor_byte, 6,
+        "cursor byte mismatch; texts={texts:?}"
+    );
+    assert!(
+        galleys.iter().any(|g| g.job.text.contains(r"\pos(x,y)")),
+        "expected \\pos(x,y) call-tip tooltip when focused inside {{\\pos}}, got texts={texts:?}"
+    );
+
+    state.enable_call_tips = false;
+    let out_no_tip = run_focus(&mut state);
+    let galleys2 = ui_theme::galley_check::text_galleys(&out_no_tip.shapes);
+    assert!(
+        !galleys2.iter().any(|g| g.job.text == r"\pos(x,y)"),
+        "enable_call_tips=false must hide call-tip tooltip"
+    );
+}
+
+#[test]
+fn w16_editbox_char_count_ignore_whitespace_and_punctuation() {
+    let text = r"{\an8}Hello, world!\Nhappy\hday?";
+    // line1 visible: "Hello, world!" (13 total, 12 non-ws, 11 non-punct, 10 letters)
+    // line2 visible: "happy\hday?"   (10 with \h, 9 without \h, 9/8 without `?`)
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, true, true),
+        (10, 18)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, false, true),
+        (11, 18)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, true, false),
+        (12, 21)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, false, false),
+        (13, 21)
+    );
+
+    // Check `enable_syntax_highlighting = false` drops tag syntax color while keeping spellcheck underlines.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\i1}wrld",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState {
+        enable_syntax_highlighting: false,
+        spell_errors: vec![SpellErrorInfo {
+            start: 5,
+            end: 9,
+            word: "wrld".to_owned(),
+            suggestions: vec![],
+            soft: false,
+        }],
+        spell_errors_key: Some((0, spell_text_hash(r"{\i1}wrld"))),
+        ..Default::default()
+    };
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 240.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+    let txt_gal = ui_theme::galley_check::text_galleys(&out.shapes)
+        .into_iter()
+        .find(|g| g.job.text == r"{\i1}wrld")
+        .expect("plain editbox galley");
+    assert!(
+        txt_gal
+            .job
+            .sections
+            .iter()
+            .all(|s| s.format.color == rgba(pal.syntax_plain)),
+        "enable_syntax_highlighting=false must render uniform plain text color"
+    );
+    assert!(
+        txt_gal
+            .job
+            .sections
+            .iter()
+            .any(|s| s.format.underline != Stroke::NONE),
+        "enable_syntax_highlighting=false must still retain spellcheck underlines"
+    );
+}
+
+fn collect_shapes_rec(s: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+    if let egui::epaint::Shape::Vec(v) = s {
+        for c in v {
+            collect_shapes_rec(c, out);
+        }
+    } else {
+        out.push(s.clone());
+    }
+}
+
+#[test]
+fn w16_2b_editbox_four_corner_enclosed_input_frame_light_and_dark() {
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark] {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Four corner frame",
+            ));
+        let mut doc = DocumentController::new(script);
+        doc.set_selection(Some(0), &[0]);
+        let mut state = EditBoxState::default();
+        let pal = theme::palette(spec);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.enable_accesskit();
+
+        let render_once = |doc: &mut DocumentController, st: &mut EditBoxState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(760.0, 260.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let out_unfocused = render_once(&mut doc, &mut state);
+        let panel_rect = state.last_panel_rect.expect("panel rect");
+        let text_rect = state.last_text_edit_rect.expect("text rect");
+
+        assert!(
+            text_rect.left() - panel_rect.left() >= 5.5,
+            "{spec:?}: text frame left inset >= 6 px (panel={panel_rect:?}, text={text_rect:?})"
+        );
+        assert!(
+            panel_rect.right() - text_rect.right() >= 5.5,
+            "{spec:?}: text frame right inset >= 6 px (panel={panel_rect:?}, text={text_rect:?})"
+        );
+        assert!(
+            panel_rect.bottom() - text_rect.bottom() >= 5.5,
+            "{spec:?}: text frame bottom inset >= 6 px (panel={panel_rect:?}, text={text_rect:?})"
+        );
+
+        let expected_unfocused = if is_light_palette(&pal) {
+            shade_color(rgba(pal.border), -28)
+        } else {
+            shade_color(rgba(pal.border), 32)
+        };
+        let mut shapes1 = Vec::new();
+        for cs in &out_unfocused.shapes {
+            collect_shapes_rec(&cs.shape, &mut shapes1);
+        }
+        assert!(
+            shapes1.iter().any(|s| matches!(
+                s,
+                egui::epaint::Shape::Rect(r)
+                    if (r.rect.center() - text_rect.center()).length() < 1.0
+                        && (r.rect.width() - text_rect.width()).abs() < 1.0
+                        && r.stroke.color == expected_unfocused
+            )),
+            "{spec:?}: expected 4-corner unfocused stroke {expected_unfocused:?} at {text_rect:?}"
+        );
+
+        // Focusing the editor upgrades the 4-corner border to focus_ring.
+        state.request_focus = true;
+        let _ = render_once(&mut doc, &mut state);
+        let out_focused = render_once(&mut doc, &mut state);
+        assert!(state.text_has_focus);
+        let focus_col = rgba(pal.focus_ring);
+        let mut shapes2 = Vec::new();
+        for cs in &out_focused.shapes {
+            collect_shapes_rec(&cs.shape, &mut shapes2);
+        }
+        assert!(
+            shapes2.iter().any(|s| matches!(
+                s,
+                egui::epaint::Shape::Rect(r)
+                    if (r.rect.center() - text_rect.center()).length() < 1.0
+                        && (r.rect.width() - text_rect.width()).abs() < 1.0
+                        && r.stroke.color == focus_col
+                        && (r.stroke.width - 1.5).abs() < 0.1
+            )),
+            "{spec:?}: focused EditBox must paint 1.5 px focus_ring 4-corner border"
+        );
+    }
+}
+
+#[test]
+fn w16_2b_commit_checkmark_commits_pending_buffers_and_advances_keeping_focus() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let en = Catalog::for_locale(Locale::En);
+    let vi = Catalog::for_locale(Locale::Vi);
+    assert_eq!(
+        en.get("editbox-commit-tip"),
+        Some("Commit changes and move to next line (Enter)")
+    );
+    assert_eq!(
+        vi.get("editbox-commit-tip"),
+        Some("Xác nhận thay đổi và chuyển sang dòng tiếp theo (Enter)")
+    );
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Line zero",
+    ));
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(400),
+        AssTime::from_cs(600),
+        "Line one",
+    ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let state = EditBoxState {
+        frame_mode: true,
+        ..Default::default()
+    };
+
+    let shared = Rc::new(RefCell::new((doc, state, false, false)));
+    let pal = theme::palette(ThemeSpec::Light);
+    let shared_ui = Rc::clone(&shared);
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut d, ref mut st, ref mut saw_adv, ref mut saw_create) = *g;
+            let _ = show_edit_box(ui, d, st, None, &pal, &en);
+            *saw_adv |= st.commit_advance_requested;
+            *saw_create |= st.commit_create_next_requested;
+        });
+    h.run();
+
+    // Simulate a pending frame-mode Duration edit + uncommitted Layer buffer change on line 0.
+    {
+        let mut g = shared.borrow_mut();
+        g.1.dur_buf = "10".to_owned();
+        g.1.dirty_time_field = Some(TimeFieldKind::Duration);
+        g.1.layer_buf = "5".to_owned();
+    }
+
+    h.get_by_label("Commit changes").click();
+    h.run();
+    {
+        let mut g = shared.borrow_mut();
+        let ev0 =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0");
+        assert_eq!(ev0.layer(), 5, "[✓] must commit buffered Row 2 layer edit");
+        assert!(
+            ev0.end().as_cs() != 300,
+            "[✓] must commit dirty frame-mode duration before advancing"
+        );
+        assert_eq!(
+            g.0.active_line(),
+            Some(1),
+            "[✓] must advance selection to next subtitle line"
+        );
+        assert!(g.2, "[✓] must emit commit_advance_requested");
+        assert!(!g.3, "should not request create-next before last line");
+        assert_eq!(g.1.text_buf, "Line one");
+        assert!(
+            g.1.text_has_focus,
+            "[✓] advance must keep keyboard focus inside EditBox text input"
+        );
+        g.2 = false;
+        g.3 = false;
+    }
+
+    // Clicking [✓] on the last line requests create-next and preserves focus.
+    h.get_by_label("Commit changes").click();
+    h.run();
+    {
+        let g = shared.borrow();
+        assert!(
+            g.2 && g.3,
+            "clicking [✓] on last line must request commit_advance and commit_create_next"
+        );
+    }
+}
+
+#[test]
+fn w16_2b_compute_non_overlapping_pos_wide_and_narrow_layouts() {
+    let wide_vp = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+    let wide_panel = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1280.0, 440.0));
+    let wide_text = Rect::from_min_max(Pos2::new(626.0, 355.0), Pos2::new(1274.0, 434.0));
+
+    for dlg_size in [
+        font_dialog::FONT_DIALOG_SIZE,
+        color_dialog::COLOR_DIALOG_SIZE,
+    ] {
+        let pos = compute_non_overlapping_pos(wide_vp, wide_panel, wide_text, dlg_size);
+        let dlg_rect = Rect::from_min_size(pos, dlg_size);
+        assert!(
+            dlg_rect.right() <= wide_panel.left() - 9.5,
+            "wide layout must place dialog left of EditBox panel: dlg={dlg_rect:?}, panel={wide_panel:?}"
+        );
+        assert!(!dlg_rect.intersects(wide_text));
+        assert!(wide_vp.contains_rect(dlg_rect));
+    }
+
+    // Narrow / SubsOnly with EditBox near top (grid below).
+    let nar_vp = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 700.0));
+    let top_panel = Rect::from_min_max(Pos2::new(0.0, 40.0), Pos2::new(800.0, 210.0));
+    let top_text = Rect::from_min_max(Pos2::new(6.0, 125.0), Pos2::new(794.0, 204.0));
+    for dlg_size in [
+        font_dialog::FONT_DIALOG_SIZE,
+        color_dialog::COLOR_DIALOG_SIZE,
+    ] {
+        let pos = compute_non_overlapping_pos(nar_vp, top_panel, top_text, dlg_size);
+        let dlg_rect = Rect::from_min_size(pos, dlg_size);
+        assert!(
+            !dlg_rect.intersects(top_text),
+            "top SubsOnly fallback must not intersect text box: dlg={dlg_rect:?}, text={top_text:?}"
+        );
+        assert!(nar_vp.contains_rect(dlg_rect));
+    }
+
+    // Narrow / SubsOnly with EditBox near bottom (grid above).
+    let bot_panel = Rect::from_min_max(Pos2::new(0.0, 500.0), Pos2::new(800.0, 690.0));
+    let bot_text = Rect::from_min_max(Pos2::new(6.0, 585.0), Pos2::new(794.0, 684.0));
+    for dlg_size in [
+        font_dialog::FONT_DIALOG_SIZE,
+        color_dialog::COLOR_DIALOG_SIZE,
+    ] {
+        let pos = compute_non_overlapping_pos(nar_vp, bot_panel, bot_text, dlg_size);
+        let dlg_rect = Rect::from_min_size(pos, dlg_size);
+        assert!(
+            !dlg_rect.intersects(bot_text),
+            "bottom SubsOnly fallback must not intersect text box: dlg={dlg_rect:?}, text={bot_text:?}"
+        );
+        assert!(nar_vp.contains_rect(dlg_rect));
+    }
+}
+
+#[test]
+fn w16_2b_font_dialog_opens_non_overlapping_and_applies_single_undo_step() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let raw = "[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\fe163\\fs32\\b1}Hello world
+";
+    let mut doc = DocumentController::new(ass_core::parse_ass(raw).value);
+    doc.set_selection(Some(0), &[0]);
+    let styles: Vec<_> = doc.script().styles().cloned().collect();
+    assert_eq!(
+        font_dialog::effective_encoding_at(r"{\fe163\fs32\b1}Hello world", "Default", &styles, 20),
+        163
+    );
+
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+
+    // Wide viewport with EditBox strictly on right half (left pane represents Video).
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1280.0, 720.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let vp = ui.ctx().input(egui::InputState::viewport_rect);
+            let edit_rect = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1272.0, 460.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut d, ref mut st) = *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+            });
+            let _ = vp;
+        });
+    h.run();
+
+    // Put caret at end of text and open Font dialog via Row 3 `fn` button.
+    {
+        let mut g = shared.borrow_mut();
+        let end = g.1.text_buf.len();
+        g.1.last_cursor_byte = end;
+        g.1.last_sel_start_byte = end;
+        g.1.last_sel_end_byte = end;
+    }
+    h.get_by_label("Font").click();
+    h.run();
+    h.run();
+
+    {
+        let g = shared.borrow();
+        let dlg_rect = g.1.font_dialog_rect().expect("Font dialog must open");
+        let text_rect = g.1.last_text_edit_rect.expect("text edit rect");
+        assert!(
+            !dlg_rect.intersects(text_rect),
+            "Font dialog must not overlap EditBox text area: dlg={dlg_rect:?}, text={text_rect:?}"
+        );
+        assert!(
+            dlg_rect.right() <= g.1.last_panel_rect.expect("panel").left() - 9.0,
+            "Font dialog should sit to the left of EditBox panel: dlg={dlg_rect:?}"
+        );
+    }
+
+    // Escape closes without changing text.
+    h.key_press(Key::Escape);
+    h.run();
+    {
+        let g = shared.borrow();
+        assert!(!g.1.has_open_helper_dialog());
+        assert_eq!(
+            g.0.effective_event_text(0),
+            Some(r"{\fe163\fs32\b1}Hello world")
+        );
+    }
+
+    // Re-open, select Bold Italic + size 48 + Underline, click OK -> single atomic undo step.
+    h.get_by_label("Font").click();
+    h.run();
+    h.run();
+    h.get_by_label("Bold Italic").click();
+    h.run();
+    h.get_by_label("14").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Underline")
+        .click();
+    h.run();
+    h.get_by_label("OK").click();
+    h.run();
+
+    {
+        let mut g = shared.borrow_mut();
+        assert!(!g.1.has_open_helper_dialog());
+        let txt = g.0.effective_event_text(0).expect("ev0").to_owned();
+        assert!(
+            txt.contains(r"\fs14") && txt.contains(r"\i1") && txt.contains(r"\u1"),
+            "Font dialog OK must insert changed override tags: {txt}"
+        );
+        assert!(g.0.can_undo());
+        let _ = g.0.undo();
+        assert_eq!(
+            g.0.effective_event_text(0),
+            Some(r"{\fe163\fs32\b1}Hello world"),
+            "Single Ctrl+Z must revert all Font dialog changes atomically"
+        );
+        assert!(!g.0.can_undo());
+    }
+}
+
+#[test]
+fn w16_2b_color_dialog_conversions_and_ass_html_roundtrip() {
+    let mut tmp = String::new();
+    color_dialog::format_ass_bgr_into([0x12, 0x34, 0x56], &mut tmp);
+    assert_eq!(tmp, "&H563412&");
+    assert_eq!(
+        color_dialog::parse_ass_bgr_input("&H563412&"),
+        Some([0x12, 0x34, 0x56])
+    );
+    color_dialog::format_html_rgb_into([0x12, 0x34, 0x56], &mut tmp);
+    assert_eq!(tmp, "#123456");
+    assert_eq!(
+        color_dialog::parse_html_rgb_input("#123456"),
+        Some([0x12, 0x34, 0x56])
+    );
+    let hsv_white = color_dialog::rgb_to_hsv_f64([1.0, 1.0, 1.0], 210.0);
+    assert!((hsv_white[0] - 210.0).abs() < 1e-6);
+    assert!((hsv_white[1] - 0.0).abs() < 1e-6);
+    let back_rgb = color_dialog::rgb_f64_to_u8(color_dialog::hsl_to_rgb_f64(
+        color_dialog::rgb_to_hsl_f64([0.2, 0.6, 0.85], 0.0),
+    ));
+    assert_eq!(back_rgb, [51, 153, 217]);
+}
+
+#[test]
+fn w16_2b_color_dialog_live_preview_rollback_and_atomic_commit() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Live preview + Cancel rollback + OK single undo + recent palette MRU.
+    let raw = "[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Color line
+";
+    let mut doc = DocumentController::new(ass_core::parse_ass(raw).value);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1280.0, 720.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let edit_rect = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1272.0, 460.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut d, ref mut st) = *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+            });
+        });
+    h.run();
+
+    // Open Select Color via Primary colour button.
+    h.get_by_label("Primary colour (\\1c)").click();
+    h.run();
+    h.run();
+    {
+        let g = shared.borrow();
+        let dlg_rect = g.1.color_dialog_rect().expect("Select Color must open");
+        let text_rect = g.1.last_text_edit_rect.expect("text edit rect");
+        assert!(
+            !dlg_rect.intersects(text_rect),
+            "Select Color must not overlap EditBox text area: dlg={dlg_rect:?}, text={text_rect:?}"
+        );
+    }
+
+    // Click a palette swatch -> live preview updates active line immediately!
+    let pal_swatches: Vec<_> = h.get_all_by_label("Palette swatch").collect();
+    assert_eq!(pal_swatches.len(), 32, "32 palette swatches expected");
+    pal_swatches[2].click(); // Red (255, 0, 0)
+    h.run();
+    {
+        let g = shared.borrow();
+        let eff = g.0.effective_event_text(0).expect("ev0");
+        assert!(
+            eff.contains("&H0000FF&"),
+            "Selecting color inside Select Color must live-preview into EditBox line: {eff}"
+        );
+    }
+
+    // Cancel restores pre-dialog line text cleanly with 0 undo steps!
+    h.get_by_label("Cancel").click();
+    h.run();
+    {
+        let g = shared.borrow();
+        assert!(!g.1.has_open_helper_dialog());
+        assert_eq!(g.0.effective_event_text(0), Some("Color line"));
+        assert!(!g.0.can_undo(), "Cancel must not leave undo entry");
+        assert!(!g.0.is_dirty(), "Cancel must restore clean dirty state");
+    }
+
+    // Re-open, edit Red/Green/Blue via HTML + Alpha, click OK -> atomic 1-step Undo.
+    h.get_by_label("Primary colour (\\1c)").click();
+    h.run();
+    h.run();
+    h.get_all_by_label("Palette swatch")
+        .nth(6)
+        .expect("blue swatch")
+        .click(); // Blue (0,0,255)
+    h.run();
+    h.get_by_label("OK").click();
+    h.run();
+
+    {
+        let mut g = shared.borrow_mut();
+        assert!(!g.1.has_open_helper_dialog());
+        let txt = g.0.effective_event_text(0).expect("ev0").to_owned();
+        assert!(
+            txt.contains("&HFF0000&") && !txt.contains(r"\1a"),
+            "Committed color must match &HFF0000& without redundant \\1a when alpha unchanged: {txt}"
+        );
+        assert_eq!(g.1.recent_color_palette[0], Color32::from_rgb(0, 0, 255));
+        assert!(g.0.can_undo());
+        let _ = g.0.undo();
+        assert_eq!(g.0.effective_event_text(0), Some("Color line"));
+        assert!(!g.0.can_undo());
+    }
+}
+
+#[test]
+fn w16_2b_editbox_font_and_color_dialogs_localized_vi() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Xin chao",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let vi = Catalog::for_locale(Locale::Vi);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let shared_ui = Rc::clone(&shared);
+    let mut fonts_inited = false;
+
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1280.0, 720.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !fonts_inited {
+                ui.ctx().set_fonts(fonts.clone());
+                fonts_inited = true;
+            }
+            let edit_rect = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1272.0, 460.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut d, ref mut st) = *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &vi);
+            });
+        });
+    h.run();
+
+    h.get_by_label("Phông chữ").click();
+    h.run();
+    h.run();
+    for expected_vi in [
+        "Chọn phông chữ",
+        "Phông chữ:",
+        "Kiểu chữ:",
+        "Cỡ chữ:",
+        "Hiệu ứng",
+        "Mẫu thử",
+        "Bảng mã:",
+        "Gạch ngang",
+        "Gạch chân",
+        "Đồng ý",
+        "Hủy",
+    ] {
+        assert!(
+            h.query_all_by_label(expected_vi).next().is_some(),
+            "missing VI Font dialog label {expected_vi:?}"
+        );
+    }
+    h.get_by_label("Hủy").click();
+    h.run();
+
+    h.get_by_label("Màu chính (\\1c)").click();
+    h.run();
+    h.run();
+    for expected_vi in [
+        "Chọn màu",
+        "Quang phổ màu",
+        "Màu RGB",
+        "Màu HSL",
+        "Màu HSV",
+        "Đỏ:",
+        "Lục:",
+        "Lam:",
+        "Độ mờ:",
+        "Đồng ý",
+        "Hủy",
+        "Trợ giúp",
+    ] {
+        assert!(
+            h.query_all_by_label(expected_vi).next().is_some(),
+            "missing VI Select Color label {expected_vi:?}"
+        );
+    }
+}
+
+#[test]
+fn w16_editbox_line_switch_reuses_single_scroll_area_and_resets_offset() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..8 {
+        let mut long_text = format!("Line {i}");
+        for j in 0..12 {
+            let _ = write!(long_text, "\\NExtra line {j} with enough text to scroll");
+        }
+        sec.insert_event(
+            i,
+            AssEvent::dialogue(
+                AssTime::from_cs(u32::try_from(i * 100).unwrap_or(0)),
+                AssTime::from_cs(u32::try_from(i * 100 + 100).unwrap_or(100)),
+                long_text,
+            ),
+        );
+    }
+    let doc = Rc::new(RefCell::new(DocumentController::new(script)));
+    doc.borrow_mut().set_selection(Some(0), &[0]);
+    let state = Rc::new(RefCell::new(EditBoxState::default()));
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let doc_ui = Rc::clone(&doc);
+    let st_ui = Rc::clone(&state);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(620.0, 220.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut d = doc_ui.borrow_mut();
+            let mut st = st_ui.borrow_mut();
+            let _ = show_edit_box(ui, &mut d, &mut st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Switch through multiple lines: each line switch must settle cleanly within default max_steps
+    // without allocating per-line ScrollArea state or triggering extra sizing passes.
+    for target in 1..8 {
+        doc.borrow_mut().set_selection(Some(target), &[target]);
+        let steps = h.run();
+        assert!(
+            steps <= 2,
+            "switching editbox to line {target} should reuse ScrollArea ID and settle in <=2 steps (took {steps})"
+        );
+        assert_eq!(
+            state.borrow().scroll_line_key.map(|(s, idx, _)| (s, idx)),
+            Some((0, target))
+        );
+    }
 }

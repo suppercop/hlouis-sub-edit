@@ -561,9 +561,72 @@ fn color_image_to_rgba(img: &egui::ColorImage) -> Vec<u8> {
     out
 }
 
-/// Captures the current displayed video frame (`raw = false` with subtitles, `raw = true` raw)
-/// and writes it as a PNG via the save-file picker.
-pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<(), AppError> {
+fn read_raw_source_rgba(app: &EditorApp, frame: u32, expected_bytes: usize) -> Option<Vec<u8>> {
+    let mut src = app.video.raw_frame_source()?;
+    let mut buf = Vec::new();
+    (src.read_raw_rgba_frame(frame, &mut buf) && buf.len() == expected_bytes).then_some(buf)
+}
+
+fn read_fallback_frame_rgba(
+    app: &mut EditorApp,
+    frame: u32,
+    w: u32,
+    h: u32,
+    expected_bytes: usize,
+    raw: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let expected_size = [w as usize, h as usize];
+    let frame_matches = app.video.presented_frame().is_none_or(|p| p == frame);
+    let exact_rgba = |slice: Option<&[u8]>| -> Option<Vec<u8>> {
+        slice
+            .filter(|b| b.len() == expected_bytes)
+            .map(<[u8]>::to_vec)
+    };
+    let exact_image = |video: &dyn crate::media::VideoProvider| -> Option<Vec<u8>> {
+        frame_matches
+            .then(|| {
+                video
+                    .frame_image(frame)
+                    .filter(|im| im.size == expected_size)
+                    .map(|im| color_image_to_rgba(im))
+            })
+            .flatten()
+    };
+    if raw {
+        let px = frame_matches
+            .then(|| exact_rgba(app.video.raw_frame_rgba(frame)))
+            .flatten()
+            .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))
+            .or_else(|| {
+                frame_matches
+                    .then(|| exact_rgba(app.video.frame_rgba(frame)))
+                    .flatten()
+            })
+            .or_else(|| exact_image(&*app.video))?;
+        return Some((px, false));
+    }
+
+    let _ = app.composite_dummy_video_if_needed();
+    if let Some(px) = frame_matches
+        .then(|| exact_rgba(app.video.frame_rgba(frame)))
+        .flatten()
+    {
+        return Some((px, false));
+    }
+    if let Some(px) = frame_matches
+        .then(|| exact_rgba(app.video.raw_frame_rgba(frame)))
+        .flatten()
+        .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))
+    {
+        return Some((px, true));
+    }
+    exact_image(&*app.video).map(|px| (px, false))
+}
+
+pub(crate) fn capture_video_frame_rgba(
+    app: &mut EditorApp,
+    raw: bool,
+) -> Result<(u32, u32, Vec<u8>), AppError> {
     if app.shell.playback.is_none() {
         return Err(AppError::Media("no video is loaded".to_owned()));
     }
@@ -572,39 +635,41 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
         .playback
         .as_ref()
         .map_or(0, playback::PlaybackController::current_frame);
+    if let Some(snap) = app.video.capture_snapshot_rgba(frame, raw) {
+        return Ok(snap);
+    }
     let w = app.video.width();
     let h = app.video.height();
-    let rgba = if raw {
-        app.video
-            .raw_frame_rgba(frame)
-            .map(<[u8]>::to_vec)
-            .or_else(|| app.video.frame_rgba(frame).map(<[u8]>::to_vec))
-            .or_else(|| {
-                app.video
-                    .frame_image(frame)
-                    .map(|im| color_image_to_rgba(im))
-            })
-    } else {
-        let _ = app.composite_dummy_video_if_needed();
-        let mut buf = app.video.frame_rgba(frame).map(<[u8]>::to_vec).or_else(|| {
-            app.video
-                .frame_image(frame)
-                .map(|im| color_image_to_rgba(im))
-        });
-        if let Some(ref mut pixels) = buf
-            && app.factory.is_none()
-            && !app.video.needs_host_subtitle_compositing()
+    let expected_bytes = usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| AppError::Media("video frame dimensions overflow".to_owned()))?;
+    let (mut rgba, needs_compositing) =
+        read_fallback_frame_rgba(app, frame, w, h, expected_bytes, raw).ok_or_else(|| {
+            AppError::Media("current video frame RGBA pixels are unavailable".to_owned())
+        })?;
+    if needs_compositing {
+        let tc = app.active_video_timecodes();
+        let time_ms = tc.frame_to_time_ms(frame, TimeType::Exact);
+        let script = if crate::second_sub_bridge::video_target_is_second(app)
+            && let Some(sec) = app.second_sub.as_ref()
         {
-            let tc = app.active_video_timecodes();
-            let time_ms = tc.frame_to_time_ms(frame, TimeType::Exact);
-            let script = app.shell.doc.script();
-            let _ = app
-                .renderer
-                .render_over_frame(script, time_ms, w, h, pixels);
-        }
-        buf
+            sec.doc.script()
+        } else {
+            app.shell.doc.script()
+        };
+        let _ = app
+            .renderer
+            .render_over_frame(script, time_ms, w, h, &mut rgba);
     }
-    .ok_or_else(|| AppError::Media("current video frame RGBA pixels are unavailable".to_owned()))?;
+    Ok((w, h, rgba))
+}
+
+/// Captures the current displayed video frame (`raw = false` with subtitles, `raw = true` raw)
+/// and writes it as a PNG via the save-file picker.
+pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<(), AppError> {
+    let (w, h, rgba) = capture_video_frame_rgba(app, raw)?;
 
     let (title_key, title_fb, default_name) = if raw {
         ("menu-vid-save-raw", "Save Raw Frame", "raw_frame.png")
@@ -618,8 +683,18 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
         .unwrap_or(title_fb)
         .trim_end_matches("...")
         .to_owned();
+    let initial_dir = resolve_screenshot_dir(
+        &app.shell.settings.video.screenshot_path,
+        app.video_path.as_deref(),
+        app.current_path.as_deref(),
+    );
     let Some(dest) = app.file_dialogs.as_mut().and_then(|d| {
-        d.pick_save_filtered(&title, default_name, &[("PNG Image (*.png)", &["png"])])
+        d.pick_save_in_dir(
+            &title,
+            initial_dir.as_deref(),
+            default_name,
+            &[("PNG Image (*.png)", &["png"])],
+        )
     }) else {
         return Ok(());
     };
@@ -640,6 +715,45 @@ pub(crate) fn save_video_frame_dialog(app: &mut EditorApp, raw: bool) -> Result<
     }
     app.notify_status(msg);
     Ok(())
+}
+
+/// Resolves `VideoPrefs::screenshot_path` (`?video`, `?script`, or explicit path) to a concrete
+/// initial directory for screenshot save dialogs.
+pub(crate) fn resolve_screenshot_dir(
+    template: &str,
+    video_path: Option<&std::path::Path>,
+    script_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("?video") {
+        return video_path
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                script_path
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+            });
+    }
+    if trimmed.eq_ignore_ascii_case("?script") {
+        return script_path
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else if let Some(base) = video_path
+        .and_then(std::path::Path::parent)
+        .or_else(|| script_path.and_then(std::path::Path::parent))
+    {
+        Some(base.join(p))
+    } else {
+        Some(p)
+    }
 }
 
 pub(crate) fn save_audio_clip_dialog(
@@ -1214,5 +1328,102 @@ mod tests {
             app.shell.dialogs.update_checker.dialog.status,
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn w16_schema_v4_resolve_screenshot_dir() {
+        let vid = Path::new(r"C:\media\ep01.mkv");
+        let sub = Path::new(r"C:\subs\ep01.ass");
+
+        assert_eq!(
+            resolve_screenshot_dir("?video", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\media"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("?video", None, Some(sub)),
+            Some(PathBuf::from(r"C:\subs"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("?script", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\subs"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir("snaps", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"C:\media").join("snaps"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir(r"D:\shots", Some(vid), Some(sub)),
+            Some(PathBuf::from(r"D:\shots"))
+        );
+    }
+
+    #[test]
+    fn task_a_capture_video_frame_rgba_prefers_provider_capture_snapshot() {
+        use crate::media::VideoProvider;
+        use keyframes::Timecodes;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SnapshotMockVideo {
+            tc: Timecodes,
+            called_raw: Arc<AtomicBool>,
+            called_sub: Arc<AtomicBool>,
+        }
+
+        impl VideoProvider for SnapshotMockVideo {
+            fn width(&self) -> u32 {
+                1920
+            }
+            fn height(&self) -> u32 {
+                1080
+            }
+            fn frame_count(&self) -> u32 {
+                10
+            }
+            fn timecodes(&self) -> &Timecodes {
+                &self.tc
+            }
+            fn keyframes(&self) -> &[u32] {
+                &[0]
+            }
+            fn frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
+                None
+            }
+            fn capture_snapshot_rgba(
+                &mut self,
+                frame: u32,
+                raw: bool,
+            ) -> Option<(u32, u32, Vec<u8>)> {
+                assert_eq!(frame, 0);
+                if raw {
+                    self.called_raw.store(true, Ordering::SeqCst);
+                    Some((4, 2, vec![10u8; 4 * 2 * 4]))
+                } else {
+                    self.called_sub.store(true, Ordering::SeqCst);
+                    Some((4, 2, vec![20u8; 4 * 2 * 4]))
+                }
+            }
+        }
+
+        let called_raw = Arc::new(AtomicBool::new(false));
+        let called_sub = Arc::new(AtomicBool::new(false));
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("tc");
+        let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
+        app.shell.attach_video(tc.clone(), 10, vec![0], 1920, 1080);
+        app.video = Box::new(SnapshotMockVideo {
+            tc,
+            called_raw: Arc::clone(&called_raw),
+            called_sub: Arc::clone(&called_sub),
+        });
+
+        let (sw, sh, sub_px) = capture_video_frame_rgba(&mut app, false).expect("sub snapshot");
+        assert!(called_sub.load(Ordering::SeqCst));
+        assert_eq!((sw, sh), (4, 2));
+        assert_eq!(&sub_px[..4], &[20, 20, 20, 20]);
+
+        let (rw, rh, raw_px) = capture_video_frame_rgba(&mut app, true).expect("raw snapshot");
+        assert!(called_raw.load(Ordering::SeqCst));
+        assert_eq!((rw, rh), (4, 2));
+        assert_eq!(&raw_px[..4], &[10, 10, 10, 10]);
     }
 }

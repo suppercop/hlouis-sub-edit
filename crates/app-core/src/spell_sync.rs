@@ -91,6 +91,7 @@ pub(crate) struct SpellSync {
     span_buf: Vec<SpellSpan>,
     text_scratch: String,
     pub(crate) wakeup_registered: bool,
+    pub(crate) any_underlines_displayed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SpellSync {
@@ -688,6 +689,9 @@ impl EditorApp {
                 self.shell.grid.spell.clear();
             }
             self.spell_sync.reset_keys();
+            self.spell_sync
+                .any_underlines_displayed
+                .store(false, std::sync::atomic::Ordering::Release);
             return;
         }
         self.refresh_cfg();
@@ -699,6 +703,10 @@ impl EditorApp {
         self.spell_sync.updated = updated;
         self.sync_active_line_spell(active_idx, active_arrived, now_ns);
         self.sync_grid_spell(active_idx, now_ns);
+        self.spell_sync.any_underlines_displayed.store(
+            !self.shell.editbox.spell_errors.is_empty() || self.shell.grid.spell.flagged_rows() > 0,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Synchronously populates spell-check underlines for the active line and currently visible

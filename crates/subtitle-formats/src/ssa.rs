@@ -89,24 +89,33 @@ fn ssa_color_to_ass(raw: &str, alpha_level: Option<u8>) -> String {
     }
 }
 
-/// Converts an ASS v4+ color (`&HAABBGGRR` or `&HBBGGRR`) to SSA v4 decimal BGR (`0..=16777215`),
+/// Converts an ASS v4+ color (`&HAABBGGRR`, `&HBBGGRR`, or integer) to `(bgr_u24, alpha_u8)`,
 /// matching Aegisub's `agi::Color::GetSsaFormatted()`.
-fn ass_color_to_ssa(raw: &str) -> u32 {
+fn ass_color_to_ssa_parts(raw: &str) -> (u32, u8) {
     let trimmed = raw.trim();
-    if let Some(hex) = trimmed
+    let val = if let Some(hex) = trimmed
         .strip_prefix("&H")
         .or_else(|| trimmed.strip_prefix("&h"))
     {
         let hex_clean = hex.trim_end_matches('&');
-        if let Ok(v) = u32::from_str_radix(hex_clean, 16) {
-            return v & 0x00FF_FFFF;
-        }
-    }
-    if let Ok(v) = trimmed.parse::<i64>() {
+        u32::from_str_radix(hex_clean, 16).unwrap_or(0)
+    } else if let Ok(v) = trimmed.parse::<i64>() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        return (v as u32) & 0x00FF_FFFF;
-    }
-    0
+        {
+            v as u32
+        }
+    } else {
+        0
+    };
+    let bgr = val & 0x00FF_FFFF;
+    #[allow(clippy::cast_possible_truncation)]
+    let alpha = ((val >> 24) & 0xFF) as u8;
+    (bgr, alpha)
+}
+
+/// Converts an ASS v4+ color (`&HAABBGGRR` or `&HBBGGRR`) to SSA v4 decimal BGR (`0..=16777215`).
+fn ass_color_to_ssa(raw: &str) -> u32 {
+    ass_color_to_ssa_parts(raw).0
 }
 
 fn format_ssa_float(v: f64, out: &mut String) {
@@ -304,7 +313,7 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
     script.sections.push(Section::ScriptInfo(script_info));
 
     if parsed_styles.is_empty() {
-        parsed_styles.push(AssStyle::default());
+        parsed_styles.push(AssStyle::parser_fallback());
     }
     let styles_sec = script.ensure_styles_section_mut();
     for (idx, st) in parsed_styles.into_iter().enumerate() {
@@ -339,7 +348,7 @@ fn parse_ssa_style(
     line_no: usize,
     warnings: &mut Vec<String>,
 ) -> AssStyle {
-    let mut style = AssStyle::default();
+    let mut style = AssStyle::parser_fallback();
     let cols: &[&str] = if format.is_empty() {
         &[
             "name",
@@ -683,15 +692,16 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         push_no_commas(st.fontname(), &mut out);
         out.push(',');
         format_ssa_float(st.fontsize(), &mut out);
-        let prim = ass_color_to_ssa(st.primary_colour());
+        let (prim, alpha_level) = ass_color_to_ssa_parts(st.primary_colour());
         let sec = ass_color_to_ssa(st.secondary_colour());
+        let tert = ass_color_to_ssa(st.outline_colour());
         let back = ass_color_to_ssa(st.back_colour());
         let bold = if st.bold() != 0 { -1 } else { 0 };
         let italic = if st.italic() != 0 { -1 } else { 0 };
         let align = ass_to_ssa_alignment(st.alignment());
         let _ = write!(
             out,
-            ",{prim},{sec},0,{back},{bold},{italic},{},",
+            ",{prim},{sec},{tert},{back},{bold},{italic},{},",
             st.border_style()
         );
         format_ssa_float(st.outline(), &mut out);
@@ -699,7 +709,7 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         format_ssa_float(st.shadow(), &mut out);
         let _ = write!(
             out,
-            ",{align},{},{},{},0,{}",
+            ",{align},{},{},{},{alpha_level},{}",
             st.margin_l(),
             st.margin_r(),
             st.margin_v(),
@@ -791,5 +801,71 @@ mod tests {
         assert!(!out.contains("NaN"));
         assert!(!out.contains("\nInjected"));
         assert!(out.contains("Title: Hello[Events]Injected"));
+    }
+
+    #[test]
+    fn ssa_roundtrip_preserves_outline_colour() {
+        let mut script = ScriptFile::new_default();
+        let style = script
+            .ensure_styles_section_mut()
+            .get_style_mut(0)
+            .expect("default style");
+        style.set_primary_colour("&H00FFFFFF");
+        style.set_outline_colour("&H000000FF");
+        style.set_back_colour("&H80808080");
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Outline check",
+            ));
+
+        let ssa_text = write_ssa(&script);
+        let style_line = ssa_text
+            .lines()
+            .find(|l| l.starts_with("Style:"))
+            .expect("Style line present");
+        let fields: Vec<&str> = style_line["Style:".len()..].split(',').collect();
+        // Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, ...
+        assert_eq!(fields[3].trim(), "16777215");
+        assert_eq!(fields[5].trim(), "255");
+
+        let (roundtrip, warnings) = open_ssa(&ssa_text).expect("roundtrip open_ssa");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let rt_style = roundtrip.styles().next().expect("roundtrip style");
+        assert_eq!(rt_style.primary_colour(), "&H00FFFFFF");
+        assert_eq!(rt_style.outline_colour(), "&H000000FF");
+    }
+
+    #[test]
+    fn ssa_export_writes_alpha_level_from_primary() {
+        let mut script = ScriptFile::new_default();
+        let style = script
+            .ensure_styles_section_mut()
+            .get_style_mut(0)
+            .expect("default style");
+        style.set_primary_colour("&H40FFFFFF");
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Alpha check",
+            ));
+
+        let ssa_text = write_ssa(&script);
+        let style_line = ssa_text
+            .lines()
+            .find(|l| l.starts_with("Style:"))
+            .expect("Style line present");
+        let fields: Vec<&str> = style_line["Style:".len()..].split(',').collect();
+        // Format ends with ..., MarginL, MarginR, MarginV, AlphaLevel, Encoding (indices 13..17)
+        assert_eq!(fields[16].trim(), "64");
+
+        let (roundtrip, warnings) = open_ssa(&ssa_text).expect("roundtrip open_ssa");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let rt_style = roundtrip.styles().next().expect("roundtrip style");
+        assert_eq!(rt_style.primary_colour(), "&H40FFFFFF");
     }
 }

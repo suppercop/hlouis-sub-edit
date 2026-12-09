@@ -456,7 +456,7 @@ pub fn resample_resolution_with_source_matrix(
 
             // Fast path: skip tag parser when text contains no `{` override block.
             let text = ev.text();
-            let changed_text = if text.as_bytes().contains(&b'{') {
+            let changed_text = if text.find('{').is_some() {
                 resample_event_text_into(text, &state, &mut scratch)
             } else {
                 false
@@ -1241,68 +1241,45 @@ fn scale_drawing_commands(
     let sy = shift_y * scale_mul;
 
     let mut is_x = true;
-    if cmds.is_ascii() {
-        let bytes = cmds.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        let mut first = true;
-        while i < len {
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len {
-                break;
-            }
-            let start = i;
+    // Splitting on ASCII whitespace (`0x09..=0x0D`, `0x20`) always preserves UTF-8 boundaries,
+    // avoiding a full duplicate `cmds.is_ascii()` pre-scan on every vector drawing line.
+    let bytes = cmds.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut first = true;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if !first {
-                out.push(' ');
-            }
-            first = false;
-            let mut tok = &cmds[start..i];
-            if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
-                out.push(char::from(tok.as_bytes()[0]));
-                is_x = true;
-                tok = &tok[1..];
-            }
-            let b0 = tok.as_bytes()[0];
-            if tok.len() == 1 && b0.is_ascii_alphabetic() {
-                is_x = true;
-                out.push_str(tok);
-            } else if let Some(v) = fast_parse_f64(tok) {
-                let scaled = if is_x { v * rx + sx } else { v * ry + sy };
-                write_num(out, scaled);
-                is_x = !is_x;
-            } else {
-                is_x = true;
-                out.push_str(tok);
-            }
         }
-    } else {
-        for (idx, mut tok) in cmds.split_whitespace().enumerate() {
-            if idx > 0 {
-                out.push(' ');
-            }
-            if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
-                out.push(char::from(tok.as_bytes()[0]));
-                is_x = true;
-                tok = &tok[1..];
-            }
-            let b0 = tok.as_bytes()[0];
-            if tok.len() == 1 && b0.is_ascii_alphabetic() {
-                is_x = true;
-                out.push_str(tok);
-            } else if let Some(v) = fast_parse_f64(tok) {
-                let scaled = if is_x { v * rx + sx } else { v * ry + sy };
-                write_num(out, scaled);
-                is_x = !is_x;
-            } else {
-                is_x = true;
-                out.push_str(tok);
-            }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        i += 1;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        let mut tok = &cmds[start..i];
+        if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
+            out.push(char::from(tok.as_bytes()[0]));
+            is_x = true;
+            tok = &tok[1..];
+        }
+        let b0 = tok.as_bytes()[0];
+        if tok.len() == 1 && b0.is_ascii_alphabetic() {
+            is_x = true;
+            out.push_str(tok);
+        } else if let Some(v) = fast_parse_f64(tok) {
+            let scaled = if is_x { v * rx + sx } else { v * ry + sy };
+            write_num(out, scaled);
+            is_x = !is_x;
+        } else {
+            is_x = true;
+            out.push_str(tok);
         }
     }
 }
@@ -1311,38 +1288,53 @@ fn round_2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+const TWO_DIGITS_STR: &str = concat!(
+    "0001020304050607080910111213141516171819",
+    "2021222324252627282930313233343536373839",
+    "4041424344454647484950515253545556575859",
+    "6061626364656667686970717273747576777879",
+    "8081828384858687888990919293949596979899",
+);
+
 #[inline]
-fn write_i64_ascii(out: &mut String, val: i64) {
-    if val == 0 {
-        out.push('0');
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64_digits(out: &mut String, mut v: u64) {
+    if v < 10 {
+        out.push(char::from(b'0' + (v as u8)));
         return;
     }
-    let mut abs = val.unsigned_abs();
-    let mut buf = [0u8; 22];
-    let mut pos = buf.len();
-    while abs > 0 {
-        pos -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            buf[pos] = b'0' + (abs % 10) as u8;
-        }
-        abs /= 10;
+    if v < 100 {
+        let idx = (v as usize) * 2;
+        out.push_str(&TWO_DIGITS_STR[idx..idx + 2]);
+        return;
     }
-    if val < 0 {
-        pos -= 1;
-        buf[pos] = b'-';
+    let mut pairs = [0usize; 10];
+    let mut len = 0usize;
+    while v >= 100 {
+        pairs[len] = ((v % 100) as usize) * 2;
+        v /= 100;
+        len += 1;
     }
-    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
-        out.push_str(s);
+    if v < 10 {
+        out.push(char::from(b'0' + (v as u8)));
+    } else {
+        let idx = (v as usize) * 2;
+        out.push_str(&TWO_DIGITS_STR[idx..idx + 2]);
+    }
+    while len > 0 {
+        len -= 1;
+        let idx = pairs[len];
+        out.push_str(&TWO_DIGITS_STR[idx..idx + 2]);
     }
 }
 
-const TWO_DIGITS: &[u8; 200] = b"\
-0001020304050607080910111213141516171819\
-2021222324252627282930313233343536373839\
-4041424344454647484950515253545556575859\
-6061626364656667686970717273747576777879\
-8081828384858687888990919293949596979899";
+#[inline]
+fn write_i64_ascii(out: &mut String, val: i64) {
+    if val < 0 {
+        out.push('-');
+    }
+    push_u64_digits(out, val.unsigned_abs());
+}
 
 /// Appends `v` rounded to 2 decimals with trailing zeroes trimmed (integers print without a point).
 #[inline]
@@ -1359,62 +1351,23 @@ fn write_num(out: &mut String, v: f64) {
         out.push('0');
         return;
     }
+    if scaled < 0 {
+        out.push('-');
+    }
     let abs = scaled.unsigned_abs();
     let whole = abs / 100;
     let frac = abs % 100;
-    let mut buf = [0u8; 24];
-    let mut pos = 20usize;
-    let mut end_pos = 20usize;
-
-    if whole == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        let mut w = whole;
-        while w >= 100 {
-            let rem = (w % 100) as usize * 2;
-            w /= 100;
-            pos -= 2;
-            buf[pos] = TWO_DIGITS[rem];
-            buf[pos + 1] = TWO_DIGITS[rem + 1];
-        }
-        if w < 10 {
-            pos -= 1;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                buf[pos] = b'0' + w as u8;
-            }
-        } else {
-            #[allow(clippy::cast_possible_truncation)]
-            let idx = (w as usize) * 2;
-            pos -= 2;
-            buf[pos] = TWO_DIGITS[idx];
-            buf[pos + 1] = TWO_DIGITS[idx + 1];
-        }
-    }
-
-    if scaled < 0 {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-
+    push_u64_digits(out, whole);
     if frac != 0 {
-        buf[end_pos] = b'.';
-        end_pos += 1;
+        out.push('.');
         #[allow(clippy::cast_possible_truncation)]
         let tens = (frac / 10) as u8;
         #[allow(clippy::cast_possible_truncation)]
         let ones = (frac % 10) as u8;
-        buf[end_pos] = b'0' + tens;
-        end_pos += 1;
+        out.push(char::from(b'0' + tens));
         if ones != 0 {
-            buf[end_pos] = b'0' + ones;
-            end_pos += 1;
+            out.push(char::from(b'0' + ones));
         }
-    }
-
-    if let Ok(s) = std::str::from_utf8(&buf[pos..end_pos]) {
-        out.push_str(s);
     }
 }
 

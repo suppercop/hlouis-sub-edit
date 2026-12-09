@@ -188,13 +188,19 @@ fn properties_dialog_fields_from_video_mismatch_help_and_close_paths() {
         "warning should clear once PlayRes and YCbCr match video"
     );
 
-    // 3. Help button emits OpenHelp(HelpTopic::Properties)
+    // 3. Help button emits OpenHelp(HelpTopic::Properties) and opens stacked Help without closing Properties
     harness.get_by_label("Help").click();
     harness.run();
     assert_eq!(
         state.borrow().2,
         Some(DialogAction::OpenHelp(HelpTopic::Properties))
     );
+    assert_eq!(state.borrow().0.open_help, Some(HelpTopic::Properties));
+    assert_eq!(state.borrow().0.open, Some(ActiveDialog::Properties));
+    harness.get_by_label("Close").click();
+    harness.run();
+    assert_eq!(state.borrow().0.open_help, None);
+    assert_eq!(state.borrow().0.open, Some(ActiveDialog::Properties));
 
     // 4. Cancel closes dialog
     harness.get_by_label("Cancel").click();

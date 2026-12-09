@@ -14,8 +14,9 @@
 //!    on write (preventing tag bleed across cues, Aegisub bug #809).
 
 use crate::SubtitleFormatError;
+use crate::non_ass::order_dialogues;
 use ass_core::tags::{EscapeKind, OverrideItem, TextBlock, parse_text_blocks};
-use ass_core::{AssEvent, AssTime, EventKind, LineEnding, ScriptFile};
+use ass_core::{AssEvent, AssTime, LineEnding, ScriptFile};
 use mkv_import::srt_plain_text_to_ass_into;
 use std::fmt::Write as _;
 
@@ -798,17 +799,12 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
 #[must_use]
 pub fn write_srt(script: &ScriptFile) -> String {
     let nl = script.line_ending.as_str();
-    let event_count = script
-        .events_section()
-        .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(event_count * 80);
+    let dialogues = order_dialogues(script);
+    let mut out = String::with_capacity(dialogues.len() * 80);
     let mut cue_buf = String::new();
     let mut cue_num = 0usize;
 
-    for ev in script.events() {
-        if ev.kind() != EventKind::Dialogue {
-            continue;
-        }
+    for ev in dialogues.iter() {
         cue_num += 1;
         if cue_num > 1 {
             out.push_str(nl);

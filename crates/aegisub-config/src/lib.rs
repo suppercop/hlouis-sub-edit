@@ -266,6 +266,8 @@ pub struct AutosaveSettings {
     pub interval_seconds: u64,
     pub on_every_change: bool,
     pub backup_enabled: bool,
+    /// Aegisub `App/Auto/Load Linked Files` (`0` = Never, `1` = Ask [default], `2` = Always).
+    pub load_linked_files: i64,
     pub autosave_dir: String,
     pub autobackup_dir: String,
 }
@@ -277,6 +279,7 @@ impl Default for AutosaveSettings {
             interval_seconds: 60,
             on_every_change: false,
             backup_enabled: true,
+            load_linked_files: 1,
             autosave_dir: "?user/autosave".to_owned(),
             autobackup_dir: "?user/autoback".to_owned(),
         }
@@ -686,6 +689,7 @@ tolerant_object_seed!(AppAutoSeed, AutosaveSettings, |st, key, map| {
     "Save Every Seconds" => if let Some(v) = map.next_value_seed(TolerantU64)? { st.interval_seconds = v; },
     "Save on Every Change" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.on_every_change = v; },
     "Backup" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.backup_enabled = v; },
+    "Load Linked Files" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.load_linked_files = v; },
 });
 
 tolerant_object_seed!(AppSeed, ImportedSettings, |st, key, map| {
@@ -1479,5 +1483,17 @@ mod tests {
             fast_parse::try_parse_config(finite_exp_cfg).expect("fast finite exp"),
             import_config_json_serde(finite_exp_cfg).expect("serde finite exp")
         );
+    }
+
+    #[test]
+    fn w16_parses_app_auto_load_linked_files_in_fast_and_serde_paths() {
+        let raw = r#"{"App":{"Auto":{"Load Linked Files":2}}}"#;
+        let fast = fast_parse::try_parse_config(raw).expect("fast hit");
+        let via_serde = import_config_json_serde(raw).expect("serde");
+        assert_eq!(fast, via_serde);
+        assert_eq!(fast.autosave.load_linked_files, 2);
+
+        let def = import_config_json("{}").expect("empty");
+        assert_eq!(def.autosave.load_linked_files, 1);
     }
 }

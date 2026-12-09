@@ -2,8 +2,8 @@
 
 use crate::{
     AppSettings, CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON,
-    DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, HdrDisplayMode, HiddenTagMarker, SettingsError,
-    SpatialSoundMode, ThemeMode, UiStatePrefs,
+    DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, HdrDisplayMode, HiddenTagMarker, LinkedFilesMode,
+    SettingsError, SpatialSoundMode, ThemeMode, UiStatePrefs,
 };
 use std::fmt::Write as _;
 
@@ -58,6 +58,9 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.recent_audios.is_empty()
         && u.layout_presets.is_empty()
         && u.second_sub_per_file.is_empty()
+        && u.recent_video_for_sub_mru.is_empty()
+        && u.recent_line_filter_for_sub_mru.is_empty()
+        && u.second_sub_per_file_mru.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -84,6 +87,7 @@ fn is_default_wave2_tail(s: &AppSettings) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_lines)]
 fn is_exact_default(s: &AppSettings) -> bool {
     let int_diff = u64::from(s.schema_version.wrapping_sub(CURRENT_SCHEMA_VERSION))
         | u64::from(s.general.max_recent_files.wrapping_sub(10))
@@ -95,6 +99,9 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | u64::from(s.appearance.grid_font_size.wrapping_sub(9))
         | u64::from(s.appearance.edit_box_font_size.wrapping_sub(11))
         | u64::from(s.interface.hide_overrides_mode.wrapping_sub(1))
+        | u64::from(s.interface.max_chars_per_line.wrapping_sub(40))
+        | u64::from(s.interface.cps_warn_threshold.wrapping_sub(16))
+        | u64::from(s.interface.cps_error_threshold.wrapping_sub(25))
         | u64::from(s.audio.spectrum_quality.wrapping_sub(1))
         | u64::from(s.audio.spectrum_freq_scale)
         | s.audio.spectrum_cutoff.cast_unsigned()
@@ -102,8 +109,10 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | s.audio.lead_out_ms.wrapping_sub(300).cast_unsigned()
         | u64::from(s.audio.cache_ram_mb.wrapping_sub(512))
         | u64::from(s.audio.snap_distance_px.wrapping_sub(10))
-        | u64::from(s.video.default_zoom_idx.wrapping_sub(7))
-        | s.video.fast_jump_step.wrapping_sub(10).cast_unsigned()
+        | u64::from(s.audio.spectrum_scheme)
+        | u64::from(s.audio.inactive_lines_mode.wrapping_sub(1))
+        | u64::from(s.video.default_zoom_idx.wrapping_sub(8))
+        | s.video.fast_jump_step.wrapping_sub(6).cast_unsigned()
         | u64::from(s.video.check_script_res.wrapping_sub(2))
         | u64::from(s.video.detached_video_x.wrapping_sub(80).cast_unsigned())
         | u64::from(s.video.detached_video_y.wrapping_sub(80).cast_unsigned())
@@ -111,9 +120,11 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | u64::from(s.video.detached_video_h.wrapping_sub(480))
         | s.video.index_cache_max_mb.wrapping_sub(2048)
         | s.video.frame_cache_max_mb.wrapping_sub(256)
+        | u64::from(s.video.default_res_x.wrapping_sub(1920))
+        | u64::from(s.video.default_res_y.wrapping_sub(1080))
         | s.timing
             .default_duration_ms
-            .wrapping_sub(2000)
+            .wrapping_sub(3000)
             .cast_unsigned()
         | s.timing
             .adjacent_threshold_ms
@@ -132,6 +143,8 @@ fn is_exact_default(s: &AppSettings) -> bool {
     int_diff == 0
         && s.general.check_for_updates
         && s.general.save_on_close
+        && s.general.autoload_linked_files == LinkedFilesMode::Ask
+        && s.general.save_ui_state_in_script
         && !s.appearance.eye_comfort_schedule_enabled
         && !s.appearance.show_performance_overlay
         && s.interface.show_toolbar
@@ -143,6 +156,14 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.interface.show_col_effect
         && s.interface.show_col_margins
         && s.interface.show_col_cps
+        && s.interface.enable_call_tips
+        && s.interface.overwrite_time_boxes
+        && !s.interface.shift_enter_adds_soft_break
+        && s.interface.enable_syntax_highlighting
+        && s.interface.skip_whitespace_translation
+        && s.interface.ignore_whitespace
+        && s.interface.ignore_punctuation
+        && s.interface.highlight_visible_subtitles
         && s.audio.spectrum
         && !s.audio.medusa_hotkeys
         && s.audio.auto_focus
@@ -151,10 +172,23 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.audio.snap_to_lines
         && s.audio.smart_timing
         && s.audio.spatial_audio
+        && !s.audio.wheel_default_zoom
+        && !s.audio.lock_scroll_on_cursor
+        && !s.audio.play_on_video_step
+        && s.audio.left_drag_moves_end
+        && !s.audio.include_commented_inactive
+        && s.audio.draw_keyframes_dialogue
+        && s.audio.draw_keyframes_karaoke
+        && s.audio.draw_cursor_time
+        && s.audio.draw_video_position
         && SpatialSoundMode::is_auto(&s.audio.spatial_mode)
         && !s.video.detached_video
         && !s.video.idle_preindex_siblings
         && !s.video.scene_detection
+        && s.video.auto_open_audio
+        && s.video.show_keyframes_slider
+        && s.video.visual_tools_on_hover_only
+        && s.video.use_first_video_res
         && s.video.hdr_mode.is_auto()
         && s.video.deinterlace_mode.is_off()
         && s.timing.enable_lead_in
@@ -199,11 +233,12 @@ fn push_ui_recent_array(out: &mut String, name: &str, items: &[String]) {
 fn is_default_strings_and_automation(s: &AppSettings) -> bool {
     s.automation.is_default()
         && s.general.language.as_bytes() == b"en_US"
-        && s.appearance.grid_font_face.as_bytes() == b"Tahoma"
-        && s.appearance.edit_box_font_face.as_bytes() == b"Consolas"
+        && s.appearance.grid_font_face.as_bytes() == b"HLouis Sans"
+        && s.appearance.edit_box_font_face.as_bytes() == b"HLouis Sans"
         && s.audio.provider.as_bytes() == b"FFmpegSource"
         && s.video.provider.as_bytes() == b"FFmpegSource"
         && s.video.subtitle_provider.as_bytes() == b"libass"
+        && s.video.screenshot_path.as_bytes() == b"?video"
         && s.paths.autosave_dir.as_bytes() == b"?user/autosave"
         && s.paths.autobackup_dir.as_bytes() == b"?user/autoback"
         && s.paths.styles_catalog_dir.as_bytes() == b"?user/catalog"
@@ -404,6 +439,18 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_u64(&mut out, u64::from(s.general.undo_memory_mb));
     out.push_str(",\n    \"save_on_close\": ");
     push_bool(&mut out, s.general.save_on_close);
+    if !LinkedFilesMode::is_ask(&s.general.autoload_linked_files) {
+        out.push_str(",\n    \"autoload_linked_files\": \"");
+        out.push_str(match s.general.autoload_linked_files {
+            LinkedFilesMode::Never => "Never",
+            LinkedFilesMode::Ask => "Ask",
+            LinkedFilesMode::Always => "Always",
+        });
+        out.push('"');
+    }
+    if !s.general.save_ui_state_in_script {
+        out.push_str(",\n    \"save_ui_state_in_script\": false");
+    }
     out.push_str("\n  },\n  \"appearance\": {\n    \"theme_mode\": \"");
     out.push_str(match s.appearance.theme_mode {
         ThemeMode::System => "System",
@@ -463,6 +510,42 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_opt_rgba(&mut out, s.interface.grid_header_color);
     out.push_str(",\n    \"grid_line_num_color\": ");
     push_opt_rgba(&mut out, s.interface.grid_line_num_color);
+    if !s.interface.enable_call_tips {
+        out.push_str(",\n    \"enable_call_tips\": false");
+    }
+    if !s.interface.overwrite_time_boxes {
+        out.push_str(",\n    \"overwrite_time_boxes\": false");
+    }
+    if s.interface.shift_enter_adds_soft_break {
+        out.push_str(",\n    \"shift_enter_adds_soft_break\": true");
+    }
+    if !s.interface.enable_syntax_highlighting {
+        out.push_str(",\n    \"enable_syntax_highlighting\": false");
+    }
+    if !s.interface.skip_whitespace_translation {
+        out.push_str(",\n    \"skip_whitespace_translation\": false");
+    }
+    if s.interface.max_chars_per_line != 40 {
+        out.push_str(",\n    \"max_chars_per_line\": ");
+        push_u64(&mut out, u64::from(s.interface.max_chars_per_line));
+    }
+    if s.interface.cps_warn_threshold != 16 {
+        out.push_str(",\n    \"cps_warn_threshold\": ");
+        push_u64(&mut out, u64::from(s.interface.cps_warn_threshold));
+    }
+    if s.interface.cps_error_threshold != 25 {
+        out.push_str(",\n    \"cps_error_threshold\": ");
+        push_u64(&mut out, u64::from(s.interface.cps_error_threshold));
+    }
+    if !s.interface.ignore_whitespace {
+        out.push_str(",\n    \"ignore_whitespace\": false");
+    }
+    if !s.interface.ignore_punctuation {
+        out.push_str(",\n    \"ignore_punctuation\": false");
+    }
+    if !s.interface.highlight_visible_subtitles {
+        out.push_str(",\n    \"highlight_visible_subtitles\": false");
+    }
 
     out.push_str("\n  },\n  \"audio\": {\n    \"provider\": ");
     push_str_json(&mut out, &s.audio.provider);
@@ -496,6 +579,41 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.audio.smart_timing);
     out.push_str(",\n    \"spatial_audio\": ");
     push_bool(&mut out, s.audio.spatial_audio);
+    if s.audio.spectrum_scheme != 0 {
+        out.push_str(",\n    \"spectrum_scheme\": ");
+        push_u64(&mut out, u64::from(s.audio.spectrum_scheme));
+    }
+    if s.audio.wheel_default_zoom {
+        out.push_str(",\n    \"wheel_default_zoom\": true");
+    }
+    if s.audio.lock_scroll_on_cursor {
+        out.push_str(",\n    \"lock_scroll_on_cursor\": true");
+    }
+    if s.audio.play_on_video_step {
+        out.push_str(",\n    \"play_on_video_step\": true");
+    }
+    if !s.audio.left_drag_moves_end {
+        out.push_str(",\n    \"left_drag_moves_end\": false");
+    }
+    if s.audio.inactive_lines_mode != 1 {
+        out.push_str(",\n    \"inactive_lines_mode\": ");
+        push_u64(&mut out, u64::from(s.audio.inactive_lines_mode));
+    }
+    if s.audio.include_commented_inactive {
+        out.push_str(",\n    \"include_commented_inactive\": true");
+    }
+    if !s.audio.draw_keyframes_dialogue {
+        out.push_str(",\n    \"draw_keyframes_dialogue\": false");
+    }
+    if !s.audio.draw_keyframes_karaoke {
+        out.push_str(",\n    \"draw_keyframes_karaoke\": false");
+    }
+    if !s.audio.draw_cursor_time {
+        out.push_str(",\n    \"draw_cursor_time\": false");
+    }
+    if !s.audio.draw_video_position {
+        out.push_str(",\n    \"draw_video_position\": false");
+    }
     if !SpatialSoundMode::is_auto(&s.audio.spatial_mode) {
         out.push_str(",\n    \"spatial_mode\": \"");
         out.push_str(match s.audio.spatial_mode {
@@ -534,6 +652,30 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.video.scene_detection);
     out.push_str(",\n    \"frame_cache_max_mb\": ");
     push_u64(&mut out, s.video.frame_cache_max_mb);
+    if !s.video.auto_open_audio {
+        out.push_str(",\n    \"auto_open_audio\": false");
+    }
+    if !s.video.show_keyframes_slider {
+        out.push_str(",\n    \"show_keyframes_slider\": false");
+    }
+    if !s.video.visual_tools_on_hover_only {
+        out.push_str(",\n    \"visual_tools_on_hover_only\": false");
+    }
+    if s.video.screenshot_path != "?video" {
+        out.push_str(",\n    \"screenshot_path\": ");
+        push_str_json(&mut out, &s.video.screenshot_path);
+    }
+    if !s.video.use_first_video_res {
+        out.push_str(",\n    \"use_first_video_res\": false");
+    }
+    if s.video.default_res_x != 1920 {
+        out.push_str(",\n    \"default_res_x\": ");
+        push_u64(&mut out, u64::from(s.video.default_res_x));
+    }
+    if s.video.default_res_y != 1080 {
+        out.push_str(",\n    \"default_res_y\": ");
+        push_u64(&mut out, u64::from(s.video.default_res_y));
+    }
     if !s.video.hdr_mode.is_auto() {
         out.push_str(",\n    \"hdr_mode\": \"");
         out.push_str(match s.video.hdr_mode {
@@ -804,6 +946,21 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             }
             out.push_str("\n    }");
         }
+        push_ui_recent_array(
+            &mut out,
+            "_recent_video_for_sub_mru",
+            &s.ui_state.recent_video_for_sub_mru,
+        );
+        push_ui_recent_array(
+            &mut out,
+            "_recent_line_filter_for_sub_mru",
+            &s.ui_state.recent_line_filter_for_sub_mru,
+        );
+        push_ui_recent_array(
+            &mut out,
+            "_second_sub_per_file_mru",
+            &s.ui_state.second_sub_per_file_mru,
+        );
         out.push_str("\n  }");
     }
 

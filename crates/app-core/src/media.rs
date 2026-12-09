@@ -118,6 +118,14 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Captures an exact native source-resolution (`width × height`) RGBA8 snapshot of `frame`.
+    /// When `raw == true`, returns the raw decoded video frame without subtitles.
+    /// When `raw == false`, returns the decoded video frame with native full-resolution subtitles
+    /// composited when handled by the provider, or `None` to fall back to `raw_frame_rgba` /
+    /// `frame_rgba` + host `SubtitleRenderer`.
+    fn capture_snapshot_rgba(&mut self, _frame: u32, _raw: bool) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
     /// Returns raw (uncomposited) RGBA8 pixels (`width * height * 4`) for `frame` when available.
     fn raw_frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
         None
@@ -195,6 +203,24 @@ pub trait VideoProvider {
         _epoch: u64,
     ) -> bool {
         self.set_playback_subtitles(script, edit, reuse_snapshot)
+    }
+    /// Invalidates cached static header state so the next subtitle push reloads `[Script Info]`,
+    /// `[V4+ Styles]`, `[Fonts]`, and `[Graphics]`.
+    fn invalidate_static_subtitle_header(&mut self) {}
+    /// Pushes only `[Events]` during playback when static headers on the renderer are unchanged.
+    /// Returns `true` when accepted; `false` triggers full-script reload.
+    fn set_playback_events_raw_with_epoch(&mut self, _events_raw: String, _epoch: u64) -> bool {
+        false
+    }
+    /// Zero-clone `Arc<ScriptFile>` playback push with monotonic epoch guard.
+    fn set_playback_subtitles_arc_with_epoch(
+        &mut self,
+        script: std::sync::Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        self.set_playback_subtitles_with_epoch(&script, edit, reuse_snapshot, epoch)
     }
     /// Returns the latest subtitle epoch applied by this provider (0 if untracked).
     fn last_subtitle_epoch(&self) -> u64 {
@@ -425,6 +451,10 @@ pub trait AudioProvider {
     fn is_decoding(&self) -> bool {
         false
     }
+    /// Streaming decode fraction in `(0.0..=1.0)` while [`Self::is_decoding`] is `true`, else `None`.
+    fn decoding_progress(&self) -> Option<f32> {
+        None
+    }
     /// Exports `[start_ms..end_ms]` directly as a lossless WAV preserving source channels,
     /// sample rate, and bit depth/format when supported (`None` delegates to clip reader / fallback).
     fn export_wav_clip(
@@ -474,6 +504,10 @@ pub trait MediaFactory {
     fn set_video_index_preferences(&mut self, _preindex: bool, _max_mb: u64) {}
     /// Configures the audio PCM RAM spill cache budget in MiB (`#136`).
     fn set_audio_cache_ram_mb(&mut self, _ram_mb: u32) {}
+    /// Configures explicit background decoder worker thread count (`0` = automatic).
+    fn set_worker_threads(&mut self, _threads: u32) {}
+    /// Enables or disables D3D11VA hardware-accelerated video decoding.
+    fn set_hw_accel_d3d11va(&mut self, _enabled: bool) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,
@@ -561,6 +595,16 @@ pub trait FileDialogs {
     ) -> Option<std::path::PathBuf> {
         self.pick_save(suggested_name)
     }
+    /// Picks a save destination starting inside an optional initial directory `dir`.
+    fn pick_save_in_dir(
+        &mut self,
+        title: &str,
+        _dir: Option<&Path>,
+        suggested_name: &str,
+        filters: &[(&str, &[&str])],
+    ) -> Option<std::path::PathBuf> {
+        self.pick_save_filtered(title, suggested_name, filters)
+    }
     /// Picks a file to open with a localized title (falls back to `pick_file`).
     fn pick_file_localized(&mut self, kind: PickKind, _title: &str) -> Option<std::path::PathBuf> {
         self.pick_file(kind)
@@ -605,6 +649,8 @@ pub trait FontProvider {
         None
     }
     fn available_fonts(&self) -> Vec<String>;
+    /// Clears any cached font enumeration and forces a fresh live check against installed fonts.
+    fn refresh_fonts(&self) {}
     /// Returns any characters from `glyphs` not covered by the face matching `(family, weight, italic)`.
     fn missing_glyphs(
         &self,

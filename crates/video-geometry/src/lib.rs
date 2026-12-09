@@ -10,25 +10,25 @@ pub mod dummy;
 pub use dummy::{DummyVideoConfig, DummyVideoError, render_dummy_frame_rgba};
 use visual_tools::{CoordTransform, Vec2};
 
-/// Minimum allowed zoom multiplier (`12.5%`).
-pub const MIN_ZOOM_FACTOR: f64 = 0.125;
+/// Minimum allowed zoom multiplier (`25%`).
+pub const MIN_ZOOM_FACTOR: f64 = 0.25;
 
 /// Maximum allowed zoom multiplier (`100%`).
 pub const MAX_ZOOM_FACTOR: f64 = 1.0;
 
-/// Minimum allowed zoom preset in tenths of a percent (`12.5%`).
-pub const MIN_ZOOM_TENTHS: u16 = 125;
+/// Minimum allowed zoom preset in tenths of a percent (`25%`).
+pub const MIN_ZOOM_TENTHS: u16 = 250;
 
 /// Maximum allowed zoom preset in tenths of a percent (`100%`).
 pub const MAX_ZOOM_TENTHS: u16 = 1000;
 
-/// Standard zoom percentage presets (`12.5% ..= 100%`).
-pub const AEGISUB_ZOOM_PERCENTAGES: &[f64] = &[12.5, 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0];
+/// Standard zoom percentage presets (`25% ..= 100%`).
+pub const AEGISUB_ZOOM_PERCENTAGES: &[f64] = &[25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0];
 
-/// Primary zoom presets in tenths of a percent (`12.5%` ..= `100%`).
-pub const AEGISUB_ZOOM_TENTHS: &[u16] = &[125, 250, 375, 500, 750, 1000];
+/// Primary zoom presets in tenths of a percent (`25%` ..= `100%`).
+pub const AEGISUB_ZOOM_TENTHS: &[u16] = &[250, 375, 500, 750, 1000];
 
-/// Converts tenths of a percent (`125..=1000`) to zoom multiplier (`0.125..=1.0`).
+/// Converts tenths of a percent (`250..=1000`) to zoom multiplier (`0.25..=1.0`).
 #[inline]
 #[must_use]
 pub fn tenths_to_zoom_factor(tenths: u16) -> f64 {
@@ -36,7 +36,7 @@ pub fn tenths_to_zoom_factor(tenths: u16) -> f64 {
         .clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
 }
 
-/// Converts a zoom multiplier (`0.125..=1.0`) to clamped tenths of a percent (`125..=1000`).
+/// Converts a zoom multiplier (`0.25..=1.0`) to clamped tenths of a percent (`250..=1000`).
 #[inline]
 #[must_use]
 pub fn zoom_factor_to_tenths(zoom: f64) -> u16 {
@@ -51,7 +51,7 @@ pub fn zoom_factor_to_tenths(zoom: f64) -> u16 {
     }
 }
 
-/// Steps `current` zoom (in tenths of a percent, `125..=1000`) to the next preset up or down.
+/// Steps `current` zoom (in tenths of a percent, `250..=1000`) to the next preset up or down.
 #[inline]
 #[must_use]
 pub fn step_zoom_tenths(current: u16, zoom_in: bool) -> u16 {
@@ -785,10 +785,12 @@ mod tests {
         assert_eq!(step_zoom_tenths(750, true), 1000);
         assert_eq!(step_zoom_tenths(1000, true), 1000);
         assert_eq!(step_zoom_tenths(1000, false), 750);
-        assert_eq!(step_zoom_tenths(125, false), 125);
+        assert_eq!(step_zoom_tenths(250, false), 250);
+        assert_eq!(step_zoom_tenths(125, false), 250);
         assert!((tenths_to_zoom_factor(1000) - 1.0).abs() < 1e-12);
+        assert!((tenths_to_zoom_factor(125) - 0.25).abs() < 1e-12);
         assert_eq!(zoom_factor_to_tenths(12.0), 1000);
-        assert_eq!(zoom_factor_to_tenths(0.01), 125);
+        assert_eq!(zoom_factor_to_tenths(0.01), 250);
 
         let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 720.0);
         st.fit_to_viewport();
@@ -804,6 +806,24 @@ mod tests {
             );
         }
         assert!((st.zoom - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn w16_min_zoom_is_25_percent_and_excludes_12_5() {
+        assert!((MIN_ZOOM_FACTOR - 0.25).abs() < f64::EPSILON);
+        assert_eq!(MIN_ZOOM_TENTHS, 250);
+        assert_eq!(
+            AEGISUB_ZOOM_PERCENTAGES,
+            &[25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0]
+        );
+        assert_eq!(AEGISUB_ZOOM_TENTHS, &[250, 375, 500, 750, 1000]);
+        assert!(!AEGISUB_ZOOM_TENTHS.contains(&125));
+        assert_eq!(step_zoom_tenths(250, false), 250);
+        assert_eq!(zoom_factor_to_tenths(0.125), 250);
+
+        let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 720.0);
+        st.zoom_around_point(0.125, Vec2::new(640.0, 360.0));
+        assert!((st.zoom - 0.25).abs() < f64::EPSILON);
     }
 
     #[test]

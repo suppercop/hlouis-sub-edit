@@ -8,6 +8,7 @@ pub mod ebu_stl;
 pub mod encore;
 mod ext_encodings;
 pub mod microdvd;
+mod non_ass;
 pub mod srt;
 pub mod ssa;
 pub mod transtation;
@@ -563,6 +564,15 @@ pub fn open_subtitle_bytes(
     if bytes.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
+    if format == SubtitleFormat::EbuStl {
+        let (script, warnings) = ebu_stl::open_ebu_stl(bytes)?;
+        return Ok(OpenResult {
+            script,
+            format,
+            detected_encoding: "ISO-6937".to_owned(),
+            warnings,
+        });
+    }
 
     let (text, detected_encoding, has_bom, enc_warning) =
         decode_with_options(bytes, opts.encoding.as_deref())?;
@@ -637,8 +647,10 @@ pub fn write_subtitle_text(
         SubtitleFormat::PlainText => Ok(txt::write_txt(script)),
         SubtitleFormat::Ttxt => Ok(ttxt::write_ttxt(script)),
         SubtitleFormat::WebVtt => Ok(vtt::write_vtt(script)),
-        SubtitleFormat::Encore => Ok(encore::write_encore(script)),
-        SubtitleFormat::TranStation => Ok(transtation::write_transtation(script)),
+        SubtitleFormat::Encore => encore::write_encore_with_fps(script, opts.microdvd_fps),
+        SubtitleFormat::TranStation => {
+            transtation::write_transtation_with_fps(script, opts.microdvd_fps)
+        }
         SubtitleFormat::EbuStl => Err(SubtitleFormatError::UnsupportedFormat(
             "EBU STL is a binary format; use write_subtitle_bytes or ebu_stl::write_ebu_stl"
                 .to_owned(),
@@ -848,7 +860,16 @@ fn write_subtitle_bytes_inner(
     allow_lossy: bool,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
     if format == SubtitleFormat::EbuStl {
-        return ebu_stl::write_ebu_stl(script, &ebu_stl::EbuStlOptions::default());
+        let stl_fps = if opts.microdvd_fps.is_finite() && opts.microdvd_fps >= 27.5 {
+            30.0
+        } else {
+            25.0
+        };
+        let stl_opts = ebu_stl::EbuStlOptions {
+            fps: stl_fps,
+            ..ebu_stl::EbuStlOptions::default()
+        };
+        return ebu_stl::write_ebu_stl_inner(script, &stl_opts, allow_lossy);
     }
 
     let target = resolve_write_encoding(&opts.encoding)?;

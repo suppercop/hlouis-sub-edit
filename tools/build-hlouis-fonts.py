@@ -6,16 +6,19 @@ Derived from:
   - JetBrains Mono Regular (Copyright 2020 The JetBrains Mono Project Authors, SIL OFL 1.1, no RFN)
 
 Tailoring applied for HLouisSub (egui / ab_glyph renderer):
-  1. HLouis Sans (`HLouisSans-Regular.ttf`):
-     - Instantiated from Inter at optical size opsz=14, weight wght=430 (crisp 10.5-14pt legibility).
+  1. HLouis Sans (`HLouisSans-Regular.ttf` for Dark themes & `HLouisSans-Light.ttf` for Light themes):
+     - Instantiated from Inter at optical size opsz=14:
+         * `HLouisSans-Regular.ttf`: wght=430 (crisp 10.5-14pt legibility on dark surfaces)
+         * `HLouisSans-Light.ttf`: wght=390 (optical weight matching NotoSans-Regular on light surfaces)
      - Bakes OpenType features directly into default `cmap` (since egui/ab_glyph does not run GSUB):
          * `tnum` (tabular numerals 0-9 -> identical advance width, zero timecode/column jitter)
          * `cv02`/`cv03`/`cv04` chained after `tnum` (open-aperture 4/6/9: `four.tf.ss01`, etc.)
          * `cv05` (tailed lowercase `l` -> disambiguates 1 / l / I)
          * `cv08` (serifed uppercase `I` & accented variants -> disambiguates 1 / l / I)
          * `colon.case` for `:` (optically centered timecode colon `0:01:50.38`)
-     - Balanced compact vertical metrics (asc=1984, desc=-494 on upm=2048 -> 1.210em) so compact
-       1*H / (2/3)*H / 0.5*H bars center cleanly without clipping Vietnamese stacked diacritics.
+     - Balanced compact vertical metrics (asc=1984, desc=-494 on upm=2048 -> 1.210em) identical across
+       both weights so compact 1*H / (2/3)*H / 0.5*H bars center cleanly without clipping Vietnamese
+       stacked diacritics or causing layout shifts when switching between Light and Dark themes.
      - Retains 100% ASCII, Latin-1/Ext-A/Ext-B/Vietnamese (precomposed + combining), Greek,
        Cyrillic, punctuation, arrows, math, box/geometric/UI symbols.
   2. HLouis Mono (`HLouisMono-Regular.ttf`):
@@ -166,10 +169,19 @@ def _subset_font(font: TTFont) -> None:
     subsetter.subset(font)
 
 
-def build_hlouis_sans(src_inter_vf: Path, dst_path: Path) -> None:
+def build_hlouis_sans(
+    src_inter_vf: Path,
+    dst_path: Path,
+    *,
+    weight: float = 430.0,
+    subfamily: str = "Regular",
+    ps_name: str = "HLouisSans-Regular",
+    weight_class: int = 400,
+) -> None:
     font = TTFont(src_inter_vf)
-    # 1. Instantiate variable font at small-UI optical size (14pt) and crisp slightly-firmer weight (430).
-    instantiateVariableFont(font, {"opsz": 14.0, "wght": 430.0}, inplace=True)
+    # 1. Instantiate variable font at small-UI optical size (14pt) and requested optical weight
+    #    (430.0 for Dark themes, 390.0 for Light themes).
+    instantiateVariableFont(font, {"opsz": 14.0, "wght": weight}, inplace=True)
 
     # 2. Bake tabular digits (0..9) + open-aperture 4/6/9 (cv02/cv03/cv04) ONLY on digits,
     #    keeping brackets/parens proportional for clean UI prose!
@@ -195,7 +207,7 @@ def build_hlouis_sans(src_inter_vf: Path, dst_path: Path) -> None:
     os2.usWinAscent = 1984
     os2.usWinDescent = 494
     os2.fsSelection |= 1 << 7  # USE_TYPO_METRICS
-    os2.usWeightClass = 400
+    os2.usWeightClass = weight_class
 
     # 6. Verify all digits 0-9 share one identical tabular advance width.
     cm = font.getBestCmap()
@@ -205,15 +217,16 @@ def build_hlouis_sans(src_inter_vf: Path, dst_path: Path) -> None:
         raise RuntimeError(f"HLouis Sans digits are not tabular: {widths}")
 
     # 7. Rename cleanly under SIL OFL 1.1 and subset to compact subtitle-editor repertoire.
+    weight_int = int(round(weight))
     _rewrite_name_table(
         font,
         family="HLouis Sans",
-        subfamily="Regular",
-        ps_name="HLouisSans-Regular",
+        subfamily=subfamily,
+        ps_name=ps_name,
         version_str="1.000",
         copyright_str="Copyright 2020 The Inter Project Authors; HLouis Sans derivative (SIL OFL 1.1)",
         description_str=(
-            "Custom subtitle-editor UI font derived from Inter (opsz=14, wght=430) with baked "
+            f"Custom subtitle-editor UI font derived from Inter (opsz=14, wght={weight_int}) with baked "
             "tabular digits, disambiguated 1/l/I, centered timecode colon, and full Vietnamese support."
         ),
     )
@@ -229,7 +242,7 @@ def build_hlouis_sans(src_inter_vf: Path, dst_path: Path) -> None:
     assert len(set(d_adv)) == 1, f"Post-subset digits not tabular: {d_adv}"
     print(
         f"BUILT {dst_path.name}: {dst_path.stat().st_size:,} bytes, "
-        f"{len(check.getGlyphOrder())} glyphs, digit_adv={d_adv[0]}, "
+        f"{len(check.getGlyphOrder())} glyphs, wght={weight_int}, digit_adv={d_adv[0]}, "
         f"l={ccm[ord('l')]}, I={ccm[ord('I')]}, :={ccm[ord(':')]}"
     )
 
@@ -284,13 +297,35 @@ def build_hlouis_mono(src_jbmono: Path, dst_path: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build HLouis Sans & HLouis Mono OFL fonts.")
+    ap = argparse.ArgumentParser(description="Build HLouis Sans (Regular & Light) & HLouis Mono OFL fonts.")
     ap.add_argument("--inter-vf", required=True, type=Path)
-    ap.add_argument("--jb-mono", required=True, type=Path)
+    ap.add_argument("--jb-mono", type=Path, default=None)
     ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument(
+        "--only-sans-light",
+        action="store_true",
+        help="Generate only HLouisSans-Light.ttf without overwriting Regular or Mono.",
+    )
     args = ap.parse_args()
-    build_hlouis_sans(args.inter_vf, args.out_dir / "HLouisSans-Regular.ttf")
-    build_hlouis_mono(args.jb_mono, args.out_dir / "HLouisMono-Regular.ttf")
+    if not args.only_sans_light:
+        build_hlouis_sans(
+            args.inter_vf,
+            args.out_dir / "HLouisSans-Regular.ttf",
+            weight=430.0,
+            subfamily="Regular",
+            ps_name="HLouisSans-Regular",
+            weight_class=400,
+        )
+    build_hlouis_sans(
+        args.inter_vf,
+        args.out_dir / "HLouisSans-Light.ttf",
+        weight=390.0,
+        subfamily="Light",
+        ps_name="HLouisSans-Light",
+        weight_class=390,
+    )
+    if not args.only_sans_light and args.jb_mono is not None:
+        build_hlouis_mono(args.jb_mono, args.out_dir / "HLouisMono-Regular.ttf")
     return 0
 
 

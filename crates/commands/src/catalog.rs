@@ -413,6 +413,18 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/edit.cpp",
     ),
     cmd(
+        "edit/line/split/after",
+        "cmd-edit-line-split-after",
+        "cmd-edit-line-split-after-help",
+        "command/edit.cpp",
+    ),
+    cmd(
+        "edit/line/split/before",
+        "cmd-edit-line-split-before",
+        "cmd-edit-line-split-before-help",
+        "command/edit.cpp",
+    ),
+    cmd(
         "edit/line/split/by_karaoke",
         "cmd-edit-line-split-by-karaoke",
         "cmd-edit-line-split-by-karaoke-help",
@@ -627,6 +639,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-subtitle-insert-after",
         "cmd-subtitle-insert-after-help",
         "command/subtitle.cpp",
+    ),
+    cmd(
+        "subtitle/insert/after/smart",
+        "cmd-sub-insert-after-smart",
+        "cmd-sub-insert-after-smart-help",
+        "hlouis/subtitle",
     ),
     cmd(
         "subtitle/insert/after/videotime",
@@ -1663,5 +1681,11 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-video-timecodes-close",
         "cmd-video-timecodes-close-help",
         "hlouis/video",
+    ),
+    cmd(
+        "subtitle/spellcheck",
+        "cmd-subtitle-spellcheck",
+        "cmd-subtitle-spellcheck-help",
+        "hlouis/subtitle",
     ),
 ];

@@ -42,6 +42,7 @@ pub(super) struct RulerCacheKey {
 pub(super) struct RulerLabelKey {
     pub start_ms: i64,
     pub end_ms: i64,
+    pub scroll_ms_bits: u64,
     pub ms_per_px_bits: u64,
     pub width_bits: u32,
     pub ppp_bits: u32,
@@ -176,7 +177,7 @@ pub(super) fn paint_time_ruler(
     canvas_w: f32,
     start_ms: i64,
     end_ms: i64,
-    span_ms: i64,
+    _span_ms: i64,
     ppp: f32,
     generation: u64,
     palette: &Palette,
@@ -186,11 +187,13 @@ pub(super) fn paint_time_ruler(
         return;
     }
     let safe_ppp = sanitize_ppp(ppp);
-    let ms_per_px = if state.viewport.ms_per_px.is_finite() {
+    let ms_per_px = if state.viewport.ms_per_px.is_finite() && state.viewport.ms_per_px > 0.0 {
         state.viewport.ms_per_px.max(1e-6)
     } else {
         10.0
     };
+    let scroll_ms = state.viewport.safe_scroll_ms();
+    let vis_span_ms = f64::from(ruler_rect.width().max(1.0)) * ms_per_px;
     let spec = compute_ruler_ticks(ms_per_px);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let ruler_phys_h = ((ruler_rect.height() * safe_ppp).round() as usize).clamp(1, 128);
@@ -208,9 +211,9 @@ pub(super) fn paint_time_ruler(
     if let Some(ref rtex) = state.ruler_texture {
         let major_f = spec.major_ms.max(1) as f64;
         #[allow(clippy::cast_possible_truncation)]
-        let u0 = ((start_ms as f64) / major_f).rem_euclid(1.0) as f32;
+        let u0 = (scroll_ms / major_f).rem_euclid(1.0) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let u_span = ((end_ms.saturating_sub(start_ms)).max(1) as f64 / major_f) as f32;
+        let u_span = (vis_span_ms / major_f) as f32;
         rp.image(
             rtex.id(),
             ruler_rect,
@@ -221,12 +224,13 @@ pub(super) fn paint_time_ruler(
         rp.rect_filled(ruler_rect, 0.0, RULER_BG);
     }
 
-    // Non-overlapping second labels over the repeating tick tile (cached galleys).
-    let tick_font = FontId::proportional(9.5);
+    // Non-overlapping timestamp labels over the repeating tick tile (cached galleys).
+    let tick_font = FontId::proportional(10.5);
     let tick_col = RULER_LABEL_COL;
     let rkey = RulerLabelKey {
         start_ms,
         end_ms,
+        scroll_ms_bits: scroll_ms.to_bits(),
         ms_per_px_bits: ms_per_px.to_bits(),
         width_bits: canvas_w.to_bits(),
         ppp_bits: safe_ppp.to_bits(),
@@ -243,6 +247,7 @@ pub(super) fn paint_time_ruler(
             state.ruler_sec_key = sk;
         }
         let step_ms = spec.major_ms.max(1);
+        let sub_second = step_ms < 1_000;
         let first_label = if start_ms > i64::MAX - step_ms {
             start_ms
         } else {
@@ -251,16 +256,27 @@ pub(super) fn paint_time_ruler(
         let mut t_ms = first_label;
         let mut tick_idx = 0usize;
         let mut last_label_right = -100.0f32;
-        let inv_span = 1.0 / (span_ms.max(1) as f32);
         let ruler_w = ruler_rect.width();
         while t_ms <= end_ms {
-            let rel_x = ((t_ms.saturating_sub(start_ms)) as f32 * inv_span) * ruler_w;
-            let total_s = (t_ms / 1_000).max(0);
+            let rel_x = state.viewport.ms_to_x(t_ms);
+            let total_tenths = ((t_ms + 50) / 100).max(0);
+            let tenth = total_tenths % 10;
+            let total_s = if sub_second {
+                total_tenths / 10
+            } else {
+                (t_ms / 1_000).max(0)
+            };
             let s = total_s % 60;
-            let is_full = tick_idx == 0 || s == 0;
-            let est_w = if is_full { 44.0 } else { 20.0 };
+            let is_full = tick_idx == 0 || (s == 0 && (!sub_second || tenth == 0));
+            let est_w = if is_full {
+                if sub_second { 48.0 } else { 46.0 }
+            } else if sub_second {
+                34.0
+            } else {
+                22.0
+            };
             if rel_x >= last_label_right + 6.0 && rel_x + est_w <= ruler_w + 4.0 {
-                let g = if !is_full && (0..60).contains(&s) {
+                let g = if !sub_second && !is_full && (0..60).contains(&s) {
                     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                     let sidx = s as usize;
                     if let Some(ref existing) = state.ruler_sec_galleys[sidx] {
@@ -274,25 +290,50 @@ pub(super) fn paint_time_ruler(
                         state.ruler_sec_galleys[sidx] = Some(Arc::clone(&built));
                         built
                     }
-                } else if let Some((_, existing)) = state
-                    .ruler_full_galleys
-                    .iter()
-                    .find(|(ts, _)| *ts == total_s)
-                {
-                    Arc::clone(existing)
                 } else {
-                    let h = total_s / 3600;
-                    let m = (total_s / 60) % 60;
-                    state.ruler_buf.clear();
-                    let _ = write!(state.ruler_buf, "{h}:{m:02}:{s:02}");
-                    let built = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(state.ruler_buf.clone(), tick_font.clone(), tick_col)
-                    });
-                    if state.ruler_full_galleys.len() >= 16 {
-                        state.ruler_full_galleys.remove(0);
+                    let cache_key_i64 = if sub_second {
+                        if is_full {
+                            total_tenths.saturating_mul(4).saturating_add(1)
+                        } else {
+                            (s * 10 + tenth).saturating_mul(4).saturating_add(2)
+                        }
+                    } else {
+                        total_s.saturating_mul(4)
+                    };
+                    if let Some((_, existing)) = state
+                        .ruler_full_galleys
+                        .iter()
+                        .find(|(ts, _)| *ts == cache_key_i64)
+                    {
+                        Arc::clone(existing)
+                    } else {
+                        let h = total_s / 3600;
+                        let m = (total_s / 60) % 60;
+                        state.ruler_buf.clear();
+                        if sub_second {
+                            if is_full {
+                                if h > 0 {
+                                    let _ = write!(state.ruler_buf, "{h}:{m:02}:{s:02}.{tenth}");
+                                } else {
+                                    let _ = write!(state.ruler_buf, "{m}:{s:02}.{tenth}");
+                                }
+                            } else {
+                                let _ = write!(state.ruler_buf, ":{s:02}.{tenth}");
+                            }
+                        } else {
+                            let _ = write!(state.ruler_buf, "{h}:{m:02}:{s:02}");
+                        }
+                        let built = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(state.ruler_buf.clone(), tick_font.clone(), tick_col)
+                        });
+                        if state.ruler_full_galleys.len() >= 32 {
+                            state.ruler_full_galleys.remove(0);
+                        }
+                        state
+                            .ruler_full_galleys
+                            .push((cache_key_i64, Arc::clone(&built)));
+                        built
                     }
-                    state.ruler_full_galleys.push((total_s, Arc::clone(&built)));
-                    built
                 };
                 state.ruler_ticks.push((rel_x, g));
                 last_label_right = rel_x + est_w;

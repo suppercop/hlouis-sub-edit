@@ -1702,12 +1702,30 @@ impl AutomationHost {
     }
 
     /// Runs a registered export filter synchronously over `script`.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::needless_pass_by_value)]
     pub fn run_filter(
         &self,
         filter_id: &str,
         script: &ScriptFile,
         settings: Option<HashMap<String, crate::dialog::LuaDialogValue>>,
+    ) -> Result<FilterOutcome, AutomationError> {
+        self.run_filter_with_context(
+            filter_id,
+            script,
+            settings.as_ref(),
+            MacroRunContext::default(),
+        )
+    }
+
+    /// Runs a registered export filter synchronously over `script` with caller-supplied
+    /// video, font-extents, path, and cancellation context.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_filter_with_context(
+        &self,
+        filter_id: &str,
+        script: &ScriptFile,
+        settings: Option<&HashMap<String, crate::dialog::LuaDialogValue>>,
+        ctx: MacroRunContext<'_>,
     ) -> Result<FilterOutcome, AutomationError> {
         let filter_spec = self
             .filters
@@ -1738,33 +1756,7 @@ impl AutomationHost {
             .count();
 
         let subs_state = Rc::new(RefCell::new(SubsState::from_script(script)));
-        let runtime = Rc::new(RefCell::new(RuntimeState {
-            logs: Vec::new(),
-            log_bytes: 0,
-            trace_level: self.policy.trace_level,
-            cancelled: false,
-            aborted: false,
-            abort_reason: None,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            progress_pct: 0.0,
-            progress_task: None,
-            progress_title: None,
-            progress_sink: None,
-            progress_wakeup: None,
-            last_wakeup_pct_q4: -1,
-            active_execution_ns: 0,
-            active_slice_start: None,
-            max_wall_time: self.policy.max_wall_time,
-            instructions_executed: 0,
-            max_instructions: self.policy.max_instructions,
-            video: None,
-            paths: AutomationPathContext::default(),
-            allowed_include_dirs: script_rec.include_dirs.clone(),
-            loaded_includes: HashSet::new(),
-            text_extents: Rc::new(FontTextExtents::new()),
-            clipboard: Arc::clone(&self.clipboard),
-            safe_sandbox: self.policy.safe_sandbox,
-        }));
+        let runtime = self.create_macro_runtime(&script_rec.include_dirs, ctx);
 
         let (lua, aegisub_tbl) = configure_sandbox_vm(&self.policy, &runtime)?;
         let proc_fns: Rc<RefCell<Vec<(String, mlua::Function)>>> =
@@ -1816,7 +1808,7 @@ impl AutomationHost {
         let cfg_tbl = lua.create_table()?;
         if let Some(vals) = settings {
             for (k, v) in vals {
-                cfg_tbl.raw_set(k, v.to_lua(&lua)?)?;
+                cfg_tbl.raw_set(k.as_str(), v.to_lua(&lua)?)?;
             }
         }
         runtime.borrow_mut().begin_exec_slice();

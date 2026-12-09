@@ -836,16 +836,20 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
         && app.shell.doc.script().events().count() <= 1
         && app.shell.doc.script().events().all(|e| e.text().is_empty());
 
+    let use_first_video_res = app.shell.settings.video.use_first_video_res;
     if untouched_blank_untitled {
         let mut changed = false;
         if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
             props.ycbcr_matrix = Some(video_mat);
             changed = true;
         }
-        if matches!(
-            res_decision,
-            ResMismatchDecision::SetToVideo { .. } | ResMismatchDecision::ResampleToVideo { .. }
-        ) && (props.play_res_x != vw || props.play_res_y != vh)
+        if (use_first_video_res
+            || matches!(
+                res_decision,
+                ResMismatchDecision::SetToVideo { .. }
+                    | ResMismatchDecision::ResampleToVideo { .. }
+            ))
+            && (props.play_res_x != vw || props.play_res_y != vh)
             && vw > 0
             && vh > 0
         {

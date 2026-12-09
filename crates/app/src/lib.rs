@@ -3,6 +3,7 @@
 pub mod bench_ui;
 pub mod ffi;
 pub mod grid;
+pub mod ico_res;
 pub mod metrics;
 pub mod sample_ass;
 pub mod syntax;

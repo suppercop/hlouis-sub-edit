@@ -1,354 +1,458 @@
-//! Cached 29-icon duotone toolbar atlas and single-widget cached-mesh toolbar strip.
+//! Cached 27-icon multi-color Cyber-HUD main toolbar atlas (7 clusters, 6 dividers),
+//! `LINEAR` UV-inset rendering, iOS spring physics, and dynamic hotkey tooltips (`0` steady-frame
+//! heap allocations and `0` idle repaints).
 
-use egui::{
-    Color32, Mesh, Pos2, Rect, Role, Sense, Shape, Stroke, TextureId, Ui, Vec2, WidgetInfo,
-};
-use i18n_catalog::Locale;
+use commands::CommandRegistry;
+use egui::{Color32, Mesh, Pos2, Rect, Role, Sense, Shape, TextureId, Ui, Vec2, WidgetInfo};
+use i18n_catalog::{Catalog, Locale};
 use std::sync::Arc;
 use theme::Palette;
-use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
-use ui_theme::{FileMenuIcon, draw_modern_toolbar_file_icon, rgba, snap_px};
+use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
+use ui_theme::{
+    MenuIcon, SPRING_DISABLED_OPACITY, draw_menu_icon, paint_spring_pill, rgba, snap_px,
+    spring_icon_rect, step_spring_button,
+};
 
-pub(crate) const TOOLBAR_ICON_COUNT: usize = 29;
-const BTN_SIZE: f32 = 20.0;
-const BTN_GAP: f32 = 1.5;
-const SEP_W: f32 = 7.0;
+/// Exact number of main toolbar buttons (7 clusters, 6 vertical dividers).
+pub(crate) const TOOLBAR_ICON_COUNT: usize = 27;
+const CLUSTER_DIVIDER_COUNT: usize = 6;
+const TOOLBAR_ICON_PAD_PX: usize = 2;
+const BTN_GAP: f32 = 2.0;
+/// `6 px` horizontal margin left + `1 px` rule + `6 px` horizontal margin right.
+const DIVIDER_SLOT_W: f32 = 13.0;
+
+/// Live contextual enabled & toggle flags for main toolbar buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct ToolbarContextFlags {
+    pub(crate) can_undo: bool,
+    pub(crate) can_redo: bool,
+    pub(crate) has_video: bool,
+    pub(crate) has_active_line: bool,
+    pub(crate) detached_video: bool,
+    pub(crate) spellcheck_enabled: bool,
+}
+
+impl ToolbarContextFlags {
+    #[inline]
+    const fn disabled_and_active_masks(self) -> (u32, u32) {
+        let mut disabled = 0u32;
+        if !self.has_video || !self.has_active_line {
+            disabled |= (1 << ToolbarIcon::JumpStart as u32) | (1 << ToolbarIcon::JumpEnd as u32);
+        }
+        if !self.has_video {
+            disabled |=
+                (1 << ToolbarIcon::SaveScreenshot as u32) | (1 << ToolbarIcon::SaveRawFrame as u32);
+        }
+        if !self.can_undo {
+            disabled |= 1 << ToolbarIcon::Undo as u32;
+        }
+        if !self.can_redo {
+            disabled |= 1 << ToolbarIcon::Redo as u32;
+        }
+
+        let mut active = 0u32;
+        if self.detached_video {
+            active |= 1 << ToolbarIcon::DetachVideo as u32;
+        }
+        if self.spellcheck_enabled {
+            active |= 1 << ToolbarIcon::SpellChecker as u32;
+        }
+        (disabled, active)
+    }
+}
 
 #[repr(usize)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolbarIcon {
-    New = 0,
-    Open,
-    Save,
-    SaveAs,
-    OpenMkv,
-    OpenVideo,
-    OpenAudio,
-    Undo,
-    Redo,
-    Cut,
-    Copy,
-    Paste,
-    FindReplace,
-    Styles,
-    StyleEditor,
-    Properties,
-    Fonts,
-    Resample,
-    ShiftTimes,
-    Tpp,
-    SelectLines,
-    ContStart,
-    ContEnd,
-    SnapScene,
-    JumpTo,
-    Karaoke,
-    Doctor,
-    Hotkeys,
-    Preferences,
+    // Cluster 1 — Subtitle File (3)
+    NewSubtitles = 0,
+    OpenSubtitles = 1,
+    SaveSubtitles = 2,
+    // Cluster 2 — Jump & Media (3)
+    JumpStart = 3,
+    JumpEnd = 4,
+    DetachVideo = 5,
+    // Cluster 3 — Lossless Video Screenshots (2)
+    SaveScreenshot = 6,
+    SaveRawFrame = 7,
+    // Cluster 4 — Undo / Redo & Find (3)
+    Undo = 8,
+    Redo = 9,
+    FindReplace = 10,
+    // Cluster 5 — Styles & Script (4)
+    StylesManager = 11,
+    Properties = 12,
+    Attachments = 13,
+    FontsCollector = 14,
+    // Cluster 6 — Timing, Translation & Quality Tools (8)
+    SelectLines = 15,
+    SpellChecker = 16,
+    ShiftTimes = 17,
+    TimingPostProcessor = 18,
+    KanjiTimer = 19,
+    TranslationAssistant = 20,
+    StylingAssistant = 21,
+    ResampleResolution = 22,
+    // Cluster 7 — Automation, Sign Tracker, Karaoke & Preferences (4)
+    AutomationManager = 23,
+    SignMotionTracker = 24,
+    KaraokeTemplates = 25,
+    Preferences = 26,
 }
 
 pub(crate) struct ToolbarButtonDef {
     pub(crate) icon: ToolbarIcon,
     pub(crate) cmd_id: &'static str,
-    pub(crate) tooltip: &'static str,
-    /// `true` if a vertical separator precedes this button.
+    pub(crate) ftl_key: &'static str,
+    pub(crate) fallback_en: &'static str,
+    /// `true` if a `1 px` cluster divider precedes this button.
     pub(crate) sep_before: bool,
 }
 
-const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
+pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
+    // Cluster 1 — Subtitle File (3, no Open Video)
     ToolbarButtonDef {
-        icon: ToolbarIcon::New,
+        icon: ToolbarIcon::NewSubtitles,
         cmd_id: "subtitle/new",
-        tooltip: "New subtitles (Ctrl+N)",
+        ftl_key: "tb-main-new",
+        fallback_en: "New subtitles",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::Open,
+        icon: ToolbarIcon::OpenSubtitles,
         cmd_id: "subtitle/open",
-        tooltip: "Open subtitles (Ctrl+O)",
+        ftl_key: "tb-main-open",
+        fallback_en: "Open subtitles",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::Save,
+        icon: ToolbarIcon::SaveSubtitles,
         cmd_id: "subtitle/save",
-        tooltip: "Save subtitles (Ctrl+S)",
+        ftl_key: "tb-main-save",
+        fallback_en: "Save subtitles",
         sep_before: false,
     },
+    // Cluster 2 — Jump & Media (3)
     ToolbarButtonDef {
-        icon: ToolbarIcon::SaveAs,
-        cmd_id: "subtitle/save/as",
-        tooltip: "Save subtitles as... (Ctrl+Shift+S)",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::OpenMkv,
-        cmd_id: "subtitle/open/video",
-        tooltip: "Open subtitles from video (MKV)",
+        icon: ToolbarIcon::JumpStart,
+        cmd_id: "video/jump/start",
+        ftl_key: "tb-main-jump-start",
+        fallback_en: "Jump Video to Start",
         sep_before: true,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::OpenVideo,
-        cmd_id: "video/open",
-        tooltip: "Open video",
+        icon: ToolbarIcon::JumpEnd,
+        cmd_id: "video/jump/end",
+        ftl_key: "tb-main-jump-end",
+        fallback_en: "Jump Video to End",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::OpenAudio,
-        cmd_id: "audio/open",
-        tooltip: "Open audio",
+        icon: ToolbarIcon::DetachVideo,
+        cmd_id: "video/detach",
+        ftl_key: "tb-main-detach",
+        fallback_en: "Detach Video",
         sep_before: false,
     },
+    // Cluster 3 — Lossless Native-Res Video Screenshots (2)
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SaveScreenshot,
+        cmd_id: "video/frame/save",
+        ftl_key: "tb-main-save-frame",
+        fallback_en: "Save Video Screenshot (with Subtitles)",
+        sep_before: true,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SaveRawFrame,
+        cmd_id: "video/frame/save/raw",
+        ftl_key: "tb-main-save-frame-raw",
+        fallback_en: "Save Raw Video Frame (without Subtitles)",
+        sep_before: false,
+    },
+    // Cluster 4 — Undo / Redo & Find (3)
     ToolbarButtonDef {
         icon: ToolbarIcon::Undo,
         cmd_id: "edit/undo",
-        tooltip: "Undo (Ctrl+Z)",
+        ftl_key: "tb-main-undo",
+        fallback_en: "Undo",
         sep_before: true,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::Redo,
         cmd_id: "edit/redo",
-        tooltip: "Redo (Ctrl+Y)",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Cut,
-        cmd_id: "edit/line/cut",
-        tooltip: "Cut lines",
-        sep_before: true,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Copy,
-        cmd_id: "edit/line/copy",
-        tooltip: "Copy lines",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Paste,
-        cmd_id: "edit/line/paste",
-        tooltip: "Paste lines",
+        ftl_key: "tb-main-redo",
+        fallback_en: "Redo",
         sep_before: false,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::FindReplace,
         cmd_id: "edit/find_replace",
-        tooltip: "Find and Replace (Ctrl+H)",
+        ftl_key: "tb-main-find-replace",
+        fallback_en: "Find & Replace",
         sep_before: false,
     },
+    // Cluster 5 — Styles & Script (4)
     ToolbarButtonDef {
-        icon: ToolbarIcon::Styles,
+        icon: ToolbarIcon::StylesManager,
         cmd_id: "tool/styles_manager",
-        tooltip: "Styles Manager",
+        ftl_key: "tb-main-styles",
+        fallback_en: "Styles Manager",
         sep_before: true,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::StyleEditor,
-        cmd_id: "tool/style_editor",
-        tooltip: "Edit active style",
-        sep_before: false,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::Properties,
         cmd_id: "subtitle/properties",
-        tooltip: "Script Properties",
+        ftl_key: "tb-main-properties",
+        fallback_en: "Properties",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::Fonts,
+        icon: ToolbarIcon::Attachments,
+        cmd_id: "subtitle/attachment",
+        ftl_key: "tb-main-attachments",
+        fallback_en: "Attachment List",
+        sep_before: false,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::FontsCollector,
         cmd_id: "tool/fonts_collector",
-        tooltip: "Fonts Collector",
+        ftl_key: "tb-main-fonts",
+        fallback_en: "Fonts Collector",
         sep_before: false,
     },
+    // Cluster 6 — Timing, Translation & Quality Tools (8)
     ToolbarButtonDef {
-        icon: ToolbarIcon::Resample,
-        cmd_id: "tool/resample",
-        tooltip: "Resample Resolution",
+        icon: ToolbarIcon::SelectLines,
+        cmd_id: "tool/line/select",
+        ftl_key: "tb-main-select-lines",
+        fallback_en: "Select Lines",
+        sep_before: true,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SpellChecker,
+        cmd_id: "subtitle/spellcheck",
+        ftl_key: "tb-main-spellcheck",
+        fallback_en: "Spell Checker",
         sep_before: false,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::ShiftTimes,
         cmd_id: "time/shift",
-        tooltip: "Shift Times (Ctrl+I)",
-        sep_before: true,
+        ftl_key: "tb-main-shift-times",
+        fallback_en: "Shift Times",
+        sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::Tpp,
+        icon: ToolbarIcon::TimingPostProcessor,
         cmd_id: "tool/timing_processor",
-        tooltip: "Timing Post-Processor",
+        ftl_key: "tb-main-postprocess",
+        fallback_en: "Timing Post-Processor",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::SelectLines,
-        cmd_id: "tool/line/select",
-        tooltip: "Select Lines",
+        icon: ToolbarIcon::KanjiTimer,
+        cmd_id: "tool/kanji_timer",
+        ftl_key: "tb-main-kanji-timer",
+        fallback_en: "Kanji Timer",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::ContStart,
-        cmd_id: "time/continuous/start",
-        tooltip: "Make Times Continuous (Start)",
+        icon: ToolbarIcon::TranslationAssistant,
+        cmd_id: "tool/translation_assistant",
+        ftl_key: "tb-main-translation",
+        fallback_en: "Translation Assistant",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::ContEnd,
-        cmd_id: "time/continuous/end",
-        tooltip: "Make Times Continuous (End)",
+        icon: ToolbarIcon::StylingAssistant,
+        cmd_id: "tool/styling_assistant",
+        ftl_key: "tb-main-styling",
+        fallback_en: "Styling Assistant",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::SnapScene,
-        cmd_id: "time/snap/scene",
-        tooltip: "Snap to Scene",
+        icon: ToolbarIcon::ResampleResolution,
+        cmd_id: "tool/resample",
+        ftl_key: "tb-main-resample",
+        fallback_en: "Resample Resolution",
+        sep_before: false,
+    },
+    // Cluster 7 — Automation, Sign Tracker, Karaoke & Preferences (4)
+    ToolbarButtonDef {
+        icon: ToolbarIcon::AutomationManager,
+        cmd_id: "automation/manager",
+        ftl_key: "tb-main-automation",
+        fallback_en: "Automation Manager",
+        sep_before: true,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SignMotionTracker,
+        cmd_id: "automation/motion_tracker",
+        ftl_key: "tb-main-tracker",
+        fallback_en: "Sign & Motion Tracker",
         sep_before: false,
     },
     ToolbarButtonDef {
-        icon: ToolbarIcon::JumpTo,
-        cmd_id: "video/jump",
-        tooltip: "Jump to frame/time (Ctrl+G)",
-        sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Karaoke,
+        icon: ToolbarIcon::KaraokeTemplates,
         cmd_id: "automation/kara_templater",
-        tooltip: "Apply Karaoke Template",
-        sep_before: true,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Doctor,
-        cmd_id: "automation/template_doctor",
-        tooltip: "Template Doctor",
+        ftl_key: "tb-main-karaoke-templater",
+        fallback_en: "Apply Karaoke Templates",
         sep_before: false,
-    },
-    ToolbarButtonDef {
-        icon: ToolbarIcon::Hotkeys,
-        cmd_id: "app/hotkeys",
-        tooltip: "Hotkeys Editor",
-        sep_before: true,
     },
     ToolbarButtonDef {
         icon: ToolbarIcon::Preferences,
         cmd_id: "app/options",
-        tooltip: "Preferences",
+        ftl_key: "tb-main-preferences",
+        fallback_en: "Preferences",
         sep_before: false,
     },
 ];
 
-const TOOLBAR_TOOLTIPS_VI: [&str; TOOLBAR_ICON_COUNT] = [
-    "Mới (Ctrl+N)",
-    "Mở phụ đề (Ctrl+O)",
-    "Lưu phụ đề (Ctrl+S)",
-    "Lưu phụ đề thành... (Ctrl+Shift+S)",
-    "Mở phụ đề từ video (MKV)",
-    "Mở video",
-    "Mở âm thanh",
-    "Hoàn tác (Ctrl+Z)",
-    "Làm lại (Ctrl+Y)",
-    "Cắt dòng",
-    "Chép dòng",
-    "Dán dòng",
-    "Tìm và thay thế (Ctrl+H)",
-    "Quản lý Style",
-    "Chỉnh sửa style đang chọn",
-    "Thuộc tính kịch bản",
-    "Trình thu thập phông chữ",
-    "Đổi độ phân giải",
-    "Dịch chuyển thời gian (Ctrl+I)",
-    "Hậu xử lý thời gian",
-    "Chọn dòng",
-    "Làm liên tục thời gian (Đầu)",
-    "Làm liên tục thời gian (Cuối)",
-    "Bắt vào khung hình chính",
-    "Nhảy tới khung hình / thời điểm (Ctrl+G)",
-    "Áp dụng mẫu Karaoke",
-    "Kiểm tra mẫu Karaoke",
-    "Trình sửa phím tắt",
-    "Tùy chọn",
-];
-
-const fn compute_toolbar_layout() -> ([f32; TOOLBAR_ICON_COUNT], [f32; 7], f32) {
+fn compute_strip_positions(
+    btn_side: f32,
+) -> ([f32; TOOLBAR_ICON_COUNT], [f32; CLUSTER_DIVIDER_COUNT], f32) {
     let mut btn_x = [0.0f32; TOOLBAR_ICON_COUNT];
-    let mut sep_x = [0.0f32; 7];
+    let mut sep_x = [0.0f32; CLUSTER_DIVIDER_COUNT];
     let mut x = 0.0f32;
     let mut s = 0usize;
-    let mut i = 0usize;
-    while i < TOOLBAR_ICON_COUNT {
-        if TOOLBAR_BUTTONS[i].sep_before {
-            sep_x[s] = x + SEP_W * 0.5;
+    for (i, def) in TOOLBAR_BUTTONS.iter().enumerate() {
+        if def.sep_before {
+            // `x` already includes a trailing `BTN_GAP` from previous button; place rule with
+            // clean `6 px` horizontal margin on each side.
+            x -= BTN_GAP;
+            sep_x[s] = x + DIVIDER_SLOT_W * 0.5 - 0.5;
             s += 1;
-            x += SEP_W + BTN_GAP;
+            x += DIVIDER_SLOT_W;
         }
         btn_x[i] = x;
-        x += BTN_SIZE + BTN_GAP;
-        i += 1;
+        x += btn_side + BTN_GAP;
     }
-    (btn_x, sep_x, x - BTN_GAP)
+    (btn_x, sep_x, (x - BTN_GAP).max(0.0))
 }
-
-const TOOLBAR_LAYOUT: ([f32; TOOLBAR_ICON_COUNT], [f32; 7], f32) = compute_toolbar_layout();
 
 #[inline]
 const fn pack_rgba(c: theme::Rgba8) -> u32 {
     u32::from_le_bytes([c.r, c.g, c.b, c.a])
 }
 
-#[derive(Default)]
+#[inline]
+fn toolbar_atlas_dims_for_ppp(ppp: f32) -> (usize, usize) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_px = ((20.0 * 1.15 * safe_ppp).ceil() as usize).clamp(24, 56);
+    (inner_px, inner_px + TOOLBAR_ICON_PAD_PX * 2)
+}
+
 pub(crate) struct ToolbarStripCache {
-    locale: Locale,
+    tooltip_key: Option<(Locale, u64)>,
+    tooltips: [String; TOOLBAR_ICON_COUNT],
     atlas: Option<egui::TextureHandle>,
-    atlas_key: Option<(u32, bool, [u32; 9])>,
+    atlas_key: Option<(usize, bool, [u32; 9])>,
+    atlas_cell_px: usize,
     mesh: Option<Arc<Mesh>>,
-    mesh_key: Option<(u32, u32, u32, TextureId)>,
+    mesh_key: Option<(u32, u32, u32, u32, u32, TextureId)>,
+    anim_mesh: Mesh,
+    any_spring_active: bool,
+}
+
+impl Default for ToolbarStripCache {
+    fn default() -> Self {
+        Self {
+            tooltip_key: None,
+            tooltips: std::array::from_fn(|i| TOOLBAR_BUTTONS[i].fallback_en.to_owned()),
+            atlas: None,
+            atlas_key: None,
+            atlas_cell_px: 28,
+            mesh: None,
+            mesh_key: None,
+            anim_mesh: Mesh::default(),
+            any_spring_active: false,
+        }
+    }
 }
 
 impl ToolbarStripCache {
-    pub(crate) const fn set_locale(&mut self, locale: Locale) {
-        self.locale = locale;
+    pub(crate) fn sync_tooltips(&mut self, catalog: &Catalog, commands: &CommandRegistry) {
+        let key = (catalog.locale(), commands.custom_bindings_hash());
+        if self.tooltip_key == Some(key) {
+            return;
+        }
+        let is_vi = catalog.locale() == Locale::Vi;
+        for (i, def) in TOOLBAR_BUTTONS.iter().enumerate() {
+            let base = catalog.get(def.ftl_key).unwrap_or(def.fallback_en);
+            let slot = &mut self.tooltips[i];
+            slot.clear();
+            slot.push_str(base);
+            if let Some(hk) = commands.primary_shortcut_label(def.cmd_id, is_vi) {
+                slot.push_str(" (");
+                slot.push_str(&hk);
+                slot.push(')');
+            }
+        }
+        self.tooltip_key = Some(key);
     }
 
     #[inline]
-    const fn tooltip(&self, idx: usize) -> &'static str {
-        match self.locale {
-            Locale::Vi => TOOLBAR_TOOLTIPS_VI[idx],
-            Locale::En => TOOLBAR_BUTTONS[idx].tooltip,
-        }
+    fn tooltip(&self, idx: usize) -> &str {
+        self.tooltips[idx].as_str()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expose_toolbar_accesskit(
         &self,
         ui: &mut Ui,
         strip_id: egui::Id,
         strip_rect: Rect,
         btn_top: f32,
+        btn_side: f32,
         btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        disabled_mask: u32,
     ) -> Option<usize> {
         let mut clicked = None;
         for (i, &bx) in btn_xs.iter().enumerate() {
+            let enabled = (disabled_mask & (1 << i)) == 0;
             let btn_rect = Rect::from_min_size(
                 Pos2::new(strip_rect.left() + bx, btn_top),
-                Vec2::splat(BTN_SIZE),
+                Vec2::splat(btn_side),
             );
-            let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), Sense::click());
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), sense);
             let label = self.tooltip(i);
-            btn_resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-            if btn_resp.clicked() {
+            btn_resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+            if enabled && btn_resp.clicked() {
                 clicked = Some(i);
             }
         }
         clicked
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_mesh_if_needed(
         &mut self,
         strip_rect: Rect,
         center_y: f32,
+        btn_side: f32,
+        icon_side: f32,
         ppp: f32,
         atlas_id: TextureId,
         btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        disabled_mask: u32,
     ) {
         let mesh_key = (
             strip_rect.left().to_bits(),
             center_y.to_bits(),
+            btn_side.to_bits(),
             ppp.to_bits(),
+            disabled_mask,
             atlas_id,
         );
         if self.mesh_key == Some(mesh_key) && self.mesh.is_some() {
@@ -357,32 +461,51 @@ impl ToolbarStripCache {
         let mut mesh = Mesh::with_texture(atlas_id);
         mesh.vertices.reserve(TOOLBAR_ICON_COUNT * 4);
         mesh.indices.reserve(TOOLBAR_ICON_COUNT * 6);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let disabled_a = (SPRING_DISABLED_OPACITY * 255.0).round() as u8;
+        let disabled_tint = Color32::from_rgba_unmultiplied(255, 255, 255, disabled_a);
         for (i, &bx) in btn_xs.iter().enumerate() {
-            let cx = strip_rect.left() + bx + BTN_SIZE * 0.5;
-            let icon_min = Pos2::new(snap_px(cx - 8.0, ppp), snap_px(center_y - 8.0, ppp));
-            let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(16.0));
+            let cx = strip_rect.left() + bx + btn_side * 0.5;
+            let icon_min = Pos2::new(
+                snap_px(cx - icon_side * 0.5, ppp),
+                snap_px(center_y - icon_side * 0.5, ppp),
+            );
+            let icon_rect = Rect::from_min_size(icon_min, Vec2::splat(icon_side));
+            let tint = if (disabled_mask & (1 << i)) != 0 {
+                disabled_tint
+            } else {
+                Color32::WHITE
+            };
             mesh.add_rect_with_uv(
                 icon_rect,
-                slot_uv(TOOLBAR_BUTTONS[i].icon as usize, TOOLBAR_ICON_COUNT),
-                Color32::WHITE,
+                slot_uv_inset(
+                    TOOLBAR_BUTTONS[i].icon as usize,
+                    TOOLBAR_ICON_COUNT,
+                    self.atlas_cell_px,
+                ),
+                tint,
             );
         }
         self.mesh = Some(Arc::new(mesh));
         self.mesh_key = Some(mesh_key);
     }
 
-    /// Renders all 29 toolbar icons + 7 separators vertically centered within `strip_h` using a
-    /// single egui interactive widget and a single cached `Arc<Mesh>` (zero steady-frame allocs).
+    /// Renders all 27 toolbar icons across 7 clusters (+ 6 dividers) centered inside `strip_h`.
     /// Returns `(clicked_command_id, allocated_strip_rect)`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
+        catalog: &Catalog,
+        commands: &CommandRegistry,
         pal: &Palette,
         ppp: f32,
         is_light: bool,
         strip_h: f32,
+        flags: ToolbarContextFlags,
     ) -> (Option<&'static str>, Rect) {
-        let atlas_id = ensure_toolbar_icon_atlas(
+        self.sync_tooltips(catalog, commands);
+        let (atlas_id, cell_px) = ensure_toolbar_icon_atlas(
             ui.ctx(),
             &mut self.atlas,
             &mut self.atlas_key,
@@ -390,62 +513,149 @@ impl ToolbarStripCache {
             pal,
             is_light,
         );
-        let (btn_xs, sep_xs, total_w) = &TOOLBAR_LAYOUT;
-        let strip_h = strip_h.max(BTN_SIZE);
-        let (strip_rect, resp) =
-            ui.allocate_exact_size(Vec2::new(*total_w, strip_h), Sense::click());
-        let btn_top = snap_px(strip_rect.center().y - BTN_SIZE * 0.5, ppp);
-        let p = ui.painter();
+        self.atlas_cell_px = cell_px;
 
-        // Check hovered button only when pointer is actually over the toolbar strip.
+        let btn_side = (strip_h - 7.0).clamp(24.0, 26.0);
+        let icon_side = (btn_side - 6.0).clamp(18.0, 20.0);
+        let (btn_xs, sep_xs, total_w) = compute_strip_positions(btn_side);
+        let eff_h = strip_h.max(btn_side + 2.0);
+        let (strip_rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, eff_h), Sense::click());
+        let btn_top = snap_px(strip_rect.center().y - btn_side * 0.5, ppp);
+        let center_y = strip_rect.center().y;
+        let (disabled_mask, active_mask) = flags.disabled_and_active_masks();
+
+        // Hit-test pointer against the 27 button boxes only when hovered or pressed.
         let mut hovered_idx: Option<usize> = None;
-        if let Some(pos) = resp.hover_pos() {
+        let pointer_pos = resp.hover_pos().or_else(|| {
+            resp.is_pointer_button_down_on()
+                .then(|| resp.interact_pointer_pos())
+                .flatten()
+        });
+        if let Some(pos) = pointer_pos {
             let local_x = pos.x - strip_rect.left();
-            if local_x >= 0.0 && local_x <= *total_w {
-                let idx = btn_xs.partition_point(|&bx| bx + BTN_SIZE < local_x);
+            if local_x >= 0.0 && local_x <= total_w {
+                let idx = btn_xs.partition_point(|&bx| bx + btn_side < local_x);
                 if idx < TOOLBAR_ICON_COUNT
                     && local_x >= btn_xs[idx]
-                    && local_x <= btn_xs[idx] + BTN_SIZE
+                    && local_x <= btn_xs[idx] + btn_side
                 {
                     hovered_idx = Some(idx);
-                    let btn_rect = Rect::from_min_size(
-                        Pos2::new(strip_rect.left() + btn_xs[idx], btn_top),
-                        Vec2::splat(BTN_SIZE),
-                    );
-                    p.rect_filled(btn_rect, 2.0, rgba(pal.hover));
-                    p.rect_stroke(
-                        btn_rect,
-                        2.0,
-                        Stroke::new(1.0, rgba(pal.border)),
-                        egui::StrokeKind::Inside,
-                    );
                 }
             }
         }
+        let pointer_down = resp.is_pointer_button_down_on();
 
-        // Paint 7 vertical separators centered in `strip_rect` (zero widget allocations).
-        let sep_col = rgba(pal.border);
-        let sep_y0 = btn_top + 2.0;
-        let sep_y1 = btn_top + BTN_SIZE - 2.0;
-        for &sx in sep_xs {
-            let x = snap_px(strip_rect.left() + sx, ppp);
-            p.rect_filled(
-                Rect::from_min_max(Pos2::new(x, sep_y0), Pos2::new(x + 1.0, sep_y1)),
-                0.0,
-                sep_col,
+        // Paint 6 subtle 1 px cluster dividers with 6 px horizontal margin.
+        {
+            let p = ui.painter();
+            let sep_col = rgba(pal.border);
+            let sep_y0 = btn_top + 4.0;
+            let sep_y1 = btn_top + btn_side - 4.0;
+            for sx in sep_xs {
+                let x = snap_px(strip_rect.left() + sx, ppp);
+                p.rect_filled(
+                    Rect::from_min_max(Pos2::new(x, sep_y0), Pos2::new(x + 1.0, sep_y1)),
+                    0.0,
+                    sep_col,
+                );
+            }
+        }
+
+        let need_dynamic = hovered_idx.is_some() || self.any_spring_active || pointer_down;
+        if need_dynamic {
+            self.anim_mesh.clear();
+            self.anim_mesh.texture_id = atlas_id;
+            let mut still_springing = false;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let disabled_a = (SPRING_DISABLED_OPACITY * 255.0).round() as u8;
+            let disabled_tint = Color32::from_rgba_unmultiplied(255, 255, 255, disabled_a);
+            let p = ui.painter();
+            for (i, &bx) in btn_xs.iter().enumerate() {
+                let hit_rect = Rect::from_min_size(
+                    Pos2::new(strip_rect.left() + bx, btn_top),
+                    Vec2::splat(btn_side),
+                );
+                let enabled = (disabled_mask & (1 << i)) == 0;
+                let active = (active_mask & (1 << i)) != 0;
+                let is_hov = hovered_idx == Some(i);
+                let is_press = is_hov && pointer_down;
+                let sv = step_spring_button(
+                    ui,
+                    resp.id.with(("tb_spring", i)),
+                    enabled,
+                    is_hov,
+                    is_press,
+                );
+                if sv.animating || (sv.scale - 1.0).abs() > 1e-4 {
+                    still_springing = true;
+                }
+                paint_spring_pill(p, hit_rect, 5.0, pal, sv.hover_t, active, enabled);
+                let draw_rect = spring_icon_rect(hit_rect, Vec2::splat(icon_side), sv);
+                let tint = if enabled {
+                    Color32::WHITE
+                } else {
+                    disabled_tint
+                };
+                self.anim_mesh.add_rect_with_uv(
+                    draw_rect,
+                    slot_uv_inset(
+                        TOOLBAR_BUTTONS[i].icon as usize,
+                        TOOLBAR_ICON_COUNT,
+                        cell_px,
+                    ),
+                    tint,
+                );
+            }
+            p.add(Shape::Mesh(Arc::new(self.anim_mesh.clone())));
+            self.any_spring_active = still_springing;
+        } else {
+            // Steady idle path: active pills + single cached Arc<Mesh> draw call (0 heap allocs).
+            if active_mask != 0 {
+                let p = ui.painter();
+                for (i, &bx) in btn_xs.iter().enumerate() {
+                    if (active_mask & (1 << i)) != 0 {
+                        let hit_rect = Rect::from_min_size(
+                            Pos2::new(strip_rect.left() + bx, btn_top),
+                            Vec2::splat(btn_side),
+                        );
+                        paint_spring_pill(
+                            p,
+                            hit_rect,
+                            5.0,
+                            pal,
+                            0.0,
+                            true,
+                            (disabled_mask & (1 << i)) == 0,
+                        );
+                    }
+                }
+            }
+            self.rebuild_mesh_if_needed(
+                strip_rect,
+                center_y,
+                btn_side,
+                icon_side,
+                ppp,
+                atlas_id,
+                &btn_xs,
+                disabled_mask,
             );
+            if let Some(ref mesh) = self.mesh {
+                ui.painter().add(Shape::Mesh(Arc::clone(mesh)));
+            }
         }
 
-        // Paint all 29 icons from one cached Arc<Mesh> (0 allocs, 1 draw call).
-        let center_y = strip_rect.center().y;
-        self.rebuild_mesh_if_needed(strip_rect, center_y, ppp, atlas_id, btn_xs);
-        if let Some(ref mesh) = self.mesh {
-            p.add(Shape::Mesh(Arc::clone(mesh)));
-        }
-
-        // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is enabled.
+        // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is active.
         let a11y_clicked_idx = if ui.ctx().has_accesskit_node(resp.id) {
-            self.expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_top, btn_xs)
+            self.expose_toolbar_accesskit(
+                ui,
+                resp.id,
+                strip_rect,
+                btn_top,
+                btn_side,
+                &btn_xs,
+                disabled_mask,
+            )
         } else {
             None
         };
@@ -456,10 +666,10 @@ impl ToolbarStripCache {
                 hovered_idx.or_else(|| {
                     let pos = resp.interact_pointer_pos()?;
                     let local_x = pos.x - strip_rect.left();
-                    let idx = btn_xs.partition_point(|&bx| bx + BTN_SIZE < local_x);
+                    let idx = btn_xs.partition_point(|&bx| bx + btn_side < local_x);
                     (idx < TOOLBAR_ICON_COUNT
                         && local_x >= btn_xs[idx]
-                        && local_x <= btn_xs[idx] + BTN_SIZE)
+                        && local_x <= btn_xs[idx] + btn_side)
                         .then_some(idx)
                 })
             } else {
@@ -467,27 +677,28 @@ impl ToolbarStripCache {
             }
         });
 
+        let enabled_clicked_idx = clicked_idx.filter(|&idx| (disabled_mask & (1 << idx)) == 0);
         if let Some(idx) = hovered_idx {
             let _ = resp.on_hover_text(self.tooltip(idx));
         }
         (
-            clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id),
+            enabled_clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id),
             strip_rect,
         )
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn ensure_toolbar_icon_atlas(
     ctx: &egui::Context,
     atlas_tex: &mut Option<egui::TextureHandle>,
-    atlas_key: &mut Option<(u32, bool, [u32; 9])>,
+    atlas_key: &mut Option<(usize, bool, [u32; 9])>,
     ppp: f32,
     pal: &Palette,
     is_light: bool,
-) -> TextureId {
+) -> (TextureId, usize) {
+    let (inner_px, cell_px) = toolbar_atlas_dims_for_ppp(ppp);
     let key = (
-        ppp.to_bits(),
+        cell_px,
         is_light,
         [
             pack_rgba(pal.text_primary),
@@ -504,235 +715,86 @@ fn ensure_toolbar_icon_atlas(
     if *atlas_key == Some(key)
         && let Some(ref tex) = *atlas_tex
     {
-        return tex.id();
+        return (tex.id(), cell_px);
     }
 
-    #[allow(clippy::cast_sign_loss)]
-    let slot_px = (16.0 * ppp.max(1.0)).round().clamp(16.0, 48.0) as usize;
-    let mut atlas = IconAtlasBuilder::new(TOOLBAR_ICON_COUNT, slot_px);
-
-    // Modern, theme-aware duotone palette derived from theme tokens (Light / Dark / Eye Comfort).
-    let blue = rgba(pal.focus_ring);
-    let blue_soft = Color32::from_rgba_unmultiplied(blue.r(), blue.g(), blue.b(), 64);
-    let green = rgba(pal.grid_cps_ok);
-    let green_soft = Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), 64);
-    let red = rgba(pal.error);
-    let amber = rgba(pal.warning);
-    let amber_soft = Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), 88);
-    let purple = if is_light {
-        rgba(pal.syntax_karaoke)
-    } else {
-        rgba(pal.syntax_tag_name)
-    };
-    let teal = rgba(pal.syntax_tag_value);
-    let teal_soft = Color32::from_rgba_unmultiplied(teal.r(), teal.g(), teal.b(), 64);
-    let neutral = rgba(pal.text_secondary);
-
-    // 0..4, 15, 16: Modern unified vector File icons shared with the File menu.
-    {
-        let mut s = atlas.slot(ToolbarIcon::New as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::NewSubtitles, pal);
-    }
-    {
-        let mut s = atlas.slot(ToolbarIcon::Open as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::OpenSubtitles, pal);
-    }
-    {
-        let mut s = atlas.slot(ToolbarIcon::Save as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::SaveSubtitles, pal);
-    }
-    {
-        let mut s = atlas.slot(ToolbarIcon::SaveAs as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::SaveSubtitlesAs, pal);
-    }
-    {
-        let mut s = atlas.slot(ToolbarIcon::OpenMkv as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::OpenFromVideo, pal);
-    }
-    // 5: OpenVideo (duotone frame + play)
-    {
-        let mut s = atlas.slot(ToolbarIcon::OpenVideo as usize);
-        s.fill_rect(2.0, 3.0, 14.0, 13.0, 1.6, blue_soft);
-        s.stroke_rect(2.0, 3.0, 14.0, 13.0, 1.6, 1.4, blue);
-        s.fill_tri([6.4, 5.2], [11.6, 8.0], [6.4, 10.8], green);
-    }
-    // 6: OpenAudio (4 crisp waveform bars)
-    {
-        let mut s = atlas.slot(ToolbarIcon::OpenAudio as usize);
-        for (x, h) in [(3.5, 4.5), (6.5, 9.5), (9.5, 6.5), (12.5, 8.5)] {
-            s.line(x, 8.0 - h * 0.5, x, 8.0 + h * 0.5, 2.0, teal);
-        }
-    }
-    // 7: Undo (curved left arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Undo as usize);
-        s.line(4.0, 7.2, 10.2, 7.2, 1.9, blue);
-        s.arc(10.0, 9.8, 2.6, 2.6, -1.57, 1.57, 1.9, blue);
-        s.fill_tri([2.2, 7.2], [6.4, 4.0], [6.4, 10.4], blue);
-    }
-    // 8: Redo (curved right arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Redo as usize);
-        s.line(5.8, 7.2, 12.0, 7.2, 1.9, blue);
-        s.arc(6.0, 9.8, 2.6, 2.6, 1.57, 4.71, 1.9, blue);
-        s.fill_tri([13.8, 7.2], [9.6, 4.0], [9.6, 10.4], blue);
-    }
-    // 9: Cut (crisp scissors)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Cut as usize);
-        s.line(4.5, 11.0, 12.8, 3.2, 1.6, red);
-        s.line(4.5, 5.0, 12.8, 12.8, 1.6, red);
-        s.stroke_circle(4.2, 11.4, 2.0, 1.4, red);
-        s.stroke_circle(4.2, 4.6, 2.0, 1.4, red);
-    }
-    // 10: Copy (overlapping duotone sheets)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Copy as usize);
-        s.fill_rect(2.4, 2.2, 9.8, 11.0, 1.1, blue_soft);
-        s.stroke_rect(2.4, 2.2, 9.8, 11.0, 1.1, 1.3, blue);
-        s.fill_rect(6.2, 5.0, 13.6, 13.8, 1.1, teal_soft);
-        s.stroke_rect(6.2, 5.0, 13.6, 13.8, 1.1, 1.4, teal);
-    }
-    // 11: Paste (clipboard + clip)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Paste as usize);
-        s.fill_rect(3.2, 3.4, 12.8, 14.0, 1.4, amber_soft);
-        s.stroke_rect(3.2, 3.4, 12.8, 14.0, 1.4, 1.4, amber);
-        s.fill_rect(5.4, 1.8, 10.6, 4.6, 0.9, blue);
-    }
-    // 12: FindReplace (lens + handle)
-    {
-        let mut s = atlas.slot(ToolbarIcon::FindReplace as usize);
-        s.fill_circle(6.8, 6.8, 4.0, teal_soft);
-        s.stroke_circle(6.8, 6.8, 4.0, 1.6, teal);
-        s.line(9.8, 9.8, 13.6, 13.6, 2.2, blue);
-    }
-    // 13: Styles (bold vector A)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Styles as usize);
-        s.line(3.6, 13.2, 8.0, 2.8, 2.0, purple);
-        s.line(8.0, 2.8, 12.4, 13.2, 2.0, purple);
-        s.line(5.2, 9.8, 10.8, 9.8, 1.6, blue);
-    }
-    // 14: StyleEditor (vector A + edit dot)
-    {
-        let mut s = atlas.slot(ToolbarIcon::StyleEditor as usize);
-        s.line(2.8, 12.6, 6.4, 3.4, 1.8, purple);
-        s.line(6.4, 3.4, 10.0, 12.6, 1.8, purple);
-        s.line(4.2, 9.6, 8.6, 9.6, 1.4, purple);
-        s.fill_circle(12.2, 10.8, 2.4, amber);
-    }
-    // 15: Properties (modern unified FileMenuIcon::Properties)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Properties as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::Properties, pal);
-    }
-    // 16: Fonts (modern unified FileMenuIcon::FontsCollector)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Fonts as usize);
-        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::FontsCollector, pal);
-    }
-    // 17: Resample (duotone viewport + diagonal resize arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Resample as usize);
-        s.fill_rect(2.2, 3.2, 13.8, 12.8, 1.2, teal_soft);
-        s.stroke_rect(2.2, 3.2, 13.8, 12.8, 1.2, 1.4, teal);
-        s.line(4.5, 11.2, 11.5, 4.8, 1.8, green);
-        s.fill_tri([12.2, 4.2], [8.6, 4.4], [11.8, 7.8], green);
-    }
-    // 18: ShiftTimes (duotone clock face + hands)
-    {
-        let mut s = atlas.slot(ToolbarIcon::ShiftTimes as usize);
-        s.fill_circle(8.0, 8.0, 5.8, amber_soft);
-        s.stroke_circle(8.0, 8.0, 5.8, 1.5, amber);
-        s.line(8.0, 8.0, 8.0, 4.2, 1.6, blue);
-        s.line(8.0, 8.0, 11.2, 8.0, 1.6, red);
-    }
-    // 19: Tpp (2 slider tracks + handles)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Tpp as usize);
-        s.line(2.4, 5.0, 13.6, 5.0, 1.6, neutral);
-        s.line(2.4, 11.0, 13.6, 11.0, 1.6, neutral);
-        s.fill_circle(5.6, 5.0, 2.4, green);
-        s.fill_circle(10.4, 11.0, 2.4, blue);
-    }
-    // 20: SelectLines (3 list rows with left highlight)
-    {
-        let mut s = atlas.slot(ToolbarIcon::SelectLines as usize);
-        for (y, col) in [(4.0, blue), (8.0, green), (12.0, blue)] {
-            s.fill_circle(3.2, y, 1.3, col);
-            s.line(6.0, y, 13.4, y, 1.8, blue);
-        }
-    }
-    // 21: ContStart (left bar + arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::ContStart as usize);
-        s.line(3.5, 3.2, 3.5, 12.8, 2.1, red);
-        s.line(6.0, 8.0, 13.2, 8.0, 1.8, blue);
-        s.fill_tri([5.2, 8.0], [8.6, 5.2], [8.6, 10.8], blue);
-    }
-    // 22: ContEnd (right bar + arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::ContEnd as usize);
-        s.line(12.5, 3.2, 12.5, 12.8, 2.1, red);
-        s.line(2.8, 8.0, 10.0, 8.0, 1.8, blue);
-        s.fill_tri([10.8, 8.0], [7.4, 5.2], [7.4, 10.8], blue);
-    }
-    // 23: SnapScene (keyframe line + dot)
-    {
-        let mut s = atlas.slot(ToolbarIcon::SnapScene as usize);
-        s.line(8.0, 2.0, 8.0, 14.0, 2.0, purple);
-        s.fill_circle(8.0, 8.0, 2.6, amber);
-    }
-    // 24: JumpTo (right arrow)
-    {
-        let mut s = atlas.slot(ToolbarIcon::JumpTo as usize);
-        s.line(2.6, 8.0, 10.4, 8.0, 2.0, green);
-        s.fill_tri([13.6, 8.0], [8.6, 4.0], [8.6, 12.0], green);
-    }
-    // 25: Karaoke (music note)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Karaoke as usize);
-        s.fill_circle(5.6, 11.6, 2.6, purple);
-        s.line(7.8, 11.2, 7.8, 3.0, 1.9, purple);
-        s.line(7.8, 3.2, 13.0, 4.8, 2.0, purple);
-    }
-    // 26: Doctor (duotone cross)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Doctor as usize);
-        s.fill_rect(2.2, 2.2, 13.8, 13.8, 2.4, green_soft);
-        s.stroke_rect(2.2, 2.2, 13.8, 13.8, 2.4, 1.4, green);
-        s.line(8.0, 4.6, 8.0, 11.4, 2.2, green);
-        s.line(4.6, 8.0, 11.4, 8.0, 2.2, green);
-    }
-    // 27: Hotkeys (duotone keyboard)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Hotkeys as usize);
-        s.fill_rect(1.8, 3.6, 14.2, 12.4, 1.6, blue_soft);
-        s.stroke_rect(1.8, 3.6, 14.2, 12.4, 1.6, 1.4, blue);
-        for x in [4.5, 8.0, 11.5] {
-            s.fill_rect(x - 1.0, 5.6, x + 1.0, 7.4, 0.3, blue);
-        }
-        s.line(4.4, 10.0, 11.6, 10.0, 1.6, amber);
-    }
-    // 28: Preferences (gear ring + center)
-    {
-        let mut s = atlas.slot(ToolbarIcon::Preferences as usize);
-        s.fill_circle(8.0, 8.0, 5.0, blue_soft);
-        s.stroke_circle(8.0, 8.0, 5.0, 1.8, blue);
-        s.fill_circle(8.0, 8.0, 2.2, amber);
-    }
-
-    let img = atlas.into_color_image();
+    let img = build_toolbar_icon_atlas(inner_px, pal);
     if let Some(ref mut tex) = *atlas_tex {
-        tex.set(img, egui::TextureOptions::NEAREST);
+        tex.set(img, egui::TextureOptions::LINEAR);
         *atlas_key = Some(key);
-        tex.id()
+        (tex.id(), cell_px)
     } else {
-        let tex = ctx.load_texture("hlouis_toolbar_icons", img, egui::TextureOptions::NEAREST);
+        let tex = ctx.load_texture("hlouis_toolbar_icons", img, egui::TextureOptions::LINEAR);
         let id = tex.id();
         *atlas_tex = Some(tex);
         *atlas_key = Some(key);
-        id
+        (id, cell_px)
     }
+}
+
+pub(crate) fn build_toolbar_icon_atlas(inner_px: usize, pal: &Palette) -> egui::ColorImage {
+    let mut atlas = IconAtlasBuilder::new_padded(TOOLBAR_ICON_COUNT, inner_px, TOOLBAR_ICON_PAD_PX);
+    let c = IconColors::from_palette(pal);
+
+    for def in TOOLBAR_BUTTONS {
+        let mut s = atlas.slot(def.icon as usize);
+        match def.icon {
+            ToolbarIcon::NewSubtitles => draw_menu_icon(&mut s, MenuIcon::NewSubtitles, pal),
+            ToolbarIcon::OpenSubtitles => draw_menu_icon(&mut s, MenuIcon::OpenSubtitles, pal),
+            ToolbarIcon::SaveSubtitles => draw_menu_icon(&mut s, MenuIcon::SaveSubtitles, pal),
+            ToolbarIcon::JumpStart => draw_menu_icon(&mut s, MenuIcon::JumpToStart, pal),
+            ToolbarIcon::JumpEnd => draw_menu_icon(&mut s, MenuIcon::JumpToEnd, pal),
+            ToolbarIcon::DetachVideo => draw_menu_icon(&mut s, MenuIcon::DetachVideo, pal),
+            ToolbarIcon::SaveScreenshot => {
+                // Multi-color Cyber-HUD frame + subtitle bar + camera shutter lens
+                s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.2, c.cyber_fill);
+                s.stroke_rect(1.8, 3.0, 14.2, 13.0, 1.2, 1.15, c.fg);
+                s.fill_circle(8.0, 7.3, 2.3, c.cyber);
+                s.fill_circle(8.0, 7.3, 0.9, c.warn);
+                s.fill_rect(3.8, 10.6, 12.2, 12.1, 0.5, c.emerald);
+                s.fill_circle(12.2, 4.9, 1.0, c.warn);
+            }
+            ToolbarIcon::SaveRawFrame => {
+                // Multi-color Cyber-HUD raw video frame (empty center viewfinder, no subtitle bar)
+                s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.2, c.panel_fill);
+                s.stroke_rect(1.8, 3.0, 14.2, 13.0, 1.2, 1.15, c.blue);
+                s.stroke_circle(8.0, 8.0, 2.7, 1.2, c.fg);
+                s.fill_circle(8.0, 8.0, 1.1, c.warn);
+                s.fill_circle(12.2, 4.9, 1.0, c.err);
+            }
+            ToolbarIcon::Undo => draw_menu_icon(&mut s, MenuIcon::Undo, pal),
+            ToolbarIcon::Redo => draw_menu_icon(&mut s, MenuIcon::Redo, pal),
+            ToolbarIcon::FindReplace => draw_menu_icon(&mut s, MenuIcon::FindReplace, pal),
+            ToolbarIcon::StylesManager => draw_menu_icon(&mut s, MenuIcon::StylesManager, pal),
+            ToolbarIcon::Properties => draw_menu_icon(&mut s, MenuIcon::Properties, pal),
+            ToolbarIcon::Attachments => draw_menu_icon(&mut s, MenuIcon::Attachments, pal),
+            ToolbarIcon::FontsCollector => draw_menu_icon(&mut s, MenuIcon::FontsCollector, pal),
+            ToolbarIcon::SelectLines => draw_menu_icon(&mut s, MenuIcon::SelectLines, pal),
+            ToolbarIcon::SpellChecker => draw_menu_icon(&mut s, MenuIcon::SpellCheck, pal),
+            ToolbarIcon::ShiftTimes => draw_menu_icon(&mut s, MenuIcon::ShiftTimes, pal),
+            ToolbarIcon::TimingPostProcessor => {
+                draw_menu_icon(&mut s, MenuIcon::TimingPostProcessor, pal);
+            }
+            ToolbarIcon::KanjiTimer => draw_menu_icon(&mut s, MenuIcon::KanjiTimer, pal),
+            ToolbarIcon::TranslationAssistant => {
+                draw_menu_icon(&mut s, MenuIcon::TranslationAssistant, pal);
+            }
+            ToolbarIcon::StylingAssistant => {
+                draw_menu_icon(&mut s, MenuIcon::StylingAssistant, pal);
+            }
+            ToolbarIcon::ResampleResolution => {
+                draw_menu_icon(&mut s, MenuIcon::ResampleResolution, pal);
+            }
+            ToolbarIcon::AutomationManager => {
+                draw_menu_icon(&mut s, MenuIcon::AutomationManager, pal);
+            }
+            ToolbarIcon::SignMotionTracker => draw_menu_icon(&mut s, MenuIcon::MotionTracker, pal),
+            ToolbarIcon::KaraokeTemplates => {
+                draw_menu_icon(&mut s, MenuIcon::KaraokeTemplater, pal);
+            }
+            ToolbarIcon::Preferences => draw_menu_icon(&mut s, MenuIcon::Preferences, pal),
+        }
+    }
+
+    atlas.into_color_image()
 }

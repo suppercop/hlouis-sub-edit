@@ -213,7 +213,7 @@ impl StyleDraft {
             margin_r: style.margin_r(),
             margin_v: style.margin_v(),
             encoding: style.encoding(),
-            preview_text: "The quick brown fox jumps over the lazy dog. Tiếng Việt!".to_owned(),
+            preview_text: "HLouisSub\\N0123 日本語".to_owned(),
         }
     }
 

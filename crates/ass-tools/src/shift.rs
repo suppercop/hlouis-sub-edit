@@ -69,13 +69,90 @@ pub struct ShiftOptions<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ExtrapolationRate {
+    last_idx: usize,
+    last_cs: u32,
+    span_cs: u64,
+    intervals: u64,
+}
+
+impl ExtrapolationRate {
+    #[inline]
+    fn from_table(table_cs: &[u32]) -> Self {
+        let last_idx = table_cs.len() - 1;
+        let first_cs = table_cs[0];
+        let last_cs = table_cs[last_idx];
+        let (span_cs, intervals) = if last_idx > 0 && last_cs > first_cs {
+            (u64::from(last_cs - first_cs), last_idx as u64)
+        } else {
+            // Undefined average frame duration (single entry or all equal): 24000/1001 fps fallback.
+            (1_001, 240)
+        };
+        Self {
+            last_idx,
+            last_cs,
+            span_cs,
+            intervals,
+        }
+    }
+
+    #[inline]
+    fn nearest_extra_frame(&self, time_cs: u32, is_end: bool) -> usize {
+        let extra_cs = u64::from(time_cs - self.last_cs);
+        let k = if extra_cs <= 100_000_000
+            && self.intervals <= 10_000_000
+            && self.span_cs <= 100_000_000
+        {
+            let num = 2 * extra_cs * self.intervals + self.span_cs - u64::from(is_end);
+            let den = 2 * self.span_cs;
+            num / den
+        } else {
+            let span = u128::from(self.span_cs);
+            let num =
+                2 * u128::from(extra_cs) * u128::from(self.intervals) + span - u128::from(is_end);
+            let den = 2 * span;
+            u64::try_from(num / den).unwrap_or(u64::MAX)
+        };
+        self.last_idx
+            .saturating_add(usize::try_from(k).unwrap_or(usize::MAX))
+    }
+
+    #[inline]
+    fn frame_to_cs(&self, table_cs: &[u32], frame_idx: usize) -> u32 {
+        if let Some(&cs) = table_cs.get(frame_idx) {
+            return cs;
+        }
+        let extra_frames = (frame_idx - self.last_idx) as u64;
+        let extra_cs = if extra_frames <= 100_000_000
+            && self.span_cs <= 100_000_000
+            && self.intervals <= 10_000_000
+        {
+            (extra_frames * self.span_cs + self.intervals / 2) / self.intervals
+        } else {
+            let iv = u128::from(self.intervals);
+            let v = (u128::from(extra_frames) * u128::from(self.span_cs) + iv / 2) / iv;
+            u64::try_from(v).unwrap_or(u64::MAX)
+        };
+        self.last_cs
+            .saturating_add(u32::try_from(extra_cs).unwrap_or(u32::MAX))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum ResolvedShift<'a> {
     TimeCs(u32),
     Frames {
         frames: u32,
         start_cs: &'a [u32],
+        start_rate: ExtrapolationRate,
         end_cs: &'a [u32],
+        end_rate: ExtrapolationRate,
         preserve_positive_duration: bool,
+    },
+    Timecodes {
+        frames: u32,
+        timecodes: &'a keyframes::Timecodes,
+        bounds_cache: Option<FrameTimeBounds<'a>>,
     },
 }
 
@@ -108,12 +185,17 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
     };
 
     let mode = match (opts.amount, sorted_frames.as_deref()) {
-        (ShiftAmount::Frames { frames, .. }, Some(table)) => ResolvedShift::Frames {
-            frames,
-            start_cs: table,
-            end_cs: table,
-            preserve_positive_duration: false,
-        },
+        (ShiftAmount::Frames { frames, .. }, Some(table)) => {
+            let rate = ExtrapolationRate::from_table(table);
+            ResolvedShift::Frames {
+                frames,
+                start_cs: table,
+                start_rate: rate,
+                end_cs: table,
+                end_rate: rate,
+                preserve_positive_duration: false,
+            }
+        }
         (ShiftAmount::TimeCs(cs), _) => ResolvedShift::TimeCs(cs),
         (ShiftAmount::Frames { .. }, None) => unreachable!("frame table always present"),
     };
@@ -148,12 +230,47 @@ pub fn shift_times_with_frame_bounds(
 
     let sorted_start = ensure_sorted_cs(bounds.start_cs);
     let sorted_end = ensure_sorted_cs(bounds.end_cs);
+    let start_slice = sorted_start.as_ref();
+    let end_slice = sorted_end.as_ref();
 
     let mode = ResolvedShift::Frames {
         frames,
-        start_cs: sorted_start.as_ref(),
-        end_cs: sorted_end.as_ref(),
+        start_cs: start_slice,
+        start_rate: ExtrapolationRate::from_table(start_slice),
+        end_cs: end_slice,
+        end_rate: ExtrapolationRate::from_table(end_slice),
         preserve_positive_duration: true,
+    };
+
+    Ok(run_shift(script, opts, mode))
+}
+
+/// Builds an atomic [`EditCommand::ModifyEventTimes`] shifting by frames against `timecodes`,
+/// using `bounds_cache` for `O(1)` in-bounds centisecond lookups and falling back to
+/// `timecodes` extrapolation without clamping when lines start, end, or shift past the cached
+/// frame range.
+///
+/// Preserves Aegisub `TimeType::Start` / `TimeType::End` midpoint semantics so 1-frame signs at
+/// 23.976 fps keep positive duration (`end >= start`). When `opts.amount` is [`ShiftAmount::TimeCs`],
+/// behaves identically to [`shift_times`].
+///
+/// # Errors
+/// Returns [`ToolsError`] if time-based shifting fails.
+pub fn shift_times_with_timecodes(
+    script: &ScriptFile,
+    opts: ShiftOptions<'_>,
+    timecodes: &keyframes::Timecodes,
+    bounds_cache: Option<FrameTimeBounds<'_>>,
+) -> Result<EditCommand, ToolsError> {
+    let frames = match opts.amount {
+        ShiftAmount::TimeCs(_) => return shift_times(script, opts),
+        ShiftAmount::Frames { frames, .. } => frames,
+    };
+
+    let mode = ResolvedShift::Timecodes {
+        frames,
+        timecodes,
+        bounds_cache,
     };
 
     Ok(run_shift(script, opts, mode))
@@ -271,22 +388,51 @@ fn push_uniform_backward(idx: usize, ev: &AssEvent, cs: u32, changes: &mut Vec<E
 #[inline]
 fn shifted_frame_time(
     table_cs: &[u32],
+    rate: ExtrapolationRate,
     time_cs: u32,
     frames: u32,
     dir: ShiftDirection,
     is_end: bool,
 ) -> (usize, AssTime) {
-    let cur_frame = nearest_frame_index(table_cs, time_cs, is_end);
+    let cur_frame = nearest_frame_index(table_cs, rate, time_cs, is_end);
     let delta = frames as usize;
-    let last_idx = table_cs.len() - 1;
     let new_frame = match dir {
-        ShiftDirection::Forward => cur_frame.saturating_add(delta).min(last_idx),
+        ShiftDirection::Forward => cur_frame.saturating_add(delta),
         ShiftDirection::Backward => cur_frame.saturating_sub(delta),
     };
-    (new_frame, AssTime::from_cs(table_cs[new_frame]))
+    (
+        new_frame,
+        AssTime::from_cs(rate.frame_to_cs(table_cs, new_frame)),
+    )
 }
 
 #[inline]
+fn shifted_timecodes_frame_time(
+    timecodes: &keyframes::Timecodes,
+    cache: Option<&[u32]>,
+    time_cs: u32,
+    frames: u32,
+    dir: ShiftDirection,
+    kind: keyframes::TimeType,
+) -> (u32, AssTime) {
+    let cur_frame = timecodes.time_cs_to_frame(time_cs, kind);
+    let new_frame = match dir {
+        ShiftDirection::Forward => cur_frame.saturating_add(frames),
+        ShiftDirection::Backward => cur_frame.saturating_sub(frames),
+    };
+    let new_cs = if let Some(slice) = cache
+        && (cur_frame as usize) < slice.len()
+        && let Some(&cached) = slice.get(new_frame as usize)
+    {
+        cached
+    } else {
+        timecodes.frame_to_time_cs(new_frame, kind)
+    };
+    (new_frame, AssTime::from_cs(new_cs))
+}
+
+#[inline]
+#[allow(clippy::too_many_lines)]
 fn push_shifted_event(
     idx: usize,
     ev: &AssEvent,
@@ -318,18 +464,25 @@ fn push_shifted_event(
         ResolvedShift::Frames {
             frames,
             start_cs,
+            start_rate,
             end_cs,
+            end_rate,
             preserve_positive_duration,
         } => {
             let (start_frame, s) = match target {
-                ShiftTarget::Start | ShiftTarget::Both => {
-                    shifted_frame_time(start_cs, start.as_cs(), frames, direction, false)
-                }
+                ShiftTarget::Start | ShiftTarget::Both => shifted_frame_time(
+                    start_cs,
+                    start_rate,
+                    start.as_cs(),
+                    frames,
+                    direction,
+                    false,
+                ),
                 ShiftTarget::End => (0, start),
             };
             let e = match target {
                 ShiftTarget::End | ShiftTarget::Both => {
-                    shifted_frame_time(end_cs, end.as_cs(), frames, direction, true).1
+                    shifted_frame_time(end_cs, end_rate, end.as_cs(), frames, direction, true).1
                 }
                 ShiftTarget::Start => end,
             };
@@ -339,8 +492,54 @@ fn push_shifted_event(
                 && start < end
                 && e <= s
             {
-                let clamped_idx = start_frame.min(end_cs.len() - 1);
-                let candidate = AssTime::from_cs(end_cs[clamped_idx]);
+                let candidate = AssTime::from_cs(end_rate.frame_to_cs(end_cs, start_frame));
+                if candidate > s { candidate } else { e }
+            } else {
+                e
+            };
+            (s, e)
+        }
+        ResolvedShift::Timecodes {
+            frames,
+            timecodes,
+            bounds_cache,
+        } => {
+            let start_cache = bounds_cache.map(|b| b.start_cs);
+            let end_cache = bounds_cache.map(|b| b.end_cs);
+            let (start_frame, s) = match target {
+                ShiftTarget::Start | ShiftTarget::Both => shifted_timecodes_frame_time(
+                    timecodes,
+                    start_cache,
+                    start.as_cs(),
+                    frames,
+                    direction,
+                    keyframes::TimeType::Start,
+                ),
+                ShiftTarget::End => (0, start),
+            };
+            let e = match target {
+                ShiftTarget::End | ShiftTarget::Both => {
+                    shifted_timecodes_frame_time(
+                        timecodes,
+                        end_cache,
+                        end.as_cs(),
+                        frames,
+                        direction,
+                        keyframes::TimeType::End,
+                    )
+                    .1
+                }
+                ShiftTarget::Start => end,
+            };
+            let e = if target == ShiftTarget::Both && start < end && e <= s {
+                let cand_cs = if let Some(ec) = end_cache
+                    && let Some(&cached) = ec.get(start_frame as usize)
+                {
+                    cached
+                } else {
+                    timecodes.frame_to_time_cs(start_frame, keyframes::TimeType::End)
+                };
+                let candidate = AssTime::from_cs(cand_cs);
                 if candidate > s { candidate } else { e }
             } else {
                 e
@@ -373,11 +572,20 @@ fn push_shifted_event(
     }
 }
 
-/// Finds the frame index whose start time is closest to `time_cs`.
+/// Finds the frame index whose start time is closest to `time_cs`, extrapolating past
+/// `frame_times_cs[last]` using the table's average frame duration `(last - first) / (len - 1)`.
 /// For `START` (`is_end == false`), midpoint ties prefer the later frame (`pos`);
 /// for `END` (`is_end == true`), midpoint ties prefer the earlier frame (`pos - 1`),
 /// matching Aegisub's `FrameAtTime(..., START/END)` midpoint boundary behaviour.
-fn nearest_frame_index(frame_times_cs: &[u32], time_cs: u32, is_end: bool) -> usize {
+fn nearest_frame_index(
+    frame_times_cs: &[u32],
+    rate: ExtrapolationRate,
+    time_cs: u32,
+    is_end: bool,
+) -> usize {
+    if time_cs > rate.last_cs {
+        return rate.nearest_extra_frame(time_cs, is_end);
+    }
     let pos = frame_times_cs.partition_point(|&t| t < time_cs);
     if pos == 0 {
         return 0;
@@ -663,6 +871,299 @@ mod tests {
                 ShiftTarget::Start
             ),
             vec![(start_cs[29], start_cs[29])]
+        );
+    }
+
+    fn build_23976_bounds(frame_count: usize) -> (Vec<u32>, Vec<u32>) {
+        let fps = 24_000.0 / 1_001.0;
+        let pts_ms = |f: usize| (f as f64) * 1000.0 / fps;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let to_cs = |ms: f64| (ms / 10.0).round().max(0.0) as u32;
+        let start_cs: Vec<u32> = (0..frame_count)
+            .map(|f| {
+                if f == 0 {
+                    0
+                } else {
+                    to_cs(f64::midpoint(pts_ms(f - 1), pts_ms(f)))
+                }
+            })
+            .collect();
+        let end_cs: Vec<u32> = (0..frame_count)
+            .map(|f| to_cs(f64::midpoint(pts_ms(f), pts_ms(f + 1))))
+            .collect();
+        (start_cs, end_cs)
+    }
+
+    #[test]
+    fn frame_shift_beyond_last_frame_extrapolates() {
+        // Case 1: CFR 24000/1001 with a 64-frame bounds cache, lines inside and well past last frame.
+        let cfr = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let (start_cs, end_cs) = build_23976_bounds(64);
+        let bounds = FrameTimeBounds {
+            start_cs: &start_cs,
+            end_cs: &end_cs,
+        };
+
+        // Line 0 starts near end of cache (frame 60 -> +10 frames => 70, past cache len 64).
+        // Line 1 already starts and ends beyond the 64-frame video table (frame 100 -> 110).
+        let f60_s = cfr.frame_to_time_cs(60, keyframes::TimeType::Start);
+        let f60_e = cfr.frame_to_time_cs(62, keyframes::TimeType::End);
+        let f100_s = cfr.frame_to_time_cs(100, keyframes::TimeType::Start);
+        let f102_e = cfr.frame_to_time_cs(102, keyframes::TimeType::End);
+        let mut cfr_script = make_script(&[(f60_s, f60_e), (f100_s, f102_e)]);
+        let cmd = shift_times_with_timecodes(
+            &cfr_script,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 10,
+                    frame_times_cs: &[],
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+            &cfr,
+            Some(bounds),
+        )
+        .expect("shift cfr past cache");
+        cmd.apply(&mut cfr_script).expect("apply cfr");
+        let cfr_times: Vec<(u32, u32)> = cfr_script
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        assert_eq!(
+            cfr_times,
+            vec![
+                (
+                    cfr.frame_to_time_cs(70, keyframes::TimeType::Start),
+                    cfr.frame_to_time_cs(72, keyframes::TimeType::End),
+                ),
+                (
+                    cfr.frame_to_time_cs(110, keyframes::TimeType::Start),
+                    cfr.frame_to_time_cs(112, keyframes::TimeType::End),
+                ),
+            ]
+        );
+        assert!(cfr_times[1].0 > cfr_times[0].1);
+
+        // Case 2: VFR v2 timecodes past last cached sample extrapolate smoothly without collapsing.
+        // 6 frames at 0, 33, 67, 100, 150, 200 ms -> avg fps = 5 * 1000 / 200 = 25 fps (40 ms/frame).
+        let vfr = keyframes::Timecodes::from_vfr_ms(vec![0, 33, 67, 100, 150, 200]).expect("vfr");
+        let vfr_s: Vec<u32> = (0..6)
+            .map(|f| vfr.frame_to_time_cs(f, keyframes::TimeType::Start))
+            .collect();
+        let vfr_e: Vec<u32> = (0..6)
+            .map(|f| vfr.frame_to_time_cs(f, keyframes::TimeType::End))
+            .collect();
+        let vfr_bounds = FrameTimeBounds {
+            start_cs: &vfr_s,
+            end_cs: &vfr_e,
+        };
+        let p4_s = vfr.frame_to_time_cs(4, keyframes::TimeType::Start);
+        let p5_e = vfr.frame_to_time_cs(5, keyframes::TimeType::End);
+        let p10_s = vfr.frame_to_time_cs(10, keyframes::TimeType::Start);
+        let p12_e = vfr.frame_to_time_cs(12, keyframes::TimeType::End);
+        let mut vfr_script = make_script(&[(p4_s, p5_e), (p10_s, p12_e)]);
+        let cmd_vfr = shift_times_with_timecodes(
+            &vfr_script,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 5,
+                    frame_times_cs: &[],
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+            &vfr,
+            Some(vfr_bounds),
+        )
+        .expect("shift vfr past cache");
+        cmd_vfr.apply(&mut vfr_script).expect("apply vfr");
+        let vfr_times: Vec<(u32, u32)> = vfr_script
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        assert_eq!(
+            vfr_times,
+            vec![
+                (
+                    vfr.frame_to_time_cs(9, keyframes::TimeType::Start),
+                    vfr.frame_to_time_cs(10, keyframes::TimeType::End),
+                ),
+                (
+                    vfr.frame_to_time_cs(15, keyframes::TimeType::Start),
+                    vfr.frame_to_time_cs(17, keyframes::TimeType::End),
+                ),
+            ]
+        );
+        assert!(vfr_times[1].0 > vfr_times[0].1);
+    }
+
+    #[test]
+    fn frame_shift_does_not_collapse_lines_after_video_end() {
+        // Without a Timecodes object, shift_times and shift_times_with_frame_bounds must extrapolate
+        // using the table's average frame rate instead of clamping to last_idx.
+        let ft_25fps: Vec<u32> = (0..100).map(|f| f * 4).collect();
+        // Lines placed well past the 100-frame (396 cs) table:
+        // frame 150..160 (600..640 cs) and frame 200..220 (800..880 cs).
+        let mut s_raw = make_script(&[(600, 640), (800, 880)]);
+        let cmd_raw = shift_times(
+            &s_raw,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 10,
+                    frame_times_cs: &ft_25fps,
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+        )
+        .expect("shift raw past video end");
+        cmd_raw.apply(&mut s_raw).expect("apply raw");
+        let got_raw: Vec<(u32, u32)> = s_raw
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        assert_eq!(got_raw, vec![(640, 680), (840, 920)]);
+
+        // Also test backward shift from beyond video end.
+        let cmd_back = shift_times(
+            &s_raw,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 10,
+                    frame_times_cs: &ft_25fps,
+                },
+                direction: ShiftDirection::Backward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+        )
+        .expect("shift raw back");
+        cmd_back.apply(&mut s_raw).expect("apply raw back");
+        let got_back: Vec<(u32, u32)> = s_raw
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        assert_eq!(got_back, vec![(600, 640), (800, 880)]);
+
+        // Same check for shift_times_with_frame_bounds past cached bounds at 23.976 fps.
+        let (start_cs, end_cs) = build_23976_bounds(64);
+        let bounds = FrameTimeBounds {
+            start_cs: &start_cs,
+            end_cs: &end_cs,
+        };
+        let mut s_bounds = make_script(&[(400, 420), (600, 640)]);
+        let cmd_bounds = shift_times_with_frame_bounds(
+            &s_bounds,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 12,
+                    frame_times_cs: &[],
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+            bounds,
+        )
+        .expect("shift bounds past video end");
+        cmd_bounds.apply(&mut s_bounds).expect("apply bounds");
+        let got_bounds: Vec<(u32, u32)> = s_bounds
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        // Neither line collapsed onto end_cs[63]; both moved smoothly forward with distinct times.
+        assert!(got_bounds[0].0 > 400 && got_bounds[0].1 > got_bounds[0].0);
+        assert!(got_bounds[1].0 > 600 && got_bounds[1].1 > got_bounds[1].0);
+        assert!(got_bounds[1].0 > got_bounds[0].1);
+    }
+
+    #[test]
+    fn frame_shift_near_end_is_not_clamped() {
+        // One-frame signs near the end of cached bounds (frame 61, 62, 63 of 64) shifted forward
+        // must remain strictly separated and keep positive duration (end > start) past index 63.
+        let (start_cs, end_cs) = build_23976_bounds(64);
+        let bounds = FrameTimeBounds {
+            start_cs: &start_cs,
+            end_cs: &end_cs,
+        };
+        let mut s = make_script(&[
+            (start_cs[61], end_cs[61]),
+            (start_cs[62], end_cs[62]),
+            (start_cs[63], end_cs[63]),
+        ]);
+        let cmd = shift_times_with_frame_bounds(
+            &s,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 5,
+                    frame_times_cs: &[],
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+            bounds,
+        )
+        .expect("shift near end");
+        cmd.apply(&mut s).expect("apply near end");
+        let got: Vec<(u32, u32)> = s
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        for (st, en) in &got {
+            assert!(*en > *st, "1-frame sign must keep positive duration");
+            assert!(*st > end_cs[63], "shifted start must advance past frame 63");
+        }
+        assert!(got[0].0 < got[1].0 && got[1].0 < got[2].0);
+        assert!(got[0].1 < got[1].1 && got[1].1 < got[2].1);
+
+        // Same invariant with shift_times_with_timecodes when bounds_cache stops at frame 63.
+        let cfr = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut s_tc = make_script(&[
+            (start_cs[61], end_cs[61]),
+            (start_cs[62], end_cs[62]),
+            (start_cs[63], end_cs[63]),
+        ]);
+        let cmd_tc = shift_times_with_timecodes(
+            &s_tc,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 5,
+                    frame_times_cs: &[],
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+            &cfr,
+            Some(bounds),
+        )
+        .expect("shift tc near end");
+        cmd_tc.apply(&mut s_tc).expect("apply tc near end");
+        let got_tc: Vec<(u32, u32)> = s_tc
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect();
+        assert_eq!(
+            got_tc,
+            vec![
+                (
+                    cfr.frame_to_time_cs(66, keyframes::TimeType::Start),
+                    cfr.frame_to_time_cs(66, keyframes::TimeType::End),
+                ),
+                (
+                    cfr.frame_to_time_cs(67, keyframes::TimeType::Start),
+                    cfr.frame_to_time_cs(67, keyframes::TimeType::End),
+                ),
+                (
+                    cfr.frame_to_time_cs(68, keyframes::TimeType::Start),
+                    cfr.frame_to_time_cs(68, keyframes::TimeType::End),
+                ),
+            ]
         );
     }
 }

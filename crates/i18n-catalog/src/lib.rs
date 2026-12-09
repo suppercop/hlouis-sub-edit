@@ -178,7 +178,7 @@ impl Catalog {
 
 /// Parses a single-line-per-entry `.ftl` resource into zero-copy `(&'static str, &'static str)` pairs.
 fn parse_ftl_static(src: &'static str) -> FastMap {
-    let mut map = HashMap::with_capacity_and_hasher(1280, BuildHasherDefault::default());
+    let mut map = HashMap::with_capacity_and_hasher(2048, BuildHasherDefault::default());
     for raw_line in src.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -322,5 +322,49 @@ mod tests {
             en.get("cmd-auto-kara-templater"),
             en.get("cmd-auto-kara-apply")
         );
+    }
+
+    #[test]
+    fn w16_preferences_help_conflict_and_menu_keys_present_in_en_and_vi() {
+        let en = Catalog::for_locale(Locale::En);
+        let vi = Catalog::for_locale(Locale::Vi);
+        assert_eq!(en.get("menu-file-auto-save"), Some("Auto-Save on Close"));
+        assert_eq!(vi.get("menu-file-auto-save"), Some("Tự động lưu khi đóng"));
+        assert_eq!(en.get("prefs-autosave-heading"), Some("Recovery & Backup"));
+        assert_eq!(
+            vi.get("prefs-autosave-heading"),
+            Some("Khôi phục & Sao lưu")
+        );
+        assert_eq!(
+            en.get("grid-ctx-insert-smart"),
+            Some("Insert (smart timing)")
+        );
+        assert_eq!(
+            vi.get("grid-ctx-insert-smart"),
+            Some("Chèn dòng (Smart timing)")
+        );
+        assert_eq!(
+            en.get("cmd-sub-insert-after-smart"),
+            Some("Insert (smart timing)")
+        );
+        assert_eq!(
+            vi.get("cmd-sub-insert-after-smart"),
+            Some("Chèn dòng (Smart timing)")
+        );
+        for key in [
+            "menu-view-theme-system",
+            "dlg-aegisub-conflict-title",
+            "dlg-aegisub-conflict-keep-hlouis",
+            "dlg-aegisub-conflict-overwrite",
+            "dlg-help-prefs-general-title",
+            "dlg-help-prefs-audio-title",
+            "dlg-help-prefs-video-title",
+            "dlg-help-prefs-interface-title",
+            "dlg-help-prefs-spelling-title",
+            "dlg-help-prefs-advanced-title",
+        ] {
+            assert!(en.get(key).is_some(), "missing EN key `{key}`");
+            assert!(vi.get(key).is_some(), "missing VI key `{key}`");
+        }
     }
 }

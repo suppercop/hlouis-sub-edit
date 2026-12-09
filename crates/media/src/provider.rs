@@ -374,6 +374,8 @@ pub struct HybridOptions {
     /// Optional shared tap slot allowing the UI to attach a [`SceneFrameConsumer`] to the
     /// background verifier pass without blocking.
     pub scene_tap: Option<Arc<SceneTap>>,
+    /// Whether D3D11VA hardware-accelerated decoding is enabled (`true` by default).
+    pub hw_accel_d3d11va: bool,
 }
 
 impl std::fmt::Debug for HybridOptions {
@@ -389,6 +391,7 @@ impl std::fmt::Debug for HybridOptions {
             .field("cancel", &self.cancel)
             .field("priority", &self.priority)
             .field("scene_tap", &self.scene_tap.is_some())
+            .field("hw_accel_d3d11va", &self.hw_accel_d3d11va)
             .finish()
     }
 }
@@ -406,6 +409,7 @@ impl Default for HybridOptions {
             cancel: None,
             priority: ThreadPriority::BelowNormal,
             scene_tap: None,
+            hw_accel_d3d11va: true,
         }
     }
 }
@@ -553,6 +557,7 @@ pub struct HybridVideo {
     limits: Option<(usize, i32)>,
     fallback_notice: Option<String>,
     runtime_fallback_error: Option<MediaError>,
+    hw_accel_d3d11va: bool,
 }
 
 /// The scene tap for a new open: the caller's, else the activity's, else a fresh one; reset for
@@ -683,6 +688,7 @@ impl HybridVideo {
             limits: None,
             fallback_notice,
             runtime_fallback_error: None,
+            hw_accel_d3d11va: opts.hw_accel_d3d11va,
         })
     }
 
@@ -817,7 +823,14 @@ impl HybridVideo {
             limits: None,
             fallback_notice: None,
             runtime_fallback_error: None,
+            hw_accel_d3d11va: opts.hw_accel_d3d11va,
         })
+    }
+
+    /// Whether D3D11VA hardware-accelerated decoding is enabled on this provider.
+    #[must_use]
+    pub const fn hw_accel_d3d11va(&self) -> bool {
+        self.hw_accel_d3d11va
     }
 
     /// Attaches a [`SceneFrameConsumer`] to piggy-back on the background index verifier's
@@ -1533,6 +1546,11 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        if !self.hw_accel_d3d11va {
+            return Err(MediaError::BestSource(
+                "D3D11VA hardware acceleration is disabled".to_owned(),
+            ));
+        }
         let res = self.active.decode_d3d11(frame_index);
         if matches!(res, Ok(Some(_))) {
             self.first_frame_gate.signal();
@@ -1544,6 +1562,11 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        if !self.hw_accel_d3d11va {
+            return Err(MediaError::BestSource(
+                "D3D11VA hardware acceleration is disabled".to_owned(),
+            ));
+        }
         let res = self.active.decode_d3d11_playback(frame_index);
         if matches!(res, Ok(Some(_))) {
             self.first_frame_gate.signal();
@@ -1555,6 +1578,11 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        if !self.hw_accel_d3d11va {
+            return Err(MediaError::BestSource(
+                "D3D11VA hardware acceleration is disabled".to_owned(),
+            ));
+        }
         let res = self.active.decode_d3d11_owned(frame_index);
         if matches!(res, Ok(Some(_))) {
             self.first_frame_gate.signal();
@@ -1566,6 +1594,11 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        if !self.hw_accel_d3d11va {
+            return Err(MediaError::BestSource(
+                "D3D11VA hardware acceleration is disabled".to_owned(),
+            ));
+        }
         let res = self.active.decode_d3d11_playback_owned(frame_index);
         if matches!(res, Ok(Some(_))) {
             self.first_frame_gate.signal();
@@ -1891,6 +1924,69 @@ mod tests {
         let mut mismatch_buf = Vec::new();
         assert!(hybrid.decode_frame_into(1, &mut mismatch_buf).is_err());
 
+        drop(hybrid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_options_hw_accel_d3d11va_false_disables_d3d11_decode_cleanly() {
+        let opts = HybridOptions {
+            hw_accel_d3d11va: false,
+            ..HybridOptions::default()
+        };
+        assert!(!opts.hw_accel_d3d11va);
+        assert!(HybridOptions::default().hw_accel_d3d11va);
+
+        let Some(ffmpeg) = find_test_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-w16-hw-off-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let clip = dir.join("sw_only.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x64:r=24:d=0.2",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed generating test clip");
+
+        let sw_opts = HybridOptions {
+            fast: FastOpen::Quick,
+            store: None,
+            index_audio: false,
+            hw_accel_d3d11va: false,
+            bestsource: BestSourceOptions {
+                threads: 2,
+                cache: crate::IndexCache::Disabled,
+                ..BestSourceOptions::default()
+            },
+            ..HybridOptions::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut hybrid =
+            HybridVideo::open(&clip, &sw_opts, &cancel, |_, _| {}).expect("open hybrid sw-only");
+        assert!(!hybrid.hw_accel_d3d11va());
+        assert!(hybrid.decode_d3d11(0).is_err());
+        assert!(hybrid.decode_d3d11_owned(0).is_err());
+        let mut rgba = Vec::new();
+        hybrid
+            .decode_frame_into(0, &mut rgba)
+            .expect("software decode must succeed when D3D11VA is disabled");
+        assert_eq!(rgba.len(), 64 * 64 * 4);
         drop(hybrid);
         let _ = std::fs::remove_dir_all(&dir);
     }

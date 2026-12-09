@@ -107,11 +107,13 @@ impl Default for StylingAssistantState {
 pub struct TranslationAssistantState {
     pub line_index: usize,
     pub total_lines: usize,
+    pub block_index: usize,
     pub original_text: String,
     pub leading_tags: String,
     pub plain_original: String,
     pub translation_buf: String,
     pub enable_preview: bool,
+    pub skip_whitespace: bool,
     pub request_focus: bool,
     counter_key: Option<(usize, usize, i18n_catalog::Locale)>,
     counter_buf: String,
@@ -122,11 +124,13 @@ impl PartialEq for TranslationAssistantState {
     fn eq(&self, other: &Self) -> bool {
         self.line_index == other.line_index
             && self.total_lines == other.total_lines
+            && self.block_index == other.block_index
             && self.original_text == other.original_text
             && self.leading_tags == other.leading_tags
             && self.plain_original == other.plain_original
             && self.translation_buf == other.translation_buf
             && self.enable_preview == other.enable_preview
+            && self.skip_whitespace == other.skip_whitespace
             && self.request_focus == other.request_focus
     }
 }
@@ -138,16 +142,129 @@ impl Default for TranslationAssistantState {
         Self {
             line_index: 0,
             total_lines: 1,
+            block_index: 0,
             original_text: String::new(),
             leading_tags: String::new(),
             plain_original: String::new(),
             translation_buf: String::new(),
             enable_preview: true,
+            skip_whitespace: true,
             request_focus: false,
             counter_key: None,
             counter_buf: String::with_capacity(24),
             orig_job_cache: None,
         }
+    }
+}
+
+impl TranslationAssistantState {
+    /// Loads a subtitle line's `original_text` into the Translation Assistant, automatically
+    /// advancing to the first (or last when `from_end == true`) non-whitespace segment when
+    /// `self.skip_whitespace == true`.
+    pub fn load_line_text_oriented(
+        &mut self,
+        line_index: usize,
+        total_lines: usize,
+        original_text: &str,
+        from_end: bool,
+    ) {
+        self.line_index = line_index;
+        self.total_lines = total_lines;
+        original_text.clone_into(&mut self.original_text);
+        self.translation_buf.clear();
+
+        let segments = split_translation_segments(&self.original_text);
+        let picked_idx = if self.skip_whitespace {
+            if from_end {
+                segments
+                    .iter()
+                    .rposition(|&(_, body)| !body.trim().is_empty())
+                    .unwrap_or_else(|| segments.len().saturating_sub(1))
+            } else {
+                segments
+                    .iter()
+                    .position(|&(_, body)| !body.trim().is_empty())
+                    .unwrap_or(0)
+            }
+        } else if from_end {
+            segments.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let (lead, body) = segments.get(picked_idx).copied().unwrap_or(("", ""));
+        self.block_index = picked_idx;
+        lead.clone_into(&mut self.leading_tags);
+        body.clone_into(&mut self.plain_original);
+    }
+
+    /// Loads a subtitle line's `original_text` into the Translation Assistant, automatically
+    /// advancing to the first non-whitespace segment when `self.skip_whitespace == true`.
+    pub fn load_line_text(&mut self, line_index: usize, total_lines: usize, original_text: &str) {
+        self.load_line_text_oriented(line_index, total_lines, original_text, false);
+    }
+
+    /// Replaces the text segment at `self.block_index` in `raw_text` with `replacement` while
+    /// preserving all `{...}` override, karaoke, and comment blocks and updating
+    /// `self.original_text`.
+    #[must_use]
+    pub fn apply_segment_translation(&mut self, raw_text: &str, replacement: &str) -> String {
+        let updated = replace_translation_segment(raw_text, self.block_index, replacement);
+        updated.clone_into(&mut self.original_text);
+        updated
+    }
+
+    /// Advances (`forward == true`) or rewinds (`forward == false`) to the next segment within
+    /// `self.original_text`, skipping whitespace-only segments when `self.skip_whitespace == true`.
+    /// Returns `true` if another segment in the current line was selected, or `false` when at the
+    /// line boundary so the caller should step to the adjacent subtitle line.
+    pub fn step_segment(&mut self, forward: bool) -> bool {
+        let segments = split_translation_segments(&self.original_text);
+        let Some(next_idx) = dialogs_model::next_translatable_index(
+            segments.len(),
+            self.block_index,
+            forward,
+            self.skip_whitespace,
+            |i| segments.get(i).map(|&(_, body)| body),
+        ) else {
+            return false;
+        };
+        let (lead, body) = segments[next_idx];
+        self.block_index = next_idx;
+        lead.clone_into(&mut self.leading_tags);
+        body.clone_into(&mut self.plain_original);
+        self.translation_buf.clear();
+        self.request_focus = true;
+        true
+    }
+
+    /// Returns `true` when `raw_line` should be skipped during line stepping (`skip_whitespace`
+    /// is enabled and there is no non-whitespace text outside `{...}` override blocks).
+    #[inline]
+    #[must_use]
+    pub fn should_skip_line(&self, raw_line: &str) -> bool {
+        self.skip_whitespace && dialogs_model::is_whitespace_only_outside_tags(raw_line)
+    }
+
+    /// Finds the next (`forward == true`) or previous (`forward == false`) translatable line
+    /// index in `0..total_lines`, skipping whitespace-only / tag-only lines when
+    /// `self.skip_whitespace == true`.
+    pub fn next_translatable_line<'a, F>(
+        &self,
+        total_lines: usize,
+        current_line: usize,
+        forward: bool,
+        line_text_at: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(usize) -> Option<&'a str>,
+    {
+        dialogs_model::next_translatable_index(
+            total_lines,
+            current_line,
+            forward,
+            self.skip_whitespace,
+            line_text_at,
+        )
     }
 }
 
@@ -1113,6 +1230,62 @@ pub fn split_leading_override_tags(text: &str) -> (&str, &str) {
         }
     }
     (&text[..i], &text[i..])
+}
+
+/// Splits an ASS line into `(leading_override_tags, plain_text_segment)` pairs at `{...}`
+/// override boundaries. Adjacent `{...}{...}` tag blocks are merged into one prefix preceding
+/// the following text segment.
+#[must_use]
+pub fn split_translation_segments(text: &str) -> Vec<(&str, &str)> {
+    if text.is_empty() {
+        return vec![("", "")];
+    }
+    let mut segments = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let tag_start = i;
+        while i < bytes.len() && bytes[i] == b'{' {
+            if let Some(rel_close) = text[i + 1..].find('}') {
+                i = i + 1 + rel_close + 1;
+            } else {
+                break;
+            }
+        }
+        let tags = &text[tag_start..i];
+        let body_start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'{' && text[i + 1..].contains('}') {
+                break;
+            }
+            i += 1;
+        }
+        let body = &text[body_start..i];
+        segments.push((tags, body));
+    }
+    if segments.is_empty() {
+        segments.push(("", ""));
+    }
+    segments
+}
+
+/// Replaces only segment `block_index` inside `text` with `replacement`, preserving all `{...}`
+/// override, karaoke, and comment blocks verbatim.
+#[must_use]
+pub fn replace_translation_segment(text: &str, block_index: usize, replacement: &str) -> String {
+    let segments = split_translation_segments(text);
+    let idx = block_index.min(segments.len().saturating_sub(1));
+    let cap = text.len().saturating_add(replacement.len());
+    let mut out = String::with_capacity(cap);
+    for (i, &(tags, body)) in segments.iter().enumerate() {
+        out.push_str(tags);
+        if i == idx {
+            out.push_str(replacement);
+        } else {
+            out.push_str(body);
+        }
+    }
+    out
 }
 
 /// Builds a wrapped [`LayoutJob`] where `{...}` ASS override tag blocks are rendered in accent blue.

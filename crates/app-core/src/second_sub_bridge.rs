@@ -11,8 +11,6 @@ use second_sub::{EditTarget, SecondSubController, SecondSubFormat, SecondSubMode
 use std::path::{Path, PathBuf};
 use ui_editbox::SecondSubPanelAction;
 
-const MAX_SECOND_SUB_PER_FILE: usize = 64;
-
 fn normalized_main_key(path: &Path) -> String {
     let norm = path.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
@@ -54,17 +52,18 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
             editable: sec.mode == SecondSubMode::Editable,
             show_column,
         });
-    let map = &mut app.shell.settings.ui_state.second_sub_per_file;
     if let Some(prefs) = rec {
-        map.insert(key.clone(), prefs);
-        while map.len() > MAX_SECOND_SUB_PER_FILE {
-            let Some(evict) = map.keys().find(|k| *k != &key).cloned() else {
-                break;
-            };
-            map.remove(&evict);
-        }
+        app.shell
+            .settings
+            .ui_state
+            .record_second_sub_for_sub(key, prefs);
     } else {
-        map.remove(&key);
+        app.shell.settings.ui_state.second_sub_per_file.remove(&key);
+        app.shell
+            .settings
+            .ui_state
+            .second_sub_per_file_mru
+            .retain(|k| k != &key);
     }
 }
 
@@ -101,6 +100,8 @@ pub(crate) fn restore_per_file_prefs(app: &mut EditorApp, main_path: &Path) {
     let Some(prefs) = read_per_file_prefs(app, main_path) else {
         return;
     };
+    let touch_key = normalized_main_key(main_path);
+    app.shell.settings.ui_state.touch_sub_mru(&touch_key);
     let opened = if let Some(ref p) = prefs.path {
         let pb = PathBuf::from(p);
         if pb.exists() {

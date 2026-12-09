@@ -12,6 +12,7 @@ luajit = ["mlua/luajit"]
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+fancy-regex = "0.21"
 karaskel = { path = "../karaskel" }
 mlua = { version = "0.12", default-features = false, features = ["vendored"] }
 regex = "1"

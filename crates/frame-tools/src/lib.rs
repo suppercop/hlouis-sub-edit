@@ -585,7 +585,7 @@ pub fn make_times_continuous(
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let total = sec.event_count();
-    if selected.len() < 2 || total < 2 {
+    if selected.is_empty() || total < 2 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
     let mut strictly_increasing_in_bounds = selected[0] < total;
@@ -607,37 +607,84 @@ pub fn make_times_continuous(
         owned_idxs = v;
         &owned_idxs
     };
-    if idxs.len() < 2 {
+    if idxs.is_empty() {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let mut changes = Vec::with_capacity(idxs.len() - 1);
-    let all_selected = idxs.len() == total;
-    let mut sel_cursor = 0usize;
+    if idxs.len() == 1 {
+        return Ok(make_continuous_single(sec, idxs[0], total, mode));
+    }
+
+    Ok(make_continuous_multi(sec, idxs, total, mode))
+}
+
+fn make_continuous_single(
+    sec: &ass_core::EventsSection,
+    idx: usize,
+    total: usize,
+    mode: ContinuousMode,
+) -> EditCommand {
+    let mut changes = Vec::new();
     match mode {
         ContinuousMode::ChangeStart => {
-            let mut prev_end: Option<AssTime> = None;
-            sec.events().enumerate().for_each(|(idx, cur)| {
-                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
-                    sel_cursor += 1;
-                    if let Some(pe) = prev_end {
-                        let new_start = pe;
-                        let new_end = cur.end().max(new_start);
-                        if cur.start() != new_start || cur.end() != new_end {
-                            changes.push(EventTimeChange {
-                                index: idx,
-                                before_start: cur.start(),
-                                before_end: cur.end(),
-                                after_start: new_start,
-                                after_end: new_end,
-                            });
-                        }
-                        prev_end = Some(new_end);
+            if idx > 0
+                && let (Some(prev_ev), Some(cur)) = (sec.get_event(idx - 1), sec.get_event(idx))
+            {
+                let _ = push_change_start(&mut changes, idx, cur, prev_ev.end());
+            }
+        }
+        ContinuousMode::ChangeEnd => {
+            if idx + 1 < total
+                && let (Some(cur), Some(next_ev)) = (sec.get_event(idx), sec.get_event(idx + 1))
+            {
+                push_change_end(&mut changes, idx, cur, next_ev);
+            }
+        }
+    }
+    if changes.is_empty() {
+        EditCommand::Batch(Vec::new())
+    } else {
+        EditCommand::ModifyEventTimes(changes)
+    }
+}
+
+fn make_continuous_multi(
+    sec: &ass_core::EventsSection,
+    idxs: &[usize],
+    total: usize,
+    mode: ContinuousMode,
+) -> EditCommand {
+    let mut changes = Vec::with_capacity(idxs.len() - 1);
+    let all_selected = idxs.len() == total;
+    match mode {
+        ContinuousMode::ChangeStart => {
+            if all_selected {
+                let mut prev_end: Option<AssTime> = None;
+                for (idx, cur) in sec.events().enumerate() {
+                    let next_end = if let Some(pe) = prev_end {
+                        push_change_start(&mut changes, idx, cur, pe)
                     } else {
-                        prev_end = Some(cur.end());
-                    }
+                        cur.end()
+                    };
+                    prev_end = Some(next_end);
                 }
-            });
+            } else {
+                // Only adjoin grid-adjacent pairs (i - 1, i) where both rows are selected.
+                let mut prev: Option<(usize, AssTime)> = None;
+                for &idx in idxs {
+                    let Some(cur) = sec.get_event(idx) else {
+                        continue;
+                    };
+                    let next_end = if let Some((prev_idx, prev_end)) = prev
+                        && idx == prev_idx + 1
+                    {
+                        push_change_start(&mut changes, idx, cur, prev_end)
+                    } else {
+                        cur.end()
+                    };
+                    prev = Some((idx, next_end));
+                }
+            }
         }
         ContinuousMode::ChangeEnd => {
             let mut prev: Option<(usize, &AssEvent)> = None;
@@ -649,23 +696,45 @@ pub fn make_times_continuous(
                     prev = Some((idx, cur));
                 }
             } else {
-                for (idx, cur) in sec.events().enumerate() {
-                    if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
-                        sel_cursor += 1;
-                        if let Some((prev_idx, prev_ev)) = prev {
-                            push_change_end(&mut changes, prev_idx, prev_ev, cur);
-                        }
-                        prev = Some((idx, cur));
+                for &idx in idxs {
+                    let Some(cur) = sec.get_event(idx) else {
+                        continue;
+                    };
+                    if let Some((prev_idx, prev_ev)) = prev
+                        && idx == prev_idx + 1
+                    {
+                        push_change_end(&mut changes, prev_idx, prev_ev, cur);
                     }
+                    prev = Some((idx, cur));
                 }
             }
         }
     }
     if changes.is_empty() {
-        Ok(EditCommand::Batch(Vec::new()))
+        EditCommand::Batch(Vec::new())
     } else {
-        Ok(EditCommand::ModifyEventTimes(changes))
+        EditCommand::ModifyEventTimes(changes)
     }
+}
+
+#[inline]
+fn push_change_start(
+    changes: &mut Vec<EventTimeChange>,
+    idx: usize,
+    cur: &AssEvent,
+    new_start: AssTime,
+) -> AssTime {
+    let new_end = cur.end().max(new_start);
+    if cur.start() != new_start || cur.end() != new_end {
+        changes.push(EventTimeChange {
+            index: idx,
+            before_start: cur.start(),
+            before_end: cur.end(),
+            after_start: new_start,
+            after_end: new_end,
+        });
+    }
+    new_end
 }
 
 #[inline]
@@ -675,9 +744,9 @@ fn push_change_end(
     prev_ev: &AssEvent,
     cur: &AssEvent,
 ) {
-    let new_end = cur.start();
-    let new_start = prev_ev.start().min(new_end);
-    if prev_ev.start() != new_start || prev_ev.end() != new_end {
+    let new_start = prev_ev.start();
+    let new_end = cur.start().max(new_start);
+    if prev_ev.end() != new_end {
         changes.push(EventTimeChange {
             index: prev_idx,
             before_start: prev_ev.start(),
@@ -1778,5 +1847,120 @@ mod tests {
         assert_eq!(texts, vec!["Left", "Mid", "Right"]);
         cmd.revert(&mut copy).expect("revert batch");
         assert_eq!(copy.events().count(), (pair_count as usize) * 2);
+    }
+
+    #[test]
+    fn continuous_start_single_row_uses_previous_row_end() {
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,L0\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,L1\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,L2\n",
+        )
+        .value;
+
+        // Selecting row 0 alone has no previous row -> no-op.
+        let noop = make_times_continuous(&script, &[0], ContinuousMode::ChangeStart).expect("row0");
+        assert!(matches!(noop, EditCommand::Batch(v) if v.is_empty()));
+
+        // Selecting row 1 alone sets row 1 start to row 0's end (2.50), keeping row 2 untouched.
+        make_times_continuous(&script, &[1], ContinuousMode::ChangeStart)
+            .expect("row1")
+            .apply(&mut script)
+            .expect("apply");
+        let times: Vec<(u32, u32)> = script
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(times, vec![(100, 250), (250, 400), (500, 600)]);
+
+        // When previous row's end exceeds selected row's end, end is clamped to new_start.
+        let mut clamped = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,L0\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,L1\n",
+        )
+        .value;
+        make_times_continuous(&clamped, &[1], ContinuousMode::ChangeStart)
+            .expect("clamp")
+            .apply(&mut clamped)
+            .expect("apply clamp");
+        let ev1 = clamped.events().nth(1).expect("ev1");
+        assert_eq!((ev1.start().as_cs(), ev1.end().as_cs()), (500, 500));
+    }
+
+    #[test]
+    fn continuous_end_single_row_uses_next_row_start() {
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,L0\nDialogue: 0,0:00:03.00,0:00:03.50,Default,,0,0,0,,L1\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,L2\n",
+        )
+        .value;
+
+        // Selecting last row alone has no next row -> no-op.
+        let noop = make_times_continuous(&script, &[2], ContinuousMode::ChangeEnd).expect("last");
+        assert!(matches!(noop, EditCommand::Batch(v) if v.is_empty()));
+
+        // Selecting row 1 alone sets row 1 end to row 2's start (5.00).
+        make_times_continuous(&script, &[1], ContinuousMode::ChangeEnd)
+            .expect("row1")
+            .apply(&mut script)
+            .expect("apply");
+        let times: Vec<(u32, u32)> = script
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(times, vec![(100, 200), (300, 500), (500, 600)]);
+
+        // When next row starts before selected row's start, end clamps to row.start (non-inverted).
+        let mut clamped = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,L0\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,L1\n",
+        )
+        .value;
+        make_times_continuous(&clamped, &[0], ContinuousMode::ChangeEnd)
+            .expect("clamp")
+            .apply(&mut clamped)
+            .expect("apply clamp");
+        let ev0 = clamped.events().next().expect("ev0");
+        assert_eq!((ev0.start().as_cs(), ev0.end().as_cs()), (400, 400));
+    }
+
+    #[test]
+    fn continuous_noncontiguous_selection_does_not_bridge_gaps() {
+        let base = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.50,0:00:01.00,Default,,0,0,0,,L0\nDialogue: 0,0:00:01.50,0:00:02.00,Default,,0,0,0,,L1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,L2\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,L3\nDialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,L4\n",
+        )
+        .value;
+
+        // Selecting rows 1 and 3 only (skipping row 2) must leave everything unchanged in both modes.
+        let gap_start =
+            make_times_continuous(&base, &[1, 3], ContinuousMode::ChangeStart).expect("cs gap");
+        assert!(matches!(gap_start, EditCommand::Batch(v) if v.is_empty()));
+        let gap_end =
+            make_times_continuous(&base, &[1, 3], ContinuousMode::ChangeEnd).expect("ce gap");
+        assert!(matches!(gap_end, EditCommand::Batch(v) if v.is_empty()));
+
+        // Selecting [0, 1, 3, 4] adjoins (0, 1) and (3, 4) independently without bridging (1, 3).
+        let mut s_start = base.clone();
+        make_times_continuous(&s_start, &[3, 0, 4, 1], ContinuousMode::ChangeStart)
+            .expect("cs runs")
+            .apply(&mut s_start)
+            .expect("apply cs runs");
+        let start_times: Vec<(u32, u32)> = s_start
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(
+            start_times,
+            vec![(50, 100), (100, 200), (300, 400), (500, 600), (600, 800)]
+        );
+
+        let mut s_end = base;
+        make_times_continuous(&s_end, &[0, 1, 3, 4], ContinuousMode::ChangeEnd)
+            .expect("ce runs")
+            .apply(&mut s_end)
+            .expect("apply ce runs");
+        let end_times: Vec<(u32, u32)> = s_end
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(
+            end_times,
+            vec![(50, 150), (150, 200), (300, 400), (500, 700), (700, 800)]
+        );
     }
 }

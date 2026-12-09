@@ -175,11 +175,11 @@ fn p8_12_video_time_frame_box_seek_parsing() {
 #[test]
 fn p8_13_title_brand_version_and_indexing_progress() {
     let mut app = EditorApp::new(sample_script());
-    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 15b");
+    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 16");
     app.shell.script_name = "Episode - 08.ass".to_owned();
     assert_eq!(
         app.shell.window_title(),
-        "Episode - 08.ass - HLouisSub Beta 15b"
+        "Episode - 08.ass - HLouisSub Beta 16"
     );
 
     // Title bar never appends indexing text; media progress lives on ratio fields.
@@ -187,7 +187,7 @@ fn p8_13_title_brand_version_and_indexing_progress() {
     app.shell.video_indexing_progress = Some("Indexing video 42%".to_owned());
     assert_eq!(
         app.shell.window_title(),
-        "Episode - 08.ass - HLouisSub Beta 15b"
+        "Episode - 08.ass - HLouisSub Beta 16"
     );
 }
 
@@ -197,10 +197,10 @@ fn p8_14_grid_row_height_auto_hide_empty_cols_and_actor_always_shown() {
     assert!((app.shell.grid.row_height - 20.85).abs() < 1e-3);
     assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
-    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
-    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
+    assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(!app.shell.grid.is_column_shown(GridColumn::MarginL));
 
-    // Entering a non-zero Layer immediately reveals the Layer column.
+    // Entering a non-zero Layer / Effect / MarginL immediately reveals those columns.
     let mut ev = app
         .shell
         .doc
@@ -210,6 +210,10 @@ fn p8_14_grid_row_height_auto_hide_empty_cols_and_actor_always_shown() {
         .expect("ev 0")
         .clone();
     ev.set_layer(2);
+    ev.set_effect("fx".to_owned());
+    ev.set_margin_l(10);
     app.shell.grid.sync_row(0, &ev);
     assert!(app.shell.grid.is_column_shown(GridColumn::Layer));
+    assert!(app.shell.grid.is_column_shown(GridColumn::Effect));
+    assert!(app.shell.grid.is_column_shown(GridColumn::MarginL));
 }

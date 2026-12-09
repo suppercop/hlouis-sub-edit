@@ -471,13 +471,16 @@ fn audio_panel_exposes_accesskit_labels_for_toolbar_and_sliders() {
     for button_label in [
         "Previous line (Z)",
         "Next line (X)",
-        "Play selection (S)",
+        "Play selection (S / Space)",
         "Stop audio (H)",
-        "Commit timing (G)",
+        "Commit timing (Enter / G)",
+        "Go to Selection (A)",
+        "Auto-snap boundaries to keyframes",
         "Toggle Spectrum / Waveform display",
         "Spectrum frequency mapping (Linear / Log / Mel)",
+        "Audio Equalizer...",
+        "Toggle Karaoke timing mode",
         "Link vertical zoom and volume",
-        "Audio timing options",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, button_label);
     }

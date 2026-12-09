@@ -27,6 +27,8 @@ pub enum PreviewBackdrop {
     /// Classic Aegisub grey/dark checkerboard to make alpha transparency obvious.
     #[default]
     Checkerboard,
+    /// Steel-blue / user-tinted Aegisub checkerboard (`[r +/- 12, g +/- 12, b +/- 12]`).
+    TintedCheckerboard([u8; 3]),
     /// Solid user-chosen RGB colour.
     Solid([u8; 3]),
 }
@@ -128,6 +130,10 @@ pub fn build_preview_script(draft: &StyleDraft, width: u32, height: u32) -> Scri
 
     let mut style = AssStyle::default();
     draft.write_into(&mut style);
+    style.set_alignment(5);
+    style.set_margin_l(0);
+    style.set_margin_r(0);
+    style.set_margin_v(0);
     if style.name().trim().is_empty() {
         style.set_name("Preview");
     }
@@ -151,33 +157,52 @@ pub fn build_preview_script(draft: &StyleDraft, width: u32, height: u32) -> Scri
     script
 }
 
-fn fill_backdrop(rgba: &mut [u8], width: u32, height: u32, backdrop: PreviewBackdrop) {
-    const LIGHT: [u8; 4] = [54, 54, 58, 255];
-    const DARK: [u8; 4] = [38, 38, 42, 255];
-
+fn fill_checkerboard(rgba: &mut [u8], width: u32, height: u32, light: [u8; 4], dark: [u8; 4]) {
     let row_w = width as usize;
     let row_bytes = row_w.saturating_mul(4);
     if row_bytes == 0 {
         return;
     }
+    for (y, row) in rgba
+        .chunks_exact_mut(row_bytes)
+        .take(height as usize)
+        .enumerate()
+    {
+        let y_tile = (y >> 3) & 1;
+        let (pixels, _) = row.as_chunks_mut::<4>();
+        for (tile_x, tile) in pixels.chunks_mut(8).enumerate() {
+            let px = if ((tile_x & 1) ^ y_tile) == 0 {
+                light
+            } else {
+                dark
+            };
+            tile.fill(px);
+        }
+    }
+}
+
+fn fill_backdrop(rgba: &mut [u8], width: u32, height: u32, backdrop: PreviewBackdrop) {
+    const LIGHT: [u8; 4] = [54, 54, 58, 255];
+    const DARK: [u8; 4] = [38, 38, 42, 255];
+
     match backdrop {
         PreviewBackdrop::Checkerboard => {
-            for (y, row) in rgba
-                .chunks_exact_mut(row_bytes)
-                .take(height as usize)
-                .enumerate()
-            {
-                let y_tile = (y >> 3) & 1;
-                let (pixels, _) = row.as_chunks_mut::<4>();
-                for (tile_x, tile) in pixels.chunks_mut(8).enumerate() {
-                    let px = if ((tile_x & 1) ^ y_tile) == 0 {
-                        LIGHT
-                    } else {
-                        DARK
-                    };
-                    tile.fill(px);
-                }
-            }
+            fill_checkerboard(rgba, width, height, LIGHT, DARK);
+        }
+        PreviewBackdrop::TintedCheckerboard([r, g, b]) => {
+            let light = [
+                r.saturating_add(12),
+                g.saturating_add(12),
+                b.saturating_add(12),
+                255,
+            ];
+            let dark = [
+                r.saturating_sub(12),
+                g.saturating_sub(12),
+                b.saturating_sub(12),
+                255,
+            ];
+            fill_checkerboard(rgba, width, height, light, dark);
         }
         PreviewBackdrop::Solid([red, green, blue]) => {
             rgba.as_chunks_mut::<4>().0.fill([red, green, blue, 255]);
@@ -229,4 +254,38 @@ fn compute_preview_key(
     height.hash(&mut h);
     has_renderer.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_script_centers_with_zero_margins_and_tinted_checkerboard_alternates() {
+        let style = AssStyle::default();
+        let draft = StyleDraft::from_style(&style);
+        let script = build_preview_script(&draft, 440, 104);
+        let preview_style = script.styles().next().expect("preview style");
+        assert_eq!(preview_style.alignment(), 5);
+        assert_eq!(preview_style.margin_l(), 0);
+        assert_eq!(preview_style.margin_r(), 0);
+        assert_eq!(preview_style.margin_v(), 0);
+        // Draft itself must NEVER be mutated!
+        assert_eq!(draft.alignment, 2);
+        assert_eq!(draft.margin_l, 96);
+        assert_eq!(draft.margin_r, 96);
+        assert_eq!(draft.margin_v, 55);
+
+        let mut buf = vec![0u8; 16 * 16 * 4];
+        fill_backdrop(
+            &mut buf,
+            16,
+            16,
+            PreviewBackdrop::TintedCheckerboard([110, 133, 156]),
+        );
+        // Tile (0,0) = light (+12); tile (8,0) = dark (-12).
+        assert_eq!(&buf[0..4], &[122, 145, 168, 255]);
+        let off_dark = 8 * 4;
+        assert_eq!(&buf[off_dark..off_dark + 4], &[98, 121, 144, 255]);
+    }
 }

@@ -29,6 +29,12 @@ pub enum HelpTopic {
     KaraokeTemplater,
     Automation,
     AudioEqualizer,
+    PrefsGeneral,
+    PrefsAudio,
+    PrefsVideo,
+    PrefsInterface,
+    PrefsSpelling,
+    PrefsAdvanced,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -724,11 +730,135 @@ const fn help_topic_content(
                 ),
             ],
         ),
+        HelpTopic::PrefsGeneral => (
+            "dlg-help-prefs-general-heading",
+            "General Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-general-startup",
+                    "General & Startup: Set interface language, update checks, Auto-Save on Close, \
+                     whether UI layout state is stored in scripts, and how linked media files are \
+                     autoloaded (Never / Ask / Always).",
+                ),
+                (
+                    "dlg-help-prefs-general-recovery",
+                    "Undo & Recovery: Configure Undo stack depth and RAM budget, max Recent Files, \
+                     and Recovery & Backup snapshot intervals, version keep count, max age, and \
+                     .AUTOBACK files. Use Import Aegisub Settings to migrate existing Aegisub \
+                     preferences with conflict review.",
+                ),
+            ],
+        ),
+        HelpTopic::PrefsAudio => (
+            "dlg-help-prefs-audio-heading",
+            "Audio & Timing Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-audio-display",
+                    "Display & Interaction: Switch between Spectrum and Waveform, pick spectrum \
+                     colour scheme (Icy Blue / Emerald Green / Inferno / Theme), frequency scale, \
+                     quality, and mouse-wheel or drag behavior.",
+                ),
+                (
+                    "dlg-help-prefs-audio-timing",
+                    "Timing, Overlays & Spatial Sound: Tune lead-in/lead-out, default line \
+                     duration (3000 ms), Smart Timing speech snapping, keyframe and neighbour \
+                     snapping, inactive line overlays, Timing Post-Processor defaults, and Spatial \
+                     Sound mode.",
+                ),
+            ],
+        ),
+        HelpTopic::PrefsVideo => (
+            "dlg-help-prefs-video-heading",
+            "Video Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-video-view",
+                    "Playback & Viewport: Pick default video zoom on open (Fit to pane or \
+                     25%\u{2013}100%), fast-jump frame step, automatic audio loading, seek-bar \
+                     keyframe ticks, hover-only visual tools, and detached video window.",
+                ),
+                (
+                    "dlg-help-prefs-video-engine",
+                    "Resolution, Capture & Engine: Control script/video resolution mismatch \
+                     handling, default PlayRes for new scripts, screenshot output folder, \
+                     video/subtitle providers, HDR tone-mapping, deinterlacing, background scene \
+                     detection, and frame/index cache limits.",
+                ),
+            ],
+        ),
+        HelpTopic::PrefsInterface => (
+            "dlg-help-prefs-interface-heading",
+            "Interface & Colours Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-interface-theme",
+                    "Theme & Typography: Choose Light, Dark, Aqua Splash, Follow Windows System, \
+                     or Eye Comfort themes with schedule and warmth strength. Pick custom fonts \
+                     and sizes for the Subtitle Grid and Edit Box (HLouis Sans bundled font uses \
+                     tuned weights for Light and Dark themes).",
+                ),
+                (
+                    "dlg-help-prefs-interface-grid",
+                    "Edit Box & Subtitle Grid: Configure tag syntax highlighting, call tips, \
+                     time-box overwrite mode, Shift+Enter break style, hidden override tag \
+                     markers, visible columns, header tints, visible-line highlight, and CPS \
+                     warning/error thresholds.",
+                ),
+            ],
+        ),
+        HelpTopic::PrefsSpelling => (
+            "dlg-help-prefs-spelling-heading",
+            "Spelling Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-spelling-overview",
+                    "Spell Checker & Vietnamese Tones: Toggle live spell checking, choose \
+                     Automatic / Vietnamese / English / Off detection, and pick Traditional \
+                     (hòa, thủy), Modern (hoà, thuỷ), or Accept Both Vietnamese tone placement \
+                     styles.",
+                ),
+                (
+                    "dlg-help-prefs-spelling-dict",
+                    "Custom Dictionaries: Point to a folder containing additional Hunspell \
+                     .aff/.dic dictionaries or manage words saved in your personal dictionary (you \
+                     can also right-click underlined words in the Edit Box to add them).",
+                ),
+            ],
+        ),
+        HelpTopic::PrefsAdvanced => (
+            "dlg-help-prefs-advanced-heading",
+            "Advanced Preferences Help",
+            &[
+                (
+                    "dlg-help-prefs-advanced-auto",
+                    "Automation 4 & Paths: Toggle the safe Lua 5.1 sandbox, set script log trace \
+                     verbosity, register extra .lua autoload folders, and customize storage \
+                     directories for autosaves, autobackups, and style catalogs.",
+                ),
+                (
+                    "dlg-help-prefs-advanced-engine",
+                    "Engine & Performance: Enable hardware video decoding (D3D11VA / DXVA2), tune \
+                     background worker thread count (0 = automatic), adjust audio RAM cache size, \
+                     and limit retained Event Log entries.",
+                ),
+            ],
+        ),
     }
 }
 
 /// Renders the contextual Help dialog for a given [`HelpTopic`].
 pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Option<DialogAction> {
+    show_help_dialog_with_focus(ui, topic, catalog, false)
+}
+
+/// Renders the contextual Help dialog, optionally focusing `[Close]` on the opening frame.
+pub(crate) fn show_help_dialog_with_focus(
+    ui: &mut Ui,
+    topic: HelpTopic,
+    catalog: &Catalog,
+    focus_close: bool,
+) -> Option<DialogAction> {
     let mut out = None;
     let (heading_key, heading_fallback, sections) = help_topic_content(topic);
 
@@ -744,7 +874,22 @@ pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Opt
             }
         });
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let avail = ui.available_width().max(78.0);
+    let row_w = if ui.is_sizing_pass() { 78.0 } else { avail };
+    let close_resp = ui
+        .allocate_ui_with_layout(
+            egui::Vec2::new(row_w, 27.0),
+            egui::Layout::top_down(egui::Align::Max),
+            |ui| ui_theme::dialog_button(ui, close_lbl, true),
+        )
+        .inner;
+    if focus_close {
+        close_resp.request_focus();
+    }
+    if close_resp.clicked() {
         out = Some(DialogAction::Close);
     }
 

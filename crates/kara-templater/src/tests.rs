@@ -1536,3 +1536,137 @@ fn w14_p1_36_39_40_41_interleaved_char_furi_alignment_lazy_font_loader_and_exten
     assert_eq!(rep_miss.processed_karaoke_lines, 1);
     assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn kara_sandbox_module_cannot_reach_real_os() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,module(\"os\"); assert(type(execute) ~= \"function\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script = parse_ass(&ass).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let res = engine.apply(&mut script, &MonoExtents);
+    assert!(
+        matches!(res, Err(KaraError::LuaError { .. })),
+        "module(\"os\") must fail in sandbox, got {res:?}"
+    );
+
+    // Even when guarded with pcall, `execute` and `os.execute` must remain unavailable.
+    let pcall_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,if type(module) == \"function\" then pcall(module, \"os\") end; assert(type(execute) ~= \"function\"); assert(os == nil or type(os.execute) ~= \"function\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut pcall_script = parse_ass(&pcall_ass).value;
+    engine
+        .apply(&mut pcall_script, &MonoExtents)
+        .expect("safe os check after pcall must succeed");
+}
+
+#[test]
+fn kara_sandbox_module_cannot_reach_io() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,module(\"io\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script = parse_ass(&ass).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let res = engine.apply(&mut script, &MonoExtents);
+    assert!(
+        matches!(res, Err(KaraError::LuaError { .. })),
+        "module(\"io\") must fail in sandbox, got {res:?}"
+    );
+}
+
+#[test]
+fn kara_sandbox_registry_loaded_is_scrubbed() {
+    let (lua, _sb) = create_sandbox(&EngineConfig::default()).expect("create_sandbox");
+    let globals = lua.globals();
+    assert!(matches!(
+        globals.raw_get::<Value>("module").expect("module raw_get"),
+        Value::Nil
+    ));
+    assert!(matches!(
+        globals
+            .raw_get::<Value>("package")
+            .expect("package raw_get"),
+        Value::Nil
+    ));
+    if let Ok(loaded) = lua.named_registry_value::<mlua::Table>("_LOADED") {
+        for key in ["io", "os", "coroutine", "package", "debug", "jit", "ffi"] {
+            let val = loaded.raw_get::<Value>(key).expect("loaded raw_get");
+            assert!(
+                matches!(val, Value::Nil),
+                "expected registry._LOADED[{key:?}] to be nil, got {val:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        globals.raw_get::<Value>("coroutine").expect("coroutine"),
+        Value::Nil
+    ));
+    assert!(matches!(
+        globals.raw_get::<Value>("debug").expect("debug"),
+        Value::Nil
+    ));
+}
+
+#[test]
+fn kara_pattern_backtracking_hits_budget() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local s = (\"a\"):rep(30000); local r = s:find((\"a*\"):rep(30) .. \"b\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script = parse_ass(&ass).value;
+    let engine = KaraTemplater::new(EngineConfig {
+        timeout: Duration::from_secs(1),
+        ..EngineConfig::default()
+    });
+    let started = std::time::Instant::now();
+    let res = engine.apply(&mut script, &MonoExtents);
+    let elapsed = started.elapsed();
+    assert!(
+        res.is_err(),
+        "catastrophic backtracking must abort with Err(KaraError), got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "backtracking abort took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn kara_pattern_methods_work_and_survive_lazy_string_ext() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local a,b = (\"hello 123 world\"):find(\"(%d+)\"); local t = (\"  hi  \"):trim(); local g = (\"a1b2\"):gsub(\"(%d)\", \"[%1]\"); local out = \"\"; for w in (\"one two\"):gmatch(\"%a+\") do out = out .. w end; g_res = a .. \":\" .. t .. \":\" .. g .. \":\" .. out .. \":\" .. ((\"xy\"):match(\"y\") or \"\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!g_res!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "7:hi:a[1]b[2]:onetwo:ya");
+}
+
+#[test]
+fn extract_color_alpha_override_returns_zero_rgb() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local r, g, b, a = utils.extract_color(\"&H80&\"); \
+         assert(r == 0 and g == 0 and b == 0 and a == 128); \
+         g_res = utils.ass_color(r, g, b)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank notext,!g_res!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "&H000000&");
+}

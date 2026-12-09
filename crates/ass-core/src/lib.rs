@@ -34,7 +34,10 @@ pub use model::{
     LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
 };
 pub use parser::{parse_ass, parse_ass_bytes};
-pub use serializer::{serialize_ass, serialize_ass_bytes, serialize_ass_into};
+pub use serializer::{
+    serialize_ass, serialize_ass_bytes, serialize_ass_into, serialize_ass_with_sections,
+    serialize_ass_with_sections_bytes, serialize_ass_with_sections_into,
+};
 pub use srt::{parse_srt, parse_srt_bytes, write_srt};
 pub use tags::{
     EscapeKind, KaraokeKind, OverrideItem, OverrideTag, RawOverrideItem, TagArgs, TextBlock,

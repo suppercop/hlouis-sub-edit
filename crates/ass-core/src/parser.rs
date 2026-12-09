@@ -540,7 +540,7 @@ fn parse_style_line(
     };
     let mut style = AssStyle {
         raw_line: Some(raw_line.to_owned()),
-        ..AssStyle::default()
+        ..AssStyle::parser_fallback()
     };
 
     let mut field_count = 0usize;

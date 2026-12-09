@@ -159,6 +159,11 @@ impl FontAvailability for FontProviderBridge<'_> {
         self.0
             .missing_glyphs(&spec.family, spec.weight, spec.italic, glyphs)
     }
+
+    fn refresh_available_fonts(&self) -> Option<Vec<String>> {
+        self.0.refresh_fonts();
+        Some(self.0.available_fonts())
+    }
 }
 
 /// Adapter exposing `app_core::media::FontProvider` as [`fonts::collector::FontFileProvider`].
@@ -513,7 +518,25 @@ fn load_with_stamp_meta(
         app.acquire_session_lock_for_current_doc();
         app.sync_ui_from_doc();
     }
+    restore_ui_state_links_on_open(app, event_count);
     Ok(())
+}
+
+fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: usize) {
+    if !app.shell.settings.general.save_ui_state_in_script {
+        return;
+    }
+    let links = project::read_project_links(app.shell.doc.script());
+    if let Some(active_idx) = links.active_line
+        && active_idx < event_count
+    {
+        app.shell.doc.set_selection(Some(active_idx), &[active_idx]);
+        app.shell.prune_and_sync_selection_to_visible();
+        app.shell.grid.scroll_to_active();
+        app.shell.editbox.invalidate_cache();
+    }
+    app.transport.pending_project_video_pos = links.video_position;
+    app.transport.pending_project_video_zoom = links.video_zoom_percent;
 }
 
 /// Derives the [`CommitType`] flags affected by a [`PasteOverMask`].
@@ -548,6 +571,7 @@ pub fn commit_type_for_paste_over_mask(mask: PasteOverMask) -> CommitType {
 
 /// Applies a [`PasteOverMask`] from `app.clipboard` over the active selection.
 pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), AppError> {
+    app.refresh_clipboard_from_host();
     let sel: Vec<usize> = app.shell.doc.selection().to_vec();
     let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
         .map_err(|e| AppError::Edit(e.to_string()))?;

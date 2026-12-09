@@ -20,7 +20,7 @@ mod persistence;
 pub use persistence::merge_settings_file;
 
 /// Current JSON schema version for `settings.json`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Supported discrete playback speed multipliers (`0.25x` .. `4.0x`).
 pub const PLAYBACK_SPEED_STEPS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
@@ -104,6 +104,23 @@ pub enum ThemeMode {
     EyeComfortAquaSplash,
 }
 
+/// Policy for automatically loading linked media files referenced by a subtitle script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LinkedFilesMode {
+    Never,
+    #[default]
+    Ask,
+    Always,
+}
+
+impl LinkedFilesMode {
+    /// Returns `true` when `mode` is [`Self::Ask`] (used with `serde(skip_serializing_if)`).
+    #[must_use]
+    pub const fn is_ask(mode: &Self) -> bool {
+        matches!(mode, Self::Ask)
+    }
+}
+
 /// General preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,6 +133,12 @@ pub struct GeneralPrefs {
     pub undo_memory_mb: u32,
     /// Save automatically on close when the script already has a file path (untitled still asks).
     pub save_on_close: bool,
+    /// Policy for autoloading linked video/audio/keyframe/timecode files (`Never` / `Ask` / `Always`).
+    #[serde(skip_serializing_if = "LinkedFilesMode::is_ask")]
+    pub autoload_linked_files: LinkedFilesMode,
+    /// Persist active UI state inside `[Aegisub Project Garbage]` when saving ASS scripts.
+    #[serde(skip_serializing_if = "is_true")]
+    pub save_ui_state_in_script: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -127,6 +150,8 @@ impl Default for GeneralPrefs {
             undo_levels: 200,
             undo_memory_mb: 256,
             save_on_close: true,
+            autoload_linked_files: LinkedFilesMode::Ask,
+            save_ui_state_in_script: true,
         }
     }
 }
@@ -158,9 +183,9 @@ impl Default for AppearancePrefs {
             eye_comfort_from_min: 1200,
             eye_comfort_to_min: 360,
             show_performance_overlay: false,
-            grid_font_face: "Tahoma".to_owned(),
+            grid_font_face: "HLouis Sans".to_owned(),
             grid_font_size: 9,
-            edit_box_font_face: "Consolas".to_owned(),
+            edit_box_font_face: "HLouis Sans".to_owned(),
             edit_box_font_size: 11,
         }
     }
@@ -199,6 +224,28 @@ pub struct InterfacePrefs {
     pub show_col_cps: bool,
     pub grid_header_color: Option<[u8; 4]>,
     pub grid_line_num_color: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "is_true")]
+    pub enable_call_tips: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub overwrite_time_boxes: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub shift_enter_adds_soft_break: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub enable_syntax_highlighting: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub skip_whitespace_translation: bool,
+    #[serde(skip_serializing_if = "is_u32_40")]
+    pub max_chars_per_line: u32,
+    #[serde(skip_serializing_if = "is_u32_16")]
+    pub cps_warn_threshold: u32,
+    #[serde(skip_serializing_if = "is_u32_25")]
+    pub cps_error_threshold: u32,
+    #[serde(skip_serializing_if = "is_true")]
+    pub ignore_whitespace: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub ignore_punctuation: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub highlight_visible_subtitles: bool,
 }
 
 impl Default for InterfacePrefs {
@@ -217,6 +264,17 @@ impl Default for InterfacePrefs {
             show_col_cps: true,
             grid_header_color: Some([165, 207, 231, 255]),
             grid_line_num_color: Some([196, 236, 201, 255]),
+            enable_call_tips: true,
+            overwrite_time_boxes: true,
+            shift_enter_adds_soft_break: false,
+            enable_syntax_highlighting: true,
+            skip_whitespace_translation: true,
+            max_chars_per_line: 40,
+            cps_warn_threshold: 16,
+            cps_error_threshold: 25,
+            ignore_whitespace: true,
+            ignore_punctuation: true,
+            highlight_visible_subtitles: true,
         }
     }
 }
@@ -270,6 +328,39 @@ pub struct AudioPrefs {
     pub smart_timing: bool,
     /// Enable Windows spatial audio (Windows Sonic / Dolby Atmos) for surround tracks when available.
     pub spatial_audio: bool,
+    /// Spectrum colour scheme (`0` = `IcyBlue` [default], `1` = Green, `2` = Perceptual, `3` = `ThemePalette`).
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub spectrum_scheme: u8,
+    /// Whether bare mouse wheel defaults to horizontal zoom instead of scroll.
+    #[serde(skip_serializing_if = "is_false")]
+    pub wheel_default_zoom: bool,
+    /// Keep audio viewport locked to playback cursor while playing.
+    #[serde(skip_serializing_if = "is_false")]
+    pub lock_scroll_on_cursor: bool,
+    /// Play brief audio snippet when stepping video frames.
+    #[serde(skip_serializing_if = "is_false")]
+    pub play_on_video_step: bool,
+    /// Dragging left mouse button adjusts selection end time (Aegisub style).
+    #[serde(skip_serializing_if = "is_true")]
+    pub left_drag_moves_end: bool,
+    /// Inactive lines overlay mode (`0` = None, `1` = Previous [default], `2` = `NextAndPrev`, `3` = All).
+    #[serde(skip_serializing_if = "is_one_u8")]
+    pub inactive_lines_mode: u8,
+    /// Include commented lines when rendering inactive line boundaries.
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_commented_inactive: bool,
+    /// Draw video keyframe lines in dialogue mode.
+    #[serde(skip_serializing_if = "is_true")]
+    pub draw_keyframes_dialogue: bool,
+    /// Draw video keyframe lines in karaoke mode.
+    #[serde(skip_serializing_if = "is_true")]
+    pub draw_keyframes_karaoke: bool,
+    /// Draw hovered cursor time label on the audio canvas.
+    #[serde(skip_serializing_if = "is_true")]
+    pub draw_cursor_time: bool,
+    /// Draw current video frame position line on the audio canvas.
+    #[serde(skip_serializing_if = "is_true")]
+    pub draw_video_position: bool,
     /// Preferred spatial audio rendering engine mode (`Auto`, `System`, `HLouis`, or `Off`).
     #[serde(default, skip_serializing_if = "SpatialSoundMode::is_auto")]
     pub spatial_mode: SpatialSoundMode,
@@ -313,6 +404,17 @@ impl Default for AudioPrefs {
             snap_distance_px: 10,
             smart_timing: true,
             spatial_audio: true,
+            spectrum_scheme: 0,
+            wheel_default_zoom: false,
+            lock_scroll_on_cursor: false,
+            play_on_video_step: false,
+            left_drag_moves_end: true,
+            inactive_lines_mode: 1,
+            include_commented_inactive: false,
+            draw_keyframes_dialogue: true,
+            draw_keyframes_karaoke: true,
+            draw_cursor_time: true,
+            draw_video_position: true,
             spatial_mode: SpatialSoundMode::Auto,
         }
     }
@@ -356,6 +458,7 @@ impl DeinterlaceMode {
 /// Video preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VideoPrefs {
     pub provider: String,
     pub subtitle_provider: String,
@@ -375,6 +478,27 @@ pub struct VideoPrefs {
     pub scene_detection: bool,
     /// In-memory decoded video frame cache budget in MiB (default 256).
     pub frame_cache_max_mb: u64,
+    /// Automatically open audio from video when opening a video file.
+    #[serde(skip_serializing_if = "is_true")]
+    pub auto_open_audio: bool,
+    /// Show keyframe ticks along the video seek slider.
+    #[serde(skip_serializing_if = "is_true")]
+    pub show_keyframes_slider: bool,
+    /// Show visual typesetting tool overlays only while hovering the video viewport.
+    #[serde(skip_serializing_if = "is_true")]
+    pub visual_tools_on_hover_only: bool,
+    /// Default output directory template for video snapshots (`"?video"` by default).
+    #[serde(skip_serializing_if = "is_default_screenshot_path")]
+    pub screenshot_path: String,
+    /// Match newly created script resolution to the first opened video.
+    #[serde(skip_serializing_if = "is_true")]
+    pub use_first_video_res: bool,
+    /// Default script `PlayResX` for new scripts (`1920` by default).
+    #[serde(skip_serializing_if = "is_u32_1920")]
+    pub default_res_x: u32,
+    /// Default script `PlayResY` for new scripts (`1080` by default).
+    #[serde(skip_serializing_if = "is_u32_1080")]
+    pub default_res_y: u32,
     /// HDR display handling mode (`Auto` by default).
     #[serde(default, skip_serializing_if = "HdrDisplayMode::is_auto")]
     pub hdr_mode: HdrDisplayMode,
@@ -388,8 +512,8 @@ impl Default for VideoPrefs {
         Self {
             provider: "FFmpegSource".to_owned(),
             subtitle_provider: "libass".to_owned(),
-            default_zoom_idx: 7,
-            fast_jump_step: 10,
+            default_zoom_idx: 8,
+            fast_jump_step: 6,
             check_script_res: 2,
             detached_video: false,
             detached_video_x: 80,
@@ -400,6 +524,13 @@ impl Default for VideoPrefs {
             index_cache_max_mb: 2048,
             scene_detection: false,
             frame_cache_max_mb: 256,
+            auto_open_audio: true,
+            show_keyframes_slider: true,
+            visual_tools_on_hover_only: true,
+            screenshot_path: "?video".to_owned(),
+            use_first_video_res: true,
+            default_res_x: 1920,
+            default_res_y: 1080,
             hdr_mode: HdrDisplayMode::Auto,
             deinterlace_mode: DeinterlaceMode::Off,
         }
@@ -427,7 +558,7 @@ pub struct TimingPrefs {
 impl Default for TimingPrefs {
     fn default() -> Self {
         Self {
-            default_duration_ms: 2000,
+            default_duration_ms: 3000,
             enable_lead_in: true,
             enable_lead_out: true,
             enable_adjacent: true,
@@ -686,6 +817,27 @@ pub struct UiStatePrefs {
     /// Remembered secondary subtitle state keyed by normalized primary subtitle path (`#157`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub second_sub_per_file: std::collections::BTreeMap<String, SecondSubFilePrefs>,
+    /// Least-to-most recently used order for [`Self::recent_video_for_sub`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_recent_video_for_sub_mru"
+    )]
+    pub recent_video_for_sub_mru: Vec<String>,
+    /// Least-to-most recently used order for [`Self::recent_line_filter_for_sub`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_recent_line_filter_for_sub_mru"
+    )]
+    pub recent_line_filter_for_sub_mru: Vec<String>,
+    /// Least-to-most recently used order for [`Self::second_sub_per_file`] (oldest first, newest last).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "_second_sub_per_file_mru"
+    )]
+    pub second_sub_per_file_mru: Vec<String>,
 }
 
 /// Remembered secondary-subtitle configuration associated with a primary subtitle file (`#157`).
@@ -713,6 +865,59 @@ const fn default_true() -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_true(v: &bool) -> bool {
     *v
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_one_u8(v: &u8) -> bool {
+    *v == 1
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_40(v: &u32) -> bool {
+    *v == 40
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_16(v: &u32) -> bool {
+    *v == 16
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_25(v: &u32) -> bool {
+    *v == 25
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_1920(v: &u32) -> bool {
+    *v == 1920
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_1080(v: &u32) -> bool {
+    *v == 1080
+}
+
+#[inline]
+fn is_default_screenshot_path(s: &str) -> bool {
+    s == "?video"
 }
 
 impl UiStatePrefs {
@@ -750,15 +955,21 @@ impl UiStatePrefs {
             sanitize_recent_mru(recent, max_recent_files);
         }
         if cap_recent_maps {
-            while self.recent_video_for_sub.len() > 64 {
-                self.recent_video_for_sub.pop_first();
-            }
-            while self.recent_line_filter_for_sub.len() > 64 {
-                self.recent_line_filter_for_sub.pop_first();
-            }
-            while self.second_sub_per_file.len() > 64 {
-                self.second_sub_per_file.pop_first();
-            }
+            cap_sub_mru_map(
+                &mut self.recent_video_for_sub,
+                &mut self.recent_video_for_sub_mru,
+                64,
+            );
+            cap_sub_mru_map(
+                &mut self.recent_line_filter_for_sub,
+                &mut self.recent_line_filter_for_sub_mru,
+                64,
+            );
+            cap_sub_mru_map(
+                &mut self.second_sub_per_file,
+                &mut self.second_sub_per_file_mru,
+                64,
+            );
         }
         if !self.layout_presets.is_empty() {
             let mut clean = Vec::with_capacity(self.layout_presets.len().min(64));
@@ -864,6 +1075,141 @@ impl Default for UiStatePrefs {
             recent_audios: Vec::new(),
             layout_presets: Vec::new(),
             second_sub_per_file: std::collections::BTreeMap::new(),
+            recent_video_for_sub_mru: Vec::new(),
+            recent_line_filter_for_sub_mru: Vec::new(),
+            second_sub_per_file_mru: Vec::new(),
+        }
+    }
+}
+
+impl UiStatePrefs {
+    /// Records `(sub_key, video_path)` in [`Self::recent_video_for_sub`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_video_for_sub(&mut self, sub_key: String, video_path: String) {
+        record_sub_map_entry(
+            &mut self.recent_video_for_sub,
+            &mut self.recent_video_for_sub_mru,
+            sub_key,
+            video_path,
+            64,
+        );
+    }
+
+    /// Records `(sub_key, filter)` in [`Self::recent_line_filter_for_sub`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_line_filter_for_sub(&mut self, sub_key: String, filter: String) {
+        record_sub_map_entry(
+            &mut self.recent_line_filter_for_sub,
+            &mut self.recent_line_filter_for_sub_mru,
+            sub_key,
+            filter,
+            64,
+        );
+    }
+
+    /// Records `(sub_key, entry)` in [`Self::second_sub_per_file`], updating its MRU
+    /// order and evicting the least-recently-used entry if capacity exceeds 64.
+    pub fn record_second_sub_for_sub(&mut self, sub_key: String, entry: SecondSubFilePrefs) {
+        record_sub_map_entry(
+            &mut self.second_sub_per_file,
+            &mut self.second_sub_per_file_mru,
+            sub_key,
+            entry,
+            64,
+        );
+    }
+
+    /// Marks `sub_key` as most-recently-used across any per-file maps containing it so future
+    /// evictions drop the oldest untouched entry rather than lexicographically smallest keys.
+    pub fn touch_sub_mru(&mut self, sub_key: &str) {
+        touch_sub_map_key(
+            &self.recent_video_for_sub,
+            &mut self.recent_video_for_sub_mru,
+            sub_key,
+        );
+        touch_sub_map_key(
+            &self.recent_line_filter_for_sub,
+            &mut self.recent_line_filter_for_sub_mru,
+            sub_key,
+        );
+        touch_sub_map_key(
+            &self.second_sub_per_file,
+            &mut self.second_sub_per_file_mru,
+            sub_key,
+        );
+    }
+}
+
+fn sync_sub_mru<V>(map: &std::collections::BTreeMap<String, V>, mru: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::with_capacity(map.len());
+    mru.retain(|k| map.contains_key(k) && seen.insert(k.clone()));
+    if seen.len() < map.len() {
+        for k in map.keys() {
+            if !seen.contains(k) {
+                mru.push(k.clone());
+                seen.insert(k.clone());
+            }
+        }
+    }
+}
+
+fn touch_sub_map_key<V>(
+    map: &std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    sub_key: &str,
+) {
+    if !map.contains_key(sub_key) {
+        if !mru.is_empty() {
+            sync_sub_mru(map, mru);
+        }
+        return;
+    }
+    sync_sub_mru(map, mru);
+    if let Some(pos) = mru.iter().position(|existing| existing == sub_key) {
+        mru.remove(pos);
+    }
+    mru.push(sub_key.to_owned());
+}
+
+fn record_sub_map_entry<V>(
+    map: &mut std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    sub_key: String,
+    value: V,
+    max_entries: usize,
+) {
+    let existed = map.contains_key(&sub_key);
+    sync_sub_mru(map, mru);
+    map.insert(sub_key.clone(), value);
+    if existed && let Some(pos) = mru.iter().position(|existing| existing == &sub_key) {
+        mru.remove(pos);
+    }
+    mru.push(sub_key);
+    while map.len() > max_entries {
+        if mru.is_empty() {
+            map.pop_first();
+        } else {
+            let oldest = mru.remove(0);
+            map.remove(&oldest);
+        }
+    }
+}
+
+fn cap_sub_mru_map<V>(
+    map: &mut std::collections::BTreeMap<String, V>,
+    mru: &mut Vec<String>,
+    max_entries: usize,
+) {
+    if mru.is_empty() && map.len() <= max_entries {
+        return;
+    }
+    sync_sub_mru(map, mru);
+    while map.len() > max_entries {
+        if mru.is_empty() {
+            map.pop_first();
+        } else {
+            let oldest = mru.remove(0);
+            map.remove(&oldest);
         }
     }
 }
@@ -1143,7 +1489,7 @@ pub(crate) const DEFAULT_WAVE2_TAIL_JSON: &str = concat!(
 
 pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "{\n",
-    "  \"schema_version\": 3,\n",
+    "  \"schema_version\": 4,\n",
     "  \"general\": {\n",
     "    \"language\": \"en_US\",\n",
     "    \"check_for_updates\": true,\n",
@@ -1159,9 +1505,9 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"eye_comfort_from_min\": 1200,\n",
     "    \"eye_comfort_to_min\": 360,\n",
     "    \"show_performance_overlay\": false,\n",
-    "    \"grid_font_face\": \"Tahoma\",\n",
+    "    \"grid_font_face\": \"HLouis Sans\",\n",
     "    \"grid_font_size\": 9,\n",
-    "    \"edit_box_font_face\": \"Consolas\",\n",
+    "    \"edit_box_font_face\": \"HLouis Sans\",\n",
     "    \"edit_box_font_size\": 11\n",
     "  },\n",
     "  \"interface\": {\n",
@@ -1210,8 +1556,8 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "  \"video\": {\n",
     "    \"provider\": \"FFmpegSource\",\n",
     "    \"subtitle_provider\": \"libass\",\n",
-    "    \"default_zoom_idx\": 7,\n",
-    "    \"fast_jump_step\": 10,\n",
+    "    \"default_zoom_idx\": 8,\n",
+    "    \"fast_jump_step\": 6,\n",
     "    \"check_script_res\": 2,\n",
     "    \"detached_video\": false,\n",
     "    \"detached_video_x\": 80,\n",
@@ -1224,7 +1570,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"frame_cache_max_mb\": 256\n",
     "  },\n",
     "  \"timing\": {\n",
-    "    \"default_duration_ms\": 2000,\n",
+    "    \"default_duration_ms\": 3000,\n",
     "    \"enable_lead_in\": true,\n",
     "    \"enable_lead_out\": true,\n",
     "    \"enable_adjacent\": true,\n",
@@ -1312,6 +1658,48 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "}"
 );
 
+/// Describes a preference setting from Aegisub `config.json` that conflicts with an
+/// `HLouisSub`-upgraded default or currently active preference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AegisubImportConflict {
+    pub category: String,
+    pub label: String,
+    pub aegisub_value: String,
+    pub hlouis_value: String,
+}
+
+fn format_zoom_idx_label(idx: u8) -> String {
+    match idx {
+        0 => "12.5%".to_owned(),
+        1 => "25%".to_owned(),
+        2 => "37.5%".to_owned(),
+        3 => "50%".to_owned(),
+        4 => "62.5%".to_owned(),
+        5 => "75%".to_owned(),
+        6 => "87.5%".to_owned(),
+        7 => "100%".to_owned(),
+        8 => "Fit to pane".to_owned(),
+        other => format!("{}%", f64::from(other + 1) * 12.5),
+    }
+}
+
+fn format_aegisub_zoom_label(idx: i64) -> String {
+    if idx < 0 {
+        return format!("{idx}");
+    }
+    if let Ok(u) = u8::try_from(idx)
+        && u <= 7
+    {
+        return format_zoom_idx_label(u);
+    }
+    let pct = (idx.saturating_add(1) as f64) * 12.5;
+    if pct.fract() == 0.0 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
 impl AppSettings {
     /// Loads settings from JSON, applies schema migrations, and clamps out-of-range values.
     ///
@@ -1376,6 +1764,25 @@ impl AppSettings {
             self.interface.show_col_effect = true;
             self.interface.show_col_margins = true;
             self.interface.show_col_cps = true;
+            self.schema_version = 3;
+        }
+        if self.schema_version < 4 {
+            // v3 -> v4: enable Layer/Actor/Effect/Margins columns by default, enforce zoom >= 25%,
+            // and migrate legacy Tahoma/Consolas defaults to bundled HLouis Sans.
+            self.interface.show_col_layer = true;
+            self.interface.show_col_actor = true;
+            self.interface.show_col_effect = true;
+            self.interface.show_col_margins = true;
+            self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 1000);
+            if self.video.default_zoom_idx == 0 {
+                self.video.default_zoom_idx = 1;
+            }
+            if self.appearance.grid_font_face == "Tahoma" {
+                "HLouis Sans".clone_into(&mut self.appearance.grid_font_face);
+            }
+            if self.appearance.edit_box_font_face == "Consolas" {
+                "HLouis Sans".clone_into(&mut self.appearance.edit_box_font_face);
+            }
             self.schema_version = CURRENT_SCHEMA_VERSION;
         }
         // Migrate legacy `unknown["second_sub_per_file"]` into typed `ui_state.second_sub_per_file`.
@@ -1409,17 +1816,27 @@ impl AppSettings {
         self.appearance.grid_font_size = self.appearance.grid_font_size.clamp(6, 72);
         self.appearance.edit_box_font_size = self.appearance.edit_box_font_size.clamp(6, 72);
         self.interface.hide_overrides_mode = self.interface.hide_overrides_mode.min(2);
+        self.interface.max_chars_per_line = self.interface.max_chars_per_line.clamp(1, 500);
+        self.interface.cps_warn_threshold = self.interface.cps_warn_threshold.clamp(1, 100);
+        self.interface.cps_error_threshold = self
+            .interface
+            .cps_error_threshold
+            .clamp(self.interface.cps_warn_threshold, 200);
         self.audio.spectrum_quality = self.audio.spectrum_quality.min(3);
         self.audio.spectrum_freq_scale = self.audio.spectrum_freq_scale.min(2);
+        self.audio.spectrum_scheme = self.audio.spectrum_scheme.min(3);
+        self.audio.inactive_lines_mode = self.audio.inactive_lines_mode.min(3);
         self.audio.lead_in_ms = self.audio.lead_in_ms.clamp(0, 10_000);
         self.audio.lead_out_ms = self.audio.lead_out_ms.clamp(0, 10_000);
         self.audio.cache_ram_mb = self.audio.cache_ram_mb.clamp(32, 4096);
         self.audio.snap_distance_px = self.audio.snap_distance_px.clamp(1, 64);
-        self.video.default_zoom_idx = self.video.default_zoom_idx.min(20);
+        self.video.default_zoom_idx = self.video.default_zoom_idx.clamp(1, 8);
         self.video.fast_jump_step = self.video.fast_jump_step.clamp(1, 1000);
         self.video.check_script_res = self.video.check_script_res.min(3);
         self.video.index_cache_max_mb = self.video.index_cache_max_mb.clamp(128, 65_536);
         self.video.frame_cache_max_mb = self.video.frame_cache_max_mb.clamp(32, 4096);
+        self.video.default_res_x = self.video.default_res_x.clamp(64, 16_384);
+        self.video.default_res_y = self.video.default_res_y.clamp(64, 16_384);
         self.timing.default_duration_ms = self.timing.default_duration_ms.clamp(100, 60_000);
         self.timing.adjacent_threshold_ms = self.timing.adjacent_threshold_ms.max(0);
         self.timing.key_start_before = self.timing.key_start_before.max(0);
@@ -1436,6 +1853,10 @@ impl AppSettings {
         self.autosave.max_age_days = self.autosave.max_age_days.min(3650);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
         self.automation.trace_level = self.automation.trace_level.min(5);
+        self.clamp_ui_state_and_audio_eq(cap_recent_maps);
+    }
+
+    fn clamp_ui_state_and_audio_eq(&mut self, cap_recent_maps: bool) {
         let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
             if v.is_finite() {
                 v.clamp(lo, hi)
@@ -1476,7 +1897,7 @@ impl AppSettings {
                 *opt = None;
             }
         }
-        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(125, 1000);
+        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 1000);
         self.ui_state
             .clamp_view_prefs_with_limit(cap_recent_maps, self.general.max_recent_files as usize);
 
@@ -1495,24 +1916,128 @@ impl AppSettings {
         }
     }
 
-    /// Imports preferences from an [`aegisub_config::ImportedSettings`] snapshot.
+    /// Scans an imported Aegisub configuration for items that would overwrite `HLouisSub`-upgraded
+    /// defaults (such as bundled `HLouis Sans` font faces, removed `12.5%` / `>100%` video zoom,
+    /// or `BestSource` media providers).
+    #[must_use]
+    pub fn scan_aegisub_settings_conflicts(
+        &self,
+        imported: &ImportedSettings,
+    ) -> Vec<AegisubImportConflict> {
+        let mut conflicts = Vec::new();
+        if self
+            .appearance
+            .grid_font_face
+            .eq_ignore_ascii_case("HLouis Sans")
+            && !imported.grid.font_face.is_empty()
+            && !imported.grid.font_face.eq_ignore_ascii_case("HLouis Sans")
+        {
+            conflicts.push(AegisubImportConflict {
+                category: "Interface".to_owned(),
+                label: "Grid Font".to_owned(),
+                aegisub_value: imported.grid.font_face.clone(),
+                hlouis_value: self.appearance.grid_font_face.clone(),
+            });
+        }
+        if self
+            .appearance
+            .edit_box_font_face
+            .eq_ignore_ascii_case("HLouis Sans")
+            && !imported.layout.edit_box_font_face.is_empty()
+            && !imported
+                .layout
+                .edit_box_font_face
+                .eq_ignore_ascii_case("HLouis Sans")
+        {
+            conflicts.push(AegisubImportConflict {
+                category: "Interface".to_owned(),
+                label: "Edit Box Font".to_owned(),
+                aegisub_value: imported.layout.edit_box_font_face.clone(),
+                hlouis_value: self.appearance.edit_box_font_face.clone(),
+            });
+        }
+        if imported.video.default_zoom <= 0 || imported.video.default_zoom > 8 {
+            conflicts.push(AegisubImportConflict {
+                category: "Video".to_owned(),
+                label: "Default Video Zoom".to_owned(),
+                aegisub_value: format_aegisub_zoom_label(imported.video.default_zoom),
+                hlouis_value: format_zoom_idx_label(self.video.default_zoom_idx),
+            });
+        }
+        if self.video.provider.eq_ignore_ascii_case("BestSource")
+            && !imported.video.provider.is_empty()
+            && !imported.video.provider.eq_ignore_ascii_case("BestSource")
+        {
+            conflicts.push(AegisubImportConflict {
+                category: "Video".to_owned(),
+                label: "Video Provider".to_owned(),
+                aegisub_value: imported.video.provider.clone(),
+                hlouis_value: self.video.provider.clone(),
+            });
+        }
+        if self.audio.provider.eq_ignore_ascii_case("BestSource")
+            && !imported.audio.provider.is_empty()
+            && !imported.audio.provider.eq_ignore_ascii_case("BestSource")
+        {
+            conflicts.push(AegisubImportConflict {
+                category: "Audio".to_owned(),
+                label: "Audio Provider".to_owned(),
+                aegisub_value: imported.audio.provider.clone(),
+                hlouis_value: self.audio.provider.clone(),
+            });
+        }
+        conflicts
+    }
+
+    /// Imports preferences from an [`aegisub_config::ImportedSettings`] snapshot, overwriting
+    /// current values (keeping `video.default_zoom_idx >= 1`).
     pub fn import_from_aegisub(&mut self, imported: &ImportedSettings) {
+        self.import_from_aegisub_inner(imported, false);
+    }
+
+    /// Imports preferences from an [`aegisub_config::ImportedSettings`] snapshot while keeping
+    /// `HLouisSub`-upgraded items (`HLouis Sans` font faces, non-`12.5%` / supported video zoom,
+    /// and `BestSource` providers) intact.
+    pub fn import_from_aegisub_keep_hlouis(&mut self, imported: &ImportedSettings) {
+        self.import_from_aegisub_inner(imported, true);
+    }
+
+    fn import_from_aegisub_inner(&mut self, imported: &ImportedSettings, keep_hlouis: bool) {
         imported
             .layout
             .language
             .clone_into(&mut self.general.language);
+        self.general.autoload_linked_files = match imported.autosave.load_linked_files {
+            0 => LinkedFilesMode::Never,
+            2 => LinkedFilesMode::Always,
+            _ => LinkedFilesMode::Ask,
+        };
         self.interface.show_toolbar = imported.layout.show_toolbar;
         self.interface.show_video = imported.layout.show_video;
         self.interface.show_audio = imported.layout.show_audio;
-        imported
-            .layout
-            .edit_box_font_face
-            .clone_into(&mut self.appearance.edit_box_font_face);
+        if !(keep_hlouis
+            && self
+                .appearance
+                .edit_box_font_face
+                .eq_ignore_ascii_case("HLouis Sans"))
+        {
+            imported
+                .layout
+                .edit_box_font_face
+                .clone_into(&mut self.appearance.edit_box_font_face);
+        }
         self.appearance.edit_box_font_size = imported.layout.edit_box_font_size;
-        imported
-            .grid
-            .font_face
-            .clone_into(&mut self.appearance.grid_font_face);
+        if !(keep_hlouis
+            && self
+                .appearance
+                .grid_font_face
+                .eq_ignore_ascii_case("HLouis Sans"))
+        {
+            imported
+                .grid
+                .font_face
+                .clone_into(&mut self.appearance.grid_font_face);
+        }
         self.appearance.grid_font_size = imported.grid.font_size;
         self.interface.hide_overrides_mode =
             u8::try_from(imported.grid.hide_overrides_mode.clamp(0, 2)).unwrap_or(1);
@@ -1525,7 +2050,9 @@ impl AppSettings {
         self.interface.show_col_cps = imported.grid.columns.cps;
         let hc = imported.colors.header;
         self.interface.grid_header_color = Some([hc.r, hc.g, hc.b, hc.a]);
-        imported.audio.provider.clone_into(&mut self.audio.provider);
+        if !(keep_hlouis && self.audio.provider.eq_ignore_ascii_case("BestSource")) {
+            imported.audio.provider.clone_into(&mut self.audio.provider);
+        }
         self.audio.spectrum = imported.audio.spectrum;
         self.audio.spectrum_quality =
             u8::try_from(imported.audio.spectrum_quality.clamp(0, 3)).unwrap_or(1);
@@ -1535,13 +2062,17 @@ impl AppSettings {
         self.audio.lead_out_ms = imported.audio.lead_out_ms;
         self.audio.auto_focus = imported.audio.auto_focus;
         self.audio.auto_commit = imported.audio.auto_commit;
-        imported.video.provider.clone_into(&mut self.video.provider);
+        if !(keep_hlouis && self.video.provider.eq_ignore_ascii_case("BestSource")) {
+            imported.video.provider.clone_into(&mut self.video.provider);
+        }
         imported
             .video
             .subtitle_provider
             .clone_into(&mut self.video.subtitle_provider);
-        self.video.default_zoom_idx =
-            u8::try_from(imported.video.default_zoom.clamp(0, 20)).unwrap_or(7);
+        if !(keep_hlouis && (imported.video.default_zoom <= 0 || imported.video.default_zoom > 8)) {
+            self.video.default_zoom_idx =
+                u8::try_from(imported.video.default_zoom.clamp(1, 8)).unwrap_or(8);
+        }
         self.video.fast_jump_step = imported.video.fast_jump_step;
         self.video.check_script_res =
             u8::try_from(imported.video.check_script_res.clamp(0, 3)).unwrap_or(2);
@@ -1851,6 +2382,9 @@ mod tests {
                     show_column: true,
                 },
             )]),
+            recent_video_for_sub_mru: Vec::new(),
+            recent_line_filter_for_sub_mru: Vec::new(),
+            second_sub_per_file_mru: Vec::new(),
         };
         let nondef_json = s.save_json().expect("save non-default");
         assert_eq!(
@@ -2275,7 +2809,7 @@ mod tests {
         assert_eq!(settings.audio.spectrum_cutoff, -10);
         assert!(settings.audio.medusa_hotkeys);
         assert_eq!(settings.video.provider, "BestSource");
-        assert_eq!(settings.video.default_zoom_idx, 11);
+        assert_eq!(settings.video.default_zoom_idx, 8);
         assert_eq!(settings.video.fast_jump_step, 25);
         assert_eq!(settings.video.check_script_res, 1);
         assert!(!settings.timing.enable_lead_in);
@@ -2494,5 +3028,358 @@ mod tests {
         assert_eq!(ep2.mkv_track, Some(3));
         let round = AppSettings::load_json(&loaded.save_json().expect("save")).expect("reload");
         assert_eq!(round, loaded);
+    }
+
+    #[test]
+    fn w16_schema_v4_defaults_and_fast_path_parity() {
+        // 1. Default values & exact byte parity with serde_json + fast_load hit.
+        let def = AppSettings::default();
+        assert_eq!(def.schema_version, 4);
+        assert_eq!(def.general.autoload_linked_files, LinkedFilesMode::Ask);
+        assert!(def.general.save_ui_state_in_script);
+        assert_eq!(def.appearance.grid_font_face, "HLouis Sans");
+        assert_eq!(def.appearance.edit_box_font_face, "HLouis Sans");
+        assert_eq!(def.timing.default_duration_ms, 3000);
+        assert_eq!(def.video.default_zoom_idx, 8);
+        assert_eq!(def.video.fast_jump_step, 6);
+        assert!(def.video.auto_open_audio);
+        assert!(def.video.show_keyframes_slider);
+        assert!(def.video.visual_tools_on_hover_only);
+        assert_eq!(def.video.screenshot_path, "?video");
+        assert!(def.video.use_first_video_res);
+        assert_eq!(def.video.default_res_x, 1920);
+        assert_eq!(def.video.default_res_y, 1080);
+        assert_eq!(def.audio.spectrum_scheme, 0);
+        assert!(!def.audio.wheel_default_zoom);
+        assert!(!def.audio.lock_scroll_on_cursor);
+        assert!(!def.audio.play_on_video_step);
+        assert!(def.audio.left_drag_moves_end);
+        assert_eq!(def.audio.inactive_lines_mode, 1);
+        assert!(!def.audio.include_commented_inactive);
+        assert!(def.audio.draw_keyframes_dialogue);
+        assert!(def.audio.draw_keyframes_karaoke);
+        assert!(def.audio.draw_cursor_time);
+        assert!(def.audio.draw_video_position);
+        assert!(def.interface.enable_call_tips);
+        assert!(def.interface.overwrite_time_boxes);
+        assert!(!def.interface.shift_enter_adds_soft_break);
+        assert!(def.interface.enable_syntax_highlighting);
+        assert!(def.interface.skip_whitespace_translation);
+        assert_eq!(def.interface.max_chars_per_line, 40);
+        assert_eq!(def.interface.cps_warn_threshold, 16);
+        assert_eq!(def.interface.cps_error_threshold, 25);
+        assert!(def.interface.ignore_whitespace);
+        assert!(def.interface.ignore_punctuation);
+        assert!(def.interface.highlight_visible_subtitles);
+
+        let def_saved = def.save_json().expect("save default v4");
+        assert_eq!(def_saved, DEFAULT_SETTINGS_JSON);
+        assert_eq!(
+            def_saved,
+            serde_json::to_string_pretty(&def).expect("serde default v4")
+        );
+        assert_eq!(
+            fast_load::try_parse(&def_saved).expect("fast_load default v4"),
+            def
+        );
+
+        // 2. Every new v4 field mutated hits both canonical and compact fast_load + matches serde.
+        let mut custom = AppSettings::default();
+        custom.general.autoload_linked_files = LinkedFilesMode::Always;
+        custom.general.save_ui_state_in_script = false;
+        custom.audio.spectrum_scheme = 2;
+        custom.audio.wheel_default_zoom = true;
+        custom.audio.lock_scroll_on_cursor = true;
+        custom.audio.play_on_video_step = true;
+        custom.audio.left_drag_moves_end = false;
+        custom.audio.inactive_lines_mode = 3;
+        custom.audio.include_commented_inactive = true;
+        custom.audio.draw_keyframes_dialogue = false;
+        custom.audio.draw_keyframes_karaoke = false;
+        custom.audio.draw_cursor_time = false;
+        custom.audio.draw_video_position = false;
+        custom.video.auto_open_audio = false;
+        custom.video.show_keyframes_slider = false;
+        custom.video.visual_tools_on_hover_only = false;
+        custom.video.screenshot_path = "C:/shots".to_owned();
+        custom.video.use_first_video_res = false;
+        custom.video.default_res_x = 1280;
+        custom.video.default_res_y = 720;
+        custom.interface.enable_call_tips = false;
+        custom.interface.overwrite_time_boxes = false;
+        custom.interface.shift_enter_adds_soft_break = true;
+        custom.interface.enable_syntax_highlighting = false;
+        custom.interface.skip_whitespace_translation = false;
+        custom.interface.max_chars_per_line = 55;
+        custom.interface.cps_warn_threshold = 18;
+        custom.interface.cps_error_threshold = 28;
+        custom.interface.ignore_whitespace = false;
+        custom.interface.ignore_punctuation = false;
+        custom.interface.highlight_visible_subtitles = false;
+
+        let custom_saved = custom.save_json().expect("save custom v4");
+        assert_eq!(
+            custom_saved,
+            serde_json::to_string_pretty(&custom).expect("serde custom v4")
+        );
+        assert_eq!(
+            fast_load::try_parse(&custom_saved).expect("canonical fast_load custom v4"),
+            custom
+        );
+        let compact = serde_json::to_string(&custom).expect("compact serde v4");
+        assert_eq!(
+            fast_load::try_parse(&compact).expect("general fast_load custom v4"),
+            custom
+        );
+    }
+
+    #[test]
+    fn w16_schema_v4_migration_and_clamping() {
+        // 1. v3 -> v4 migration.
+        let v3_raw = r#"{
+            "schema_version": 3,
+            "appearance": { "grid_font_face": "Tahoma", "edit_box_font_face": "Consolas" },
+            "interface": { "show_col_layer": false, "show_col_actor": false, "show_col_effect": false, "show_col_margins": false },
+            "video": { "default_zoom_idx": 0 },
+            "ui_state": { "video_zoom_tenths": 125 }
+        }"#;
+        let migrated = AppSettings::load_json(v3_raw).expect("migrate v3 -> v4");
+        assert_eq!(migrated.schema_version, 4);
+        assert!(migrated.interface.show_col_layer);
+        assert!(migrated.interface.show_col_actor);
+        assert!(migrated.interface.show_col_effect);
+        assert!(migrated.interface.show_col_margins);
+        assert_eq!(migrated.ui_state.video_zoom_tenths, 250);
+        assert_eq!(migrated.video.default_zoom_idx, 1);
+        assert_eq!(migrated.appearance.grid_font_face, "HLouis Sans");
+        assert_eq!(migrated.appearance.edit_box_font_face, "HLouis Sans");
+
+        // Custom non-Tahoma/non-Consolas fonts survive v3 -> v4 migration.
+        let v3_custom_fonts = r#"{
+            "schema_version": 3,
+            "appearance": { "grid_font_face": "Segoe UI", "edit_box_font_face": "JetBrains Mono" }
+        }"#;
+        let migrated_custom = AppSettings::load_json(v3_custom_fonts).expect("migrate custom");
+        assert_eq!(migrated_custom.appearance.grid_font_face, "Segoe UI");
+        assert_eq!(
+            migrated_custom.appearance.edit_box_font_face,
+            "JetBrains Mono"
+        );
+
+        // 4. validate_and_clamp bounds for all new fields.
+        let mut bad = AppSettings::default();
+        bad.ui_state.video_zoom_tenths = 100;
+        bad.video.default_zoom_idx = 0;
+        bad.audio.spectrum_scheme = 9;
+        bad.audio.inactive_lines_mode = 9;
+        bad.video.default_res_x = 16;
+        bad.video.default_res_y = 99_999;
+        bad.interface.max_chars_per_line = 0;
+        bad.interface.cps_warn_threshold = 40;
+        bad.interface.cps_error_threshold = 20; // below warn -> clamped to >= warn
+        bad.validate_and_clamp();
+        assert_eq!(bad.ui_state.video_zoom_tenths, 250);
+        assert_eq!(bad.video.default_zoom_idx, 1);
+        assert_eq!(bad.audio.spectrum_scheme, 3);
+        assert_eq!(bad.audio.inactive_lines_mode, 3);
+        assert_eq!(bad.video.default_res_x, 64);
+        assert_eq!(bad.video.default_res_y, 16_384);
+        assert_eq!(bad.interface.max_chars_per_line, 1);
+        assert_eq!(bad.interface.cps_warn_threshold, 40);
+        assert_eq!(bad.interface.cps_error_threshold, 40);
+    }
+
+    #[test]
+    fn w16_aegisub_settings_conflict_scanner_and_keep_hlouis_import() {
+        let mut current = AppSettings::default();
+        current.video.provider = "BestSource".to_owned();
+        current.audio.provider = "BestSource".to_owned();
+
+        let mut imported = ImportedSettings::default();
+        imported.grid.font_face = "Tahoma".to_owned();
+        imported.layout.edit_box_font_face = "Consolas".to_owned();
+        imported.video.default_zoom = 0; // 12.5% removed in HLouisSub
+        imported.video.provider = "FFmpegSource".to_owned();
+        imported.audio.provider = "FFmpegSource".to_owned();
+        imported.autosave.load_linked_files = 2; // Always
+        imported.audio.lead_in_ms = 123;
+
+        let conflicts = current.scan_aegisub_settings_conflicts(&imported);
+        assert_eq!(conflicts.len(), 5, "conflicts={conflicts:?}");
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.label == "Grid Font" && c.aegisub_value == "Tahoma")
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.label == "Edit Box Font" && c.aegisub_value == "Consolas")
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.label == "Default Video Zoom" && c.aegisub_value == "12.5%")
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.label == "Video Provider" && c.hlouis_value == "BestSource")
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.label == "Audio Provider" && c.hlouis_value == "BestSource")
+        );
+
+        // Keep HLouis defaults: protects fonts, zoom, BestSource while still importing lead-in & linked files.
+        let mut kept = current.clone();
+        kept.import_from_aegisub_keep_hlouis(&imported);
+        assert_eq!(kept.appearance.grid_font_face, "HLouis Sans");
+        assert_eq!(kept.appearance.edit_box_font_face, "HLouis Sans");
+        assert_eq!(kept.video.default_zoom_idx, 8);
+        assert_eq!(kept.video.provider, "BestSource");
+        assert_eq!(kept.audio.provider, "BestSource");
+        assert_eq!(kept.audio.lead_in_ms, 123);
+        assert_eq!(kept.general.autoload_linked_files, LinkedFilesMode::Always);
+
+        // Full overwrite import still clamps 12.5% (0) up to 25% (1).
+        let mut overwritten = current;
+        overwritten.import_from_aegisub(&imported);
+        assert_eq!(overwritten.appearance.grid_font_face, "Tahoma");
+        assert_eq!(overwritten.appearance.edit_box_font_face, "Consolas");
+        assert_eq!(overwritten.video.default_zoom_idx, 1);
+        assert_eq!(overwritten.video.provider, "FFmpegSource");
+        assert_eq!(overwritten.audio.provider, "FFmpegSource");
+    }
+
+    #[test]
+    fn per_file_maps_evict_least_recently_used_not_alphabetical() {
+        let mut s = AppSettings::default();
+        let kept_key = r"C:\A\ep01.ass".to_owned();
+
+        // Populate 64 entries starting with `C:\A\ep01.ass` (alphabetically smallest!), then
+        // `C:\B\ep02.ass` through `C:\B\ep64.ass`.
+        s.ui_state
+            .record_video_for_sub(kept_key.clone(), r"C:\A\ep01.mkv".to_owned());
+        s.ui_state
+            .record_line_filter_for_sub(kept_key.clone(), "dialogue".to_owned());
+        s.ui_state.record_second_sub_for_sub(
+            kept_key.clone(),
+            SecondSubFilePrefs {
+                path: Some(r"C:\A\ep01.en.srt".to_owned()),
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        let oldest_untouched = r"C:\B\ep02.ass".to_owned();
+        for idx in 2..=64u32 {
+            let key = format!(r"C:\B\ep{idx:02}.ass");
+            s.ui_state
+                .record_video_for_sub(key.clone(), format!(r"C:\B\ep{idx:02}.mkv"));
+            s.ui_state
+                .record_line_filter_for_sub(key.clone(), "all".to_owned());
+            s.ui_state.record_second_sub_for_sub(
+                key,
+                SecondSubFilePrefs {
+                    show_column: true,
+                    ..SecondSubFilePrefs::default()
+                },
+            );
+        }
+
+        // Touch `C:\A\ep01.ass` so it becomes most-recently-used while `C:\B\ep02.ass` is oldest.
+        s.ui_state.touch_sub_mru(&kept_key);
+
+        // Insert a 65th key (alphabetically after both `kept_key` and `oldest_untouched`), then
+        // validate_and_clamp + save/reload: `kept_key` MUST survive and `oldest_untouched` MUST be
+        // evicted rather than alphabetically first `C:\A\ep01.ass`.
+        let extra_key = r"C:\Z\ep65.ass".to_owned();
+        s.ui_state
+            .record_video_for_sub(extra_key.clone(), r"C:\Z\ep65.mkv".to_owned());
+        s.ui_state
+            .record_line_filter_for_sub(extra_key.clone(), "karaoke".to_owned());
+        s.ui_state.record_second_sub_for_sub(
+            extra_key.clone(),
+            SecondSubFilePrefs {
+                editable: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+
+        s.validate_and_clamp();
+        let saved = s.save_json().expect("save mru settings");
+        let reloaded = AppSettings::load_json(&saved).expect("reload mru settings");
+
+        for map_len in [
+            reloaded.ui_state.recent_video_for_sub.len(),
+            reloaded.ui_state.recent_line_filter_for_sub.len(),
+            reloaded.ui_state.second_sub_per_file.len(),
+        ] {
+            assert_eq!(map_len, 64);
+        }
+        assert!(
+            reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&oldest_untouched)
+        );
+        assert!(
+            reloaded
+                .ui_state
+                .recent_video_for_sub
+                .contains_key(&extra_key)
+        );
+
+        assert!(
+            reloaded
+                .ui_state
+                .recent_line_filter_for_sub
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .recent_line_filter_for_sub
+                .contains_key(&oldest_untouched)
+        );
+        assert!(
+            reloaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key(&kept_key)
+        );
+        assert!(
+            !reloaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key(&oldest_untouched)
+        );
+    }
+
+    #[test]
+    fn validate_and_clamp_retains_touched_mru_entry_on_direct_map_insert() {
+        let kept_key = r"C:\A\ep01.ass".to_owned();
+        let mut direct = AppSettings::default();
+        direct
+            .ui_state
+            .recent_video_for_sub
+            .insert(kept_key.clone(), r"C:\A\ep01.mkv".to_owned());
+        for idx in 2..=65u32 {
+            let key = format!(r"C:\B\ep{idx:02}.ass");
+            direct
+                .ui_state
+                .recent_video_for_sub
+                .insert(key, format!(r"C:\B\ep{idx:02}.mkv"));
+        }
+        direct.ui_state.touch_sub_mru(&kept_key);
+        direct.validate_and_clamp();
+        assert_eq!(direct.ui_state.recent_video_for_sub.len(), 64);
+        assert!(direct.ui_state.recent_video_for_sub.contains_key(&kept_key));
     }
 }

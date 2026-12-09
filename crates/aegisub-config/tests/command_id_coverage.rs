@@ -58,10 +58,14 @@ fn historical_command_aliases_remain_compatible() {
     );
     assert_eq!(
         CommandId::from_aegisub("edit/line/split/before"),
-        Some(CommandId::EditLineSplitByVideo)
+        Some(CommandId::EditLineSplitBefore)
     );
     assert_eq!(
         CommandId::from_aegisub("edit/line/split/after"),
+        Some(CommandId::EditLineSplitAfter)
+    );
+    assert_eq!(
+        CommandId::from_aegisub("edit/line/split/video"),
         Some(CommandId::EditLineSplitByVideo)
     );
     assert_eq!(
