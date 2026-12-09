@@ -22,7 +22,7 @@ pub use icon_atlas::{
 pub use spring::{
     SPRING_DAMPING, SPRING_DISABLED_OPACITY, SPRING_HOVER_SCALE, SPRING_PRESS_SCALE,
     SPRING_PRESS_SINK_PX, SPRING_STIFFNESS, SpringVisuals, paint_spring_pill,
-    show_spring_atlas_button, spring_icon_rect, step_spring_button,
+    paint_spring_pill_shapes, show_spring_atlas_button, spring_icon_rect, step_spring_button,
 };
 
 pub use color_picker::{

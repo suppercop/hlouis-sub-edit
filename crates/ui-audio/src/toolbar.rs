@@ -4,13 +4,23 @@
 
 use super::{blend_color, is_light_palette, shade_color};
 use egui::{
-    Color32, CornerRadius, Key, Pos2, Rect, Role, Sense, Shape, Stroke, TextureHandle, TextureId,
-    TextureOptions, Ui, Vec2, WidgetInfo,
+    Color32, CornerRadius, Id, Key, Mesh, Pos2, Rect, Role, Sense, Shape, Stroke, TextureHandle,
+    TextureId, TextureOptions, Ui, Vec2, WidgetInfo,
 };
+use i18n_catalog::Catalog;
 use std::f32::consts::TAU;
 use theme::{Palette, Rgba8};
 use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
-use ui_theme::{paint_spring_pill, rgba, spring_icon_rect, step_spring_button};
+use ui_theme::{paint_spring_pill_shapes, rgba, spring_icon_rect, step_spring_button};
+
+type AudioAtlasKey = (u32, Rgba8, Rgba8, Rgba8, Rgba8);
+
+#[derive(Clone)]
+struct CachedAudioAtlas {
+    key: AudioAtlasKey,
+    tex: TextureHandle,
+    cell_px: usize,
+}
 
 /// Number of vector SDF icons in the Audio bottom toolbar atlas (`21` buttons across 7 clusters).
 pub(super) const AUDIO_ICON_COUNT: usize = 21;
@@ -102,18 +112,22 @@ impl SliderColors {
 /// slider (`0.0` rounding). When `linked_muted_at_rest` is `true`, the resting thumb paints in a
 /// calm neutral grey to show V-Zoom leads Volume while staying 100% interactive on hover/drag.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn vertical_blue_slider(
+pub(super) fn vertical_blue_slider_in_rect(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
+    rect: Rect,
+    id: Id,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
-    col_w: f32,
-    height: f32,
     cols: &SliderColors,
     linked_muted_at_rest: bool,
-    tooltip: &str,
+    enabled: bool,
+    catalog: &Catalog,
+    tip_key: &str,
+    fallback_tip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(col_w, height), Sense::click_and_drag());
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let height = rect.height();
     let mut changed = false;
     let min_v = *range.start();
     let max_v = *range.end();
@@ -123,13 +137,16 @@ pub(super) fn vertical_blue_slider(
     if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let usable = (rect.height() - 10.0).max(1.0);
+        let usable = (height - 10.0).max(1.0);
         let frac = 1.0 - ((pos.y - (rect.top() + 5.0)) / usable).clamp(0.0, 1.0);
         *value = (min_v + frac * (max_v - min_v)).clamp(min_v, max_v);
         changed = true;
     }
     let current_val = f64::from(*value);
-    resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current_val, tooltip));
+    resp.widget_info(|| {
+        let tooltip = catalog.get(tip_key).unwrap_or(fallback_tip);
+        WidgetInfo::slider(enabled, current_val, tooltip)
+    });
 
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
     let track_h = (height - 4.0).max(12.0);
@@ -158,6 +175,7 @@ pub(super) fn vertical_blue_slider(
         egui::StrokeKind::Inside,
     ));
     if resp.hovered() {
+        let tooltip = catalog.get(tip_key).unwrap_or(fallback_tip);
         let _ = resp.on_hover_text(tooltip);
     }
     changed
@@ -369,77 +387,74 @@ pub(super) fn ensure_audio_tool_atlas(
         return (tex.id(), *slot_cell_px);
     }
 
+    // Reuse context-level cached atlas across fresh `AudioPanelState` instances (`0` SDF rebuilds).
+    let cache_id = Id::NULL.with("hlouis_audio_toolbar_atlas_v16");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedAudioAtlas>(cache_id))
+        && cached.key == key
+    {
+        let id = cached.tex.id();
+        *slot_tex = Some(cached.tex);
+        *slot_key = Some(key);
+        *slot_cell_px = cached.cell_px;
+        return (id, cached.cell_px);
+    }
+
     let mut atlas = IconAtlasBuilder::new_padded(AUDIO_ICON_COUNT, inner_px, pad_px);
     let cell_px = atlas.cell_px();
     paint_audio_tool_icons(&mut atlas, pal);
     let img = atlas.into_color_image();
-    let tex_id = if let Some(ref mut tex) = *slot_tex {
-        tex.set(img, TextureOptions::LINEAR);
-        tex.id()
-    } else {
-        let tex = ctx.load_texture("hlouis_audio_toolbar_icons", img, TextureOptions::LINEAR);
-        let id = tex.id();
-        *slot_tex = Some(tex);
-        id
-    };
+    let tex = ctx.load_texture("hlouis_audio_toolbar_icons", img, TextureOptions::LINEAR);
+    let tex_id = tex.id();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedAudioAtlas {
+                key,
+                tex: tex.clone(),
+                cell_px,
+            },
+        );
+    });
+    *slot_tex = Some(tex);
     *slot_key = Some(key);
     *slot_cell_px = cell_px;
     (tex_id, cell_px)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn audio_tool_button_sized(
+pub(super) fn audio_tool_button_in_rect(
     ui: &mut Ui,
-    atlas_id: TextureId,
+    shapes: &mut Vec<Shape>,
+    icon_mesh: &mut Mesh,
+    rect: Rect,
+    id: Id,
     cell_px: usize,
     icon: AudioToolIcon,
     active: bool,
+    enabled: bool,
+    primary_pressed: bool,
     pal: &Palette,
-    tooltip: &str,
-    btn_side: f32,
+    catalog: &Catalog,
+    tip_key: &str,
+    fallback_tip: &str,
 ) -> bool {
-    audio_tool_button_with_rect_sized(ui, atlas_id, cell_px, icon, active, pal, tooltip, btn_side).0
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn audio_tool_button_with_rect_sized(
-    ui: &mut Ui,
-    atlas_id: TextureId,
-    cell_px: usize,
-    icon: AudioToolIcon,
-    active: bool,
-    pal: &Palette,
-    tooltip: &str,
-    btn_side: f32,
-) -> (bool, Rect) {
-    let side = if btn_side.is_finite() {
-        btn_side.clamp(16.0, 28.0)
-    } else {
-        22.0
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
-    let enabled = ui.is_enabled();
+    let side = rect.height().clamp(16.0, 28.0);
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        let tooltip = catalog.get(tip_key).unwrap_or(fallback_tip);
+        WidgetInfo::selected(Role::Button, enabled, active, tooltip)
+    });
     let hovered = enabled && resp.hovered();
     let pressed = enabled
         && (resp.is_pointer_button_down_on()
             || (resp.has_focus() && ui.input(|i| i.key_down(Key::Space))));
-    let spring = step_spring_button(ui, resp.id.with("spring"), enabled, hovered, pressed);
-    paint_spring_pill(
-        ui.painter(),
-        rect,
-        4.0,
-        pal,
-        spring.hover_t,
-        active,
-        enabled,
-    );
+    let spring = step_spring_button(ui, id, enabled, hovered, pressed);
+    paint_spring_pill_shapes(shapes, rect, 4.0, pal, spring.hover_t, active, enabled);
     let icon_side = (side - 4.0).clamp(14.0, 20.0);
     let icon_rect = spring_icon_rect(rect, Vec2::splat(icon_side), spring);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let alpha = (spring.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-    ui.painter().image(
-        atlas_id,
+    icon_mesh.add_rect_with_uv(
         icon_rect,
         slot_uv_inset(icon.slot_index(), AUDIO_ICON_COUNT, cell_px),
         Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
@@ -457,7 +472,6 @@ pub(super) fn audio_tool_button_with_rect_sized(
             | AudioToolIcon::PlayToEnd
     );
     let clicked = if immediate_press {
-        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
         (primary_pressed
             && (resp.is_pointer_button_down_on() || resp.clicked_by(egui::PointerButton::Primary)))
             || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary))
@@ -465,7 +479,8 @@ pub(super) fn audio_tool_button_with_rect_sized(
         resp.clicked()
     };
     if hovered {
+        let tooltip = catalog.get(tip_key).unwrap_or(fallback_tip);
         let _ = resp.on_hover_text(tooltip);
     }
-    (clicked, rect)
+    clicked
 }

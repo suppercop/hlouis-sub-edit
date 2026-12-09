@@ -4,10 +4,16 @@
 
 use crate::{mix_rgb_color, rgba};
 use egui::{
-    Color32, CornerRadius, Id, Image, Painter, Pos2, Rect, Response, Role, Sense, Stroke,
+    Color32, CornerRadius, Id, Image, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
     TextureId, Ui, Vec2, WidgetInfo,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use theme::Palette;
+
+/// Number of currently stored non-resting spring states across active UI contexts.
+/// When `0` and a button is resting (`!enabled || (!hovered && !pressed)`), `step_spring_button`
+/// skips `Context::data` (`RwLock` + `IdTypeMap` hash lookup) entirely (`0` locks, `0` allocs).
+static ACTIVE_SPRING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Spring stiffness (`N/m`-like gain) for iOS-style fluid hover/press bounce.
 pub const SPRING_STIFFNESS: f32 = 380.0;
@@ -70,6 +76,18 @@ impl Default for SpringVisuals {
     }
 }
 
+#[inline]
+fn remove_spring_entry(ui: &Ui, id: Id) {
+    let removed = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<SpringButtonState>(id));
+    if removed.is_some() {
+        let _ = ACTIVE_SPRING_COUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
+    }
+}
+
 /// Steps the spring state stored in `ui.ctx().data_mut` keyed by `id`.
 ///
 /// Calls `ui.ctx().request_repaint()` **only** while `(scale - target).abs() > 0.002 || vel.abs() > 0.005`,
@@ -102,6 +120,17 @@ pub fn step_spring_button(
         SPRING_DISABLED_OPACITY
     };
 
+    // Ultra-fast zero-lock path when no spring is currently active anywhere and this button is at rest.
+    if (!enabled || (!hovered && !pressed)) && ACTIVE_SPRING_COUNT.load(Ordering::Relaxed) == 0 {
+        return SpringVisuals {
+            scale: 1.0,
+            press_sink_y: 0.0,
+            hover_t: 0.0,
+            opacity,
+            animating: false,
+        };
+    }
+
     let existing = ui.ctx().data(|d| d.get_temp::<SpringButtonState>(id));
     let Some(mut state) = existing else {
         // Fast path for untouched resting / disabled buttons: 0 ctx writes, 0 repaints.
@@ -115,14 +144,35 @@ pub fn step_spring_button(
             };
         }
         let mut init = SpringButtonState::default();
-        return advance_and_store_spring(ui, id, &mut init, target, target_hover, enabled, opacity);
+        return advance_and_store_spring(
+            ui,
+            id,
+            &mut init,
+            false,
+            target,
+            target_hover,
+            enabled,
+            opacity,
+        );
     };
 
-    // Fast read-only settle check when already at equilibrium.
+    // Fast settle check when already at equilibrium.
     let at_pos = (state.scale - target).abs() <= SPRING_SETTLE_POS_EPS;
     let at_vel = state.vel.abs() <= SPRING_SETTLE_VEL_EPS;
     let at_hover = (state.hover_t - target_hover).abs() <= 0.01;
     if at_pos && at_vel && at_hover {
+        let is_resting_target =
+            !enabled || ((target - 1.0).abs() <= f32::EPSILON && target_hover <= 0.0);
+        if is_resting_target {
+            remove_spring_entry(ui, id);
+            return SpringVisuals {
+                scale: 1.0,
+                press_sink_y: 0.0,
+                hover_t: 0.0,
+                opacity,
+                animating: false,
+            };
+        }
         if (state.scale - target).abs() > 1e-6
             || state.vel.abs() > 1e-6
             || (state.hover_t - target_hover).abs() > 1e-6
@@ -133,15 +183,24 @@ pub fn step_spring_button(
             ui.ctx().data_mut(|d| d.insert_temp(id, state));
         }
         return SpringVisuals {
-            scale: if enabled { state.scale } else { 1.0 },
-            press_sink_y: press_sink_px(enabled, state.scale),
-            hover_t: if enabled { state.hover_t } else { 0.0 },
+            scale: state.scale,
+            press_sink_y: press_sink_px(true, state.scale),
+            hover_t: state.hover_t,
             opacity,
             animating: false,
         };
     }
 
-    advance_and_store_spring(ui, id, &mut state, target, target_hover, enabled, opacity)
+    advance_and_store_spring(
+        ui,
+        id,
+        &mut state,
+        true,
+        target,
+        target_hover,
+        enabled,
+        opacity,
+    )
 }
 
 #[inline]
@@ -153,21 +212,22 @@ fn press_sink_px(enabled: bool, scale: f32) -> f32 {
     ((1.0 - scale) / denom).clamp(0.0, 1.0) * SPRING_PRESS_SINK_PX
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_and_store_spring(
     ui: &Ui,
     id: Id,
     state: &mut SpringButtonState,
+    was_present: bool,
     target: f32,
     target_hover: f32,
     enabled: bool,
     opacity: f32,
 ) -> SpringVisuals {
     if !enabled {
-        // Disabled controls never magnify; clear residual velocity immediately.
-        state.scale = 1.0;
-        state.vel = 0.0;
-        state.hover_t = 0.0;
-        ui.ctx().data_mut(|d| d.insert_temp(id, *state));
+        // Disabled controls never magnify; evict residual spring entry immediately.
+        if was_present {
+            remove_spring_entry(ui, id);
+        }
         return SpringVisuals {
             scale: 1.0,
             press_sink_y: 0.0,
@@ -208,7 +268,18 @@ fn advance_and_store_spring(
         state.hover_t = target_hover;
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(id, *state));
+    let settled_at_rest =
+        !still_moving && (target - 1.0).abs() <= f32::EPSILON && target_hover <= 0.0;
+    if settled_at_rest {
+        if was_present {
+            remove_spring_entry(ui, id);
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.insert_temp(id, *state));
+        if !was_present {
+            ACTIVE_SPRING_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     SpringVisuals {
         scale: state.scale,
@@ -227,10 +298,10 @@ pub fn spring_icon_rect(hit_rect: Rect, base_icon_size: Vec2, sv: SpringVisuals)
     Rect::from_center_size(center, base_icon_size * sv.scale)
 }
 
-/// Paints a subtle rounded frosted-glass pill + soft accent border glow derived strictly from
-/// `pal` tokens (zero hard-coded colors).
-pub fn paint_spring_pill(
-    painter: &Painter,
+/// Appends a subtle rounded frosted-glass pill + soft accent border glow into `shapes`
+/// (derived strictly from `pal` tokens, zero per-button painter lock acquisitions).
+pub fn paint_spring_pill_shapes(
+    shapes: &mut Vec<Shape>,
     rect: Rect,
     rounding: f32,
     pal: &Palette,
@@ -291,7 +362,7 @@ pub fn paint_spring_pill(
         let fill_a = fill_a_f.round().clamp(0.0, 220.0) as u8;
         Color32::from_rgba_unmultiplied(glass_rgb.r(), glass_rgb.g(), glass_rgb.b(), fill_a)
     };
-    painter.rect_filled(rect, cr, fill);
+    shapes.push(Shape::rect_filled(rect, cr, fill));
 
     // Soft outer accent border glow + crisp 1.0 px inner pill ring.
     let halo_a_f =
@@ -300,12 +371,12 @@ pub fn paint_spring_pill(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let halo_a = halo_a_f.round().clamp(0.0, 140.0) as u8;
         let halo_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), halo_a);
-        painter.rect_stroke(
+        shapes.push(Shape::rect_stroke(
             rect.expand(0.5),
             cr,
             Stroke::new(2.0, halo_col),
             egui::StrokeKind::Middle,
-        );
+        ));
     }
 
     let border_rgb = if active || glow > 0.05 {
@@ -324,13 +395,37 @@ pub fn paint_spring_pill(
             border_rgb.b(),
             border_a,
         );
-        painter.rect_stroke(
+        shapes.push(Shape::rect_stroke(
             rect,
             cr,
             Stroke::new(1.0, border_col),
             egui::StrokeKind::Inside,
-        );
+        ));
     }
+}
+
+/// Paints a subtle rounded frosted-glass pill + soft accent border glow derived strictly from
+/// `pal` tokens (zero hard-coded colors).
+pub fn paint_spring_pill(
+    painter: &Painter,
+    rect: Rect,
+    rounding: f32,
+    pal: &Palette,
+    hover_t: f32,
+    active: bool,
+    enabled: bool,
+) {
+    let glow = if enabled {
+        hover_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !active && glow <= 0.02 {
+        return;
+    }
+    let mut buf = Vec::with_capacity(3);
+    paint_spring_pill_shapes(&mut buf, rect, rounding, pal, hover_t, active, enabled);
+    painter.extend(buf);
 }
 
 /// Allocates and paints a spring-animated atlas icon button with frosted-glass hover pill,
@@ -365,7 +460,7 @@ pub fn show_spring_atlas_button(
     if ui.is_rect_visible(hit_rect) {
         let hovered = resp.hovered();
         let pressed = enabled && resp.is_pointer_button_down_on();
-        let sv = step_spring_button(ui, id.with("spring"), enabled, hovered, pressed);
+        let sv = step_spring_button(ui, id, enabled, hovered, pressed);
         paint_spring_pill(
             ui.painter(),
             hit_rect,

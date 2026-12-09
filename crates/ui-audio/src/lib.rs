@@ -44,12 +44,12 @@ use timing_controller::{
     DialogueTimingController, DragTarget, PlayRangeKind, SnapIndex, SnapResult, SnapSource,
     SpeechSegment, TimeRangeMs, VideoPositionMarker, threshold_ms_from_px,
 };
-use ui_theme::{one_px_stroke, paint_spring_pill, rgba, snap_px, step_spring_button};
+use ui_theme::{one_px_stroke, paint_spring_pill_shapes, rgba, snap_px, step_spring_button};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
 use toolbar::{
-    AudioToolIcon, SliderColors, audio_tool_button_sized, audio_tool_button_with_rect_sized,
-    ensure_audio_tool_atlas, vertical_blue_slider,
+    AUDIO_ICON_COUNT, AudioToolIcon, SliderColors, audio_tool_button_in_rect,
+    ensure_audio_tool_atlas, vertical_blue_slider_in_rect,
 };
 
 /// Trait supplying waveform peak columns (and optional mono PCM samples for the real FFT
@@ -4080,9 +4080,12 @@ pub fn show_audio_panel_with_snap(
 
         // Right-hand strip: Aegisub 3-slider layout (`H-Zoom` tall flush with Link button bottom;
         // shorter `V-Zoom` & `Volume` stacked above `[ U ]` Link toggle centered under cols 2 & 3).
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+        // Uses a single allocated strip rect + direct `ui.interact` rects (zero nested `Ui` scopes).
+        let (_, strip_rect) = ui.allocate_space(Vec2::new(slider_strip_w, total_canvas_h));
+        {
             state.shapes_buf.clear();
+            let strip_enabled = ui.is_enabled();
+            let strip_id = ui.scope_id().with("audio_slider_strip");
             let pad_top = 8.0_f32;
             let pad_bot = 8.0_f32;
             let link_btn_h = 22.0_f32;
@@ -4104,598 +4107,715 @@ pub fn show_audio_panel_with_snap(
             }
             state.prev_link_zoom_volume = state.link_zoom_volume;
 
-            ui.add_space(pad_top);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = slider_col_gap;
-                let hzoom_tip = catalog
-                    .get("audio-slider-hzoom")
-                    .unwrap_or("Horizontal zoom");
-                if vertical_blue_slider(
-                    ui,
-                    &mut state.shapes_buf,
-                    &mut state.h_zoom,
-                    0.25..=8.0,
-                    slider_col_w,
-                    h_full,
-                    &scols,
-                    false,
-                    hzoom_tip,
-                ) {
-                    state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
-                    clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
+            let x0 = strip_rect.left();
+            let y0 = strip_rect.top() + pad_top;
+            let x1 = x0 + slider_col_w + slider_col_gap;
+            let x2 = x1 + slider_col_w + slider_col_gap;
+
+            let h_rect = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(slider_col_w, h_full));
+            if vertical_blue_slider_in_rect(
+                ui,
+                &mut state.shapes_buf,
+                h_rect,
+                strip_id.with(0u8),
+                &mut state.h_zoom,
+                0.25..=8.0,
+                &scols,
+                false,
+                strip_enabled,
+                catalog,
+                "audio-slider-hzoom",
+                "Horizontal zoom",
+            ) {
+                state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
+            }
+
+            let v_rect = Rect::from_min_size(Pos2::new(x1, y0), Vec2::new(slider_col_w, h_short));
+            let mut v_norm = v_zoom_to_slider_norm(state.v_zoom);
+            let prev_v_norm = v_norm;
+            if vertical_blue_slider_in_rect(
+                ui,
+                &mut state.shapes_buf,
+                v_rect,
+                strip_id.with(1u8),
+                &mut v_norm,
+                0.0..=1.0,
+                &scols,
+                false,
+                strip_enabled,
+                catalog,
+                "audio-slider-vzoom",
+                "Vertical zoom",
+            ) && (v_norm - prev_v_norm).abs() > f32::EPSILON
+            {
+                state.v_zoom = slider_norm_to_v_zoom(v_norm);
+                if state.link_zoom_volume {
+                    state.volume = slider_norm_to_volume(v_norm);
                 }
+            }
 
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = slider_col_gap;
-                        let mut v_norm = v_zoom_to_slider_norm(state.v_zoom);
-                        let prev_v_norm = v_norm;
-                        let vzoom_tip =
-                            catalog.get("audio-slider-vzoom").unwrap_or("Vertical zoom");
-                        if vertical_blue_slider(
-                            ui,
-                            &mut state.shapes_buf,
-                            &mut v_norm,
-                            0.0..=1.0,
-                            slider_col_w,
-                            h_short,
-                            &scols,
-                            false,
-                            vzoom_tip,
-                        ) && (v_norm - prev_v_norm).abs() > f32::EPSILON
-                        {
-                            state.v_zoom = slider_norm_to_v_zoom(v_norm);
-                            if state.link_zoom_volume {
-                                state.volume = slider_norm_to_volume(v_norm);
-                            }
-                        }
+            let vol_rect = Rect::from_min_size(Pos2::new(x2, y0), Vec2::new(slider_col_w, h_short));
+            let mut vol_norm = volume_to_slider_norm(state.volume);
+            let prev_vol_norm = vol_norm;
+            if vertical_blue_slider_in_rect(
+                ui,
+                &mut state.shapes_buf,
+                vol_rect,
+                strip_id.with(2u8),
+                &mut vol_norm,
+                0.0..=1.0,
+                &scols,
+                state.link_zoom_volume,
+                strip_enabled,
+                catalog,
+                "audio-slider-volume",
+                "Audio Volume",
+            ) && (vol_norm - prev_vol_norm).abs() > f32::EPSILON
+            {
+                state.volume = slider_norm_to_volume(vol_norm);
+                if state.link_zoom_volume {
+                    state.v_zoom = slider_norm_to_v_zoom(vol_norm);
+                }
+            }
 
-                        let mut vol_norm = volume_to_slider_norm(state.volume);
-                        let prev_vol_norm = vol_norm;
-                        let vol_tip = catalog.get("audio-slider-volume").unwrap_or("Audio Volume");
-                        if vertical_blue_slider(
-                            ui,
-                            &mut state.shapes_buf,
-                            &mut vol_norm,
-                            0.0..=1.0,
-                            slider_col_w,
-                            h_short,
-                            &scols,
-                            state.link_zoom_volume,
-                            vol_tip,
-                        ) && (vol_norm - prev_vol_norm).abs() > f32::EPSILON
-                        {
-                            state.volume = slider_norm_to_volume(vol_norm);
-                            if state.link_zoom_volume {
-                                state.v_zoom = slider_norm_to_v_zoom(vol_norm);
-                            }
-                        }
-                    });
-
-                    ui.add_space(link_gap);
-
-                    // `[ U ]` Link toggle strictly centered underneath Columns 2 & 3 (`47 × 22 px`),
-                    // flush at the bottom with Column 1 (`H-Zoom`).
-                    let link_w = slider_col_w * 2.0 + slider_col_gap;
-                    let (lr, lresp) =
-                        ui.allocate_exact_size(Vec2::new(link_w, link_btn_h), Sense::click());
-                    let link_tip = catalog
-                        .get("audio-slider-link")
-                        .unwrap_or("Link vertical zoom and volume");
-                    lresp.widget_info(|| {
-                        WidgetInfo::selected(
-                            Role::Button,
-                            ui.is_enabled(),
-                            state.link_zoom_volume,
-                            link_tip,
-                        )
-                    });
-                    let is_light = is_light_palette(palette);
-                    let err_col = rgba(palette.error);
-                    let lbg = if state.link_zoom_volume {
-                        blend_color(
-                            rgba(palette.panel_bg),
-                            err_col,
-                            if is_light { 0.48 } else { 0.55 },
-                        )
-                    } else if is_light {
-                        blend_color(rgba(palette.toolbar_bg), err_col, 0.14)
-                    } else {
-                        rgba(palette.toolbar_bg)
-                    };
-                    let lbd = if is_light {
-                        shade_color(err_col, -24)
-                    } else {
-                        rgba(palette.border)
-                    };
-                    state.shapes_buf.push(Shape::rect_filled(lr, 1.5, lbg));
-                    state.shapes_buf.push(Shape::rect_stroke(
-                        lr,
-                        1.5,
-                        Stroke::new(1.0, lbd),
-                        egui::StrokeKind::Inside,
-                    ));
-
-                    let lc = lr.center();
-                    let outline = Stroke::new(3.0, rgba(palette.audio_bg));
-                    let core = Stroke::new(1.6, rgba(palette.focus_ring));
-                    let u_segs = [
-                        [
-                            Pos2::new(lc.x - 6.0, lc.y - 3.0),
-                            Pos2::new(lc.x - 6.0, lc.y + 3.0),
-                        ],
-                        [
-                            Pos2::new(lc.x - 6.0, lc.y + 3.0),
-                            Pos2::new(lc.x + 6.0, lc.y + 3.0),
-                        ],
-                        [
-                            Pos2::new(lc.x + 6.0, lc.y + 3.0),
-                            Pos2::new(lc.x + 6.0, lc.y - 3.0),
-                        ],
-                    ];
-                    for seg in u_segs {
-                        state.shapes_buf.push(Shape::line_segment(seg, outline));
-                    }
-                    for seg in u_segs {
-                        state.shapes_buf.push(Shape::line_segment(seg, core));
-                    }
-                    if lresp.clicked() {
-                        state.link_zoom_volume = !state.link_zoom_volume;
-                        if state.link_zoom_volume {
-                            state.volume =
-                                slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
-                        }
-                        state.prev_link_zoom_volume = state.link_zoom_volume;
-                    }
-                    if lresp.hovered() {
-                        let _ = lresp.on_hover_text(link_tip);
-                    }
-                });
+            // `[ U ]` Link toggle strictly centered underneath Columns 2 & 3 (`47 × 22 px`),
+            // flush at the bottom with Column 1 (`H-Zoom`).
+            let link_w = slider_col_w * 2.0 + slider_col_gap;
+            let lr = Rect::from_min_size(
+                Pos2::new(x1, y0 + h_short + link_gap),
+                Vec2::new(link_w, link_btn_h),
+            );
+            let lresp = ui.interact(lr, strip_id.with(3u8), Sense::click());
+            lresp.widget_info(|| {
+                let link_tip = catalog
+                    .get("audio-slider-link")
+                    .unwrap_or("Link vertical zoom and volume");
+                WidgetInfo::selected(
+                    Role::Button,
+                    strip_enabled,
+                    state.link_zoom_volume,
+                    link_tip,
+                )
             });
+            let is_light = is_light_palette(palette);
+            let err_col = rgba(palette.error);
+            let lbg = if state.link_zoom_volume {
+                blend_color(
+                    rgba(palette.panel_bg),
+                    err_col,
+                    if is_light { 0.48 } else { 0.55 },
+                )
+            } else if is_light {
+                blend_color(rgba(palette.toolbar_bg), err_col, 0.14)
+            } else {
+                rgba(palette.toolbar_bg)
+            };
+            let lbd = if is_light {
+                shade_color(err_col, -24)
+            } else {
+                rgba(palette.border)
+            };
+            state.shapes_buf.push(Shape::rect_filled(lr, 1.5, lbg));
+            state.shapes_buf.push(Shape::rect_stroke(
+                lr,
+                1.5,
+                Stroke::new(1.0, lbd),
+                egui::StrokeKind::Inside,
+            ));
+
+            let lc = lr.center();
+            let outline = Stroke::new(3.0, rgba(palette.audio_bg));
+            let core = Stroke::new(1.6, rgba(palette.focus_ring));
+            let u_segs = [
+                [
+                    Pos2::new(lc.x - 6.0, lc.y - 3.0),
+                    Pos2::new(lc.x - 6.0, lc.y + 3.0),
+                ],
+                [
+                    Pos2::new(lc.x - 6.0, lc.y + 3.0),
+                    Pos2::new(lc.x + 6.0, lc.y + 3.0),
+                ],
+                [
+                    Pos2::new(lc.x + 6.0, lc.y + 3.0),
+                    Pos2::new(lc.x + 6.0, lc.y - 3.0),
+                ],
+            ];
+            for seg in u_segs {
+                state.shapes_buf.push(Shape::line_segment(seg, outline));
+            }
+            for seg in u_segs {
+                state.shapes_buf.push(Shape::line_segment(seg, core));
+            }
+            if lresp.clicked() {
+                state.link_zoom_volume = !state.link_zoom_volume;
+                if state.link_zoom_volume {
+                    state.volume = slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
+                }
+                state.prev_link_zoom_volume = state.link_zoom_volume;
+            }
+            if lresp.hovered() {
+                let link_tip = catalog
+                    .get("audio-slider-link")
+                    .unwrap_or("Link vertical zoom and volume");
+                let _ = lresp.on_hover_text(link_tip);
+            }
             ui.painter().extend(state.shapes_buf.drain(..));
-        });
+        }
     });
 
     ui.add_space(scrollbar_gap);
 
     // Airy 7-cluster (21 SDF icons + Lin/Log/Mel pill) bottom toolbar with 6 separators.
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width().max(1.0), toolbar_h),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let sep_stroke = one_px_stroke(palette.border, ppp);
-            let push_sep = |ui: &mut Ui, shapes: &mut Vec<Shape>| {
-                let (_, sr) = ui.allocate_space(Vec2::new(9.0, tool_btn_side));
-                let sx = snap_px(sr.center().x, ppp);
-                shapes.push(Shape::line_segment(
-                    [
-                        Pos2::new(sx, sr.top() + 2.0),
-                        Pos2::new(sx, sr.bottom() - 2.0),
-                    ],
-                    sep_stroke,
-                ));
-            };
-            state.shapes_buf.clear();
+    // Single outer `allocate_space` + direct cursor slicing eliminates 28 per-button layout ops/frame.
+    let (_, tb_rect) = ui.allocate_space(Vec2::new(ui.available_width().max(1.0), toolbar_h));
+    {
+        let tb_id = ui.scope_id().with("audio_bottom_toolbar");
+        let tb_enabled = ui.is_enabled();
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let side = if tool_btn_side.is_finite() {
+            tool_btn_side.clamp(16.0, 28.0)
+        } else {
+            22.0
+        };
+        let item_gap = 2.0_f32;
+        let btn_top = tb_rect.center().y - side * 0.5;
+        let sep_stroke = one_px_stroke(palette.border, ppp);
+        let mut cursor_x = tb_rect.left();
+        let next_btn_rect = |cx: &mut f32, w: f32| -> Rect {
+            let r = Rect::from_min_size(Pos2::new(*cx, btn_top), Vec2::new(w, side));
+            *cx += w + item_gap;
+            r
+        };
+        let push_sep = |cx: &mut f32, shapes: &mut Vec<Shape>| {
+            let sr = Rect::from_min_size(Pos2::new(*cx, btn_top), Vec2::new(9.0, side));
+            *cx += 9.0 + item_gap;
+            let sx = snap_px(sr.center().x, ppp);
+            shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(sx, sr.top() + 2.0),
+                    Pos2::new(sx, sr.bottom() - 2.0),
+                ],
+                sep_stroke,
+            ));
+        };
 
-            // Cluster 1 (2): Previous Line (Z), Next Line (X)
-            let prev_tip = catalog
-                .get("tb-audio-prev-line")
-                .unwrap_or("Previous line (Z)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PrevLine,
-                false,
-                palette,
-                prev_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::PrevLine);
-            }
-            let next_tip = catalog.get("tb-audio-next-line").unwrap_or("Next line (X)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::NextLine,
-                false,
-                palette,
-                next_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::NextLine);
-            }
-            push_sep(ui, &mut state.shapes_buf);
+        state.shapes_buf.clear();
+        let mut icon_mesh = egui::Mesh::with_texture(tool_atlas_id);
+        icon_mesh.vertices.reserve(AUDIO_ICON_COUNT * 4);
+        icon_mesh.indices.reserve(AUDIO_ICON_COUNT * 6);
 
-            // Cluster 2 (3): Play Selection (S / Space), Play Current Line (R), Stop (H)
-            let play_sel_tip = catalog
-                .get("tb-audio-play-sel")
-                .unwrap_or("Play selection (S / Space)");
-            let (play_sel_clicked, play_sel_rect) = audio_tool_button_with_rect_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlaySel,
-                false,
-                palette,
-                play_sel_tip,
-                tool_btn_side,
-            );
-            state.play_selection_rect = (play_sel_rect.is_positive()
-                && ui.clip_rect().intersects(play_sel_rect))
-            .then_some(play_sel_rect);
-            if play_sel_clicked {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::Selection));
-            }
-            let play_line_tip = catalog
-                .get("tb-audio-play-line")
-                .unwrap_or("Play current line (R)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayLine,
-                false,
-                palette,
-                play_line_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::CurrentLine));
-            }
-            let stop_tip = catalog.get("tb-audio-stop").unwrap_or("Stop audio (H)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::Stop,
-                false,
-                palette,
-                stop_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Stop);
-            }
-            push_sep(ui, &mut state.shapes_buf);
+        // Cluster 1 (2): Previous Line (Z), Next Line (X)
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(0u8),
+            tool_cell_px,
+            AudioToolIcon::PrevLine,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-prev-line",
+            "Previous line (Z)",
+        ) {
+            action = Some(AudioPanelAction::PrevLine);
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(1u8),
+            tool_cell_px,
+            AudioToolIcon::NextLine,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-next-line",
+            "Next line (X)",
+        ) {
+            action = Some(AudioPanelAction::NextLine);
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
 
-            // Cluster 3 (5): Before (Q), After (W), First 500ms (E), Last 500ms (D), To End (T)
-            let play_before_tip = catalog
-                .get("tb-audio-play-before")
-                .unwrap_or("Play 500ms before selection (Q)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayBeforeStart,
-                false,
-                palette,
-                play_before_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::BeforeStart500ms));
-            }
-            let play_after_tip = catalog
-                .get("tb-audio-play-after")
-                .unwrap_or("Play 500ms after selection (W)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayAfterEnd,
-                false,
-                palette,
-                play_after_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::AfterEnd500ms));
-            }
-            let play_first_tip = catalog
-                .get("tb-audio-play-first")
-                .unwrap_or("Play first 500ms of selection (E)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayFirst500,
-                false,
-                palette,
-                play_first_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::First500ms));
-            }
-            let play_last_tip = catalog
-                .get("tb-audio-play-last")
-                .unwrap_or("Play last 500ms of selection (D)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayLast500,
-                false,
-                palette,
-                play_last_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::Play(PlayRangeKind::Last500ms));
-            }
-            let play_end_tip = catalog
-                .get("tb-audio-play-to-end")
-                .unwrap_or("Play from selection to end of audio (T)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::PlayToEnd,
-                false,
-                palette,
-                play_end_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::PlayToEnd);
-            }
-            push_sep(ui, &mut state.shapes_buf);
+        // Cluster 2 (3): Play Selection (S / Space), Play Current Line (R), Stop (H)
+        let play_sel_rect = next_btn_rect(&mut cursor_x, side);
+        let play_sel_clicked = audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            play_sel_rect,
+            tb_id.with(2u8),
+            tool_cell_px,
+            AudioToolIcon::PlaySel,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-sel",
+            "Play selection (S / Space)",
+        );
+        state.play_selection_rect = (play_sel_rect.is_positive()
+            && ui.clip_rect().intersects(play_sel_rect))
+        .then_some(play_sel_rect);
+        if play_sel_clicked {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::Selection));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(3u8),
+            tool_cell_px,
+            AudioToolIcon::PlayLine,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-line",
+            "Play current line (R)",
+        ) {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::CurrentLine));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(4u8),
+            tool_cell_px,
+            AudioToolIcon::Stop,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-stop",
+            "Stop audio (H)",
+        ) {
+            action = Some(AudioPanelAction::Stop);
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
 
-            // Cluster 4 (2): Add Lead-in (C), Add Lead-out (V)
-            let lead_in_tip = catalog.get("tb-audio-lead-in").unwrap_or("Add lead-in (C)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::LeadIn,
-                false,
-                palette,
-                lead_in_tip,
-                tool_btn_side,
-            ) {
-                if let Some(tc) = timing.as_deref_mut() {
-                    tc.add_lead_in();
-                    state.active_selection = tc.selection_ms();
-                    state.start_snapped_keyframe_ms = None;
-                }
-                action = Some(AudioPanelAction::AddLeadIn);
-            }
-            let lead_out_tip = catalog
-                .get("tb-audio-lead-out")
-                .unwrap_or("Add lead-out (V)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::LeadOut,
-                false,
-                palette,
-                lead_out_tip,
-                tool_btn_side,
-            ) {
-                if let Some(tc) = timing {
-                    tc.add_lead_out();
-                    state.active_selection = tc.selection_ms();
-                    state.end_snapped_keyframe_ms = None;
-                }
-                action = Some(AudioPanelAction::AddLeadOut);
-            }
-            push_sep(ui, &mut state.shapes_buf);
+        // Cluster 3 (5): Before (Q), After (W), First 500ms (E), Last 500ms (D), To End (T)
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(5u8),
+            tool_cell_px,
+            AudioToolIcon::PlayBeforeStart,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-before",
+            "Play 500ms before selection (Q)",
+        ) {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::BeforeStart500ms));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(6u8),
+            tool_cell_px,
+            AudioToolIcon::PlayAfterEnd,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-after",
+            "Play 500ms after selection (W)",
+        ) {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::AfterEnd500ms));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(7u8),
+            tool_cell_px,
+            AudioToolIcon::PlayFirst500,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-first",
+            "Play first 500ms of selection (E)",
+        ) {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::First500ms));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(8u8),
+            tool_cell_px,
+            AudioToolIcon::PlayLast500,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-last",
+            "Play last 500ms of selection (D)",
+        ) {
+            action = Some(AudioPanelAction::Play(PlayRangeKind::Last500ms));
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(9u8),
+            tool_cell_px,
+            AudioToolIcon::PlayToEnd,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-play-to-end",
+            "Play from selection to end of audio (T)",
+        ) {
+            action = Some(AudioPanelAction::PlayToEnd);
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
 
-            // Cluster 5 (2): Commit (Enter / G), Go to Selection (A)
-            let commit_tip = catalog
-                .get("tb-audio-commit")
-                .unwrap_or("Commit timing (Enter / G)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::Commit,
-                false,
-                palette,
-                commit_tip,
-                tool_btn_side,
-            ) {
-                action = Some(if state.karaoke_mode {
-                    AudioPanelAction::KaraokeCommit
-                } else {
-                    AudioPanelAction::Commit
-                });
+        // Cluster 4 (2): Add Lead-in (C), Add Lead-out (V)
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(10u8),
+            tool_cell_px,
+            AudioToolIcon::LeadIn,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-lead-in",
+            "Add lead-in (C)",
+        ) {
+            if let Some(tc) = timing.as_deref_mut() {
+                tc.add_lead_in();
+                state.active_selection = tc.selection_ms();
+                state.start_snapped_keyframe_ms = None;
             }
-            let goto_tip = catalog
-                .get("tb-audio-goto")
-                .unwrap_or("Go to Selection (A)");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::GoToSelection,
-                false,
-                palette,
-                goto_tip,
-                tool_btn_side,
-            ) {
-                let width_ms = f64::from(state.viewport.width_px.max(1.0))
-                    * state.viewport.ms_per_px.max(0.05);
-                let centre =
-                    (state.active_selection.start_ms + state.active_selection.end_ms) as f64 * 0.5;
-                let target = (centre - width_ms * 0.5).max(0.0);
-                state.viewport.scroll_ms = target;
-                state.viewport.target_scroll_ms = target;
-                clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
-                action = Some(AudioPanelAction::GoToSelection);
+            action = Some(AudioPanelAction::AddLeadIn);
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(11u8),
+            tool_cell_px,
+            AudioToolIcon::LeadOut,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-lead-out",
+            "Add lead-out (V)",
+        ) {
+            if let Some(tc) = timing {
+                tc.add_lead_out();
+                state.active_selection = tc.selection_ms();
+                state.end_snapped_keyframe_ms = None;
             }
-            push_sep(ui, &mut state.shapes_buf);
+            action = Some(AudioPanelAction::AddLeadOut);
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
 
-            // Cluster 6 (5 toggles + 18b Lin/Log/Mel pill):
-            // AutoCommit, AutoNext, AutoScroll, AutoSnapKeyframes, Spectrum + Lin/Log/Mel
-            let auto_commit_tip = catalog
-                .get("tb-audio-auto-commit")
-                .unwrap_or("Auto-commit timing changes");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::AutoCommit,
-                state.auto_commit,
-                palette,
-                auto_commit_tip,
-                tool_btn_side,
-            ) {
-                state.auto_commit = !state.auto_commit;
-            }
-            let auto_next_tip = catalog
-                .get("tb-audio-auto-next")
-                .unwrap_or("Auto go to next line on commit");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::AutoNext,
-                state.auto_next,
-                palette,
-                auto_next_tip,
-                tool_btn_side,
-            ) {
-                state.auto_next = !state.auto_next;
-            }
-            let auto_scroll_tip = catalog
-                .get("tb-audio-auto-scroll")
-                .unwrap_or("Auto-scroll audio to active line");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::AutoScroll,
-                state.auto_scroll,
-                palette,
-                auto_scroll_tip,
-                tool_btn_side,
-            ) {
-                state.auto_scroll = !state.auto_scroll;
-            }
-            let snap_kf_tip = catalog
-                .get("tb-audio-snap-keyframes")
-                .unwrap_or("Auto-snap boundaries to keyframes");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::SnapKeyframes,
-                state.auto_snap_keyframes,
-                palette,
-                snap_kf_tip,
-                tool_btn_side,
-            ) {
-                state.auto_snap_keyframes = !state.auto_snap_keyframes;
-            }
-            let spectrum_tip = catalog
-                .get("tb-audio-spectrum")
-                .unwrap_or("Toggle Spectrum / Waveform display");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::Spectrum,
-                state.spectrum_mode,
-                palette,
-                spectrum_tip,
-                tool_btn_side,
-            ) {
-                state.spectrum_mode = !state.spectrum_mode;
-            }
-            if state.spectrum_mode {
-                let (frect, fresp) = ui.allocate_exact_size(
-                    Vec2::new((tool_btn_side + 8.0).max(26.0), tool_btn_side),
-                    Sense::click(),
-                );
+        // Cluster 5 (2): Commit (Enter / G), Go to Selection (A)
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(12u8),
+            tool_cell_px,
+            AudioToolIcon::Commit,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-commit",
+            "Commit timing (Enter / G)",
+        ) {
+            action = Some(if state.karaoke_mode {
+                AudioPanelAction::KaraokeCommit
+            } else {
+                AudioPanelAction::Commit
+            });
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(13u8),
+            tool_cell_px,
+            AudioToolIcon::GoToSelection,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-goto",
+            "Go to Selection (A)",
+        ) {
+            let width_ms =
+                f64::from(state.viewport.width_px.max(1.0)) * state.viewport.ms_per_px.max(0.05);
+            let centre =
+                (state.active_selection.start_ms + state.active_selection.end_ms) as f64 * 0.5;
+            let target = (centre - width_ms * 0.5).max(0.0);
+            state.viewport.scroll_ms = target;
+            state.viewport.target_scroll_ms = target;
+            clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
+            action = Some(AudioPanelAction::GoToSelection);
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
+
+        // Cluster 6 (5 toggles + 18b Lin/Log/Mel pill):
+        // AutoCommit, AutoNext, AutoScroll, AutoSnapKeyframes, Spectrum + Lin/Log/Mel
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(14u8),
+            tool_cell_px,
+            AudioToolIcon::AutoCommit,
+            state.auto_commit,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-auto-commit",
+            "Auto-commit timing changes",
+        ) {
+            state.auto_commit = !state.auto_commit;
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(15u8),
+            tool_cell_px,
+            AudioToolIcon::AutoNext,
+            state.auto_next,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-auto-next",
+            "Auto go to next line on commit",
+        ) {
+            state.auto_next = !state.auto_next;
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(16u8),
+            tool_cell_px,
+            AudioToolIcon::AutoScroll,
+            state.auto_scroll,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-auto-scroll",
+            "Auto-scroll audio to active line",
+        ) {
+            state.auto_scroll = !state.auto_scroll;
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(17u8),
+            tool_cell_px,
+            AudioToolIcon::SnapKeyframes,
+            state.auto_snap_keyframes,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-snap-keyframes",
+            "Auto-snap boundaries to keyframes",
+        ) {
+            state.auto_snap_keyframes = !state.auto_snap_keyframes;
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(18u8),
+            tool_cell_px,
+            AudioToolIcon::Spectrum,
+            state.spectrum_mode,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-spectrum",
+            "Toggle Spectrum / Waveform display",
+        ) {
+            state.spectrum_mode = !state.spectrum_mode;
+        }
+        if state.spectrum_mode {
+            let frect = next_btn_rect(&mut cursor_x, (side + 8.0).max(26.0));
+            let fid = tb_id.with(19u8);
+            let fresp = ui.interact(frect, fid, Sense::click());
+            fresp.widget_info(|| {
                 let freq_tip = catalog
                     .get("tb-audio-freq-scale")
                     .unwrap_or("Spectrum frequency mapping (Linear / Log / Mel)");
-                fresp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), freq_tip));
-                let enabled = ui.is_enabled();
-                let fhovered = enabled && fresp.hovered();
-                let fpressed = enabled
-                    && (fresp.is_pointer_button_down_on()
-                        || (fresp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space))));
-                let spring =
-                    step_spring_button(ui, fresp.id.with("spring"), enabled, fhovered, fpressed);
-                paint_spring_pill(
-                    ui.painter(),
-                    frect,
-                    4.0,
-                    palette,
-                    spring.hover_t,
-                    true,
-                    enabled,
-                );
-                let fg = rgba(palette.text_primary);
-                if state.freq_scale_galley_key != (fg, generation) {
-                    state.freq_scale_galleys = std::array::from_fn(|_| None);
-                    state.freq_scale_galley_key = (fg, generation);
-                }
-                let fidx = match state.spectrum_freq_scale {
-                    SpectrumFreqScale::Linear => 0,
-                    SpectrumFreqScale::Log => 1,
-                    SpectrumFreqScale::Mel => 2,
-                };
-                let galley = if let Some(ref existing) = state.freq_scale_galleys[fidx] {
-                    Arc::clone(existing)
-                } else {
-                    let built = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            state.spectrum_freq_scale.short_label().to_owned(),
-                            FontId::proportional(10.0),
-                            fg,
-                        )
-                    });
-                    state.freq_scale_galleys[fidx] = Some(Arc::clone(&built));
-                    built
-                };
-                let gpos =
-                    frect.center() - galley.size() * 0.5 + Vec2::new(0.0, spring.press_sink_y);
-                state.shapes_buf.push(Shape::galley(gpos, galley, fg));
-                if fresp.clicked() {
-                    state.spectrum_freq_scale = state.spectrum_freq_scale.next();
-                }
-                if fhovered {
-                    let _ = fresp.on_hover_text(freq_tip);
-                }
+                WidgetInfo::labeled(Role::Button, tb_enabled, freq_tip)
+            });
+            let fhovered = tb_enabled && fresp.hovered();
+            let fpressed = tb_enabled
+                && (fresp.is_pointer_button_down_on()
+                    || (fresp.has_focus() && ui.input(|i| i.key_down(egui::Key::Space))));
+            let spring = step_spring_button(ui, fid, tb_enabled, fhovered, fpressed);
+            paint_spring_pill_shapes(
+                &mut state.shapes_buf,
+                frect,
+                4.0,
+                palette,
+                spring.hover_t,
+                true,
+                tb_enabled,
+            );
+            let fg = rgba(palette.text_primary);
+            if state.freq_scale_galley_key != (fg, generation) {
+                state.freq_scale_galleys = std::array::from_fn(|_| None);
+                state.freq_scale_galley_key = (fg, generation);
             }
-            push_sep(ui, &mut state.shapes_buf);
+            let fidx = match state.spectrum_freq_scale {
+                SpectrumFreqScale::Linear => 0,
+                SpectrumFreqScale::Log => 1,
+                SpectrumFreqScale::Mel => 2,
+            };
+            let galley = if let Some(ref existing) = state.freq_scale_galleys[fidx] {
+                Arc::clone(existing)
+            } else {
+                let built = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        state.spectrum_freq_scale.short_label().to_owned(),
+                        FontId::proportional(10.0),
+                        fg,
+                    )
+                });
+                state.freq_scale_galleys[fidx] = Some(Arc::clone(&built));
+                built
+            };
+            let gpos = frect.center() - galley.size() * 0.5 + Vec2::new(0.0, spring.press_sink_y);
+            state.shapes_buf.push(Shape::galley(gpos, galley, fg));
+            if fresp.clicked() {
+                state.spectrum_freq_scale = state.spectrum_freq_scale.next();
+            }
+            if fhovered {
+                let freq_tip = catalog
+                    .get("tb-audio-freq-scale")
+                    .unwrap_or("Spectrum frequency mapping (Linear / Log / Mel)");
+                let _ = fresp.on_hover_text(freq_tip);
+            }
+        }
+        push_sep(&mut cursor_x, &mut state.shapes_buf);
 
-            // Cluster 7 (2): Audio Equalizer BEFORE Karaoke Mode
-            let eq_tip = catalog
-                .get("tb-audio-equalizer")
-                .unwrap_or("Audio Equalizer...");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::AudioEqualizer,
-                false,
-                palette,
-                eq_tip,
-                tool_btn_side,
-            ) {
-                action = Some(AudioPanelAction::OpenEqualizer);
-            }
-            let kara_tip = catalog
-                .get("tb-audio-karaoke")
-                .unwrap_or("Toggle Karaoke timing mode");
-            if audio_tool_button_sized(
-                ui,
-                tool_atlas_id,
-                tool_cell_px,
-                AudioToolIcon::Karaoke,
-                state.karaoke_mode,
-                palette,
-                kara_tip,
-                tool_btn_side,
-            ) {
-                state.karaoke_mode = !state.karaoke_mode;
-            }
-            let _ = karaoke;
-            ui.painter().extend(state.shapes_buf.drain(..));
-        },
-    );
+        // Cluster 7 (2): Audio Equalizer BEFORE Karaoke Mode
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(20u8),
+            tool_cell_px,
+            AudioToolIcon::AudioEqualizer,
+            false,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-equalizer",
+            "Audio Equalizer...",
+        ) {
+            action = Some(AudioPanelAction::OpenEqualizer);
+        }
+        let r = next_btn_rect(&mut cursor_x, side);
+        if audio_tool_button_in_rect(
+            ui,
+            &mut state.shapes_buf,
+            &mut icon_mesh,
+            r,
+            tb_id.with(21u8),
+            tool_cell_px,
+            AudioToolIcon::Karaoke,
+            state.karaoke_mode,
+            tb_enabled,
+            primary_pressed,
+            palette,
+            catalog,
+            "tb-audio-karaoke",
+            "Toggle Karaoke timing mode",
+        ) {
+            state.karaoke_mode = !state.karaoke_mode;
+        }
+        let _ = karaoke;
+        let painter = ui.painter();
+        painter.extend(state.shapes_buf.drain(..));
+        if !icon_mesh.is_empty() {
+            painter.add(Shape::mesh(icon_mesh));
+        }
+    }
 
     if !state.karaoke_mode {
         state.pending_karaoke_play = None;

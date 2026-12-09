@@ -1788,12 +1788,14 @@ fn waveform_rasterize_partial_range_matches_reference_exact() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn probe_transport_button_sequence(
     icon: super::toolbar::AudioToolIcon,
 ) -> (bool, bool, bool, bool, bool, bool) {
-    use super::toolbar::{audio_tool_button_sized, ensure_audio_tool_atlas};
+    use super::toolbar::{audio_tool_button_in_rect, ensure_audio_tool_atlas};
 
     let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
     let ctx = egui::Context::default();
     ctx.set_fonts(ui_theme::build_font_definitions(
         &ui_theme::FontConfig::default(),
@@ -1811,7 +1813,31 @@ fn probe_transport_button_sequence(
         let mut out = ctx.run_ui(raw, |ui| {
             let (tex_id, cpx) =
                 ensure_audio_tool_atlas(ui.ctx(), &mut tex, &mut key, &mut cell_px, 1.0, &pal);
-            fired = audio_tool_button_sized(ui, tex_id, cpx, icon, false, &pal, "Transport", 22.0);
+            let mut shapes = Vec::new();
+            let mut mesh = egui::Mesh::with_texture(tex_id);
+            let (_, rect) = ui.allocate_space(Vec2::splat(22.0));
+            let enabled = ui.is_enabled();
+            let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+            fired = audio_tool_button_in_rect(
+                ui,
+                &mut shapes,
+                &mut mesh,
+                rect,
+                ui.scope_id().with("probe_btn"),
+                cpx,
+                icon,
+                false,
+                enabled,
+                primary_pressed,
+                &pal,
+                &cat,
+                "tb-audio-play-sel",
+                "Transport",
+            );
+            ui.painter().extend(shapes);
+            if !mesh.is_empty() {
+                ui.painter().add(Shape::mesh(mesh));
+            }
         });
         out.textures_delta.clear();
         fired
@@ -4143,8 +4169,11 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
         matches!(
             s,
             egui::epaint::Shape::Mesh(m)
-                if m.vertices.len() >= 10
-                    && m.vertices.iter().any(|v| v.color.b() > 200 && v.color.g() >= 96)
+                if m.texture_id == egui::TextureId::default()
+                    && m.vertices.len() >= 10
+                    && m.vertices
+                        .iter()
+                        .any(|v| v.color.b() > 200 && v.color.g() >= 96 && v.color.r() < 160)
         )
     };
     assert!(
