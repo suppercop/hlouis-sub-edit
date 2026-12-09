@@ -20,7 +20,7 @@ use theme::Palette;
 use ui_theme::icon_atlas::slot_uv_inset;
 use ui_theme::{paint_spring_pill, rgba, snap_px, spring_icon_rect, step_spring_button};
 use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
-use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind};
+use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind, visit_bspline_spans};
 use visual_tools::{
     Modifiers, MoveTag, Vec2 as V2, compute_frxy_deg, compute_frz_deg, compute_scale_pct,
     constrain_perspective_corner_drag, constrained_delta, interpolate_move_pos,
@@ -52,12 +52,11 @@ pub(crate) fn rotate_z_screen_basis(
     (orig, ex, ey)
 }
 
-#[inline]
-const fn has_view_transform(display: &VideoDisplayState) -> bool {
-    !matches!(display.rotation, Rotation::Deg0) || display.flip_h || display.flip_v
-}
-
 /// Precomputed 2D affine map from vector-clip coordinates directly to screen coordinates.
+///
+/// Subtitle rendering (`libass` + `paint_video_texture`) already outputs the video and subtitles
+/// upright for `display.rotation` inside `video_rect`, so only `flip_h` / `flip_v` mirror axes
+/// within `video_rect`.
 #[derive(Clone, Copy)]
 pub(crate) struct ClipToScreenAffine {
     ox: f32,
@@ -73,40 +72,34 @@ impl ClipToScreenAffine {
     pub(crate) fn from_state(state: &VideoPanelState, video_rect: Rect) -> Self {
         let inv_clip_scale = 1.0 / state.vclip_path.coord_scale().max(1e-9);
         let rx = if state.overlay.play_res_x.is_finite() && state.overlay.play_res_x > 0.0 {
-            state.overlay.play_res_x
+            state.overlay.play_res_x.max(1.0)
         } else {
             1.0
         };
         let ry = if state.overlay.play_res_y.is_finite() && state.overlay.play_res_y > 0.0 {
-            state.overlay.play_res_y
+            state.overlay.play_res_y.max(1.0)
         } else {
             1.0
         };
-        if !has_view_transform(&state.display) {
-            let sx = (inv_clip_scale / rx) as f32 * video_rect.width();
-            let sy = (inv_clip_scale / ry) as f32 * video_rect.height();
-            return Self {
-                ox: video_rect.left(),
-                oy: video_rect.top(),
-                m00: sx,
-                m01: 0.0,
-                m10: 0.0,
-                m11: sy,
-            };
-        }
-        let aligned = display_aligned_to_rect(&state.display, video_rect);
-        let p0 = aligned.video_to_screen(V2::new(0.0, 0.0));
-        let px = aligned.video_to_screen(V2::new(aligned.video_w, 0.0));
-        let py = aligned.video_to_screen(V2::new(0.0, aligned.video_h));
-        let sx = inv_clip_scale / rx;
-        let sy = inv_clip_scale / ry;
+        let sx = (inv_clip_scale / rx) as f32 * video_rect.width();
+        let sy = (inv_clip_scale / ry) as f32 * video_rect.height();
+        let (ox, m00) = if state.display.flip_h {
+            (video_rect.right(), -sx)
+        } else {
+            (video_rect.left(), sx)
+        };
+        let (oy, m11) = if state.display.flip_v {
+            (video_rect.bottom(), -sy)
+        } else {
+            (video_rect.top(), sy)
+        };
         Self {
-            ox: p0.x as f32,
-            oy: p0.y as f32,
-            m00: ((px.x - p0.x) * sx) as f32,
-            m01: ((py.x - p0.x) * sy) as f32,
-            m10: ((px.y - p0.y) * sx) as f32,
-            m11: ((py.y - p0.y) * sy) as f32,
+            ox,
+            oy,
+            m00,
+            m01: 0.0,
+            m10: 0.0,
+            m11,
         }
     }
 
@@ -251,25 +244,32 @@ pub struct VisualOverlayState {
     pub last_video_rect: Rect,
     pub hover_script_pos: Option<[f64; 2]>,
     pub pending_events: Vec<VisualOverlayEvent>,
+    /// Set when `Esc` or a mid-drag mode switch aborts an active drag gesture and the document
+    /// must be rolled back to its pre-drag baselines instead of committed via `DragEnd`.
+    pub pending_drag_cancel: Option<ActiveVisualTool>,
     /// Reusable buffer holding the formatted `\clip(...)` / `\iclip(...)` vector tag.
     pub vclip_tag_scratch: String,
 
-    drag_active: bool,
-    drag_start_script: V2,
-    drag_start_pos: [f64; 2],
-    drag_start_move_p1: [f64; 2],
-    drag_start_move_p2: [f64; 2],
+    pub(crate) drag_active: bool,
+    pub(crate) drag_start_script: V2,
+    pub(crate) drag_start_pos: [f64; 2],
+    pub(crate) drag_start_move_p1: [f64; 2],
+    pub(crate) drag_start_move_p2: [f64; 2],
     drag_move_target: OverlayMoveTarget,
     drag_origin_mode: bool,
-    drag_start_rot: [f64; 3],
-    drag_start_scale: [f64; 2],
+    pub(crate) drag_start_origin: [f64; 2],
+    pub(crate) drag_start_rot: [f64; 3],
+    pub(crate) drag_start_scale: [f64; 2],
     drag_rect_handle: OverlayRectHandle,
-    drag_start_rect: [f64; 4],
+    pub(crate) drag_start_rect: [f64; 4],
     drag_persp_corner: Option<usize>,
     drag_persp_ring: bool,
     drag_persp_start_angle: f64,
-    drag_start_quad: [[f64; 2]; 4],
-    freehand_scratch: Vec<V2>,
+    pub(crate) drag_start_quad: [[f64; 2]; 4],
+    pub(crate) drag_start_vclip_vertex: Option<(usize, V2)>,
+    pub(crate) drag_start_vclip_opposite: Option<(usize, V2)>,
+    pub(crate) tracker_drag_start_quad: Option<[[f64; 2]; 4]>,
+    pub(crate) freehand_scratch: Vec<V2>,
     move_time_buf: String,
 }
 
@@ -312,6 +312,7 @@ impl VisualOverlayState {
             last_video_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0)),
             hover_script_pos: None,
             pending_events: Vec::with_capacity(16),
+            pending_drag_cancel: None,
             vclip_tag_scratch: String::with_capacity(8192),
             drag_active: false,
             drag_start_script: V2::new(0.0, 0.0),
@@ -320,6 +321,7 @@ impl VisualOverlayState {
             drag_start_move_p2: [rx * 0.75, ry * 0.5],
             drag_move_target: OverlayMoveTarget::Both,
             drag_origin_mode: false,
+            drag_start_origin: [rx * 0.5, ry * 0.5],
             drag_start_rot: [0.0; 3],
             drag_start_scale: [100.0, 100.0],
             drag_rect_handle: OverlayRectHandle::None,
@@ -333,9 +335,33 @@ impl VisualOverlayState {
                 [rx * 0.65, ry * 0.60],
                 [rx * 0.35, ry * 0.60],
             ],
+            drag_start_vclip_vertex: None,
+            drag_start_vclip_opposite: None,
+            tracker_drag_start_quad: None,
             freehand_scratch: Vec::with_capacity(256),
             move_time_buf: String::with_capacity(32),
         }
+    }
+
+    #[inline]
+    pub(crate) fn safe_play_res(&self) -> (f64, f64) {
+        let rx = if self.play_res_x.is_finite() && self.play_res_x > 0.0 {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() && self.play_res_y > 0.0 {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        (rx, ry)
+    }
+
+    /// Consumes any pending drag-cancel signal produced by `Esc` or mid-drag mode switches.
+    #[must_use]
+    pub fn take_drag_cancel(&mut self) -> Option<ActiveVisualTool> {
+        self.pending_drag_cancel.take()
     }
 
     /// Returns `true` while a pointer drag gesture is actively in progress.
@@ -362,16 +388,21 @@ impl VisualOverlayState {
         }
     }
 
-    /// Aborts any active pointer drag on this overlay (e.g. when Undo/Redo fires mid-drag),
-    /// clearing internal drag flags, scratch state, and queued events without emitting `DragEnd`.
+    /// Aborts any active pointer drag on this overlay (e.g. when Undo/Redo or `Esc` fires
+    /// mid-drag), clearing internal drag flags, scratch state, and queued events without
+    /// emitting `DragEnd`.
     pub fn cancel_active_drag(&mut self) {
         self.drag_active = false;
         self.drag_origin_mode = false;
         self.drag_rect_handle = OverlayRectHandle::None;
         self.drag_persp_corner = None;
         self.drag_persp_ring = false;
+        self.drag_start_vclip_vertex = None;
+        self.drag_start_vclip_opposite = None;
+        self.tracker_drag_start_quad = None;
         self.freehand_scratch.clear();
         self.pending_events.clear();
+        self.pending_drag_cancel = None;
     }
 
     #[cfg(test)]
@@ -424,7 +455,11 @@ impl VisualOverlayState {
     }
 
     /// Maps script `(sx, sy)` into screen coordinates inside `video_rect`, applying any active
-    /// rotation and horizontal/vertical flip from `display` via [`VideoDisplayState::video_to_screen`].
+    /// horizontal/vertical flip from `display` (0 allocations).
+    ///
+    /// Subtitle frames are already rendered upright for `display.rotation` before
+    /// `paint_video_texture` rotates the coded surface onto `video_rect`, so `display.rotation`
+    /// must not be applied a second time here.
     #[inline]
     #[must_use]
     pub fn script_to_screen_transformed(
@@ -434,19 +469,30 @@ impl VisualOverlayState {
         sx: f64,
         sy: f64,
     ) -> Pos2 {
-        if !has_view_transform(display) {
+        if !display.flip_h && !display.flip_v {
             return self.script_to_screen(video_rect, sx, sy);
         }
-        let aligned = display_aligned_to_rect(display, video_rect);
-        let rx = self.play_res_x.max(1.0);
-        let ry = self.play_res_y.max(1.0);
-        let vp = V2::new((sx / rx) * aligned.video_w, (sy / ry) * aligned.video_h);
-        let sp = aligned.video_to_screen(vp);
-        Pos2::new(sp.x as f32, sp.y as f32)
+        let rx = if self.play_res_x.is_finite() && self.play_res_x > 0.0 {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() && self.play_res_y > 0.0 {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let u = sx / rx;
+        let v = sy / ry;
+        let u = if display.flip_h { 1.0 - u } else { u };
+        let v = if display.flip_v { 1.0 - v } else { v };
+        let px = video_rect.left() + u as f32 * video_rect.width();
+        let py = video_rect.top() + v as f32 * video_rect.height();
+        Pos2::new(px, py)
     }
 
     /// Maps screen `pos` inside `video_rect` back to script coordinates, inverting any active
-    /// rotation and horizontal/vertical flip from `display` via [`VideoDisplayState::screen_to_video`].
+    /// horizontal/vertical flip from `display` (0 allocations).
     #[inline]
     #[must_use]
     pub fn screen_to_script_transformed(
@@ -455,21 +501,36 @@ impl VisualOverlayState {
         video_rect: Rect,
         pos: Pos2,
     ) -> V2 {
-        if !has_view_transform(display) {
+        if !display.flip_h && !display.flip_v {
             return self.screen_to_script(video_rect, pos);
         }
-        let aligned = display_aligned_to_rect(display, video_rect);
-        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
-        let rx = self.play_res_x.max(1.0);
-        let ry = self.play_res_y.max(1.0);
-        V2::new((vp.x / aligned.video_w) * rx, (vp.y / aligned.video_h) * ry)
+        let rx = if self.play_res_x.is_finite() && self.play_res_x > 0.0 {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() && self.play_res_y > 0.0 {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let u = f64::from((pos.x - video_rect.left()) / video_rect.width().max(1.0));
+        let v = f64::from((pos.y - video_rect.top()) / video_rect.height().max(1.0));
+        let u = if display.flip_h { 1.0 - u } else { u };
+        let v = if display.flip_v { 1.0 - v } else { v };
+        V2::new(u * rx, v * ry)
     }
 }
 
-/// Handles visual tool keyboard shortcuts when no text box or focusable widget owns keyboard focus.
+/// Handles visual tool keyboard shortcuts when the video panel is enabled and no modal/popup
+/// or focused text input owns keyboard focus.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool {
-    if ui.ctx().egui_wants_keyboard_input() || ui.ctx().memory(|m| m.focused().is_some()) {
+    if !ui.is_enabled()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.ctx().egui_wants_keyboard_input()
+        || ui.ctx().memory(|m| m.focused().is_some())
+    {
         return false;
     }
     let mut handled = false;
@@ -488,14 +549,11 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
             return;
         }
         if inp.key_pressed(Key::Escape) {
-            if state.tracker_drag_idx.is_some() {
-                state.tracker_drag_idx = None;
-                state.tracker_drag_last_video = None;
-                handled = true;
-            }
-            if state.overlay.is_dragging() || state.dragging_vertex.is_some() {
-                state.overlay.end_active_drag(state.active_tool);
-                state.dragging_vertex = None;
+            if state.tracker_drag_idx.is_some()
+                || state.overlay.is_dragging()
+                || state.dragging_vertex.is_some()
+            {
+                state.rollback_active_drag();
                 handled = true;
             }
             return;
@@ -620,14 +678,12 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
             if state.vclip_mode != prev_vclip
                 && (state.overlay.is_dragging() || state.dragging_vertex.is_some())
             {
-                state.overlay.end_active_drag(ActiveVisualTool::VectorClip);
-                state.dragging_vertex = None;
+                state.rollback_active_drag();
             }
         }
     });
     if state.eyedropper_active && (state.overlay.is_dragging() || state.dragging_vertex.is_some()) {
-        state.overlay.end_active_drag(state.active_tool);
-        state.dragging_vertex = None;
+        state.rollback_active_drag();
     }
     handled
 }
@@ -866,6 +922,7 @@ pub(crate) fn handle_video_canvas_interaction(
                 state.overlay.drag_active = true;
                 state.overlay.drag_start_script = sp;
                 state.overlay.drag_origin_mode = pos.distance(orig_scr) <= 12.0;
+                state.overlay.drag_start_origin = state.overlay.origin_pos;
                 state.overlay.drag_start_rot = [
                     state.overlay.rot_z,
                     state.overlay.rot_x,
@@ -944,6 +1001,7 @@ pub(crate) fn handle_video_canvas_interaction(
                 state.overlay.drag_active = true;
                 state.overlay.drag_start_script = sp;
                 state.overlay.drag_origin_mode = pos.distance(orig_scr) <= 12.0;
+                state.overlay.drag_start_origin = state.overlay.origin_pos;
                 state.overlay.drag_start_rot = [
                     state.overlay.rot_z,
                     state.overlay.rot_x,
@@ -1074,6 +1132,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         .overlay
                         .screen_to_script_transformed(&state.display, video_rect, pos);
                 let rc = state.rect_clip;
+                let pre_rect = state.rect_clip;
                 let corners = [
                     state.overlay.script_to_screen_transformed(
                         &state.display,
@@ -1118,7 +1177,7 @@ pub(crate) fn handle_video_canvas_interaction(
                 }
                 state.overlay.drag_active = true;
                 state.overlay.drag_start_script = sp;
-                state.overlay.drag_start_rect = state.rect_clip;
+                state.overlay.drag_start_rect = pre_rect;
                 state.overlay.drag_rect_handle = hit;
                 state
                     .overlay
@@ -1301,8 +1360,16 @@ fn handle_vector_clip_interaction(
             {
                 let pos = press_origin.unwrap_or(cur_pos);
                 state.dragging_vertex = hit_test_vclip_screen(state, video_rect, pos);
-                if state.dragging_vertex.is_some() {
-                    state.vclip_selected_vertex = state.dragging_vertex;
+                if let Some(idx) = state.dragging_vertex {
+                    state.vclip_selected_vertex = Some(idx);
+                    state.overlay.drag_start_vclip_vertex =
+                        state.vclip_path.vertices.get(idx).map(|v| (idx, v.pos));
+                    state.overlay.drag_start_vclip_opposite = state
+                        .vclip_path
+                        .paired_bezier_handle(idx)
+                        .and_then(|(_, opp)| {
+                            state.vclip_path.vertices.get(opp).map(|v| (opp, v.pos))
+                        });
                     state.overlay.drag_active = true;
                     state
                         .overlay
@@ -1423,6 +1490,10 @@ fn handle_vector_clip_interaction(
         }
         VectorClipMode::Freehand | VectorClipMode::FreehandSmooth => {
             let smooth = state.vclip_mode == VectorClipMode::FreehandSmooth;
+            let (rx, ry) = state.overlay.safe_play_res();
+            let px_per_script = (f64::from(video_rect.width().max(1.0)) / rx)
+                .min(f64::from(video_rect.height().max(1.0)) / ry)
+                .max(1e-4);
             if resp.drag_started()
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
@@ -1443,11 +1514,14 @@ fn handle_vector_clip_interaction(
                     state
                         .overlay
                         .screen_to_script_transformed(&state.display, video_rect, pos);
+                // Sample every ~3 logical screen pixels (converted to script coords, clamped >= 0.25)
+                // so SD scripts and zoomed-in canvases retain smooth detail.
+                let min_script_dist = (3.0 / px_per_script).max(0.25);
                 let push_pt = state
                     .overlay
                     .freehand_scratch
                     .last()
-                    .is_none_or(|prev| (prev.x - sp.x).hypot(prev.y - sp.y) >= 4.0);
+                    .is_none_or(|prev| (prev.x - sp.x).hypot(prev.y - sp.y) >= min_script_dist);
                 if push_pt {
                     state.overlay.freehand_scratch.push(sp);
                 }
@@ -1461,7 +1535,8 @@ fn handle_vector_clip_interaction(
                             *pt = state.vclip_path.script_to_clip(*pt);
                         }
                     }
-                    let tol = if smooth { 3.0 } else { 2.0 } * scale;
+                    let screen_tol = if smooth { 2.5 } else { 1.5 };
+                    let tol = (screen_tol / px_per_script).max(0.25) * scale;
                     state
                         .vclip_path
                         .append_freehand(&state.overlay.freehand_scratch, tol, smooth);
@@ -1954,8 +2029,12 @@ pub(crate) fn show_tool_sub_toolbar(
                         pal,
                         lbl,
                         tip,
-                    ) {
+                    ) && state.vclip_mode != mode
+                    {
                         state.vclip_mode = mode;
+                        if state.overlay.is_dragging() || state.dragging_vertex.is_some() {
+                            state.rollback_active_drag();
+                        }
                     }
                 }
                 ui.separator();
@@ -2168,15 +2247,117 @@ fn paint_vector_clip_overlay(
         handles_mesh.vertices.reserve(verts.len() * 4);
         handles_mesh.indices.reserve(verts.len() * 6);
 
-        let mut contour_pts: Vec<Pos2> = Vec::with_capacity(verts.len() + 1);
+        let mut contour_pts: Vec<Pos2> =
+            Vec::with_capacity(verts.len().saturating_mul(12).saturating_add(16));
         let mut pending_c1: Option<Pos2> = None;
         let mut pending_c2: Option<Pos2> = None;
         let mut last_anchor: Option<Pos2> = None;
 
-        for v in verts {
+        let mut i = 0usize;
+        while i < verts.len() {
+            let v = verts[i];
             if v.kind == VectorVertexKind::SplineClose {
+                i += 1;
                 continue;
             }
+            if matches!(
+                v.kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            ) {
+                let run_start = i;
+                let anchor_idx =
+                    (i > 0 && verts[i - 1].kind != VectorVertexKind::SplineClose).then_some(i - 1);
+                let mut run_end = i + 1;
+                while run_end < verts.len()
+                    && matches!(
+                        verts[run_end].kind,
+                        VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+                    )
+                {
+                    run_end += 1;
+                }
+                let closed = verts
+                    .get(run_end)
+                    .is_some_and(|nx| nx.kind == VectorVertexKind::SplineClose);
+
+                let mut prev_ctrl = anchor_idx.map(|a| affine.map(verts[a].pos));
+                for ctrl_v in &verts[run_start..run_end] {
+                    let sp = affine.map(ctrl_v.pos);
+                    painter.circle_filled(sp, 3.5, ctrl_col);
+                    painter.circle_stroke(sp, 3.5, ctrl_border);
+                    if let Some(pc) = prev_ctrl {
+                        paint_dashed_segment(painter, pc, sp, 4.0, 3.0, tangent_stroke);
+                    }
+                    prev_ctrl = Some(sp);
+                }
+                if closed && let (Some(anc), Some(pc)) = (anchor_idx, prev_ctrl) {
+                    paint_dashed_segment(
+                        painter,
+                        pc,
+                        affine.map(verts[anc].pos),
+                        4.0,
+                        3.0,
+                        tangent_stroke,
+                    );
+                }
+
+                let tail_len = run_end - run_start;
+                if let Some(anc) = anchor_idx
+                    && 1 + tail_len >= 4
+                {
+                    if closed {
+                        if contour_pts.len() == 1 && anc == run_start - 1 {
+                            contour_pts.clear();
+                        } else if contour_pts.len() >= 2 {
+                            let pts = std::mem::take(&mut contour_pts);
+                            painter.add(Shape::closed_line(pts, outline_stroke));
+                        } else {
+                            contour_pts.clear();
+                        }
+                    }
+                    let mut pushed_first = false;
+                    visit_bspline_spans(verts, anc, run_start, run_end, closed, |span| {
+                        let b0 = affine.map(span.bezier[0]);
+                        let b1 = affine.map(span.bezier[1]);
+                        let b2 = affine.map(span.bezier[2]);
+                        let b3 = affine.map(span.bezier[3]);
+                        if !pushed_first {
+                            contour_pts.push(b0);
+                            pushed_first = true;
+                        }
+                        push_cubic_bezier_samples(&mut contour_pts, b0, b1, b2, b3);
+                    });
+                    if closed {
+                        if contour_pts.len() >= 2 {
+                            let pts = std::mem::take(&mut contour_pts);
+                            painter.add(Shape::closed_line(pts, outline_stroke));
+                        } else {
+                            contour_pts.clear();
+                        }
+                        last_anchor = None;
+                    } else {
+                        let end_sp = affine.map(verts[run_end - 1].pos);
+                        contour_pts.push(end_sp);
+                        last_anchor = Some(end_sp);
+                    }
+                } else {
+                    for ctrl_v in &verts[run_start..run_end] {
+                        let sp = affine.map(ctrl_v.pos);
+                        contour_pts.push(sp);
+                        last_anchor = Some(sp);
+                    }
+                    if closed && contour_pts.len() >= 2 {
+                        let pts = std::mem::take(&mut contour_pts);
+                        painter.add(Shape::closed_line(pts, outline_stroke));
+                        last_anchor = None;
+                    }
+                }
+                pending_c1 = None;
+                pending_c2 = None;
+                i = if closed { run_end + 1 } else { run_end };
+                continue;
+            }
+
             let sp = affine.map(v.pos);
             if matches!(
                 v.kind,
@@ -2223,16 +2404,17 @@ fn paint_vector_clip_overlay(
                     pending_c1 = None;
                     pending_c2 = None;
                 }
-                VectorVertexKind::Line
-                | VectorVertexKind::Spline
-                | VectorVertexKind::SplineExtend => {
+                VectorVertexKind::Line => {
                     contour_pts.push(sp);
                     last_anchor = Some(sp);
                     pending_c1 = None;
                     pending_c2 = None;
                 }
-                VectorVertexKind::SplineClose => {}
+                VectorVertexKind::Spline
+                | VectorVertexKind::SplineExtend
+                | VectorVertexKind::SplineClose => {}
             }
+            i += 1;
         }
 
         if contour_pts.len() >= 2 {
@@ -2948,6 +3130,7 @@ fn handle_tracker_quad_interaction(
             hit = Some(4);
         }
         state.tracker_drag_idx = hit;
+        state.overlay.tracker_drag_start_quad = hit.map(|_| ov.quad);
         let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
         state.tracker_drag_last_video = Some([vp.x, vp.y]);
     }

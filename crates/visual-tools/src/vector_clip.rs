@@ -289,20 +289,19 @@ impl VectorClipPath {
         }
         self.vertices[index].pos = new_pos;
         if mirror_tangent {
-            self.mirror_opposite_bezier_handle(index, kind, new_pos);
+            self.mirror_opposite_bezier_handle(index, new_pos);
         }
         self.raw_original = None;
     }
 
+    /// Returns `(anchor_idx, opposite_handle_idx)` if `index` is a cubic Bezier tangent handle
+    /// (`BezierCtrl1` or `BezierCtrl2`) sharing a smooth anchor with a paired opposite handle.
     #[inline]
-    fn mirror_opposite_bezier_handle(
-        &mut self,
-        index: usize,
-        kind: VectorVertexKind,
-        new_pos: Vec2,
-    ) {
+    #[must_use]
+    pub fn paired_bezier_handle(&self, index: usize) -> Option<(usize, usize)> {
         let len = self.vertices.len();
-        let (anchor_idx, opp_idx) = match kind {
+        let kind = self.vertices.get(index)?.kind;
+        match kind {
             VectorVertexKind::BezierCtrl1 if index >= 1 => {
                 let a = index - 1;
                 let a_kind = self.vertices[a].kind;
@@ -310,16 +309,12 @@ impl VectorClipPath {
                     && a >= 1
                     && self.vertices[a - 1].kind == VectorVertexKind::BezierCtrl2
                 {
-                    (a, a - 1)
+                    Some((a, a - 1))
                 } else if a_kind == VectorVertexKind::Move {
-                    if let Some((ce, ctrl2)) = self.find_closed_contour_bezier_tail(a) {
-                        let _ = ce;
-                        (a, ctrl2)
-                    } else {
-                        return;
-                    }
+                    let (_, ctrl2) = self.find_closed_contour_bezier_tail(a)?;
+                    Some((a, ctrl2))
                 } else {
-                    return;
+                    None
                 }
             }
             VectorVertexKind::BezierCtrl2 if index + 1 < len => {
@@ -327,17 +322,23 @@ impl VectorClipPath {
                 let a_kind = self.vertices[a].kind;
                 if a_kind == VectorVertexKind::BezierEnd {
                     if a + 1 < len && self.vertices[a + 1].kind == VectorVertexKind::BezierCtrl1 {
-                        (a, a + 1)
-                    } else if let Some(ctrl1) = self.find_closed_contour_move_ctrl1(a) {
-                        (a, ctrl1)
+                        Some((a, a + 1))
                     } else {
-                        return;
+                        let ctrl1 = self.find_closed_contour_move_ctrl1(a)?;
+                        Some((a, ctrl1))
                     }
                 } else {
-                    return;
+                    None
                 }
             }
-            _ => return,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn mirror_opposite_bezier_handle(&mut self, index: usize, new_pos: Vec2) {
+        let Some((anchor_idx, opp_idx)) = self.paired_bezier_handle(index) else {
+            return;
         };
 
         let anchor = self.vertices[anchor_idx].pos;
@@ -653,9 +654,17 @@ impl VectorClipPath {
         true
     }
 
-    /// Inserts a new `Line` vertex on the nearest segment to `pos` (or splits a cubic Bezier).
+    /// Inserts a new vertex on the nearest segment to `pos` (splitting a cubic Bezier or
+    /// extending a uniform cubic B-spline `s`/`p`/`c` run when a spline span is closest).
     #[allow(clippy::too_many_lines)]
     pub fn insert_on_nearest_segment(&mut self, pos: Vec2) -> Option<usize> {
+        #[derive(Clone, Copy)]
+        enum InsertKind {
+            Line,
+            BezierSplit { t: f64 },
+            Spline { run_start: usize },
+        }
+
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return None;
         }
@@ -665,17 +674,19 @@ impl VectorClipPath {
         }
         let mut best_i = None;
         let mut best_d2 = f64::INFINITY;
-        let mut best_t = 0.5f64;
-        let mut is_closing_edge = false;
+        let mut best_kind = InsertKind::Line;
         let mut contour_start: Option<usize> =
             (self.vertices[0].kind == VectorVertexKind::Move).then_some(0);
         let mut last_contour_end: Option<usize> = contour_start;
+        let mut contour_closed_by_spline = false;
 
-        for i in 1..self.vertices.len() {
+        let mut i = 1usize;
+        while i < self.vertices.len() {
             let kind = self.vertices[i].kind;
             match kind {
                 VectorVertexKind::Move => {
-                    if let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
+                    if !contour_closed_by_spline
+                        && let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
                         && ce > cs
                     {
                         let d2 = point_to_segment_dist_sq(
@@ -686,20 +697,118 @@ impl VectorClipPath {
                         if d2 < best_d2 {
                             best_d2 = d2;
                             best_i = Some(ce + 1);
-                            is_closing_edge = true;
+                            best_kind = InsertKind::Line;
                         }
                     }
                     contour_start = Some(i);
                     last_contour_end = Some(i);
+                    contour_closed_by_spline = false;
+                    i += 1;
                 }
-                VectorVertexKind::SplineClose
-                | VectorVertexKind::BezierCtrl1
-                | VectorVertexKind::BezierCtrl2
-                | VectorVertexKind::Spline
-                | VectorVertexKind::SplineExtend => {
-                    if kind != VectorVertexKind::SplineClose {
-                        last_contour_end = Some(i);
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend => {
+                    let run_start = i;
+                    let anchor_idx = (self.vertices[i - 1].kind != VectorVertexKind::SplineClose)
+                        .then_some(i - 1);
+                    let mut run_end = i + 1;
+                    while run_end < self.vertices.len()
+                        && matches!(
+                            self.vertices[run_end].kind,
+                            VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+                        )
+                    {
+                        run_end += 1;
                     }
+                    let closed = self
+                        .vertices
+                        .get(run_end)
+                        .is_some_and(|v| v.kind == VectorVertexKind::SplineClose);
+                    if let Some(anc) = anchor_idx {
+                        let tail_len = run_end - run_start;
+                        let total = 1 + tail_len;
+                        if total >= 4 {
+                            let mut first_b0 = None;
+                            let mut last_b3 = None;
+                            visit_bspline_spans(
+                                &self.vertices,
+                                anc,
+                                run_start,
+                                run_end,
+                                closed,
+                                |span| {
+                                    if first_b0.is_none() {
+                                        first_b0 = Some(span.bezier[0]);
+                                    }
+                                    last_b3 = Some(span.bezier[3]);
+                                    let (d2, _t) = nearest_on_cubic_bezier(
+                                        pos,
+                                        span.bezier[0],
+                                        span.bezier[1],
+                                        span.bezier[2],
+                                        span.bezier[3],
+                                    );
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_i = Some(span.insert_idx);
+                                        best_kind = InsertKind::Spline { run_start };
+                                    }
+                                },
+                            );
+                            if !closed {
+                                if let Some(b0) = first_b0 {
+                                    let d2 =
+                                        point_to_segment_dist_sq(pos, self.vertices[anc].pos, b0);
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_i = Some(run_start);
+                                        best_kind = InsertKind::Spline { run_start };
+                                    }
+                                }
+                                if let Some(b3) = last_b3 {
+                                    let d2 = point_to_segment_dist_sq(
+                                        pos,
+                                        b3,
+                                        self.vertices[run_end - 1].pos,
+                                    );
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_i = Some(run_end);
+                                        best_kind = InsertKind::Spline { run_start };
+                                    }
+                                }
+                            }
+                        } else {
+                            // Fewer than 3 spline control points after anchor: fall back to polyline.
+                            for k in run_start..run_end {
+                                let d2 = point_to_segment_dist_sq(
+                                    pos,
+                                    self.vertices[k - 1].pos,
+                                    self.vertices[k].pos,
+                                );
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_i = Some(k);
+                                    best_kind = InsertKind::Spline { run_start };
+                                }
+                            }
+                        }
+                    }
+                    last_contour_end = Some(run_end - 1);
+                    if closed {
+                        contour_closed_by_spline = true;
+                        i = run_end + 1;
+                    } else {
+                        contour_closed_by_spline = false;
+                        i = run_end;
+                    }
+                }
+                VectorVertexKind::SplineClose => {
+                    contour_closed_by_spline = true;
+                    i += 1;
+                }
+                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => {
+                    last_contour_end = Some(i);
+                    contour_closed_by_spline = false;
+                    i += 1;
                 }
                 VectorVertexKind::BezierEnd
                     if i >= 3
@@ -717,10 +826,11 @@ impl VectorClipPath {
                     if d2 < best_d2 {
                         best_d2 = d2;
                         best_i = Some(i);
-                        best_t = t;
-                        is_closing_edge = false;
+                        best_kind = InsertKind::BezierSplit { t };
                     }
                     last_contour_end = Some(i);
+                    contour_closed_by_spline = false;
+                    i += 1;
                 }
                 _ => {
                     if self.vertices[i - 1].kind != VectorVertexKind::SplineClose {
@@ -730,67 +840,108 @@ impl VectorClipPath {
                         if d2 < best_d2 {
                             best_d2 = d2;
                             best_i = Some(i);
-                            is_closing_edge = false;
+                            best_kind = InsertKind::Line;
                         }
                     }
                     last_contour_end = Some(i);
+                    contour_closed_by_spline = false;
+                    i += 1;
                 }
             }
         }
 
-        // Check final contour's closing segment.
-        if let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
+        // Check final contour's closing segment (omitted when closed smoothly by `SplineClose`).
+        if !contour_closed_by_spline
+            && let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
             && ce > cs
         {
             let d2 = point_to_segment_dist_sq(pos, self.vertices[ce].pos, self.vertices[cs].pos);
             if d2 < best_d2 {
                 best_i = Some(ce + 1);
-                is_closing_edge = true;
+                best_kind = InsertKind::Line;
             }
         }
 
         if let Some(idx) = best_i {
-            if !is_closing_edge
-                && self.vertices.get(idx).map(|v| v.kind) == Some(VectorVertexKind::BezierEnd)
-                && idx >= 3
-                && self.vertices[idx - 1].kind == VectorVertexKind::BezierCtrl2
-                && self.vertices[idx - 2].kind == VectorVertexKind::BezierCtrl1
-            {
-                let p0 = self.vertices[idx - 3].pos;
-                let p1 = self.vertices[idx - 2].pos;
-                let p2 = self.vertices[idx - 1].pos;
-                let p3 = self.vertices[idx].pos;
-                let (q1, q2, m, r1, r2) = split_cubic_bezier(p0, p1, p2, p3, best_t);
-                self.vertices[idx - 2].pos = q1;
-                self.vertices[idx - 1].pos = q2;
-                self.vertices.splice(
-                    idx..idx,
-                    [
+            match best_kind {
+                InsertKind::BezierSplit { t }
+                    if self.vertices.get(idx).map(|v| v.kind)
+                        == Some(VectorVertexKind::BezierEnd)
+                        && idx >= 3
+                        && self.vertices[idx - 1].kind == VectorVertexKind::BezierCtrl2
+                        && self.vertices[idx - 2].kind == VectorVertexKind::BezierCtrl1 =>
+                {
+                    let p0 = self.vertices[idx - 3].pos;
+                    let p1 = self.vertices[idx - 2].pos;
+                    let p2 = self.vertices[idx - 1].pos;
+                    let p3 = self.vertices[idx].pos;
+                    let (q1, q2, m, r1, r2) = split_cubic_bezier(p0, p1, p2, p3, t);
+                    self.vertices[idx - 2].pos = q1;
+                    self.vertices[idx - 1].pos = q2;
+                    self.vertices.splice(
+                        idx..idx,
+                        [
+                            VectorVertex {
+                                kind: VectorVertexKind::BezierEnd,
+                                pos: m,
+                            },
+                            VectorVertex {
+                                kind: VectorVertexKind::BezierCtrl1,
+                                pos: r1,
+                            },
+                            VectorVertex {
+                                kind: VectorVertexKind::BezierCtrl2,
+                                pos: r2,
+                            },
+                        ],
+                    );
+                    self.raw_original = None;
+                    return Some(idx);
+                }
+                InsertKind::Spline { run_start } => {
+                    // ASS requires >= 3 `s` points before `p`; keep first 3 vertices in the run as
+                    // `Spline` and insert `SplineExtend` from index `run_start + 3` onward (or after
+                    // any existing `SplineExtend`), normalizing trailing `Spline` vertices to `p` so
+                    // serialization emits valid `s ... p ...`.
+                    let has_preceding_extend = idx > run_start
+                        && self.vertices[idx - 1].kind == VectorVertexKind::SplineExtend;
+                    let ins_kind = if idx >= run_start + 3 || has_preceding_extend {
+                        VectorVertexKind::SplineExtend
+                    } else {
+                        VectorVertexKind::Spline
+                    };
+                    self.vertices.insert(
+                        idx,
                         VectorVertex {
-                            kind: VectorVertexKind::BezierEnd,
-                            pos: m,
+                            kind: ins_kind,
+                            pos,
                         },
+                    );
+                    if ins_kind == VectorVertexKind::SplineExtend {
+                        let mut k = idx + 1;
+                        while k < self.vertices.len()
+                            && matches!(
+                                self.vertices[k].kind,
+                                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+                            )
+                        {
+                            self.vertices[k].kind = VectorVertexKind::SplineExtend;
+                            k += 1;
+                        }
+                    }
+                    self.raw_original = None;
+                }
+                InsertKind::Line | InsertKind::BezierSplit { .. } => {
+                    self.vertices.insert(
+                        idx,
                         VectorVertex {
-                            kind: VectorVertexKind::BezierCtrl1,
-                            pos: r1,
+                            kind: VectorVertexKind::Line,
+                            pos,
                         },
-                        VectorVertex {
-                            kind: VectorVertexKind::BezierCtrl2,
-                            pos: r2,
-                        },
-                    ],
-                );
-                self.raw_original = None;
-                return Some(idx);
+                    );
+                    self.raw_original = None;
+                }
             }
-            self.vertices.insert(
-                idx,
-                VectorVertex {
-                    kind: VectorVertexKind::Line,
-                    pos,
-                },
-            );
-            self.raw_original = None;
         }
         best_i
     }
@@ -1141,6 +1292,72 @@ fn round_i32_edge(v: f64) -> i32 {
 #[inline]
 fn lerp_vec2(a: Vec2, b: Vec2, t: f64) -> Vec2 {
     Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// Converts a 4-control-point uniform cubic B-spline window `(s0, s1, s2, s3)` to cubic Bezier
+/// `[b0, b1, b2, b3]`, matching Aegisub `src/spline.cpp` and `libass`.
+#[inline]
+#[must_use]
+pub const fn uniform_bspline_to_bezier(s0: Vec2, s1: Vec2, s2: Vec2, s3: Vec2) -> [Vec2; 4] {
+    let b0 = Vec2::new(
+        (s0.x + 4.0 * s1.x + s2.x) / 6.0,
+        (s0.y + 4.0 * s1.y + s2.y) / 6.0,
+    );
+    let b1 = Vec2::new((2.0 * s1.x + s2.x) / 3.0, (2.0 * s1.y + s2.y) / 3.0);
+    let b2 = Vec2::new((s1.x + 2.0 * s2.x) / 3.0, (s1.y + 2.0 * s2.y) / 3.0);
+    let b3 = Vec2::new(
+        (s1.x + 4.0 * s2.x + s3.x) / 6.0,
+        (s1.y + 4.0 * s2.y + s3.y) / 6.0,
+    );
+    [b0, b1, b2, b3]
+}
+
+/// Evaluated uniform cubic B-spline span as a cubic Bezier segment plus its split index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BsplineSpan {
+    /// Cubic Bezier control points `[b0, b1, b2, b3]`.
+    pub bezier: [Vec2; 4],
+    /// Index in `VectorClipPath::vertices` at which a point split on this span should be inserted.
+    pub insert_idx: usize,
+}
+
+/// Evaluates all cubic Bezier spans of an ASS B-spline run (`s ... p ... c`) anchored at
+/// `anchor_idx` followed by contiguous `Spline` / `SplineExtend` vertices `run_start..run_end`.
+///
+/// Zero heap allocations. When `closed` is `true` (`SplineClose` follows `run_end`), wraps
+/// cyclically across all `N` points matching `libass`; otherwise emits the `N - 3` open spans.
+pub fn visit_bspline_spans(
+    verts: &[VectorVertex],
+    anchor_idx: usize,
+    run_start: usize,
+    run_end: usize,
+    closed: bool,
+    mut f: impl FnMut(BsplineSpan),
+) {
+    let tail_len = run_end.saturating_sub(run_start);
+    let total = 1 + tail_len;
+    if total < 4 || anchor_idx >= verts.len() || run_end > verts.len() {
+        return;
+    }
+    let pt = |k: usize| -> Vec2 {
+        let idx = k % total;
+        if idx == 0 {
+            verts[anchor_idx].pos
+        } else {
+            verts[run_start + idx - 1].pos
+        }
+    };
+    let span_count = if closed { total } else { total - 3 };
+    for w in 0..span_count {
+        let bezier = uniform_bspline_to_bezier(pt(w), pt(w + 1), pt(w + 2), pt(w + 3));
+        let next_ctrl = (w + 2) % total;
+        let insert_idx = if next_ctrl == 0 {
+            run_end
+        } else {
+            run_start + next_ctrl - 1
+        };
+        f(BsplineSpan { bezier, insert_idx });
+    }
 }
 
 fn split_cubic_bezier(
@@ -1617,5 +1834,46 @@ mod tests {
         let wrapped_opp = closed.vertices[5].pos;
         assert!((wrapped_opp.x - 100.0).abs() < 1e-6);
         assert!((wrapped_opp.y - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h08_07_bspline_insert_on_nearest_segment_hits_curve_and_suppresses_straight_close() {
+        // Closed square cubic B-spline: Span 2 lies along x ~ 108..133, y = 200 (midpoint (108.33, 200)).
+        // Clicking (108.0, 200.0) hits closing Span 2 and inserts `SplineExtend` before `SplineClose`.
+        let mut loop_path = VectorClipPath::parse("m 100 100 s 300 100 300 300 100 300 c", false);
+        let ins = loop_path
+            .insert_on_nearest_segment(Vec2::new(108.0, 200.0))
+            .expect("must hit closing B-spline span");
+        assert_eq!(ins, 4);
+        assert_eq!(loop_path.vertices[ins].kind, VectorVertexKind::SplineExtend);
+        assert_eq!(
+            loop_path.vertices.last().map(|v| v.kind),
+            Some(VectorVertexKind::SplineClose)
+        );
+        let mut tag = String::new();
+        loop_path.write_tag_into(&mut tag);
+        assert!(
+            tag.contains(" s ") && tag.contains(" p ") && tag.ends_with(" c)"),
+            "{tag}"
+        );
+
+        // S-curve closed B-spline from H08-07: m 100 100 s 200 50 300 150 400 100 c
+        // Span 0: b0=(200,75), b1=(233.33,83.33), b2=(266.67,116.67), b3=(300,125).
+        // Querying near Span 0 at (225, 83) hits Span 0 (`ins = 2`) and keeps `SplineClose` last.
+        let mut s_path = VectorClipPath::parse("m 100 100 s 200 50 300 150 400 100 c", false);
+        let ins0 = s_path
+            .insert_on_nearest_segment(Vec2::new(225.0, 83.0))
+            .expect("must hit interior B-spline span");
+        assert_eq!(ins0, 2);
+        assert!(matches!(
+            s_path.vertices[ins0].kind,
+            VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+        ));
+        assert_eq!(s_path.vertices.len(), 6);
+        assert_eq!(
+            s_path.vertices.last().map(|v| v.kind),
+            Some(VectorVertexKind::SplineClose),
+            "must never insert Line after SplineClose"
+        );
     }
 }
