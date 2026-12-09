@@ -590,7 +590,7 @@ impl EditorApp {
                 break;
             }
         }
-        if let Some(worker) = self.autosave_worker.take() {
+        if let Some(mut worker) = self.autosave_worker.take() {
             let results = worker.shutdown_and_flush();
             for res in results {
                 if let Err(err) = self.handle_autosave_result(res) {

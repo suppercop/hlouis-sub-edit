@@ -972,36 +972,42 @@ impl PlaybackController {
 
     #[cold]
     #[inline(never)]
+    fn finish_range_stop_cold(&mut self, new_ms: i64, reached_end: bool) -> (bool, u32, bool) {
+        let stop_frame = if self.range_end_ms > self.range_start_ms {
+            self.clamp_frame(
+                self.timecodes
+                    .time_ms_to_frame(self.range_end_ms, TimeType::End),
+            )
+            .max(self.loop_start_frame)
+        } else {
+            self.current_frame
+        };
+        self.current_time_ms = new_ms;
+        if stop_frame <= self.current_frame {
+            return (false, 0, reached_end);
+        }
+        let delta = stop_frame - self.current_frame;
+        let dropped_in_tick = if delta > 1
+            && new_ms.saturating_sub(self.exact_frame_ms(self.current_frame))
+                >= self.config.drop_threshold_ms
+        {
+            let d = delta - 1;
+            self.total_dropped_frames += u64::from(d);
+            d
+        } else {
+            0
+        };
+        self.current_frame = stop_frame;
+        self.update_frame_cache(stop_frame);
+        (true, dropped_in_tick, reached_end)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn finish_range_end_cold(&mut self, now_ns: u64, target_ms: i64) -> (bool, u32, bool) {
         let (new_ms, did_wrap, reached_end) = self.handle_range_end_cold(now_ns, target_ms);
         if !did_wrap {
-            let stop_frame = if self.range_end_ms > self.range_start_ms {
-                self.clamp_frame(
-                    self.timecodes
-                        .time_ms_to_frame(self.range_end_ms, TimeType::End),
-                )
-                .max(self.loop_start_frame)
-            } else {
-                self.current_frame
-            };
-            self.current_time_ms = new_ms;
-            if stop_frame <= self.current_frame {
-                return (false, 0, reached_end);
-            }
-            let delta = stop_frame - self.current_frame;
-            let dropped_in_tick = if delta > 1
-                && new_ms.saturating_sub(self.exact_frame_ms(self.current_frame))
-                    >= self.config.drop_threshold_ms
-            {
-                let d = delta - 1;
-                self.total_dropped_frames += u64::from(d);
-                d
-            } else {
-                0
-            };
-            self.current_frame = stop_frame;
-            self.update_frame_cache(stop_frame);
-            return (true, dropped_in_tick, reached_end);
+            return self.finish_range_stop_cold(new_ms, reached_end);
         }
         if new_ms < self.next_frame_start_ms {
             self.current_time_ms = new_ms;
@@ -1159,15 +1165,15 @@ impl PlaybackController {
             }
 
             // Handle range end / looping (re-anchoring wall clock cleanly on wrap).
-            if target_ms >= self.range_end_ms {
+            if target_ms < self.next_frame_start_ms.min(self.range_end_ms) {
+                // Fast path 1: still on the same frame and strictly before range end.
+                self.current_time_ms = target_ms;
+            } else if target_ms >= self.range_end_ms {
                 let (adv_present, adv_dropped, ended) =
                     self.finish_range_end_cold(now_ns, target_ms);
                 present_frame |= adv_present;
                 dropped_in_tick = adv_dropped;
                 reached_end = ended;
-            } else if target_ms < self.next_frame_start_ms {
-                // Fast path 1: still on the same frame (or before its exact PTS on tick 1).
-                self.current_time_ms = target_ms;
             } else if target_ms < self.after_next_frame_start_ms
                 && self.current_frame + 1 < self.total_frames
             {
@@ -1190,10 +1196,10 @@ impl PlaybackController {
         }
 
         // 3. Schedule ahead-of-time decode requests into caller's slice (0 allocations, 0 divs).
-        let req_count = self.fill_decode_queue(playing && !reached_end, decode_queue_out);
+        let playing_now = playing && !reached_end;
+        let req_count = self.fill_decode_queue(playing_now, decode_queue_out);
 
         // 4. Emit audio-view position update when frame or play state changed.
-        let playing_now = self.is_playing();
         let audio_position = if self.current_frame != self.last_notified_frame
             || playing_now != self.last_notified_playing
         {

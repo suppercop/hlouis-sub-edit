@@ -90,6 +90,8 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             crate::sign_tracker_host::sync_motion_tracker_on_open(app);
         }
         Some(ActiveDialog::FontsCheck) => {
+            app.fonts.refresh_fonts();
+            app.shell.available_fonts = app.fonts.available_fonts();
             if app.shell.fonts_check.defer_start_check_to_host
                 && app.shell.fonts_check.mode == ui_dialogs_extra::FontsCollectorMode::CheckOnly
                 && app.shell.fonts_check.report.is_none()
@@ -108,7 +110,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             app.shell.available_fonts = app.fonts.available_fonts();
             app.shell.clear_style_editor_font_refresh();
         }
-        Some(ActiveDialog::StyleManager | ActiveDialog::FontsCheck) => {
+        Some(ActiveDialog::StyleManager) => {
             app.fonts.refresh_fonts();
             app.shell.available_fonts = app.fonts.available_fonts();
         }
@@ -413,7 +415,8 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 margin_right: 0,
                 margin_top: 0,
                 margin_bottom: 0,
-                ycbcr_matrix: (vmat != YCbCrMatrix::None).then(|| vmat.as_str().to_owned()),
+                ycbcr_matrix: (vmat != script_props::YCbCrMatrix::None)
+                    .then(|| vmat.as_str().to_owned()),
             };
             app.apply_resample(&opts)?;
             let dx_s = opts.dest_x.to_string();
@@ -432,7 +435,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             let mut props = ScriptProperties::from_script(app.shell.doc.script());
             props.play_res_x = vw.max(1);
             props.play_res_y = vh.max(1);
-            if vmat != YCbCrMatrix::None {
+            if vmat != script_props::YCbCrMatrix::None {
                 props.ycbcr_matrix = Some(vmat);
             }
             let edit = props

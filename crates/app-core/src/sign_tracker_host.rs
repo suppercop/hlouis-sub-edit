@@ -595,7 +595,6 @@ fn run_tracker_worker(
 
     let mut poses = Vec::with_capacity((end - start + 1) as usize);
     let mut scratch = Vec::with_capacity(anchor_rgba.len());
-    let mut rot_scratch = Vec::new();
     let needs_rot = rot_deg.rem_euclid(360) != 0;
 
     if start < anchor {
@@ -609,9 +608,8 @@ fn run_tracker_worker(
                 if needs_rot {
                     let (_, _, rbuf) =
                         rotate_rgba_cw_u8(coded_w, coded_h, std::mem::take(&mut scratch), rot_deg);
-                    rot_scratch = rbuf;
-                    back_poses.push(back_sess.track_step(f, time_of(f), &rot_scratch, w, h));
-                    scratch = std::mem::take(&mut rot_scratch);
+                    back_poses.push(back_sess.track_step(f, time_of(f), &rbuf, w, h));
+                    scratch = rbuf;
                 } else {
                     back_poses.push(back_sess.track_step(f, time_of(f), &scratch, w, h));
                 }
@@ -634,9 +632,8 @@ fn run_tracker_worker(
             if needs_rot {
                 let (_, _, rbuf) =
                     rotate_rgba_cw_u8(coded_w, coded_h, std::mem::take(&mut scratch), rot_deg);
-                rot_scratch = rbuf;
-                poses.push(forward_session.track_step(f, time_of(f), &rot_scratch, w, h));
-                scratch = std::mem::take(&mut rot_scratch);
+                poses.push(forward_session.track_step(f, time_of(f), &rbuf, w, h));
+                scratch = rbuf;
             } else {
                 poses.push(forward_session.track_step(f, time_of(f), &scratch, w, h));
             }

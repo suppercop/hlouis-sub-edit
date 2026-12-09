@@ -212,7 +212,9 @@ impl SessionSentinel {
             let fname = entry.file_name();
             if let Some(name) = fname.to_str()
                 && name.starts_with(".hlouis_session.p")
-                && name.ends_with(".lock")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
             {
                 out.push(entry.path());
             }

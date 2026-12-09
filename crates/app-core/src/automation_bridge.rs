@@ -869,34 +869,35 @@ pub(crate) fn build_video_context(app: &mut EditorApp) -> Option<AutomationVideo
     };
     let aspect_ratio = app.shell.video.display.effective_aspect();
     let tc = app.active_video_timecodes();
-    let (fps_num, fps_den, frame_times_ms) =
-        if let Some((fps_num_u64, fps_den_u64)) = tc.cfr_rational() {
-            (
-                u32::try_from(fps_num_u64).unwrap_or(24_000),
-                u32::try_from(fps_den_u64).unwrap_or(1_001),
-                Vec::new(),
+    let (fps_num, fps_den, frame_times_ms) = if let Some((fps_num_u64, fps_den_u64)) =
+        tc.cfr_rational()
+    {
+        (
+            u32::try_from(fps_num_u64).unwrap_or(24_000),
+            u32::try_from(fps_den_u64).unwrap_or(1_001),
+            Vec::new(),
+        )
+    } else {
+        let frame_count = app.video.frame_count().max(1);
+        let mut ms = Vec::with_capacity(frame_count as usize);
+        for f in 0..frame_count {
+            ms.push(tc.frame_to_time_ms(f, keyframes::TimeType::Exact));
+        }
+        let (fps_num, fps_den) = if frame_count >= 2 {
+            let first = ms[0];
+            let last = ms[ms.len() - 1];
+            let span_ms = (last - first).max(1);
+            let num = u32::try_from(
+                ((u128::from(frame_count - 1) * 1_000_000) / u128::from(span_ms.cast_unsigned()))
+                    .clamp(1, u128::from(u32::MAX)),
             )
+            .unwrap_or(24_000);
+            (num, 1_000)
         } else {
-            let frame_count = app.video.frame_count().max(1);
-            let mut ms = Vec::with_capacity(frame_count as usize);
-            for f in 0..frame_count {
-                ms.push(tc.frame_to_time_ms(f, keyframes::TimeType::Exact));
-            }
-            let (fps_num, fps_den) = if frame_count >= 2 {
-                let first = ms[0];
-                let last = ms[ms.len() - 1];
-                let span_ms = (last - first).max(1);
-                let num = u32::try_from(
-                    ((u128::from(frame_count - 1) * 1_000_000) / span_ms.cast_unsigned())
-                        .clamp(1, u128::from(u32::MAX)),
-                )
-                .unwrap_or(24_000);
-                (num, 1_000)
-            } else {
-                (24_000, 1_001)
-            };
-            (fps_num, fps_den, ms)
+            (24_000, 1_001)
         };
+        (fps_num, fps_den, ms)
+    };
     let keyframes: Vec<i64> = app
         .active_video_keyframes()
         .into_iter()

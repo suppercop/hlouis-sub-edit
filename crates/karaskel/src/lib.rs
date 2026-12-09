@@ -467,7 +467,7 @@ impl KaraskelOutput {
     /// internal arena buffers across calls.
     pub fn parse_line_text(&mut self, text: &str, generate_furigana: bool, has_furi_style: bool) {
         self.clear();
-        let contiguous = parse_syllables_into(text, generate_furigana, has_furi_style, self);
+        let (contiguous, _) = parse_syllables_into(text, generate_furigana, has_furi_style, self);
         let syl_end = self.syllables.len();
         let mut tmp = std::mem::take(&mut self.scratch_text);
         let line_text_range = assemble_line_text_range(0, syl_end, contiguous, &mut tmp, self);
@@ -1007,89 +1007,75 @@ const fn parse_ssa_alignment(v: i32) -> Option<i32> {
     }
 }
 
-/// Resolves the effective ASS alignment (`1..=9`) for a line, honoring leading/first-wins
-/// inline `\an<1..=9>` or legacy SSA `\a<n>` override tags before falling back to `style_alignment`.
-#[inline]
+/// Extracts the first inline `\an<1..=9>` or legacy SSA `\a<n>` alignment tag inside an
+/// override block (`bytes` strictly between `{` and `}`), skipping nested `\t(...)` transforms.
+#[cold]
+#[inline(never)]
 #[must_use]
-fn effective_line_alignment(text: &str, style_alignment: i32) -> i32 {
-    let bytes = text.as_bytes();
-    if !bytes.contains(&b'{') {
-        return style_alignment;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'{' {
-            i += 1;
+fn parse_alignment_in_override_block(bytes: &[u8]) -> Option<i32> {
+    let close = bytes.len();
+    let mut j = 0usize;
+    while j < close {
+        if bytes[j] != b'\\' {
+            j += 1;
             continue;
         }
-        let Some(rel_close) = bytes[i + 1..].iter().position(|&b| b == b'}') else {
-            break;
-        };
-        let close = i + 1 + rel_close;
-        let mut j = i + 1;
-        while j < close {
-            if bytes[j] != b'\\' {
-                j += 1;
-                continue;
-            }
+        j += 1;
+        while j < close && bytes[j].is_ascii_whitespace() {
             j += 1;
-            while j < close && bytes[j].is_ascii_whitespace() {
+        }
+        if j + 1 < close && bytes[j] == b'a' && bytes[j + 1] == b'n' {
+            j += 2;
+            let mut val: i32 = 0;
+            let mut digits = 0usize;
+            while j < close && bytes[j].is_ascii_digit() {
+                val = val
+                    .saturating_mul(10)
+                    .saturating_add(i32::from(bytes[j] - b'0'));
+                digits += 1;
                 j += 1;
             }
-            if j + 1 < close && bytes[j] == b'a' && bytes[j + 1] == b'n' {
-                j += 2;
+            if digits > 0 && (1..=9).contains(&val) {
+                return Some(val);
+            }
+        } else if j < close && bytes[j] == b'a' {
+            let k = j + 1;
+            if k < close && bytes[k].is_ascii_digit() {
+                j = k;
                 let mut val: i32 = 0;
-                let mut digits = 0usize;
                 while j < close && bytes[j].is_ascii_digit() {
                     val = val
                         .saturating_mul(10)
                         .saturating_add(i32::from(bytes[j] - b'0'));
-                    digits += 1;
                     j += 1;
                 }
-                if digits > 0 && (1..=9).contains(&val) {
-                    return val;
+                if let Some(ass_an) = parse_ssa_alignment(val) {
+                    return Some(ass_an);
                 }
-            } else if j < close && bytes[j] == b'a' {
-                let k = j + 1;
-                if k < close && bytes[k].is_ascii_digit() {
-                    j = k;
-                    let mut val: i32 = 0;
-                    while j < close && bytes[j].is_ascii_digit() {
-                        val = val
-                            .saturating_mul(10)
-                            .saturating_add(i32::from(bytes[j] - b'0'));
-                        j += 1;
-                    }
-                    if let Some(ass_an) = parse_ssa_alignment(val) {
-                        return ass_an;
-                    }
-                } else {
-                    j += 1;
-                }
-            } else if j < close && bytes[j] == b't' {
-                // Skip `\t(...)` transform arguments so nested tags do not override static alignment.
+            } else {
                 j += 1;
-                while j < close && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < close && bytes[j] == b'(' {
-                    j += 1;
-                    let mut depth = 1usize;
-                    while j < close && depth > 0 {
-                        if bytes[j] == b'(' {
-                            depth += 1;
-                        } else if bytes[j] == b')' {
-                            depth -= 1;
-                        }
-                        j += 1;
+            }
+        } else if j < close && bytes[j] == b't' {
+            // Skip `\t(...)` transform arguments so nested tags do not override static alignment.
+            j += 1;
+            while j < close && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < close && bytes[j] == b'(' {
+                j += 1;
+                let mut depth = 1usize;
+                while j < close && depth > 0 {
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
                     }
+                    j += 1;
                 }
             }
         }
-        i = close + 1;
     }
-    style_alignment
+    None
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1118,7 +1104,7 @@ fn preprocess_line_into(
     };
 
     let syl_start = out.syllables.len();
-    let contiguous =
+    let (contiguous, inline_alignment) =
         parse_syllables_into(event.text(), generate_furigana, furi_style.is_some(), out);
     let syl_end = out.syllables.len();
 
@@ -1142,7 +1128,7 @@ fn preprocess_line_into(
     } else {
         style.margin_v()
     });
-    let eff_alignment = effective_line_alignment(event.text(), style.alignment());
+    let eff_alignment = inline_alignment.unwrap_or_else(|| style.alignment());
     let pos = compute_line_pos(
         out.meta.res_x,
         out.meta.res_y,
@@ -1798,7 +1784,7 @@ fn flush_syl(
     *cur_has_k = false;
     *cur_hl_start = hl_end;
     *cur_text_start = out.text_arena.len();
-    contiguous
+    (contiguous, inline_alignment)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1807,10 +1793,11 @@ fn parse_syllables_into(
     generate_furigana: bool,
     has_furi_style: bool,
     out: &mut KaraskelOutput,
-) -> bool {
+) -> (bool, Option<i32>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
+    let mut inline_alignment: Option<i32> = None;
     let mut cur_ms = 0i64;
     let mut cur_fx_range = CompactRange::EMPTY;
     let mut pending_fx: Option<&str> = None;
@@ -1911,6 +1898,10 @@ fn parse_syllables_into(
                 close += 1;
             }
             if close < len {
+                let block = &bytes[pos + 1..close];
+                if inline_alignment.is_none() && block.contains(&b'a') {
+                    inline_alignment = parse_alignment_in_override_block(block);
+                }
                 let mut i = pos + 1;
                 while i < close {
                     if bytes[i] == b'\\' {
@@ -2051,7 +2042,7 @@ fn parse_syllables_into(
             &mut cur_text_start,
         );
     }
-    contiguous
+    (contiguous, inline_alignment)
 }
 
 #[inline]

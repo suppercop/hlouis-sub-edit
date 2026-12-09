@@ -723,7 +723,12 @@ impl StyleManagerState {
         self.load_import_script_file_with_catalog(path, None)
     }
 
-    fn load_import_script_file_with_catalog(
+    /// Loads styles from an external `.ass` file on disk into `import_panel`, localizing status
+    /// messages via `catalog` when provided.
+    ///
+    /// # Errors
+    /// Returns an error message if `path` cannot be read.
+    pub fn load_import_script_file_with_catalog(
         &mut self,
         path: &Path,
         catalog: Option<&Catalog>,

@@ -435,7 +435,13 @@ fn open_subtitle_any_format_inner(
                     let mut parsed = ass_core::parse_ass(&decoded);
                     parsed.value.has_bom = decoded.starts_with('\u{FEFF}');
                     let mut all_warns = opened.warnings;
-                    all_warns.extend(parsed.warnings);
+                    all_warns.extend(parsed.warnings.into_iter().map(|w| {
+                        if w.line > 0 {
+                            format!("line {}: {}", w.line, w.message)
+                        } else {
+                            w.message
+                        }
+                    }));
                     apply_opened_subtitle_script(
                         app,
                         path,
@@ -522,7 +528,11 @@ fn apply_opened_subtitle_script(
     }
     let mut doc = DocumentController::new(script);
     if is_ass {
-        doc.associate_open_file_with_metadata(path, stamp, norm_enc, has_bom, warnings);
+        let parse_warnings: Vec<ass_core::ParseWarning> = warnings
+            .into_iter()
+            .map(|message| ass_core::ParseWarning { line: 0, message })
+            .collect();
+        doc.associate_open_file_with_metadata(path, stamp, norm_enc, has_bom, parse_warnings);
     } else {
         doc.set_encoding_metadata(norm_enc, has_bom);
     }
@@ -923,13 +933,14 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
             && vh > 0
             && (props.play_res_x != vw || props.play_res_y != vh)
         {
+            let (script_w, script_h) = (props.play_res_x, props.play_res_y);
             apply_video_mismatch_decision(
                 app,
                 &mut props,
                 video_mat,
                 ResMismatchDecision::PromptUser {
-                    script_w: props.play_res_x,
-                    script_h: props.play_res_y,
+                    script_w,
+                    script_h,
                     video_w: vw,
                     video_h: vh,
                 },
@@ -1252,7 +1263,7 @@ fn run_standard_fonts_collect<P: CoreFontProvider + FontFileProvider>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
+pub(crate) fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
     app.shell
         .doc
         .flush_amend()

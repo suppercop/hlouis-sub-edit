@@ -754,7 +754,8 @@ fn is_unc_segment_byte(b: u8) -> bool {
 /// Matches regular UNC `\\host\share\Users\` / `//host/share/Users/` or JSON-escaped UNC
 /// `\\\\host\\share\\Users\\` at `bytes[start..]` and returns the byte index immediately
 /// following the trailing separator before `<username>`.
-#[inline]
+#[cold]
+#[inline(never)]
 fn match_unc_users_prefix(bytes: &[u8], start: usize) -> Option<usize> {
     let rem = bytes.get(start..)?;
     if rem.starts_with(br"\\\\") {
@@ -828,83 +829,81 @@ pub fn redact_personal_paths(input: &str) -> String {
     let mut i = 0usize;
 
     while let Some(slash) = find_next_slash(bytes, i) {
-        // Windows JSON-escaped: `[A-Za-z]:\\Users\\` (11 bytes, first `\` at offset +2).
-        if bytes[slash] == b'\\'
-            && slash >= last_copy + 2
-            && slash + 9 <= len
-            && bytes[slash - 1] == b':'
-            && bytes[slash - 2].is_ascii_alphabetic()
-            && bytes[slash + 1] == b'\\'
-            && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
-            && bytes[slash + 7] == b'\\'
-            && bytes[slash + 8] == b'\\'
-        {
-            let m_start = slash - 2;
-            out.push_str(&input[last_copy..m_start]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 9;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if slash >= last_copy + 2
+        let b = bytes[slash];
+        let next = bytes.get(slash + 1).copied().unwrap_or(0);
+        if b == next {
+            // Double slash (`\\` or `//`): Windows JSON-escaped `<drive>:\\Users\\`, UNC, or `\\Users\\`.
+            if b == b'\\'
+                && slash >= last_copy + 2
+                && slash + 9 <= len
+                && bytes[slash - 1] == b':'
+                && bytes[slash - 2].is_ascii_alphabetic()
+                && (bytes[slash + 2] | 0x20) == b'u'
+                && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
+                && bytes[slash + 7] == b'\\'
+                && bytes[slash + 8] == b'\\'
+            {
+                let m_start = slash - 2;
+                out.push_str(&input[last_copy..m_start]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 9;
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else if let Some(after_start) = match_unc_users_prefix(bytes, slash) {
+                out.push_str(&input[last_copy..slash]);
+                out.push_str("<REDACTED_USER>");
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else if b == b'\\'
+                && slash + 9 <= len
+                && (bytes[slash + 2] | 0x20) == b'u'
+                && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
+                && bytes[slash + 7] == b'\\'
+                && bytes[slash + 8] == b'\\'
+            {
+                out.push_str(&input[last_copy..slash]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 9;
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else {
+                i = slash + 1;
+            }
+        } else if (next | 0x20) == b'u'
             && slash + 7 <= len
-            && bytes[slash - 1] == b':'
-            && bytes[slash - 2].is_ascii_alphabetic()
             && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
-            && (bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/')
         {
-            // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
-            let m_start = slash - 2;
-            out.push_str(&input[last_copy..m_start]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 7;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if let Some(after_start) = match_unc_users_prefix(bytes, slash) {
-            out.push_str(&input[last_copy..slash]);
-            out.push_str("<REDACTED_USER>");
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/home/") {
+            let sep_ok = if b == b'\\' {
+                bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/'
+            } else {
+                bytes[slash + 6] == b'/'
+            };
+            if sep_ok {
+                let has_drive = slash >= last_copy + 2
+                    && bytes[slash - 1] == b':'
+                    && bytes[slash - 2].is_ascii_alphabetic();
+                let m_start = if has_drive { slash - 2 } else { slash };
+                out.push_str(&input[last_copy..m_start]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 7;
+                let end_rel = username_segment_end(&bytes[after_start..], has_drive || b == b'\\');
+                i = after_start + end_rel;
+                last_copy = i;
+            } else {
+                i = slash + 1;
+            }
+        } else if b == b'/'
+            && next == b'h'
+            && slash + 6 <= len
+            && &bytes[slash..slash + 6] == b"/home/"
+        {
             out.push_str(&input[last_copy..slash]);
             out.push_str("<REDACTED_USER>");
             let after_start = slash + 6;
             let end_rel = username_segment_end(&bytes[after_start..], false);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'/'
-            && bytes
-                .get(slash..slash + 7)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"/users/"))
-        {
-            out.push_str(&input[last_copy..slash]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 7;
-            let end_rel = username_segment_end(&bytes[after_start..], false);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'\\'
-            && bytes
-                .get(slash..slash + 9)
-                .is_some_and(|s| s.eq_ignore_ascii_case(br"\\users\\"))
-        {
-            out.push_str(&input[last_copy..slash]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 9;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'\\'
-            && bytes
-                .get(slash..slash + 7)
-                .is_some_and(|s| s.eq_ignore_ascii_case(br"\users\"))
-        {
-            out.push_str(&input[last_copy..slash]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 7;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
             i = after_start + end_rel;
             last_copy = i;
         } else {

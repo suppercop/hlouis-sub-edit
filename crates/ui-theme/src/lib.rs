@@ -331,20 +331,6 @@ fn init_base_style(dark: bool) -> Style {
             TextStyle::Name(_) => {}
         }
     }
-    style.text_styles.insert(
-        TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
-        FontId::new(
-            DEFAULT_GRID_SIZE,
-            FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
-        ),
-    );
-    style.text_styles.insert(
-        TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
-        FontId::new(
-            DEFAULT_EDIT_BOX_SIZE,
-            FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
-        ),
-    );
 
     style
 }
@@ -385,14 +371,26 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
                 TextStyle::Monospace => {
                     *font_id = FontId::monospace(fonts.edit_box_size);
                 }
-                TextStyle::Name(name) if name.as_ref() == GRID_FONT_FAMILY_NAME => {
-                    font_id.size = fonts.grid_size;
-                }
-                TextStyle::Name(name) if name.as_ref() == EDIT_BOX_FONT_FAMILY_NAME => {
-                    font_id.size = fonts.edit_box_size;
-                }
                 TextStyle::Name(_) => {}
             }
+        }
+        if fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits() {
+            style.text_styles.insert(
+                TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
+                FontId::new(
+                    fonts.grid_size,
+                    FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
+                ),
+            );
+        }
+        if fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits() {
+            style.text_styles.insert(
+                TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
+                FontId::new(
+                    fonts.edit_box_size,
+                    FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
+                ),
+            );
         }
     }
 
@@ -591,29 +589,19 @@ mod tests {
                 style.text_styles.get(&TextStyle::Monospace),
                 Some(&FontId::monospace(ctrl.fonts().edit_box_size))
             );
-            assert_eq!(
-                style
-                    .text_styles
-                    .get(&TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)))
-                    .map(|f| f.size),
-                Some(ctrl.fonts().grid_size)
-            );
-            assert_eq!(
-                style
-                    .text_styles
-                    .get(&TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)))
-                    .map(|f| f.size),
-                Some(ctrl.fonts().edit_box_size)
-            );
 
             let fonts_defs = build_font_definitions(ctrl.fonts());
             let mut inited = false;
+            let expected_grid = ctrl.fonts().grid_size;
+            let expected_edit = ctrl.fonts().edit_box_size;
             let mut harness = Harness::new_ui(move |ui| {
                 if !inited {
                     ui.ctx().set_fonts(fonts_defs.clone());
                     ui.ctx().set_global_style(style.clone());
                     inited = true;
                 }
+                assert!((grid_font_size(ui) - expected_grid).abs() < 1e-4);
+                assert!((edit_box_font_size(ui) - expected_edit).abs() < 1e-4);
                 show_theme_sample_panel(ui, &pal);
             });
             harness.run();

@@ -1074,9 +1074,9 @@ impl EditorApp {
                 pts_ms,
                 frame,
             );
-            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
             let cur_frame = pb.current_frame();
             let cur_ms = pb.current_time_ms();
+            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
             self.shell.set_video_marker_for_current_frame(cur_ms);
             let kfs = self.shell.loaded_keyframes.clone();
             let tc = self.active_video_timecodes();

@@ -1388,10 +1388,8 @@ pub fn export_script_to_string_with_timecodes(
     let (transformed, summary) = build_exported_script_with_timecodes(script, opts, timecodes);
     // Infallible legacy wrapper; callers needing serialization errors use
     // `try_export_script_to_string_with_timecodes`.
-    let text = match serialize_in_format(&transformed, opts.format, opts.framerate.output_fps) {
-        Ok(s) => s,
-        Err(_) => String::new(),
-    };
+    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps)
+        .unwrap_or_default();
     (text, summary)
 }
 
@@ -2704,6 +2702,53 @@ fn show_export_framerate_panel(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn show_microdvd_fps_list(
+    ui: &mut Ui,
+    pending: &mut PendingMicroDvdExport,
+    timecodes: Option<&Timecodes>,
+    from_video_lbl: &str,
+    just_opened: bool,
+    moved_by_key: bool,
+    confirm: &mut bool,
+) -> bool {
+    let mut list_row_focused = false;
+    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("hlouis_export_microdvd_fps_list")
+            .min_scrolled_height(175.0)
+            .max_height(190.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (idx, choice) in EXPORT_MICRODVD_FPS_CHOICES.iter().enumerate() {
+                    let lbl = if idx == 0 { from_video_lbl } else { choice.0 };
+                    let row_enabled = idx > 0 || timecodes.is_some();
+                    let selected = pending.fps_index == idx;
+                    let resp = ui
+                        .add_enabled_ui(row_enabled, |ui| ui.selectable_label(selected, lbl))
+                        .inner;
+                    if (just_opened || moved_by_key) && selected {
+                        resp.request_focus();
+                    }
+                    if resp.has_focus() {
+                        list_row_focused = true;
+                    }
+                    if moved_by_key && selected {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                    if row_enabled && resp.clicked() {
+                        pending.fps_index = idx;
+                    }
+                    if row_enabled && resp.double_clicked() {
+                        pending.fps_index = idx;
+                        *confirm = true;
+                    }
+                }
+            });
+    });
+    list_row_focused
+}
+
 fn show_microdvd_export_modal(
     ui: &Ui,
     state: &mut ExportDialogState,
@@ -2762,42 +2807,15 @@ fn show_microdvd_export_modal(
                 pending.fps_index = count - 1;
                 moved_by_key = true;
             }
-            let mut list_row_focused = false;
-            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("hlouis_export_microdvd_fps_list")
-                    .min_scrolled_height(175.0)
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for (idx, choice) in EXPORT_MICRODVD_FPS_CHOICES.iter().enumerate() {
-                            let lbl = if idx == 0 { from_video_lbl } else { choice.0 };
-                            let row_enabled = idx > 0 || timecodes.is_some();
-                            let selected = pending.fps_index == idx;
-                            let resp = ui
-                                .add_enabled_ui(row_enabled, |ui| {
-                                    ui.selectable_label(selected, lbl)
-                                })
-                                .inner;
-                            if (just_opened || moved_by_key) && selected {
-                                resp.request_focus();
-                            }
-                            if resp.has_focus() {
-                                list_row_focused = true;
-                            }
-                            if moved_by_key && selected {
-                                resp.scroll_to_me(Some(Align::Center));
-                            }
-                            if row_enabled && resp.clicked() {
-                                pending.fps_index = idx;
-                            }
-                            if row_enabled && resp.double_clicked() {
-                                pending.fps_index = idx;
-                                confirm = true;
-                            }
-                        }
-                    });
-            });
+            let list_row_focused = show_microdvd_fps_list(
+                ui,
+                &mut pending,
+                timecodes,
+                from_video_lbl,
+                just_opened,
+                moved_by_key,
+                &mut confirm,
+            );
             handle_microdvd_footer_and_keys(
                 ui,
                 ok_lbl,

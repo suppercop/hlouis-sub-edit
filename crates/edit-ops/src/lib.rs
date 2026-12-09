@@ -902,6 +902,18 @@ pub fn cut_lines(
     Ok((text, cmd))
 }
 
+#[inline]
+fn is_blank_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.is_empty() {
+        return true;
+    }
+    if b[0] > b' ' && b[0] < 0x80 {
+        return false;
+    }
+    line.trim().is_empty()
+}
+
 /// Parses clipboard text into [`AssEvent`] rows.
 ///
 /// Lines starting with `Dialogue:` or `Comment:` (case-insensitive, tolerating optional UTF-8 BOM)
@@ -914,7 +926,7 @@ pub fn parse_clipboard_lines(clipboard: &str) -> Vec<AssEvent> {
     let mut out = Vec::with_capacity(est);
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
     for line in body.lines() {
-        if line.trim().is_empty() {
+        if is_blank_line(line) {
             continue;
         }
         if let Some(ev) = parse_ass_event_line(line) {
@@ -952,19 +964,33 @@ pub fn paste_lines(
     let est = (clipboard.len() / 64).max(4);
     let mut items = Vec::with_capacity(est);
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
+    let may_have_extradata = body.contains("{=");
     let mut offset = 0usize;
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
+    if may_have_extradata {
+        for line in body.lines() {
+            if is_blank_line(line) {
+                continue;
+            }
+            let mut ev = parse_ass_event_line(line).unwrap_or_else(|| {
+                AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
+            });
+            if ev.text().as_bytes().starts_with(b"{=") {
+                strip_leading_extradata_prefix(&mut ev);
+            }
+            items.push((insert_at + offset, ev));
+            offset += 1;
         }
-        let mut ev = parse_ass_event_line(line).unwrap_or_else(|| {
-            AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
-        });
-        if ev.text().as_bytes().starts_with(b"{=") {
-            strip_leading_extradata_prefix(&mut ev);
+    } else {
+        for line in body.lines() {
+            if is_blank_line(line) {
+                continue;
+            }
+            let ev = parse_ass_event_line(line).unwrap_or_else(|| {
+                AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
+            });
+            items.push((insert_at + offset, ev));
+            offset += 1;
         }
-        items.push((insert_at + offset, ev));
-        offset += 1;
     }
     if items.is_empty() {
         Ok(EditCommand::Batch(Vec::new()))

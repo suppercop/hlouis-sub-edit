@@ -667,10 +667,14 @@ impl EditorApp {
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
     fn attach_second_sub_ctrl(&mut self, mut ctrl: SecondSubController) {
         let was_video_second = video_target_is_second(self);
+        if self
+            .second_sub
+            .as_ref()
+            .is_some_and(|s| s.edit_target == EditTarget::Second)
+        {
+            self.commit_pending_editbox_time_if_needed();
+        }
         if let Some(ref mut old_sec) = self.second_sub {
-            if old_sec.edit_target == EditTarget::Second {
-                self.commit_pending_editbox_time_if_needed();
-            }
             let _ = self
                 .shell
                 .editbox
