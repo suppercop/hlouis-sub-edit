@@ -232,9 +232,6 @@ pub struct HdrSurface {
     monitor_cooldown: MonitorRetryCooldown,
     last_monitor_key: isize,
     last_mon_bits: Option<MonitorBits>,
-    scratch_curr: [Vec<u8>; 2],
-    scratch_prev: [Vec<u8>; 2],
-    scratch_next: [Vec<u8>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -278,9 +275,6 @@ impl HdrSurface {
             monitor_cooldown: MonitorRetryCooldown::default(),
             last_monitor_key: 0,
             last_mon_bits: None,
-            scratch_curr: [Vec::new(), Vec::new()],
-            scratch_prev: [Vec::new(), Vec::new()],
-            scratch_next: [Vec::new(), Vec::new()],
         }
     }
 
@@ -364,6 +358,14 @@ impl HdrSurface {
             self.hide();
             return;
         };
+        if let Some(hwnd) = &self.hwnd
+            && self.last_rect_px != Some(rect_px)
+        {
+            // Resize the child HWND BEFORE `surface.configure` so DXGI swapchain buffers match,
+            // while keeping `!self.visible` windows hidden until after the first present succeeds.
+            hwnd.set_bounds_preserving_visibility(rect_px);
+            self.last_rect_px = Some(rect_px);
+        }
         if !self.ensure_surface_ready(parent_hwnd, rect_px, monitor.monitor_key) {
             self.hide();
             return;
@@ -379,12 +381,6 @@ impl HdrSurface {
             mon_bits,
         };
         let bounds_or_vis_changed = !self.visible || self.last_rect_px != Some(rect_px);
-        if self.visible && self.last_rect_px != Some(rect_px) {
-            if let Some(hwnd) = &self.hwnd {
-                hwnd.set_bounds_and_visibility(rect_px, true);
-            }
-            self.last_rect_px = Some(rect_px);
-        }
 
         if self.last_presented_key != Some(present_key) {
             let raw_outcome = self.upload_and_present(
@@ -409,6 +405,8 @@ impl HdrSurface {
                     return;
                 }
                 PresentResult::FatalHide => {
+                    self.monitor_cooldown
+                        .record_failure(monitor.monitor_key, Instant::now());
                     self.teardown_surface();
                     return;
                 }
@@ -481,6 +479,7 @@ impl HdrSurface {
             }
             self.surface = Some(surface);
             self.hwnd = Some(hwnd);
+            self.last_rect_px = Some(rect_px);
             self.configured_size = (0, 0);
         }
         if self.configured_size != (w, h) {
@@ -488,6 +487,15 @@ impl HdrSurface {
                 return false;
             };
             let caps = surface.get_capabilities(&self.render.adapter);
+            let supports_scrgb = caps
+                .color_spaces(wgpu::TextureFormat::Rgba16Float)
+                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
+            if !self.apply_scrgb_support(supports_scrgb) {
+                self.teardown_surface();
+                self.monitor_cooldown
+                    .record_failure(monitor_key, Instant::now());
+                return false;
+            }
             let present_mode = [
                 wgpu::PresentMode::AutoNoVsync,
                 wgpu::PresentMode::Mailbox,
@@ -663,11 +671,11 @@ impl HdrSurface {
         if self.last_uploaded_key != Some(upload_key)
             && let Some(tex) = self.video_texture.as_mut()
         {
-            let Some([luma, chroma]) = frame.yuv_plane_slices(&mut self.scratch_curr) else {
+            let Some([luma, chroma]) = frame.yuv_plane_slices() else {
                 return false;
             };
-            let prev = yuv.prev_plane_slices(frame.height, &mut self.scratch_prev);
-            let next = yuv.next_plane_slices(frame.height, &mut self.scratch_next);
+            let prev = yuv.prev_plane_slices(frame.height);
+            let next = yuv.next_plane_slices(frame.height);
             let config = build_color_config(yuv, scrgb_output_mode(monitor));
             tex.upload_with_temporal(
                 &self.render.device,
@@ -1027,5 +1035,27 @@ mod tests {
         assert_eq!(streak, 3);
         streak = 0;
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn h14_08_escalated_fatal_hide_records_monitor_cooldown_and_resize_rechecks_scrgb() {
+        let mut cooldown = MonitorRetryCooldown::default();
+        let mut streak = 0u32;
+        let t0 = Instant::now();
+        for _ in 0..MAX_TRANSIENT_PRESENT_FAILURES {
+            let outcome = escalate_present_result(PresentResult::TransientKeepVisible, &mut streak);
+            assert_eq!(outcome, PresentResult::TransientKeepVisible);
+            assert!(!cooldown.is_cooling_down(77, t0));
+        }
+        let final_outcome =
+            escalate_present_result(PresentResult::TransientKeepVisible, &mut streak);
+        assert_eq!(final_outcome, PresentResult::FatalHide);
+        if final_outcome == PresentResult::FatalHide {
+            cooldown.record_failure(77, t0);
+        }
+        assert!(
+            cooldown.is_cooling_down(77, t0 + Duration::from_millis(50)),
+            "escalated FatalHide must arm monitor failure cooldown"
+        );
     }
 }

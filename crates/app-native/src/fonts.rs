@@ -343,9 +343,106 @@ struct CachedRenderer {
 
 /// Synchronous libass compositor (same engine the video worker uses), caching the parsed track
 /// until the script model or target frame dimensions change (zero serialization/allocations on steady frames).
-#[derive(Default)]
 pub struct LibassRenderer {
     inner: RefCell<Option<CachedRenderer>>,
+    sar: Cell<(u32, u32)>,
+    rotation_deg: Cell<i32>,
+}
+
+impl Default for LibassRenderer {
+    fn default() -> Self {
+        Self {
+            inner: RefCell::new(None),
+            sar: Cell::new((1, 1)),
+            rotation_deg: Cell::new(0),
+        }
+    }
+}
+
+impl LibassRenderer {
+    /// Configures sample aspect ratio (`num:den`) and clockwise display rotation (`0/90/180/270`)
+    /// applied by [`SubtitleRenderer::render_over_frame`].
+    pub fn set_transform(&self, sar: (u32, u32), rotation_deg: i32) {
+        self.sar.set(sar);
+        self.rotation_deg.set(rotation_deg);
+    }
+
+    /// Renders `script` at `time_ms` onto coded `frame_rgba` (`width * height * 4`) using
+    /// explicit `sar` and `rotation_deg`, surfacing any libass errors instead of ignoring them.
+    pub fn render_over_frame_transformed(
+        &self,
+        script: &ScriptFile,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+        sar: (u32, u32),
+        rotation_deg: i32,
+        frame_rgba: &mut [u8],
+    ) -> Result<Vec<SubtitleBBox>, String> {
+        let digest = script_digest128(script);
+        let norm_rot = rotation_deg.rem_euclid(360);
+        let (disp_w, disp_h) = if norm_rot == 90 || norm_rot == 270 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut slot = self.inner.borrow_mut();
+        if let Some(cached) = slot.as_mut() {
+            crate::video_player::configure_renderer_geometry(
+                &mut cached.renderer,
+                disp_w,
+                disp_h,
+                sar,
+                norm_rot,
+            );
+            cached.width = disp_w;
+            cached.height = disp_h;
+            if cached.digest != digest {
+                serialize_ass_into(script, &mut cached.scratch);
+                #[cfg(test)]
+                {
+                    cached.serialize_count += 1;
+                }
+                if cached.text != cached.scratch {
+                    cached
+                        .renderer
+                        .load_ass_memory(&cached.scratch)
+                        .map_err(|e| e.to_string())?;
+                    std::mem::swap(&mut cached.text, &mut cached.scratch);
+                }
+                cached.digest = digest;
+            }
+        } else {
+            let mut renderer = AssSubRenderer::new(disp_w, disp_h).map_err(|e| e.to_string())?;
+            crate::video_player::configure_renderer_geometry(
+                &mut renderer,
+                disp_w,
+                disp_h,
+                sar,
+                norm_rot,
+            );
+            let mut text = String::new();
+            serialize_ass_into(script, &mut text);
+            renderer.load_ass_memory(&text).map_err(|e| e.to_string())?;
+            *slot = Some(CachedRenderer {
+                digest,
+                text,
+                scratch: String::new(),
+                width: disp_w,
+                height: disp_h,
+                renderer,
+                #[cfg(test)]
+                serialize_count: 1,
+            });
+        }
+        if let Some(cached) = slot.as_mut() {
+            cached
+                .renderer
+                .render_and_blend_rotated_rgba(time_ms, frame_rgba, width, height, norm_rot)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Vec::new())
+    }
 }
 
 impl SubtitleRenderer for LibassRenderer {
@@ -357,54 +454,21 @@ impl SubtitleRenderer for LibassRenderer {
         height: u32,
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox> {
-        let digest = script_digest128(script);
-        let mut slot = self.inner.borrow_mut();
-        if let Some(cached) = slot.as_mut() {
-            if cached.width != width || cached.height != height {
-                cached.renderer.resize(width, height);
-                cached.width = width;
-                cached.height = height;
+        match self.render_over_frame_transformed(
+            script,
+            time_ms,
+            width,
+            height,
+            self.sar.get(),
+            self.rotation_deg.get(),
+            frame_rgba,
+        ) {
+            Ok(boxes) => boxes,
+            Err(err) => {
+                eprintln!("libass render_over_frame error: {err}");
+                Vec::new()
             }
-            if cached.digest != digest {
-                serialize_ass_into(script, &mut cached.scratch);
-                #[cfg(test)]
-                {
-                    cached.serialize_count += 1;
-                }
-                if cached.text != cached.scratch {
-                    if cached.renderer.load_ass_memory(&cached.scratch).is_err() {
-                        return Vec::new();
-                    }
-                    std::mem::swap(&mut cached.text, &mut cached.scratch);
-                }
-                cached.digest = digest;
-            }
-        } else {
-            let Ok(mut renderer) = AssSubRenderer::new(width, height) else {
-                return Vec::new();
-            };
-            let mut text = String::new();
-            serialize_ass_into(script, &mut text);
-            if renderer.load_ass_memory(&text).is_err() {
-                return Vec::new();
-            }
-            *slot = Some(CachedRenderer {
-                digest,
-                text,
-                scratch: String::new(),
-                width,
-                height,
-                renderer,
-                #[cfg(test)]
-                serialize_count: 1,
-            });
         }
-        if let Some(cached) = slot.as_mut() {
-            let _ = cached
-                .renderer
-                .render_and_blend_rgba(time_ms, frame_rgba, width, height);
-        }
-        Vec::new()
     }
 }
 
@@ -509,6 +573,43 @@ mod tests {
         assert_eq!(
             fonts::FontProvider::has_font(&provider, &bold_italic_spec),
             provider.has_font_with_style("Arial", 700, true)
+        );
+    }
+
+    #[test]
+    fn h14_04_libass_renderer_applies_optional_sar_and_rotation_transform() {
+        let ass = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 160\n",
+            "PlayResY: 320\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 40 0 40 40 0 40{\\p0}\n",
+        );
+        let script = ass_core::parse_ass(ass).value;
+        let renderer = LibassRenderer::default();
+        // Coded 320x160 rotated 90 CW displays as 160x320; top-left (10,10) in upright display
+        // maps near top-right in coded 320x160!
+        let mut coded = vec![0u8; 320 * 160 * 4];
+        renderer.set_transform((4, 3), 90);
+        renderer.render_over_frame(&script, 1000, 320, 160, &mut coded);
+        let non_zero = coded.chunks_exact(4).filter(|p| p[0] > 128).count();
+        assert!(
+            non_zero > 50,
+            "rotated subtitle should render non-zero pixels"
+        );
+        // Upright (15..40, 15..40) under 90deg CW is around coded y = 160 - 1 - 15..40, x = 15..40?
+        // Wait: 90 CW rotates (coded_x, coded_y) -> (disp_x = H - 1 - coded_y, disp_y = coded_x).
+        // So upright top-left (disp_x=15..40, disp_y=15..40) sits at coded_x=15..40, coded_y=119..145,
+        // NOT near coded_y=15..40 where unrotated (10,10) sits!
+        let unrotated_tl = coded[(25 * 320 + 25) * 4];
+        assert_eq!(
+            unrotated_tl, 0,
+            "unrotated top-left must stay untouched when rotated 90deg"
         );
     }
 }

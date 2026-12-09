@@ -548,26 +548,43 @@ mod ffi {
             let mut err_info = err.as_info();
 
             let track_idx = if track >= 0 {
+                if let Ok(tracks) = crate::list_video_tracks(path)
+                    && !tracks.iter().any(|t| t.stream_index == track)
+                {
+                    return Err(MediaError::InvalidMetadata);
+                }
                 c_int::from(track)
             } else if track < -1 {
-                let want = usize::try_from(-track - 1).map_err(|_| MediaError::InvalidMetadata)?;
-                let types = crate::track_types(path)?;
-                types
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &ty)| ty == 0)
-                    .nth(want)
-                    .and_then(|(idx, _)| c_int::try_from(idx).ok())
+                let want = track
+                    .checked_neg()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(MediaError::InvalidMetadata)?;
+                crate::list_video_tracks(path)?
+                    .get(want)
+                    .and_then(|t| c_int::try_from(t.stream_index).ok())
                     .ok_or(MediaError::InvalidMetadata)?
             } else {
-                // SAFETY: `index.0` is valid.
-                let first = unsafe {
-                    FFMS_GetFirstTrackOfType(index.0.as_ptr(), FFMS_TYPE_VIDEO, &raw mut err_info)
-                };
-                if first < 0 {
-                    return Err(MediaError::Ffms(err.message()));
+                match crate::list_video_tracks(path) {
+                    Ok(tracks) => tracks
+                        .first()
+                        .and_then(|t| c_int::try_from(t.stream_index).ok())
+                        .ok_or(MediaError::InvalidMetadata)?,
+                    Err(_) => {
+                        // SAFETY: `index.0` is valid.
+                        let first = unsafe {
+                            FFMS_GetFirstTrackOfType(
+                                index.0.as_ptr(),
+                                FFMS_TYPE_VIDEO,
+                                &raw mut err_info,
+                            )
+                        };
+                        if first < 0 {
+                            return Err(MediaError::Ffms(err.message()));
+                        }
+                        first
+                    }
                 }
-                first
             };
 
             let threads = std::thread::available_parallelism()
@@ -1167,5 +1184,83 @@ mod tests {
         let (num, den) = normalize_fps_pair(0, 0);
         assert!(sanitize_frame_pts_ms(&mut pts_ms, num, den));
         assert_eq!(pts_ms, vec![0, 42, 83, 125, 167]);
+    }
+
+    #[test]
+    fn h13_07_raw_video_source_guards_i32_min_and_skips_attached_pics() {
+        let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+                    |_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    std::path::PathBuf::from,
+                );
+                let exe = native.join("tools").join("ffmpeg.exe");
+                exe.exists().then_some(exe)
+            });
+        let Some(ffmpeg) = ffmpeg else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis-w17-raw-track-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cover = dir.join("cover.png");
+        let clip = dir.join("attached_first.mkv");
+        let s1 = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=32x32:d=0.04",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .status()
+            .expect("generate cover");
+        assert!(s1.success());
+        let s2 = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&cover)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x48:r=24:d=0.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-disposition:v:0",
+                "attached_pic",
+                "-c:v:0",
+                "png",
+                "-c:v:1",
+                "ffv1",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("mux clip with attached_pic");
+        assert!(s2.success());
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            FfmsVideo::open_track_with_progress(&clip, i32::MIN, &cancel, |_, _| {}),
+            Err(MediaError::InvalidMetadata)
+        ));
+        let v = FfmsVideo::open_track_with_progress(&clip, -1, &cancel, |_, _| {})
+            .expect("open real video track skipping attached picture");
+        assert_eq!((v.info().width, v.info().height), (64, 48));
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

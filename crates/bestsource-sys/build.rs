@@ -180,7 +180,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\ninline thread_local bool g_allow_nonref_skip = true;\nstruct ScopedDisableNonRefSkip {\n    bool Prev = g_allow_nonref_skip;\n    ScopedDisableNonRefSkip() noexcept { g_allow_nonref_skip = false; }\n    ~ScopedDisableNonRefSkip() { g_allow_nonref_skip = Prev; }\n};\n}",
+        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool IsAllPtsNonDecreasing() noexcept;\nbool IsUniqueAnchorPts(int64_t frame_pts) noexcept;\nbool LookupD3D11AnchorHash(int64_t pts, uint8_t *out_hash, size_t out_len) noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\ninline thread_local bool g_allow_nonref_skip = true;\nstruct ScopedDisableNonRefSkip {\n    bool Prev = g_allow_nonref_skip;\n    ScopedDisableNonRefSkip() noexcept { g_allow_nonref_skip = false; }\n    ~ScopedDisableNonRefSkip() { g_allow_nonref_skip = Prev; }\n};\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -295,7 +295,7 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
-        "    if (bs_shim_hooks::ConsumeDecoderReset()) {\n        FrameCache.Clear();\n        for (auto &Decoder : Decoders)\n            Decoder.reset();\n        BadSeekLocations.clear();\n        LinearMode = false;\n    }\n\n    const auto D3D11AnchorLookup = [](const void *Ctx, int64_t Pts, uint8_t *OutHash, size_t OutLen) -> bool {\n        if (!Ctx || Pts == AV_NOPTS_VALUE)\n            return false;\n        const auto &Frames = *static_cast<const decltype(TrackIndex.Frames) *>(Ctx);\n        if (Frames.empty())\n            return false;\n        auto It = std::lower_bound(Frames.begin(), Frames.end(), Pts,\n            [](const auto &FI, int64_t P) { return FI.PTS < P; });\n        if (It == Frames.end() || It->PTS != Pts)\n            return false;\n        if (It != Frames.begin() && (It - 1)->PTS == Pts)\n            return false;\n        if ((It + 1) != Frames.end() && (It + 1)->PTS == Pts)\n            return false;\n        if (It->Hash.size() != OutLen)\n            return false;\n        memcpy(OutHash, It->Hash.data(), OutLen);\n        return true;\n    };\n    bs_d3d11_anchor::ScopedLookup D3D11AnchorScope(\n        bs_shim_hooks::CanIdentifyAnchorByPts() ? static_cast<bs_d3d11_anchor::LookupFn>(D3D11AnchorLookup) : nullptr,\n        &TrackIndex.Frames);\n\n    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
+        "    if (bs_shim_hooks::ConsumeDecoderReset()) {\n        FrameCache.Clear();\n        for (auto &Decoder : Decoders)\n            Decoder.reset();\n        BadSeekLocations.clear();\n        LinearMode = false;\n    }\n\n    const auto D3D11AnchorLookup = [](const void *Ctx, int64_t Pts, uint8_t *OutHash, size_t OutLen) -> bool {\n        if (!Ctx || !OutHash || Pts == AV_NOPTS_VALUE)\n            return false;\n        if (!bs_shim_hooks::IsAllPtsNonDecreasing())\n            return bs_shim_hooks::LookupD3D11AnchorHash(Pts, OutHash, OutLen);\n        const auto &Frames = *static_cast<const decltype(TrackIndex.Frames) *>(Ctx);\n        if (Frames.empty())\n            return false;\n        auto It = std::lower_bound(Frames.begin(), Frames.end(), Pts,\n            [](const auto &FI, int64_t P) { return FI.PTS < P; });\n        if (It == Frames.end() || It->PTS != Pts)\n            return false;\n        if (It != Frames.begin() && (It - 1)->PTS == Pts)\n            return false;\n        if ((It + 1) != Frames.end() && (It + 1)->PTS == Pts)\n            return false;\n        if (It->Hash.size() != OutLen)\n            return false;\n        memcpy(OutHash, It->Hash.data(), OutLen);\n        return true;\n    };\n    bs_d3d11_anchor::ScopedLookup D3D11AnchorScope(\n        bs_shim_hooks::CanIdentifyAnchorByPts() ? static_cast<bs_d3d11_anchor::LookupFn>(D3D11AnchorLookup) : nullptr,\n        &TrackIndex.Frames);\n\n    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
         "reset decoder state on backend change",
     );
     patch_once(
@@ -375,9 +375,11 @@ fn patch_d3d11(text: &mut String) {
                 (!bs_shim_hooks::IsSequentialDisplayFrame(N) &&
                  !(TrackIndex.Frames[N].PTS != AV_NOPTS_VALUE &&
                    F->GetAVFrame()->pts == TrackIndex.Frames[N].PTS &&
-                   (N == 0 || TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS) &&
-                   (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
-                    TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS)) &&
+                   (bs_shim_hooks::IsAllPtsNonDecreasing()
+                        ? ((N == 0 || TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS) &&
+                           (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                            TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS))
+                        : bs_shim_hooks::IsUniqueAnchorPts(TrackIndex.Frames[N].PTS))) &&
                  TrackIndex.Frames[N].Hash != HashDecodedFrame(nullptr, F->GetAVFrame())))) {
         throw BestSourceHWDecoderException("D3D11VA cached frame does not match the software index");
     }"#,
@@ -392,9 +394,11 @@ fn patch_d3d11(text: &mut String) {
     const bool SequentialDisplay = bs_shim_hooks::IsSequentialDisplayFrame(N) &&
         SeekFrame < 0 && Decoder && Decoder->GetFrameNumber() == N && N > 0 &&
         TrackIndex.Frames[N - 1].PTS != AV_NOPTS_VALUE &&
-        TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS &&
-        (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
-         TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS);",
+        (bs_shim_hooks::IsAllPtsNonDecreasing()
+             ? (TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS &&
+                (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                 TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS))
+             : bs_shim_hooks::IsUniqueAnchorPts(TrackIndex.Frames[N].PTS));",
         "D3D11VA recognize exact sequential playback",
     );
     patch_once(
@@ -405,9 +409,11 @@ fn patch_d3d11(text: &mut String) {
                 FrameNumber >= 0 && FrameNumber < static_cast<int64_t>(TrackIndex.Frames.size()) &&
                 TrackIndex.Frames[FrameNumber].PTS != AV_NOPTS_VALUE &&
                 Frame->pts == TrackIndex.Frames[FrameNumber].PTS &&
-                (FrameNumber == 0 || TrackIndex.Frames[FrameNumber - 1].PTS < Frame->pts) &&
-                (FrameNumber + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
-                 Frame->pts < TrackIndex.Frames[FrameNumber + 1].PTS);
+                (bs_shim_hooks::IsAllPtsNonDecreasing()
+                     ? ((FrameNumber == 0 || TrackIndex.Frames[FrameNumber - 1].PTS < Frame->pts) &&
+                        (FrameNumber + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                         Frame->pts < TrackIndex.Frames[FrameNumber + 1].PTS))
+                     : bs_shim_hooks::IsUniqueAnchorPts(Frame->pts));
             if (!Frame || MissingTargetPixels || (!((SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) || UniqueIndexedPts) &&
                            TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
         "D3D11VA skip the hash on timestamp-matched sequential playback",
@@ -439,7 +445,7 @@ fn patch_audio_header(audio_header: &Path, out_dir: &Path) {
     patch_once(
         &mut header,
         "    bool SkipFrames(int64_t Count);",
-        "    int GetSeekPreroll() const;\n    bool SkipFrames(int64_t Count);",
+        "    int GetSeekPreroll() const;\n    int GetCodecBitsPerSample() const;\n    bool SkipFrames(int64_t Count);",
         "audiosource seek preroll",
     );
     patch_once(
@@ -523,7 +529,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
 
     // FFmpeg 9.1 (lavc 63.23.102): decoders such as AAC may raise AVCodecContext.seek_preroll
     // beyond codecpar->seek_preroll.
-    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    const int StreamPreroll = FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n    const int CodecPreroll = CodecContext ? CodecContext->seek_preroll : 0;\n    return StreamPreroll > CodecPreroll ? StreamPreroll : CodecPreroll;\n}\n");
+    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    const int StreamPreroll = FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n    const int CodecPreroll = CodecContext ? CodecContext->seek_preroll : 0;\n    return StreamPreroll > CodecPreroll ? StreamPreroll : CodecPreroll;\n}\n\nint LWAudioDecoder::GetCodecBitsPerSample() const {\n    if (!FormatContext || TrackNumber < 0 || TrackNumber >= static_cast<int>(FormatContext->nb_streams))\n        return 0;\n    const AVCodecParameters *Par = FormatContext->streams[TrackNumber]->codecpar;\n    const int Raw = (CodecContext && CodecContext->bits_per_raw_sample > 0)\n        ? CodecContext->bits_per_raw_sample\n        : (Par ? Par->bits_per_raw_sample : 0);\n    if (Raw > 0)\n        return Raw;\n    return (Par && Par->bits_per_coded_sample > 0) ? Par->bits_per_coded_sample : 0;\n}\n");
     let out = out_dir.join("audiosource.cpp");
     std::fs::write(&out, text).expect("write patched audiosource.cpp");
     out

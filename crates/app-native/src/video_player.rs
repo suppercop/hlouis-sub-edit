@@ -80,6 +80,7 @@ pub enum PlayerCmd {
     SetLoop(bool),
     SetHdrMode(settings::HdrDisplayMode),
     SetDeinterlaceMode(settings::DeinterlaceMode),
+    DisableHardware,
     SetFrameCacheBudgetMb(u64),
     PrefetchFrame(usize),
     UpdateIndexSettings {
@@ -119,20 +120,11 @@ impl ReadyFrame {
         }
     }
 
-    /// Borrows `(Y, UV)` plane slices with zero copies when tightly packed (supporting both
-    /// zero-copy pooled `OwnedDisplayFrame` planes and legacy flat `curr_planes`).
-    pub(crate) fn yuv_plane_slices<'a>(
-        &'a self,
-        scratch: &'a mut [Vec<u8>; 2],
-    ) -> Option<[&'a [u8]; 2]> {
+    /// Borrows `(Y, UV)` plane slices without copying row padding (`raw_slice()` + `stride()`).
+    pub(crate) fn yuv_plane_slices(&self) -> Option<[&[u8]; 2]> {
         let yuv = self.yuv.as_ref()?;
         let len_y = (yuv.strides[0] as usize).checked_mul(self.height as usize)?;
-        resolve_hw_plane_slices(
-            yuv.hw_frame.as_deref(),
-            Some(self.hw_plane_bytes()),
-            len_y,
-            scratch,
-        )
+        resolve_hw_plane_slices(yuv.hw_frame.as_deref(), Some(self.hw_plane_bytes()), len_y)
     }
 
     pub(crate) fn software_rgba(&self) -> &[u8] {
@@ -163,14 +155,9 @@ pub(crate) fn resolve_hw_plane_slices<'a>(
     hw: Option<&'a media::OwnedDisplayFrame>,
     flat: Option<&'a [u8]>,
     len_y: usize,
-    scratch: &'a mut [Vec<u8>; 2],
 ) -> Option<[&'a [u8]; 2]> {
     if let Some(owned) = hw {
-        let [s0, s1] = scratch;
-        return Some([
-            owned.planes[0].packed_cow(s0),
-            owned.planes[1].packed_cow(s1),
-        ]);
+        return Some([owned.planes[0].raw_slice(), owned.planes[1].raw_slice()]);
     }
     let (y, uv) = flat?.split_at_checked(len_y)?;
     Some([y, uv])
@@ -216,31 +203,21 @@ pub struct ReadyYuv {
 }
 
 impl ReadyYuv {
-    pub(crate) fn prev_plane_slices<'a>(
-        &'a self,
-        height: u32,
-        scratch: &'a mut [Vec<u8>; 2],
-    ) -> Option<[&'a [u8]; 2]> {
+    pub(crate) fn prev_plane_slices(&self, height: u32) -> Option<[&[u8]; 2]> {
         let len_y = (self.strides[0] as usize).checked_mul(height as usize)?;
         resolve_hw_plane_slices(
             self.hw_prev.as_deref(),
             self.prev_planes.as_deref().map(Vec::as_slice),
             len_y,
-            scratch,
         )
     }
 
-    pub(crate) fn next_plane_slices<'a>(
-        &'a self,
-        height: u32,
-        scratch: &'a mut [Vec<u8>; 2],
-    ) -> Option<[&'a [u8]; 2]> {
+    pub(crate) fn next_plane_slices(&self, height: u32) -> Option<[&[u8]; 2]> {
         let len_y = (self.strides[0] as usize).checked_mul(height as usize)?;
         resolve_hw_plane_slices(
             self.hw_next.as_deref(),
             self.next_planes.as_deref().map(Vec::as_slice),
             len_y,
-            scratch,
         )
     }
 }
@@ -674,6 +651,11 @@ impl VideoPlayerHandle {
         self.send(PlayerCmd::SetFrameCacheBudgetMb(max_mb))
     }
 
+    /// Disables D3D11VA hardware output on the worker after GPU preview fallback (`H14-07`/`H13-10`).
+    pub fn disable_hardware(&self) -> Result<(), String> {
+        self.send(PlayerCmd::DisableHardware)
+    }
+
     /// Hints the worker to lazily warm `target` into `clean_paused_cache` while idle (`#174`).
     pub fn prefetch_frame(&self, target: usize) -> Result<(), String> {
         self.send(PlayerCmd::PrefetchFrame(target))
@@ -1029,7 +1011,7 @@ pub(crate) fn effective_libass_par(sar: (u32, u32), rotation_deg: i32) -> f64 {
     }
 }
 
-fn configure_renderer_geometry(
+pub(crate) fn configure_renderer_geometry(
     renderer: &mut AssSubRenderer,
     disp_w: u32,
     disp_h: u32,
@@ -1235,29 +1217,27 @@ impl WorkerState {
         }
     }
 
+    fn recycle_clean_paused_frame(&mut self, mut clean: CleanPausedFrame) {
+        if !clean.rgba.is_empty() {
+            self.buffer_pool.push(clean.rgba);
+        } else if let Some(yuv) = clean.yuv.take()
+            && let Some(curr) = yuv.curr_planes
+            && let Ok(vec) = Arc::try_unwrap(curr)
+        {
+            self.buffer_pool.push(vec);
+        }
+    }
+
     fn park_lookahead(&mut self) {
         let mut bytes: usize = self
             .clean_paused_cache
             .iter()
             .map(CleanPausedFrame::byte_len)
             .sum();
-        // Keep the nearest future frames when the paused cache cannot hold the whole queue.
+        // Keep the nearest future frames when the paused cache cannot hold the whole queue,
+        // accounting for full `CleanPausedFrame::byte_len()` and deduplicating `frame_index`.
         while let Some(frame) = self.lookahead.pop_front() {
-            let len = frame
-                .yuv
-                .as_ref()
-                .and_then(|y| {
-                    y.hw_frame
-                        .as_deref()
-                        .map(media::OwnedDisplayFrame::byte_len)
-                })
-                .unwrap_or_else(|| frame.hw_plane_bytes().len());
-            if bytes.saturating_add(len) > self.frame_cache_max_bytes {
-                self.recycle_ready_frame(frame);
-                break;
-            }
-            bytes = bytes.saturating_add(len);
-            self.clean_paused_cache.push_back(CleanPausedFrame {
+            let candidate = CleanPausedFrame {
                 frame_index: frame.frame_index,
                 source_pts: frame.source_pts,
                 pts_ms: frame.pts_ms,
@@ -1265,7 +1245,25 @@ impl WorkerState {
                 height: frame.height,
                 rgba: frame.rgba,
                 yuv: frame.yuv,
-            });
+            };
+            let cand_bytes = candidate.byte_len();
+            let dup_bytes: usize = self
+                .clean_paused_cache
+                .iter()
+                .filter(|c| c.frame_index == candidate.frame_index)
+                .map(CleanPausedFrame::byte_len)
+                .sum();
+            let projected = bytes.saturating_sub(dup_bytes).saturating_add(cand_bytes);
+            if projected > self.frame_cache_max_bytes {
+                self.recycle_clean_paused_frame(candidate);
+                break;
+            }
+            if dup_bytes > 0 {
+                self.clean_paused_cache
+                    .retain(|c| c.frame_index != candidate.frame_index);
+            }
+            bytes = projected;
+            self.clean_paused_cache.push_back(candidate);
         }
         self.discard_lookahead();
     }
@@ -1484,7 +1482,12 @@ impl WorkerState {
         decode_ms: f32,
     ) -> ReadyFrame {
         let sample_bytes = if depth == 10 { 2 } else { 1 };
-        let strides = [width * sample_bytes, width.div_ceil(2) * 2 * sample_bytes];
+        let packed_strides = [width * sample_bytes, width.div_ceil(2) * 2 * sample_bytes];
+        let strides = hw_frame.as_deref().map_or(packed_strides, |owned| {
+            let s0 = u32::try_from(owned.planes[0].stride()).unwrap_or(packed_strides[0]);
+            let s1 = u32::try_from(owned.planes[1].stride()).unwrap_or(packed_strides[1]);
+            [s0.max(packed_strides[0]), s1.max(packed_strides[1])]
+        });
         self.display_rotation_deg = props.rotation_deg;
         let hdr_output =
             crate::monitor_hdr::resolve_egui_canvas_hdr_mode(self.hdr_mode, props.is_hdr());
@@ -1711,6 +1714,16 @@ impl WorkerState {
             yuv.hw_next = None;
             yuv.next_planes = Some(Arc::new(next_front.rgba.clone()));
         } else {
+            yuv.hw_next = None;
+            yuv.next_planes = None;
+        }
+        let has_prev = yuv.hw_prev.is_some() || yuv.prev_planes.is_some();
+        let has_next = yuv.hw_next.is_some() || yuv.next_planes.is_some();
+        if !(has_prev && has_next) {
+            // BWDIF temporal filtering requires BOTH distinct `prev` AND `next` neighbors;
+            // clear half-missing neighbor links cleanly so spatial ESTDIF runs instead.
+            yuv.hw_prev = None;
+            yuv.prev_planes = None;
             yuv.hw_next = None;
             yuv.next_planes = None;
         }
@@ -2460,16 +2473,11 @@ fn deinterlace_software_rgba(
         curr_frame.channels[2][px_idx] = px[2];
     }
 
-    let prev_pos = ring
-        .iter()
-        .rposition(|f| f.frame_index.checked_add(1) == Some(frame_index));
-
     for c in 0..3 {
         scratch[c].resize(plane_len, 0);
         let curr_plane = curr_frame.channels[c].as_slice();
-        let prev_plane = prev_pos.map_or(curr_plane, |idx| ring[idx].channels[c].as_slice());
         render::deinterlace::deinterlace_plane_u8_into(
-            prev_plane,
+            curr_plane,
             curr_plane,
             curr_plane,
             w,
@@ -3246,7 +3254,15 @@ fn handle_open_video(
             && let Ok((ass_script, renderer_res)) = job.join()
         {
             state.ass_script = ass_script;
-            prebuilt_renderer = renderer_res.ok();
+            match renderer_res {
+                Ok(renderer) => prebuilt_renderer = Some(renderer),
+                Err(err) => {
+                    if open_id == latest_open_id.load(Ordering::Acquire) {
+                        let _ = evt_tx.send(PlayerEvent::AssError(err));
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
         predecoded
     });
@@ -3604,6 +3620,14 @@ fn handle_command_inner(
                     emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
                 }
             }
+        }
+        PlayerCmd::DisableHardware => {
+            state.hardware = false;
+            state.hardware_failed = true;
+            state.hw_prior_plane = None;
+            state.hw_prev_plane = None;
+            state.clean_paused_cache.retain(|c| c.yuv.is_none());
+            state.discard_lookahead();
         }
         PlayerCmd::SetFrameCacheBudgetMb(max_mb) => state.set_frame_cache_budget_mb(max_mb),
         PlayerCmd::PrefetchFrame(target) => {
@@ -5660,5 +5684,116 @@ mod tests {
         let drop_t0 = Instant::now();
         drop(slot_handle);
         assert!(drop_t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn h13_11_park_lookahead_deduplicates_frames_and_enforces_full_byte_budget() {
+        let mut state = test_state();
+        state.frame_cache_max_bytes = 2_000;
+
+        let mk_sw = |idx: usize, bytes: usize| ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: idx,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: 10,
+            height: 10,
+            rgba: vec![idx as u8; bytes],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        // Pre-seed frame 5 (900 B) and lookahead [frame 5 (900 B), frame 6 (900 B), frame 7 (900 B)].
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 5,
+            source_pts: None,
+            pts_ms: 0,
+            width: 10,
+            height: 10,
+            rgba: vec![5u8; 900],
+            yuv: None,
+        });
+        state.lookahead.push_back(mk_sw(5, 900));
+        state.lookahead.push_back(mk_sw(6, 900));
+        state.lookahead.push_back(mk_sw(7, 900));
+        state.park_lookahead();
+
+        let total: usize = state
+            .clean_paused_cache
+            .iter()
+            .map(CleanPausedFrame::byte_len)
+            .sum();
+        assert!(
+            total <= state.frame_cache_max_bytes,
+            "exceeded budget: {total}"
+        );
+        let indices: Vec<usize> = state
+            .clean_paused_cache
+            .iter()
+            .map(|c| c.frame_index)
+            .collect();
+        assert_eq!(
+            indices,
+            vec![5, 6],
+            "duplicate frame 5 must deduplicate cleanly"
+        );
+    }
+
+    #[test]
+    fn h14_03_attach_temporal_hw_planes_clears_half_missing_neighbors_and_h14_11_strided_zero_copy()
+    {
+        // H14-03: Only `prev` available (`next` empty) must NOT leave half-temporal planes attached.
+        let mut state = test_state();
+        state.deinterlace_mode = settings::DeinterlaceMode::TopFieldFirst;
+        let mk_hw = |idx: usize| ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: idx,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: 64,
+            height: 64,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                strides: [64; 2],
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: HdrOutputMode::EncodedPassthrough,
+                deinterlace: DeinterlaceField::TopFieldFirst,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(vec![16u8; 64 * 64 * 3 / 2])),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let mut f0 = mk_hw(0);
+        state.attach_temporal_hw_planes(&mut f0);
+        let mut f1 = mk_hw(1);
+        state.attach_temporal_hw_planes(&mut f1);
+        let y1 = f1.yuv.as_ref().unwrap();
+        assert!(y1.prev_planes.is_none() && y1.next_planes.is_none());
+
+        // H14-11: resolve_hw_plane_slices preserves direct flat/strided borrowing without copying.
+        let strided = vec![42u8; 256 * 4];
+        let [y, uv] = resolve_hw_plane_slices(None, Some(&strided), 256 * 2).unwrap();
+        assert!(std::ptr::eq(y.as_ptr(), strided.as_ptr()));
+        assert_eq!(y.len(), 256 * 2);
+        assert_eq!(uv.len(), 256 * 2);
     }
 }

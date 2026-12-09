@@ -237,7 +237,7 @@ fn verify(
     let mut io_error = None;
     let mut publisher = PartialPublisher::new(partial.as_ref());
     let mut scene_sender = if send_scene {
-        HelperSceneSender::spawn().ok()
+        Some(HelperSceneSender::spawn().map_err(helper_error)?)
     } else {
         None
     };
@@ -536,6 +536,7 @@ fn cache_object(prefix: &Path, purpose: &str) -> io::Result<Vec<u16>> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
+        std::fs::create_dir_all(dir)?;
         dir
     };
     for unit in dir.canonicalize()?.join(key).as_os_str().encode_wide() {
@@ -620,9 +621,6 @@ pub(crate) fn build(
     if has_video_candidate(prefix, opts.track).map_err(helper_error)?
         && let Ok(provider) = BestSourceProvider::open_cached_only(path, opts)
     {
-        if let Some((_, audio_opts)) = open {
-            prune_after_repair(path, prefix, provider.track(), audio_opts, cancel)?;
-        }
         return Ok(provider);
     }
 
@@ -744,6 +742,48 @@ fn spawn_verifier(
     Ok((job, child))
 }
 
+fn parse_bsindex_track(file_name: &str, prefix_dot: &str) -> Option<i32> {
+    let mid = file_name
+        .strip_prefix(prefix_dot)?
+        .strip_suffix(".bsindex")?;
+    mid.parse::<i32>().ok()
+}
+
+fn is_valid_sibling_track_index(
+    path: &Path,
+    prefix: &Path,
+    track: i32,
+    track_types: Option<&[i32]>,
+    audio_opts: &BestSourceOptions,
+) -> bool {
+    let Some(types) = track_types else {
+        return true;
+    };
+    let Ok(idx) = usize::try_from(track) else {
+        return false;
+    };
+    let file_cache = IndexCache::File(prefix.to_path_buf());
+    match types.get(idx).copied() {
+        Some(bestsource_sys::AVMEDIA_TYPE_VIDEO) => {
+            let opts = BestSourceOptions {
+                track,
+                cache: file_cache,
+                ..BestSourceOptions::default()
+            };
+            BestSourceProvider::open_cached_only(path, &opts).is_ok()
+        }
+        Some(bestsource_sys::AVMEDIA_TYPE_AUDIO) => {
+            let opts = BestSourceOptions {
+                track,
+                cache: file_cache,
+                ..audio_opts.clone()
+            };
+            BestSourceAudio::open_cached_only(path, &opts).is_ok()
+        }
+        _ => false,
+    }
+}
+
 fn prune_after_repair(
     path: &Path,
     prefix: &Path,
@@ -775,13 +815,30 @@ fn prune_after_repair(
         return Ok(());
     }
     let _audio_writer = wait_for_cache_writer(prefix, "audio", cancel)?;
-    // Recheck both the directory and the selected audio index after acquiring
-    // the audio lock. Another editor may have repaired it during verification.
+    // Recheck the directory and all valid track indices after acquiring the audio lock so another
+    // track's valid `.bsindex` (`.1.bsindex`, `.2.bsindex`, ...) is preserved.
     let preserved = BestSourceAudio::open_cached_only(path, audio_opts)
         .ok()
         .map(|audio| index_path(prefix, audio.audio_info().track));
+    let track_types = crate::track_types(path).ok();
     for entry in list_others().map_err(helper_error)? {
-        if Some(&entry) != preserved.as_ref()
+        if Some(&entry) == preserved.as_ref() {
+            continue;
+        }
+        let valid_sibling = entry
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|fname| parse_bsindex_track(fname, &name))
+            .is_some_and(|other_track| {
+                is_valid_sibling_track_index(
+                    path,
+                    prefix,
+                    other_track,
+                    track_types.as_deref(),
+                    audio_opts,
+                )
+            });
+        if !valid_sibling
             && let Err(error) = std::fs::remove_file(&entry)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -1339,4 +1396,152 @@ fn w14_p1_verify_early_eof_and_gap_skip_consumer_finish() {
         Some((2, false)),
     );
     assert!(f4.load(Ordering::Acquire));
+}
+
+#[cfg(test)]
+mod w17_verify_tests {
+    use super::*;
+
+    fn find_ffmpeg() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("HLOUIS_FFMPEG") {
+            return Some(PathBuf::from(p));
+        }
+        let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+            |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+            PathBuf::from,
+        );
+        let exe = native.join("tools").join("ffmpeg.exe");
+        exe.exists().then_some(exe)
+    }
+
+    #[test]
+    fn h13_06_cache_object_creates_missing_parent_directory() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "hlouis-w17-cacheobj-{}-{nanos}",
+            std::process::id()
+        ));
+        let prefix = root.join("nested").join("cache").join("deadbeef");
+        assert!(!prefix.parent().unwrap().exists());
+        let obj = cache_object(&prefix, "audio").expect("cache_object must create missing dir");
+        assert!(!obj.is_empty());
+        assert!(prefix.parent().unwrap().is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h13_05_prune_after_repair_preserves_valid_sibling_track_indices() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("hlouis-w17-prune-{}-{nanos}", std::process::id()));
+        let media_dir = root.join("media");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+
+        let clip = media_dir.join("multi.mkv");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=32x32:r=24:d=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=0.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("ffmpeg multi-track");
+        assert!(status.success());
+
+        let prefix = cache_dir.join("sample");
+        let cancel = AtomicBool::new(false);
+        let cache = IndexCache::File(prefix.clone());
+        drop(
+            BestSourceProvider::open_with_progress(
+                &clip,
+                &BestSourceOptions {
+                    track: 0,
+                    threads: 1,
+                    cache: cache.clone(),
+                },
+                &cancel,
+                |_, _| {},
+            )
+            .expect("index video 0"),
+        );
+        drop(
+            BestSourceAudio::open_with_progress(
+                &clip,
+                &BestSourceOptions {
+                    track: 1,
+                    threads: 1,
+                    cache: cache.clone(),
+                },
+                &cancel,
+                |_, _| {},
+            )
+            .expect("index audio 1"),
+        );
+        drop(
+            BestSourceAudio::open_with_progress(
+                &clip,
+                &BestSourceOptions {
+                    track: 2,
+                    threads: 1,
+                    cache: cache.clone(),
+                },
+                &cancel,
+                |_, _| {},
+            )
+            .expect("index audio 2"),
+        );
+
+        let idx0 = index_path(&prefix, 0);
+        let idx1 = index_path(&prefix, 1);
+        let idx2 = index_path(&prefix, 2);
+        let idx99 = index_path(&prefix, 99);
+        std::fs::write(&idx99, b"corrupt-stale-index").expect("write stale .99");
+        assert!(idx0.is_file() && idx1.is_file() && idx2.is_file() && idx99.is_file());
+
+        let audio1_opts = BestSourceOptions {
+            track: 1,
+            threads: 1,
+            cache,
+        };
+        prune_after_repair(&clip, &prefix, 0, &audio1_opts, &cancel).expect("prune_after_repair");
+
+        assert!(idx0.is_file(), ".0.bsindex must remain");
+        assert!(idx1.is_file(), ".1.bsindex must remain");
+        assert!(idx2.is_file(), ".2.bsindex valid sibling track must remain");
+        assert!(!idx99.exists(), "stale/corrupt .99.bsindex must be pruned");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
