@@ -2609,8 +2609,8 @@ pub fn show_audio_panel_with_snap(
                         } else {
                             h_zoom_to_ms_per_px(state.h_zoom)
                         };
-                    let next_ms_px = (base_ms_px / f64::from(factor))
-                        .clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX);
+                    let next_ms_px =
+                        (base_ms_px / factor).clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX);
                     let anchor_x = ui
                         .input(|i| i.pointer.hover_pos())
                         .map_or_else(|| rect.width() * 0.5, |p| p.x - rect.left())
@@ -3690,7 +3690,7 @@ pub fn show_audio_panel_with_snap(
 
             // 2b. Karaoke syllable bar (Aegisub-style `[✕][✓] | ta | da | bou | tto |` under audio):
             if kara_bar_h > 0.0
-                && let Some(k) = karaoke.as_deref_mut()
+                && let Some(k) = karaoke
             {
                 let (kbar_rect, kbar_resp) =
                     ui.allocate_exact_size(Vec2::new(canvas_w, kara_bar_h), Sense::click());
@@ -4294,7 +4294,7 @@ pub fn show_audio_panel_with_snap(
                     h_zoom_to_ms_per_px(state.h_zoom)
                 };
             let mut h_norm = ms_per_px_to_slider_norm(base_ms_px);
-            let prev_h_norm = h_norm;
+            let initial_horiz_norm = h_norm;
             if vertical_blue_slider_in_rect(
                 ui,
                 &mut state.shapes_buf,
@@ -4308,7 +4308,7 @@ pub fn show_audio_panel_with_snap(
                 catalog,
                 "audio-slider-hzoom",
                 "Horizontal zoom",
-            ) && (h_norm - prev_h_norm).abs() > f32::EPSILON
+            ) && (h_norm - initial_horiz_norm).abs() > f32::EPSILON
             {
                 let next_ms_px = slider_norm_to_ms_per_px(h_norm);
                 let anchor_x = (state.viewport.width_px * 0.5).max(0.0);
@@ -4322,7 +4322,7 @@ pub fn show_audio_panel_with_snap(
 
             let v_rect = Rect::from_min_size(Pos2::new(x1, y0), Vec2::new(slider_col_w, h_short));
             let mut v_norm = v_zoom_to_slider_norm(state.v_zoom);
-            let prev_v_norm = v_norm;
+            let initial_vert_norm = v_norm;
             if vertical_blue_slider_in_rect(
                 ui,
                 &mut state.shapes_buf,
@@ -4336,7 +4336,7 @@ pub fn show_audio_panel_with_snap(
                 catalog,
                 "audio-slider-vzoom",
                 "Vertical zoom",
-            ) && (v_norm - prev_v_norm).abs() > f32::EPSILON
+            ) && (v_norm - initial_vert_norm).abs() > f32::EPSILON
             {
                 state.v_zoom = slider_norm_to_v_zoom(v_norm);
                 sync_v_zoom_volume(state, false);

@@ -578,7 +578,7 @@ impl AppShell {
     /// Forwards a dialog action to its app-core command (owner decision 2026-12-02: the document logic lives in
     /// app-core `dialogs_exec.rs`; ui-shell only dispatches). `close` closes the dialog in standalone mode;
     /// when `hosted_by_app_core` is true, `app-core` keeps the dialog open on validation error and closes on `Ok`.
-    fn forward_dialog_command(&mut self, command: &str, close: bool) {
+    pub(crate) fn forward_dialog_command(&mut self, command: &str, close: bool) {
         self.pending_commands.push(command.to_owned());
         if close && !self.hosted_by_app_core {
             self.dialogs.open = None;

@@ -2438,10 +2438,8 @@ pub fn show_video_panel(
             let step = ui.input(|i| {
                 if i.key_pressed(egui::Key::ArrowLeft) {
                     -1_i32
-                } else if i.key_pressed(egui::Key::ArrowRight) {
-                    1_i32
                 } else {
-                    0_i32
+                    i32::from(i.key_pressed(egui::Key::ArrowRight))
                 }
             });
             if step != 0 {

@@ -774,11 +774,16 @@ impl Engine {
     }
 
     #[inline]
-    fn read_source_f32(&mut self, start_frame: u64, out: &mut [f32]) -> usize {
-        if let Some(ref mut rt) = self.rt_spatial {
+    fn read_source_f32_from(
+        rt_spatial: &mut Option<crate::hlouis_spatial::RtSpatialRenderer>,
+        source: &dyn PcmSource,
+        start_frame: u64,
+        out: &mut [f32],
+    ) -> usize {
+        if let Some(rt) = rt_spatial.as_mut() {
             rt.read_f32(start_frame, out)
         } else {
-            self.source.read_f32(start_frame, out)
+            source.read_f32(start_frame, out)
         }
     }
 
@@ -1230,9 +1235,13 @@ impl Engine {
                 self.rs_len = n;
                 return true;
             }
-            let got = self
-                .read_source_f32(self.cursor, &mut dst[..avail * ch])
-                .min(avail);
+            let got = Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut dst[..avail * ch],
+            )
+            .min(avail);
             if got < avail {
                 dst[got * ch..avail * ch].fill(0.0);
             }
@@ -1249,8 +1258,13 @@ impl Engine {
         }
         let input = &mut self.in_buf[..need * ch];
         let got = if avail > 0 {
-            self.read_source_f32(self.cursor, &mut input[..avail * ch])
-                .min(avail)
+            Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut input[..avail * ch],
+            )
+            .min(avail)
         } else {
             0
         };
@@ -1295,9 +1309,13 @@ impl Engine {
                 if avail == 0 {
                     return false;
                 }
-                let got = self
-                    .read_source_f32(self.cursor, &mut dst[..avail * ch])
-                    .min(avail);
+                let got = Self::read_source_f32_from(
+                    &mut self.rt_spatial,
+                    &*self.source,
+                    self.cursor,
+                    &mut dst[..avail * ch],
+                )
+                .min(avail);
                 if got < avail {
                     dst[got * ch..avail * ch].fill(0.0);
                 }
@@ -1368,8 +1386,13 @@ impl Engine {
             .unwrap_or(n)
             .min(n);
         let got = if avail > 0 {
-            self.read_source_f32(self.cursor, &mut dst[..avail * ch])
-                .min(avail)
+            Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut dst[..avail * ch],
+            )
+            .min(avail)
         } else {
             0
         };

@@ -508,7 +508,9 @@ pub fn show_lua_dialog(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let needs_2d_grid = controls.iter().any(|c| c.height > 1);
-            if !needs_2d_grid {
+            if needs_2d_grid {
+                render_lua_2d_grid(ui, controls, avail_w, unit_w, item_gap, inputs, catalog);
+            } else {
                 for (row_idx, ctrl_indices) in state.rows.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let mut cursor_x = 0i32;
@@ -532,8 +534,6 @@ pub fn show_lua_dialog(
                         }
                     });
                 }
-            } else {
-                render_lua_2d_grid(ui, controls, avail_w, unit_w, item_gap, inputs, catalog);
             }
         });
 
@@ -710,10 +710,10 @@ fn render_lua_control_widget(
         }
         LuaControlClass::Dropdown => {
             let val = value_mut(ctrl, ctrl_idx, inputs);
-            let fallback_first = if !ctrl.items.iter().any(String::is_empty) {
-                ctrl.items.first().cloned().unwrap_or_default()
-            } else {
+            let fallback_first = if ctrl.items.iter().any(String::is_empty) {
                 String::new()
+            } else {
+                ctrl.items.first().cloned().unwrap_or_default()
             };
             let current = match val {
                 LuaDialogValue::Text(s) if !s.is_empty() || fallback_first.is_empty() => s.clone(),

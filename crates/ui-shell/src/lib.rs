@@ -864,20 +864,10 @@ impl AppShell {
         }
 
         self.sync_grid_theme_overrides();
-        if let Some(show_style) = self
-            .settings
-            .unknown
-            .get("grid_show_col_style")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(show_style) = self.settings.unknown_bool("grid_show_col_style") {
             self.grid.model.columns.style = show_style;
         }
-        if let Some(show_second) = self
-            .settings
-            .unknown
-            .get("grid_show_col_second")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(show_second) = self.settings.unknown_bool("grid_show_col_second") {
             self.grid.model.columns.second = show_second;
         }
         let iface = &self.settings.interface;
@@ -1089,12 +1079,7 @@ impl AppShell {
         self.dialogue_timing.config.lead_out_ms = aud.lead_out_ms;
         self.dialogue_timing.config.snap_to_keyframes = aud.auto_snap_keyframes;
         self.dialogue_timing.config.snap_to_lines = aud.snap_to_lines;
-        if let Some(auto_next) = self
-            .settings
-            .unknown
-            .get("audio_auto_next")
-            .and_then(serde_json::Value::as_bool)
-        {
+        if let Some(auto_next) = self.settings.unknown_bool("audio_auto_next") {
             self.audio.auto_next = auto_next;
             self.dialogue_timing.config.go_to_next_on_commit = auto_next;
         }
@@ -3057,10 +3042,8 @@ impl AppShell {
             "audio/opt/next_line_commit" => {
                 self.audio.auto_next = !self.audio.auto_next;
                 self.dialogue_timing.config.go_to_next_on_commit = self.audio.auto_next;
-                self.settings.unknown.insert(
-                    "audio_auto_next".to_owned(),
-                    serde_json::Value::Bool(self.audio.auto_next),
-                );
+                self.settings
+                    .set_unknown_bool("audio_auto_next", self.audio.auto_next);
                 self.status_message = if self.audio.auto_next {
                     self.catalog
                         .get("status-audio-next-line-enabled")
@@ -3574,7 +3557,6 @@ impl AppShell {
                                 has_video: self.has_loaded_video() || self.playback.is_some(),
                                 has_active_line: self.doc.active_line().is_some(),
                                 has_keyframes: !self.loaded_keyframes.is_empty(),
-                                detached_video: self.layout_state.detached_video.detached,
                                 spellcheck_enabled: self.settings.spellcheck.enabled,
                                 hide_overrides_mode: self.settings.interface.hide_overrides_mode,
                             };
@@ -4306,13 +4288,11 @@ impl AppShell {
                         self.settings.interface.show_col_margins = self.grid.model.columns.margin_l
                             || self.grid.model.columns.margin_r
                             || self.grid.model.columns.margin_v;
-                        self.settings.unknown.insert(
-                            "grid_show_col_style".to_owned(),
-                            serde_json::Value::Bool(self.grid.model.columns.style),
-                        );
-                        self.settings.unknown.insert(
-                            "grid_show_col_second".to_owned(),
-                            serde_json::Value::Bool(self.grid.model.columns.second),
+                        self.settings
+                            .set_unknown_bool("grid_show_col_style", self.grid.model.columns.style);
+                        self.settings.set_unknown_bool(
+                            "grid_show_col_second",
+                            self.grid.model.columns.second,
                         );
                         self.pending_commands
                             .push("app/grid_cols_changed".to_owned());

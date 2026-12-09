@@ -16,7 +16,7 @@ use std::sync::Arc;
 use theme::Palette;
 use ui_theme::{rgba, snap_px};
 
-/// Theme-derived acoustic chrome colors for the audio time ruler (Light, Dark, AquaSplash, EyeComfort).
+/// Theme-derived acoustic chrome colors for the audio time ruler (Light, Dark, `AquaSplash`, `EyeComfort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RulerColors {
     bg: Color32,

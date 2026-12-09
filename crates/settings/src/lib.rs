@@ -1770,6 +1770,18 @@ fn format_aegisub_zoom_label(idx: i64) -> String {
 }
 
 impl AppSettings {
+    /// Reads an optional boolean entry from [`Self::unknown`] by key.
+    #[must_use]
+    pub fn unknown_bool(&self, key: &str) -> Option<bool> {
+        self.unknown.get(key).and_then(serde_json::Value::as_bool)
+    }
+
+    /// Stores a boolean entry in [`Self::unknown`] under `key`.
+    pub fn set_unknown_bool(&mut self, key: &str, value: bool) {
+        self.unknown
+            .insert(key.to_owned(), serde_json::Value::Bool(value));
+    }
+
     /// Loads settings from JSON, applies schema migrations, and clamps out-of-range values.
     ///
     /// # Errors

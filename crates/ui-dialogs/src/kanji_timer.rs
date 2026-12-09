@@ -664,9 +664,14 @@ impl KanjiTimerState {
             }
         }
         if self.dst_cursor() < self.cached_dst_tokens.len() {
-            for i in self.dst_cursor()..self.cached_dst_tokens.len() {
+            for (i, tok) in self
+                .cached_dst_tokens
+                .iter()
+                .enumerate()
+                .skip(self.dst_cursor())
+            {
                 emit_tags_up_to(i, &mut inline_idx, &mut out);
-                out.push_str(&self.cached_dst_tokens[i]);
+                out.push_str(tok);
             }
         }
         emit_tags_up_to(usize::MAX, &mut inline_idx, &mut out);
@@ -1314,20 +1319,20 @@ fn show_kanji_toolbar(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalo
             prev_r.surrender_focus();
             state.prev_pair();
         }
-        let skip_s_r = ui.add_enabled(
+        let skip_src_resp = ui.add_enabled(
             state.can_skip_source(),
             egui::Button::new(tr(catalog, "dlg-kanji-skip-source", "Skip Source Line")),
         );
-        if skip_s_r.clicked() {
-            skip_s_r.surrender_focus();
+        if skip_src_resp.clicked() {
+            skip_src_resp.surrender_focus();
             let _ = state.skip_source_line();
         }
-        let skip_d_r = ui.add_enabled(
+        let skip_dst_resp = ui.add_enabled(
             state.can_skip_dest(),
             egui::Button::new(tr(catalog, "dlg-kanji-skip-dest", "Skip Dest Line")),
         );
-        if skip_d_r.clicked() {
-            skip_d_r.surrender_focus();
+        if skip_dst_resp.clicked() {
+            skip_dst_resp.surrender_focus();
             let _ = state.skip_dest_line();
         }
         let next_r = ui.add_enabled(

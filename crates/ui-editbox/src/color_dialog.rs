@@ -753,18 +753,6 @@ impl ColorDialogState {
         self.stale_rollback = false;
     }
 
-    #[cfg(windows)]
-    pub(crate) fn sample_desktop_pixel_at(
-        &mut self,
-        p: win_colour_picker::Point,
-    ) -> Result<Option<win_colour_picker::Rgb>, win_colour_picker::PickError> {
-        let sampler = self
-            .desktop_sampler
-            .0
-            .get_or_insert_with(win_colour_picker::ScreenSampler::new);
-        sampler.pixel_into(p)
-    }
-
     pub fn set_from_rgb_u8(&mut self, rgb: [u8; 3], skip_focus_mask: u16) {
         self.rgb_u8 = rgb;
         self.rgb_f = [
