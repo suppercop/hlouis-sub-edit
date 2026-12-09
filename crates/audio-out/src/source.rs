@@ -48,6 +48,21 @@ pub trait PcmSource: Send + Sync + 'static {
         self.prefetch_hint(start_frame);
         true
     }
+
+    /// Internal hook letting [`crate::Engine`] own lock-free single-writer spatial DSP state on
+    /// real-time audio threads without blocking on the source's mutex.
+    #[doc(hidden)]
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        None
+    }
+}
+
+/// Configuration enabling single-owner lock-free real-time `HLouisSpatialSource` DSP in [`crate::Engine`].
+#[doc(hidden)]
+pub struct RtSpatialSourceConfig {
+    pub(crate) inner: Arc<dyn PcmSource>,
+    pub(crate) extra_trim: f32,
+    pub(crate) reset_gen: Arc<AtomicU64>,
 }
 
 /// Wraps any [`PcmSource`] (or `Arc<S>`) with an explicit [`ChannelLayout`] and optional
@@ -108,6 +123,10 @@ impl<S: PcmSource> PcmSource for LayoutPcmSource<S> {
     fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
         self.inner.prime_for_play(start_frame, max_wait)
     }
+
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        self.inner.rt_spatial_source_config()
+    }
 }
 
 impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
@@ -141,6 +160,10 @@ impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
 
     fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
         (**self).prime_for_play(start_frame, max_wait)
+    }
+
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        (**self).rt_spatial_source_config()
     }
 }
 

@@ -17,6 +17,7 @@ use std::sync::Arc;
 /// Maximum number of resident GPU spectrum tile textures before evicting the least-recently-used
 /// tile (never wipes the entire cache in one frame).
 const MAX_CACHED_GPU_TILES: usize = 128;
+const MAX_INTRA_FRAME_GPU_TILES: usize = 160;
 
 /// One visible tile slice to be drawn by [`SpectrumGpuCallback`].
 #[derive(Clone)]
@@ -61,6 +62,7 @@ impl SpectrumGpuCallback {
 struct CachedGpuTile {
     revision: u64,
     last_used_frame: u64,
+    last_used_seq: u64,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -92,6 +94,7 @@ struct SpectrumGpuResources {
     lut_rev: u64,
     lut_key: Option<(u64, SpectrumColorScheme)>,
     frame_counter: u64,
+    access_counter: u64,
     tile_textures: HashMap<GpuTileKey, CachedGpuTile>,
     draw_slots: Vec<DrawUniformSlot>,
     prepared: Vec<PreparedDraw>,
@@ -251,6 +254,7 @@ impl SpectrumGpuResources {
             lut_rev: u64::MAX,
             lut_key: None,
             frame_counter: 0,
+            access_counter: 0,
             tile_textures: HashMap::with_capacity(MAX_CACHED_GPU_TILES),
             draw_slots: Vec::with_capacity(8),
             prepared: Vec::with_capacity(8),
@@ -264,20 +268,10 @@ impl SpectrumGpuResources {
         }
     }
 
-    fn evict_lru_if_full(&mut self) {
-        if self.tile_textures.len() < MAX_CACHED_GPU_TILES {
-            return;
-        }
-        let current = self.frame_counter;
-        if let Some(oldest_key) = self
-            .tile_textures
-            .iter()
-            .filter(|(_, v)| v.last_used_frame != current)
-            .min_by_key(|(_, v)| v.last_used_frame)
-            .map(|(k, _)| *k)
-        {
-            self.tile_textures.remove(&oldest_key);
-        }
+    #[inline]
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_counter = self.access_counter.wrapping_add(1);
+        self.access_counter
     }
 
     fn ensure_tile_uploaded(
@@ -296,13 +290,21 @@ impl SpectrumGpuResources {
         let current_frame = self.frame_counter;
         let cached_rev = self.tile_textures.get(&tile.key).map(|c| c.revision);
         if !tile_needs_upload(cached_rev, tile.revision)
-            && let Some(cached) = self.tile_textures.get_mut(&tile.key)
+            && self.tile_textures.contains_key(&tile.key)
         {
-            cached.last_used_frame = current_frame;
-            return Some(cached.revision);
+            let seq = self.next_access_seq();
+            if let Some(cached) = self.tile_textures.get_mut(&tile.key) {
+                cached.last_used_frame = current_frame;
+                cached.last_used_seq = seq;
+                return Some(cached.revision);
+            }
         }
 
-        self.evict_lru_if_full();
+        if !prepare_tile_slot_for_insert(&mut self.tile_textures, tile.key, current_frame, |c| {
+            (c.last_used_frame, c.last_used_seq)
+        }) {
+            return None;
+        }
         let w = u32::try_from(tile.cols).ok()?;
         let h = u32::try_from(tile.bins).ok()?;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -339,11 +341,13 @@ impl SpectrumGpuResources {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let seq = self.next_access_seq();
         self.tile_textures.insert(
             tile.key,
             CachedGpuTile {
                 revision: tile.revision,
                 last_used_frame: current_frame,
+                last_used_seq: seq,
                 _texture: tex,
                 view,
             },
@@ -412,6 +416,49 @@ pub(crate) fn draw_slot_needs_rebind(
     lut_rev: u64,
 ) -> bool {
     bound != Some((tile_key, tile_rev, lut_rev))
+}
+
+#[inline]
+fn prepare_tile_slot_for_insert<V>(
+    map: &mut HashMap<GpuTileKey, V>,
+    key: GpuTileKey,
+    current_frame: u64,
+    stamp: impl Fn(&V) -> (u64, u64),
+) -> bool {
+    if map.contains_key(&key) {
+        return true;
+    }
+    while map.len() >= MAX_CACHED_GPU_TILES {
+        let Some(oldest_stale) = map
+            .iter()
+            .filter(|(_, v)| stamp(v).0 != current_frame)
+            .min_by_key(|(_, v)| stamp(v))
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        map.remove(&oldest_stale);
+    }
+    map.len() < MAX_INTRA_FRAME_GPU_TILES
+}
+
+#[inline]
+fn trim_tile_map_lru<V>(
+    map: &mut HashMap<GpuTileKey, V>,
+    current_frame: u64,
+    stamp: impl Fn(&V) -> (u64, u64),
+) {
+    while map.len() > MAX_CACHED_GPU_TILES {
+        let Some(oldest_stale) = map
+            .iter()
+            .filter(|(_, v)| stamp(v).0 != current_frame)
+            .min_by_key(|(_, v)| stamp(v))
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        map.remove(&oldest_stale);
+    }
 }
 
 #[inline]
@@ -511,6 +558,9 @@ impl CallbackTrait for SpectrumGpuCallback {
                 x1_frac: d.x1_frac,
             });
         }
+        trim_tile_map_lru(&mut res.tile_textures, res.frame_counter, |c| {
+            (c.last_used_frame, c.last_used_seq)
+        });
         Vec::new()
     }
 
@@ -653,5 +703,72 @@ mod tests {
             8,
             SpectrumColorScheme::Perceptual
         ));
+    }
+
+    #[test]
+    fn h09_04_intra_frame_gpu_tile_growth_is_bounded_and_trims_to_128_across_frames() {
+        let mut cache: HashMap<GpuTileKey, (u64, u64)> = HashMap::new();
+        let mut seq = 0u64;
+        // Flood 200 distinct tiles within a single transitional frame (frame 1).
+        for i in 0..200u32 {
+            let k = GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            };
+            if prepare_tile_slot_for_insert(&mut cache, k, 1, |&v| v) {
+                seq += 1;
+                cache.insert(k, (1, seq));
+            }
+        }
+        assert_eq!(
+            cache.len(),
+            MAX_INTRA_FRAME_GPU_TILES,
+            "single-frame growth must halt cleanly at MAX_INTRA_FRAME_GPU_TILES without evicting active frame draws"
+        );
+        for i in 0..MAX_INTRA_FRAME_GPU_TILES as u32 {
+            assert!(cache.contains_key(&GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            }));
+        }
+
+        // Next frame (frame 2) touches 8 visible tiles and introduces 4 new ones, then trims LRU.
+        for i in 0..8u32 {
+            seq += 1;
+            cache.insert(
+                GpuTileKey {
+                    zoom_bucket: 0,
+                    tile_idx: i,
+                },
+                (2, seq),
+            );
+        }
+        for i in 500..504u32 {
+            let k = GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            };
+            assert!(prepare_tile_slot_for_insert(&mut cache, k, 2, |&v| v));
+            seq += 1;
+            cache.insert(k, (2, seq));
+        }
+        trim_tile_map_lru(&mut cache, 2, |&v| v);
+        assert_eq!(
+            cache.len(),
+            MAX_CACHED_GPU_TILES,
+            "cross-frame LRU trim must bring cache back down to <= 128 tiles"
+        );
+        for i in 0..8u32 {
+            assert!(cache.contains_key(&GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            }));
+        }
+        for i in 500..504u32 {
+            assert!(cache.contains_key(&GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            }));
+        }
     }
 }

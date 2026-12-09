@@ -16,6 +16,7 @@
 
 use std::f32::consts::FRAC_1_SQRT_2 as F32_FRAC_1_SQRT_2;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::layout::{
@@ -27,6 +28,7 @@ use crate::layout::{
     CH_TOP_FRONT_LEFT, CH_TOP_FRONT_RIGHT, CH_TOP_SIDE_LEFT, CH_TOP_SIDE_RIGHT, CH_WIDE_LEFT,
     CH_WIDE_RIGHT, ChannelLayout, DownmixLevels, MAX_MIX_CHANNELS, stereo_downmix_norm,
 };
+use crate::source::RtSpatialSourceConfig;
 use crate::{PcmSource, SURROUND_WASAPI_TRIM};
 
 const CHUNK_FRAMES: usize = 256;
@@ -1024,7 +1026,117 @@ impl SpatialDspCore {
 struct SpatialDspState {
     core: SpatialDspCore,
     expected_next_frame: u64,
+    applied_reset_gen: u64,
     src_scratch: Vec<f32>,
+}
+
+/// Single-owner real-time `HLouis Spatial Sound` DSP runner owned directly by [`crate::Engine`].
+///
+/// Contains zero locks so `THREAD_PRIORITY_TIME_CRITICAL` audio callbacks never contend with any
+/// mutex, while still observing lock-free filter resets via [`AtomicU64`].
+pub(crate) struct RtSpatialRenderer {
+    inner: Arc<dyn PcmSource>,
+    src_channels: usize,
+    reset_gen: Arc<AtomicU64>,
+    state: Box<SpatialDspState>,
+}
+
+impl RtSpatialRenderer {
+    pub(crate) fn from_config(cfg: RtSpatialSourceConfig) -> Self {
+        let src_channels = usize::from(cfg.inner.channels());
+        let state = Box::new(build_spatial_dsp_state(&cfg.inner, cfg.extra_trim));
+        Self {
+            inner: cfg.inner,
+            src_channels,
+            reset_gen: cfg.reset_gen,
+            state,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_f32(&mut self, start_frame: u64, out: &mut [f32]) -> usize {
+        render_chunked_with_state(
+            self.inner.as_ref(),
+            self.src_channels,
+            &self.reset_gen,
+            &mut self.state,
+            start_frame,
+            out,
+        )
+    }
+}
+
+fn build_spatial_dsp_state(source: &Arc<dyn PcmSource>, extra_trim: f32) -> SpatialDspState {
+    let src_channels = usize::from(source.channels());
+    let src_layout = source.channel_layout();
+    let downmix = source.downmix_levels();
+    let clean_sr = source.sample_rate().max(8_000);
+    let core = SpatialDspCore::new(
+        src_channels.max(1),
+        src_layout,
+        downmix,
+        clean_sr,
+        if extra_trim.is_finite() && extra_trim > 0.0 {
+            extra_trim
+        } else {
+            1.0
+        },
+    );
+    SpatialDspState {
+        core,
+        expected_next_frame: 0,
+        applied_reset_gen: 0,
+        src_scratch: vec![0.0; CHUNK_FRAMES * src_channels.max(1)],
+    }
+}
+
+fn render_chunked_with_state(
+    inner: &dyn PcmSource,
+    src_channels: usize,
+    reset_gen: &AtomicU64,
+    state: &mut SpatialDspState,
+    start_frame: u64,
+    out: &mut [f32],
+) -> usize {
+    let out_frames = out.len() / 2;
+    if out_frames == 0 || src_channels == 0 {
+        return 0;
+    }
+    let current_gen = reset_gen.load(Ordering::Acquire);
+    if state.applied_reset_gen != current_gen || start_frame != state.expected_next_frame {
+        state.core.reset_filters();
+        state.applied_reset_gen = current_gen;
+    }
+    let SpatialDspState {
+        core,
+        src_scratch,
+        expected_next_frame,
+        ..
+    } = state;
+
+    let mut done = 0usize;
+    while done < out_frames {
+        let want = (out_frames - done).min(CHUNK_FRAMES);
+        let scratch_len = want * src_channels;
+        let got = inner
+            .read_f32(start_frame + done as u64, &mut src_scratch[..scratch_len])
+            .min(want);
+        if got == 0 {
+            break;
+        }
+        HLouisSpatialSource::process_with_state(
+            src_channels,
+            core,
+            &src_scratch[..got * src_channels],
+            &mut out[done * 2..(done + got) * 2],
+        );
+        done += got;
+        if got < want {
+            break;
+        }
+    }
+    *expected_next_frame = start_frame + done as u64;
+    done
 }
 
 /// 6-stage studio-reference binaural renderer adapting arbitrary-channel [`PcmSource`] to `Stereo`.
@@ -1037,6 +1149,8 @@ pub struct HLouisSpatialSource {
     src_channels: usize,
     src_layout: ChannelLayout,
     sample_rate: u32,
+    extra_trim: f32,
+    reset_gen: Arc<AtomicU64>,
     state: Mutex<Box<SpatialDspState>>,
 }
 
@@ -1088,29 +1202,20 @@ impl HLouisSpatialSource {
     pub fn new_with_trim(source: Arc<dyn PcmSource>, _sample_rate: u32, extra_trim: f32) -> Self {
         let src_channels = usize::from(source.channels());
         let src_layout = source.channel_layout();
-        let downmix = source.downmix_levels();
         let clean_sr = source.sample_rate().max(8_000);
-        let core = SpatialDspCore::new(
-            src_channels.max(1),
-            src_layout,
-            downmix,
-            clean_sr,
-            if extra_trim.is_finite() && extra_trim > 0.0 {
-                extra_trim
-            } else {
-                1.0
-            },
-        );
-        let state = SpatialDspState {
-            core,
-            expected_next_frame: 0,
-            src_scratch: vec![0.0; CHUNK_FRAMES * src_channels.max(1)],
+        let sanitized_trim = if extra_trim.is_finite() && extra_trim > 0.0 {
+            extra_trim
+        } else {
+            1.0
         };
+        let state = build_spatial_dsp_state(&source, sanitized_trim);
         Self {
             inner: source,
             src_channels,
             src_layout,
             sample_rate: clean_sr,
+            extra_trim: sanitized_trim,
+            reset_gen: Arc::new(AtomicU64::new(0)),
             state: Mutex::new(Box::new(state)),
         }
     }
@@ -1162,14 +1267,18 @@ impl HLouisSpatialSource {
     /// Processes an arbitrary interleaved input buffer directly into `out_stereo` (offline DSP helper).
     pub fn process_interleaved_block(&self, src_frames: &[f32], out_stereo: &mut [f32]) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let current_gen = self.reset_gen.load(Ordering::Acquire);
+        if guard.applied_reset_gen != current_gen {
+            guard.core.reset_filters();
+            guard.expected_next_frame = 0;
+            guard.applied_reset_gen = current_gen;
+        }
         Self::process_with_state(self.src_channels, &mut guard.core, src_frames, out_stereo)
     }
 
-    /// Resets all internal delay lines, filters, and reverb tanks cleanly.
+    /// Signals a lock-free reset of all internal delay lines, filters, and reverb tanks.
     pub fn reset(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.core.reset_filters();
-        guard.expected_next_frame = 0;
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1187,44 +1296,17 @@ impl PcmSource for HLouisSpatialSource {
     }
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
-        let out_frames = out.len() / 2;
-        if out_frames == 0 || self.src_channels == 0 {
+        let Ok(mut guard) = self.state.try_lock() else {
             return 0;
-        }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if start_frame != guard.expected_next_frame {
-            guard.core.reset_filters();
-        }
-        let SpatialDspState {
-            core,
-            src_scratch,
-            expected_next_frame,
-        } = &mut **guard;
-
-        let mut done = 0usize;
-        while done < out_frames {
-            let want = (out_frames - done).min(CHUNK_FRAMES);
-            let scratch_len = want * self.src_channels;
-            let got = self
-                .inner
-                .read_f32(start_frame + done as u64, &mut src_scratch[..scratch_len])
-                .min(want);
-            if got == 0 {
-                break;
-            }
-            Self::process_with_state(
-                self.src_channels,
-                core,
-                &src_scratch[..got * self.src_channels],
-                &mut out[done * 2..(done + got) * 2],
-            );
-            done += got;
-            if got < want {
-                break;
-            }
-        }
-        *expected_next_frame = start_frame + done as u64;
-        done
+        };
+        render_chunked_with_state(
+            self.inner.as_ref(),
+            self.src_channels,
+            &self.reset_gen,
+            &mut guard,
+            start_frame,
+            out,
+        )
     }
 
     fn channel_layout(&self) -> ChannelLayout {
@@ -1241,6 +1323,14 @@ impl PcmSource for HLouisSpatialSource {
 
     fn prime_for_play(&self, start_frame: u64, max_wait: std::time::Duration) -> bool {
         self.inner.prime_for_play(start_frame, max_wait)
+    }
+
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        Some(RtSpatialSourceConfig {
+            inner: Arc::clone(&self.inner),
+            extra_trim: self.extra_trim,
+            reset_gen: Arc::clone(&self.reset_gen),
+        })
     }
 }
 
@@ -1688,5 +1778,23 @@ mod tests {
         assert_eq!(direct_mono.read_f32(0, &mut out_mono), 4);
         assert!(out_mono.iter().all(|&s| s.is_finite() && s.abs() <= 0.999));
         assert_eq!(out_mono[0], out_mono[1]);
+    }
+
+    #[test]
+    fn h15_04_read_f32_and_reset_never_block_when_offline_state_locked() {
+        let src = VecSource::new(48_000, ChannelLayout::Stereo, vec![0.5f32; 512 * 2]);
+        let spatial = Arc::new(HLouisSpatialSource::new(src, 48_000));
+
+        // Hold the offline DSP mutex intentionally; `reset()` and `read_f32()` MUST return
+        // immediately without blocking or deadlocking.
+        let held = spatial.state.lock().expect("hold offline mutex");
+        spatial.reset();
+        let mut out = vec![0.0f32; 64 * 2];
+        assert_eq!(spatial.read_f32(0, &mut out), 0);
+        drop(held);
+
+        // Once uncontended, reset applies lock-free and renders non-zero spatialized output.
+        assert_eq!(spatial.read_f32(0, &mut out), 64);
+        assert!(out.iter().any(|&s| s.abs() > 1e-4));
     }
 }

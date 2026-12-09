@@ -704,6 +704,13 @@ pub(crate) fn select_wasapi_fallback_source_with_kind(
     }
 }
 
+pub(crate) fn wrap_calibrated_surround_downmix(
+    source: Arc<dyn PcmSource>,
+    trim: f32,
+) -> Arc<dyn PcmSource> {
+    CalibratedSurroundDownmixSource::wrap(source, trim)
+}
+
 pub(crate) fn select_wasapi_fallback_source(
     source: Arc<dyn PcmSource>,
     options: OutputOptions,
@@ -760,10 +767,7 @@ impl AudioOutput {
 
         if should_use_spatial_audio(options, source.channels()) {
             let (spatial_source, bed_gain) = if is_surround {
-                (
-                    CalibratedSurroundDownmixSource::wrap(Arc::clone(&source), 1.0),
-                    SURROUND_SPATIAL_BED_GAIN,
-                )
+                (Arc::clone(&source), SURROUND_SPATIAL_BED_GAIN)
             } else {
                 (
                     SpatialStereoSource::wrap(Arc::clone(&source)),

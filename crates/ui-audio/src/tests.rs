@@ -135,15 +135,15 @@ fn selection_overlay_markers_and_keyframes_are_painted_in_both_modes() {
                 _ => None,
             })
             .collect();
-        // Bright pink keyframe lines (theme-independent so they stay visible over any audio).
-        let key = Color32::from_rgb(196, 68, 228);
+        // Bright pink keyframe lines and selection markers derived from Palette tokens.
+        let key = role_color(ColorRole::KeyframeLine, &pal);
         assert!(
             line_colours.iter().filter(|&&c| c == key).count() >= 2,
             "keyframe lines not painted (spectrum={spectrum})"
         );
         for c in [
-            Color32::from_rgb(238, 72, 72),
-            Color32::from_rgb(64, 148, 255),
+            role_color(ColorRole::SelectionStartMarker, &pal),
+            role_color(ColorRole::SelectionEndMarker, &pal),
         ] {
             assert!(
                 line_colours.contains(&c),
@@ -825,7 +825,7 @@ fn timing_controller_drag_keyframe_midpoint_snap_commit_and_escape_revert() {
         &mut state,
         &mut tc,
     );
-    let vad_col = Color32::from_rgba_unmultiplied(64, 210, 152, 110);
+    let vad_col = with_alpha(rgba(pal.audio_waveform), 110);
     assert!(
         shapes
             .iter()
@@ -4067,7 +4067,8 @@ fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
     let _ = run_at(&mut state, Vec::new());
     let start_x = state.viewport.ms_to_x(110_200) + 8.0;
     let body_x = state.viewport.ms_to_x(110_500) + 8.0;
-    let shadow_col = Color32::from_rgba_unmultiplied(0, 0, 0, 200);
+    let cursor_col = rgba(pal.audio_play_cursor);
+    let shadow_col = with_alpha(rgba(pal.audio_bg), 200);
     for hx in [start_x, body_x] {
         let (cursor, shapes) = run_at(
             &mut state,
@@ -4078,7 +4079,7 @@ fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
             matches!(
                 s,
                 egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.color == Color32::WHITE
+                    if stroke.color == cursor_col
                         && (points[0].x - points[1].x).abs() < 0.01
                         && (points[1].y - points[0].y) > 40.0
             )
@@ -4100,7 +4101,7 @@ fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
             glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
             glyphs.into_iter().map(|(_, s)| s).collect()
         };
-        assert_eq!(collect_text_for(Color32::WHITE), ts);
+        assert_eq!(collect_text_for(cursor_col), ts);
         assert_eq!(collect_text_for(shadow_col), ts);
     }
 }
@@ -4111,7 +4112,7 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
     let cat = Catalog::for_locale(Locale::En);
     let markers = TimelineMarkerIndex::default();
     let mut state = AudioPanelState::new(60_000);
-    assert!((state.toolbar_height - 34.0).abs() < 1e-3);
+    assert!((state.toolbar_height - 33.32).abs() < 1e-3);
     assert!(!state.auto_next, "auto_next must default OFF");
     assert_eq!(state.indexing_progress, None);
 
@@ -4151,19 +4152,21 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
         shapes
     };
 
-    // None -> dark scrollbar track (#0E1117), blue thumb (#5294FF), no indexing sweep fill, and compact PlaySel button height matching toolbar_height.
+    // None -> palette-derived dark scrollbar track, overlay_handle thumb, no indexing sweep fill, and compact PlaySel button height matching toolbar_height.
+    let expected_sb_track = shade_color(rgba(light_pal.audio_bg), -8);
+    let expected_sb_thumb = rgba(light_pal.overlay_handle);
     let shapes_idle = run_panel(&mut state);
     assert!(
-        shapes_idle.iter().any(
-            |s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(14, 17, 23))
-        ),
-        "expected dark scrollbar track #0E1117 in Light theme"
+        shapes_idle
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == expected_sb_track)),
+        "expected dark scrollbar track {expected_sb_track:?} in Light theme"
     );
     assert!(
         shapes_idle
             .iter()
-            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(82, 148, 255))),
-        "expected blue scrollbar thumb #5294FF in Light theme"
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == expected_sb_thumb)),
+        "expected palette scrollbar thumb {expected_sb_thumb:?} in Light theme"
     );
     let is_cyan_mesh = |s: &egui::epaint::Shape| {
         matches!(
@@ -4748,7 +4751,7 @@ fn w16_audio_ruler_subsecond_tenths_no_duplicate_labels() {
 #[test]
 fn w16_audio_bottom_toolbar_w14_dimensions() {
     let mut state = AudioPanelState::new(60_000);
-    assert!((state.toolbar_height - 34.0).abs() < 1e-3);
+    assert!((state.toolbar_height - 33.32).abs() < 1e-3);
     assert!(state.auto_commit);
     assert!(!state.auto_next);
     assert!(state.auto_scroll);
@@ -4802,9 +4805,11 @@ fn w16_audio_bottom_toolbar_w14_dimensions() {
     let play_r = state
         .play_selection_rect
         .expect("PlaySel toolbar button must be visible");
+    let expected_btn_side = (state.toolbar_height - 12.0).clamp(18.0, 24.0);
     assert!(
-        (play_r.width() - 22.0).abs() < 0.2 && (play_r.height() - 22.0).abs() < 0.2,
-        "expected airy 22x22 toolbar button inside 34.0 toolbar, got {play_r:?}"
+        (play_r.width() - expected_btn_side).abs() < 0.2
+            && (play_r.height() - expected_btn_side).abs() < 0.2,
+        "expected crisp {expected_btn_side}x{expected_btn_side} toolbar button inside 33.32 toolbar, got {play_r:?}"
     );
 }
 
@@ -4949,4 +4954,742 @@ fn w16_audio_7_clusters_21_sdf_icons_3_slider_geometry_and_idle_repaints() {
             "settled AudioPanel must request 0 idle repaints"
         );
     }
+}
+
+#[test]
+fn w17_17_audio_bottom_toolbar_height_reduced_by_2_percent() {
+    let st = AudioPanelState::new(60_000);
+    assert!(
+        (st.toolbar_height - 33.32).abs() < 1e-4,
+        "W17-17 requires bottom audio toolbar default height 34.0 * 0.98 = 33.32, got {}",
+        st.toolbar_height
+    );
+}
+
+#[test]
+fn h05_03_karaoke_keys_gated_on_audio_focus_or_hover_and_consumed_cleanly() {
+    let ev = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(120),
+        r"{\kf35}ka{\kf40}ra{\kf45}oke",
+    );
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(60_000);
+    state.karaoke_mode = true;
+    state.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 1_200,
+    };
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    // Warm up layout with pointer outside the Audio panel (e.g. over Video panel).
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(Pos2::new(799.0, 219.0))],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+
+    // 1) When neither hovered nor focused, ArrowRight / J must NOT hijack keys or consume them.
+    let mut remaining_right_outside = false;
+    let mut outside_act = None;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    outside_act = show_audio_panel_with_snap(
+                        ui,
+                        &mut state,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        Some(&mut karaoke),
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+            remaining_right_outside = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        outside_act.is_none(),
+        "unhovered/unfocused Karaoke must ignore global ArrowRight: {outside_act:?}"
+    );
+    assert_eq!(karaoke.active_syllable(), 0);
+    assert!(
+        remaining_right_outside,
+        "ArrowRight must remain unconsumed for Video stepping when Audio is unfocused/unhovered"
+    );
+
+    // 2) Hover syllable bar -> ArrowRight advances syllable AND consumes key so Video does not step.
+    let syl0_pos = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(syl0_pos)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let mut remaining_right_inside = true;
+    let mut inside_act = None;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    inside_act = show_audio_panel_with_snap(
+                        ui,
+                        &mut state,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        Some(&mut karaoke),
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+            remaining_right_inside = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+        },
+    );
+    out2.textures_delta.clear();
+    assert_eq!(karaoke.active_syllable(), 1);
+    assert!(matches!(inside_act, Some(AudioPanelAction::PlayRange(_))));
+    assert!(
+        !remaining_right_inside,
+        "handled Karaoke ArrowRight must be consumed so Video frame stepping does not also fire"
+    );
+}
+
+#[test]
+fn h09_01_plan_gpu_tile_draws_guards_invalid_bounds_and_preserves_tiny_uv_span() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 400.0;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+
+    let sr = 48_000u32;
+    assert!(
+        plan_gpu_tile_draws(
+            &mut state,
+            TimeRangeMs {
+                start_ms: 2_000,
+                end_ms: 1_000,
+            },
+            sr,
+            None,
+        )
+        .is_none(),
+        "inverted vis bounds must safely return None"
+    );
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: 0,
+        },
+        revision: 1,
+        cols: spectrum::GPU_TILE_COLS,
+        bins: spectrum::GPU_TILE_BINS,
+        rg8: vec![40u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2],
+    });
+    // Tiny 1ms sliver (`1 / tile_ms` < 0.001) at explicit non-viewport window must NOT floor u_span to 0.001.
+    let tiny_vis = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 1,
+    };
+    state.viewport.scroll_ms = 5_000.0;
+    let plan = plan_gpu_tile_draws(&mut state, tiny_vis, sr, None).expect("tiny sliver plan");
+    assert_eq!(plan.draws.len(), 1);
+    let expected_ratio = (1.0 / tile_ms) as f32;
+    assert!(
+        (plan.draws[0].uniforms.u_span - expected_ratio).abs() < 1e-6,
+        "expected exact sliver u_span {expected_ratio}, got {} (must not floor to 0.001)",
+        plan.draws[0].uniforms.u_span
+    );
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn h09_02_gpu_spawn_failure_falls_back_to_cpu_background_spectrum() {
+    let reader: TilePcmReader = Arc::new(|start, count, out| {
+        out.clear();
+        out.extend((0..count).map(|i| {
+            let t = (start + i) as f32 * 0.08;
+            (t.sin() * 14_000.0) as i16
+        }));
+    });
+    let provider = DynamicSpectrumProvider {
+        sample_rate: std::sync::atomic::AtomicU32::new(48_000),
+        has_background: std::sync::atomic::AtomicBool::new(true),
+        reader,
+    };
+    let mut state = AudioPanelState::new(10_000);
+    state.spectrum_mode = true;
+    state.use_gpu_spectrum = true;
+    state.gpu_tile_worker.mark_spawn_failed_for_test();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 180.0));
+
+    let mut painted_callbacks = 0usize;
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        painted_callbacks += shapes
+            .iter()
+            .filter(|s| matches!(s, egui::epaint::Shape::Callback(_)))
+            .count();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        painted_callbacks, 0,
+        "GPU callback must be skipped when GPU tile worker spawn failed"
+    );
+    assert!(
+        state.spectrum_worker.busy() || state.texture.is_some(),
+        "CPU SpectrumWorker fallback must activate instead of permanent black GPU spectrum"
+    );
+}
+
+#[test]
+fn h09_03_calibration_stays_armed_below_64_samples_and_disarms_once_64_plus() {
+    let mut state = AudioPanelState::new(60_000);
+    assert!(state.needs_spectrum_calibration);
+    assert_eq!(state.gpu_calibrated_tile_max_rev, 0);
+
+    let make_tile_draw = |revision: u64, nonzero_count: usize| -> GpuTileDraw {
+        let cols = 32usize;
+        let bins = 32usize;
+        let mut rg8 = vec![0u8; cols * bins * 2];
+        let mut placed = 0usize;
+        let mut b = 1usize;
+        while b < bins && placed < nonzero_count {
+            let mut c = 0usize;
+            while c < cols && placed < nonzero_count {
+                rg8[(b * cols + c) * 2] = 180;
+                placed += 1;
+                c += 2;
+            }
+            b += 2;
+        }
+        GpuTileDraw {
+            tile: spectrum::GpuSpectrumTile {
+                key: spectrum::GpuTileKey {
+                    zoom_bucket: 0,
+                    tile_idx: 0,
+                },
+                revision,
+                cols,
+                bins,
+                rg8,
+            },
+            uniforms: spectrum::SpectrumShaderUniforms::from_params(0.0, 1.0, 1.0, -62.0, -14.0),
+            x0_frac: 0.0,
+            x1_frac: 1.0,
+        }
+    };
+
+    // 1) Partial tile with only 24 (< 64) nonzero bins must NOT disarm calibration.
+    let sparse_draws = [make_tile_draw(1, 24)];
+    let _ = calibrate_gpu_range_from_draws(&sparse_draws, &mut state);
+    assert!(
+        state.needs_spectrum_calibration,
+        "calibration must remain armed when fewer than 64 valid FFT samples were collected"
+    );
+    assert_eq!(state.gpu_calibrated_tile_max_rev, 0);
+
+    // 2) Same revision once populated with 80 (>= 64) samples calibrates and disarms cleanly.
+    let rich_draws = [make_tile_draw(1, 80)];
+    let _ = calibrate_gpu_range_from_draws(&rich_draws, &mut state);
+    assert!(!state.needs_spectrum_calibration);
+    assert_eq!(state.gpu_calibrated_tile_max_rev, 1);
+}
+
+#[test]
+fn h09_05_h_zoom_initial_10ms_px_full_aegisub_range_and_mouse_anchor() {
+    let mut state = AudioPanelState::new(120_000);
+    assert!(
+        (state.h_zoom - 1.2).abs() < 1e-6,
+        "initial h_zoom must match 10 ms/px via 12/10 = 1.2, got {}",
+        state.h_zoom
+    );
+    assert!((h_zoom_to_ms_per_px(state.h_zoom) - 10.0).abs() < 1e-6);
+
+    assert!((slider_norm_to_ms_per_px(0.0) - AEGISUB_MAX_MS_PER_PX).abs() < 1e-6);
+    assert!((slider_norm_to_ms_per_px(1.0) - AEGISUB_MIN_MS_PER_PX).abs() < 1e-6);
+    assert!((ms_per_px_to_h_zoom(120.0) - 0.1).abs() < 1e-6);
+    assert!((ms_per_px_to_h_zoom(0.5) - 24.0).abs() < 1e-6);
+
+    let provider = SineProvider;
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    state.viewport.scroll_ms = 20_000.0;
+    state.viewport.target_scroll_ms = 20_000.0;
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+
+    let hover_x = 300.0_f32;
+    let hover_pos = Pos2::new(hover_x, 80.0);
+    let anchor_ms_before = state.viewport.scroll_ms + f64::from(hover_x) * state.viewport.ms_per_px;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(hover_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 24.0),
+                    modifiers: egui::Modifiers::CTRL,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                    );
+                });
+        },
+    );
+    out2.textures_delta.clear();
+    let anchor_ms_after = state.viewport.scroll_ms + f64::from(hover_x) * state.viewport.ms_per_px;
+    assert!(
+        state.viewport.ms_per_px < 10.0,
+        "Ctrl+wheel up must zoom in below 10.0 ms/px"
+    );
+    assert!(
+        (state.viewport.ms_per_px - h_zoom_to_ms_per_px(state.h_zoom)).abs() < 1e-4,
+        "h_zoom ({}) and viewport.ms_per_px ({}) must stay synchronized",
+        state.h_zoom,
+        state.viewport.ms_per_px
+    );
+    assert!(
+        (anchor_ms_after - anchor_ms_before).abs() < 2.0,
+        "mouse wheel zoom must anchor under cursor timestamp: before={anchor_ms_before} after={anchor_ms_after}"
+    );
+}
+
+#[test]
+fn h09_06_playback_scroll_lock_honors_user_scrolled_flag_and_syncs_v_zoom_volume() {
+    let mut state = AudioPanelState::new(120_000);
+    state.lock_scroll_on_cursor = true;
+    state.play_cursor_ms = Some(60_000);
+    state.viewport.width_px = 500.0;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 5_000.0;
+    state.user_scrolled_during_playback = true;
+
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui,
+                    &mut state,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        (state.viewport.scroll_ms - 5_000.0).abs() < 1e-6,
+        "lock_scroll_on_cursor must NOT yank manual user scroll back to cursor during playback (got {})",
+        state.viewport.scroll_ms
+    );
+
+    state.play_cursor_ms = None;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui,
+                    &mut state,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+        },
+    );
+    out2.textures_delta.clear();
+    assert!(!state.user_scrolled_during_playback);
+
+    state.link_zoom_volume = true;
+    state.v_zoom = 2.0;
+    sync_v_zoom_volume(&mut state, false);
+    assert!((state.volume - slider_norm_to_volume(v_zoom_to_slider_norm(2.0))).abs() < 1e-6);
+    state.volume = 0.5;
+    sync_v_zoom_volume(&mut state, true);
+    assert!((state.v_zoom - slider_norm_to_v_zoom(volume_to_slider_norm(0.5))).abs() < 1e-6);
+}
+
+#[test]
+fn h09_07_karaoke_split_join_respect_auto_commit_accept_commits_and_auto_next_emits_commit_and_next()
+ {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_cs(0));
+    ev.set_end(AssTime::from_cs(200));
+    ev.set_text(r"{\k100}tada{\k100}boutto");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(10_000);
+    state.karaoke_mode = true;
+    state.auto_commit = false;
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    for _ in 0..2 {
+        let _ = run_karaoke_panel_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut state,
+            &mut karaoke,
+            &markers,
+            &pal,
+            &cat,
+        );
+    }
+
+    // 1) Click midpoint of "tada" with auto_commit=false -> splits locally WITHOUT KaraokeCommit.
+    let s0 = state.kara_syl_rects[0].1;
+    let split_pos = Pos2::new(s0.left() + s0.width() * 0.5, s0.center().y);
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, split_pos, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let split_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, split_pos, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(karaoke.syllable_count(), 3);
+    assert_ne!(
+        split_act,
+        Some(AudioPanelAction::KaraokeCommit),
+        "split with auto_commit=false must NOT auto-commit"
+    );
+
+    // 2) Hover bar and press J with auto_commit=false -> joins locally WITHOUT KaraokeCommit.
+    let hover_pt = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pt)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let join_act = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(karaoke.syllable_count(), 2);
+    assert_ne!(
+        join_act,
+        Some(AudioPanelAction::KaraokeCommit),
+        "join with auto_commit=false must NOT auto-commit"
+    );
+
+    // 3) Explicit [✓] Accept button STILL emits KaraokeCommit immediately even when auto_commit=false.
+    let accept_pt = Pos2::new(31.0, s0.center().y);
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, accept_pt, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let accept_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, accept_pt, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(
+        accept_act,
+        Some(AudioPanelAction::KaraokeCommit),
+        "explicit Accept [✓] must commit immediately even when auto_commit=false"
+    );
+
+    // 4) Dialogue Commit button with auto_next=true emits CommitAndNext.
+    use egui_kittest::kittest::Queryable as _;
+    let mut dialogue_state = AudioPanelState::new(60_000);
+    dialogue_state.karaoke_mode = false;
+    dialogue_state.auto_next = true;
+    let state_rc = std::rc::Rc::new(std::cell::RefCell::new(dialogue_state));
+    let state_ui = std::rc::Rc::clone(&state_rc);
+    let last_act = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let last_ui = std::rc::Rc::clone(&last_act);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut inited = false;
+    let pal_ui = pal.clone();
+    let cat_ui = cat.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(920.0, 240.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let mut st = state_ui.borrow_mut();
+            if let Some(a) = show_audio_panel(
+                ui,
+                &mut st,
+                &SineProvider,
+                &markers,
+                None,
+                None,
+                &pal_ui,
+                1,
+                &cat_ui,
+            ) {
+                *last_ui.borrow_mut() = Some(a);
+            }
+        });
+    harness.run_steps(2);
+    let commit_lbl = cat
+        .get("tb-audio-commit")
+        .unwrap_or("Commit timing (Enter / G)");
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, commit_lbl)
+        .click();
+    harness.run();
+    assert_eq!(*last_act.borrow(), Some(AudioPanelAction::CommitAndNext));
+}
+
+#[test]
+fn h09_12_karaoke_hover_cache_does_not_collide_on_prefix_syllables() {
+    let ev_hello = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(50),
+        r"{\k50}Hello",
+    );
+    let ev_hel = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(50),
+        r"{\k50}Hel",
+    );
+    let mut k_hello = KaraokeTimingController::from_event(0, &ev_hello);
+    let mut k_hel = KaraokeTimingController::from_event(0, &ev_hel);
+    let mut state = AudioPanelState::new(60_000);
+    state.karaoke_mode = true;
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut k_hello,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let hover_pt = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pt)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut k_hello,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(state.last_kara_hover_badge, "Hello \u{00B7} 50 cs (500 ms)");
+
+    // Identical `(hidx=0, dur_cs=50, text_col, generation)` but syllable text is prefix "Hel":
+    // exact match check prevents reusing "Hello"'s cached tooltip galley.
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pt)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut k_hel,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(state.last_kara_hover_badge, "Hel \u{00B7} 50 cs (500 ms)");
 }

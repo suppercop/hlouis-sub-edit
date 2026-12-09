@@ -82,8 +82,14 @@ impl KaraokeTimingController {
         } else if syllables.len() == 1 && syllables[0].kind.is_none() {
             let dur_cs =
                 u32::try_from((line_end_ms - line_start_ms).saturating_add(5) / 10).unwrap_or(0);
-            syllables[0].kind = Some(KaraokeKind::K);
-            syllables[0].set_duration_cs(dur_cs);
+            let prefixed = format!("{{\\k{dur_cs}}}{}", event.text());
+            let reparsed = parse_karaoke_syllables(&prefixed);
+            if reparsed.len() == 1 && reparsed[0].kind == Some(KaraokeKind::K) {
+                syllables = reparsed;
+            } else {
+                syllables[0].kind = Some(KaraokeKind::K);
+                syllables[0].set_duration_cs(dur_cs);
+            }
         }
 
         let mut ctrl = Self {
@@ -1014,5 +1020,24 @@ mod tests {
             .get_event(0)
             .expect("e0");
         assert_eq!(updated.end().as_ms().cast_signed(), final_end);
+    }
+
+    #[test]
+    fn h09_08_from_event_preserves_mid_word_inline_tags_when_initializing_non_karaoke_line() {
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(100), // 1000 ms
+            AssTime::from_cs(200), // 2000 ms
+            r"{\an8}Hel{\b1}lo",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        assert_eq!(ctrl.syllable_count(), 1);
+        assert_eq!(ctrl.syllable(0).expect("s0").text, "Hello");
+        assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 100);
+
+        let cmd = ctrl.commit(ev.text()).expect("initialized commit");
+        let EditCommand::ModifyEventText { after, .. } = cmd else {
+            panic!("expected ModifyEventText");
+        };
+        assert_eq!(after, r"{\k100}{\an8}Hel{\b1}lo");
     }
 }
