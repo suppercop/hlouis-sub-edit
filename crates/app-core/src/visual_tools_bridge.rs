@@ -1507,7 +1507,6 @@ mod w14_6b_unit_tests {
         app.shell.doc.set_selection(Some(0), &[0]);
         app.sync_ui_from_doc();
         app.shell.video.drag_pos = [100.0, 200.0];
-        app.shell.video.overlay.drag_start_pos = [100.0, 200.0];
         app.shell
             .video
             .overlay
@@ -1535,7 +1534,7 @@ mod w14_6b_unit_tests {
         process_pending_visual_events(&mut app);
         assert!(!app.visual_drag.is_active());
         assert!(app.shell.doc.amended_text_line().is_none());
-        assert!(!app.shell.doc.dirty());
+        assert!(!app.shell.doc.is_dirty());
         assert_eq!(app.shell.doc.undo_len(), 0);
         assert_eq!(
             app.shell.doc.effective_event_text(0),

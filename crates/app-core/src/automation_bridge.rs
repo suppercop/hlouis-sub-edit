@@ -1087,11 +1087,15 @@ mod w14_6b_unit_tests {
             .amend_text(0, "edit", "User typed while macro ran")
             .expect("amend");
         let outcome = MacroOutcome {
+            macro_id: "test_macro".to_owned(),
             macro_name: "test".to_owned(),
             script: before,
             logs: Vec::new(),
             selected_events: None,
             active_event: None,
+            progress_title: None,
+            progress_task: None,
+            summary: String::new(),
         };
         assert!(
             apply_macro_outcome(&mut app, outcome, Some(start_cid)).is_err(),

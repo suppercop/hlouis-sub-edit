@@ -1269,11 +1269,11 @@ mod tests {
                 .doc
                 .amend_text(0, "colour_pick", r"{\c&H0000FF&}Preview");
         }
-        assert!(app.shell.editbox.color_dialog.open);
+        assert!(app.shell.editbox.has_open_helper_dialog());
         app.shell.audio.karaoke_mode = true;
         sync_pre_show(&mut app);
-        assert!(!app.shell.editbox.color_dialog.open);
-        assert_eq!(app.shell.editbox.target_doc_slot(), 0);
+        assert!(!app.shell.editbox.has_open_helper_dialog());
+        assert_eq!(app.shell.editbox.target_doc_slot, 0);
         assert_eq!(
             app.second_sub.as_ref().unwrap().doc.effective_event_text(0),
             Some("{=fold1}Second")

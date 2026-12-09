@@ -788,7 +788,7 @@ mod tests {
             Some(PathBuf::from("stale_second.ass")),
             second_sub::SecondSubFormat::Ass,
         );
-        assert!(app.has_second_subtitle());
+        assert!(app.second_sub.is_some());
 
         app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
         app.last_open_dialog = Some(ActiveDialog::MkvImport);
@@ -833,7 +833,7 @@ mod tests {
             &[],
         )
         .expect("import merged mkv");
-        assert!(!app.has_second_subtitle());
+        assert!(app.second_sub.is_none());
         assert_eq!(app.shell.dialogs.open, None);
     }
 }

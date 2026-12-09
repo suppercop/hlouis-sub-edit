@@ -5674,12 +5674,19 @@ mod debounce_tests {
 #[cfg(test)]
 mod w14_6b_transport_tests {
     use super::*;
-    use crate::{DummyVideoProvider, EditCommand, VideoProvider};
+    use crate::{DummyVideoProvider, EditCommand, VideoProvider, build_demo_script};
     use document::CommitType;
     use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    struct ManualClock(AtomicU64);
+    impl Clock for ManualClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
 
     struct DecodingAudioMock {
         played: Arc<Mutex<Vec<(i64, i64)>>>,
@@ -5905,7 +5912,9 @@ mod w14_6b_transport_tests {
     fn w14_build_composite_patch_script_skips_inactive_lines_and_fonts() {
         let raw = "[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nfontname: big.ttf\nAAAA\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Active\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Inactive\n";
         let script = ass_core::parse_ass(raw).value;
-        let patched = build_composite_patch_script(&script, 150, 0, "Live Edit");
+        let patched = build_composite_patch_script_with(&script, 150, |idx, _| {
+            (idx == 0).then_some("Live Edit")
+        });
         assert!(
             patched
                 .sections
@@ -6296,7 +6305,7 @@ mod w14_6b_transport_tests {
                 _: i64,
                 _: i64,
                 _: usize,
-                _: &mut Vec<crate::media::PeakBucket>,
+                _: &mut Vec<audio_peaks::PeakBucket>,
             ) {
             }
             fn set_end_ms(&mut self, _: i64) {

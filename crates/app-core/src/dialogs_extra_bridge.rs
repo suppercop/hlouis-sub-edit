@@ -804,9 +804,9 @@ mod tests {
             needs_line_class: true,
             frame_rendered: false,
         });
-        assert!(app.has_second_subtitle());
+        assert!(app.second_sub.is_some());
         assert!(open_subtitle_with_charset_check(&mut app, &srt_path).expect("open srt"));
-        assert!(!app.has_second_subtitle());
+        assert!(app.second_sub.is_none());
         assert!(app.pending_post_open.is_none());
 
         // V02-NEW-02: take_pending_style_import_browse loads style panel via host FileDialogProvider.

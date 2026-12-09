@@ -1004,9 +1004,11 @@ mod w14_6b_unit_tests {
             if ctrl.active.is_none() {
                 ctrl.active = Some(ActiveJob {
                     cancel: Arc::new(AtomicBool::new(false)),
+                    source_cancel: None,
+                    processed_frames: Arc::new(AtomicU32::new(0)),
+                    total_frames: 100,
                     rx,
                     worker: Some(handle),
-                    fallback_started: false,
                 });
                 break;
             }

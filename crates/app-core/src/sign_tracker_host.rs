@@ -1168,7 +1168,7 @@ mod w14_6b_unit_tests {
         let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("tc");
         app.video = Box::new(crate::media::DummyVideoProvider::new(1920, 1080, 10, 2));
         app.shell.attach_video(tc, 10, vec![0], 1920, 1080);
-        app.set_manual_video_rotation(ui_video::Rotation::Deg90);
+        app.set_manual_video_rotation(video_geometry::Rotation::Deg90);
         assert_eq!(app.upright_video_dimensions(), (1080, 1920));
         let quad = compute_selection_quad_in_video(&app);
         assert!(quad[2][0] <= 1080.0 && quad[2][1] <= 1920.0);
@@ -1217,7 +1217,7 @@ mod w14_6b_unit_tests {
             w,
             h,
         );
-        app.set_manual_video_rotation(ui_video::Rotation::Deg0);
+        app.set_manual_video_rotation(video_geometry::Rotation::Deg0);
         app.shell.dialogs.motion_tracker.tracked_poses = vec![TrackedPoseRow {
             frame: 0,
             time_ms: 0,

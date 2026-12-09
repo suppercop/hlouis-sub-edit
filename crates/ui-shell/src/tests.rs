@@ -5432,10 +5432,10 @@ fn w17_01_h08_04_video_zoom_hidpi_1_to_1_fit_pan_and_step_floor() {
     );
 
     // `video/zoom/fit` resets stale pan to ZERO.
-    shell.video.pan = Vec2::new(42.0, -18.0);
+    shell.video.display.pan = Vec2::new(42.0, -18.0);
     shell.execute_command("video/zoom/fit");
     assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fit);
-    assert_eq!(shell.video.pan, Vec2::ZERO);
+    assert_eq!(shell.video.display.pan, Vec2::ZERO);
 
     // Stepping out from Fit computes relative to live Fit zoom instead of stale 100% zoom_tenths.
     shell.video.zoom_tenths = 1000;
@@ -5698,19 +5698,28 @@ fn w17_16_w17_17_h05_20_cycle_tags_spellcheck_caption_height_and_audio_next_line
     assert!(!shell.grid.spell.enabled);
 
     assert_eq!(shell.settings.interface.hide_overrides_mode, 0);
-    assert_eq!(shell.grid.display_cfg.mode, ui_grid::TagDisplayMode::Show);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Show
+    );
     shell.execute_command("grid/tag_cycle_hiding");
     assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
     assert_eq!(
         shell.grid.display_cfg.mode,
-        ui_grid::TagDisplayMode::Simplify
+        syntax_highlight::TagDisplayMode::Simplify
     );
     shell.execute_command("grid/tags/cycle");
     assert_eq!(shell.settings.interface.hide_overrides_mode, 2);
-    assert_eq!(shell.grid.display_cfg.mode, ui_grid::TagDisplayMode::Hide);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Hide
+    );
     shell.execute_command("grid/tag_cycle_hiding");
     assert_eq!(shell.settings.interface.hide_overrides_mode, 0);
-    assert_eq!(shell.grid.display_cfg.mode, ui_grid::TagDisplayMode::Show);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Show
+    );
 
     // H09-07: `audio/opt/next_line_commit` toggles `audio.auto_next` without touching smart_timing.
     let smart_before = shell.settings.audio.smart_timing;
@@ -5734,7 +5743,9 @@ fn w17_h02_06_save_on_pending_time_and_app_exit() {
     shell.fonts_installed = true;
     shell.hosted_by_app_core = true;
     shell.settings.autosave.enabled = false;
-    shell.doc.mark_saved();
+    shell
+        .doc
+        .mark_saved_at(std::path::Path::new("clean.ass"), "UTF-8", None);
     assert!(!shell.can_save_subtitles());
 
     let shell_rc = Rc::new(RefCell::new(shell));
@@ -5892,7 +5903,7 @@ fn w17_h06_04_h10a_h00_08_dialog_flush_lifecycle_crash_and_mismatch() {
     shell.fonts_installed = true;
     shell
         .doc
-        .amend_text(0, "Amended line".to_owned())
+        .amend_text(0, "edit text", "Amended line")
         .expect("amend line 0");
     assert!(shell.doc.amended_text_line().is_some());
     shell.execute_command("time/shift");
@@ -5947,8 +5958,8 @@ fn w17_h06_04_h10a_h00_08_dialog_flush_lifecycle_crash_and_mismatch() {
         let mut s = shell_rc.borrow_mut();
         s.pending_commands.clear();
         s.ycbcr_mismatch = YCbCrMismatchInfo {
-            script_matrix: ass_core::YCbCrMatrix::Tv601,
-            video_matrix: ass_core::YCbCrMatrix::Tv709,
+            script_matrix: script_props::YCbCrMatrix::Tv601,
+            video_matrix: script_props::YCbCrMatrix::Tv709,
             script_res: "1280x720".to_owned(),
             video_res: "1920x1080".to_owned(),
         };
@@ -5992,12 +6003,14 @@ fn w17_v02_second_sub_style_editor_and_host_import_browse() {
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             let mut sec_b = sec_ui.borrow_mut();
-            shell_ui.borrow_mut().show_with_second_sub(
+            shell_ui.borrow_mut().show_with_providers_and_second_sub(
                 ui,
                 None,
                 None,
-                &ZeroClock,
+                None,
+                None,
                 Some(&mut sec_b),
+                &ZeroClock,
             );
         });
     h.run();
@@ -6038,14 +6051,12 @@ fn w17_h07_h08_03_h05_16_h09_09_eye_comfort_video_modal_errors_and_tone_marks() 
         shell.grid.header_bg_override.is_some() && shell.grid.line_num_bg_override.is_some(),
         "H07-07: EyeComfort must populate warm grid header & line number overrides"
     );
-    shell.settings.unknown.insert(
-        "grid_show_col_style".to_owned(),
-        serde_json::Value::Bool(false),
-    );
-    shell.settings.unknown.insert(
-        "grid_show_col_second".to_owned(),
-        serde_json::Value::Bool(true),
-    );
+    shell
+        .settings
+        .set_unknown_bool("grid_show_col_style", false);
+    shell
+        .settings
+        .set_unknown_bool("grid_show_col_second", true);
     shell.sync_runtime_from_prefs();
     assert!(!shell.grid.model.columns.style && shell.grid.model.columns.second);
 
@@ -6084,7 +6095,7 @@ fn w17_h07_h08_03_h05_16_h09_09_eye_comfort_video_modal_errors_and_tone_marks() 
         });
     });
     h.run();
-    assert_eq!(shell_rc.borrow().video.pan, Vec2::ZERO);
+    assert_eq!(shell_rc.borrow().video.display.pan, Vec2::ZERO);
 
     h.get_by_label("Apply").click();
     h.run();
