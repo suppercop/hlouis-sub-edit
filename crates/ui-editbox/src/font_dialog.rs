@@ -1,9 +1,9 @@
 //! Non-overlapping Aegisub 3.5.1 floating `Font` picker dialog for `EditBox` (`fn` / `"edit/font"`).
 
 use crate::{a11y, compute_non_overlapping_pos, is_light_palette};
-use ass_core::{AssStyle, EditCommand, ScriptFile};
+use ass_core::{AssStyle, EditCommand};
 use document::{CommitType, DocumentController};
-use edit_box_ops::{TextSelection, effective_state_at, set_tag_with_styles};
+use edit_box_ops::{TextSelection, effective_state_at, is_r_reset_tag, set_tag_with_styles};
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, RichText, ScrollArea, Stroke, TextEdit, Vec2};
 use i18n_catalog::Catalog;
 use std::fmt::Write as _;
@@ -65,6 +65,8 @@ struct FontInitialSnapshot {
 pub(crate) struct FontDialogState {
     pub open: bool,
     pub open_gen: u64,
+    pub doc_instance_id: u64,
+    pub base_commit_id: u64,
     pub line_idx: Option<usize>,
     pub doc_slot: u8,
     pub selection: TextSelection,
@@ -99,6 +101,8 @@ impl Default for FontDialogState {
         Self {
             open: false,
             open_gen: 0,
+            doc_instance_id: 0,
+            base_commit_id: 0,
             line_idx: None,
             doc_slot: 0,
             selection: TextSelection::caret(0),
@@ -148,7 +152,10 @@ pub fn effective_encoding_at(
     };
     let line_base = find_style(style_name);
     let mut current = line_base;
-    let limit = cursor_byte.min(text.len());
+    let mut limit = cursor_byte.min(text.len());
+    while limit > 0 && !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let mut pos = 0usize;
     while pos < limit {
         let Some(rel_open) = text[pos..limit].find('{') else {
@@ -196,17 +203,19 @@ fn scan_encoding_tags(block: &str, line_base: i32, styles: &[AssStyle], current:
             while j < len && bytes[j] != b'\\' {
                 j += 1;
             }
-            let target = block[arg_start..j].trim();
-            *current = if target.is_empty() {
-                line_base
-            } else {
-                styles
-                    .iter()
-                    .find(|s| s.name().eq_ignore_ascii_case(target))
-                    .map_or(line_base, AssStyle::encoding)
-            };
-            i = j;
-            continue;
+            if is_r_reset_tag(&bytes[i..j], styles) {
+                let target = block[arg_start..j].trim();
+                *current = if target.is_empty() {
+                    line_base
+                } else {
+                    styles
+                        .iter()
+                        .find(|s| s.name().eq_ignore_ascii_case(target))
+                        .map_or(line_base, AssStyle::encoding)
+                };
+                i = j;
+                continue;
+            }
         }
         if i + 1 < len && bytes[i] == b'f' && bytes[i + 1] == b'e' {
             let arg_start = i + 2;
@@ -270,19 +279,21 @@ fn format_script_label_into(code: i32, out: &mut String) {
 }
 
 impl FontDialogState {
+    #[allow(clippy::too_many_arguments)]
     pub fn open_for_line(
         &mut self,
-        script: &ScriptFile,
+        styles: &[AssStyle],
+        doc_instance_id: u64,
+        base_commit_id: u64,
         line_idx: usize,
         doc_slot: u8,
         text: &str,
         style_name: &str,
         sel: TextSelection,
     ) {
-        let styles: Vec<AssStyle> = script.styles().cloned().collect();
         let clamped_sel = TextSelection::clamped(sel.start, sel.end, text);
-        let eff = effective_state_at(text, style_name, &styles, clamped_sel.start);
-        let eff_enc = effective_encoding_at(text, style_name, &styles, clamped_sel.start);
+        let eff = effective_state_at(text, style_name, styles, clamped_sel.start);
+        let eff_enc = effective_encoding_at(text, style_name, styles, clamped_sel.start);
 
         self.refresh_families();
         self.font_filter.clear();
@@ -313,6 +324,8 @@ impl FontDialogState {
             encoding: eff_enc,
         });
 
+        self.doc_instance_id = doc_instance_id;
+        self.base_commit_id = base_commit_id;
         self.line_idx = Some(line_idx);
         self.doc_slot = doc_slot;
         self.selection = clamped_sel;
@@ -327,8 +340,17 @@ impl FontDialogState {
     pub fn close(&mut self) {
         self.open = false;
         self.initial = None;
+        self.doc_instance_id = 0;
+        self.base_commit_id = 0;
         self.line_idx = None;
         self.drag_pos = None;
+    }
+
+    /// Selected font family name currently active in `Font` dialog.
+    #[cfg(test)]
+    #[must_use]
+    pub fn selected_font_name(&self) -> &str {
+        &self.font_name
     }
 
     fn refresh_families(&mut self) {
@@ -454,6 +476,7 @@ impl FontDialogState {
         &mut self,
         ctx: &egui::Context,
         doc: &mut DocumentController,
+        styles: &[AssStyle],
         current_text: &str,
         [panel_rect, text_rect]: [Rect; 2],
         (palette, catalog): (&Palette, &Catalog),
@@ -466,6 +489,10 @@ impl FontDialogState {
             self.close();
             return FontDialogOutcome::Cancelled;
         };
+        if doc.instance_id() != self.doc_instance_id {
+            self.close();
+            return FontDialogOutcome::Cancelled;
+        }
 
         self.rebuild_filtered_cache();
         if self.script_label_for != Some(self.encoding) {
@@ -501,11 +528,8 @@ impl FontDialogState {
         let close_label = catalog.get("dlg-close-window").unwrap_or("Close window");
         let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
         let border_col = rgba(palette.border);
-        let input_bg = if is_light_palette(palette) {
-            Color32::WHITE
-        } else {
-            rgba(palette.grid_bg)
-        };
+        let dark_mode = !is_light_palette(palette);
+        let input_bg = rgba(palette.grid_bg);
         let dlg_bg = rgba(palette.dialog_bg);
         let text_col = rgba(palette.text_primary);
 
@@ -586,17 +610,6 @@ impl FontDialogState {
                             if filter_resp.changed() {
                                 self.cached_filter_valid = false;
                                 self.rebuild_filtered_cache();
-                                if let Some(&first_idx) = self.filtered_indices.first()
-                                    && let Some(first_fam) = self.families.get(first_idx)
-                                {
-                                    self.font_name.clone_from(first_fam);
-                                } else {
-                                    let trimmed = self.font_filter.trim();
-                                    if !trimmed.is_empty() {
-                                        self.font_name.clear();
-                                        self.font_name.push_str(trimmed);
-                                    }
-                                }
                             }
 
                             egui::Frame::new()
@@ -841,8 +854,16 @@ impl FontDialogState {
                                     );
                                     #[allow(clippy::cast_possible_truncation)]
                                     let preview_sz = (self.font_size as f32).clamp(10.0, 42.0);
+                                    let preview_fam = ui_theme::ensure_preview_font_family(
+                                        ui.ctx(),
+                                        &self.font_name,
+                                        dark_mode,
+                                    );
                                     let mut rt =
                                         RichText::new("AaBbYyZz").size(preview_sz).color(text_col);
+                                    if let Some(fam) = preview_fam {
+                                        rt = rt.family(fam);
+                                    }
                                     if self.bold {
                                         rt = rt.strong();
                                     }
@@ -925,9 +946,8 @@ impl FontDialogState {
         if accept_ok {
             let doc_slot = self.doc_slot;
             let _ = doc.flush_amend();
-            let styles: Vec<AssStyle> = doc.script().styles().cloned().collect();
             let base_text = doc.effective_event_text(line_idx).unwrap_or(current_text);
-            let applied = self.build_applied_edit(base_text, self.selection, &styles);
+            let applied = self.build_applied_edit(base_text, self.selection, styles);
             self.close();
             if let Some((new_text, selection)) = applied {
                 if new_text != base_text {

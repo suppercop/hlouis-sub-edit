@@ -293,8 +293,6 @@ impl std::fmt::Debug for CachedSecondRowGalley {
     }
 }
 
-const SPELL_ERROR_COLOUR: Color32 = Color32::from_rgb(224, 52, 52);
-
 /// Populates horizontal extents `(x0, x1, soft)` of every flagged span inside `galley`
 /// (reusing `out` and walking UTF-8 char offsets in a single forward pass).
 fn fill_spell_underlines(
@@ -550,11 +548,22 @@ pub struct SubtitleGridState {
     pub cps_error_threshold: u32,
     pub scroll_to_active_requested: bool,
     /// When `true` (default), highlight rows visible at the current video frame.
+    /// Returns `true` when a CPS calculation should ignore whitespace (`\h`, spaces, tabs).
+    pub cps_ignore_whitespace: bool,
+    /// Returns `true` when a CPS calculation should ignore punctuation.
+    pub cps_ignore_punctuation: bool,
     pub highlight_visible_subtitles: bool,
     /// When `true` (default), offer `"Insert (smart timing)"` in the grid context menu.
     pub smart_timing_enabled: bool,
     /// Set to `true` when the user toggles a column checkbox in the grid header context menu.
     pub col_visibility_changed_by_user: bool,
+    /// Bitmask of auto-hideable optional columns (`Layer`, `Effect`, `MarginL`, `MarginR`,
+    /// `MarginV`, `Actor`) explicitly shown by the user so they stay visible even when empty/zero.
+    user_col_overrides: u8,
+    last_auto_row_height: f32,
+    last_grid_font_size: f32,
+    drag_select_anchor_row: Option<usize>,
+    row_dividers_scratch: Vec<f32>,
     grid_font_family: egui::FontFamily,
     custom_font_avail_cache: Option<(u64, bool)>,
     /// When `true` and the active palette is light, apply classic Aegisub 3.2.2 grid colours
@@ -660,9 +669,16 @@ impl Default for SubtitleGridState {
             cps_warn_threshold: 16,
             cps_error_threshold: 25,
             scroll_to_active_requested: false,
+            cps_ignore_whitespace: true,
+            cps_ignore_punctuation: true,
             highlight_visible_subtitles: true,
             smart_timing_enabled: true,
             col_visibility_changed_by_user: false,
+            user_col_overrides: 0,
+            last_auto_row_height: 20.85,
+            last_grid_font_size: 12.0,
+            drag_select_anchor_row: None,
+            row_dividers_scratch: Vec::with_capacity(64),
             grid_font_family: egui::FontFamily::Name(Arc::from(ui_theme::GRID_FONT_FAMILY_NAME)),
             custom_font_avail_cache: None,
             classic_light_colors: true,
@@ -746,7 +762,7 @@ impl SubtitleGridState {
         let end_cs = ev.end().as_cs();
         let mut display_text = String::new();
         let mut markers = InlineMarkers::default();
-        let (cps, cps_exempt) = hydrate_row_text(
+        let (cps, cps_exempt) = hydrate_row_text_with_options(
             effective_text,
             is_comment,
             ev.effect(),
@@ -755,6 +771,8 @@ impl SubtitleGridState {
             &self.display_cfg,
             self.tag_marker,
             self.hide_karaoke_only_markers,
+            self.cps_ignore_whitespace,
+            self.cps_ignore_punctuation,
             &mut display_text,
             &mut markers,
         );
@@ -962,7 +980,7 @@ impl SubtitleGridState {
             slot.is_comment = is_comment;
             slot.meta_rev = rev;
             if (dur_changed && !slot.cps_exempt) || comment_changed {
-                let (new_cps, new_cps_exempt) = hydrate_row_text(
+                let (new_cps, new_cps_exempt) = hydrate_row_text_with_options(
                     ev.text(),
                     is_comment,
                     ev.effect(),
@@ -971,6 +989,8 @@ impl SubtitleGridState {
                     &self.display_cfg,
                     self.tag_marker,
                     self.hide_karaoke_only_markers,
+                    self.cps_ignore_whitespace,
+                    self.cps_ignore_punctuation,
                     &mut self.old_text_buf,
                     &mut self.old_markers_buf,
                 );
@@ -1180,9 +1200,14 @@ impl SubtitleGridState {
                 self.model.update_row_timing(row_idx, new_timing);
             }
         }
-        let _ =
-            self.model
-                .update_row_class_fields(row_idx, ev.style(), ev.effect(), effective_text);
+        let new_times = update_timing_and_meta.then_some((new_start, new_end));
+        let _ = self.model.update_row_class_fields_with_times(
+            row_idx,
+            ev.style(),
+            ev.effect(),
+            effective_text,
+            new_times,
+        );
         let Some(&slot_u32) = self.row_cache_idx.get(row_idx) else {
             return;
         };
@@ -1227,7 +1252,7 @@ impl SubtitleGridState {
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
             self.old_markers_buf.copy_from(&slot.marker_offsets);
-            let (new_cps, new_cps_exempt) = hydrate_row_text(
+            let (new_cps, new_cps_exempt) = hydrate_row_text_with_options(
                 effective_text,
                 is_comment,
                 ev.effect(),
@@ -1236,6 +1261,8 @@ impl SubtitleGridState {
                 &self.display_cfg,
                 self.tag_marker,
                 self.hide_karaoke_only_markers,
+                self.cps_ignore_whitespace,
+                self.cps_ignore_punctuation,
                 &mut slot.display_text,
                 &mut slot.marker_offsets,
             );
@@ -1257,8 +1284,25 @@ impl SubtitleGridState {
         }
     }
 
-    /// Applies grid override-marker settings from [`InterfacePrefs`], refreshing cached rows only
-    /// if any setting actually changed.
+    /// Invalidates hydrated row display text, CPS, and cached cell galleys after a display-mode
+    /// or CPS option change without rebuilding `OverlapIndex`, `LineClassIndex`, or resetting
+    /// row selection.
+    pub fn invalidate_tag_display_mode(&mut self) {
+        self.grid_rev = self.grid_rev.wrapping_add(1);
+        for &row_idx in &self.hydrated_indices {
+            if let Some(slot) = self.row_cache_idx.get_mut(row_idx as usize) {
+                *slot = u32::MAX;
+            }
+        }
+        self.hydrated_indices.clear();
+        self.hydrated_rows.clear();
+        self.spell.all_dirty = true;
+        self.spell.clear();
+        self.spell.dirty_rows.clear();
+    }
+
+    /// Applies grid override-marker & CPS settings from [`InterfacePrefs`], invalidating hydrated
+    /// rows without full script re-sync when any setting actually changed.
     pub fn apply_interface_prefs(&mut self, prefs: &InterfacePrefs, script: &ScriptFile) {
         let mode = match prefs.hide_overrides_mode {
             0 => TagDisplayMode::Show,
@@ -1268,14 +1312,25 @@ impl SubtitleGridState {
         if self.display_cfg.mode != mode
             || self.tag_marker != prefs.hidden_tag_marker
             || self.hide_karaoke_only_markers != prefs.hide_karaoke_only_markers
+            || self.cps_ignore_whitespace != prefs.ignore_whitespace
+            || self.cps_ignore_punctuation != prefs.ignore_punctuation
         {
-            let prev_active = self.model.active_row();
-            let prev_sel = self.model.selected_indices();
             self.display_cfg.mode = mode;
             self.tag_marker = prefs.hidden_tag_marker;
             self.hide_karaoke_only_markers = prefs.hide_karaoke_only_markers;
-            self.sync_from_script(script);
-            self.model.set_selection(prev_active, &prev_sel);
+            self.cps_ignore_whitespace = prefs.ignore_whitespace;
+            self.cps_ignore_punctuation = prefs.ignore_punctuation;
+            let count = script
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count);
+            if count != self.model.row_count() || count != self.row_cache_idx.len() {
+                let prev_active = self.model.active_row();
+                let prev_sel = self.model.selected_indices();
+                self.sync_from_script(script);
+                self.model.set_selection(prev_active, &prev_sel);
+            } else {
+                self.invalidate_tag_display_mode();
+            }
         }
     }
 
@@ -1402,6 +1457,54 @@ impl SubtitleGridState {
         self.model.set_filter_mask(Some(mask));
     }
 
+    /// Incrementally updates a single row's visibility inside an active quick filter in O(1)/O(log V)
+    /// without rescanning the full script. Falls back to [`Self::apply_quick_filter_with_text_override`]
+    /// if no filter mask is currently installed.
+    pub fn update_quick_filter_row(
+        &mut self,
+        script: &ScriptFile,
+        row_idx: usize,
+        text_override: Option<&str>,
+    ) -> bool {
+        if !self.filter.is_active() {
+            self.model.clear_filter();
+            return false;
+        }
+        if !self.model.has_filter_mask() {
+            self.apply_quick_filter_with_text_override(script, text_override.map(|t| (row_idx, t)));
+            return true;
+        }
+        let Some(sec) = script.events_section() else {
+            self.model.clear_filter();
+            return false;
+        };
+        let Some(ev) = sec.get_event(row_idx) else {
+            return false;
+        };
+        let style_n = FilterNeedle::compile(&self.filter.style);
+        let actor_n = FilterNeedle::compile(&self.filter.actor);
+        let effect_n = FilterNeedle::compile(&self.filter.effect);
+        let text_n = FilterNeedle::compile(&self.filter.text);
+        let overlaps_only = self.filter.overlaps_only;
+        let mut scratch = std::mem::take(&mut self.filter_scratch);
+        let txt = text_override.unwrap_or_else(|| ev.text());
+        let pass = (!overlaps_only || self.model.is_overlapping(row_idx))
+            && style_n
+                .as_ref()
+                .is_none_or(|n| n.matches_with_scratch(ev.style(), &mut scratch))
+            && actor_n
+                .as_ref()
+                .is_none_or(|n| n.matches_with_scratch(ev.name(), &mut scratch))
+            && effect_n
+                .as_ref()
+                .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
+            && text_n
+                .as_ref()
+                .is_none_or(|n| n.matches_with_scratch(txt, &mut scratch));
+        self.filter_scratch = scratch;
+        self.model.update_filter_mask_row(row_idx, pass)
+    }
+
     /// Requests scrolling the viewport to the active row on the next frame.
     #[inline]
     pub fn scroll_to_active(&mut self) {
@@ -1464,12 +1567,31 @@ impl SubtitleGridState {
         }
     }
 
-    /// Returns `true` when `col` is enabled in column preferences AND (for auto-hidden
-    /// non-default columns: `Layer`, `Actor`, `Effect`, `MarginL/R/V`) populated in the file.
+    /// Returns `true` when `col` is enabled in column preferences AND (either manually shown by
+    /// the user or, for auto-hidden non-default columns `Layer`/`Actor`/`Effect`/`MarginL/R/V`,
+    /// populated in the file).
     #[must_use]
     pub const fn is_column_shown(&self, col: GridColumn) -> bool {
         Self::is_column_visible(&self.model.columns, col)
-            && Self::is_non_default_col_populated(self.non_default_cols, col)
+            && (Self::is_non_default_col_populated(self.non_default_cols, col)
+                || Self::is_non_default_col_populated(self.user_col_overrides, col))
+    }
+
+    pub(crate) fn set_user_col_override(&mut self, col: GridColumn, visible: bool) {
+        let bit = match col {
+            GridColumn::Layer => 1 << 0,
+            GridColumn::Effect => 1 << 1,
+            GridColumn::MarginL => 1 << 2,
+            GridColumn::MarginR => 1 << 3,
+            GridColumn::MarginV => 1 << 4,
+            GridColumn::Actor => 1 << 5,
+            _ => return,
+        };
+        if visible {
+            self.user_col_overrides |= bit;
+        } else {
+            self.user_col_overrides &= !bit;
+        }
     }
 
     #[must_use]
@@ -1547,8 +1669,9 @@ impl SubtitleGridState {
         font_bits: u32,
         generation: u64,
     ) -> Option<(bool, Option<&Arc<Galley>>)> {
+        let mask = self.second_row_galley_cache.len().saturating_sub(1);
         let vis_idx = self.model.visible_index_of(row_idx).unwrap_or(row_idx);
-        self.cached_second_row_galley_at(vis_idx & 255, row_idx, second_sub, font_bits, generation)
+        self.cached_second_row_galley_at(vis_idx & mask, row_idx, second_sub, font_bits, generation)
     }
 }
 
@@ -1696,50 +1819,83 @@ pub fn format_grid_row_text(
     }
 }
 
-/// Counts visible non-whitespace characters in a plain (tag-free) segment `seg` for CPS,
-/// skipping `\N`/`\n`/`\h` while counting literal `\` (including trailing `\`).
+/// Counts visible characters in a plain (tag-free) segment `seg` for CPS, skipping `\N`/`\n`
+/// and honoring `ignore_whitespace` (`\h` + spaces) and `ignore_punctuation`.
 #[inline]
-fn count_segment_cps_chars(seg: &str) -> u32 {
+fn count_segment_cps_chars_with_options(
+    seg: &str,
+    ignore_whitespace: bool,
+    ignore_punctuation: bool,
+) -> u32 {
     let mut count = 0u32;
     let mut prev_bs = false;
     if seg.is_ascii() {
         for &b in seg.as_bytes() {
             if prev_bs {
                 prev_bs = false;
-                if matches!(b, b'N' | b'n' | b'h') {
+                if matches!(b, b'N' | b'n') {
                     continue;
+                }
+                if b == b'h' {
+                    if !ignore_whitespace {
+                        count = count.saturating_add(1);
+                    }
+                    continue;
+                }
+                if !ignore_punctuation {
+                    count = count.saturating_add(1);
                 }
             }
             if b == b'\\' {
                 prev_bs = true;
                 continue;
             }
-            if b.is_ascii_alphanumeric() {
-                count += 1;
+            if b.is_ascii_alphanumeric()
+                || (!ignore_whitespace && b.is_ascii_whitespace())
+                || (!ignore_punctuation && !b.is_ascii_whitespace())
+            {
+                count = count.saturating_add(1);
             }
+        }
+        if prev_bs && !ignore_punctuation {
+            count = count.saturating_add(1);
         }
     } else {
         for ch in seg.chars() {
             if prev_bs {
                 prev_bs = false;
-                if matches!(ch, 'N' | 'n' | 'h') {
+                if matches!(ch, 'N' | 'n') {
                     continue;
+                }
+                if ch == 'h' {
+                    if !ignore_whitespace {
+                        count = count.saturating_add(1);
+                    }
+                    continue;
+                }
+                if !ignore_punctuation {
+                    count = count.saturating_add(1);
                 }
             }
             if ch == '\\' {
                 prev_bs = true;
                 continue;
             }
-            if ch.is_alphanumeric() {
-                count += 1;
+            if ch.is_alphanumeric()
+                || (!ignore_whitespace && ch.is_whitespace())
+                || (!ignore_punctuation && !ch.is_whitespace())
+            {
+                count = count.saturating_add(1);
             }
+        }
+        if prev_bs && !ignore_punctuation {
+            count = count.saturating_add(1);
         }
     }
     count
 }
 
-/// Single-pass lazy hydration helper: fuses `format_grid_row_text`, `compute_event_cps`, and
-/// `is_cps_exempt_line` into one scan over `raw`, storing up to 4 marker offsets inline.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn hydrate_row_text(
     raw: &str,
@@ -1750,6 +1906,39 @@ fn hydrate_row_text(
     cfg: &GridDisplayConfig,
     marker: HiddenTagMarker,
     hide_karaoke_only: bool,
+    out: &mut String,
+    marker_offsets: &mut InlineMarkers,
+) -> (u32, bool) {
+    hydrate_row_text_with_options(
+        raw,
+        is_comment,
+        effect,
+        start_cs,
+        end_cs,
+        cfg,
+        marker,
+        hide_karaoke_only,
+        true,
+        true,
+        out,
+        marker_offsets,
+    )
+}
+
+/// Single-pass lazy hydration helper: fuses `format_grid_row_text`, `compute_text_cps_with_options`,
+/// and `is_cps_exempt_line` into one scan over `raw`, storing up to 4 marker offsets inline.
+#[allow(clippy::too_many_arguments)]
+fn hydrate_row_text_with_options(
+    raw: &str,
+    is_comment: bool,
+    effect: &str,
+    start_cs: u32,
+    end_cs: u32,
+    cfg: &GridDisplayConfig,
+    marker: HiddenTagMarker,
+    hide_karaoke_only: bool,
+    ignore_whitespace: bool,
+    ignore_punctuation: bool,
     out: &mut String,
     marker_offsets: &mut InlineMarkers,
 ) -> (u32, bool) {
@@ -1768,7 +1957,13 @@ fn hydrate_row_text(
             }
         }
         return (
-            compute_text_cps(raw, start_cs, end_cs),
+            compute_text_cps_with_options(
+                raw,
+                start_cs,
+                end_cs,
+                ignore_whitespace,
+                ignore_punctuation,
+            ),
             is_cps_exempt_line(is_comment, effect, raw),
         );
     }
@@ -1801,11 +1996,12 @@ fn hydrate_row_text(
                 pos += rel_close + 2;
                 continue;
             }
-            // Unclosed `{`: treated as literal text in display formatting, but as an open tag
-            // for CPS & drawing-tag exemption (matching `compute_text_cps` and `is_cps_exempt_line`).
-            if !base_exempt && !has_drawing_tag && body_has_drawing_tag(&raw[pos + 1..]) {
-                has_drawing_tag = true;
-            }
+            // Unclosed `{`: treated as literal visible text for BOTH display and CPS calculation.
+            visible_chars = visible_chars.saturating_add(count_segment_cps_chars_with_options(
+                &raw[pos..],
+                ignore_whitespace,
+                ignore_punctuation,
+            ));
             if !truncated && max_chars > 0 {
                 truncated = push_truncated_segment(&raw[pos..], max_chars, &mut emitted_chars, out);
             }
@@ -1819,7 +2015,11 @@ fn hydrate_row_text(
             .map_or(len, |r| pos + 1 + r);
         let seg = &raw[seg_start..next_brace];
 
-        visible_chars = visible_chars.saturating_add(count_segment_cps_chars(seg));
+        visible_chars = visible_chars.saturating_add(count_segment_cps_chars_with_options(
+            seg,
+            ignore_whitespace,
+            ignore_punctuation,
+        ));
 
         if !truncated && max_chars > 0 {
             truncated = push_truncated_segment(seg, max_chars, &mut emitted_chars, out);
@@ -1922,11 +2122,16 @@ fn marker_text_job(
     job
 }
 
+#[inline]
+fn compute_text_cps_default(text: &str, start_cs: u32, end_cs: u32) -> u32 {
+    compute_text_cps_with_options(text, start_cs, end_cs, true, true)
+}
+
 /// Fast, zero-allocation CPS calculation for a single event (strips `{...}` tags & `\N`).
 #[inline]
 #[must_use]
 pub fn compute_event_cps(ev: &AssEvent) -> u32 {
-    compute_text_cps(ev.text(), ev.start().as_cs(), ev.end().as_cs())
+    compute_text_cps_default(ev.text(), ev.start().as_cs(), ev.end().as_cs())
 }
 
 /// Returns `true` when a line is non-dialogue and should never receive CPS warning colours
@@ -1956,7 +2161,7 @@ pub fn is_cps_exempt_line(is_comment: bool, effect: &str, raw_text: &str) -> boo
             i += 1;
             continue;
         }
-        if b == b'{' {
+        if b == b'{' && bytes[i + 1..].contains(&b'}') {
             in_tag = true;
             i += 1;
             continue;
@@ -1973,40 +2178,53 @@ pub fn is_cps_exempt_line(is_comment: bool, effect: &str, raw_text: &str) -> boo
     !has_non_ws_text
 }
 
+#[cfg(test)]
 #[inline]
 fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
+    compute_text_cps_with_options(text, start_cs, end_cs, true, true)
+}
+
+/// Computes CPS for raw ASS text with configurable `ignore_whitespace` and
+/// `ignore_punctuation`, treating unclosed `{` identically to visible literal text.
+#[must_use]
+pub fn compute_text_cps_with_options(
+    text: &str,
+    start_cs: u32,
+    end_cs: u32,
+    ignore_whitespace: bool,
+    ignore_punctuation: bool,
+) -> u32 {
     let dur_cs = end_cs.saturating_sub(start_cs);
     if dur_cs == 0 {
         return 0;
     }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
     let mut visible_chars = 0u32;
-    let mut in_tag = false;
-    let mut prev_bs = false;
-    for ch in text.chars() {
-        if in_tag {
-            if ch == '}' {
-                in_tag = false;
-            }
-            continue;
-        }
-        if ch == '{' {
-            prev_bs = false;
-            in_tag = true;
-            continue;
-        }
-        if prev_bs {
-            prev_bs = false;
-            if matches!(ch, 'N' | 'n' | 'h') {
+    while pos < len {
+        if bytes[pos] == b'{' {
+            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
+                pos += rel_close + 2;
                 continue;
             }
+            visible_chars = visible_chars.saturating_add(count_segment_cps_chars_with_options(
+                &text[pos..],
+                ignore_whitespace,
+                ignore_punctuation,
+            ));
+            break;
         }
-        if ch == '\\' {
-            prev_bs = true;
-            continue;
-        }
-        if ch.is_alphanumeric() {
-            visible_chars = visible_chars.saturating_add(1);
-        }
+        let next_brace = bytes[pos + 1..]
+            .iter()
+            .position(|&c| c == b'{')
+            .map_or(len, |r| pos + 1 + r);
+        visible_chars = visible_chars.saturating_add(count_segment_cps_chars_with_options(
+            &text[pos..next_brace],
+            ignore_whitespace,
+            ignore_punctuation,
+        ));
+        pos = next_brace;
     }
     visible_chars.saturating_mul(100) / dur_cs
 }

@@ -169,6 +169,45 @@ impl ScreenSampler {
         self.monitors = ffi::monitor_rects();
     }
 
+    /// Samples a single physical pixel at `p` reusing the cached GDI DC and `DIBSection` with zero
+    /// per-poll allocations (`None` if `p` lies outside every cached monitor).
+    ///
+    /// # Errors
+    /// [`PickError::Capture`] if the screen cannot be read.
+    pub fn pixel_into(&mut self, p: Point) -> Result<Option<Rgb>, PickError> {
+        let _dpi = ffi::PhysicalPixels::enter();
+        if self.monitors.is_empty() {
+            self.monitors = ffi::monitor_rects();
+        }
+        if !self.monitors.iter().any(|m| m.contains(p)) {
+            return Ok(None);
+        }
+        let rect = Rect {
+            x: p.x,
+            y: p.y,
+            width: 1,
+            height: 1,
+        };
+        let mut rgb = None;
+        self.capture
+            .capture_with(rect, |bgra| {
+                rgb = decode_single_pixel(bgra);
+            })
+            .map_err(PickError::Capture)?;
+        Ok(rgb)
+    }
+
+    /// Cursor position in physical pixels paired with the colour sampled using this reusable GDI
+    /// sampler (zero per-poll handle or heap allocations).
+    ///
+    /// # Errors
+    /// See [`cursor_position`] and [`Self::pixel_into`].
+    pub fn pick_under_cursor_into(&mut self) -> Result<(Point, Option<Rgb>), PickError> {
+        let _dpi = ffi::PhysicalPixels::enter();
+        let p = ffi::cursor_pos().map_err(|e| PickError::Cursor(e.message()))?;
+        Ok((p, self.pixel_into(p)?))
+    }
+
     /// Samples a `(2 * radius + 1)²` block centred on `center` into `out_pixels`, reusing the
     /// underlying GDI DC, `DIBSection`, and caller `Vec` with zero per-poll allocations.
     pub fn magnifier_into(
@@ -306,6 +345,19 @@ pub fn pick_under_cursor() -> Result<(Point, Option<Rgb>), PickError> {
     Ok((p, pixel_at_inner(p)?))
 }
 
+/// Converts a single top-down 1×1 BGRA buffer to RGB without heap allocation.
+#[inline]
+fn decode_single_pixel(bgra: &[u8]) -> Option<Rgb> {
+    let [b, g, r, ..] = bgra else {
+        return None;
+    };
+    Some(Rgb {
+        r: *r,
+        g: *g,
+        b: *b,
+    })
+}
+
 /// Converts top-down BGRA rows of `rect` to RGB into `out`, masking pixels outside every monitor
 /// in `monitors` (including staggered multi-monitor dead zones).
 fn decode_into(bgra: &[u8], rect: Rect, monitors: &[Rect], out: &mut Vec<Option<Rgb>>) {
@@ -437,5 +489,19 @@ mod tests {
         };
         assert!(r.contains(Point { x: i32::MAX, y: 5 }));
         assert!(!r.contains(Point { x: i32::MIN, y: 5 }));
+    }
+
+    #[test]
+    fn decode_single_pixel_swaps_bgr_to_rgb_and_handles_short_slices() {
+        assert_eq!(decode_single_pixel(&[]), None);
+        assert_eq!(decode_single_pixel(&[1, 2, 3]), None);
+        assert_eq!(
+            decode_single_pixel(&[12, 34, 56, 255]),
+            Some(Rgb {
+                r: 56,
+                g: 34,
+                b: 12
+            })
+        );
     }
 }

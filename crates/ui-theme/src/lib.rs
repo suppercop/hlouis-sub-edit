@@ -42,10 +42,10 @@ pub use fonts::{
     build_fast_font_definitions, build_fast_font_definitions_for_polarity, build_font_definitions,
     build_font_definitions_for_polarity, bundled_ui_font_key, default_cjk_vi_fallback_candidates,
     default_windows_mono_font_candidates, default_windows_ui_font_candidates,
-    install_font_definitions, installed_system_font_families, is_system_font_installed,
-    refresh_installed_system_font_families, register_custom_font_families,
-    spawn_background_font_loader, spawn_background_font_loader_for_polarity,
-    sync_ctx_font_polarity,
+    ensure_preview_font_family, install_font_definitions, installed_system_font_families,
+    is_system_font_installed, refresh_installed_system_font_families,
+    register_custom_font_families, spawn_background_font_loader,
+    spawn_background_font_loader_for_polarity, sync_ctx_font_polarity,
 };
 pub use menu_icons::{
     MENU_ATLAS_COLS, MENU_ATLAS_ROWS, MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas,
@@ -61,10 +61,11 @@ pub use modal::{
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
-    Color32, CornerRadius, FontDefinitions, FontId, Margin, Stroke, Style, TextStyle, Vec2, Visuals,
+    Color32, CornerRadius, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style, TextStyle,
+    Vec2, Visuals,
 };
 use settings::{AppearancePrefs, ThemeMode};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 
 /// Maximum animation duration (seconds) allowed across the UI (`<= 150 ms`).
@@ -158,10 +159,39 @@ pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
 }
 
 const DEFAULT_UI_SIZE: f32 = 12.0;
+const DEFAULT_GRID_SIZE: f32 = 12.0;
 const DEFAULT_SMALL_SIZE: f32 = 10.5;
 const DEFAULT_HEADING_SIZE: f32 = 14.0;
 const DEFAULT_EDIT_BOX_SIZE: f32 = 13.0;
 const CTRL_ROUNDING: CornerRadius = CornerRadius::same(3);
+
+/// Returns the configured logical font size for the subtitle grid (`12.0` default) from
+/// `ui.style().text_styles` without allocating.
+#[must_use]
+pub fn grid_font_size(ui: &egui::Ui) -> f32 {
+    for (style, font_id) in &ui.style().text_styles {
+        if let TextStyle::Name(name) = style
+            && name.as_ref() == GRID_FONT_FAMILY_NAME
+        {
+            return font_id.size;
+        }
+    }
+    DEFAULT_GRID_SIZE
+}
+
+/// Returns the configured logical font size for the subtitle edit box (`13.0` default) from
+/// `ui.style().text_styles` without allocating.
+#[must_use]
+pub fn edit_box_font_size(ui: &egui::Ui) -> f32 {
+    for (style, font_id) in &ui.style().text_styles {
+        if let TextStyle::Name(name) = style
+            && name.as_ref() == EDIT_BOX_FONT_FAMILY_NAME
+        {
+            return font_id.size;
+        }
+    }
+    DEFAULT_EDIT_BOX_SIZE
+}
 
 /// Branchless integer RGB blend (`num / den`, power-of-2 `den` preferred) staying in `Palette`'s
 /// colour space (so Eye Comfort warmth and Aqua Splash accents are never polluted by raw blue).
@@ -301,6 +331,20 @@ fn init_base_style(dark: bool) -> Style {
             TextStyle::Name(_) => {}
         }
     }
+    style.text_styles.insert(
+        TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
+        FontId::new(
+            DEFAULT_GRID_SIZE,
+            FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
+        ),
+    );
+    style.text_styles.insert(
+        TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
+        FontId::new(
+            DEFAULT_EDIT_BOX_SIZE,
+            FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
+        ),
+    );
 
     style
 }
@@ -322,6 +366,7 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     apply_palette_to_visuals(&mut style.visuals, pal);
 
     if fonts.ui_size.to_bits() != DEFAULT_UI_SIZE.to_bits()
+        || fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits()
         || fonts.small_size.to_bits() != DEFAULT_SMALL_SIZE.to_bits()
         || fonts.heading_size.to_bits() != DEFAULT_HEADING_SIZE.to_bits()
         || fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits()
@@ -339,6 +384,12 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
                 }
                 TextStyle::Monospace => {
                     *font_id = FontId::monospace(fonts.edit_box_size);
+                }
+                TextStyle::Name(name) if name.as_ref() == GRID_FONT_FAMILY_NAME => {
+                    font_id.size = fonts.grid_size;
+                }
+                TextStyle::Name(name) if name.as_ref() == EDIT_BOX_FONT_FAMILY_NAME => {
+                    font_id.size = fonts.edit_box_size;
                 }
                 TextStyle::Name(_) => {}
             }
@@ -540,6 +591,20 @@ mod tests {
                 style.text_styles.get(&TextStyle::Monospace),
                 Some(&FontId::monospace(ctrl.fonts().edit_box_size))
             );
+            assert_eq!(
+                style
+                    .text_styles
+                    .get(&TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)))
+                    .map(|f| f.size),
+                Some(ctrl.fonts().grid_size)
+            );
+            assert_eq!(
+                style
+                    .text_styles
+                    .get(&TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)))
+                    .map(|f| f.size),
+                Some(ctrl.fonts().edit_box_size)
+            );
 
             let fonts_defs = build_font_definitions(ctrl.fonts());
             let mut inited = false;
@@ -553,6 +618,29 @@ mod tests {
             });
             harness.run();
         }
+    }
+
+    #[test]
+    fn build_style_propagates_custom_grid_and_edit_box_font_sizes() {
+        let fonts = FontConfig {
+            grid_size: 16.5,
+            edit_box_size: 18.0,
+            ..FontConfig::default()
+        };
+        let pal = theme::palette(ThemeSpec::Light);
+        let style = build_style(&pal, false, &fonts);
+        let got_grid = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let got_edit = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let got_grid_ui = std::rc::Rc::clone(&got_grid);
+        let got_edit_ui = std::rc::Rc::clone(&got_edit);
+        let mut h = Harness::new_ui(move |ui| {
+            ui.ctx().set_global_style(style.clone());
+            got_grid_ui.set(grid_font_size(ui));
+            got_edit_ui.set(edit_box_font_size(ui));
+        });
+        h.run();
+        assert!((got_grid.get() - 16.5).abs() < 1e-4);
+        assert!((got_edit.get() - 18.0).abs() < 1e-4);
     }
 
     #[test]

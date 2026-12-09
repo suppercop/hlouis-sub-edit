@@ -257,11 +257,13 @@ fn paint_video_details_tech_group(
         .num_columns(2)
         .spacing([10.0, 5.0])
         .show(ui, |ui| {
+            let na_lbl = catalog.get("dlg-vdetails-na").unwrap_or("N/A");
+            let auto_lbl = catalog.get("dlg-vdetails-auto").unwrap_or("Auto");
             readonly_detail_row(
                 ui,
                 catalog.get("dlg-vdetails-codec").unwrap_or("Codec:"),
                 if info.codec_name.is_empty() {
-                    "N/A"
+                    na_lbl
                 } else {
                     &info.codec_name
                 },
@@ -273,7 +275,7 @@ fn paint_video_details_tech_group(
                     .get("dlg-vdetails-pixel-format")
                     .unwrap_or("Pixel format:"),
                 if info.pixel_format.is_empty() {
-                    "N/A"
+                    na_lbl
                 } else {
                     &info.pixel_format
                 },
@@ -291,7 +293,7 @@ fn paint_video_details_tech_group(
                 ui,
                 catalog.get("dlg-vdetails-hdr").unwrap_or("HDR mode:"),
                 if info.hdr_mode_label.is_empty() {
-                    "Auto"
+                    auto_lbl
                 } else {
                     &info.hdr_mode_label
                 },

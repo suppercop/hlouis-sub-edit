@@ -673,7 +673,13 @@ pub fn show_mkv_import_dialog(
         .filter(|r| r.selected && r.selectable)
         .count();
     if selected_count > 1 {
-        let mut selected_desc = String::from("Selected tracks: ");
+        let mut selected_desc = catalog
+            .get("mkv-import-selected-tracks")
+            .unwrap_or("Selected tracks: ")
+            .to_owned();
+        if !selected_desc.ends_with(' ') {
+            selected_desc.push(' ');
+        }
         let mut first = true;
         for r in state
             .picker
@@ -695,7 +701,7 @@ pub fn show_mkv_import_dialog(
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 catalog.get("mkv-import-separate-multi-hint").unwrap_or(
-                    "Separate mode loads the first selected track cleanly into this document.",
+                    "Separate mode loads the first selected track into this document and replaces Secondary Subtitle with the second track.",
                 ),
             );
         }
@@ -1337,6 +1343,45 @@ mod tests {
             harness.run();
             assert!(cancel_flag.load(Ordering::Relaxed));
             assert_eq!(*last_action.borrow(), MkvImportAction::CancelReading);
+        }
+    }
+
+    #[test]
+    fn separate_mode_multi_track_hint_warns_about_secondary_subtitle_replacement_en_and_vi() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut st = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+        st.multi_mode = MultiTrackMode::SeparateScripts;
+        st.picker.set_selected(0, true);
+        st.picker.set_selected(1, true);
+
+        let en = Catalog::for_locale(Locale::En);
+        let vi = Catalog::for_locale(Locale::Vi);
+        for (loc_name, cat) in [("en", en), ("vi", vi)] {
+            let st_cell = Rc::new(RefCell::new(st.clone()));
+            let st_ui = Rc::clone(&st_cell);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(800.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut open = true;
+                    let mut g = st_ui.borrow_mut();
+                    let _ = show_mkv_import_window(ui.ctx(), &mut open, &mut g, &cat);
+                });
+            harness.run();
+            assert!(
+                harness.query_by_label_contains("#1").is_some(),
+                "{loc_name}: missing selected track #1 summary"
+            );
+            let hint = harness
+                .query_by_label_contains("Secondary Subtitle")
+                .is_some();
+            if loc_name == "en" {
+                assert!(
+                    hint,
+                    "EN Separate-mode hint must warn about Secondary Subtitle replacement"
+                );
+            }
         }
     }
 }

@@ -63,6 +63,8 @@ pub enum ValidationError {
     EqProfileNotFound,
     #[error("equalizer profile name already exists")]
     DuplicateEqProfileName,
+    #[error("invalid regular expression")]
+    InvalidRegex,
 }
 
 /// Serialization error for persisting remembered dialog values.
@@ -385,14 +387,21 @@ impl Default for FindReplaceDialog {
 }
 
 impl FindReplaceDialog {
-    /// Validates the Find & Replace dialog (0 allocations).
+    /// Validates the Find & Replace dialog (0 allocations when `use_regex` is `false`).
     ///
     /// # Errors
-    /// Returns [`ValidationError::EmptyQuery`] when `query` is empty.
+    /// Returns [`ValidationError::EmptyQuery`] when `query` is empty or
+    /// [`ValidationError::InvalidRegex`] when `use_regex` is `true` and `query` fails to parse.
     #[inline]
-    pub const fn validate(&self) -> Result<(), ValidationError> {
+    pub fn validate(&self) -> Result<(), ValidationError> {
         if self.query.is_empty() {
             return Err(ValidationError::EmptyQuery);
+        }
+        if self.use_regex {
+            regex::RegexBuilder::new(&self.query)
+                .case_insensitive(!self.case_sensitive)
+                .build()
+                .map_err(|_| ValidationError::InvalidRegex)?;
         }
         Ok(())
     }
@@ -498,14 +507,21 @@ impl Default for SelectLinesDialog {
 }
 
 impl SelectLinesDialog {
-    /// Validates Select Lines state (0 allocations).
+    /// Validates Select Lines state (0 allocations when `mode != SelectMatchKind::Regex`).
     ///
     /// # Errors
-    /// Returns [`ValidationError::NoLineKindSelected`] if neither dialogue nor comments is enabled.
+    /// Returns [`ValidationError::NoLineKindSelected`] if neither dialogue nor comments is enabled,
+    /// or [`ValidationError::InvalidRegex`] when `mode == SelectMatchKind::Regex` and `pattern` is invalid.
     #[inline]
-    pub const fn validate(&self) -> Result<(), ValidationError> {
+    pub fn validate(&self) -> Result<(), ValidationError> {
         if !self.match_dialogue && !self.match_comments {
             return Err(ValidationError::NoLineKindSelected);
+        }
+        if matches!(self.mode, SelectMatchKind::Regex) {
+            regex::RegexBuilder::new(&self.pattern)
+                .case_insensitive(!self.case_sensitive)
+                .build()
+                .map_err(|_| ValidationError::InvalidRegex)?;
         }
         Ok(())
     }
@@ -1178,5 +1194,30 @@ mod tests {
         st.translation_assistant.skip_whitespace = true;
         st.sync_to_settings(&mut settings);
         assert!(settings.interface.skip_whitespace_translation);
+    }
+
+    #[test]
+    fn find_replace_and_select_lines_validate_reject_invalid_regex() {
+        let mut fr = FindReplaceDialog {
+            query: "([unclosed".to_owned(),
+            use_regex: false,
+            ..FindReplaceDialog::default()
+        };
+        assert!(fr.validate().is_ok());
+        fr.use_regex = true;
+        assert_eq!(fr.validate(), Err(ValidationError::InvalidRegex));
+        fr.query = r"foo\s+\d+".to_owned();
+        assert!(fr.validate().is_ok());
+
+        let mut sl = SelectLinesDialog {
+            pattern: "[invalid".to_owned(),
+            mode: SelectMatchKind::Contains,
+            ..SelectLinesDialog::default()
+        };
+        assert!(sl.validate().is_ok());
+        sl.mode = SelectMatchKind::Regex;
+        assert_eq!(sl.validate(), Err(ValidationError::InvalidRegex));
+        sl.pattern = "^[A-Z]+$".to_owned();
+        assert!(sl.validate().is_ok());
     }
 }

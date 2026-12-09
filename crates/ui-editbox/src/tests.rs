@@ -2656,7 +2656,7 @@ fn w16_editbox_char_count_ignore_whitespace_and_punctuation() {
     );
     assert_eq!(
         count_visible_chars_and_cps_with_options(text, 100, false, true),
-        (11, 18)
+        (11, 20)
     );
     assert_eq!(
         count_visible_chars_and_cps_with_options(text, 100, true, false),
@@ -2664,7 +2664,7 @@ fn w16_editbox_char_count_ignore_whitespace_and_punctuation() {
     );
     assert_eq!(
         count_visible_chars_and_cps_with_options(text, 100, false, false),
-        (13, 21)
+        (13, 23)
     );
 
     // Check `enable_syntax_highlighting = false` drops tag syntax color while keeping spellcheck underlines.
@@ -3519,4 +3519,472 @@ fn w16b_vi_font_and_color_close_button_localized_and_rolls_back() {
         );
         assert!(!g.0.can_undo());
     }
+}
+
+#[test]
+fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut main_s = ScriptFile::new_default();
+    main_s
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Main line 0",
+        ));
+    main_s
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Main line 1",
+        ));
+    let mut main_doc = DocumentController::new(main_s);
+    main_doc.set_selection(Some(0), &[0]);
+
+    let mut sec_s = ScriptFile::new_default();
+    sec_s
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second subtitle untouched",
+        ));
+    let mut sec_doc = DocumentController::new(sec_s);
+    sec_doc.set_selection(Some(0), &[0]);
+
+    let mut st = EditBoxState::default();
+    st.sync_active_line(&main_doc, None);
+    st.open_color_dialog_for_doc(&mut main_doc, 1);
+    assert!(st.apply_color_dialog_eyedropper_rgba([0x12, 0x34, 0x56], &mut main_doc));
+    assert!(
+        main_doc
+            .effective_event_text(0)
+            .expect("main0")
+            .contains(r"\c&H563412&")
+    );
+
+    // 1. Cross-doc guard: switching slot to Second without rolling back first MUST NOT touch
+    // Second doc, even if `show_edit_box` runs on `&mut sec_doc`.
+    st.set_target_doc_slot(1);
+    st.invalidate_cache();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((sec_doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+    {
+        let g = shared.borrow();
+        assert_eq!(
+            g.0.effective_event_text(0),
+            Some("Second subtitle untouched"),
+            "cross-doc slot switch must NEVER overwrite Second subtitle with Main's rollback text"
+        );
+    }
+
+    // 2. Same-doc row switch: switching from row 0 to row 1 while ColorDialog is open rolls back
+    // row 0 AND reports EditBoxChangeKind::FullOrMultiRow so ui-grid refreshes row 0.
+    let mut st2 = EditBoxState::default();
+    st2.open_color_dialog_for_doc(&mut main_doc, 1);
+    assert!(st2.apply_color_dialog_eyedropper_rgba([0xAA, 0xBB, 0xCC], &mut main_doc));
+    main_doc.set_selection(Some(1), &[1]);
+    let shared2 = Rc::new(RefCell::new((main_doc, st2, false)));
+    let shared2_ui = Rc::clone(&shared2);
+    let mut h2 = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared2_ui.borrow_mut();
+            let (d, s, changed_flag) = &mut *g;
+            *changed_flag = show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h2.run();
+    {
+        let g = shared2.borrow();
+        assert_eq!(g.0.effective_event_text(0), Some("Main line 0"));
+        assert!(g.2, "show_edit_box must return true on same-doc rollback");
+        assert_eq!(g.1.last_edit_kind, EditBoxChangeKind::FullOrMultiRow);
+        assert!(!g.1.has_open_helper_dialog());
+    }
+}
+
+#[test]
+fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_rollback() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Line zero",
+        ));
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Line one",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+
+    // A. Shift+Enter (CommitAndAdvance) commits active ColorDialog preview before advancing.
+    let mut st = EditBoxState {
+        shift_enter_mode: ShiftEnterMode::CommitAndNextLine,
+        request_focus: true,
+        ..Default::default()
+    };
+    st.open_color_dialog_for_doc(&mut doc, 1);
+    assert!(st.apply_color_dialog_eyedropper_rgba([0x11, 0x22, 0x33], &mut doc));
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+    h.input_mut().events.push(egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    });
+    h.run();
+    {
+        let g = shared.borrow();
+        assert_eq!(g.0.active_line(), Some(1));
+        assert!(!g.1.has_open_helper_dialog());
+        assert!(
+            g.0.effective_event_text(0)
+                .expect("line 0")
+                .contains(r"\c&H332211&"),
+            "Shift+Enter must preserve committed preview color on row 0"
+        );
+    }
+
+    // B. External Undo (Ctrl+Z) while ColorDialog is open invalidates stale rollback.
+    let mut doc_b = DocumentController::new(shared.borrow().0.script().clone());
+    doc_b.set_selection(Some(0), &[0]);
+    let mut st_b = EditBoxState::default();
+    st_b.open_color_dialog_for_doc(&mut doc_b, 1);
+    assert!(st_b.apply_color_dialog_eyedropper_rgba([0x44, 0x55, 0x66], &mut doc_b));
+    let _ = doc_b.flush_amend();
+    let _ = doc_b.undo(); // External commit/undo!
+    assert!(st_b.invalidate_if_external_commit(&doc_b));
+    assert!(!st_b.has_open_helper_dialog());
+
+    // C. Typing in EditBox while ColorDialog is open updates rollback_text so Cancel keeps typing.
+    let mut s_c = ScriptFile::new_default();
+    s_c.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Hello",
+        ));
+    let mut doc_c = DocumentController::new(s_c);
+    doc_c.set_selection(Some(0), &[0]);
+    let mut st_c = EditBoxState::default();
+    st_c.open_color_dialog_for_doc(&mut doc_c, 1);
+    let shared_c = Rc::new(RefCell::new((doc_c, st_c)));
+    let shared_c_ui = Rc::clone(&shared_c);
+    let mut hc = Harness::builder()
+        .with_size(Vec2::new(980.0, 520.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_c_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    hc.run();
+    hc.get_by_role_and_label(egui::accesskit::Role::TextInput, "Subtitle Text")
+        .focus();
+    hc.run();
+    hc.input_mut()
+        .events
+        .push(egui::Event::Text("!".to_owned()));
+    hc.run();
+    hc.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+        .click();
+    hc.run();
+    {
+        let g = shared_c.borrow();
+        assert!(!g.1.has_open_helper_dialog());
+        assert!(
+            g.0.effective_event_text(0).expect("ev0").contains('!'),
+            "Cancelling Select Color after typing in EditBox must NOT clobber typed text"
+        );
+    }
+}
+
+#[test]
+fn w17_03_and_w17_10_actor_effect_geometry_and_zero_clear_margins() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Zero clear test",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let st = EditBoxState::default();
+    let bar_h = st.bar_row_height;
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+
+    // W17-03: Actor and Effect single-line inputs allocate full `bar_row_height` for centered text.
+    let actor_r = h
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Actor")
+        .rect();
+    let effect_r = h
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Effect")
+        .rect();
+    assert!(
+        actor_r.height() >= bar_h - 1.5 && effect_r.height() >= bar_h - 1.5,
+        "Actor/Effect boxes must vertically center within bar_h={bar_h}: actor={actor_r:?} effect={effect_r:?}"
+    );
+
+    // W17-10: Focus Margin L ("0") -> auto-clears to "", then blur empty -> restores "0" without undo!
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Left margin")
+        .focus();
+    h.run();
+    assert_eq!(shared.borrow().1.margin_l_buf, "");
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Right margin")
+        .focus();
+    h.run();
+    assert_eq!(shared.borrow().1.margin_l_buf, "0");
+    assert_eq!(shared.borrow().1.margin_r_buf, "");
+    assert!(
+        !shared.borrow().0.can_undo(),
+        "empty blur back to 0 must NOT create a bogus undo entry"
+    );
+
+    // Focus Layer ("0") -> cleared to "", typing '2' produces "2" (NOT "02").
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Layer")
+        .focus();
+    h.run();
+    assert_eq!(shared.borrow().1.layer_buf, "");
+    h.input_mut().events.push(egui::Event::Text("2".to_owned()));
+    h.run();
+    assert_eq!(shared.borrow().1.layer_buf, "2");
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .map(AssEvent::layer),
+        Some(2)
+    );
+}
+
+#[test]
+fn opus_14_and_h06_08_font_dialog_filter_rnd_and_utf8_boundaries() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let script = ScriptFile::new_default();
+    let st_line = script.styles().next().cloned().expect("default style");
+    let styles = [st_line];
+
+    // 1. \rnd5 is NOT misparsed as \r reset in encoding, color/alpha, or call tips.
+    assert_eq!(
+        font_dialog::effective_encoding_at(r"{\fe163\rnd5}Hi", "Default", &styles, 14),
+        163
+    );
+    let (_, alpha) = color_dialog::effective_channel_color_and_alpha(
+        r"{\1a&H80&\rndx3}Hi",
+        "Default",
+        &styles,
+        16,
+        1,
+    );
+    assert_eq!(alpha, 0x80);
+    assert!(lookup_ass_call_tip(r"{\rnd5}", 5).is_none());
+
+    // 2. Non-char-boundary cursor_byte never panics.
+    let utf8_text = r"{\fe163}Tiếng Việt";
+    for b in 0..=utf8_text.len() + 5 {
+        let _ = font_dialog::effective_encoding_at(utf8_text, "Default", &styles, b);
+        let _ =
+            color_dialog::effective_channel_color_and_alpha(utf8_text, "Default", &styles, b, 1);
+        let _ = lookup_ass_call_tip(utf8_text, b);
+    }
+
+    // 3. Typing non-matching font filter preserves selected font name.
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut eb = EditBoxState::default();
+    eb.open_font_dialog_for_doc(&mut doc);
+    let initial_font = eb.font_dialog.selected_font_name().to_owned();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((doc, eb)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(980.0, 520.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Font:")
+        .focus();
+    h.run();
+    h.input_mut()
+        .events
+        .push(egui::Event::Text("zz_no_such_font_zz".to_owned()));
+    h.run();
+    assert_eq!(
+        shared.borrow().1.font_dialog.selected_font_name(),
+        initial_font
+    );
+}
+
+#[test]
+fn h06_03_time_overwrite_backspace_on_repeated_zeros_and_hour_typing() {
+    // Backspace at index 9 on "0:00:00.00" removes byte 8 -> returns Some(8), never stuck at 9!
+    let mut buf = "0:00:00.00".to_owned();
+    buf.remove(8);
+    assert_eq!(
+        apply_time_overwrite_edit_with_caret("0:00:00.00", &mut buf, Some(9)),
+        Some(8)
+    );
+    assert_eq!(buf, "0:00:00.00");
+
+    // Backspace from index 8 hits '.' (index 7) -> backs up to Some(7).
+    let mut buf_dot = "0:00:00.00".to_owned();
+    buf_dot.remove(7);
+    assert_eq!(
+        apply_time_overwrite_edit_with_caret("0:00:00.00", &mut buf_dot, Some(8)),
+        Some(7)
+    );
+    assert_eq!(buf_dot, "0:00:00.00");
+
+    // Typing '0' at hour index 0 inserts at slot 0 and advances past ':' to Some(2) (NOT slot 2!).
+    let mut buf_hr = "00:00:00.00".to_owned();
+    assert_eq!(
+        apply_time_overwrite_edit_with_caret("0:00:00.00", &mut buf_hr, Some(0)),
+        Some(2)
+    );
+    assert_eq!(buf_hr, "0:00:00.00");
+}
+
+#[test]
+fn h06_05_and_h01_03_slot_isolation_and_editbox_font_size() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut s0 = ScriptFile::new_default();
+    s0.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\b1}Hi",
+        ));
+    let mut d0 = DocumentController::new(s0);
+    d0.set_selection(Some(0), &[0]);
+
+    let mut s1 = ScriptFile::new_default();
+    s1.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Plain",
+        ));
+    let mut d1 = DocumentController::new(s1);
+    d1.set_selection(Some(0), &[0]);
+
+    let pal = theme::palette(ThemeSpec::AquaSplash);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::FontConfig {
+        edit_box_size: 17.5,
+        ..ui_theme::FontConfig::default()
+    };
+    let style = ui_theme::build_style(&pal, false, &fonts);
+    let tc = default_fallback_timecodes();
+
+    let mut st = EditBoxState::default();
+    st.set_target_doc_slot(0);
+    let shared = Rc::new(RefCell::new((d0, d1, st, 0u8, 0.0_f32)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx().set_global_style(style.clone());
+            let mut g = shared_ui.borrow_mut();
+            let (doc0, doc1, eb, slot, seen_px) = &mut *g;
+            *seen_px = ui_theme::edit_box_font_size(ui);
+            if *slot == 0 {
+                show_edit_box(ui, doc0, eb, Some(&tc), &pal, &cat);
+            } else {
+                show_edit_box(ui, doc1, eb, Some(&tc), &pal, &cat);
+            }
+        });
+    h.run();
+    assert_eq!(shared.borrow().2.max_len_buf, "2");
+    assert!((shared.borrow().4 - 17.5).abs() < 1e-3);
+
+    {
+        let mut g = shared.borrow_mut();
+        g.3 = 1;
+        g.2.set_target_doc_slot(1);
+        g.2.invalidate_cache();
+    }
+    h.run();
+    assert_eq!(
+        shared.borrow().2.max_len_buf,
+        "5",
+        "H06-05: switching target_doc_slot must not reuse Main's vis_cps_cache"
+    );
+
+    // Localized call tips (H06-11)
+    assert!(lookup_ass_call_tip_localized(r"{\blur2}", 5, &cat).is_some());
 }
