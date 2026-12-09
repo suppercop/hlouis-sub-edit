@@ -6,9 +6,66 @@
 //! `{F:font}`, `{S:size}`).
 
 use crate::SubtitleFormatError;
-use crate::non_ass::order_dialogues;
-use ass_core::{AssEvent, AssTime, ScriptFile};
+use crate::non_ass::{OrderedDialogues, order_dialogues};
+use ass_core::{AssEvent, AssTime, EventEntry, EventKind, ScriptFile};
 use std::fmt::Write as _;
+
+const DIGITS_2: &str = concat!(
+    "0001020304050607080910111213141516171819",
+    "2021222324252627282930313233343536373839",
+    "4041424344454647484950515253545556575859",
+    "6061626364656667686970717273747576777879",
+    "8081828384858687888990919293949596979899",
+);
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64_ascii(out: &mut String, mut v: u64) {
+    if v < 10 {
+        out.push(char::from(b'0' + (v as u8)));
+        return;
+    }
+    if v < 100 {
+        let idx = (v as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+        return;
+    }
+    let mut pairs = [0usize; 10];
+    let mut len = 0usize;
+    while v >= 100 {
+        pairs[len] = ((v % 100) as usize) * 2;
+        v /= 100;
+        len += 1;
+    }
+    if v < 10 {
+        out.push(char::from(b'0' + (v as u8)));
+    } else {
+        let idx = (v as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+    }
+    while len > 0 {
+        len -= 1;
+        let idx = pairs[len];
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+    }
+}
+
+#[inline]
+fn write_microdvd_event(ev: &AssEvent, fps: f64, out: &mut String) {
+    let start_f = ass_time_to_frame_valid_fps(ev.start(), fps);
+    let end_f = if ev.end() <= ev.start() {
+        start_f
+    } else {
+        ass_end_time_to_frame(ev.end(), fps).max(start_f)
+    };
+    out.push('{');
+    push_u64_ascii(out, start_f);
+    out.push_str("}{");
+    push_u64_ascii(out, end_f);
+    out.push('}');
+    write_microdvd_text(ev.text(), out);
+    out.push('\n');
+}
 
 /// Default fallback framerate when a `MicroDVD` file has no `{1}{1}fps` header and none is supplied.
 pub const DEFAULT_MICRODVD_FPS: f64 = 23.976;
@@ -50,15 +107,15 @@ fn frame_to_ass_end_time(frame: u64, fps: f64) -> AssTime {
 }
 
 #[inline]
-fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
-    if time == AssTime::ZERO || !fps.is_finite() || fps <= 0.0 {
+fn ass_time_to_frame_valid_fps(time: AssTime, fps: f64) -> u64 {
+    if time == AssTime::ZERO {
         return 0;
     }
     // Exact inverse of `frame_to_ass_start_time` (matching Aegisub's `FrameAtTime(start, START)`):
     // smallest frame `f` whose exact PTS `>= time`, with `1e-9` epsilon so exact integer
     // frame-boundary multiples (e.g. `40ms * 25fps / 1000 == 1.0`) stay on frame `1`.
-    let frame = ((time.as_ms() as f64) * fps / 1000.0 - 1e-9).ceil();
-    if frame <= 0.0 || !frame.is_finite() {
+    let frame = ((time.as_ms() as f64) * fps * 0.001 - 1e-9).ceil();
+    if frame <= 0.0 {
         return 0;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -67,12 +124,21 @@ fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
     }
 }
 
+#[cfg(test)]
+#[inline]
+fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
+    if time == AssTime::ZERO || !fps.is_finite() || fps <= 0.0 {
+        return 0;
+    }
+    ass_time_to_frame_valid_fps(time, fps)
+}
+
 #[inline]
 fn ass_end_time_to_frame(time: AssTime, fps: f64) -> u64 {
     // Invert `frame_to_ass_end_time`'s `+ 0.5` frame midpoint offset so inclusive MicroDVD end
     // frames round-trip without a `+1` off-by-one or 0-duration inflation.
-    let frame = ((time.as_ms() as f64) * fps / 1000.0 - 0.5).round();
-    if frame <= 0.0 || !frame.is_finite() {
+    let frame = ((time.as_ms() as f64) * fps * 0.001 - 0.5).round();
+    if frame <= 0.0 {
         return 0;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -488,16 +554,23 @@ pub fn write_microdvd(script: &ScriptFile, fps: f64) -> Result<String, SubtitleF
     let mut out = String::with_capacity(32 + dialogues.len() * 48);
     let _ = writeln!(out, "{{1}}{{1}}{fps:.6}");
 
-    for ev in dialogues.iter() {
-        let start_f = ass_time_to_frame(ev.start(), fps);
-        let end_f = if ev.end() <= ev.start() {
-            start_f
-        } else {
-            ass_end_time_to_frame(ev.end(), fps).max(start_f)
-        };
-        let _ = write!(out, "{{{start_f}}}{{{end_f}}}");
-        write_microdvd_text(ev.text(), &mut out);
-        out.push('\n');
+    match dialogues {
+        OrderedDialogues::InScriptOrder { script, .. } => {
+            if let Some(sec) = script.events_section() {
+                for entry in sec.entries() {
+                    if let EventEntry::Event(ev) = entry
+                        && ev.kind() == EventKind::Dialogue
+                    {
+                        write_microdvd_event(ev, fps, &mut out);
+                    }
+                }
+            }
+        }
+        OrderedDialogues::Sorted(v) => {
+            for ev in v {
+                write_microdvd_event(ev, fps, &mut out);
+            }
+        }
     }
     Ok(out)
 }

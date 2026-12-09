@@ -28,20 +28,18 @@ impl<'a> OrderedDialogues<'a> {
     /// Iterates dialogue events in stable `(start, end, original_index)` order.
     pub(crate) fn iter(&self) -> OrderedDialogueIter<'_, 'a> {
         match self {
-            Self::InScriptOrder { script, .. } => OrderedDialogueIter::Script {
-                sec: script.events_section(),
-                idx: 0,
-            },
+            Self::InScriptOrder { script, .. } => OrderedDialogueIter::Script(
+                script
+                    .events_section()
+                    .map_or([].iter(), |sec| sec.entries().iter()),
+            ),
             Self::Sorted(v) => OrderedDialogueIter::Slice(v.iter()),
         }
     }
 }
 
 pub(crate) enum OrderedDialogueIter<'s, 'a> {
-    Script {
-        sec: Option<&'a ass_core::EventsSection>,
-        idx: usize,
-    },
+    Script(std::slice::Iter<'a, ass_core::EventEntry>),
     Slice(std::slice::Iter<'s, &'a AssEvent>),
 }
 
@@ -51,11 +49,11 @@ impl<'a> Iterator for OrderedDialogueIter<'_, 'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Script { sec, idx } => {
-                let sec = (*sec)?;
-                while let Some(ev) = sec.get_event(*idx) {
-                    *idx += 1;
-                    if ev.kind() == EventKind::Dialogue {
+            Self::Script(iter) => {
+                for entry in iter.by_ref() {
+                    if let ass_core::EventEntry::Event(ev) = entry
+                        && ev.kind() == EventKind::Dialogue
+                    {
                         return Some(ev);
                     }
                 }

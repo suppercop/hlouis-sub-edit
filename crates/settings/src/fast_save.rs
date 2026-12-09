@@ -28,39 +28,42 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         | u64::from(u.video_zoom_tenths.wrapping_sub(1000))
         | (u.export_input_fps.to_bits() ^ DEF_INPUT_FPS_BITS)
         | (u.export_output_fps.to_bits() ^ 25.0_f64.to_bits());
-    scalar_diff == 0
-        && u.audio_spectrum_mode
-        && u.video_zoom_fit
-        && !u.window_maximized
-        && !u.sort_reverse
-        && !u.sort_selected_only
-        && !u.export_fps_enabled
-        && !u.export_fps_reverse
-        && u.export_clean_enabled
-        && u.export_strip_garbage
-        && u.export_strip_extra_info
-        && !u.export_strip_unused_styles
-        && !u.export_strip_comments
-        && u.window_width.is_none()
-        && u.window_height.is_none()
-        && u.window_x.is_none()
-        && u.window_y.is_none()
-        && u.dialogs_json.is_none()
-        && u.recent_video_for_sub.is_empty()
-        && u.recent_line_filter_for_sub.is_empty()
-        && u.audio_h_zoom.is_none()
-        && u.audio_link_zoom_volume
-        && u.grid_column_widths.is_none()
-        && u.layout_view_mode.is_empty()
-        && u.recent_videos.is_empty()
-        && u.recent_timecodes.is_empty()
-        && u.recent_keyframes.is_empty()
-        && u.recent_audios.is_empty()
-        && u.layout_presets.is_empty()
-        && u.second_sub_per_file.is_empty()
-        && u.recent_video_for_sub_mru.is_empty()
-        && u.recent_line_filter_for_sub_mru.is_empty()
-        && u.second_sub_per_file_mru.is_empty()
+    let bool_diff = u8::from(!u.audio_spectrum_mode)
+        | u8::from(!u.video_zoom_fit)
+        | u8::from(u.window_maximized)
+        | u8::from(u.sort_reverse)
+        | u8::from(u.sort_selected_only)
+        | u8::from(u.export_fps_enabled)
+        | u8::from(u.export_fps_reverse)
+        | u8::from(!u.export_clean_enabled)
+        | u8::from(!u.export_strip_garbage)
+        | u8::from(!u.export_strip_extra_info)
+        | u8::from(u.export_strip_unused_styles)
+        | u8::from(u.export_strip_comments)
+        | u8::from(!u.audio_link_zoom_volume)
+        | u8::from(u.window_width.is_some())
+        | u8::from(u.window_height.is_some())
+        | u8::from(u.window_x.is_some())
+        | u8::from(u.window_y.is_some())
+        | u8::from(u.dialogs_json.is_some())
+        | u8::from(u.audio_h_zoom.is_some())
+        | u8::from(u.grid_column_widths.is_some());
+    let empty_len = u.recent_video_for_sub.len()
+        | u.recent_line_filter_for_sub.len()
+        | u.layout_view_mode.len()
+        | u.recent_videos.len()
+        | u.recent_timecodes.len()
+        | u.recent_keyframes.len()
+        | u.recent_audios.len()
+        | u.layout_presets.len()
+        | u.second_sub_per_file.len()
+        | u.recent_video_for_sub_mru.len()
+        | u.recent_line_filter_for_sub_mru.len()
+        | u.second_sub_per_file_mru.len()
+        | u.sort_key.len().wrapping_sub(5)
+        | u.export_format.len().wrapping_sub(3)
+        | u.export_fps_mode.len().wrapping_sub(8);
+    (scalar_diff | u64::from(bool_diff) | (empty_len as u64)) == 0
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -140,73 +143,72 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | u64::from(s.autosave.max_age_days.wrapping_sub(14))
         | u64::from(s.advanced.worker_threads)
         | (s.advanced.log_max_entries.wrapping_sub(10_000)) as u64;
-    int_diff == 0
-        && s.general.check_for_updates
-        && s.general.save_on_close
-        && s.general.autoload_linked_files == LinkedFilesMode::Ask
-        && s.general.save_ui_state_in_script
-        && !s.appearance.eye_comfort_schedule_enabled
-        && !s.appearance.show_performance_overlay
-        && s.interface.show_toolbar
-        && s.interface.show_video
-        && s.interface.show_audio
-        && !s.interface.hide_karaoke_only_markers
-        && s.interface.show_col_layer
-        && s.interface.show_col_actor
-        && s.interface.show_col_effect
-        && s.interface.show_col_margins
-        && s.interface.show_col_cps
-        && s.interface.enable_call_tips
-        && s.interface.overwrite_time_boxes
-        && !s.interface.shift_enter_adds_soft_break
-        && s.interface.enable_syntax_highlighting
-        && s.interface.skip_whitespace_translation
-        && s.interface.ignore_whitespace
-        && s.interface.ignore_punctuation
-        && s.interface.highlight_visible_subtitles
-        && s.audio.spectrum
-        && !s.audio.medusa_hotkeys
-        && s.audio.auto_focus
-        && s.audio.auto_commit
-        && s.audio.auto_snap_keyframes
-        && s.audio.snap_to_lines
-        && s.audio.smart_timing
-        && s.audio.spatial_audio
-        && !s.audio.wheel_default_zoom
-        && !s.audio.lock_scroll_on_cursor
-        && !s.audio.play_on_video_step
-        && s.audio.left_drag_moves_end
-        && !s.audio.include_commented_inactive
-        && s.audio.draw_keyframes_dialogue
-        && s.audio.draw_keyframes_karaoke
-        && s.audio.draw_cursor_time
-        && s.audio.draw_video_position
-        && SpatialSoundMode::is_auto(&s.audio.spatial_mode)
-        && !s.video.detached_video
-        && !s.video.idle_preindex_siblings
-        && !s.video.scene_detection
-        && s.video.auto_open_audio
-        && s.video.show_keyframes_slider
-        && s.video.visual_tools_on_hover_only
-        && s.video.use_first_video_res
-        && s.video.hdr_mode.is_auto()
-        && s.video.deinterlace_mode.is_off()
-        && s.timing.enable_lead_in
-        && s.timing.enable_lead_out
-        && s.timing.enable_adjacent
-        && s.timing.enable_keyframe
-        && s.autosave.enabled
-        && !s.autosave.on_every_change
-        && s.autosave.backup_enabled
-        && s.spellcheck.enabled
-        && s.advanced.hardware_decode
-        && s.unknown.is_empty()
-        && s.appearance.theme_mode == ThemeMode::Light
-        && s.interface.hidden_tag_marker == HiddenTagMarker::AegisubCircle
-        && s.interface.grid_header_color == Some([165, 207, 231, 255])
-        && s.interface.grid_line_num_color == Some([196, 236, 201, 255])
-        && s.spellcheck.dict_dir.is_none()
-        && s.spellcheck.user_dictionary.is_empty()
+    let bool_diff = u8::from(!s.general.check_for_updates)
+        | u8::from(!s.general.save_on_close)
+        | u8::from(s.general.autoload_linked_files != LinkedFilesMode::Ask)
+        | u8::from(!s.general.save_ui_state_in_script)
+        | u8::from(s.appearance.eye_comfort_schedule_enabled)
+        | u8::from(s.appearance.show_performance_overlay)
+        | u8::from(!s.interface.show_toolbar)
+        | u8::from(!s.interface.show_video)
+        | u8::from(!s.interface.show_audio)
+        | u8::from(s.interface.hide_karaoke_only_markers)
+        | u8::from(!s.interface.show_col_layer)
+        | u8::from(!s.interface.show_col_actor)
+        | u8::from(!s.interface.show_col_effect)
+        | u8::from(!s.interface.show_col_margins)
+        | u8::from(!s.interface.show_col_cps)
+        | u8::from(!s.interface.enable_call_tips)
+        | u8::from(!s.interface.overwrite_time_boxes)
+        | u8::from(s.interface.shift_enter_adds_soft_break)
+        | u8::from(!s.interface.enable_syntax_highlighting)
+        | u8::from(!s.interface.skip_whitespace_translation)
+        | u8::from(!s.interface.ignore_whitespace)
+        | u8::from(!s.interface.ignore_punctuation)
+        | u8::from(!s.interface.highlight_visible_subtitles)
+        | u8::from(!s.audio.spectrum)
+        | u8::from(s.audio.medusa_hotkeys)
+        | u8::from(!s.audio.auto_focus)
+        | u8::from(!s.audio.auto_commit)
+        | u8::from(!s.audio.auto_snap_keyframes)
+        | u8::from(!s.audio.snap_to_lines)
+        | u8::from(!s.audio.smart_timing)
+        | u8::from(!s.audio.spatial_audio)
+        | u8::from(s.audio.wheel_default_zoom)
+        | u8::from(s.audio.lock_scroll_on_cursor)
+        | u8::from(s.audio.play_on_video_step)
+        | u8::from(!s.audio.left_drag_moves_end)
+        | u8::from(s.audio.include_commented_inactive)
+        | u8::from(!s.audio.draw_keyframes_dialogue)
+        | u8::from(!s.audio.draw_keyframes_karaoke)
+        | u8::from(!s.audio.draw_cursor_time)
+        | u8::from(!s.audio.draw_video_position)
+        | u8::from(!SpatialSoundMode::is_auto(&s.audio.spatial_mode))
+        | u8::from(s.video.detached_video)
+        | u8::from(s.video.idle_preindex_siblings)
+        | u8::from(s.video.scene_detection)
+        | u8::from(!s.video.auto_open_audio)
+        | u8::from(!s.video.show_keyframes_slider)
+        | u8::from(!s.video.visual_tools_on_hover_only)
+        | u8::from(!s.video.use_first_video_res)
+        | u8::from(!s.video.hdr_mode.is_auto())
+        | u8::from(!s.video.deinterlace_mode.is_off())
+        | u8::from(!s.timing.enable_lead_in)
+        | u8::from(!s.timing.enable_lead_out)
+        | u8::from(!s.timing.enable_adjacent)
+        | u8::from(!s.timing.enable_keyframe)
+        | u8::from(!s.autosave.enabled)
+        | u8::from(s.autosave.on_every_change)
+        | u8::from(!s.autosave.backup_enabled)
+        | u8::from(!s.spellcheck.enabled)
+        | u8::from(!s.advanced.hardware_decode)
+        | u8::from(s.appearance.theme_mode != ThemeMode::Light)
+        | u8::from(s.interface.hidden_tag_marker != HiddenTagMarker::AegisubCircle)
+        | u8::from(s.interface.grid_header_color != Some([165, 207, 231, 255]))
+        | u8::from(s.interface.grid_line_num_color != Some([196, 236, 201, 255]))
+        | u8::from(s.spellcheck.dict_dir.is_some());
+    let empty_top = s.unknown.len() | s.spellcheck.user_dictionary.len();
+    (int_diff | u64::from(bool_diff) | (empty_top as u64)) == 0
         && is_default_wave2_tail(s)
         && is_default_ui_state(&s.ui_state)
         && is_default_strings_and_automation(s)
@@ -231,7 +233,20 @@ fn push_ui_recent_array(out: &mut String, name: &str, items: &[String]) {
 
 #[inline]
 fn is_default_strings_and_automation(s: &AppSettings) -> bool {
-    s.automation.is_default()
+    let len_diff = s.general.language.len().wrapping_sub(5)
+        | s.appearance.grid_font_face.len().wrapping_sub(11)
+        | s.appearance.edit_box_font_face.len().wrapping_sub(11)
+        | s.audio.provider.len().wrapping_sub(12)
+        | s.video.provider.len().wrapping_sub(12)
+        | s.video.subtitle_provider.len().wrapping_sub(6)
+        | s.video.screenshot_path.len().wrapping_sub(6)
+        | s.paths.autosave_dir.len().wrapping_sub(14)
+        | s.paths.autobackup_dir.len().wrapping_sub(14)
+        | s.paths.styles_catalog_dir.len().wrapping_sub(13)
+        | s.spellcheck.language.len().wrapping_sub(4)
+        | s.spellcheck.tone_style.len().wrapping_sub(11);
+    len_diff == 0
+        && s.automation.is_default()
         && s.general.language.as_bytes() == b"en_US"
         && s.appearance.grid_font_face.as_bytes() == b"HLouis Sans"
         && s.appearance.edit_box_font_face.as_bytes() == b"HLouis Sans"
