@@ -1173,6 +1173,7 @@ pub struct AsyncSpellChecker {
     checker: Arc<RwLock<SpellChecker>>,
     bundled_loaded: Arc<AtomicBool>,
     on_results_ready: Arc<Mutex<Option<ResultsReadyCallback>>>,
+    last_wakeup_had_findings: Arc<AtomicBool>,
     req_tx: mpsc::Sender<WorkerCmd>,
     res_rx: mpsc::Receiver<CheckResponse>,
     cache: HashMap<SpellCacheKey, CachedLine>,
@@ -1224,9 +1225,11 @@ impl AsyncSpellChecker {
         let shared = Arc::new(RwLock::new(checker));
         let bundled_loaded = Arc::new(AtomicBool::new(!load_bundled_in_bg));
         let on_results_ready = Arc::new(Mutex::new(wakeup));
+        let last_wakeup_had_findings = Arc::new(AtomicBool::new(false));
         let worker_checker = Arc::clone(&shared);
         let worker_loaded = Arc::clone(&bundled_loaded);
         let worker_wakeup = Arc::clone(&on_results_ready);
+        let worker_findings = Arc::clone(&last_wakeup_had_findings);
         let (req_tx, req_rx) = mpsc::channel::<WorkerCmd>();
         let (res_tx, res_rx) = mpsc::channel::<CheckResponse>();
 
@@ -1265,12 +1268,18 @@ impl AsyncSpellChecker {
                         if let Ok(mut c) = worker_checker.write() {
                             c.load_user_dir(&dir);
                         }
+                        worker_findings.store(true, Ordering::Release);
                         Self::invoke_wakeup(&worker_wakeup);
                     }
+                    let mut sent_any = false;
+                    let mut any_non_empty = false;
                     for req in pending.drain(..) {
                         let spans = worker_checker.read().map_or_default(|c| {
                             c.check_line(&req.text, &req.key.lang, req.key.max_suggestions)
                         });
+                        if !spans.is_empty() {
+                            any_non_empty = true;
+                        }
                         if res_tx
                             .send(CheckResponse {
                                 key: req.key,
@@ -1280,6 +1289,10 @@ impl AsyncSpellChecker {
                         {
                             return;
                         }
+                        sent_any = true;
+                    }
+                    if sent_any {
+                        worker_findings.store(any_non_empty, Ordering::Release);
                         Self::invoke_wakeup(&worker_wakeup);
                     }
                 }
@@ -1289,6 +1302,7 @@ impl AsyncSpellChecker {
             checker: shared,
             bundled_loaded,
             on_results_ready,
+            last_wakeup_had_findings,
             req_tx,
             res_rx,
             cache: HashMap::with_capacity(256),
@@ -1329,6 +1343,14 @@ impl AsyncSpellChecker {
         if let Ok(mut guard) = self.on_results_ready.lock() {
             *guard = cb;
         }
+    }
+
+    /// Returns a shared flag set to `true` before each wakeup whenever the finished batch
+    /// produced at least one misspelled span (or reloaded a user dictionary), and `false` when
+    /// every checked line in the batch was clean.
+    #[must_use]
+    pub fn last_wakeup_had_findings_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.last_wakeup_had_findings)
     }
 
     fn ensure_bundled_loaded(&self) {
@@ -2081,5 +2103,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_spell_checker_coalesces_wakeup_for_multi_line_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut async_chk = AsyncSpellChecker::with_bundled_wakeup(Arc::new(move || {
+            wakeups_cb.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
+        }));
+        // Queue a batch of 12 distinct lines back-to-back while the worker is waking up.
+        for i in 0..12 {
+            assert!(
+                async_chk
+                    .get_or_queue_ready(i, "badwordzzz", &SpellLanguage::En, 2)
+                    .is_none()
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (0..12).any(|i| {
+            async_chk
+                .get_or_queue_ready(i, "badwordzzz", &SpellLanguage::En, 2)
+                .is_none()
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for batched spellcheck results"
+            );
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+            let _ = async_chk.poll_results();
+        }
+        assert!(
+            wakeups.load(Ordering::Relaxed) >= 1,
+            "at least one wakeup must fire after batch completion"
+        );
+        for i in 0..12 {
+            assert!(
+                !async_chk
+                    .get_or_queue(i, "badwordzzz", &SpellLanguage::En, 2)
+                    .is_empty(),
+                "line {i} must have cached spellcheck spans"
+            );
+        }
     }
 }

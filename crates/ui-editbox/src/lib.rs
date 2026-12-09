@@ -449,6 +449,7 @@ pub struct EditBoxState {
     font_dialog: font_dialog::FontDialogState,
     color_dialog: color_dialog::ColorDialogState,
     advance_focus_next_frame: bool,
+    scroll_line_key: Option<(u8, usize, u64)>,
     dirty_time_field: Option<TimeFieldKind>,
     focus_baseline_times: Option<(AssTime, AssTime)>,
     secondary_click_byte: Option<(usize, usize)>,
@@ -559,6 +560,7 @@ impl Default for EditBoxState {
             font_dialog: font_dialog::FontDialogState::default(),
             color_dialog: color_dialog::ColorDialogState::default(),
             advance_focus_next_frame: false,
+            scroll_line_key: None,
             dirty_time_field: None,
             focus_baseline_times: None,
             secondary_click_byte: None,
@@ -2739,7 +2741,7 @@ fn parse_sanitized_nonneg_digits(buf: &mut String) -> i32 {
 fn show_margin_text_input(
     ui: &mut Ui,
     buf: &mut String,
-    id_salt: (&str, u8, usize),
+    id_salt: (&str, u8),
     label: &str,
     prev_val: i32,
     bar_h: f32,
@@ -2784,7 +2786,7 @@ fn show_margin_text_input(
 fn layer_spin_box(
     ui: &mut Ui,
     buf: &mut String,
-    id_salt: (&str, u8, usize),
+    id_salt: (&str, u8),
     prev_val: i32,
     enter_pressed: bool,
     bar_h: f32,
@@ -3255,6 +3257,7 @@ pub fn show_edit_box(
     let mv = ev_ref.margin_v();
     let ev_start = ev_ref.start();
     let ev_end = ev_ref.end();
+    let ev_stable_id = ev_ref.stable_id();
     let dur_cs = ev_end.as_cs().saturating_sub(ev_start.as_cs());
     let bar_h = state.bar_row_height.clamp(22.0, 40.0);
     let btn_side = (bar_h - 1.0).clamp(20.0, 28.0);
@@ -3306,7 +3309,29 @@ pub fn show_edit_box(
         &state.text_buf,
     );
 
-    let edit_id = ui.make_persistent_id(("edit_box", state.target_doc_slot, line_idx));
+    let edit_id = ui.make_persistent_id(("edit_box", state.target_doc_slot));
+    let scroll_key = (state.target_doc_slot, line_idx, ev_stable_id);
+    let prev_scroll_key = state.scroll_line_key;
+    let line_switched = prev_scroll_key != Some(scroll_key);
+    state.scroll_line_key = Some(scroll_key);
+    if line_switched {
+        if prev_scroll_key.is_some()
+            && !state.request_focus
+            && ui.ctx().memory(|m| m.has_focus(edit_id))
+        {
+            ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
+        }
+        if let Some(mut prev_te) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
+            let start_char = byte_to_char_idx(&state.text_buf, state.last_sel_start_byte);
+            let end_char = byte_to_char_idx(&state.text_buf, state.last_sel_end_byte);
+            prev_te.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(start_char),
+                CCursor::new(end_char),
+            )));
+            prev_te.clear_undoer();
+            prev_te.store(ui.ctx(), edit_id);
+        }
+    }
     let mut panel_text_changed = false;
     let mut deferred_font_open = false;
     let mut deferred_color_open: Option<u8> = None;
@@ -3570,7 +3595,7 @@ pub fn show_edit_box(
                     if let Some(new_layer) = layer_spin_box(
                         ui,
                         &mut state.layer_buf,
-                        ("edit_layer", state.target_doc_slot, line_idx),
+                        ("edit_layer", state.target_doc_slot),
                         layer,
                         enter_pressed,
                         bar_h,
@@ -3596,7 +3621,7 @@ pub fn show_edit_box(
                         &mut state.start_buf,
                         82.0,
                         bar_h,
-                        ("edit_start", state.target_doc_slot, line_idx),
+                        ("edit_start", state.target_doc_slot),
                         time_overwrite,
                     )
                     .on_hover_text(start_lbl);
@@ -3608,7 +3633,7 @@ pub fn show_edit_box(
                             &state.start_buf,
                         );
                     }
-                    if start_resp.gained_focus() {
+                    if start_resp.gained_focus() || (line_switched && start_resp.has_focus()) {
                         let live_times = doc
                             .script()
                             .events_section()
@@ -3657,14 +3682,14 @@ pub fn show_edit_box(
                         &mut state.end_buf,
                         82.0,
                         bar_h,
-                        ("edit_end", state.target_doc_slot, line_idx),
+                        ("edit_end", state.target_doc_slot),
                         time_overwrite,
                     )
                     .on_hover_text(end_lbl);
                     if a11y_enabled {
                         a11y::set_label_and_value(ui.ctx(), end_resp.id, end_lbl, &state.end_buf);
                     }
-                    if end_resp.gained_focus() {
+                    if end_resp.gained_focus() || (line_switched && end_resp.has_focus()) {
                         let live_times = doc
                             .script()
                             .events_section()
@@ -3713,7 +3738,7 @@ pub fn show_edit_box(
                         &mut state.dur_buf,
                         82.0,
                         bar_h,
-                        ("edit_dur", state.target_doc_slot, line_idx),
+                        ("edit_dur", state.target_doc_slot),
                         time_overwrite,
                     )
                     .on_hover_text(dur_lbl);
@@ -3770,7 +3795,7 @@ pub fn show_edit_box(
                     let left_new = show_margin_text_input(
                         ui,
                         &mut state.margin_l_buf,
-                        ("edit_ml", state.target_doc_slot, line_idx),
+                        ("edit_ml", state.target_doc_slot),
                         left_lbl,
                         ml,
                         bar_h,
@@ -3780,7 +3805,7 @@ pub fn show_edit_box(
                     let right_new = show_margin_text_input(
                         ui,
                         &mut state.margin_r_buf,
-                        ("edit_mr", state.target_doc_slot, line_idx),
+                        ("edit_mr", state.target_doc_slot),
                         right_lbl,
                         mr,
                         bar_h,
@@ -3790,7 +3815,7 @@ pub fn show_edit_box(
                     let vert_new = show_margin_text_input(
                         ui,
                         &mut state.margin_v_buf,
-                        ("edit_mv", state.target_doc_slot, line_idx),
+                        ("edit_mv", state.target_doc_slot),
                         vert_lbl,
                         mv,
                         bar_h,
@@ -4203,10 +4228,14 @@ pub fn show_edit_box(
                         g
                     };
 
-                    egui::ScrollArea::vertical()
-                        .id_salt(("editbox_text_scroll", state.target_doc_slot, line_idx))
+                    let mut text_scroll = egui::ScrollArea::vertical()
+                        .id_salt(("editbox_text_scroll", state.target_doc_slot))
                         .auto_shrink([false, false])
-                        .max_height(inner_h)
+                        .max_height(inner_h);
+                    if line_switched {
+                        text_scroll = text_scroll.vertical_scroll_offset(0.0);
+                    }
+                    text_scroll
                         .show(ui, |ui| {
                             TextEdit::multiline(&mut state.text_buf)
                                 .id(edit_id)
@@ -4875,7 +4904,7 @@ fn show_overwrite_time_edit(
     buf: &mut String,
     width: f32,
     bar_h: f32,
-    id_salt: (&str, u8, usize),
+    id_salt: (&str, u8),
     overwrite_mode: bool,
 ) -> egui::Response {
     let prev_buf: Option<([u8; 11], usize)> =

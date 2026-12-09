@@ -3004,6 +3004,10 @@ impl EditorApp {
         {
             self.video.seek_and_present_frame(f);
             self.transport.requested_frame = Some(f);
+            let _ = self.shell.sync_video_marker_if_frame_changed();
+            if self.video.last_subtitle_epoch() > 0 {
+                let _ = self.composite_dummy_video_if_needed();
+            }
         }
     }
 

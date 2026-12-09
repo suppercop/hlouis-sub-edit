@@ -2611,7 +2611,7 @@ fn w16_editbox_call_tip_lookup_for_ass_tags() {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let edit_id = ui.make_persistent_id(("edit_box", 0u8, 0usize));
+                    let edit_id = ui.make_persistent_id(("edit_box", 0u8));
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     let _ = show_edit_box(ui, &mut doc, st, None, &pal, &cat);
                 });
@@ -3326,6 +3326,60 @@ fn w16_2b_editbox_font_and_color_dialogs_localized_vi() {
         assert!(
             h.query_all_by_label(expected_vi).next().is_some(),
             "missing VI Select Color label {expected_vi:?}"
+        );
+    }
+}
+
+#[test]
+fn w16_editbox_line_switch_reuses_single_scroll_area_and_resets_offset() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..8 {
+        let mut long_text = format!("Line {i}");
+        for j in 0..12 {
+            let _ = write!(long_text, "\\NExtra line {j} with enough text to scroll");
+        }
+        sec.insert_event(
+            i,
+            AssEvent::dialogue(
+                AssTime::from_cs(u32::try_from(i * 100).unwrap_or(0)),
+                AssTime::from_cs(u32::try_from(i * 100 + 100).unwrap_or(100)),
+                long_text,
+            ),
+        );
+    }
+    let doc = Rc::new(RefCell::new(DocumentController::new(script)));
+    doc.borrow_mut().set_selection(Some(0), &[0]);
+    let state = Rc::new(RefCell::new(EditBoxState::default()));
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let doc_ui = Rc::clone(&doc);
+    let st_ui = Rc::clone(&state);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(620.0, 220.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut d = doc_ui.borrow_mut();
+            let mut st = st_ui.borrow_mut();
+            let _ = show_edit_box(ui, &mut d, &mut st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Switch through multiple lines: each line switch must settle cleanly within default max_steps
+    // without allocating per-line ScrollArea state or triggering extra sizing passes.
+    for target in 1..8 {
+        doc.borrow_mut().set_selection(Some(target), &[target]);
+        let steps = h.run();
+        assert!(
+            steps <= 2,
+            "switching editbox to line {target} should reuse ScrollArea ID and settle in <=2 steps (took {steps})"
+        );
+        assert_eq!(
+            state.borrow().scroll_line_key.map(|(s, idx, _)| (s, idx)),
+            Some((0, target))
         );
     }
 }

@@ -4392,9 +4392,15 @@ impl EditorApp {
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
         if !self.spell_sync.wakeup_registered {
             let wake = ui.ctx().clone();
+            let findings = self.spellcheck.last_wakeup_had_findings_flag();
+            let displayed = std::sync::Arc::clone(&self.spell_sync.any_underlines_displayed);
             self.spellcheck
                 .set_on_results_ready(Some(std::sync::Arc::new(move || {
-                    wake.request_repaint();
+                    if findings.load(std::sync::atomic::Ordering::Acquire)
+                        || displayed.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        wake.request_repaint();
+                    }
                 })));
             self.spell_sync.wakeup_registered = true;
         }
