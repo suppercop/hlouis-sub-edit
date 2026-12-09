@@ -113,6 +113,14 @@ pub enum LinkedFilesMode {
     Always,
 }
 
+impl LinkedFilesMode {
+    /// Returns `true` when `mode` is [`Self::Ask`] (used with `serde(skip_serializing_if)`).
+    #[must_use]
+    pub const fn is_ask(mode: &Self) -> bool {
+        matches!(mode, Self::Ask)
+    }
+}
+
 /// General preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,8 +134,10 @@ pub struct GeneralPrefs {
     /// Save automatically on close when the script already has a file path (untitled still asks).
     pub save_on_close: bool,
     /// Policy for autoloading linked video/audio/keyframe/timecode files (`Never` / `Ask` / `Always`).
+    #[serde(skip_serializing_if = "LinkedFilesMode::is_ask")]
     pub autoload_linked_files: LinkedFilesMode,
     /// Persist active UI state inside `[Aegisub Project Garbage]` when saving ASS scripts.
+    #[serde(skip_serializing_if = "is_true")]
     pub save_ui_state_in_script: bool,
 }
 
@@ -214,16 +224,27 @@ pub struct InterfacePrefs {
     pub show_col_cps: bool,
     pub grid_header_color: Option<[u8; 4]>,
     pub grid_line_num_color: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "is_true")]
     pub enable_call_tips: bool,
+    #[serde(skip_serializing_if = "is_true")]
     pub overwrite_time_boxes: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub shift_enter_adds_soft_break: bool,
+    #[serde(skip_serializing_if = "is_true")]
     pub enable_syntax_highlighting: bool,
+    #[serde(skip_serializing_if = "is_true")]
     pub skip_whitespace_translation: bool,
+    #[serde(skip_serializing_if = "is_u32_40")]
     pub max_chars_per_line: u32,
+    #[serde(skip_serializing_if = "is_u32_16")]
     pub cps_warn_threshold: u32,
+    #[serde(skip_serializing_if = "is_u32_25")]
     pub cps_error_threshold: u32,
+    #[serde(skip_serializing_if = "is_true")]
     pub ignore_whitespace: bool,
+    #[serde(skip_serializing_if = "is_true")]
     pub ignore_punctuation: bool,
+    #[serde(skip_serializing_if = "is_true")]
     pub highlight_visible_subtitles: bool,
 }
 
@@ -308,26 +329,37 @@ pub struct AudioPrefs {
     /// Enable Windows spatial audio (Windows Sonic / Dolby Atmos) for surround tracks when available.
     pub spatial_audio: bool,
     /// Spectrum colour scheme (`0` = `IcyBlue` [default], `1` = Green, `2` = Perceptual, `3` = `ThemePalette`).
+    #[serde(skip_serializing_if = "is_zero_u8")]
     pub spectrum_scheme: u8,
     /// Whether bare mouse wheel defaults to horizontal zoom instead of scroll.
+    #[serde(skip_serializing_if = "is_false")]
     pub wheel_default_zoom: bool,
     /// Keep audio viewport locked to playback cursor while playing.
+    #[serde(skip_serializing_if = "is_false")]
     pub lock_scroll_on_cursor: bool,
     /// Play brief audio snippet when stepping video frames.
+    #[serde(skip_serializing_if = "is_false")]
     pub play_on_video_step: bool,
     /// Dragging left mouse button adjusts selection end time (Aegisub style).
+    #[serde(skip_serializing_if = "is_true")]
     pub left_drag_moves_end: bool,
     /// Inactive lines overlay mode (`0` = None, `1` = Previous [default], `2` = `NextAndPrev`, `3` = All).
+    #[serde(skip_serializing_if = "is_one_u8")]
     pub inactive_lines_mode: u8,
     /// Include commented lines when rendering inactive line boundaries.
+    #[serde(skip_serializing_if = "is_false")]
     pub include_commented_inactive: bool,
     /// Draw video keyframe lines in dialogue mode.
+    #[serde(skip_serializing_if = "is_true")]
     pub draw_keyframes_dialogue: bool,
     /// Draw video keyframe lines in karaoke mode.
+    #[serde(skip_serializing_if = "is_true")]
     pub draw_keyframes_karaoke: bool,
     /// Draw hovered cursor time label on the audio canvas.
+    #[serde(skip_serializing_if = "is_true")]
     pub draw_cursor_time: bool,
     /// Draw current video frame position line on the audio canvas.
+    #[serde(skip_serializing_if = "is_true")]
     pub draw_video_position: bool,
     /// Preferred spatial audio rendering engine mode (`Auto`, `System`, `HLouis`, or `Off`).
     #[serde(default, skip_serializing_if = "SpatialSoundMode::is_auto")]
@@ -447,18 +479,25 @@ pub struct VideoPrefs {
     /// In-memory decoded video frame cache budget in MiB (default 256).
     pub frame_cache_max_mb: u64,
     /// Automatically open audio from video when opening a video file.
+    #[serde(skip_serializing_if = "is_true")]
     pub auto_open_audio: bool,
     /// Show keyframe ticks along the video seek slider.
+    #[serde(skip_serializing_if = "is_true")]
     pub show_keyframes_slider: bool,
     /// Show visual typesetting tool overlays only while hovering the video viewport.
+    #[serde(skip_serializing_if = "is_true")]
     pub visual_tools_on_hover_only: bool,
     /// Default output directory template for video snapshots (`"?video"` by default).
+    #[serde(skip_serializing_if = "is_default_screenshot_path")]
     pub screenshot_path: String,
     /// Match newly created script resolution to the first opened video.
+    #[serde(skip_serializing_if = "is_true")]
     pub use_first_video_res: bool,
     /// Default script `PlayResX` for new scripts (`1920` by default).
+    #[serde(skip_serializing_if = "is_u32_1920")]
     pub default_res_x: u32,
     /// Default script `PlayResY` for new scripts (`1080` by default).
+    #[serde(skip_serializing_if = "is_u32_1080")]
     pub default_res_y: u32,
     /// HDR display handling mode (`Auto` by default).
     #[serde(default, skip_serializing_if = "HdrDisplayMode::is_auto")]
@@ -826,6 +865,59 @@ const fn default_true() -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_true(v: &bool) -> bool {
     *v
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_one_u8(v: &u8) -> bool {
+    *v == 1
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_40(v: &u32) -> bool {
+    *v == 40
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_16(v: &u32) -> bool {
+    *v == 16
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_25(v: &u32) -> bool {
+    *v == 25
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_1920(v: &u32) -> bool {
+    *v == 1920
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_u32_1080(v: &u32) -> bool {
+    *v == 1080
+}
+
+#[inline]
+fn is_default_screenshot_path(s: &str) -> bool {
+    s == "?video"
 }
 
 impl UiStatePrefs {
@@ -1404,9 +1496,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"max_recent_files\": 10,\n",
     "    \"undo_levels\": 200,\n",
     "    \"undo_memory_mb\": 256,\n",
-    "    \"save_on_close\": true,\n",
-    "    \"autoload_linked_files\": \"Ask\",\n",
-    "    \"save_ui_state_in_script\": true\n",
+    "    \"save_on_close\": true\n",
     "  },\n",
     "  \"appearance\": {\n",
     "    \"theme_mode\": \"Light\",\n",
@@ -1443,18 +1533,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "      236,\n",
     "      201,\n",
     "      255\n",
-    "    ],\n",
-    "    \"enable_call_tips\": true,\n",
-    "    \"overwrite_time_boxes\": true,\n",
-    "    \"shift_enter_adds_soft_break\": false,\n",
-    "    \"enable_syntax_highlighting\": true,\n",
-    "    \"skip_whitespace_translation\": true,\n",
-    "    \"max_chars_per_line\": 40,\n",
-    "    \"cps_warn_threshold\": 16,\n",
-    "    \"cps_error_threshold\": 25,\n",
-    "    \"ignore_whitespace\": true,\n",
-    "    \"ignore_punctuation\": true,\n",
-    "    \"highlight_visible_subtitles\": true\n",
+    "    ]\n",
     "  },\n",
     "  \"audio\": {\n",
     "    \"provider\": \"FFmpegSource\",\n",
@@ -1472,18 +1551,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"snap_to_lines\": true,\n",
     "    \"snap_distance_px\": 10,\n",
     "    \"smart_timing\": true,\n",
-    "    \"spatial_audio\": true,\n",
-    "    \"spectrum_scheme\": 0,\n",
-    "    \"wheel_default_zoom\": false,\n",
-    "    \"lock_scroll_on_cursor\": false,\n",
-    "    \"play_on_video_step\": false,\n",
-    "    \"left_drag_moves_end\": true,\n",
-    "    \"inactive_lines_mode\": 1,\n",
-    "    \"include_commented_inactive\": false,\n",
-    "    \"draw_keyframes_dialogue\": true,\n",
-    "    \"draw_keyframes_karaoke\": true,\n",
-    "    \"draw_cursor_time\": true,\n",
-    "    \"draw_video_position\": true\n",
+    "    \"spatial_audio\": true\n",
     "  },\n",
     "  \"video\": {\n",
     "    \"provider\": \"FFmpegSource\",\n",
@@ -1499,14 +1567,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"idle_preindex_siblings\": false,\n",
     "    \"index_cache_max_mb\": 2048,\n",
     "    \"scene_detection\": false,\n",
-    "    \"frame_cache_max_mb\": 256,\n",
-    "    \"auto_open_audio\": true,\n",
-    "    \"show_keyframes_slider\": true,\n",
-    "    \"visual_tools_on_hover_only\": true,\n",
-    "    \"screenshot_path\": \"?video\",\n",
-    "    \"use_first_video_res\": true,\n",
-    "    \"default_res_x\": 1920,\n",
-    "    \"default_res_y\": 1080\n",
+    "    \"frame_cache_max_mb\": 256\n",
     "  },\n",
     "  \"timing\": {\n",
     "    \"default_duration_ms\": 3000,\n",

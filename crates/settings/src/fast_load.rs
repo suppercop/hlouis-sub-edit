@@ -1621,14 +1621,18 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.general.save_on_close = s.bool_val()?;
-    if !s.comma_key_colon(br#""autoload_linked_files""#) {
-        return None;
+    let pos_autoload = s.pos;
+    if s.comma_key_colon(br#""autoload_linked_files""#) {
+        out.general.autoload_linked_files = parse_linked_files_mode(s.str_slice()?)?;
+    } else {
+        s.pos = pos_autoload;
     }
-    out.general.autoload_linked_files = parse_linked_files_mode(s.str_slice()?)?;
-    if !s.comma_key_colon(br#""save_ui_state_in_script""#) {
-        return None;
+    let pos_save_ui = s.pos;
+    if s.comma_key_colon(br#""save_ui_state_in_script""#) {
+        out.general.save_ui_state_in_script = s.bool_val()?;
+    } else {
+        s.pos = pos_save_ui;
     }
-    out.general.save_ui_state_in_script = s.bool_val()?;
     if !s.eat(b'}') {
         return None;
     }
@@ -1746,50 +1750,72 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     s.parse_opt_rgba(&mut out.interface.grid_line_num_color)?;
-    if !s.comma_key_colon(br#""enable_call_tips""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""enable_call_tips""#) {
+        out.interface.enable_call_tips = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.enable_call_tips = s.bool_val()?;
-    if !s.comma_key_colon(br#""overwrite_time_boxes""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""overwrite_time_boxes""#) {
+        out.interface.overwrite_time_boxes = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.overwrite_time_boxes = s.bool_val()?;
-    if !s.comma_key_colon(br#""shift_enter_adds_soft_break""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""shift_enter_adds_soft_break""#) {
+        out.interface.shift_enter_adds_soft_break = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.shift_enter_adds_soft_break = s.bool_val()?;
-    if !s.comma_key_colon(br#""enable_syntax_highlighting""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""enable_syntax_highlighting""#) {
+        out.interface.enable_syntax_highlighting = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.enable_syntax_highlighting = s.bool_val()?;
-    if !s.comma_key_colon(br#""skip_whitespace_translation""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""skip_whitespace_translation""#) {
+        out.interface.skip_whitespace_translation = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.skip_whitespace_translation = s.bool_val()?;
-    if !s.comma_key_colon(br#""max_chars_per_line""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""max_chars_per_line""#) {
+        out.interface.max_chars_per_line = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.max_chars_per_line = u32::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""cps_warn_threshold""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""cps_warn_threshold""#) {
+        out.interface.cps_warn_threshold = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.cps_warn_threshold = u32::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""cps_error_threshold""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""cps_error_threshold""#) {
+        out.interface.cps_error_threshold = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.cps_error_threshold = u32::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""ignore_whitespace""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""ignore_whitespace""#) {
+        out.interface.ignore_whitespace = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.ignore_whitespace = s.bool_val()?;
-    if !s.comma_key_colon(br#""ignore_punctuation""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""ignore_punctuation""#) {
+        out.interface.ignore_punctuation = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.ignore_punctuation = s.bool_val()?;
-    if !s.comma_key_colon(br#""highlight_visible_subtitles""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""highlight_visible_subtitles""#) {
+        out.interface.highlight_visible_subtitles = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.interface.highlight_visible_subtitles = s.bool_val()?;
     if !s.eat(b'}') {
         return None;
     }
@@ -1859,50 +1885,72 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.audio.spatial_audio = s.bool_val()?;
-    if !s.comma_key_colon(br#""spectrum_scheme""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""spectrum_scheme""#) {
+        out.audio.spectrum_scheme = u8::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.spectrum_scheme = u8::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""wheel_default_zoom""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""wheel_default_zoom""#) {
+        out.audio.wheel_default_zoom = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.wheel_default_zoom = s.bool_val()?;
-    if !s.comma_key_colon(br#""lock_scroll_on_cursor""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""lock_scroll_on_cursor""#) {
+        out.audio.lock_scroll_on_cursor = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.lock_scroll_on_cursor = s.bool_val()?;
-    if !s.comma_key_colon(br#""play_on_video_step""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""play_on_video_step""#) {
+        out.audio.play_on_video_step = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.play_on_video_step = s.bool_val()?;
-    if !s.comma_key_colon(br#""left_drag_moves_end""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""left_drag_moves_end""#) {
+        out.audio.left_drag_moves_end = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.left_drag_moves_end = s.bool_val()?;
-    if !s.comma_key_colon(br#""inactive_lines_mode""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""inactive_lines_mode""#) {
+        out.audio.inactive_lines_mode = u8::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.inactive_lines_mode = u8::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""include_commented_inactive""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""include_commented_inactive""#) {
+        out.audio.include_commented_inactive = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.include_commented_inactive = s.bool_val()?;
-    if !s.comma_key_colon(br#""draw_keyframes_dialogue""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""draw_keyframes_dialogue""#) {
+        out.audio.draw_keyframes_dialogue = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.draw_keyframes_dialogue = s.bool_val()?;
-    if !s.comma_key_colon(br#""draw_keyframes_karaoke""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""draw_keyframes_karaoke""#) {
+        out.audio.draw_keyframes_karaoke = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.draw_keyframes_karaoke = s.bool_val()?;
-    if !s.comma_key_colon(br#""draw_cursor_time""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""draw_cursor_time""#) {
+        out.audio.draw_cursor_time = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.draw_cursor_time = s.bool_val()?;
-    if !s.comma_key_colon(br#""draw_video_position""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""draw_video_position""#) {
+        out.audio.draw_video_position = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.audio.draw_video_position = s.bool_val()?;
     let pos_before_spatial_mode = s.pos;
     if s.comma_key_colon(br#""spatial_mode""#) {
         out.audio.spatial_mode = parse_spatial_mode(s.str_slice()?)?;
@@ -1970,34 +2018,49 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.video.frame_cache_max_mb = s.u64_val()?;
-    if !s.comma_key_colon(br#""auto_open_audio""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""auto_open_audio""#) {
+        out.video.auto_open_audio = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.video.auto_open_audio = s.bool_val()?;
-    if !s.comma_key_colon(br#""show_keyframes_slider""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""show_keyframes_slider""#) {
+        out.video.show_keyframes_slider = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.video.show_keyframes_slider = s.bool_val()?;
-    if !s.comma_key_colon(br#""visual_tools_on_hover_only""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""visual_tools_on_hover_only""#) {
+        out.video.visual_tools_on_hover_only = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.video.visual_tools_on_hover_only = s.bool_val()?;
-    if !s.comma_key_colon(br#""screenshot_path""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""screenshot_path""#) {
+        s.set_string(&mut out.video.screenshot_path)?;
+    } else {
+        s.pos = p;
+        out.video.screenshot_path.push_str("?video");
     }
-    s.set_string(&mut out.video.screenshot_path)?;
-    if !s.comma_key_colon(br#""use_first_video_res""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""use_first_video_res""#) {
+        out.video.use_first_video_res = s.bool_val()?;
+    } else {
+        s.pos = p;
     }
-    out.video.use_first_video_res = s.bool_val()?;
-    if !s.comma_key_colon(br#""default_res_x""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""default_res_x""#) {
+        out.video.default_res_x = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.video.default_res_x = u32::try_from(s.u64_val()?).ok()?;
-    if !s.comma_key_colon(br#""default_res_y""#) {
-        return None;
+    let p = s.pos;
+    if s.comma_key_colon(br#""default_res_y""#) {
+        out.video.default_res_y = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = p;
     }
-    out.video.default_res_y = u32::try_from(s.u64_val()?).ok()?;
     let pos_before_hdr = s.pos;
     if s.comma_key_colon(br#""hdr_mode""#) {
         out.video.hdr_mode = parse_hdr_mode(s.str_slice()?)?;

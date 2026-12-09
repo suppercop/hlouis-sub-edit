@@ -28,42 +28,39 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         | u64::from(u.video_zoom_tenths.wrapping_sub(1000))
         | (u.export_input_fps.to_bits() ^ DEF_INPUT_FPS_BITS)
         | (u.export_output_fps.to_bits() ^ 25.0_f64.to_bits());
-    let bool_diff = u8::from(!u.audio_spectrum_mode)
-        | u8::from(!u.video_zoom_fit)
-        | u8::from(u.window_maximized)
-        | u8::from(u.sort_reverse)
-        | u8::from(u.sort_selected_only)
-        | u8::from(u.export_fps_enabled)
-        | u8::from(u.export_fps_reverse)
-        | u8::from(!u.export_clean_enabled)
-        | u8::from(!u.export_strip_garbage)
-        | u8::from(!u.export_strip_extra_info)
-        | u8::from(u.export_strip_unused_styles)
-        | u8::from(u.export_strip_comments)
-        | u8::from(!u.audio_link_zoom_volume)
-        | u8::from(u.window_width.is_some())
-        | u8::from(u.window_height.is_some())
-        | u8::from(u.window_x.is_some())
-        | u8::from(u.window_y.is_some())
-        | u8::from(u.dialogs_json.is_some())
-        | u8::from(u.audio_h_zoom.is_some())
-        | u8::from(u.grid_column_widths.is_some());
-    let empty_len = u.recent_video_for_sub.len()
-        | u.recent_line_filter_for_sub.len()
-        | u.layout_view_mode.len()
-        | u.recent_videos.len()
-        | u.recent_timecodes.len()
-        | u.recent_keyframes.len()
-        | u.recent_audios.len()
-        | u.layout_presets.len()
-        | u.second_sub_per_file.len()
-        | u.recent_video_for_sub_mru.len()
-        | u.recent_line_filter_for_sub_mru.len()
-        | u.second_sub_per_file_mru.len()
-        | u.sort_key.len().wrapping_sub(5)
-        | u.export_format.len().wrapping_sub(3)
-        | u.export_fps_mode.len().wrapping_sub(8);
-    (scalar_diff | u64::from(bool_diff) | (empty_len as u64)) == 0
+    scalar_diff == 0
+        && u.audio_spectrum_mode
+        && u.video_zoom_fit
+        && !u.window_maximized
+        && !u.sort_reverse
+        && !u.sort_selected_only
+        && !u.export_fps_enabled
+        && !u.export_fps_reverse
+        && u.export_clean_enabled
+        && u.export_strip_garbage
+        && u.export_strip_extra_info
+        && !u.export_strip_unused_styles
+        && !u.export_strip_comments
+        && u.window_width.is_none()
+        && u.window_height.is_none()
+        && u.window_x.is_none()
+        && u.window_y.is_none()
+        && u.dialogs_json.is_none()
+        && u.recent_video_for_sub.is_empty()
+        && u.recent_line_filter_for_sub.is_empty()
+        && u.audio_h_zoom.is_none()
+        && u.audio_link_zoom_volume
+        && u.grid_column_widths.is_none()
+        && u.layout_view_mode.is_empty()
+        && u.recent_videos.is_empty()
+        && u.recent_timecodes.is_empty()
+        && u.recent_keyframes.is_empty()
+        && u.recent_audios.is_empty()
+        && u.layout_presets.is_empty()
+        && u.second_sub_per_file.is_empty()
+        && u.recent_video_for_sub_mru.is_empty()
+        && u.recent_line_filter_for_sub_mru.is_empty()
+        && u.second_sub_per_file_mru.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -143,72 +140,73 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | u64::from(s.autosave.max_age_days.wrapping_sub(14))
         | u64::from(s.advanced.worker_threads)
         | (s.advanced.log_max_entries.wrapping_sub(10_000)) as u64;
-    let bool_diff = u8::from(!s.general.check_for_updates)
-        | u8::from(!s.general.save_on_close)
-        | u8::from(s.general.autoload_linked_files != LinkedFilesMode::Ask)
-        | u8::from(!s.general.save_ui_state_in_script)
-        | u8::from(s.appearance.eye_comfort_schedule_enabled)
-        | u8::from(s.appearance.show_performance_overlay)
-        | u8::from(!s.interface.show_toolbar)
-        | u8::from(!s.interface.show_video)
-        | u8::from(!s.interface.show_audio)
-        | u8::from(s.interface.hide_karaoke_only_markers)
-        | u8::from(!s.interface.show_col_layer)
-        | u8::from(!s.interface.show_col_actor)
-        | u8::from(!s.interface.show_col_effect)
-        | u8::from(!s.interface.show_col_margins)
-        | u8::from(!s.interface.show_col_cps)
-        | u8::from(!s.interface.enable_call_tips)
-        | u8::from(!s.interface.overwrite_time_boxes)
-        | u8::from(s.interface.shift_enter_adds_soft_break)
-        | u8::from(!s.interface.enable_syntax_highlighting)
-        | u8::from(!s.interface.skip_whitespace_translation)
-        | u8::from(!s.interface.ignore_whitespace)
-        | u8::from(!s.interface.ignore_punctuation)
-        | u8::from(!s.interface.highlight_visible_subtitles)
-        | u8::from(!s.audio.spectrum)
-        | u8::from(s.audio.medusa_hotkeys)
-        | u8::from(!s.audio.auto_focus)
-        | u8::from(!s.audio.auto_commit)
-        | u8::from(!s.audio.auto_snap_keyframes)
-        | u8::from(!s.audio.snap_to_lines)
-        | u8::from(!s.audio.smart_timing)
-        | u8::from(!s.audio.spatial_audio)
-        | u8::from(s.audio.wheel_default_zoom)
-        | u8::from(s.audio.lock_scroll_on_cursor)
-        | u8::from(s.audio.play_on_video_step)
-        | u8::from(!s.audio.left_drag_moves_end)
-        | u8::from(s.audio.include_commented_inactive)
-        | u8::from(!s.audio.draw_keyframes_dialogue)
-        | u8::from(!s.audio.draw_keyframes_karaoke)
-        | u8::from(!s.audio.draw_cursor_time)
-        | u8::from(!s.audio.draw_video_position)
-        | u8::from(!SpatialSoundMode::is_auto(&s.audio.spatial_mode))
-        | u8::from(s.video.detached_video)
-        | u8::from(s.video.idle_preindex_siblings)
-        | u8::from(s.video.scene_detection)
-        | u8::from(!s.video.auto_open_audio)
-        | u8::from(!s.video.show_keyframes_slider)
-        | u8::from(!s.video.visual_tools_on_hover_only)
-        | u8::from(!s.video.use_first_video_res)
-        | u8::from(!s.video.hdr_mode.is_auto())
-        | u8::from(!s.video.deinterlace_mode.is_off())
-        | u8::from(!s.timing.enable_lead_in)
-        | u8::from(!s.timing.enable_lead_out)
-        | u8::from(!s.timing.enable_adjacent)
-        | u8::from(!s.timing.enable_keyframe)
-        | u8::from(!s.autosave.enabled)
-        | u8::from(s.autosave.on_every_change)
-        | u8::from(!s.autosave.backup_enabled)
-        | u8::from(!s.spellcheck.enabled)
-        | u8::from(!s.advanced.hardware_decode)
-        | u8::from(s.appearance.theme_mode != ThemeMode::Light)
-        | u8::from(s.interface.hidden_tag_marker != HiddenTagMarker::AegisubCircle)
-        | u8::from(s.interface.grid_header_color != Some([165, 207, 231, 255]))
-        | u8::from(s.interface.grid_line_num_color != Some([196, 236, 201, 255]))
-        | u8::from(s.spellcheck.dict_dir.is_some());
-    let empty_top = s.unknown.len() | s.spellcheck.user_dictionary.len();
-    (int_diff | u64::from(bool_diff) | (empty_top as u64)) == 0
+    int_diff == 0
+        && s.general.check_for_updates
+        && s.general.save_on_close
+        && s.general.autoload_linked_files == LinkedFilesMode::Ask
+        && s.general.save_ui_state_in_script
+        && !s.appearance.eye_comfort_schedule_enabled
+        && !s.appearance.show_performance_overlay
+        && s.interface.show_toolbar
+        && s.interface.show_video
+        && s.interface.show_audio
+        && !s.interface.hide_karaoke_only_markers
+        && s.interface.show_col_layer
+        && s.interface.show_col_actor
+        && s.interface.show_col_effect
+        && s.interface.show_col_margins
+        && s.interface.show_col_cps
+        && s.interface.enable_call_tips
+        && s.interface.overwrite_time_boxes
+        && !s.interface.shift_enter_adds_soft_break
+        && s.interface.enable_syntax_highlighting
+        && s.interface.skip_whitespace_translation
+        && s.interface.ignore_whitespace
+        && s.interface.ignore_punctuation
+        && s.interface.highlight_visible_subtitles
+        && s.audio.spectrum
+        && !s.audio.medusa_hotkeys
+        && s.audio.auto_focus
+        && s.audio.auto_commit
+        && s.audio.auto_snap_keyframes
+        && s.audio.snap_to_lines
+        && s.audio.smart_timing
+        && s.audio.spatial_audio
+        && !s.audio.wheel_default_zoom
+        && !s.audio.lock_scroll_on_cursor
+        && !s.audio.play_on_video_step
+        && s.audio.left_drag_moves_end
+        && !s.audio.include_commented_inactive
+        && s.audio.draw_keyframes_dialogue
+        && s.audio.draw_keyframes_karaoke
+        && s.audio.draw_cursor_time
+        && s.audio.draw_video_position
+        && SpatialSoundMode::is_auto(&s.audio.spatial_mode)
+        && !s.video.detached_video
+        && !s.video.idle_preindex_siblings
+        && !s.video.scene_detection
+        && s.video.auto_open_audio
+        && s.video.show_keyframes_slider
+        && s.video.visual_tools_on_hover_only
+        && s.video.use_first_video_res
+        && s.video.hdr_mode.is_auto()
+        && s.video.deinterlace_mode.is_off()
+        && s.timing.enable_lead_in
+        && s.timing.enable_lead_out
+        && s.timing.enable_adjacent
+        && s.timing.enable_keyframe
+        && s.autosave.enabled
+        && !s.autosave.on_every_change
+        && s.autosave.backup_enabled
+        && s.spellcheck.enabled
+        && s.advanced.hardware_decode
+        && s.unknown.is_empty()
+        && s.appearance.theme_mode == ThemeMode::Light
+        && s.interface.hidden_tag_marker == HiddenTagMarker::AegisubCircle
+        && s.interface.grid_header_color == Some([165, 207, 231, 255])
+        && s.interface.grid_line_num_color == Some([196, 236, 201, 255])
+        && s.spellcheck.dict_dir.is_none()
+        && s.spellcheck.user_dictionary.is_empty()
         && is_default_wave2_tail(s)
         && is_default_ui_state(&s.ui_state)
         && is_default_strings_and_automation(s)
@@ -233,20 +231,7 @@ fn push_ui_recent_array(out: &mut String, name: &str, items: &[String]) {
 
 #[inline]
 fn is_default_strings_and_automation(s: &AppSettings) -> bool {
-    let len_diff = s.general.language.len().wrapping_sub(5)
-        | s.appearance.grid_font_face.len().wrapping_sub(11)
-        | s.appearance.edit_box_font_face.len().wrapping_sub(11)
-        | s.audio.provider.len().wrapping_sub(12)
-        | s.video.provider.len().wrapping_sub(12)
-        | s.video.subtitle_provider.len().wrapping_sub(6)
-        | s.video.screenshot_path.len().wrapping_sub(6)
-        | s.paths.autosave_dir.len().wrapping_sub(14)
-        | s.paths.autobackup_dir.len().wrapping_sub(14)
-        | s.paths.styles_catalog_dir.len().wrapping_sub(13)
-        | s.spellcheck.language.len().wrapping_sub(4)
-        | s.spellcheck.tone_style.len().wrapping_sub(11);
-    len_diff == 0
-        && s.automation.is_default()
+    s.automation.is_default()
         && s.general.language.as_bytes() == b"en_US"
         && s.appearance.grid_font_face.as_bytes() == b"HLouis Sans"
         && s.appearance.edit_box_font_face.as_bytes() == b"HLouis Sans"
@@ -454,14 +439,18 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_u64(&mut out, u64::from(s.general.undo_memory_mb));
     out.push_str(",\n    \"save_on_close\": ");
     push_bool(&mut out, s.general.save_on_close);
-    out.push_str(",\n    \"autoload_linked_files\": \"");
-    out.push_str(match s.general.autoload_linked_files {
-        LinkedFilesMode::Never => "Never",
-        LinkedFilesMode::Ask => "Ask",
-        LinkedFilesMode::Always => "Always",
-    });
-    out.push_str("\",\n    \"save_ui_state_in_script\": ");
-    push_bool(&mut out, s.general.save_ui_state_in_script);
+    if !LinkedFilesMode::is_ask(&s.general.autoload_linked_files) {
+        out.push_str(",\n    \"autoload_linked_files\": \"");
+        out.push_str(match s.general.autoload_linked_files {
+            LinkedFilesMode::Never => "Never",
+            LinkedFilesMode::Ask => "Ask",
+            LinkedFilesMode::Always => "Always",
+        });
+        out.push('"');
+    }
+    if !s.general.save_ui_state_in_script {
+        out.push_str(",\n    \"save_ui_state_in_script\": false");
+    }
     out.push_str("\n  },\n  \"appearance\": {\n    \"theme_mode\": \"");
     out.push_str(match s.appearance.theme_mode {
         ThemeMode::System => "System",
@@ -521,28 +510,42 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_opt_rgba(&mut out, s.interface.grid_header_color);
     out.push_str(",\n    \"grid_line_num_color\": ");
     push_opt_rgba(&mut out, s.interface.grid_line_num_color);
-    out.push_str(",\n    \"enable_call_tips\": ");
-    push_bool(&mut out, s.interface.enable_call_tips);
-    out.push_str(",\n    \"overwrite_time_boxes\": ");
-    push_bool(&mut out, s.interface.overwrite_time_boxes);
-    out.push_str(",\n    \"shift_enter_adds_soft_break\": ");
-    push_bool(&mut out, s.interface.shift_enter_adds_soft_break);
-    out.push_str(",\n    \"enable_syntax_highlighting\": ");
-    push_bool(&mut out, s.interface.enable_syntax_highlighting);
-    out.push_str(",\n    \"skip_whitespace_translation\": ");
-    push_bool(&mut out, s.interface.skip_whitespace_translation);
-    out.push_str(",\n    \"max_chars_per_line\": ");
-    push_u64(&mut out, u64::from(s.interface.max_chars_per_line));
-    out.push_str(",\n    \"cps_warn_threshold\": ");
-    push_u64(&mut out, u64::from(s.interface.cps_warn_threshold));
-    out.push_str(",\n    \"cps_error_threshold\": ");
-    push_u64(&mut out, u64::from(s.interface.cps_error_threshold));
-    out.push_str(",\n    \"ignore_whitespace\": ");
-    push_bool(&mut out, s.interface.ignore_whitespace);
-    out.push_str(",\n    \"ignore_punctuation\": ");
-    push_bool(&mut out, s.interface.ignore_punctuation);
-    out.push_str(",\n    \"highlight_visible_subtitles\": ");
-    push_bool(&mut out, s.interface.highlight_visible_subtitles);
+    if !s.interface.enable_call_tips {
+        out.push_str(",\n    \"enable_call_tips\": false");
+    }
+    if !s.interface.overwrite_time_boxes {
+        out.push_str(",\n    \"overwrite_time_boxes\": false");
+    }
+    if s.interface.shift_enter_adds_soft_break {
+        out.push_str(",\n    \"shift_enter_adds_soft_break\": true");
+    }
+    if !s.interface.enable_syntax_highlighting {
+        out.push_str(",\n    \"enable_syntax_highlighting\": false");
+    }
+    if !s.interface.skip_whitespace_translation {
+        out.push_str(",\n    \"skip_whitespace_translation\": false");
+    }
+    if s.interface.max_chars_per_line != 40 {
+        out.push_str(",\n    \"max_chars_per_line\": ");
+        push_u64(&mut out, u64::from(s.interface.max_chars_per_line));
+    }
+    if s.interface.cps_warn_threshold != 16 {
+        out.push_str(",\n    \"cps_warn_threshold\": ");
+        push_u64(&mut out, u64::from(s.interface.cps_warn_threshold));
+    }
+    if s.interface.cps_error_threshold != 25 {
+        out.push_str(",\n    \"cps_error_threshold\": ");
+        push_u64(&mut out, u64::from(s.interface.cps_error_threshold));
+    }
+    if !s.interface.ignore_whitespace {
+        out.push_str(",\n    \"ignore_whitespace\": false");
+    }
+    if !s.interface.ignore_punctuation {
+        out.push_str(",\n    \"ignore_punctuation\": false");
+    }
+    if !s.interface.highlight_visible_subtitles {
+        out.push_str(",\n    \"highlight_visible_subtitles\": false");
+    }
 
     out.push_str("\n  },\n  \"audio\": {\n    \"provider\": ");
     push_str_json(&mut out, &s.audio.provider);
@@ -576,28 +579,41 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.audio.smart_timing);
     out.push_str(",\n    \"spatial_audio\": ");
     push_bool(&mut out, s.audio.spatial_audio);
-    out.push_str(",\n    \"spectrum_scheme\": ");
-    push_u64(&mut out, u64::from(s.audio.spectrum_scheme));
-    out.push_str(",\n    \"wheel_default_zoom\": ");
-    push_bool(&mut out, s.audio.wheel_default_zoom);
-    out.push_str(",\n    \"lock_scroll_on_cursor\": ");
-    push_bool(&mut out, s.audio.lock_scroll_on_cursor);
-    out.push_str(",\n    \"play_on_video_step\": ");
-    push_bool(&mut out, s.audio.play_on_video_step);
-    out.push_str(",\n    \"left_drag_moves_end\": ");
-    push_bool(&mut out, s.audio.left_drag_moves_end);
-    out.push_str(",\n    \"inactive_lines_mode\": ");
-    push_u64(&mut out, u64::from(s.audio.inactive_lines_mode));
-    out.push_str(",\n    \"include_commented_inactive\": ");
-    push_bool(&mut out, s.audio.include_commented_inactive);
-    out.push_str(",\n    \"draw_keyframes_dialogue\": ");
-    push_bool(&mut out, s.audio.draw_keyframes_dialogue);
-    out.push_str(",\n    \"draw_keyframes_karaoke\": ");
-    push_bool(&mut out, s.audio.draw_keyframes_karaoke);
-    out.push_str(",\n    \"draw_cursor_time\": ");
-    push_bool(&mut out, s.audio.draw_cursor_time);
-    out.push_str(",\n    \"draw_video_position\": ");
-    push_bool(&mut out, s.audio.draw_video_position);
+    if s.audio.spectrum_scheme != 0 {
+        out.push_str(",\n    \"spectrum_scheme\": ");
+        push_u64(&mut out, u64::from(s.audio.spectrum_scheme));
+    }
+    if s.audio.wheel_default_zoom {
+        out.push_str(",\n    \"wheel_default_zoom\": true");
+    }
+    if s.audio.lock_scroll_on_cursor {
+        out.push_str(",\n    \"lock_scroll_on_cursor\": true");
+    }
+    if s.audio.play_on_video_step {
+        out.push_str(",\n    \"play_on_video_step\": true");
+    }
+    if !s.audio.left_drag_moves_end {
+        out.push_str(",\n    \"left_drag_moves_end\": false");
+    }
+    if s.audio.inactive_lines_mode != 1 {
+        out.push_str(",\n    \"inactive_lines_mode\": ");
+        push_u64(&mut out, u64::from(s.audio.inactive_lines_mode));
+    }
+    if s.audio.include_commented_inactive {
+        out.push_str(",\n    \"include_commented_inactive\": true");
+    }
+    if !s.audio.draw_keyframes_dialogue {
+        out.push_str(",\n    \"draw_keyframes_dialogue\": false");
+    }
+    if !s.audio.draw_keyframes_karaoke {
+        out.push_str(",\n    \"draw_keyframes_karaoke\": false");
+    }
+    if !s.audio.draw_cursor_time {
+        out.push_str(",\n    \"draw_cursor_time\": false");
+    }
+    if !s.audio.draw_video_position {
+        out.push_str(",\n    \"draw_video_position\": false");
+    }
     if !SpatialSoundMode::is_auto(&s.audio.spatial_mode) {
         out.push_str(",\n    \"spatial_mode\": \"");
         out.push_str(match s.audio.spatial_mode {
@@ -636,20 +652,30 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.video.scene_detection);
     out.push_str(",\n    \"frame_cache_max_mb\": ");
     push_u64(&mut out, s.video.frame_cache_max_mb);
-    out.push_str(",\n    \"auto_open_audio\": ");
-    push_bool(&mut out, s.video.auto_open_audio);
-    out.push_str(",\n    \"show_keyframes_slider\": ");
-    push_bool(&mut out, s.video.show_keyframes_slider);
-    out.push_str(",\n    \"visual_tools_on_hover_only\": ");
-    push_bool(&mut out, s.video.visual_tools_on_hover_only);
-    out.push_str(",\n    \"screenshot_path\": ");
-    push_str_json(&mut out, &s.video.screenshot_path);
-    out.push_str(",\n    \"use_first_video_res\": ");
-    push_bool(&mut out, s.video.use_first_video_res);
-    out.push_str(",\n    \"default_res_x\": ");
-    push_u64(&mut out, u64::from(s.video.default_res_x));
-    out.push_str(",\n    \"default_res_y\": ");
-    push_u64(&mut out, u64::from(s.video.default_res_y));
+    if !s.video.auto_open_audio {
+        out.push_str(",\n    \"auto_open_audio\": false");
+    }
+    if !s.video.show_keyframes_slider {
+        out.push_str(",\n    \"show_keyframes_slider\": false");
+    }
+    if !s.video.visual_tools_on_hover_only {
+        out.push_str(",\n    \"visual_tools_on_hover_only\": false");
+    }
+    if s.video.screenshot_path != "?video" {
+        out.push_str(",\n    \"screenshot_path\": ");
+        push_str_json(&mut out, &s.video.screenshot_path);
+    }
+    if !s.video.use_first_video_res {
+        out.push_str(",\n    \"use_first_video_res\": false");
+    }
+    if s.video.default_res_x != 1920 {
+        out.push_str(",\n    \"default_res_x\": ");
+        push_u64(&mut out, u64::from(s.video.default_res_x));
+    }
+    if s.video.default_res_y != 1080 {
+        out.push_str(",\n    \"default_res_y\": ");
+        push_u64(&mut out, u64::from(s.video.default_res_y));
+    }
     if !s.video.hdr_mode.is_auto() {
         out.push_str(",\n    \"hdr_mode\": \"");
         out.push_str(match s.video.hdr_mode {
