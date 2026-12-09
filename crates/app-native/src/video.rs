@@ -1643,6 +1643,51 @@ fn render_yuv_hdr_to_srgb_full(
     Some(())
 }
 
+fn deinterleave_semiplanar_uv(
+    view: &YuvPlaneView<'_>,
+    ch_w: usize,
+    ch_h: usize,
+    bps: usize,
+    uv_pack_stride: usize,
+    ch_size: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut u = vec![0u8; ch_size];
+    let mut v = vec![0u8; ch_size];
+    for row in 0..ch_h {
+        let src_row = view
+            .chroma
+            .get(row * view.stride_uv..row * view.stride_uv + ch_w * bps * 2)?;
+        for cx in 0..ch_w {
+            let s = cx * bps * 2;
+            let d = row * uv_pack_stride + cx * bps;
+            u[d..d + bps].copy_from_slice(&src_row[s..s + bps]);
+            v[d..d + bps].copy_from_slice(&src_row[s + bps..s + bps * 2]);
+        }
+    }
+    Some((u, v))
+}
+
+fn interleave_semiplanar_uv(
+    out_u: &[u8],
+    out_v: &[u8],
+    ch_w: usize,
+    ch_h: usize,
+    bps: usize,
+    uv_pack_stride: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let tight_uv_stride = ch_w.checked_mul(bps * 2)?;
+    let mut out_uv = vec![0u8; ch_h.checked_mul(tight_uv_stride)?];
+    for row in 0..ch_h {
+        for cx in 0..ch_w {
+            let s = row * uv_pack_stride + cx * bps;
+            let d = row * tight_uv_stride + cx * bps * 2;
+            out_uv[d..d + bps].copy_from_slice(&out_u[s..s + bps]);
+            out_uv[d + bps..d + bps * 2].copy_from_slice(&out_v[s..s + bps]);
+        }
+    }
+    Some((out_uv, tight_uv_stride))
+}
+
 fn deinterlace_semiplanar_yuv(
     curr: &YuvPlaneView<'_>,
     prev: Option<&YuvPlaneView<'_>>,
@@ -1701,26 +1746,13 @@ fn deinterlace_semiplanar_yuv(
         packed_y = tight_y;
     }
 
-    let deinterleave_uv = |view: &YuvPlaneView<'_>| -> Option<(Vec<u8>, Vec<u8>)> {
-        let mut u = vec![0u8; ch_size];
-        let mut v = vec![0u8; ch_size];
-        for row in 0..curr.ch_h {
-            let src_row = view
-                .chroma
-                .get(row * view.stride_uv..row * view.stride_uv + curr.ch_w * bps * 2)?;
-            for cx in 0..curr.ch_w {
-                let s = cx * bps * 2;
-                let d = row * uv_pack_stride + cx * bps;
-                u[d..d + bps].copy_from_slice(&src_row[s..s + bps]);
-                v[d..d + bps].copy_from_slice(&src_row[s + bps..s + bps * 2]);
-            }
-        }
-        Some((u, v))
-    };
-    let (cu, cv) = deinterleave_uv(curr)?;
+    let (cu, cv) =
+        deinterleave_semiplanar_uv(curr, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size)?;
     let (pu, pv, nu, nv) = if let Some((p, n)) = valid_temporal
-        && let (Some((pu, pv)), Some((nu, nv))) = (deinterleave_uv(p), deinterleave_uv(n))
-    {
+        && let (Some((pu, pv)), Some((nu, nv))) = (
+            deinterleave_semiplanar_uv(p, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size),
+            deinterleave_semiplanar_uv(n, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size),
+        ) {
         (Some(pu), Some(pv), Some(nu), Some(nv))
     } else {
         (None, None, None, None)
@@ -1745,16 +1777,8 @@ fn deinterlace_semiplanar_yuv(
         uv_pack_stride,
         &mut out_v,
     );
-    let tight_uv_stride = curr.ch_w.checked_mul(bps * 2)?;
-    let mut out_uv = vec![0u8; curr.ch_h.checked_mul(tight_uv_stride)?];
-    for row in 0..curr.ch_h {
-        for cx in 0..curr.ch_w {
-            let s = row * uv_pack_stride + cx * bps;
-            let d = row * tight_uv_stride + cx * bps * 2;
-            out_uv[d..d + bps].copy_from_slice(&out_u[s..s + bps]);
-            out_uv[d + bps..d + bps * 2].copy_from_slice(&out_v[s..s + bps]);
-        }
-    }
+    let (out_uv, tight_uv_stride) =
+        interleave_semiplanar_uv(&out_u, &out_v, curr.ch_w, curr.ch_h, bps, uv_pack_stride)?;
     Some((packed_y, out_uv, y_row_bytes, tight_uv_stride))
 }
 

@@ -2592,6 +2592,60 @@ fn classify_low_latency_wait(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_low_latency_wait(
+    act: &mut ActivatedLowLatency,
+    shared: &Shared,
+    options: Option<crate::OutputOptions>,
+    cur_os_spatial: bool,
+    wait_res: u32,
+    consecutive_timeouts: &mut u32,
+    endpoint_changed: &AtomicBool,
+    default_changed: &AtomicBool,
+) -> bool {
+    let ep_spatial_or_fmt_changed = if endpoint_changed.swap(false, Ordering::AcqRel) {
+        let now_os_spatial = is_spatial_audio_enabled();
+        let now_fmt = probe_default_endpoint_format_and_availability();
+        should_recover_on_endpoint_change(
+            options,
+            cur_os_spatial,
+            act.dev_rate,
+            act.dev_channels,
+            now_os_spatial,
+            now_fmt,
+        )
+    } else {
+        false
+    };
+
+    let t0 = Instant::now();
+    if default_changed.swap(false, Ordering::AcqRel) {
+        *consecutive_timeouts = 0;
+        return true;
+    }
+    match classify_low_latency_wait(wait_res, consecutive_timeouts, ep_spatial_or_fmt_changed) {
+        LowLatencyWaitAction::StreamLost => true,
+        LowLatencyWaitAction::AudioEvent
+        | LowLatencyWaitAction::WakeEvent
+        | LowLatencyWaitAction::Timeout => {
+            let (cmd_seq, cmd_ver) = shared.command_seq_and_version();
+            let play_req = shared.play_requested();
+            if should_flush_low_latency(
+                cmd_seq,
+                act.last_cmd_seq,
+                cmd_ver,
+                act.last_cmd_version,
+                play_req,
+                act.engine.is_actively_playing(),
+            ) {
+                !flush_idle_and_start(act, shared, cmd_seq, cmd_ver, t0)
+            } else {
+                pump_low_latency_period(act, shared, cmd_seq, cmd_ver, t0)
+            }
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_low_latency_thread(
     raw_source: Arc<dyn PcmSource>,
@@ -2646,52 +2700,16 @@ fn run_low_latency_thread(
             break;
         }
 
-        let ep_spatial_or_fmt_changed = if endpoint_changed.swap(false, Ordering::AcqRel) {
-            let now_os_spatial = is_spatial_audio_enabled();
-            let now_fmt = probe_default_endpoint_format_and_availability();
-            should_recover_on_endpoint_change(
-                options,
-                cur_os_spatial,
-                act.dev_rate,
-                act.dev_channels,
-                now_os_spatial,
-                now_fmt,
-            )
-        } else {
-            false
-        };
-
-        let t0 = Instant::now();
-        let invalidated = if default_changed.swap(false, Ordering::AcqRel) {
-            consecutive_timeouts = 0;
-            true
-        } else {
-            match classify_low_latency_wait(
-                wait_res,
-                &mut consecutive_timeouts,
-                ep_spatial_or_fmt_changed,
-            ) {
-                LowLatencyWaitAction::StreamLost => true,
-                LowLatencyWaitAction::AudioEvent
-                | LowLatencyWaitAction::WakeEvent
-                | LowLatencyWaitAction::Timeout => {
-                    let (cmd_seq, cmd_ver) = shared.command_seq_and_version();
-                    let play_req = shared.play_requested();
-                    if should_flush_low_latency(
-                        cmd_seq,
-                        act.last_cmd_seq,
-                        cmd_ver,
-                        act.last_cmd_version,
-                        play_req,
-                        act.engine.is_actively_playing(),
-                    ) {
-                        !flush_idle_and_start(&mut act, &shared, cmd_seq, cmd_ver, t0)
-                    } else {
-                        pump_low_latency_period(&mut act, &shared, cmd_seq, cmd_ver, t0)
-                    }
-                }
-            }
-        };
+        let invalidated = step_low_latency_wait(
+            &mut act,
+            &shared,
+            options,
+            cur_os_spatial,
+            wait_res,
+            &mut consecutive_timeouts,
+            &endpoint_changed,
+            &default_changed,
+        );
 
         if invalidated && !stop.load(Ordering::Acquire) {
             if let Some(ref flag) = fallback_error {

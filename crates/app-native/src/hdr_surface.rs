@@ -370,47 +370,17 @@ impl HdrSurface {
             self.hide();
             return;
         }
-        let max_dim = self.render.device.limits().max_texture_dimension_2d;
-        let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
-
-        let present_key = PresentKey {
-            frame_seq,
-            uv_bits: uv_subrect.map(f32::to_bits),
-            rotation_flags,
-            surface_size: (w, h),
-            mon_bits,
-        };
         let bounds_or_vis_changed = !self.visible || self.last_rect_px != Some(rect_px);
-
-        if self.last_presented_key != Some(present_key) {
-            let raw_outcome = self.upload_and_present(
-                rect_px,
-                frame_seq,
-                frame,
-                uv_subrect,
-                rotation_flags,
-                monitor,
-            );
-            let outcome =
-                escalate_present_result(raw_outcome, &mut self.consecutive_transient_failures);
-            match outcome {
-                PresentResult::Presented => {
-                    self.last_presented_key = Some(present_key);
-                }
-                PresentResult::TransientKeepVisible => {
-                    self.last_presented_key = None;
-                    if should_hide_on_present_result(outcome, self.visible) {
-                        self.hide();
-                    }
-                    return;
-                }
-                PresentResult::FatalHide => {
-                    self.monitor_cooldown
-                        .record_failure(monitor.monitor_key, Instant::now());
-                    self.teardown_surface();
-                    return;
-                }
-            }
+        if !self.present_frame_if_needed(
+            rect_px,
+            uv_subrect,
+            rotation_flags,
+            frame_seq,
+            frame,
+            monitor,
+            mon_bits,
+        ) {
+            return;
         }
 
         if bounds_or_vis_changed {
@@ -419,6 +389,60 @@ impl HdrSurface {
             }
             self.last_rect_px = Some(rect_px);
             self.visible = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_frame_if_needed(
+        &mut self,
+        rect_px: [i32; 4],
+        uv_subrect: [f32; 4],
+        rotation_flags: u8,
+        frame_seq: u64,
+        frame: &ReadyFrame,
+        monitor: MonitorHdrInfo,
+        mon_bits: MonitorBits,
+    ) -> bool {
+        let max_dim = self.render.device.limits().max_texture_dimension_2d;
+        let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
+        let present_key = PresentKey {
+            frame_seq,
+            uv_bits: uv_subrect.map(f32::to_bits),
+            rotation_flags,
+            surface_size: (w, h),
+            mon_bits,
+        };
+        if self.last_presented_key == Some(present_key) {
+            return true;
+        }
+        let raw_outcome = self.upload_and_present(
+            rect_px,
+            frame_seq,
+            frame,
+            uv_subrect,
+            rotation_flags,
+            monitor,
+        );
+        let outcome =
+            escalate_present_result(raw_outcome, &mut self.consecutive_transient_failures);
+        match outcome {
+            PresentResult::Presented => {
+                self.last_presented_key = Some(present_key);
+                true
+            }
+            PresentResult::TransientKeepVisible => {
+                self.last_presented_key = None;
+                if should_hide_on_present_result(outcome, self.visible) {
+                    self.hide();
+                }
+                false
+            }
+            PresentResult::FatalHide => {
+                self.monitor_cooldown
+                    .record_failure(monitor.monitor_key, Instant::now());
+                self.teardown_surface();
+                false
+            }
         }
     }
 

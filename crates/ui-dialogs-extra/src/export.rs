@@ -1291,8 +1291,8 @@ fn apply_microdvd_vfr_timestamps(script: &ScriptFile, tc: &Timecodes, ref_fps: f
     for ev in ev_sec.events_mut() {
         let s_ms = i64::from(ev.start().as_cs()) * 10;
         let e_ms = i64::from(ev.end().as_cs()) * 10;
-        let s_frame = u32::try_from(tc.time_to_frame(s_ms, TimeType::Start).max(0)).unwrap_or(0);
-        let e_frame = u32::try_from(tc.time_to_frame(e_ms, TimeType::End).max(0)).unwrap_or(0);
+        let s_frame = tc.time_ms_to_frame(s_ms, TimeType::Start);
+        let e_frame = tc.time_ms_to_frame(e_ms, TimeType::End);
         ev.set_start(frame_to_ass_cs(s_frame));
         ev.set_end(frame_to_ass_cs(e_frame.max(s_frame)));
     }
@@ -2089,7 +2089,7 @@ fn build_static_export_galleys(
 
 impl ExportUiCache {
     fn sync_auto_filters(&mut self, ui: &Ui, autos: &[ExportAutomationFilterEntry]) {
-        let epoch_gen = self.epoch.value();
+        let epoch_gen = self.epoch.sync(ui.ctx());
         let body_font = TextStyle::Body.resolve(ui.style());
         let body_bits = body_font.size.to_bits();
         let need_rebuild = !matches!(
@@ -2119,7 +2119,7 @@ impl ExportUiCache {
     }
 
     fn sync_auto_desc(&mut self, ui: &Ui, desc: &str, text_color: Color32) -> Option<Arc<Galley>> {
-        let epoch_gen = self.epoch.value();
+        let epoch_gen = self.epoch.sync(ui.ctx());
         if let Some((ep, col, ref cached_desc)) = self.auto_desc_key
             && ep == epoch_gen
             && col == text_color
@@ -2659,12 +2659,16 @@ fn show_export_framerate_panel(
                 }
             });
             let mut in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
-            if timecodes.is_some() && fast_checkbox(ui, &mut in_vfr, &st.input_vfr_chk) {
-                state.options.framerate.mode = if in_vfr {
-                    FramerateTransformMode::VfrToCfr
-                } else {
-                    FramerateTransformMode::CfrToCfr
-                };
+            if timecodes.is_some() {
+                let prev_in_vfr = in_vfr;
+                fast_checkbox(ui, &mut in_vfr, &st.input_vfr_chk);
+                if in_vfr != prev_in_vfr {
+                    state.options.framerate.mode = if in_vfr {
+                        FramerateTransformMode::VfrToCfr
+                    } else {
+                        FramerateTransformMode::CfrToCfr
+                    };
+                }
             }
 
             ui.add_space(4.0);
@@ -2953,7 +2957,7 @@ pub fn show_export_dialog_with_runners(
                     });
 
                     ui.add_space(4.0);
-                    let _ = fast_checkbox(
+                    fast_checkbox(
                         ui,
                         &mut state.options.clean_info.enabled,
                         &st.clean_info_chk,

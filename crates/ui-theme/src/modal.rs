@@ -315,6 +315,28 @@ fn load_modal_pos_state(
     pos_state
 }
 
+fn compute_modal_layout(
+    screen: egui::Rect,
+    has_screen: bool,
+    def_size: Vec2,
+    min_size: Vec2,
+) -> (Vec2, Vec2, Vec2, Pos2) {
+    let max_win = if has_screen {
+        clamped_modal_max_size(screen)
+    } else {
+        Vec2::new(1280.0, 720.0)
+    };
+    let eff_min = min_size.min(max_win);
+    let init_size = def_size.max(eff_min).min(max_win);
+    let default_raw = if has_screen {
+        screen.center() - init_size * 0.5
+    } else {
+        Pos2::new(60.0, 60.0)
+    };
+    let clamped_default = clamp_window_pos(screen, default_raw, init_size);
+    (max_win, eff_min, init_size, clamped_default)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -338,22 +360,10 @@ fn show_modal_with_colors<R>(
         paint_modal_backdrop(ctx, id, screen, is_light);
     }
 
-    let max_win = if has_screen {
-        clamped_modal_max_size(screen)
-    } else {
-        Vec2::new(1280.0, 720.0)
-    };
-    let eff_min = min_size.min(max_win);
-    let init_size = def_size.max(eff_min).min(max_win);
-
+    let (max_win, eff_min, init_size, clamped_default) =
+        compute_modal_layout(screen, has_screen, def_size, min_size);
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
-    let default_raw = if has_screen {
-        screen.center() - init_size * 0.5
-    } else {
-        Pos2::new(60.0, 60.0)
-    };
-    let clamped_default = clamp_window_pos(screen, default_raw, init_size);
     let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
     let clamp_size = pos_state.size.max(eff_min).min(max_win);
     let win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);

@@ -703,10 +703,7 @@ impl HybridVideo {
         bg_cancel: &Arc<AtomicBool>,
         scene_tap: &Arc<SceneTap>,
     ) -> Result<CachedOpen, MediaError> {
-        let Some(store) = &opts.store else {
-            return Ok(CachedOpen::Miss(None));
-        };
-        if existing_entries.is_empty() {
+        if opts.store.is_none() || existing_entries.is_empty() {
             return Ok(CachedOpen::Miss(None));
         }
         // Open only the cached video index on the critical path; audio opens asynchronously

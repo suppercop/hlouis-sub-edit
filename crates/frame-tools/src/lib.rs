@@ -1371,6 +1371,65 @@ struct RecombineWorkItem {
 }
 
 #[inline]
+fn try_split_prefix_or_suffix_overlap(
+    cur: &mut RecombineWorkItem,
+    nxt: &mut RecombineWorkItem,
+    a_prefix: &str,
+    b_prefix: &str,
+    comb_start: AssTime,
+    comb_end: AssTime,
+) -> bool {
+    let (_, a_str) = event_body_parts(cur.ev.text());
+    let (_, b_str) = event_body_parts(nxt.ev.text());
+
+    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+    if let Some(rest) = b_str.strip_prefix(a_str)
+        && let Some(b_only) = rest.strip_prefix(r"\N")
+        && !b_only.is_empty()
+    {
+        let b_owned = b_only.to_owned();
+        cur.ev.set_start(comb_start);
+        cur.ev.set_end(comb_end);
+        set_text_with_prefix(&mut nxt.ev, b_prefix, &b_owned);
+        return true;
+    }
+    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+    if let Some(rest) = b_str.strip_suffix(a_str)
+        && let Some(b_only) = rest.strip_suffix(r"\N")
+        && !b_only.is_empty()
+    {
+        let b_owned = b_only.to_owned();
+        cur.ev.set_start(comb_start);
+        cur.ev.set_end(comb_end);
+        set_text_with_prefix(&mut nxt.ev, b_prefix, &b_owned);
+        return true;
+    }
+    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
+    if let Some(rest) = a_str.strip_suffix(b_str)
+        && let Some(a_only) = rest.strip_suffix(r"\N")
+        && !a_only.is_empty()
+    {
+        let a_owned = a_only.to_owned();
+        set_text_with_prefix(&mut cur.ev, a_prefix, &a_owned);
+        nxt.ev.set_start(comb_start);
+        nxt.ev.set_end(comb_end);
+        return true;
+    }
+    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
+    if let Some(rest) = a_str.strip_prefix(b_str)
+        && let Some(a_only) = rest.strip_prefix(r"\N")
+        && !a_only.is_empty()
+    {
+        let a_owned = a_only.to_owned();
+        set_text_with_prefix(&mut cur.ev, a_prefix, &a_owned);
+        nxt.ev.set_start(comb_start);
+        nxt.ev.set_end(comb_end);
+        return true;
+    }
+    false
+}
+
+#[inline]
 fn try_split_overlap_pair(
     cur: &mut RecombineWorkItem,
     nxt: &mut RecombineWorkItem,
@@ -1383,10 +1442,7 @@ fn try_split_overlap_pair(
         && same_meta(&cur.ev, &nxt.ev)
         && nxt.ev.start() <= cur.ev.end()
         && nxt.ev.end() >= cur.ev.start();
-    if !overlaps {
-        return false;
-    }
-    if !(a_str.contains(r"\N") || b_str.contains(r"\N")) {
+    if !overlaps || !(a_str.contains(r"\N") || b_str.contains(r"\N")) {
         return false;
     }
     let a_prefix_owned = (!a_prefix.is_empty()).then(|| a_prefix.to_owned());
@@ -1394,66 +1450,19 @@ fn try_split_overlap_pair(
     let comb_start = cur.ev.start().min(nxt.ev.start());
     let comb_end = cur.ev.end().max(nxt.ev.end());
 
-    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-    if let Some(rest) = b_str.strip_prefix(a_str)
-        && let Some(b_only) = rest.strip_prefix(r"\N")
-        && !b_only.is_empty()
-    {
-        let b_owned = b_only.to_owned();
-        cur.ev.set_start(comb_start);
-        cur.ev.set_end(comb_end);
-        set_text_with_prefix(
-            &mut nxt.ev,
-            b_prefix_owned.as_deref().unwrap_or(""),
-            &b_owned,
-        );
+    if try_split_prefix_or_suffix_overlap(
+        cur,
+        nxt,
+        a_prefix_owned.as_deref().unwrap_or(""),
+        b_prefix_owned.as_deref().unwrap_or(""),
+        comb_start,
+        comb_end,
+    ) {
         return true;
     }
-    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-    if let Some(rest) = b_str.strip_suffix(a_str)
-        && let Some(b_only) = rest.strip_suffix(r"\N")
-        && !b_only.is_empty()
-    {
-        let b_owned = b_only.to_owned();
-        cur.ev.set_start(comb_start);
-        cur.ev.set_end(comb_end);
-        set_text_with_prefix(
-            &mut nxt.ev,
-            b_prefix_owned.as_deref().unwrap_or(""),
-            &b_owned,
-        );
-        return true;
-    }
-    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
-    if let Some(rest) = a_str.strip_suffix(b_str)
-        && let Some(a_only) = rest.strip_suffix(r"\N")
-        && !a_only.is_empty()
-    {
-        let a_owned = a_only.to_owned();
-        set_text_with_prefix(
-            &mut cur.ev,
-            a_prefix_owned.as_deref().unwrap_or(""),
-            &a_owned,
-        );
-        nxt.ev.set_start(comb_start);
-        nxt.ev.set_end(comb_end);
-        return true;
-    }
-    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
-    if let Some(rest) = a_str.strip_prefix(b_str)
-        && let Some(a_only) = rest.strip_prefix(r"\N")
-        && !a_only.is_empty()
-    {
-        let a_owned = a_only.to_owned();
-        set_text_with_prefix(
-            &mut cur.ev,
-            a_prefix_owned.as_deref().unwrap_or(""),
-            &a_owned,
-        );
-        nxt.ev.set_start(comb_start);
-        nxt.ev.set_end(comb_end);
-        return true;
-    }
+
+    let (_, a_str) = event_body_parts(cur.ev.text());
+    let (_, b_str) = event_body_parts(nxt.ev.text());
     // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
     if let Some((a_first, a_second)) = a_str.split_once(r"\N")
         && let Some((b_first, b_second)) = b_str.split_once(r"\N")
