@@ -141,6 +141,40 @@ pub struct GeneralPrefs {
     pub save_ui_state_in_script: bool,
 }
 
+/// Minimum number of recent files kept across file-menu & media MRU lists.
+pub const MIN_RECENT_FILES: u32 = 1;
+/// Maximum number of recent files kept across file-menu & media MRU lists (`Opus-#10`).
+pub const MAX_RECENT_FILES: u32 = 64;
+/// Minimum autosave interval in seconds (`settings::validate_and_clamp` & `ui-preferences`).
+pub const MIN_AUTOSAVE_INTERVAL_SECS: u32 = 5;
+/// Maximum autosave interval in seconds.
+pub const MAX_AUTOSAVE_INTERVAL_SECS: u32 = 3600;
+/// Minimum retained autosave generations per document.
+pub const MIN_AUTOSAVE_KEEP: u32 = 1;
+/// Maximum retained autosave generations per document.
+pub const MAX_AUTOSAVE_KEEP: u32 = 200;
+/// Maximum autosave retention age in days (`0` disables age-based pruning).
+pub const MAX_AUTOSAVE_AGE_DAYS: u32 = 3650;
+/// Minimum video zoom in tenths of a percent (`25.0%`; `12.5%` / `125` removed in W16).
+pub const MIN_VIDEO_ZOOM_TENTHS: u16 = 250;
+/// Maximum video zoom in tenths of a percent (`100.0%` locked owner ceiling).
+pub const MAX_VIDEO_ZOOM_TENTHS: u16 = 1000;
+
+impl GeneralPrefs {
+    /// Returns [`Self::max_recent_files`] clamped into `[MIN_RECENT_FILES, MAX_RECENT_FILES]` (`1..=64`).
+    #[must_use]
+    pub const fn clamped_max_recent_files(&self) -> usize {
+        let v = if self.max_recent_files < MIN_RECENT_FILES {
+            MIN_RECENT_FILES
+        } else if self.max_recent_files > MAX_RECENT_FILES {
+            MAX_RECENT_FILES
+        } else {
+            self.max_recent_files
+        };
+        v as usize
+    }
+}
+
 impl Default for GeneralPrefs {
     fn default() -> Self {
         Self {
@@ -1668,6 +1702,41 @@ pub struct AegisubImportConflict {
     pub hlouis_value: String,
 }
 
+impl AegisubImportConflict {
+    /// Returns the FTL key for [`Self::category`] when one exists in `i18n-catalog`.
+    #[must_use]
+    pub fn category_ftl_key(&self) -> Option<&'static str> {
+        match self.category.as_str() {
+            "Interface" => Some("prefs-cat-interface"),
+            "Video" => Some("prefs-cat-video"),
+            "Audio" => Some("prefs-cat-audio"),
+            _ => None,
+        }
+    }
+
+    /// Returns the FTL key for [`Self::label`] when one exists in `i18n-catalog`.
+    #[must_use]
+    pub fn label_ftl_key(&self) -> Option<&'static str> {
+        match self.label.as_str() {
+            "Grid Font" => Some("prefs-conflict-grid-font"),
+            "Edit Box Font" => Some("prefs-conflict-edit-box-font"),
+            "Default Video Zoom" => Some("prefs-conflict-default-zoom"),
+            "Video Provider" => Some("prefs-conflict-video-provider"),
+            "Audio Provider" => Some("prefs-conflict-audio-provider"),
+            _ => None,
+        }
+    }
+
+    /// Returns the FTL key for special translatable value labels such as `"Fit to pane"`.
+    #[must_use]
+    pub fn value_ftl_key(value: &str) -> Option<&'static str> {
+        match value {
+            "Fit to pane" => Some("prefs-video-zoom-fit"),
+            _ => None,
+        }
+    }
+}
+
 fn format_zoom_idx_label(idx: u8) -> String {
     match idx {
         0 => "12.5%".to_owned(),
@@ -1773,7 +1842,10 @@ impl AppSettings {
             self.interface.show_col_actor = true;
             self.interface.show_col_effect = true;
             self.interface.show_col_margins = true;
-            self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 1000);
+            self.ui_state.video_zoom_tenths = self
+                .ui_state
+                .video_zoom_tenths
+                .clamp(MIN_VIDEO_ZOOM_TENTHS, MAX_VIDEO_ZOOM_TENTHS);
             if self.video.default_zoom_idx == 0 {
                 self.video.default_zoom_idx = 1;
             }
@@ -1807,7 +1879,10 @@ impl AppSettings {
     }
 
     fn validate_and_clamp_inner(&mut self, cap_recent_maps: bool) {
-        self.general.max_recent_files = self.general.max_recent_files.clamp(1, 64);
+        self.general.max_recent_files = self
+            .general
+            .max_recent_files
+            .clamp(MIN_RECENT_FILES, MAX_RECENT_FILES);
         self.general.undo_levels = self.general.undo_levels.clamp(10, 10_000);
         self.general.undo_memory_mb = self.general.undo_memory_mb.clamp(16, 4096);
         self.appearance.eye_comfort_strength = self.appearance.eye_comfort_strength.min(100);
@@ -1848,9 +1923,15 @@ impl AppSettings {
         } else {
             TimingPrefs::default().adjacent_bias
         };
-        self.autosave.interval_seconds = self.autosave.interval_seconds.clamp(5, 3600);
-        self.autosave.keep_count = self.autosave.keep_count.clamp(1, 200);
-        self.autosave.max_age_days = self.autosave.max_age_days.min(3650);
+        self.autosave.interval_seconds = self
+            .autosave
+            .interval_seconds
+            .clamp(MIN_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_INTERVAL_SECS);
+        self.autosave.keep_count = self
+            .autosave
+            .keep_count
+            .clamp(MIN_AUTOSAVE_KEEP, MAX_AUTOSAVE_KEEP);
+        self.autosave.max_age_days = self.autosave.max_age_days.min(MAX_AUTOSAVE_AGE_DAYS);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
         self.automation.trace_level = self.automation.trace_level.min(5);
         self.clamp_ui_state_and_audio_eq(cap_recent_maps);
@@ -1897,7 +1978,10 @@ impl AppSettings {
                 *opt = None;
             }
         }
-        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 1000);
+        self.ui_state.video_zoom_tenths = self
+            .ui_state
+            .video_zoom_tenths
+            .clamp(MIN_VIDEO_ZOOM_TENTHS, MAX_VIDEO_ZOOM_TENTHS);
         self.ui_state
             .clamp_view_prefs_with_limit(cap_recent_maps, self.general.max_recent_files as usize);
 
@@ -1956,7 +2040,7 @@ impl AppSettings {
                 hlouis_value: self.appearance.edit_box_font_face.clone(),
             });
         }
-        if imported.video.default_zoom <= 0 || imported.video.default_zoom > 8 {
+        if imported.video.default_zoom <= 0 || imported.video.default_zoom >= 8 {
             conflicts.push(AegisubImportConflict {
                 category: "Video".to_owned(),
                 label: "Default Video Zoom".to_owned(),
@@ -2069,9 +2153,10 @@ impl AppSettings {
             .video
             .subtitle_provider
             .clone_into(&mut self.video.subtitle_provider);
-        if !(keep_hlouis && (imported.video.default_zoom <= 0 || imported.video.default_zoom > 8)) {
+        if !(keep_hlouis && (imported.video.default_zoom <= 0 || imported.video.default_zoom >= 8))
+        {
             self.video.default_zoom_idx =
-                u8::try_from(imported.video.default_zoom.clamp(1, 8)).unwrap_or(8);
+                u8::try_from(imported.video.default_zoom.clamp(1, 7)).unwrap_or(7);
         }
         self.video.fast_jump_step = imported.video.fast_jump_step;
         self.video.check_script_res =
@@ -2809,7 +2894,7 @@ mod tests {
         assert_eq!(settings.audio.spectrum_cutoff, -10);
         assert!(settings.audio.medusa_hotkeys);
         assert_eq!(settings.video.provider, "BestSource");
-        assert_eq!(settings.video.default_zoom_idx, 8);
+        assert_eq!(settings.video.default_zoom_idx, 7);
         assert_eq!(settings.video.fast_jump_step, 25);
         assert_eq!(settings.video.check_script_res, 1);
         assert!(!settings.timing.enable_lead_in);
@@ -3381,5 +3466,62 @@ mod tests {
         direct.validate_and_clamp();
         assert_eq!(direct.ui_state.recent_video_for_sub.len(), 64);
         assert!(direct.ui_state.recent_video_for_sub.contains_key(&kept_key));
+    }
+
+    #[test]
+    fn h01_13_opus_10_max_recent_64_and_aegisub_zoom_8_clamps_to_100_not_fit() {
+        let mut s = AppSettings::default();
+        assert!(
+            s.general.save_on_close,
+            "H01-07 locked default must remain true"
+        );
+        s.general.max_recent_files = 64;
+        s.ui_state.video_zoom_tenths = 125;
+        s.validate_and_clamp();
+        assert_eq!(s.general.max_recent_files, 64);
+        assert_eq!(s.general.clamped_max_recent_files(), 64);
+        assert_eq!(s.ui_state.video_zoom_tenths, 250);
+
+        // Aegisub Default Zoom = 8 is 112.5% (exceeds 100% zoom ceiling): must conflict & clamp to 7 (100%).
+        let mut imp8 = ImportedSettings::default();
+        imp8.video.default_zoom = 8;
+        let conflicts = s.scan_aegisub_settings_conflicts(&imp8);
+        let zoom_c = conflicts
+            .iter()
+            .find(|c| c.label == "Default Video Zoom")
+            .expect("zoom=8 must flag conflict");
+        assert_eq!(zoom_c.aegisub_value, "112.5%");
+        assert_eq!(zoom_c.category_ftl_key(), Some("prefs-cat-video"));
+        assert_eq!(zoom_c.label_ftl_key(), Some("prefs-conflict-default-zoom"));
+        assert_eq!(
+            AegisubImportConflict::value_ftl_key(&zoom_c.hlouis_value),
+            Some("prefs-video-zoom-fit")
+        );
+
+        let mut kept = s.clone();
+        kept.import_from_aegisub_keep_hlouis(&imp8);
+        assert_eq!(
+            kept.video.default_zoom_idx, 8,
+            "keep_hlouis keeps Fit to pane"
+        );
+
+        let mut over = s.clone();
+        over.import_from_aegisub(&imp8);
+        assert_eq!(
+            over.video.default_zoom_idx, 7,
+            "112.5% must clamp to 100% (7), not Fit (8)"
+        );
+
+        // Aegisub Default Zoom = 7 is 100%: 0 zoom conflict and imports 7.
+        let mut imp7 = ImportedSettings::default();
+        imp7.video.default_zoom = 7;
+        assert!(
+            !s.scan_aegisub_settings_conflicts(&imp7)
+                .iter()
+                .any(|c| c.label == "Default Video Zoom")
+        );
+        let mut over7 = s;
+        over7.import_from_aegisub(&imp7);
+        assert_eq!(over7.video.default_zoom_idx, 7);
     }
 }

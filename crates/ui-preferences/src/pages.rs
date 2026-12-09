@@ -159,6 +159,50 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
                 .response
                 .labelled_by(lbl.id);
         });
+
+        left.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-audio-quality")
+                    .unwrap_or("Spectrum render quality:"),
+            );
+            let qualities = [
+                (
+                    0u8,
+                    catalog.get("prefs-audio-quality-fast").unwrap_or("Fast"),
+                ),
+                (
+                    1u8,
+                    catalog
+                        .get("prefs-audio-quality-normal")
+                        .unwrap_or("Normal"),
+                ),
+                (
+                    2u8,
+                    catalog.get("prefs-audio-quality-high").unwrap_or("High"),
+                ),
+                (
+                    3u8,
+                    catalog.get("prefs-audio-quality-ultra").unwrap_or("Ultra"),
+                ),
+            ];
+            let cur_q = settings.audio.spectrum_quality.min(3);
+            let sel_lbl = qualities
+                .iter()
+                .find(|(v, _)| *v == cur_q)
+                .map_or(qualities[1].1, |(_, l)| *l);
+            egui::ComboBox::from_id_salt("prefs_audio_spectrum_quality")
+                .selected_text(sel_lbl)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in qualities {
+                        ui.selectable_value(&mut settings.audio.spectrum_quality, val, text);
+                    }
+                })
+                .response
+                .labelled_by(lbl.id);
+        });
+        right.add_space(0.0);
     });
 
     ui.add_space(4.0);
@@ -473,7 +517,15 @@ pub(crate) fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
                             !settings.video.use_first_video_res,
                             f64::from(settings.video.default_res_x),
                         );
-                        info.label = Some("Default script width".to_owned());
+                        info.label = Some(
+                            localized_fallback(
+                                catalog,
+                                "prefs-video-default-res-w",
+                                "Default script width",
+                                "Chiều rộng kịch bản mặc định",
+                            )
+                            .to_owned(),
+                        );
                         info
                     });
                     ui.label("×");
@@ -485,7 +537,15 @@ pub(crate) fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
                             !settings.video.use_first_video_res,
                             f64::from(settings.video.default_res_y),
                         );
-                        info.label = Some("Default script height".to_owned());
+                        info.label = Some(
+                            localized_fallback(
+                                catalog,
+                                "prefs-video-default-res-h",
+                                "Default script height",
+                                "Chiều cao kịch bản mặc định",
+                            )
+                            .to_owned(),
+                        );
                         info
                     });
                 });
@@ -607,30 +667,30 @@ impl InterfaceGalleyCache {
             catalog.get("prefs-iface-marker-none").unwrap_or("None"),
         ];
         ui.ctx().fonts_mut(|f| {
-            let shift_txt = if catalog.locale() == Locale::Vi {
-                catalog
-                    .get("prefs-iface-shift-enter-soft")
-                    .unwrap_or(r"Shift+Enter thêm \n")
-            } else {
-                r"Shift+Enter adds \n"
-            };
-            let skip_ws_txt = if catalog.locale() == Locale::Vi {
-                "Bỏ qua khoảng trắng trong Trợ lý dịch"
-            } else {
-                "Skip whitespace in Translation Assistant"
-            };
-            let hl_vis_txt = if catalog.locale() == Locale::Vi {
-                catalog
-                    .get("prefs-iface-highlight-visible")
-                    .unwrap_or("Làm nổi bật dòng đang hiện")
-            } else {
-                "Highlight visible subtitles"
-            };
-            let hide_kar_txt = if catalog.locale() == Locale::Vi {
-                "Ẩn ký hiệu khối chỉ có karaoke"
-            } else {
-                "Hide markers for karaoke-only blocks"
-            };
+            let shift_txt = localized_fallback(
+                catalog,
+                "prefs-iface-shift-enter-soft",
+                r"Shift+Enter adds \n",
+                r"Shift+Enter thêm \n",
+            );
+            let skip_ws_txt = localized_fallback(
+                catalog,
+                "prefs-iface-skip-ws-trans",
+                "Skip whitespace in Translation Assistant",
+                "Bỏ qua khoảng trắng trong Trợ lý dịch",
+            );
+            let hl_vis_txt = localized_fallback(
+                catalog,
+                "prefs-iface-highlight-visible",
+                "Highlight visible subtitles",
+                "Làm nổi bật dòng đang hiện",
+            );
+            let hide_kar_txt = localized_fallback(
+                catalog,
+                "prefs-iface-hide-karaoke-short",
+                "Hide markers for karaoke-only blocks",
+                "Ẩn ký hiệu khối chỉ có karaoke",
+            );
             let shift_enter_soft = f.layout(
                 shift_txt.to_owned(),
                 body_font.clone(),
@@ -647,13 +707,13 @@ impl InterfaceGalleyCache {
                 hl_vis_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                305.0,
+                245.0,
             );
             let hide_karaoke_markers = f.layout(
                 hide_kar_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                305.0,
+                295.0,
             );
 
             let mut layout = |text: &str, font: &egui::FontId| {
@@ -678,16 +738,18 @@ impl InterfaceGalleyCache {
                 "Character Counter & CPS",
                 "Bộ đếm ký tự & CPS",
             );
-            let ignore_ws_txt = if catalog.locale() == Locale::Vi {
-                "Bỏ qua khoảng trắng"
-            } else {
-                "Ignore whitespace"
-            };
-            let ignore_punct_txt = if catalog.locale() == Locale::Vi {
-                "Bỏ qua dấu câu"
-            } else {
-                "Ignore punctuation"
-            };
+            let ignore_ws_txt = localized_fallback(
+                catalog,
+                "prefs-iface-ignore-ws-short",
+                "Ignore whitespace",
+                "Bỏ qua khoảng trắng",
+            );
+            let ignore_punct_txt = localized_fallback(
+                catalog,
+                "prefs-iface-ignore-punct-short",
+                "Ignore punctuation",
+                "Bỏ qua dấu câu",
+            );
 
             Self {
                 theme_group: layout(
@@ -722,34 +784,31 @@ impl InterfaceGalleyCache {
                     &grp_font,
                 ),
                 call_tips: layout(
-                    if catalog.locale() == Locale::Vi {
-                        catalog
-                            .get("prefs-iface-enable-call-tips")
-                            .unwrap_or("Hiện gợi ý thẻ ASS")
-                    } else {
-                        "Enable call tips"
-                    },
+                    localized_fallback(
+                        catalog,
+                        "prefs-iface-enable-call-tips",
+                        "Show ASS tag call tips while typing",
+                        "Hiện gợi ý cú pháp thẻ ASS khi gõ",
+                    ),
                     &body_font,
                 ),
                 overwrite_time: layout(
-                    if catalog.locale() == Locale::Vi {
-                        catalog
-                            .get("prefs-iface-overwrite-time")
-                            .unwrap_or("Ghi đè trong ô thời gian")
-                    } else {
-                        "Overwrite in time boxes"
-                    },
+                    localized_fallback(
+                        catalog,
+                        "prefs-iface-overwrite-time",
+                        "Overwrite digits in time boxes",
+                        "Ghi đè chữ số trong ô thời gian",
+                    ),
                     &body_font,
                 ),
                 shift_enter_soft,
                 syntax_hl: layout(
-                    if catalog.locale() == Locale::Vi {
-                        catalog
-                            .get("prefs-iface-syntax-hl")
-                            .unwrap_or("Bật tô màu cú pháp")
-                    } else {
-                        "Enable syntax highlighting"
-                    },
+                    localized_fallback(
+                        catalog,
+                        "prefs-iface-syntax-hl",
+                        "Enable ASS override syntax highlighting",
+                        "Bật tô màu cú pháp thẻ ASS",
+                    ),
                     &body_font,
                 ),
                 editbox_font_lbl: layout(
@@ -763,13 +822,12 @@ impl InterfaceGalleyCache {
 
                 cps_group: layout(cps_group_txt, &grp_font),
                 max_chars_lbl: layout(
-                    if catalog.locale() == Locale::Vi {
-                        catalog
-                            .get("prefs-iface-max-chars")
-                            .unwrap_or("Số ký tự tối đa mỗi dòng:")
-                    } else {
-                        "Max characters per line:"
-                    },
+                    localized_fallback(
+                        catalog,
+                        "prefs-iface-max-chars",
+                        "Target max characters per line:",
+                        "Số ký tự tối đa mỗi dòng:",
+                    ),
                     &body_font,
                 ),
                 cps_pair_lbl: layout(cps_pair_txt, &body_font),
@@ -859,7 +917,6 @@ fn show_cached_closed_combo(
     popup_content: impl FnOnce(&mut Ui),
 ) {
     let popup_id = ui.make_persistent_id(("pref_cached_combo_popup", id_salt));
-    let is_open = Popup::is_id_open(ui.ctx(), popup_id);
     let pad = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
     let arrow_w = 14.0_f32;
@@ -901,9 +958,6 @@ fn show_cached_closed_combo(
             )
         });
     }
-    if resp.clicked() {
-        Popup::toggle_id(ui.ctx(), popup_id);
-    }
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
         painter.galley(lbl_pos, Arc::clone(label), ui.visuals().text_color());
@@ -941,12 +995,10 @@ fn show_cached_closed_combo(
             st,
         );
     }
-    if is_open {
-        Popup::menu(&resp)
-            .id(popup_id)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(popup_content);
-    }
+    Popup::menu(&resp)
+        .id(popup_id)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(popup_content);
 }
 
 enum IfaceCell<'a> {
@@ -1531,7 +1583,7 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         hovered_part = Some((r, c, 0));
                     }
                     if clicked && act_pos.is_some_and(|p| box_rect.contains(p)) {
-                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        Popup::open_id(ui.ctx(), *popup_id);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -1572,7 +1624,7 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         *active_drag_slot = Some(*slot);
                     }
                     if clicked && act_pos.is_some_and(|p| c_box.contains(p)) {
-                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        Popup::open_id(ui.ctx(), *popup_id);
                         ui.ctx().request_repaint();
                     } else if (clicked || dragging) && act_pos.is_some_and(|p| d_box.contains(p)) {
                         *active_drag_slot = Some(*slot);
@@ -1657,7 +1709,7 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                     if clicked && act_pos.is_some_and(|p| chk_rect.contains(p)) {
                         **color_opt = if active { None } else { Some(*default_rgba) };
                     } else if clicked && act_pos.is_some_and(|p| sw_rect.contains(p)) {
-                        Popup::toggle_id(ui.ctx(), *popup_id);
+                        Popup::open_id(ui.ctx(), *popup_id);
                         ui.ctx().request_repaint();
                     } else if active && clicked && act_pos.is_some_and(|p| rs_rect.contains(p)) {
                         **color_opt = None;
@@ -1970,15 +2022,22 @@ fn grid_font_col_split(
         + 28.0
         + gap_x
         + (cache.reset_btn.size().x + pad_x * 2.0);
-    let col0_req = chk_w.max(marker_row_w).max(tint_w);
+    let single_line_c0 = marker_row_w.max(tint_w);
+    let col0_req = chk_w.max(single_line_c0);
+    // W17-02: ~42/58 split shifts +28+ dp to c1 so "HLouis Sans (Tích hợp)" fits cleanly before the
+    // chevron in vi_VN and en_US without overflowing the left column.
+    let target_col0 = (inner_w - col_gap) * 0.42;
 
     let drag_w = spacing.interact_size.x.max(24.0);
     let overhead = gap_x * 3.0 + drag_w;
-    let needed_combo = (sel_galley.size().x + pad_x * 2.0 + arrow_w).max(115.0);
+    let needed_combo = (sel_galley.size().x + pad_x * 2.0 + arrow_w + 6.0).max(148.0);
     let needed_col1 =
         cache.grid_font_lbl.size().x + cache.grid_size_lbl.size().x + needed_combo + overhead;
-    let min_col0 = col0_req.min(half_w);
-    let col0_w = half_w.min((inner_w - col_gap - needed_col1).max(min_col0));
+    let min_col0 = col0_req.min(target_col0.max(single_line_c0));
+    let col0_w = target_col0
+        .min((inner_w - col_gap - needed_col1).max(min_col0))
+        .max(min_col0)
+        .min(half_w);
     let col1_w = (inner_w - col_gap - col0_w).max(half_w);
     let gr_max_w =
         (col1_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - overhead).max(85.0);
@@ -2803,8 +2862,14 @@ pub(crate) fn show_spelling_page(
                 settings.spellcheck.dict_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
             let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+            let picker_title = localized_fallback(
+                catalog,
+                "prefs-spell-dict-dir-title",
+                "Select Custom Hunspell Dictionary Folder",
+                "Chọn thư mục từ điển Hunspell tùy chỉnh",
+            );
             if ui.button(browse_lbl).clicked()
-                && let Some(folder) = pick_folder(state, lbl.id.value().to_string().as_str())
+                && let Some(folder) = pick_folder(state, picker_title)
             {
                 settings.spellcheck.dict_dir = Some(folder.display().to_string());
             }
@@ -2883,20 +2948,22 @@ pub(crate) fn show_spelling_page(
 
         if commit_word {
             let trimmed = state.dict_word_input.trim();
-            if !trimmed.is_empty()
-                && !settings
+            if !trimmed.is_empty() {
+                let trimmed_lower = trimmed.to_lowercase();
+                if !settings
                     .spellcheck
                     .user_dictionary
                     .iter()
-                    .any(|w| w.eq_ignore_ascii_case(trimmed))
-            {
-                settings.spellcheck.user_dictionary.push(trimmed.to_owned());
+                    .any(|w| w.to_lowercase() == trimmed_lower)
+                {
+                    settings.spellcheck.user_dictionary.push(trimmed.to_owned());
+                }
             }
             state.dict_word_input.clear();
         }
 
         ui.add_space(4.0);
-        let filter_q = state.dict_word_input.trim().to_ascii_lowercase();
+        let filter_q = state.dict_word_input.trim().to_lowercase();
         let mut remove_idx: Option<usize> = None;
 
         ui_theme::sunken_list_frame(ui).show(ui, |ui| {
@@ -2919,7 +2986,7 @@ pub(crate) fn show_spelling_page(
                     ui.horizontal_wrapped(|ui| {
                         for (idx, word) in settings.spellcheck.user_dictionary.iter().enumerate() {
                             if !filter_q.is_empty()
-                                && !word.to_ascii_lowercase().contains(&filter_q)
+                                && !word.to_lowercase().contains(&filter_q)
                             {
                                 continue;
                             }
@@ -2933,11 +3000,23 @@ pub(crate) fn show_spelling_page(
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(word);
                                         let rm = ui.small_button("×");
+                                        let mut rm_lbl = String::new();
+                                        if !catalog.format_into(
+                                            "prefs-spell-remove-word",
+                                            &[("word", word)],
+                                            &mut rm_lbl,
+                                        ) {
+                                            rm_lbl = if catalog.locale() == Locale::Vi {
+                                                format!("Xóa {word}")
+                                            } else {
+                                                format!("Remove {word}")
+                                            };
+                                        }
                                         rm.widget_info(|| {
                                             egui::WidgetInfo::labeled(
                                                 egui::Role::Button,
                                                 true,
-                                                format!("Remove {word}"),
+                                                rm_lbl.clone(),
                                             )
                                         });
                                         if rm.clicked() {
@@ -3110,8 +3189,14 @@ pub(crate) fn show_advanced_page(
                     .desired_width(170.0),
             );
             let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+            let adv_picker_title = localized_fallback(
+                catalog,
+                "prefs-adv-autoload-picker-title",
+                "Select Automation 4 Autoload Folder",
+                "Chọn thư mục tự động nạp Automation 4",
+            );
             if ui.button(browse_lbl).clicked()
-                && let Some(folder) = pick_folder(state, "Extra .lua autoload folder")
+                && let Some(folder) = pick_folder(state, adv_picker_title)
             {
                 let dir_str = folder.display().to_string();
                 if !settings.automation.autoload_dirs.contains(&dir_str) {

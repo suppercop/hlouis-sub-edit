@@ -549,6 +549,7 @@ impl PlainSegments {
 
 #[derive(Debug, Clone, Default)]
 pub struct SpellChecker {
+    base_dicts: HashMap<String, Arc<HunspellDict>>,
     dicts: HashMap<String, Arc<HunspellDict>>,
     user_dict: HashSet<String>,
     script_ignored: HashSet<String>,
@@ -588,6 +589,12 @@ impl SpellChecker {
     /// overwriting any user-supplied dictionaries already registered for those codes.
     pub fn insert_bundled_dicts(&mut self) {
         let (vi, en) = bundled_dicts();
+        self.base_dicts
+            .entry("vi".to_owned())
+            .or_insert_with(|| Arc::clone(vi));
+        self.base_dicts
+            .entry("en".to_owned())
+            .or_insert_with(|| Arc::clone(en));
         self.dicts
             .entry("vi".to_owned())
             .or_insert_with(|| Arc::clone(vi));
@@ -598,8 +605,10 @@ impl SpellChecker {
 
     /// Inserts or replaces a dictionary for canonical language code `lang`.
     pub fn insert_dict(&mut self, lang: impl Into<String>, dict: HunspellDict) {
-        self.dicts
-            .insert(lang.into().to_ascii_lowercase(), Arc::new(dict));
+        let code = lang.into().to_ascii_lowercase();
+        let arc = Arc::new(dict);
+        self.base_dicts.insert(code.clone(), Arc::clone(&arc));
+        self.dicts.insert(code, arc);
     }
 
     /// Directory path most recently loaded via [`Self::load_user_dir`], if any.
@@ -612,10 +621,26 @@ impl SpellChecker {
     pub fn invalidate_user_dir_cache(&mut self) {
         self.loaded_user_dir = None;
     }
-    /// Loads any `<name>.aff` + `<name>.dic` pairs found in `dir`, overriding or adding languages.
+
+    /// Unloads any dictionaries previously loaded from a user directory and restores the bundled
+    /// / explicitly registered base dictionaries cleanly.
+    pub fn clear_user_dir(&mut self) {
+        if self.loaded_user_dir.is_some() || self.dicts.len() != self.base_dicts.len() {
+            self.dicts = self.base_dicts.clone();
+            self.loaded_user_dir = None;
+        }
+    }
+
+    /// Loads any `<name>.aff` + `<name>.dic` pairs found in `dir`, replacing any prior user
+    /// directory overrides while keeping bundled base dictionaries not overridden by `dir`.
     ///
+    /// An empty path unloads custom user-directory dictionaries cleanly.
     /// Returns without re-reading disk when `dir` matches the already-loaded directory.
     pub fn load_user_dir(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            self.clear_user_dir();
+            return;
+        }
         if self.loaded_user_dir.as_deref() == Some(dir) {
             return;
         }
@@ -623,13 +648,28 @@ impl SpellChecker {
     }
 
     /// Forces loading any `<name>.aff` + `<name>.dic` pairs found in `dir`, bypassing the cache.
+    ///
+    /// Replaces any prior user-directory overrides cleanly; if `dir` cannot be read, restores
+    /// base dictionaries and leaves `loaded_user_dir` as `None` so subsequent retries work.
     pub fn force_reload_user_dir(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            self.clear_user_dir();
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
+            self.clear_user_dir();
             return;
         };
+        // Restore base (bundled + programmatic) dicts before applying the new directory so
+        // removing or switching a custom directory never leaves stale overrides behind (`Opus-#11`).
+        self.dicts = self.base_dicts.clone();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("dic") {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("dic"))
+            {
                 continue;
             }
             let aff_path = path.with_extension("aff");
@@ -643,7 +683,7 @@ impl SpellChecker {
                 let code = match stem.to_ascii_lowercase().as_str() {
                     "vi" | "vi_vn" | "vi-vn" => "vi".to_owned(),
                     "en" | "en_us" | "en-us" | "en_gb" | "en-gb" => "en".to_owned(),
-                    other => other.to_owned(),
+                    _ => stem.to_ascii_lowercase(),
                 };
                 self.dicts.insert(code, Arc::new(dict));
             }
@@ -1146,7 +1186,7 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 
 enum WorkerCmd {
     Check(CheckRequest),
-    LoadUserDir(PathBuf),
+    SetUserDir(Option<PathBuf>),
 }
 
 struct CheckRequest {
@@ -1246,10 +1286,10 @@ impl AsyncSpellChecker {
                 let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
                 while let Ok(first) = req_rx.recv() {
                     pending.clear();
-                    let mut load_dir: Option<PathBuf> = None;
+                    let mut user_dir_update: Option<Option<PathBuf>> = None;
                     match first {
                         WorkerCmd::Check(req) => Self::push_or_coalesce_check(&mut pending, req),
-                        WorkerCmd::LoadUserDir(dir) => load_dir = Some(dir),
+                        WorkerCmd::SetUserDir(opt_dir) => user_dir_update = Some(opt_dir),
                     }
                     // Drain queued commands: coalesce Check duplicates per line_idx; if a new
                     // dictionary directory arrives, older checks belong to a stale `dict_rev`.
@@ -1258,15 +1298,20 @@ impl AsyncSpellChecker {
                             WorkerCmd::Check(req) => {
                                 Self::push_or_coalesce_check(&mut pending, req);
                             }
-                            WorkerCmd::LoadUserDir(dir) => {
+                            WorkerCmd::SetUserDir(opt_dir) => {
                                 pending.clear();
-                                load_dir = Some(dir);
+                                user_dir_update = Some(opt_dir);
                             }
                         }
                     }
-                    if let Some(dir) = load_dir {
+                    if let Some(opt_dir) = user_dir_update {
                         if let Ok(mut c) = worker_checker.write() {
-                            c.load_user_dir(&dir);
+                            match opt_dir {
+                                Some(ref dir) if !dir.as_os_str().is_empty() => {
+                                    c.load_user_dir(dir);
+                                }
+                                _ => c.clear_user_dir(),
+                            }
                         }
                         worker_findings.store(true, Ordering::Release);
                         Self::invoke_wakeup(&worker_wakeup);
@@ -1573,37 +1618,77 @@ impl AsyncSpellChecker {
         }
     }
 
-    /// Loads external Hunspell dictionaries from `dir` and invalidates the cache.
-    ///
-    /// Skips disk I/O and cache invalidation when `dir` is already loaded.
-    pub fn load_user_dir(&mut self, dir: &Path) {
-        if self.loaded_user_dir.as_deref() == Some(dir) {
+    /// Unloads custom user-directory dictionaries and restores base/bundled dictionaries,
+    /// invalidating the line cache.
+    pub fn clear_user_dir(&mut self) {
+        if self.loaded_user_dir.is_none() {
             return;
         }
+        self.loaded_user_dir = None;
         if let Ok(mut c) = self.checker.write() {
-            c.load_user_dir(dir);
+            c.clear_user_dir();
         }
-        self.loaded_user_dir = Some(dir.to_path_buf());
         self.invalidate_all();
     }
 
-    /// Queues external dictionary loading onto the background worker thread when `enabled` is `true`
-    /// and `dir` differs from the already-loaded directory.
+    /// Loads external Hunspell dictionaries from `dir` and invalidates the cache.
     ///
-    /// Returns `true` if a background load was dispatched, or `false` if skipped.
+    /// Skips disk I/O and cache invalidation when `dir` is already loaded. Never caches a
+    /// directory that could not be read, and unloads custom dictionaries when `dir` is empty.
+    pub fn load_user_dir(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            self.clear_user_dir();
+            return;
+        }
+        if self.loaded_user_dir.as_deref() == Some(dir) {
+            return;
+        }
+        let next_loaded = if let Ok(mut c) = self.checker.write() {
+            c.load_user_dir(dir);
+            c.loaded_user_dir().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        self.loaded_user_dir = next_loaded;
+        self.invalidate_all();
+    }
+
+    /// Synchronizes external dictionary directory onto the background worker thread when `enabled`
+    /// changes or `dir` is added, switched, cleared (`None` / `""`), or disabled (`enabled=false`).
+    ///
+    /// Returns `true` if a background dictionary load/unload was dispatched, or `false` if skipped.
     pub fn sync_user_dir_if_needed(&mut self, dir: Option<&Path>, enabled: bool) -> bool {
-        if !enabled {
+        let target_dir = if enabled {
+            dir.filter(|p| !p.as_os_str().is_empty())
+        } else {
+            None
+        };
+        if self.loaded_user_dir.as_deref() == target_dir {
             return false;
         }
-        let Some(dir) = dir else {
-            return false;
+        let Some(dir) = target_dir else {
+            // Directory was cleared or disabled while an older user dir was active: unload it!
+            self.loaded_user_dir = None;
+            self.invalidate_all();
+            let _ = self.req_tx.send(WorkerCmd::SetUserDir(None));
+            return true;
         };
-        if self.loaded_user_dir.as_deref() == Some(dir) {
+        if !dir.is_dir() {
+            // Do NOT cache an unreadable/missing path; clear previously loaded user dicts if any
+            // so retries succeed once the path becomes valid.
+            if self.loaded_user_dir.is_some() {
+                self.loaded_user_dir = None;
+                self.invalidate_all();
+                let _ = self.req_tx.send(WorkerCmd::SetUserDir(None));
+                return true;
+            }
             return false;
         }
         self.loaded_user_dir = Some(dir.to_path_buf());
         self.invalidate_all();
-        let _ = self.req_tx.send(WorkerCmd::LoadUserDir(dir.to_path_buf()));
+        let _ = self
+            .req_tx
+            .send(WorkerCmd::SetUserDir(Some(dir.to_path_buf())));
         true
     }
 
@@ -2149,5 +2234,134 @@ mod tests {
                 "line {i} must have cached spellcheck spans"
             );
         }
+    }
+
+    #[test]
+    fn opus_11_clearing_or_switching_user_dict_dir_unloads_prior_overrides_and_allows_retry() {
+        let base = std::env::temp_dir().join(format!(
+            "hlouis-spell-unload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let missing_dir = base.join("missing_dir");
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+        // Dir A overrides English with only `customalpha` and adds custom `zzalpha`.
+        std::fs::write(dir_a.join("en_US.aff"), "").expect("aff a en");
+        std::fs::write(dir_a.join("en_US.dic"), "1\ncustomalpha\n").expect("dic a en");
+        std::fs::write(dir_a.join("zzalpha.aff"), "").expect("aff a zz");
+        std::fs::write(dir_a.join("zzalpha.dic"), "1\nzzwordonly\n").expect("dic a zz");
+        // Dir B has NO English override (must restore bundled English!) and only `zzbeta`.
+        std::fs::write(dir_b.join("zzbeta.aff"), "").expect("aff b zz");
+        std::fs::write(dir_b.join("zzbeta.dic"), "1\nzzbetaword\n").expect("dic b zz");
+
+        // 1. Synchronous SpellChecker checks: switch Dir A -> Dir B -> empty -> missing -> retry.
+        let mut sync_chk = SpellChecker::with_bundled();
+        sync_chk.load_user_dir(&dir_a);
+        assert_eq!(sync_chk.loaded_user_dir(), Some(dir_a.as_path()));
+        // Dir A overrides bundled EN: "hello" is not in customalpha, "customalpha" is valid.
+        assert!(
+            !sync_chk
+                .check_line("hello", &SpellLanguage::En, 0)
+                .is_empty()
+        );
+        assert!(
+            sync_chk
+                .check_line("customalpha", &SpellLanguage::En, 0)
+                .is_empty()
+        );
+        assert!(
+            sync_chk
+                .check_line(
+                    "zzwordonly",
+                    &SpellLanguage::Custom("zzalpha".to_owned()),
+                    0
+                )
+                .is_empty()
+        );
+
+        // Failed missing_dir MUST NOT cache `loaded_user_dir` and allows later retry when created.
+        sync_chk.load_user_dir(&missing_dir);
+        assert_eq!(sync_chk.loaded_user_dir(), None);
+        // After unload/failure, bundled EN is back ("hello" valid again, "customalpha" flagged).
+        assert!(
+            sync_chk
+                .check_line("hello", &SpellLanguage::En, 0)
+                .is_empty()
+        );
+        assert!(
+            !sync_chk
+                .check_line("customalpha", &SpellLanguage::En, 0)
+                .is_empty()
+        );
+
+        std::fs::create_dir_all(&missing_dir).expect("mkdir missing now exists");
+        std::fs::write(missing_dir.join("zzretry.aff"), "").expect("aff retry");
+        std::fs::write(missing_dir.join("zzretry.dic"), "1\nretriedword\n").expect("dic retry");
+        sync_chk.load_user_dir(&missing_dir);
+        assert_eq!(sync_chk.loaded_user_dir(), Some(missing_dir.as_path()));
+        assert!(
+            sync_chk
+                .check_line(
+                    "retriedword",
+                    &SpellLanguage::Custom("zzretry".to_owned()),
+                    0
+                )
+                .is_empty()
+        );
+
+        // Switch to Dir B: bundled EN is restored AND Dir A/retry custom dicts are gone.
+        sync_chk.load_user_dir(&dir_b);
+        assert!(
+            sync_chk
+                .check_line("hello", &SpellLanguage::En, 0)
+                .is_empty()
+        );
+        assert!(
+            sync_chk
+                .check_line("zzbetaword", &SpellLanguage::Custom("zzbeta".to_owned()), 0)
+                .is_empty()
+        );
+
+        // Vietnamese personal dictionary Unicode case folding (Hòa == hòa == HÒA).
+        sync_chk.add_user_word("Hòa");
+        assert!(
+            sync_chk
+                .check_line("hòa HÒA Hòa", &SpellLanguage::Vi, 0)
+                .is_empty()
+        );
+
+        // 2. AsyncSpellChecker: clearing dict_dir (`None`) dispatches unload & restores bundled EN.
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut async_chk = AsyncSpellChecker::with_bundled_wakeup(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        assert!(async_chk.sync_user_dir_if_needed(Some(&dir_a), true));
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("load dir_a");
+        assert!(
+            async_chk.sync_user_dir_if_needed(None, true),
+            "clearing dict_dir (`None`) must dispatch worker unload"
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unload dir_a");
+        assert_eq!(async_chk.loaded_user_dir(), None);
+
+        let _ = async_chk.get_or_queue_ready(0, "hello", &SpellLanguage::En, 0);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("check after unload");
+        let _ = async_chk.poll_results();
+        assert!(
+            async_chk
+                .get_or_queue(0, "hello", &SpellLanguage::En, 0)
+                .is_empty(),
+            "bundled English must work cleanly after clearing custom dict_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

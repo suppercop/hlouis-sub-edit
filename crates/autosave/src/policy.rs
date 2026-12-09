@@ -15,8 +15,9 @@ use crate::{
 const SECS_PER_DAY: u64 = 86_400;
 
 /// Returns `true` if `file_name` is an autosave `.ass` file (never a dotfile, session lock,
-/// guard file, autobackup `.ORIGINAL.`, or unrelated file).
-fn is_autosave_filename(file_name: &str) -> bool {
+/// guard file, autobackup `.ORIGINAL.`, crash-recovery dump, or unrelated file).
+#[must_use]
+pub fn is_autosave_filename(file_name: &str) -> bool {
     if file_name.starts_with('.') || !has_ass_extension(file_name) {
         return false;
     }
@@ -24,6 +25,28 @@ fn is_autosave_filename(file_name: &str) -> bool {
         || file_name
             .get(file_name.len().saturating_sub(13)..)
             .is_some_and(|tail| tail.eq_ignore_ascii_case(".AUTOSAVE.ass"))
+}
+
+/// Returns `true` if `file_name` is an emergency panic dump matching `*-CRASH-RECOVERY.ass`.
+#[must_use]
+pub fn is_crash_recovery_filename(file_name: &str) -> bool {
+    if file_name.starts_with('.') || !has_ass_extension(file_name) {
+        return false;
+    }
+    let Some(before_ext) = file_name.get(..file_name.len().saturating_sub(4)) else {
+        return false;
+    };
+    before_ext
+        .get(before_ext.len().saturating_sub(15)..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case("-CRASH-RECOVERY"))
+        && before_ext.len() > 15
+}
+
+/// Returns `true` if `file_name` is either a regular `.AUTOSAVE.` file or a panic
+/// `*-CRASH-RECOVERY.ass` emergency dump.
+#[must_use]
+pub fn is_autosave_or_crash_recovery_filename(file_name: &str) -> bool {
+    is_autosave_filename(file_name) || is_crash_recovery_filename(file_name)
 }
 
 /// Deletes `.AUTOSAVE.*.ass` (and Aegisub `.<ts>.AUTOSAVE.ass`) files in `autosave_dir` whose
@@ -61,7 +84,7 @@ pub fn prune_expired_autosaves(
         let Some(name) = fname.to_str() else {
             continue;
         };
-        if !is_autosave_filename(name) {
+        if !is_autosave_or_crash_recovery_filename(name) {
             continue;
         }
         let path = entry.path();
@@ -305,6 +328,20 @@ fn parse_aegisub_timestamp_secs(tag: &str) -> Option<u64> {
     Some(secs)
 }
 
+fn split_instance_tag(raw_stem: &str) -> (&str, Option<u32>) {
+    if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
+        && let Some(tag) = suffix.strip_prefix('p')
+        && is_instance_tag(tag)
+    {
+        let pid = tag
+            .split_once('-')
+            .and_then(|(pid_s, _)| pid_s.parse::<u32>().ok());
+        (prefix, pid)
+    } else {
+        (raw_stem, None)
+    }
+}
+
 /// Splits `<stem_with_instance>` into `(raw_stem, stem_key, optional_instance_pid)` and optional
 /// Aegisub/hlouis timestamp seconds from `file_name`.
 fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
@@ -337,18 +374,51 @@ fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Opt
         return None;
     };
 
-    let (stem_key, instance_pid) = if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
-        && let Some(tag) = suffix.strip_prefix('p')
-        && is_instance_tag(tag)
-    {
-        let pid = tag
-            .split_once('-')
-            .and_then(|(pid_s, _)| pid_s.parse::<u32>().ok());
-        (prefix, pid)
-    } else {
-        (raw_stem, None)
-    };
+    let (stem_key, instance_pid) = split_instance_tag(raw_stem);
     Some((raw_stem, stem_key, instance_pid, ts_secs))
+}
+
+fn parse_crash_recovery_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
+    if !is_crash_recovery_filename(file_name) {
+        return None;
+    }
+    let before_ext = file_name.get(..file_name.len() - 4)?;
+    let before_crash = before_ext.get(..before_ext.len() - 15)?;
+    let (raw_stem, ts_secs) = if let Some((stem_part, digits)) = before_crash.rsplit_once('-')
+        && !stem_part.is_empty()
+        && digits.len() >= 10
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        let ts = digits.parse::<u64>().ok().map(|ms| ms / 1_000);
+        (stem_part, ts)
+    } else {
+        (before_crash, None)
+    };
+    let (stem_key, instance_pid) = split_instance_tag(raw_stem);
+    Some((raw_stem, stem_key, instance_pid, ts_secs))
+}
+
+fn parse_autosave_or_recovery_parts(
+    file_name: &str,
+) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
+    parse_autosave_parts(file_name).or_else(|| parse_crash_recovery_parts(file_name))
+}
+
+#[inline]
+fn is_second_sub_stem_key(stem_key: &str) -> bool {
+    stem_key
+        .rsplit_once('.')
+        .is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("second"))
+}
+
+/// Returns `true` when `file_name` identifies a second-subtitle autosave or crash recovery file via
+/// its structured trailing `.second` role segment (prior to optional `.p<pid>-<seq>` and
+/// `.AUTOSAVE.`/`-CRASH-RECOVERY.ass`), never falsely matching primary scripts whose filename
+/// merely contains `.second.` (such as `demo.second.cut.<hash>.AUTOSAVE...ass`).
+#[must_use]
+pub fn is_second_sub_autosave_filename(file_name: &str) -> bool {
+    parse_autosave_or_recovery_parts(file_name)
+        .is_some_and(|(_, stem_key, _, _)| is_second_sub_stem_key(stem_key))
 }
 
 #[inline]
@@ -358,18 +428,37 @@ fn is_untitled_stem_key(stem_key: &str) -> bool {
         || stem_key.eq_ignore_ascii_case("second_sub.second")
 }
 
-/// Removes transient unsaved `Untitled` autosave files (`untitled.AUTOSAVE.*.ass`,
-/// `untitled.p<pid>-<seq>.AUTOSAVE.*.ass`, `untitled.second*.AUTOSAVE.*.ass`, and legacy
-/// `untitled.<ts>.AUTOSAVE.ass`) in `autosave_dir` on clean shutdown.
+fn lock_belongs_to_other_live_or_crashed_session(
+    autosave_dir: &Path,
+    stem: &str,
+    my_pid: u32,
+) -> bool {
+    match crate::inspect_lock_file(&autosave_dir.join(format!("{stem}.session.lock"))) {
+        crate::LockStatus::Live { pid, .. } => pid != my_pid,
+        // Stale lock means another session crashed while owning this stem: never purge it on our
+        // clean exit!
+        crate::LockStatus::Stale => true,
+        crate::LockStatus::Absent => false,
+    }
+}
+
+/// Removes transient unsaved `Untitled` autosave files belonging to `my_pid` (or unowned
+/// `Absent`-lock legacy untitled files when no other live or crashed session lock protects them).
 ///
-/// Never deletes named or path-namespaced subtitle autosaves (including a saved disk file literally
-/// named `untitled.ass`, whose stem has a `.<hash16>` namespace suffix), `.ORIGINAL.` backups,
-/// session locks owned by another live process, or temporary crash remnants.
+/// Never deletes:
+/// - Another live or crashed process's `.p<pid>-<seq>` untitled autosaves
+/// - Primary/second-sub untitled autosaves whose `.session.lock` belongs to another live or stale
+///   session
+/// - `*-CRASH-RECOVERY.ass` panic dumps
+/// - Named/path-namespaced autosaves (including a saved disk file literally named `untitled.ass`)
 ///
 /// # Errors
 /// Returns [`AutosaveError`] if `autosave_dir` cannot be read or an untitled autosave file cannot
 /// be removed.
-pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, AutosaveError> {
+pub fn cleanup_untitled_autosaves_for_pid(
+    autosave_dir: &Path,
+    my_pid: u32,
+) -> Result<usize, AutosaveError> {
     if !autosave_dir.exists() {
         return Ok(0);
     }
@@ -378,7 +467,6 @@ pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, Autosave
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
     let mut removed = 0usize;
     let mut first_failure: Option<AutosaveError> = None;
-    let my_pid = std::process::id();
 
     for entry in entries {
         let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
@@ -392,13 +480,19 @@ pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, Autosave
         if !is_untitled_stem_key(stem_key) {
             continue;
         }
-        // Preserve autosaves belonging to another currently live secondary window.
-        if let Some(pid) = instance_pid
-            && pid != my_pid
-            && matches!(
-                crate::inspect_lock_file(&autosave_dir.join(format!("{raw_stem}.session.lock"))),
-                crate::LockStatus::Live { .. }
-            )
+        if let Some(pid) = instance_pid {
+            // Per-PID `.p<pid>-<seq>` untitled snapshots belong strictly to `pid`. Never delete
+            // another window's snapshots on clean exit — even if its lock is stale (crashed) or
+            // absent!
+            if pid != my_pid {
+                continue;
+            }
+        } else if lock_belongs_to_other_live_or_crashed_session(autosave_dir, raw_stem, my_pid)
+            || (stem_key != raw_stem
+                && lock_belongs_to_other_live_or_crashed_session(autosave_dir, stem_key, my_pid))
+            || ((stem_key.eq_ignore_ascii_case("second_sub.second")
+                || stem_key.eq_ignore_ascii_case("untitled.second"))
+                && lock_belongs_to_other_live_or_crashed_session(autosave_dir, "untitled", my_pid))
         {
             continue;
         }
@@ -424,6 +518,15 @@ pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, Autosave
     Ok(removed)
 }
 
+/// Removes transient unsaved `Untitled` autosave files for the current process on clean shutdown.
+///
+/// # Errors
+/// Returns [`AutosaveError`] if `autosave_dir` cannot be read or an untitled autosave file cannot
+/// be removed.
+pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, AutosaveError> {
+    cleanup_untitled_autosaves_for_pid(autosave_dir, std::process::id())
+}
+
 /// Strips a trailing `.<16 hex chars>` path-namespace hash suffix to produce a readable name.
 fn display_name_from_stem_key(stem_key: &str) -> String {
     let base = if let Some((prefix, suffix)) = stem_key.rsplit_once('.')
@@ -441,9 +544,10 @@ fn display_name_from_stem_key(stem_key: &str) -> String {
     }
 }
 
-/// Extracts `(stem_key, display_name, optional_filename_unix_secs)` from an autosave filename.
+/// Extracts `(stem_key, display_name, optional_filename_unix_secs)` from an autosave or crash
+/// recovery filename.
 fn parse_autosave_identity(file_name: &str) -> Option<(String, String, Option<u64>)> {
-    let (_, stem_key, _, ts_secs) = parse_autosave_parts(file_name)?;
+    let (_, stem_key, _, ts_secs) = parse_autosave_or_recovery_parts(file_name)?;
     let display_name = display_name_from_stem_key(stem_key);
     Some((stem_key.to_owned(), display_name, ts_secs))
 }
@@ -750,6 +854,117 @@ mod tests {
             saved_untitled.exists(),
             "saved file named untitled.ass (namespaced hash) must be preserved"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_06_second_sub_suffix_never_misclassifies_dot_second_primary_files() {
+        let pri_stem = crate::namespaced_doc_stem(Some(Path::new("demo.second.cut.ass")), "u");
+        let sec_stem =
+            crate::namespaced_second_sub_stem(Some(Path::new("demo.second.cut.ass")), "u");
+        assert!(!is_second_sub_autosave_filename(&format!(
+            "{pri_stem}.AUTOSAVE.1700000001000-1.ass"
+        )));
+        assert!(!is_second_sub_autosave_filename(&format!(
+            "{pri_stem}.p4321-0.AUTOSAVE.1700000001000-1.ass"
+        )));
+        assert!(!is_second_sub_autosave_filename(
+            "demo.second.0123456789abcdef.AUTOSAVE.1700000001000-1.ass"
+        ));
+        assert!(!is_second_sub_autosave_filename(
+            "demo.second.cut-1700000001000-CRASH-RECOVERY.ass"
+        ));
+
+        assert!(is_second_sub_autosave_filename(&format!(
+            "{sec_stem}.AUTOSAVE.1700000001000-1.ass"
+        )));
+        assert!(is_second_sub_autosave_filename(&format!(
+            "{sec_stem}.p4321-0.AUTOSAVE.1700000001000-1.ass"
+        )));
+        assert!(is_second_sub_autosave_filename(
+            "second_sub.second.p4321-0.AUTOSAVE.1700000001000-1.ass"
+        ));
+        assert!(is_second_sub_autosave_filename(
+            "untitled.second.AUTOSAVE.1700000001000-1.ass"
+        ));
+        assert!(is_second_sub_autosave_filename(
+            "second_sub.second-1700000001000-CRASH-RECOVERY.ass"
+        ));
+    }
+
+    #[test]
+    fn opus_01_h02_03_cleanup_untitled_preserves_other_pid_live_stale_and_locked_primary() {
+        let dir = temp_policy_dir("multi_pid_untitled_cleanup");
+        let other_pid = 999_999_991u32;
+        let my_pid = std::process::id();
+
+        let other_stale = dir.join(format!(
+            "{}.AUTOSAVE.1700000001000-1.ass",
+            crate::untitled_instance_stem_for_pid(false, other_pid, 0)
+        ));
+        let other_sec = dir.join(format!(
+            "{}.AUTOSAVE.1700000002000-1.ass",
+            crate::untitled_instance_stem_for_pid(true, other_pid, 1)
+        ));
+        let stale_other_lock = dir.join(format!("untitled.p{other_pid}-0.session.lock"));
+        let pri_live_or_stale = dir.join("untitled.AUTOSAVE.1700000003000-1.ass");
+        let sec_pidless = dir.join("second_sub.second.AUTOSAVE.1700000003000-2.ass");
+        let pri_lock = dir.join("untitled.session.lock");
+        let crash_dump = dir.join("untitled-1700000004000-CRASH-RECOVERY.ass");
+
+        let mine_pri = dir.join(format!(
+            "{}.AUTOSAVE.1700000005000-1.ass",
+            crate::untitled_instance_stem_for_pid(false, my_pid, 0)
+        ));
+        let mine_sec = dir.join(format!(
+            "{}.AUTOSAVE.1700000005000-2.ass",
+            crate::untitled_instance_stem_for_pid(true, my_pid, 1)
+        ));
+
+        for p in [
+            &other_stale,
+            &other_sec,
+            &pri_live_or_stale,
+            &sec_pidless,
+            &crash_dump,
+            &mine_pri,
+            &mine_sec,
+        ] {
+            write_atomic(
+                p,
+                b"[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n",
+            )
+            .expect("write");
+        }
+        // Stale dead PID lock + another stale lock protecting primary untitled.
+        fs::write(&stale_other_lock, format!("pid={other_pid}\nts=1\n")).expect("stale lock");
+        fs::write(&pri_lock, format!("pid={other_pid}\nts=1\n")).expect("pri lock");
+
+        // Crash recovery dump must be discoverable in list_autosave_groups!
+        let groups = list_autosave_groups(&dir).expect("groups");
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.versions.iter().any(|v| v.path == crash_dump)),
+            "*-CRASH-RECOVERY.ass must be listed in autosave groups"
+        );
+
+        let removed = cleanup_untitled_autosaves_for_pid(&dir, my_pid).expect("cleanup");
+        assert_eq!(removed, 2);
+        assert!(!mine_pri.exists());
+        assert!(!mine_sec.exists());
+        assert!(other_stale.exists(), "other dead PID untitled preserved");
+        assert!(other_sec.exists(), "other PID second_sub preserved");
+        assert!(
+            pri_live_or_stale.exists(),
+            "stale/live primary untitled preserved"
+        );
+        assert!(
+            sec_pidless.exists(),
+            "stale/live pidless second_sub preserved"
+        );
+        assert!(crash_dump.exists(), "panic crash dump preserved");
 
         let _ = fs::remove_dir_all(&dir);
     }
