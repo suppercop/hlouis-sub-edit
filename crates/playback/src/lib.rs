@@ -974,11 +974,39 @@ impl PlaybackController {
     #[inline(never)]
     fn finish_range_end_cold(&mut self, now_ns: u64, target_ms: i64) -> (bool, u32, bool) {
         let (new_ms, did_wrap, reached_end) = self.handle_range_end_cold(now_ns, target_ms);
-        if !did_wrap && new_ms < self.next_frame_start_ms {
+        if !did_wrap {
+            let stop_frame = if self.range_end_ms > self.range_start_ms {
+                self.clamp_frame(
+                    self.timecodes
+                        .time_ms_to_frame(self.range_end_ms, TimeType::End),
+                )
+                .max(self.loop_start_frame)
+            } else {
+                self.current_frame
+            };
+            self.current_time_ms = new_ms;
+            if stop_frame <= self.current_frame {
+                return (false, 0, reached_end);
+            }
+            let delta = stop_frame - self.current_frame;
+            let dropped_in_tick = if delta > 1
+                && new_ms.saturating_sub(self.exact_frame_ms(self.current_frame))
+                    >= self.config.drop_threshold_ms
+            {
+                let d = delta - 1;
+                self.total_dropped_frames += u64::from(d);
+                d
+            } else {
+                0
+            };
+            self.current_frame = stop_frame;
+            self.update_frame_cache(stop_frame);
+            return (true, dropped_in_tick, reached_end);
+        }
+        if new_ms < self.next_frame_start_ms {
             self.current_time_ms = new_ms;
             (false, 0, reached_end)
-        } else if !did_wrap
-            && new_ms < self.after_next_frame_start_ms
+        } else if new_ms < self.after_next_frame_start_ms
             && self.current_frame + 1 < self.total_frames
         {
             let next_f = self.current_frame + 1;
@@ -2073,5 +2101,46 @@ mod tests {
         clock.advance_ms(80);
         let resume_dec = pb.tick(&clock, &mut q);
         assert_eq!(resume_dec.current_frame, 122);
+    }
+
+    #[test]
+    fn h04_06_non_looping_play_line_stops_on_inclusive_last_frame_49_at_25fps() {
+        let tc = Timecodes::from_cfr(25, 1).unwrap();
+        let clock = FakeClock::new(0);
+        let mut pb = PlaybackController::new(tc, 250, vec![0], PlaybackConfig::default());
+        let mut q = [0u32; 4];
+
+        pb.play_line(1_000, 2_000, false, &clock);
+        assert_eq!(pb.current_frame(), 25);
+
+        // Step across 40 ms increments up to 960 ms (frame 49 starts at 1960 ms), then past 2000 ms.
+        for _ in 0..24 {
+            clock.advance_ms(40);
+            let dec = pb.tick(&clock, &mut q);
+            assert!(pb.is_playing());
+            assert!(!dec.reached_end);
+        }
+        assert_eq!(pb.current_frame(), 49);
+
+        clock.advance_ms(50);
+        let end_dec = pb.tick(&clock, &mut q);
+        assert!(end_dec.reached_end);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.current_frame(), 49);
+
+        // Even jumping straight from frame 25 past 2000 ms in one coarse tick stops at frame 49.
+        let mut pb_coarse = PlaybackController::new(
+            Timecodes::from_cfr(25, 1).unwrap(),
+            250,
+            vec![0],
+            PlaybackConfig::default(),
+        );
+        let clock2 = FakeClock::new(0);
+        pb_coarse.play_line(1_000, 2_000, false, &clock2);
+        clock2.advance_ms(1_050);
+        let coarse_dec = pb_coarse.tick(&clock2, &mut q);
+        assert!(coarse_dec.reached_end);
+        assert!(!pb_coarse.is_playing());
+        assert_eq!(pb_coarse.current_frame(), 49);
     }
 }

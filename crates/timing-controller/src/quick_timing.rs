@@ -339,21 +339,28 @@ fn append_fallback_alignments(
     };
 
     for idx in 0..remaining {
-        let start_ms = cursor_ms.max(0);
+        let start_ms = match upper_cap {
+            Some(cap) => cursor_ms.max(0).min(cap),
+            None => cursor_ms.max(0),
+        };
         let lines_left = i64::try_from(remaining - idx).unwrap_or(i64::MAX);
-        let dur = match upper_cap.filter(|&cap| cap > start_ms) {
+        let end_ms = match upper_cap {
+            Some(cap) if start_ms >= cap => cap,
             Some(cap) => {
                 let headroom = cap - start_ms;
                 let max_needed = desired_dur.saturating_mul(lines_left);
-                if headroom >= max_needed {
+                let dur = if headroom >= max_needed {
                     desired_dur
+                } else if headroom >= lines_left {
+                    headroom / lines_left
                 } else {
-                    (headroom / lines_left).max(1)
-                }
+                    // Allocate 1 ms per line up to the hard ceiling `cap`, never overshooting it.
+                    1
+                };
+                start_ms.saturating_add(dur).min(cap)
             }
-            None => desired_dur,
+            None => start_ms.saturating_add(desired_dur),
         };
-        let end_ms = start_ms.saturating_add(dur).max(start_ms + 1);
         out.push((start_ms, end_ms));
         cursor_ms = end_ms;
     }
@@ -849,5 +856,54 @@ mod tests {
         assert_eq!(bounded[0], (1_100, 2_600));
         assert_eq!(bounded[1], (2_600, 3_100));
         assert_eq!(bounded[2], (3_100, 3_600));
+    }
+
+    #[test]
+    fn h09_09_fallback_respects_hard_limit_with_5_lines_in_tight_15ms_and_sub_5ms_headroom() {
+        // 5 lines in 15 ms headroom bounded by `min(next_bound_ms, audio_duration_ms)`.
+        let aligned_15 = align_lines_to_consecutive_speech(
+            &[],
+            5,
+            1_000,
+            Some(1_015),
+            1_500,
+            &SnapIndex::default(),
+            5_000,
+            QuickTimingConfig::default(),
+        );
+        assert_eq!(aligned_15.len(), 5);
+        assert_eq!(
+            aligned_15,
+            vec![
+                (1_000, 1_003),
+                (1_003, 1_006),
+                (1_006, 1_009),
+                (1_009, 1_012),
+                (1_012, 1_015),
+            ]
+        );
+        for &(s, e) in &aligned_15 {
+            assert!(s >= 1_000 && e <= 1_015 && e > s);
+        }
+
+        // `audio_duration_ms < next_bound_ms` with headroom = 15 ms -> capped at `audio_duration_ms`.
+        let mut out_dur_cap = Vec::new();
+        append_fallback_alignments(&mut out_dur_cap, 5, 100, Some(500), 1_500, 115);
+        assert_eq!(out_dur_cap.last().copied(), Some((112, 115)));
+
+        // Tighter than 1 ms/line (`headroom = 3 ms < 5 lines`): NEVER overshoots `limit_ms`.
+        let mut out_tiny = Vec::new();
+        append_fallback_alignments(&mut out_tiny, 5, 100, Some(103), 1_500, 500);
+        assert_eq!(out_tiny.len(), 5);
+        for (idx, &(s, e)) in out_tiny.iter().enumerate() {
+            assert!(
+                s <= e && e <= 103,
+                "line {idx} ({s}, {e}) exceeded hard ceiling 103"
+            );
+            if idx > 0 {
+                assert!(s >= out_tiny[idx - 1].1);
+            }
+        }
+        assert_eq!(out_tiny.last().copied(), Some((103, 103)));
     }
 }

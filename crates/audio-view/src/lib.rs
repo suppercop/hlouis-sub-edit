@@ -172,6 +172,11 @@ pub fn hit_test_second_sub_handles(
     }
 }
 
+/// Minimum (`0.5 ms/px`) and maximum (`120.0 ms/px`) Aegisub horizontal zoom bounds.
+pub const AEGISUB_MIN_MS_PER_PX: f64 = 0.5;
+/// Maximum Aegisub horizontal zoom level (`120.0 ms/px`, widest timeline span).
+pub const AEGISUB_MAX_MS_PER_PX: f64 = 120.0;
+
 /// Aegisub-like horizontal zoom levels (`ms_per_pixel`, from zoomed-in to zoomed-out).
 pub const AEGISUB_ZOOM_LEVELS_MS_PER_PX: &[f64] = &[
     0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0, 120.0,
@@ -303,20 +308,29 @@ impl AudioViewport {
         (self.safe_scroll_ms() + xf * self.safe_ms_per_px()).round() as i64
     }
 
-    /// Sets horizontal zoom by index into [`AEGISUB_ZOOM_LEVELS_MS_PER_PX`], keeping `anchor_x`
-    /// anchored to the same timestamp.
-    pub fn set_zoom_level(&mut self, level_idx: usize, anchor_x: f32) {
-        let idx = level_idx.min(AEGISUB_ZOOM_LEVELS_MS_PER_PX.len() - 1);
+    /// Updates `ms_per_px` within Aegisub's `0.5..=120.0 ms/px` range while keeping the
+    /// timestamp under pixel offset `anchor_x` fixed.
+    pub fn set_ms_per_px_anchored(&mut self, next_ms_per_px: f64, anchor_x: f32) {
+        if !next_ms_per_px.is_finite() {
+            return;
+        }
         let ax = if anchor_x.is_finite() {
             f64::from(anchor_x)
         } else {
             0.0
         };
         let anchor_ms = self.safe_scroll_ms() + ax * self.safe_ms_per_px();
-        self.ms_per_px = AEGISUB_ZOOM_LEVELS_MS_PER_PX[idx];
+        self.ms_per_px = next_ms_per_px.clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX);
         let max_scroll = self.max_scroll_ms();
         self.scroll_ms = (anchor_ms - ax * self.ms_per_px).clamp(0.0, max_scroll);
         self.target_scroll_ms = self.scroll_ms;
+    }
+
+    /// Sets horizontal zoom by index into [`AEGISUB_ZOOM_LEVELS_MS_PER_PX`], keeping `anchor_x`
+    /// anchored to the same timestamp.
+    pub fn set_zoom_level(&mut self, level_idx: usize, anchor_x: f32) {
+        let idx = level_idx.min(AEGISUB_ZOOM_LEVELS_MS_PER_PX.len() - 1);
+        self.set_ms_per_px_anchored(AEGISUB_ZOOM_LEVELS_MS_PER_PX[idx], anchor_x);
     }
 
     /// Sets smooth scroll target (clamped to valid audio range).
@@ -1410,5 +1424,23 @@ mod tests {
         assert!((vp.sub_ms_scroll_offset_ms() - 0.9).abs() < 1e-12);
         assert!((vp.sub_ms_scroll_offset_px() - 1.8).abs() < 1e-5);
         assert!((vp.visible_end_ms_f64() - 500.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn h09_05_set_ms_per_px_anchored_clamps_range_and_preserves_anchor_timestamp() {
+        let mut vp = AudioViewport::new(800.0, 200.0, 120_000);
+        vp.scroll_ms = 20_000.0;
+        vp.ms_per_px = 10.0;
+        let anchor_x = 300.0_f32;
+        let anchor_before = vp.scroll_ms + f64::from(anchor_x) * vp.ms_per_px;
+
+        vp.set_ms_per_px_anchored(2.5, anchor_x);
+        let anchor_after = vp.scroll_ms + f64::from(anchor_x) * vp.ms_per_px;
+        assert!((anchor_after - anchor_before).abs() < 1e-6);
+
+        vp.set_ms_per_px_anchored(0.01, anchor_x);
+        assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
+        vp.set_ms_per_px_anchored(500.0, anchor_x);
+        assert!((vp.ms_per_px - AEGISUB_MAX_MS_PER_PX).abs() < 1e-9);
     }
 }

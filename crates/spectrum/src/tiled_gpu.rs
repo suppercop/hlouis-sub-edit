@@ -1032,6 +1032,17 @@ impl AsyncSpectrumTileWorker {
         self.hi_in_flight.len()
     }
 
+    /// Returns `true` when background tile worker thread creation permanently failed.
+    #[must_use]
+    pub const fn has_spawn_failed(&self) -> bool {
+        self.spawn_failed
+    }
+
+    #[doc(hidden)]
+    pub fn mark_spawn_failed_for_test(&mut self) {
+        self.spawn_failed = true;
+    }
+
     /// Queues a high-priority tile (visible viewport or neighboring line) if not already in flight
     /// at high priority.
     pub fn request_tile(&mut self, key: GpuTileKey, sample_rate: u32, reader: TilePcmReader) {
@@ -1931,5 +1942,14 @@ mod tests {
             })
             .is_some()
         );
+    }
+
+    #[test]
+    fn h09_02_async_worker_exposes_has_spawn_failed_state() {
+        let mut worker = AsyncSpectrumTileWorker::new();
+        assert!(!worker.has_spawn_failed());
+        worker.spawn_failed = true;
+        assert!(worker.has_spawn_failed());
+        assert!(!worker.ensure_started());
     }
 }
