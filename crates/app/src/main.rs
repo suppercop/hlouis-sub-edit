@@ -8,11 +8,12 @@
 mod win32_window;
 
 use app_core::EditorApp;
-use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_and_control};
+use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_control_and_error_flag};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const MAIN_WINDOW_LOGO_64_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-64.rgba");
@@ -53,7 +54,7 @@ fn preload_startup_settings(path: PathBuf) -> PreloadedSettings {
                 path,
                 loaded: None,
                 first_run: false,
-                error: Some(format!("Settings could not be loaded: {e}")),
+                error: Some(e.to_string()),
             },
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PreloadedSettings {
@@ -66,7 +67,7 @@ fn preload_startup_settings(path: PathBuf) -> PreloadedSettings {
             path,
             loaded: None,
             first_run: false,
-            error: Some(format!("Settings could not be loaded: {e}")),
+            error: Some(e.to_string()),
         },
     }
 }
@@ -82,7 +83,15 @@ fn apply_preloaded_startup_settings(app: &mut EditorApp, pre: PreloadedSettings)
     } else {
         app.apply_settings_to_shell();
         if let Some(err) = pre.error {
-            app.notify_error(err);
+            let mut msg = String::new();
+            if !app.shell.catalog.format_into(
+                "err-startup-settings-load",
+                &[("error", err.as_str())],
+                &mut msg,
+            ) {
+                msg = format!("Settings could not be loaded: {err}");
+            }
+            app.notify_error(msg);
         }
         false
     }
@@ -91,6 +100,7 @@ fn apply_preloaded_startup_settings(app: &mut EditorApp, pre: PreloadedSettings)
 struct EditorShellConfig {
     files: Vec<PathBuf>,
     gpu: Option<egui_wgpu::RenderState>,
+    gpu_error_flag: Option<Arc<AtomicBool>>,
     os_is_dark: bool,
     preloaded_settings: Option<PreloadedSettings>,
     normal_rect: win32_window::NormalWindowRect,
@@ -320,6 +330,8 @@ struct EditorShell {
     last_fast_play_control_hwnd: isize,
     last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
     pending_numpad_chords: Vec<u32>,
+    last_global_hotkeys_enabled: Option<bool>,
+    last_mem_poll_ns: u64,
     title_scratch: String,
     #[cfg(windows)]
     caption_galley_epoch: ui_theme::GalleyEpoch,
@@ -336,11 +348,18 @@ struct EditorShell {
 }
 
 impl EditorShell {
+    #[allow(clippy::too_many_lines)]
     fn new(cfg: EditorShellConfig) -> Self {
         let gpu_target_format = cfg.gpu.as_ref().map(|rs| rs.target_format);
-        let (mut app, audio_ctrl, problems) =
-            native_editor_with_gpu_and_control(EditorApp::default_untitled_script(), cfg.gpu);
+        let (mut app, audio_ctrl, problems) = native_editor_with_gpu_control_and_error_flag(
+            EditorApp::default_untitled_script(),
+            cfg.gpu,
+            cfg.gpu_error_flag,
+        );
         app.set_clipboard_reader(hlouis_sub_edit::ffi::read_clipboard_text);
+        app.set_clipboard_image_writer(hlouis_sub_edit::ffi::write_clipboard_rgba_dib);
+        app.set_known_folder_resolver(hlouis_sub_edit::ffi::resolve_known_screenshot_folder);
+        app.shell.fonts_check.defer_start_check_to_host = true;
         if !app.shell.ring_log.is_empty() {
             for rec in app
                 .shell
@@ -414,6 +433,8 @@ impl EditorShell {
             last_fast_play_control_hwnd: 0,
             last_fast_play_target: None,
             pending_numpad_chords: Vec::new(),
+            last_global_hotkeys_enabled: None,
+            last_mem_poll_ns: 0,
             title_scratch: String::with_capacity(64),
             #[cfg(windows)]
             caption_galley_epoch: ui_theme::GalleyEpoch::default(),
@@ -534,6 +555,12 @@ impl EditorShell {
                     && x_px > -30_000.0
                     && y_px > -30_000.0
                 {
+                    self.normal_rect = win32_window::NormalWindowRect {
+                        x: x_px,
+                        y: y_px,
+                        width: w_px,
+                        height: h_px,
+                    };
                     self.app
                         .capture_window_geometry(w_px, h_px, Some(x_px), Some(y_px), false);
                 }
@@ -573,9 +600,17 @@ impl EditorShell {
                 {
                     return;
                 }
+                self.normal_rect = win32_window::NormalWindowRect {
+                    x: x_px,
+                    y: y_px,
+                    width: w_px,
+                    height: h_px,
+                };
                 self.app
                     .capture_window_geometry(w_px, h_px, Some(x_px), Some(y_px), false);
             } else {
+                self.normal_rect.width = w_px;
+                self.normal_rect.height = h_px;
                 self.app
                     .capture_window_geometry(w_px, h_px, None, None, false);
             }
@@ -583,6 +618,9 @@ impl EditorShell {
     }
 
     fn sync_video_modes_and_hdr(&mut self, ctx: &egui::Context) {
+        if win32_window::take_display_changed() {
+            self.app.video.notify_display_change();
+        }
         let hdr_mode = self.app.shell.settings.video.hdr_mode;
         let deint_mode = self.app.shell.settings.video.deinterlace_mode;
         self.app.video.set_hdr_display_mode(hdr_mode);
@@ -594,7 +632,14 @@ impl EditorShell {
             if ctx.embed_viewports() {
                 (self.win32_hwnd, main_minimized, ctx.pixels_per_point())
             } else {
-                let det_hwnd = win32_window::find_detached_video_hwnd(self.win32_hwnd);
+                let det_title = self
+                    .app
+                    .shell
+                    .catalog
+                    .get("video-detached-title")
+                    .unwrap_or("Video");
+                let det_hwnd =
+                    win32_window::find_detached_video_hwnd_with_title(self.win32_hwnd, det_title);
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
                 let (vp_min, vp_ppp) = ctx.input(|i| {
                     let vp = i.raw.viewports.get(&vp_id);
@@ -709,8 +754,17 @@ impl EditorShell {
             StartupPhase::Pending => {
                 for p in std::mem::take(&mut self.startup) {
                     if let Err(e) = self.app.open_any(&p, ctx) {
-                        self.app
-                            .notify_error(format!("Cannot open {}: {e}", p.display()));
+                        let path_s = p.display().to_string();
+                        let err_s = e.to_string();
+                        let mut msg = String::new();
+                        if !self.app.shell.catalog.format_into(
+                            "err-startup-open-file",
+                            &[("path", path_s.as_str()), ("error", err_s.as_str())],
+                            &mut msg,
+                        ) {
+                            msg = format!("Cannot open {path_s}: {err_s}");
+                        }
+                        self.app.notify_error(msg);
                     }
                 }
                 self.startup_phase = if self.app.current_path.is_some() {
@@ -718,6 +772,7 @@ impl EditorShell {
                     if unclean {
                         let _ = self.app.check_crash_recovery();
                     }
+                    self.app.maybe_start_startup_update_check(ctx);
                     StartupPhase::RecoveryChecked
                 } else {
                     StartupPhase::FirstFrameRendered
@@ -729,6 +784,7 @@ impl EditorShell {
                 if self.app.begin_session_sentinel() {
                     let _ = self.app.check_crash_recovery();
                 }
+                self.app.maybe_start_startup_update_check(ctx);
             }
             StartupPhase::RecoveryChecked => {}
         }
@@ -785,7 +841,16 @@ impl EditorShell {
         }
         let now = playback::Clock::now_ns(&self.clock);
         if let Err(e) = self.app.poll_autosave(now) {
-            self.app.notify_error(format!("Autosave failed: {e}"));
+            let err_s = e.to_string();
+            let mut msg = String::new();
+            if !self.app.shell.catalog.format_into(
+                "err-autosave-failed",
+                &[("error", err_s.as_str())],
+                &mut msg,
+            ) {
+                msg = format!("Autosave failed: {err_s}");
+            }
+            self.app.notify_error(msg);
         }
         if let Some(delay) = self.app.next_autosave_repaint_delay(now) {
             ctx.request_repaint_after(delay);
@@ -916,6 +981,33 @@ impl EditorShell {
                 .push_packed_win32_numpad_chords(&self.pending_numpad_chords);
             self.pending_numpad_chords.clear();
         }
+        let gh_enabled = self.app.is_global_hotkeys_enabled();
+        if self.win32_hwnd != 0 && self.last_global_hotkeys_enabled != Some(gh_enabled) {
+            self.last_global_hotkeys_enabled = Some(gh_enabled);
+            if let Err(err) = win32_window::sync_global_hotkeys(self.win32_hwnd, gh_enabled) {
+                self.app.notify_error(err);
+            }
+        }
+        for cmd in win32_window::drain_win32_global_hotkey_commands() {
+            if gh_enabled
+                && !initial_modal_open
+                && let Err(err) = self.app.execute_command(cmd)
+            {
+                self.app.notify_error(err.to_string());
+            }
+        }
+        if self.app.shell.settings.appearance.show_performance_overlay {
+            let now_ns = playback::Clock::now_ns(&self.clock);
+            if self.app.shell.host_memory_mib.is_none()
+                || now_ns.saturating_sub(self.last_mem_poll_ns) >= 500_000_000
+            {
+                self.last_mem_poll_ns = now_ns;
+                self.app.shell.host_memory_mib =
+                    hlouis_sub_edit::ffi::process_memory_mib().map(|m| m.working_set_mib);
+            }
+        } else {
+            self.app.shell.host_memory_mib = None;
+        }
         self.app.show(ui, &self.clock);
         self.fulfill_pending_editbox_clipboard(&ctx);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
@@ -925,11 +1017,10 @@ impl EditorShell {
     }
 
     fn on_exit_inner(&mut self) {
-        if !self.crashed {
-            self.app.flush_ui_state_save();
-            self.app.mark_clean_shutdown();
-        }
-        // Teardown order (#102): disarm fast-play before stopping & dropping audio before video/HWND.
+        // Teardown order (#102, H02-03, H14-09):
+        // 1. Disarm fast-play, stop audio playback and drop audio handle before video/HWND.
+        // 2. Tear down HDR child HWND and drain background native workers before ExitProcess.
+        // 3. Flush UI settings & join AutosaveWorker BEFORE removing session sentinel cleanly.
         self.last_fast_play_target = None;
         win32_window::sync_fast_play_target(None);
         win32_window::set_fast_play_control(None);
@@ -948,8 +1039,15 @@ impl EditorShell {
             true,
             self.app.shell.settings.video.hdr_mode,
         );
+        let _ = app_native::shutdown_and_drain(Duration::from_secs(3));
+        if !self.crashed {
+            self.app.flush_ui_state_save();
+            self.app.shutdown_autosave_worker();
+            self.app.mark_clean_shutdown();
+        }
         app_native::set_file_dialog_owner_hwnd(0);
         if self.win32_hwnd != 0 {
+            let _ = win32_window::sync_global_hotkeys(self.win32_hwnd, false);
             win32_window::sync_modal_caption_state(
                 self.win32_hwnd,
                 false,
@@ -1118,28 +1216,29 @@ fn render_windows_caption_bar(
         ctx.input(|i| i.viewport().maximized.unwrap_or(initial_maximized))
     };
 
-    let is_vi = app
+    let min_label = app
         .shell
-        .settings
-        .general
-        .language
-        .to_ascii_lowercase()
-        .starts_with("vi");
-    let min_label = if is_vi { "Thu nhỏ" } else { "Minimize" };
+        .catalog
+        .get("caption-btn-minimize")
+        .unwrap_or("Minimize");
     let max_label = if is_maximized {
-        if is_vi {
-            "Khôi phục"
-        } else {
-            "Restore Down"
-        }
-    } else if is_vi {
-        "Phóng to"
+        app.shell
+            .catalog
+            .get("caption-btn-restore")
+            .unwrap_or("Restore Down")
     } else {
-        "Maximize"
+        app.shell
+            .catalog
+            .get("caption-btn-maximize")
+            .unwrap_or("Maximize")
     };
-    let close_label = if is_vi { "Đóng cửa sổ" } else { "Close" };
+    let close_label = app
+        .shell
+        .catalog
+        .get("caption-btn-close")
+        .unwrap_or("Close");
 
-    let caption_h = (app.shell.grid.row_height * 1.05).clamp(16.0, 42.0);
+    let caption_h = ui_shell::caption_bar_height(app.shell.grid.row_height);
     #[cfg(windows)]
     if win32_hwnd != 0 {
         win32_window::set_live_caption_height_logical(caption_h);
@@ -1608,9 +1707,12 @@ fn main() -> anyhow::Result<()> {
         &app_title,
         native_options,
         Box::new(move |cc| {
-            // Attach non-panicking uncaptured error handler before GPU work starts (#22).
+            // Attach non-panicking uncaptured error handler before GPU work starts (#22, H14-07).
+            let gpu_error_flag = Arc::new(AtomicBool::new(false));
             if let Some(ref rs) = cc.wgpu_render_state {
-                rs.device.on_uncaptured_error(Arc::new(|err| {
+                let err_latch = Arc::clone(&gpu_error_flag);
+                rs.device.on_uncaptured_error(Arc::new(move |err| {
+                    err_latch.store(true, Ordering::Release);
                     tracing::error!(target: "wgpu", "Uncaptured wgpu device error: {err}");
                 }));
             }
@@ -1630,6 +1732,7 @@ fn main() -> anyhow::Result<()> {
             Ok(Box::new(EditorShell::new(EditorShellConfig {
                 files,
                 gpu,
+                gpu_error_flag: Some(gpu_error_flag),
                 os_is_dark,
                 preloaded_settings,
                 normal_rect,
@@ -1687,7 +1790,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
-        let mid_y = (app.shell.grid.row_height * 1.05) * 0.5;
+        let mid_y = ui_shell::caption_bar_height(app.shell.grid.row_height) * 0.5;
         let close_center = egui::Pos2::new(1000.0 - 23.0, mid_y);
         let min_center = egui::Pos2::new(1000.0 - 115.0, mid_y);
         let normal = win32_window::NormalWindowRect {
@@ -1956,10 +2059,10 @@ mod tests {
             },
         );
         out.textures_delta.clear();
-        let expected_h = 24.0 * 1.05;
+        let expected_h = ui_shell::caption_bar_height(24.0);
         assert!(
             (rendered_h - expected_h).abs() < 1e-4,
-            "caption bar height {rendered_h} should track 1.05*H ({expected_h})"
+            "caption bar height {rendered_h} should track W17-17 +5% ({expected_h})"
         );
         let center_y = out
             .shapes
@@ -2122,6 +2225,7 @@ mod tests {
         let shell = EditorShell::new(EditorShellConfig {
             files,
             gpu: None,
+            gpu_error_flag: None,
             os_is_dark: false,
             preloaded_settings: None,
             normal_rect: win32_window::NormalWindowRect {

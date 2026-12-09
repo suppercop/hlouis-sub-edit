@@ -41,6 +41,18 @@ pub struct FastPlayTargetConfig {
     pub end_ms: u64,
 }
 
+/// Maps a registered Win32 global hotkey ID (`100..=104`) to its canonical command ID (`H05-09`).
+#[must_use]
+pub const fn classify_win32_global_hotkey_id(hotkey_id: usize) -> Option<&'static str> {
+    match hotkey_id {
+        100 | 104 => Some("audio/play/toggle"),
+        101 => Some("audio/stop"),
+        102 => Some("grid/line/prev"),
+        103 => Some("grid/line/next"),
+        _ => None,
+    }
+}
+
 /// Maps a Win32 (`wparam`, `lparam`) keystroke to our platform-neutral numpad key tag
 /// (`300..=309` = Numpad0..9, `310` = `NumpadEnter`, `311..=315` = Add/Sub/Mul/Div/Decimal)
 /// before egui collapses them into main `Num0..9`/`Enter` (`#61-app`).
@@ -132,8 +144,8 @@ fn try_trigger_fast_play_slot(
     control.is_some_and(|c| c.try_fast_play_ms(target.start_ms, target.end_ms))
 }
 
-/// Logical fallback height (points) of the custom Windows caption strip before first layout sync.
-pub const CAPTION_HEIGHT_LOGICAL: f32 = 30.0;
+/// Logical fallback height (points) of the custom Windows caption strip before first layout sync (`+5%`, `W17-17`).
+pub const CAPTION_HEIGHT_LOGICAL: f32 = ui_shell::CAPTION_BAR_HEIGHT;
 /// Logical width (points) of each right-aligned caption button (`—`, `□`/`❐`, `✕`).
 pub const CAPTION_BUTTON_WIDTH_LOGICAL: f32 = 46.0;
 /// Logical height (points) of the top resize border when the window is not maximized.
@@ -160,9 +172,88 @@ pub fn live_caption_height_logical() -> f32 {
 pub const HTNOWHERE: isize = 0;
 pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: isize = 2;
+pub const HTSYSMENU: isize = 3;
+pub const HTMINBUTTON: isize = 8;
+pub const HTMAXBUTTON: isize = 9;
+pub const HTLEFT: isize = 10;
+pub const HTRIGHT: isize = 11;
 pub const HTTOP: isize = 12;
 pub const HTTOPLEFT: isize = 13;
 pub const HTTOPRIGHT: isize = 14;
+pub const HTBOTTOM: isize = 15;
+pub const HTBOTTOMLEFT: isize = 16;
+pub const HTBOTTOMRIGHT: isize = 17;
+pub const HTCLOSE: isize = 20;
+
+/// Returns `true` when `hit` represents a window caption button, title drag region, or resize
+/// border that must be blocked while an internal egui modal dialog is open (`H05-06`).
+#[must_use]
+pub const fn is_blocked_modal_hit(hit: isize) -> bool {
+    matches!(
+        hit,
+        HTCAPTION
+            | HTSYSMENU
+            | HTMINBUTTON
+            | HTMAXBUTTON
+            | HTLEFT
+            | HTRIGHT
+            | HTTOP
+            | HTTOPLEFT
+            | HTTOPRIGHT
+            | HTBOTTOM
+            | HTBOTTOMLEFT
+            | HTBOTTOMRIGHT
+            | HTCLOSE
+    )
+}
+
+/// Returns `true` when a masked `WM_SYSCOMMAND` (`wparam & 0xFFF0`) must be suppressed while a
+/// modal dialog is open (`H05-06`: blocks `Alt+Space` sysmenu, move, size, min/max/restore/close).
+#[must_use]
+pub const fn is_blocked_modal_syscommand(cmd: usize) -> bool {
+    matches!(
+        cmd,
+        0xF000 /* SC_SIZE */
+            | 0xF010 /* SC_MOVE */
+            | 0xF020 /* SC_MINIMIZE */
+            | 0xF030 /* SC_MAXIMIZE */
+            | 0xF060 /* SC_CLOSE */
+            | 0xF100 /* SC_KEYMENU */
+            | 0xF120 /* SC_RESTORE */
+    )
+}
+
+/// Returns `true` when `WINDOWPLACEMENT.rcNormalPosition` has been polluted by fullscreen/maximized
+/// dimensions (`>= 90%` of work area in BOTH width and height), while preserving Windows Aero Snap
+/// (`50% x 100%`) normal rects (`H05-05`).
+#[must_use]
+pub fn is_normal_placement_polluted(
+    cur_width: i32,
+    cur_height: i32,
+    work_width_px: i32,
+    work_height_px: i32,
+) -> bool {
+    if cur_width <= 0 || cur_height <= 0 || work_width_px <= 0 || work_height_px <= 0 {
+        return true;
+    }
+    f64::from(cur_width) >= f64::from(work_width_px) * 0.90
+        && f64::from(cur_height) >= f64::from(work_height_px) * 0.90
+}
+
+/// Encodes `title` into a fixed UTF-16 stack buffer `(buf, len)` without heap allocation.
+#[must_use]
+pub fn encode_title_utf16_stack(title: &str) -> ([u16; 128], usize) {
+    let mut buf = [0u16; 128];
+    let mut len = 0usize;
+    for unit in title.encode_utf16() {
+        if len >= buf.len() {
+            break;
+        }
+        buf[len] = unit;
+        len += 1;
+    }
+    (buf, len)
+}
 
 /// Classifies screen coordinates `(x, y)` inside the top caption strip of the main window client
 /// rect using [`CAPTION_HEIGHT_LOGICAL`].
@@ -522,6 +613,7 @@ mod native {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SW_SHOWMAXIMIZED: u32 = 3;
 
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCCALCSIZE: u32 = 0x0083;
     const WM_NCHITTEST: u32 = 0x0084;
@@ -533,15 +625,20 @@ mod native {
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_SPACE: u32 = 0x20;
+    const VK_MEDIA_NEXT_TRACK: u32 = 0xB0;
+    const VK_MEDIA_PREV_TRACK: u32 = 0xB1;
+    const VK_MEDIA_STOP: u32 = 0xB2;
+    const VK_MEDIA_PLAY_PAUSE: u32 = 0xB3;
 
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
-
-    const HTSYSMENU: isize = 3;
-    const HTMINBUTTON: isize = 8;
-    const HTMAXBUTTON: isize = 9;
-    const HTCLOSE: isize = 20;
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -553,10 +650,15 @@ mod native {
     const SW_MINIMIZE_CMD: i32 = 6;
     const SW_RESTORE_CMD: i32 = 9;
 
-    const SC_MINIMIZE: usize = 0xF020;
-    const SC_MAXIMIZE: usize = 0xF030;
     const SC_CLOSE: u32 = 0xF060;
-    const SC_RESTORE: usize = 0xF120;
+
+    static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+    /// Returns and clears the pending Win32 `WM_DISPLAYCHANGE` flag (`H14-08`).
+    #[must_use]
+    pub fn take_display_changed() -> bool {
+        DISPLAY_CHANGED.swap(false, Ordering::AcqRel)
+    }
 
     const MF_BYCOMMAND: u32 = 0x0000;
     const MF_ENABLED: u32 = 0x0000;
@@ -583,9 +685,63 @@ mod native {
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
     static NUMPAD_CHORDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    static GLOBAL_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(false);
+    static GLOBAL_HOTKEY_COMMANDS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
 
     fn numpad_chords_slot() -> &'static Mutex<Vec<u32>> {
         NUMPAD_CHORDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn global_hotkey_commands_slot() -> &'static Mutex<Vec<&'static str>> {
+        GLOBAL_HOTKEY_COMMANDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Drains global hotkey command IDs received from Win32 `WM_HOTKEY` (`H05-09`).
+    #[must_use]
+    pub fn drain_win32_global_hotkey_commands() -> Vec<&'static str> {
+        global_hotkey_commands_slot()
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut g| std::mem::take(&mut *g))
+    }
+
+    /// Registers or unregisters Win32 global hotkeys on `hwnd` (`H05-09`).
+    pub fn sync_global_hotkeys(hwnd: isize, enabled: bool) -> Result<(), String> {
+        const SPECS: [(i32, u32, u32); 5] = [
+            (100, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE),
+            (101, MOD_NOREPEAT, VK_MEDIA_STOP),
+            (102, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK),
+            (103, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK),
+            (104, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE),
+        ];
+        GLOBAL_HOTKEYS_ENABLED.store(enabled, Ordering::Release);
+        if hwnd == 0 {
+            return Ok(());
+        }
+        if !enabled {
+            for (id, _, _) in SPECS {
+                // SAFETY: `hwnd` is a valid top-level window handle on the UI thread; unregisters
+                // only our fixed global hotkey IDs (`100..=104`).
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, id);
+                }
+            }
+            if let Ok(mut guard) = global_hotkey_commands_slot().lock() {
+                guard.clear();
+            }
+            return Ok(());
+        }
+        let mut any_ok = false;
+        for (id, mods, vk) in SPECS {
+            // SAFETY: `hwnd` is a valid top-level window handle on the UI thread; binds a fixed ID.
+            let ok = unsafe { RegisterHotKey(hwnd, id, mods, vk) } != 0;
+            any_ok |= ok;
+        }
+        if any_ok {
+            Ok(())
+        } else {
+            GLOBAL_HOTKEYS_ENABLED.store(false, Ordering::Release);
+            Err("Win32 RegisterHotKey failed: all global hotkey combinations are already claimed by another application".to_owned())
+        }
     }
 
     /// Drains packed `(mods << 16) | numpad_tag` chords captured from Win32 keystrokes (`#61-app`).
@@ -755,6 +911,8 @@ mod native {
         fn EnableMenuItem(hmenu: isize, u_id_enable_item: u32, u_enable: u32) -> i32;
         fn DrawMenuBar(hwnd: isize) -> i32;
         fn GetKeyState(n_virt_key: i32) -> i16;
+        fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         fn MessageBoxW(
             hwnd: isize,
             lp_text: *const u16,
@@ -1119,23 +1277,28 @@ mod native {
         found
     }
 
-    /// Finds the visible detached `"Video"` viewport `HWND` on the current UI thread without
-    /// heap allocations.
+    /// Finds the visible detached video viewport `HWND` on the current UI thread matching
+    /// `"Video"` without heap allocations.
     #[must_use]
     pub fn find_detached_video_hwnd(main_hwnd: isize) -> isize {
+        find_detached_video_hwnd_with_title(main_hwnd, "Video")
+    }
+
+    /// Finds the visible detached video viewport `HWND` on the current UI thread matching the
+    /// localized `expected_title` (or `"Video"` fallback) without heap allocations (`H05-02`).
+    #[must_use]
+    pub fn find_detached_video_hwnd_with_title(main_hwnd: isize, expected_title: &str) -> isize {
         struct Search {
             main_hwnd: isize,
+            title_utf16: [u16; 128],
+            title_len: usize,
+            fallback_len: usize,
             found: isize,
         }
 
+        const FALLBACK_VIDEO: [u16; 5] = [0x0056, 0x0069, 0x0064, 0x0065, 0x006F];
+
         unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
-            const VIDEO_TITLE: [u16; 5] = [
-                b'V' as u16,
-                b'i' as u16,
-                b'd' as u16,
-                b'e' as u16,
-                b'o' as u16,
-            ];
             let ctx_ptr = lparam as *mut Search;
             if ctx_ptr.is_null() {
                 return 1;
@@ -1144,19 +1307,30 @@ mod native {
             unsafe {
                 let ctx = &mut *ctx_ptr;
                 if hwnd != ctx.main_hwnd && IsWindowVisible(hwnd) != 0 {
-                    let mut buf = [0u16; 16];
-                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 16);
-                    if len == 5 && buf[..5] == VIDEO_TITLE {
-                        ctx.found = hwnd;
-                        return 0;
+                    let mut buf = [0u16; 128];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
+                    if let Ok(len_u) = usize::try_from(len) {
+                        let got = &buf[..len_u];
+                        let matches_localized =
+                            ctx.title_len > 0 && got == &ctx.title_utf16[..ctx.title_len];
+                        let matches_fallback =
+                            ctx.fallback_len > 0 && got == &FALLBACK_VIDEO[..ctx.fallback_len];
+                        if matches_localized || matches_fallback {
+                            ctx.found = hwnd;
+                            return 0;
+                        }
                     }
                 }
             }
             1
         }
 
+        let (title_utf16, title_len) = super::encode_title_utf16_stack(expected_title);
         let mut search = Search {
             main_hwnd,
+            title_utf16,
+            title_len,
+            fallback_len: FALLBACK_VIDEO.len(),
             found: 0,
         };
         // SAFETY: `GetCurrentThreadId` has no preconditions, and `&raw mut search` remains valid
@@ -1390,11 +1564,12 @@ mod native {
         }
         let cur_width = wp.rc_normal_position.right - wp.rc_normal_position.left;
         let cur_height = wp.rc_normal_position.bottom - wp.rc_normal_position.top;
-        let polluted = cur_width <= 0
-            || cur_height <= 0
-            || (cur_width as f32) >= (work_width_px as f32) * 0.88
-            || (cur_height as f32) >= (work_height_px as f32) * 0.88;
-        if !polluted {
+        if !super::is_normal_placement_polluted(
+            cur_width,
+            cur_height,
+            work_width_px,
+            work_height_px,
+        ) {
             return;
         }
         // `normal` is already in physical pixels; pass scale 1.0 to avoid double-scaling on high-DPI.
@@ -1474,7 +1649,7 @@ mod native {
     }
 
     const fn is_blocked_caption_hit(hit: isize) -> bool {
-        matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTSYSMENU)
+        super::is_blocked_modal_hit(hit)
     }
 
     fn monitor_work_top(hwnd: isize) -> Option<i32> {
@@ -1529,6 +1704,7 @@ mod native {
         _dw_ref_data: usize,
     ) -> isize {
         if msg == WM_NCDESTROY {
+            let _ = sync_global_hotkeys(hwnd, false);
             // SAFETY: `comctl32` requires subclass callbacks to remove themselves on `WM_NCDESTROY`
             // and forward via `DefSubclassProc` so outer/inner subclasses tear down cleanly.
             let removed =
@@ -1615,6 +1791,18 @@ mod native {
             {
                 guard.push(packed);
             }
+        } else if msg == WM_DISPLAYCHANGE {
+            DISPLAY_CHANGED.store(true, Ordering::Release);
+        } else if msg == WM_HOTKEY
+            && GLOBAL_HOTKEYS_ENABLED.load(Ordering::Acquire)
+            && let Some(cmd) = super::classify_win32_global_hotkey_id(wparam)
+        {
+            if let Ok(mut guard) = global_hotkey_commands_slot().lock()
+                && guard.len() < 32
+            {
+                guard.push(cmd);
+            }
+            return 0;
         } else if MODAL_CAPTION_BLOCKED.load(Ordering::Acquire) {
             match msg {
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN =>
@@ -1626,10 +1814,7 @@ mod native {
                 }
                 WM_SYSCOMMAND => {
                     let cmd = wparam & 0xFFF0;
-                    if matches!(
-                        cmd,
-                        SC_MINIMIZE | SC_MAXIMIZE | SC_RESTORE | 0xF060 /* SC_CLOSE */
-                    ) {
+                    if super::is_blocked_modal_syscommand(cmd) {
                         return 0;
                     }
                 }
@@ -2014,6 +2199,7 @@ mod native {
                     height: start_h,
                 };
                 for round in 0..2 {
+                    // SAFETY: Queries DPI-aware outer window frame delta using Win32 test rect.
                     let (init_outer_w, init_outer_h) = unsafe {
                         let mut rc = Rect {
                             left: 0,
@@ -2095,11 +2281,13 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
-    capture_window_physical_geometry, drain_win32_numpad_chords, find_detached_video_hwnd,
+    capture_window_physical_geometry, drain_win32_global_hotkey_commands,
+    drain_win32_numpad_chords, find_detached_video_hwnd, find_detached_video_hwnd_with_title,
     find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
     is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
     set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
-    sync_modal_caption_state, toggle_maximize_restore, window_dpi_scale,
+    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
+    window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -2140,6 +2328,21 @@ mod stub {
     #[must_use]
     pub const fn find_detached_video_hwnd(_main_hwnd: isize) -> isize {
         0
+    }
+
+    /// No-op on non-Windows hosts (`H05-02`).
+    #[must_use]
+    pub const fn find_detached_video_hwnd_with_title(
+        _main_hwnd: isize,
+        _expected_title: &str,
+    ) -> isize {
+        0
+    }
+
+    /// No-op on non-Windows hosts (`H14-08`).
+    #[must_use]
+    pub const fn take_display_changed() -> bool {
+        false
     }
 
     /// No-op on non-Windows hosts.
@@ -2202,16 +2405,29 @@ mod stub {
     pub const fn drain_win32_numpad_chords() -> Vec<u32> {
         Vec::new()
     }
+
+    /// No-op on non-Windows hosts (`H05-09`).
+    #[must_use]
+    pub const fn drain_win32_global_hotkey_commands() -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// No-op on non-Windows hosts (`H05-09`).
+    pub const fn sync_global_hotkeys(_hwnd: isize, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
 pub use stub::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
-    capture_window_physical_geometry, drain_win32_numpad_chords, find_detached_video_hwnd,
+    capture_window_physical_geometry, drain_win32_global_hotkey_commands,
+    drain_win32_numpad_chords, find_detached_video_hwnd, find_detached_video_hwnd_with_title,
     find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
     is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
     set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
-    sync_modal_caption_state, toggle_maximize_restore, window_dpi_scale,
+    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
+    window_dpi_scale,
 };
 
 #[cfg(test)]
@@ -2833,5 +3049,64 @@ mod tests {
         assert_eq!(classify_win32_numpad_key(0x0D, 0), None);
         assert_eq!(classify_win32_numpad_key(usize::from(b'A'), 0), None);
         let _ = drain_win32_numpad_chords();
+    }
+
+    #[test]
+    fn w17_win32_modal_borders_syscommands_aero_snap_and_vi_title_match() {
+        assert!((CAPTION_HEIGHT_LOGICAL - 31.5).abs() < 1e-5);
+
+        // H05-06: resize borders & Alt+Space / SC_MOVE / SC_SIZE are all blocked while modal open.
+        for hit in [
+            HTLEFT,
+            HTRIGHT,
+            HTTOP,
+            HTTOPLEFT,
+            HTTOPRIGHT,
+            HTBOTTOM,
+            HTBOTTOMLEFT,
+            HTBOTTOMRIGHT,
+            HTCAPTION,
+            HTMINBUTTON,
+            HTMAXBUTTON,
+            HTCLOSE,
+            HTSYSMENU,
+        ] {
+            assert!(is_blocked_modal_hit(hit), "hit {hit} must be blocked");
+        }
+        assert!(!is_blocked_modal_hit(HTCLIENT));
+        assert!(is_blocked_modal_syscommand(0xF100)); // SC_KEYMENU (Alt+Space)
+        assert!(is_blocked_modal_syscommand(0xF010)); // SC_MOVE
+        assert!(is_blocked_modal_syscommand(0xF000)); // SC_SIZE
+        assert!(is_blocked_modal_syscommand(0xF060)); // SC_CLOSE
+
+        // H05-05: Aero Snap left half (960x1032 on 1920x1032) is preserved, whereas full bleed is polluted.
+        assert!(!is_normal_placement_polluted(960, 1032, 1920, 1032));
+        assert!(is_normal_placement_polluted(1920, 1032, 1920, 1032));
+        assert!(is_normal_placement_polluted(0, 500, 1920, 1032));
+
+        // H05-02: Unicode UTF-16 detached title encoding matches Vietnamese "Cửa sổ video".
+        let (buf_vi, len_vi) = encode_title_utf16_stack("Cửa sổ video");
+        let expected_vi: Vec<u16> = "Cửa sổ video".encode_utf16().collect();
+        assert_eq!(&buf_vi[..len_vi], expected_vi.as_slice());
+
+        // H14-08: stub/initial take_display_changed resets cleanly.
+        assert!(!take_display_changed());
+
+        // H05-09: global hotkey ID classification & stub sync/drain safety.
+        assert_eq!(
+            classify_win32_global_hotkey_id(100),
+            Some("audio/play/toggle")
+        );
+        assert_eq!(classify_win32_global_hotkey_id(101), Some("audio/stop"));
+        assert_eq!(classify_win32_global_hotkey_id(102), Some("grid/line/prev"));
+        assert_eq!(classify_win32_global_hotkey_id(103), Some("grid/line/next"));
+        assert_eq!(
+            classify_win32_global_hotkey_id(104),
+            Some("audio/play/toggle")
+        );
+        assert_eq!(classify_win32_global_hotkey_id(999), None);
+        assert!(sync_global_hotkeys(0, true).is_ok());
+        assert!(sync_global_hotkeys(0, false).is_ok());
+        let _ = drain_win32_global_hotkey_commands();
     }
 }

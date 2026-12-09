@@ -30,6 +30,7 @@ pub struct VisualDragSession {
     active_drag: bool,
     baselines: Vec<(usize, String)>,
     multi_preview: Vec<(usize, String)>,
+    multi_preview_rev: u64,
     multi_preview_desc: String,
     tag_scratch: String,
     text_scratch: String,
@@ -57,6 +58,7 @@ impl Default for VisualDragSession {
             active_drag: false,
             baselines: Vec::with_capacity(16),
             multi_preview: Vec::with_capacity(16),
+            multi_preview_rev: 0,
             multi_preview_desc: String::with_capacity(64),
             tag_scratch: String::with_capacity(128),
             text_scratch: String::with_capacity(8192),
@@ -87,12 +89,35 @@ impl VisualDragSession {
         self.overlay_eval_count
     }
 
+    /// Returns a monotonic revision counter for multi-line drag previews.
+    #[inline]
+    #[must_use]
+    pub const fn multi_preview_rev(&self) -> u64 {
+        self.multi_preview_rev
+    }
+
+    /// Returns the uncommitted multi-line drag preview text for event `idx`, if active.
+    #[inline]
+    #[must_use]
+    pub(crate) fn preview_text_for(&self, idx: usize) -> Option<&str> {
+        if !self.active_drag || self.multi_preview.is_empty() {
+            return None;
+        }
+        self.multi_preview
+            .iter()
+            .find(|(line_idx, _)| *line_idx == idx)
+            .map(|(_, text)| text.as_str())
+    }
+
     /// Aborts any active visual-tool drag session without committing stale baselines (e.g. on
     /// mid-drag `Ctrl+Z` / `Ctrl+Y` or external document change).
     pub fn cancel_active_drag(&mut self) {
         self.active_drag = false;
         self.baselines.clear();
-        self.multi_preview.clear();
+        if !self.multi_preview.is_empty() {
+            self.multi_preview.clear();
+            self.multi_preview_rev = self.multi_preview_rev.wrapping_add(1);
+        }
         self.multi_preview_desc.clear();
         self.last_fast_key = None;
         self.last_synced_key = None;
@@ -104,7 +129,10 @@ impl VisualDragSession {
     pub fn invalidate(&mut self) {
         self.active_drag = false;
         self.baselines.clear();
-        self.multi_preview.clear();
+        if !self.multi_preview.is_empty() {
+            self.multi_preview.clear();
+            self.multi_preview_rev = self.multi_preview_rev.wrapping_add(1);
+        }
         self.multi_preview_desc.clear();
         self.cached_coords = None;
         self.cached_active_event = None;
@@ -563,6 +591,11 @@ fn compute_perspective_ref_half(
 #[allow(clippy::too_many_lines)]
 pub fn process_pending_visual_events(app: &mut EditorApp) {
     process_eyedropper_pick(app);
+    if app.shell.video.overlay.take_drag_cancel().is_some() {
+        rollback_drag_session(app);
+        app.shell.video.overlay.pending_events.clear();
+        return;
+    }
     if app.shell.video.overlay.pending_events.is_empty() {
         return;
     }
@@ -847,9 +880,36 @@ fn begin_drag_session(app: &mut EditorApp) {
     let mut baselines = std::mem::take(&mut app.visual_drag.baselines);
     let _ = collect_target_baselines(app, &mut baselines);
     app.visual_drag.baselines = baselines;
-    app.visual_drag.multi_preview.clear();
+    if !app.visual_drag.multi_preview.is_empty() {
+        app.visual_drag.multi_preview.clear();
+        app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
+    }
     app.visual_drag.multi_preview_desc.clear();
     app.visual_drag.active_drag = true;
+}
+
+fn rollback_drag_session(app: &mut EditorApp) {
+    if let Some((amend_idx, _)) = app.shell.doc.amended_text_line() {
+        let orig = app
+            .visual_drag
+            .baselines
+            .iter()
+            .find(|(idx, _)| *idx == amend_idx)
+            .map(|(_, text)| text.clone());
+        let desc = app.shell.doc.undo_description().map(str::to_owned);
+        if let (Some(orig_text), Some(desc_str)) = (orig, desc) {
+            if let Err(err) = app.shell.doc.amend_text(amend_idx, &desc_str, &orig_text) {
+                app.notify_error(format!("Visual edit rollback failed: {err}"));
+            } else if let Err(err) = app.shell.doc.flush_amend() {
+                app.notify_error(format!("Visual edit rollback flush failed: {err}"));
+            }
+        } else if let Err(err) = app.shell.doc.flush_amend() {
+            app.notify_error(format!("Visual edit flush failed: {err}"));
+        }
+    }
+    app.visual_drag.cancel_active_drag();
+    app.visual_drag.cached_active_event = None;
+    app.sync_ui_from_doc();
 }
 
 fn end_drag_session(app: &mut EditorApp) {
@@ -862,7 +922,10 @@ fn end_drag_session(app: &mut EditorApp) {
         }
         app.visual_drag.active_drag = false;
         app.visual_drag.baselines.clear();
-        app.visual_drag.multi_preview.clear();
+        if !app.visual_drag.multi_preview.is_empty() {
+            app.visual_drag.multi_preview.clear();
+            app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
+        }
         app.visual_drag.last_fast_key = None;
         app.visual_drag.last_synced_key = None;
         app.sync_ui_from_doc();
@@ -874,6 +937,9 @@ fn end_drag_session(app: &mut EditorApp) {
     }
     let baselines = std::mem::take(&mut app.visual_drag.baselines);
     let preview = std::mem::take(&mut app.visual_drag.multi_preview);
+    if !preview.is_empty() {
+        app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
+    }
     let desc = std::mem::take(&mut app.visual_drag.multi_preview_desc);
     app.visual_drag.active_drag = false;
     app.visual_drag.last_fast_key = None;
@@ -1131,6 +1197,7 @@ fn apply_live_drag_op(
         }
         app.visual_drag.baselines = baselines;
         app.visual_drag.multi_preview = preview;
+        app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
     }
 }
 
@@ -1248,6 +1315,7 @@ fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::Perspect
         }
         app.visual_drag.baselines = baselines;
         app.visual_drag.multi_preview = preview;
+        app.visual_drag.multi_preview_rev = app.visual_drag.multi_preview_rev.wrapping_add(1);
         return;
     }
 
@@ -1420,5 +1488,82 @@ mod w14_6b_unit_tests {
                 app.shell.video.perspective_quad[3][1]
             ),
         ]));
+    }
+
+    #[test]
+    fn h08_02_and_h04_04_drag_cancel_rollback_and_multiline_preview_rev() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,5,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(100,200)}A\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(300,400)}B\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+
+        // Single-line drag then cancel via rollback_active_drag -> restores original text and leaves doc clean.
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.sync_ui_from_doc();
+        app.shell.video.drag_pos = [100.0, 200.0];
+        app.shell.video.overlay.drag_start_pos = [100.0, 200.0];
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragBegin {
+                tool: ActiveVisualTool::Drag,
+            });
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragPos {
+                dx: 40.0,
+                dy: 50.0,
+                move_target: ui_video::OverlayMoveTarget::Both,
+            });
+        process_pending_visual_events(&mut app);
+        assert!(app.visual_drag.is_active());
+        assert_ne!(
+            app.shell.doc.effective_event_text(0),
+            Some(r"{\pos(100,200)}A")
+        );
+
+        app.shell.video.overlay.pending_drag_cancel = Some(ActiveVisualTool::Drag);
+        process_pending_visual_events(&mut app);
+        assert!(!app.visual_drag.is_active());
+        assert!(app.shell.doc.amended_text_line().is_none());
+        assert!(!app.shell.doc.dirty());
+        assert_eq!(app.shell.doc.undo_len(), 0);
+        assert_eq!(
+            app.shell.doc.effective_event_text(0),
+            Some(r"{\pos(100,200)}A")
+        );
+
+        // Multi-line drag updates preview_text_for & multi_preview_rev live, then clears on cancel.
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        app.sync_ui_from_doc();
+        let rev0 = app.visual_drag.multi_preview_rev();
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragBegin {
+                tool: ActiveVisualTool::Drag,
+            });
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragPos {
+                dx: 25.0,
+                dy: 10.0,
+                move_target: ui_video::OverlayMoveTarget::Both,
+            });
+        process_pending_visual_events(&mut app);
+        let rev1 = app.visual_drag.multi_preview_rev();
+        assert!(rev1 > rev0);
+        assert!(app.visual_drag.preview_text_for(0).is_some());
+        assert!(app.visual_drag.preview_text_for(1).is_some());
+
+        app.shell.video.overlay.pending_drag_cancel = Some(ActiveVisualTool::Drag);
+        process_pending_visual_events(&mut app);
+        assert!(app.visual_drag.multi_preview_rev() > rev1);
+        assert!(app.visual_drag.preview_text_for(0).is_none());
+        assert_eq!(app.shell.doc.undo_len(), 0);
     }
 }
