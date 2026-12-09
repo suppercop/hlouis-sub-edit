@@ -640,9 +640,7 @@ pub fn save_subtitle_any_format_for(
             .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable)
     {
         app.save_second_subtitle_as(dest)?;
-        if let Some(ref sec) = app.second_sub {
-            app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
-        }
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         app.shell.record_recent_file(dest.to_path_buf());
         return Ok(());
     }
@@ -681,8 +679,9 @@ pub fn save_subtitle_any_format_for(
             app.shell.catalog.get(key).unwrap_or(key).to_owned(),
         ));
     }
+    let mut autobackup_err: Option<String> = None;
     if app.shell.settings.autosave.backup_enabled
-        && dest.try_exists()?
+        && fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
         && let Err(err) = autosave::create_autobackup_namespaced(dest, &app.autosave_cfg.backup_dir)
     {
         let msg = app.fmt_msg(
@@ -690,7 +689,7 @@ pub fn save_subtitle_any_format_for(
             &[("error", &err.to_string())],
             &format!("Autobackup failed: {err}"),
         );
-        app.notify_error(msg);
+        autobackup_err = Some(msg);
     }
     if !is_second && fmt == SubtitleFormat::Ass {
         app.cancel_pending_autosaves();
@@ -728,15 +727,23 @@ pub fn save_subtitle_any_format_for(
         .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?;
         (written, bom)
     };
-    autosave::write_atomic(dest, &bytes).map_err(|e| AppError::Autosave(e.to_string()))?;
+    if let Err(e) = autosave::write_atomic(dest, &bytes) {
+        if let Some(msg) = autobackup_err {
+            app.push_log_line(format!("ERROR {msg}"));
+        }
+        return Err(AppError::Autosave(e.to_string()));
+    }
+    if let Some(msg) = autobackup_err {
+        app.notify_error(msg);
+    }
     let stamp = Some(DiskStamp::from_metadata(&fs::metadata(dest)?));
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
                 sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, norm_enc, stamp);
                 sec.doc.set_encoding_metadata(norm_enc, has_bom);
-                app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
             }
+            crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         } else {
             app.shell
                 .doc
@@ -758,7 +765,7 @@ pub fn save_subtitle_any_format_for(
     {
         sec.mark_saved_at_path(dest, sec_fmt, norm_enc, stamp);
         sec.doc.set_encoding_metadata(norm_enc, has_bom);
-        app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
     }
     app.shell.record_recent_file(dest.to_path_buf());
     Ok(())
@@ -916,8 +923,7 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
             policy != ResCheckPolicy::Never
         } else {
             match policy {
-                ResCheckPolicy::Never => false,
-                ResCheckPolicy::Ask => false,
+                ResCheckPolicy::Never | ResCheckPolicy::Ask => false,
                 ResCheckPolicy::AutoBlankAskOtherwise => use_first_video_res,
                 ResCheckPolicy::SetToVideo | ResCheckPolicy::ResampleToVideo => true,
             }
@@ -1582,7 +1588,7 @@ pub(crate) fn run_file_menu_host_command(
             if app
                 .second_sub
                 .as_ref()
-                .is_some_and(second_sub::SecondSubController::has_unsaved_changes)
+                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
                 && !app.save_second_subtitle_or_save_as()?
             {
                 app.shell.file_menu.pending_unsaved_action = None;

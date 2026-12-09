@@ -1378,7 +1378,7 @@ mod tests {
         // 3. Localized FontCheckWarning formatting works cleanly without panic.
         let empty_script = ScriptFile::new_default();
         fc_state.run_check_localized(&empty_script, &StyledOnlyRegular, &cat_vi);
-        assert!(!fc_state.log_lines.is_empty());
+        assert_ne!(fc_state.log_lines.len(), 0);
         assert!(
             format_localized_warning(
                 &fonts::FontCheckWarning::UnknownStyle {

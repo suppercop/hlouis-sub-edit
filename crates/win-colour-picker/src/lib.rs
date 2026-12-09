@@ -348,7 +348,7 @@ pub fn pick_under_cursor() -> Result<(Point, Option<Rgb>), PickError> {
 /// Converts a single top-down 1×1 BGRA buffer to RGB without heap allocation.
 #[inline]
 fn decode_single_pixel(bgra: &[u8]) -> Option<Rgb> {
-    let [b, g, r, ..] = bgra else {
+    let [b, g, r, _, ..] = bgra else {
         return None;
     };
     Some(Rgb {

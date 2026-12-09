@@ -1564,16 +1564,19 @@ fn lint_known_tag_args(
     let inner = if trimmed.ends_with(')') {
         &trimmed[1..trimmed.len() - 1]
     } else if let Some(close_pos) = find_matching_close_paren(trimmed) {
-        out.push(Diagnostic {
-            line_index,
-            column: arg_offset + lead_ws + close_pos + 2,
-            severity: Severity::Error,
-            code: "E_TRAILING_TAG_TEXT",
-            target: DiagnosticTarget::Text,
-            message_en: format!("Unexpected trailing text after `)` in `\\{tag}`."),
-            message_vi: format!("Dư ký tự sau dấu `)` trong thẻ `\\{tag}`."),
-            fix: None,
-        });
+        let trailing = &trimmed[close_pos + 1..];
+        if !is_trailing_inline_lua_only(trailing) {
+            out.push(Diagnostic {
+                line_index,
+                column: arg_offset + lead_ws + close_pos + 2,
+                severity: Severity::Error,
+                code: "E_TRAILING_TAG_TEXT",
+                target: DiagnosticTarget::Text,
+                message_en: format!("Unexpected trailing text after `)` in `\\{tag}`."),
+                message_vi: format!("Dư ký tự sau dấu `)` trong thẻ `\\{tag}`."),
+                fix: None,
+            });
+        }
         &trimmed[1..close_pos]
     } else {
         // Unclosed `(` (already reported as `E_UNBALANCED_PAREN` by `lint_override_block`):
@@ -1787,6 +1790,41 @@ fn find_matching_close_paren(s: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Returns `true` when `tail` after a closed tag `(...)` contains only whitespace and balanced
+/// inline `!expr!` Lua blocks (e.g. `\t(...)!(cond) and "\\fad(0,40)" or ""!`).
+fn is_trailing_inline_lua_only(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'!' {
+            return false;
+        }
+        i += 1;
+        let mut closed = false;
+        while i < len {
+            if bytes[i] == b'!' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if is_lua_string_start(bytes, i) {
+                i = skip_lua_string(bytes, i);
+                continue;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_numeric_tuple(

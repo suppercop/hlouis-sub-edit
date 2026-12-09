@@ -1732,6 +1732,7 @@ impl AppShell {
         let prev_toolbar_height = self.audio.toolbar_height;
         let prev_auto_scroll = self.audio.auto_scroll;
         let prev_auto_next = self.audio.auto_next;
+        let prev_vad_segments = std::mem::take(&mut self.audio.vad_segments);
         self.audio = AudioPanelState::new(0);
         self.sync_audio_from_prefs();
         self.audio.spectrum_scheme = prev_spectrum_scheme;
@@ -1742,6 +1743,7 @@ impl AppShell {
         self.audio.toolbar_height = prev_toolbar_height;
         self.audio.auto_scroll = prev_auto_scroll;
         self.audio.auto_next = prev_auto_next;
+        self.audio.vad_segments = prev_vad_segments;
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.audio_tracks.clear();
         self.active_audio_track = None;
@@ -4149,11 +4151,12 @@ impl AppShell {
                                 child.ctx().request_repaint();
                             }
                             self.editbox.commit_advance_requested = false;
-                            if self.editbox.commit_create_next_requested {
-                                self.editbox.commit_create_next_requested = false;
-                                self.execute_command("grid/line/next/create");
-                                self.editbox.request_focus = true;
-                            }
+                        }
+                        if self.editbox.commit_create_next_requested {
+                            self.editbox.commit_create_next_requested = false;
+                            self.execute_command("grid/line/next/create");
+                            self.editbox.request_focus = true;
+                            child.ctx().request_repaint();
                         }
                     }
                     if self.editbox.request_paste {

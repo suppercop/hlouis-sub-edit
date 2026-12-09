@@ -1993,7 +1993,9 @@ mod tests {
         let clip = media_dir.join("clip.mkv");
         std::fs::write(&clip, b"dummy").expect("dummy clip");
         let store = IndexStore::new(cache_dir.clone(), 64 * 1024 * 1024);
-        let prefix = store.prefix_for(&clip).expect("prefix");
+        let crate::IndexCache::File(prefix) = store.cache_for(&clip).expect("cache prefix") else {
+            panic!("expected file cache prefix");
+        };
         let idx0 = PathBuf::from(format!("{}.0.bsindex", prefix.display()));
         let idx2 = PathBuf::from(format!("{}.2.bsindex", prefix.display()));
         std::fs::write(&idx0, b"keep-video-0").expect("write idx0");
@@ -2028,11 +2030,14 @@ mod tests {
             activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
             scene_tap: Arc::new(SceneTap::default()),
             isolate: false,
-            priority: IndexPriority::Normal,
+            priority: ThreadPriority::BelowNormal,
             store: Some(missing_store),
             partial: None,
             bg_cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(Shared::default()),
+            progress: Arc::new(Shared {
+                audio: PhaseProgress::new(),
+                video: PhaseProgress::new(),
+            }),
             first_frame_gate: Arc::new(FirstFrameGate::new()),
             audio_indexing: Arc::new(AtomicBool::new(false)),
             vtx: None,

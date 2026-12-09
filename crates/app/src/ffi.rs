@@ -341,7 +341,12 @@ pub fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
         let src_row = h - 1 - dst_row;
         let src = &rgba[src_row * stride..(src_row + 1) * stride];
         let dst = &mut pixels_dst[dst_row * stride..(dst_row + 1) * stride];
-        for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (sp, dp) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             dp[0] = sp[2]; // B
             dp[1] = sp[1]; // G
             dp[2] = sp[0]; // R

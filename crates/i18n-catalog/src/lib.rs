@@ -265,11 +265,6 @@ fn parse_ftl_checked(src: &'static str) -> (FastMap, Vec<&'static str>) {
 }
 
 #[cfg(test)]
-fn parse_ftl_static(src: &'static str) -> FastMap {
-    parse_ftl_checked(src).0
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;

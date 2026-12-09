@@ -535,7 +535,10 @@ fn insert_before_and_after_gap_touching_overlapping() {
     app.execute_command("subtitle/insert/before")
         .expect("insert before gap");
     assert_eq!(app.shell.doc.active_line(), Some(1));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/before must keep focus off EditBox"
+    );
     let inserted = app
         .shell
         .doc
@@ -554,7 +557,10 @@ fn insert_before_and_after_gap_touching_overlapping() {
     app.execute_command("subtitle/insert/after")
         .expect("insert after gap");
     assert_eq!(app.shell.doc.active_line(), Some(1));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/after must keep focus off EditBox"
+    );
     let inserted = app
         .shell
         .doc
@@ -644,12 +650,15 @@ fn insert_before_and_after_first_last_empty_and_focus() {
     assert_eq!(ev.style(), "Tail");
     assert_eq!(ev.layer(), 4);
 
-    // 6. Empty script (both before and after) + edit box focus on next frame
+    // 6. Empty script (both before and after) keeps focus off EditBox on insert (`W17-12`)
     let mut app = app_with_events(&[]);
     app.execute_command("subtitle/insert/after")
         .expect("insert after empty");
     assert_eq!(app.shell.doc.active_line(), Some(0));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/after on empty script must keep focus off EditBox"
+    );
     let ev = app
         .shell
         .doc
@@ -670,7 +679,10 @@ fn insert_before_and_after_first_last_empty_and_focus() {
         &mut app,
     );
     assert!(!app.shell.editbox.request_focus);
-    assert!(ctx.egui_wants_keyboard_input(), "edit box must be focused");
+    assert!(
+        !ctx.egui_wants_keyboard_input(),
+        "W17-12: edit box must not steal keyboard focus after insert"
+    );
 }
 
 #[test]

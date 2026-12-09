@@ -401,11 +401,46 @@ fn toolbar_buttons_expose_accesskit_labels_and_invoke_commands() {
         "Automation Manager",
         "Apply Karaoke Template",
         "Sign & Motion Tracker",
-        "Cycle Tag Hiding Mode: Show Tags",
+        "Cycle Tag Hiding Mode: Simplify Tags",
         "Preferences (Alt+O)",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
     }
+
+    // Clicking button #24 via AccessKit cycles Simplify Tags -> Hide Tags -> Show Tags -> Simplify Tags.
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Simplify Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Hide Tags",
+    );
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Hide Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Show Tags",
+    );
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Show Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Simplify Tags",
+    );
 
     // Clicking the Preferences toolbar button via AccessKit opens the Preferences dialog.
     harness

@@ -1056,6 +1056,6 @@ mod tests {
         assert_eq!(evs.len(), 2);
         assert!(evs[0].text().starts_with("{=7}"));
         assert!(!evs[1].text().starts_with("{=7}"));
-        assert_ne!(evs[0].id(), evs[1].id());
+        assert_ne!(evs[0].stable_id(), evs[1].stable_id());
     }
 }

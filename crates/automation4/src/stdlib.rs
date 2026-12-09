@@ -843,40 +843,91 @@ fn expand_re_replacement(
             i += 1;
             continue;
         }
-        let ch_len = repl_tpl[i..].chars().next().map_or(1, char::len_utf8);
-        push_re_checked(out, &repl_tpl[i..i + ch_len])?;
-        i += ch_len;
+        let mut chunk_end = i + 1;
+        while chunk_end < bytes.len() && bytes[chunk_end] != b'\\' && bytes[chunk_end] != b'&' {
+            chunk_end += 1;
+        }
+        push_re_checked(out, &repl_tpl[i..chunk_end])?;
+        i = chunk_end;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_re_sub_step(
-    lua: &Lua,
-    text: &str,
-    caps: &impl CaptureLike,
-    repl: &Value,
+struct ReSubState {
+    out: String,
+    last_end: usize,
+    count: usize,
     limit: usize,
-    out: &mut String,
-    last_end: &mut usize,
-    count: &mut usize,
-) -> mlua::Result<bool> {
-    if *count >= limit {
-        return Ok(false);
+}
+
+impl ReSubState {
+    fn new(capacity: usize, limit: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            last_end: 0,
+            count: 0,
+            limit,
+        }
     }
-    if *count >= MAX_RE_MATCHES {
-        return Err(mlua::Error::RuntimeError(format!(
-            "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
-        )));
+
+    #[inline]
+    fn poll_runtime(&self, rt: &Rc<RefCell<RuntimeState>>) -> mlua::Result<()> {
+        if self.count.trailing_zeros() >= 6 {
+            check_re_runtime(rt)?;
+        }
+        Ok(())
     }
-    let Some((m0_start, m0_end)) = caps.group_span(0) else {
-        return Ok(false);
-    };
-    let whole_match = &text[m0_start..m0_end];
-    push_re_checked(out, &text[*last_end..m0_start])?;
-    match repl {
-        Value::String(s) => expand_re_replacement(&s.to_str()?, text, caps, out)?,
-        Value::Function(f) => {
+
+    #[inline]
+    fn can_step(&self) -> mlua::Result<bool> {
+        if self.count >= self.limit {
+            return Ok(false);
+        }
+        if self.count >= MAX_RE_MATCHES {
+            return Err(mlua::Error::RuntimeError(format!(
+                "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
+            )));
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn step_literal(
+        &mut self,
+        text: &str,
+        m_start: usize,
+        m_end: usize,
+        lit: &str,
+    ) -> mlua::Result<bool> {
+        if !self.can_step()? {
+            return Ok(false);
+        }
+        push_re_checked(&mut self.out, &text[self.last_end..m_start])?;
+        push_re_checked(&mut self.out, lit)?;
+        self.last_end = m_end;
+        self.count += 1;
+        Ok(true)
+    }
+
+    fn step_capture(
+        &mut self,
+        lua: &Lua,
+        text: &str,
+        caps: &impl CaptureLike,
+        repl_str: Option<&str>,
+        repl_fn: Option<&Function>,
+    ) -> mlua::Result<bool> {
+        if !self.can_step()? {
+            return Ok(false);
+        }
+        let Some((m0_start, m0_end)) = caps.group_span(0) else {
+            return Ok(false);
+        };
+        let whole_match = &text[m0_start..m0_end];
+        push_re_checked(&mut self.out, &text[self.last_end..m0_start])?;
+        if let Some(tpl) = repl_str {
+            expand_re_replacement(tpl, text, caps, &mut self.out)?;
+        } else if let Some(f) = repl_fn {
             let mut mv = MultiValue::new();
             let grp_len = caps.group_len();
             if grp_len > 1 {
@@ -891,29 +942,77 @@ fn apply_re_sub_step(
             } else {
                 mv.push_back(Value::String(lua.create_string(whole_match)?));
             }
-            let res: Value = f.call(mv)?;
-            match res {
-                Value::String(s) => push_re_checked(out, &s.to_str()?)?,
-                Value::Integer(i) => {
-                    let tmp = i.to_string();
-                    push_re_checked(out, &tmp)?;
-                }
-                Value::Number(n) => {
-                    let tmp = n.to_string();
-                    push_re_checked(out, &tmp)?;
-                }
-                _ => push_re_checked(out, whole_match)?,
+            match f.call::<Value>(mv)? {
+                Value::String(s) => push_re_checked(&mut self.out, &s.to_str()?)?,
+                Value::Integer(i) => push_re_checked(&mut self.out, &i.to_string())?,
+                Value::Number(n) => push_re_checked(&mut self.out, &n.to_string())?,
+                _ => push_re_checked(&mut self.out, whole_match)?,
             }
         }
-        _ => {
-            return Err(mlua::Error::RuntimeError(
-                "aegisub.re.sub replacement must be string or function".to_owned(),
-            ));
+        self.last_end = m0_end;
+        self.count += 1;
+        Ok(true)
+    }
+}
+
+fn run_re_sub_literal(
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+    lit: &str,
+    state: &mut ReSubState,
+) -> mlua::Result<()> {
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                state.poll_runtime(rt)?;
+                if !state.step_literal(text, m.start(), m.end(), lit)? {
+                    break;
+                }
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                state.poll_runtime(rt)?;
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                if !state.step_literal(text, m.start(), m.end(), lit)? {
+                    break;
+                }
+            }
         }
     }
-    *last_end = m0_end;
-    *count += 1;
-    Ok(true)
+    Ok(())
+}
+
+fn run_re_sub_captures(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+    repl_str: Option<&str>,
+    repl_fn: Option<&Function>,
+    state: &mut ReSubState,
+) -> mlua::Result<()> {
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for caps in r.captures_iter(text) {
+                state.poll_runtime(rt)?;
+                if !state.step_capture(lua, text, &caps, repl_str, repl_fn)? {
+                    break;
+                }
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.captures_iter(text) {
+                state.poll_runtime(rt)?;
+                let caps = res.map_err(|e| map_fancy_err(&e))?;
+                if !state.step_capture(lua, text, &caps, repl_str, repl_fn)? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn regex_sub_lua(
@@ -931,54 +1030,26 @@ fn regex_sub_lua(
             MAX_RE_BYTES / (1024 * 1024)
         )));
     }
-    let limit = max_count.unwrap_or(usize::MAX);
-    let mut out = String::with_capacity(text.len().min(64 * 1024));
-    let mut last_end = 0usize;
-    let mut count = 0usize;
-
-    match rx {
-        CompiledRegexKind::Linear(r) => {
-            for caps in r.captures_iter(text) {
-                if count.trailing_zeros() >= 6 {
-                    check_re_runtime(rt)?;
-                }
-                if !apply_re_sub_step(
-                    lua,
-                    text,
-                    &caps,
-                    repl,
-                    limit,
-                    &mut out,
-                    &mut last_end,
-                    &mut count,
-                )? {
-                    break;
-                }
-            }
+    let (repl_cow, repl_fn) = match repl {
+        Value::String(s) => (Some(s.to_str()?), None),
+        Value::Function(f) => (None, Some(f)),
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "aegisub.re.sub replacement must be string or function".to_owned(),
+            ));
         }
-        CompiledRegexKind::Fancy(r) => {
-            for res in r.captures_iter(text) {
-                if count.trailing_zeros() >= 6 {
-                    check_re_runtime(rt)?;
-                }
-                let caps = res.map_err(|e| map_fancy_err(&e))?;
-                if !apply_re_sub_step(
-                    lua,
-                    text,
-                    &caps,
-                    repl,
-                    limit,
-                    &mut out,
-                    &mut last_end,
-                    &mut count,
-                )? {
-                    break;
-                }
-            }
-        }
+    };
+    let repl_str = repl_cow.as_deref();
+    let is_literal_repl =
+        repl_str.filter(|tpl| !tpl.as_bytes().iter().any(|&b| b == b'\\' || b == b'&'));
+    let mut state = ReSubState::new(text.len().min(64 * 1024), max_count.unwrap_or(usize::MAX));
+    if let Some(lit) = is_literal_repl {
+        run_re_sub_literal(rt, rx, text, lit, &mut state)?;
+    } else {
+        run_re_sub_captures(lua, rt, rx, text, repl_str, repl_fn, &mut state)?;
     }
-    push_re_checked(&mut out, &text[last_end..])?;
-    Ok((out, count))
+    push_re_checked(&mut state.out, &text[state.last_end..])?;
+    Ok((state.out, state.count))
 }
 
 fn regex_split_lua(

@@ -7246,6 +7246,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn tpp_shift_times_resample_jump_to_find_replace_and_assistants_w17_regressions() {
         let pal = theme::palette(ThemeSpec::Dark);
         let cat = Catalog::for_locale(Locale::En);
@@ -7264,6 +7265,9 @@ mod tests {
             let state = std::rc::Rc::new(std::cell::RefCell::new((host, AppSettings::default())));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::TimingPostProcessor.default_size())
@@ -7275,7 +7279,7 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings) = *g;
-                    let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
                 });
             h.run();
             assert!(!state.borrow().0.tpp_selected_only);
@@ -7317,6 +7321,9 @@ mod tests {
                 std::rc::Rc::new(std::cell::RefCell::new((res_host, AppSettings::default())));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::Resample.default_size())
@@ -7328,7 +7335,7 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings) = *g;
-                    let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
                 });
             h.run();
             h.get_by_label("Cancel").click();
@@ -7349,6 +7356,9 @@ mod tests {
             let state = std::rc::Rc::new(std::cell::RefCell::new((j_host, AppSettings::default())));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::JumpTo.default_size())
@@ -7360,7 +7370,7 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings) = *g;
-                    let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
                 });
             h.run();
             // Clicking Cancel clears stale invalid input buffer when closing.
@@ -7380,6 +7390,9 @@ mod tests {
                 std::rc::Rc::new(std::cell::RefCell::new((fr_host, AppSettings::default())));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::FindReplace.default_size())
@@ -7391,7 +7404,7 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings) = *g;
-                    let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
                 });
             h.run();
             assert!(h.query_by_label("Invalid regular expression.").is_some());
@@ -7399,17 +7412,21 @@ mod tests {
         }
 
         // 6. H10A-03: StylingAssistant & TranslationAssistant keep Enter working after list/checkbox click.
-        let mut sa_host = DialogHostState::new();
-        sa_host.open = Some(ActiveDialog::StylingAssistant);
-        sa_host.styling_assistant.available_styles = vec!["Default".to_owned(), "Sign".to_owned()];
+        let mut styling_host = DialogHostState::new();
+        styling_host.open = Some(ActiveDialog::StylingAssistant);
+        styling_host.styling_assistant.available_styles =
+            vec!["Default".to_owned(), "Sign".to_owned()];
         {
             let state = std::rc::Rc::new(std::cell::RefCell::new((
-                sa_host,
+                styling_host,
                 AppSettings::default(),
                 Vec::<DialogAction>::new(),
             )));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::StylingAssistant.default_size())
@@ -7421,7 +7438,8 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings, ref mut acts) = *g;
-                    if let Some(a) = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat)
+                    if let Some(a) =
+                        show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c)
                     {
                         acts.push(a);
                     }
@@ -7448,6 +7466,9 @@ mod tests {
             )));
             let state_ui = std::rc::Rc::clone(&state);
             let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
             let mut inited = false;
             let mut h = Harness::builder()
                 .with_size(ActiveDialog::TranslationAssistant.default_size())
@@ -7459,7 +7480,8 @@ mod tests {
                     }
                     let mut g = state_ui.borrow_mut();
                     let (ref mut host, ref mut settings, ref mut acts) = *g;
-                    if let Some(a) = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat)
+                    if let Some(a) =
+                        show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c)
                     {
                         acts.push(a);
                     }

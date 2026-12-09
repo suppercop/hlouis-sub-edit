@@ -2327,6 +2327,15 @@ pub fn show_video_panel(
         egui::StrokeKind::Inside,
     );
     if seek_resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                seek_resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         sp.rect_stroke(
             track_rect.expand(2.0),
             1.5,
@@ -2433,6 +2442,7 @@ pub fn show_video_panel(
         {
             let target = seek_pos_target(pos);
             pb.scrub_to_frame(target);
+            let _ = pb.commit_scrub(clock);
             action = Some(VideoPanelAction::SeekFrame(target));
         } else if seek_resp.has_focus() {
             let step = ui.input(|i| {
@@ -2443,12 +2453,15 @@ pub fn show_video_panel(
                 }
             });
             if step != 0 {
+                // Prevent first-frame arrow press right after `request_focus()` from moving focus away.
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 let target = if step < 0 {
                     frame.saturating_sub(1)
                 } else {
                     frame.saturating_add(1).min(max_valid_frame)
                 };
                 pb.scrub_to_frame(target);
+                let _ = pb.commit_scrub(clock);
                 action = Some(VideoPanelAction::SeekFrame(target));
             }
         }
@@ -2609,6 +2622,7 @@ pub fn show_video_panel(
                     parse_video_seek_input(&state.frame_time_buf, frame, pb, total)
                 {
                     pb.scrub_to_frame(target_f);
+                    let _ = pb.commit_scrub(clock);
                     action = Some(VideoPanelAction::SeekFrame(target_f));
                 }
                 state.last_readout_key = None;
@@ -5021,7 +5035,7 @@ mod tests {
         );
         out_esc.textures_delta.clear();
         assert!(!state.overlay.is_dragging());
-        assert!(state.overlay.pending_events.is_empty());
+        assert_eq!(state.overlay.pending_events.len(), 0);
         assert_eq!(
             state.overlay.take_drag_cancel(),
             Some(ActiveVisualTool::Drag)
@@ -5837,11 +5851,17 @@ mod tests {
         // coded (0, 0) = bright red rotates 90° CW to upright top-right corner.
         struct Rot4x2Supplier(std::sync::Arc<ColorImage>);
         impl VideoFrameSupplier for Rot4x2Supplier {
-            fn frame_count(&self) -> u32 {
+            fn total_frames(&self) -> u32 {
                 10
             }
-            fn frame_image(&self, _frame: u32) -> Option<std::sync::Arc<ColorImage>> {
-                Some(std::sync::Arc::clone(&self.0))
+            fn is_keyframe(&self, frame: u32) -> bool {
+                frame == 0
+            }
+            fn frame_rgba(&self, _frame: u32) -> Option<RgbaFrameRef<'_>> {
+                None
+            }
+            fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<ColorImage>> {
+                Some(&self.0)
             }
             fn frame_revision(&self, _frame: u32) -> u64 {
                 1
@@ -5953,6 +5973,8 @@ mod tests {
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
                         delta: Vec2::new(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::CTRL,
                     },
                 ],
@@ -5988,7 +6010,7 @@ mod tests {
             vr_before.top() + vr_before.height() * 0.31,
         );
         let u_before = (anchor.x - vr_before.left()) / vr_before.width();
-        let v_before = (anchor.y - vr_before.top()) / vr_before.height();
+        let uv_y_before = (anchor.y - vr_before.top()) / vr_before.height();
 
         let mut h1 = ctx.run_ui(
             egui::RawInput {
@@ -5998,6 +6020,8 @@ mod tests {
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
                         delta: Vec2::new(0.0, 1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::CTRL,
                     },
                 ],
@@ -6011,10 +6035,10 @@ mod tests {
         assert_eq!(huge.zoom_tenths, 250);
         let vr_after = huge.last_video_rect;
         let u_after = (anchor.x - vr_after.left()) / vr_after.width();
-        let v_after = (anchor.y - vr_after.top()) / vr_after.height();
+        let uv_y_after = (anchor.y - vr_after.top()) / vr_after.height();
         assert!(
-            (u_after - u_before).abs() < 0.01 && (v_after - v_before).abs() < 0.01,
-            "cursor-anchored zoom jumped UV from ({u_before:.4},{v_before:.4}) to ({u_after:.4},{v_after:.4})"
+            (u_after - u_before).abs() < 0.01 && (uv_y_after - uv_y_before).abs() < 0.01,
+            "cursor-anchored zoom jumped UV from ({u_before:.4},{uv_y_before:.4}) to ({u_after:.4},{uv_y_after:.4})"
         );
     }
 
@@ -6152,6 +6176,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn h08_02_rect_clip_new_rect_escape_and_eyedropper_roll_back_baseline() {
         let mut state = VideoPanelState::new(1280, 720);
         let sup = DummySupplier::new();
@@ -6180,8 +6205,8 @@ mod tests {
         let outside_pos = state.overlay.script_to_screen_transformed(
             &state.display,
             state.last_video_rect,
-            1500.0,
-            800.0,
+            900.0,
+            500.0,
         );
         let mut r_drag = ctx.run_ui(
             egui::RawInput {
@@ -6308,6 +6333,8 @@ mod tests {
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
                         delta: Vec2::new(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::NONE,
                     },
                 ],
@@ -6322,10 +6349,10 @@ mod tests {
         o1.textures_delta.clear();
         assert_eq!(state.active_tool, ActiveVisualTool::Cross);
         assert_eq!(pb.current_frame(), 0);
-        assert!(state.overlay.pending_events.is_empty());
+        assert_eq!(state.overlay.pending_events.len(), 0);
 
         // Open popup also suppresses visual hotkeys.
-        let popup_id = egui::Id::new("h08_03_test_popup");
+        let popup_id = egui::Id::unique("h08_03_test_popup");
         let mut o2 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -6345,6 +6372,17 @@ mod tests {
         );
         o2.textures_delta.clear();
         assert_eq!(state.active_tool, ActiveVisualTool::Cross);
+    }
+
+    fn flatten_shapes<'a>(shape: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    flatten_shapes(s, out);
+                }
+            }
+            other => out.push(other),
+        }
     }
 
     #[test]

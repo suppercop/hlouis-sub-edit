@@ -3081,6 +3081,7 @@ fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
     // Case A: default script without karaoke templates or timed \k + only bundled entries.
     let mut shell = AppShell::new(ScriptFile::new_default());
@@ -4432,8 +4433,8 @@ fn w14_ui_shell_second_panel_vi_and_deep_automation_menu() {
     });
     let copy_vi = shell
         .catalog
-        .get("menu-sub-second-copy-text")
-        .expect("menu-sub-second-copy-text in Vi")
+        .get("second-panel-copy-text")
+        .expect("second-panel-copy-text in Vi")
         .to_owned();
     let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
     let sec_rc = std::rc::Rc::new(std::cell::RefCell::new(sec));
@@ -5700,6 +5701,18 @@ fn w17_16_w17_17_h05_20_cycle_tags_spellcheck_caption_height_and_audio_next_line
     assert!(!shell.editbox.spellcheck_enabled);
     assert!(!shell.grid.spell.enabled);
 
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Simplify
+    );
+    shell.execute_command("grid/tag_cycle_hiding");
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 2);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Hide
+    );
+    shell.execute_command("grid/tags/cycle");
     assert_eq!(shell.settings.interface.hide_overrides_mode, 0);
     assert_eq!(
         shell.grid.display_cfg.mode,
@@ -5710,18 +5723,6 @@ fn w17_16_w17_17_h05_20_cycle_tags_spellcheck_caption_height_and_audio_next_line
     assert_eq!(
         shell.grid.display_cfg.mode,
         syntax_highlight::TagDisplayMode::Simplify
-    );
-    shell.execute_command("grid/tags/cycle");
-    assert_eq!(shell.settings.interface.hide_overrides_mode, 2);
-    assert_eq!(
-        shell.grid.display_cfg.mode,
-        syntax_highlight::TagDisplayMode::Hide
-    );
-    shell.execute_command("grid/tag_cycle_hiding");
-    assert_eq!(shell.settings.interface.hide_overrides_mode, 0);
-    assert_eq!(
-        shell.grid.display_cfg.mode,
-        syntax_highlight::TagDisplayMode::Show
     );
 
     // H09-07: `audio/opt/next_line_commit` toggles `audio.auto_next` without touching smart_timing.
@@ -5746,6 +5747,10 @@ fn w17_h02_06_save_on_pending_time_and_app_exit() {
     shell.fonts_installed = true;
     shell.hosted_by_app_core = true;
     shell.settings.autosave.enabled = false;
+    shell.settings.general.save_on_close = false;
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    shell.attach_video(tc, 1_000, vec![0], 1280, 720);
+    shell.editbox.frame_mode = true;
     shell
         .doc
         .mark_saved_at(std::path::Path::new("clean.ass"), "UTF-8", None);
@@ -5774,14 +5779,14 @@ fn w17_h02_06_save_on_pending_time_and_app_exit() {
             )));
         te_state.store(&h.ctx, start_id);
     }
-    h.ctx.input_mut(|i| {
-        i.events.push(egui::Event::Text("0:00:02.00".to_owned()));
-    });
+    h.get_by_label("Start").type_text("48");
     h.run();
 
     let mut s = shell_rc.borrow_mut();
     assert!(s.editbox.has_pending_time_edit());
+    assert!(!s.doc.is_dirty());
     assert!(s.can_save_subtitles());
+    assert!(s.window_title().starts_with('*'));
     s.execute_command("app/exit");
     assert_eq!(s.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
 }
@@ -5797,16 +5802,25 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
     let hk_path = tmp_dir.join("hotkey.json");
     std::fs::write(
         &hk_path,
-        r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}]}}"#,
+        r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}],"grid/tag_cycle_hiding":[{"modifiers":["Ctrl","Alt"],"key":"T"}]}}"#,
     )
     .expect("write temp hotkey.json");
 
+    let ctrl_alt_s =
+        commands::KeyChord::from_parts(commands::KeyChord::CTRL | commands::KeyChord::ALT, "S")
+            .expect("Ctrl+Alt+S");
     let mut hk_shell = make_w14_test_shell(1);
     hk_shell.fonts_installed = true;
     hk_shell.headless_no_rfd = true;
-    let before_save = hk_shell
+    let before_cycle = hk_shell
         .commands
-        .primary_shortcut_label("subtitle/save", false);
+        .primary_shortcut_label("grid/tag_cycle_hiding", false);
+    assert_eq!(
+        hk_shell
+            .commands
+            .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+        None
+    );
     hk_shell
         .hotkeys_dialog
         .aegisub_hotkey_path
@@ -5823,21 +5837,35 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
     hk_h.run();
     hk_h.get_by_label("Import Aegisub Hotkeys...").click();
     hk_h.run();
-    assert_ne!(
-        hk_rc
-            .borrow()
-            .commands
-            .primary_shortcut_label("subtitle/save", false),
-        before_save
-    );
+    {
+        let s = hk_rc.borrow();
+        assert!(s.commands.has_custom_bindings());
+        assert_eq!(
+            s.commands
+                .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+            Some("subtitle/save")
+        );
+        assert_ne!(
+            s.commands
+                .primary_shortcut_label("grid/tag_cycle_hiding", false),
+            before_cycle
+        );
+    }
     hk_h.get_by_label("Cancel").click();
     hk_h.run();
     {
         let s = hk_rc.borrow();
         assert_eq!(s.dialogs.open, None);
+        assert!(!s.commands.has_custom_bindings());
         assert_eq!(
-            s.commands.primary_shortcut_label("subtitle/save", false),
-            before_save
+            s.commands
+                .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+            None
+        );
+        assert_eq!(
+            s.commands
+                .primary_shortcut_label("grid/tag_cycle_hiding", false),
+            before_cycle
         );
         assert!(!s.settings.unknown.contains_key("custom_hotkeys_json"));
     }
@@ -5880,7 +5908,7 @@ fn w17_h05_11_12_14_16_palette_defer_rfd_and_commit_errors() {
     shell.headless_no_rfd = false;
     shell.pending_commands.clear();
     shell.execute_command("bogus/nonexistent_command_w17");
-    assert!(shell.pending_commands.is_empty());
+    assert_eq!(shell.pending_commands, Vec::<String>::new());
     assert!(shell.pending_error.is_some());
 
     shell.pending_error = None;
@@ -5953,7 +5981,11 @@ fn w17_h06_04_h10a_h00_08_dialog_flush_lifecycle_crash_and_mismatch() {
         let s = shell_rc.borrow();
         assert_eq!(s.dialogs.open, Some(ActiveDialog::CrashRecovery));
         assert_eq!(s.dialogs.recovery_files.len(), 1);
-        assert!(s.pending_commands.iter().any(|c| c == "file/crash/recover"));
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "dialog/recovery/recover")
+        );
     }
 
     // H00-08: YCbCr / resolution MismatchPrompt Keep As Is action closes modal.

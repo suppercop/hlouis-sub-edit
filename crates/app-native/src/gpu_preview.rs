@@ -593,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn h14_07_device_error_flag_and_oversized_frame_trigger_explicit_software_fallback() {
         let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
         if cfg!(windows) {

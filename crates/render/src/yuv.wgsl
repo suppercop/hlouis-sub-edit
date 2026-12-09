@@ -55,8 +55,8 @@ fn eval_bwdif_scalar(
 ) -> f32 {
     let ym1 = select(p.y - 1, min(dim.y - 1, 1), p.y == 0);
     let yp1 = select(p.y + 1, max(dim.y - 2, 0), p.y + 1 >= dim.y);
-    let ym3 = max(p.y - 3, 0);
-    let yp3 = min(p.y + 3, dim.y - 1);
+    let ym3 = select(ym1, p.y - 3, p.y >= 3);
+    let yp3 = select(yp1, p.y + 3, p.y + 3 < dim.y);
 
     let a = luma_norm_from(curr_tex, vec2(p.x, ym3), dim);
     let c = luma_norm_from(curr_tex, vec2(p.x, ym1), dim);
@@ -126,8 +126,8 @@ fn eval_bwdif_scalar(
 fn eval_bwdif_chroma(p: vec2<i32>, dim: vec2<i32>) -> vec2<f32> {
     let ym1 = select(p.y - 1, min(dim.y - 1, 1), p.y == 0);
     let yp1 = select(p.y + 1, max(dim.y - 2, 0), p.y + 1 >= dim.y);
-    let ym3 = max(p.y - 3, 0);
-    let yp3 = min(p.y + 3, dim.y - 1);
+    let ym3 = select(ym1, p.y - 3, p.y >= 3);
+    let yp3 = select(yp1, p.y + 3, p.y + 3 < dim.y);
 
     let a = chroma_norm_from(chroma, vec2(p.x, ym3), dim);
     let c = chroma_norm_from(chroma, vec2(p.x, ym1), dim);

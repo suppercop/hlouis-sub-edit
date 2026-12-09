@@ -1504,8 +1504,8 @@ mod tests {
     fn opus12_h15_10_h15_12_known_folders_curl_https_and_24bit_wav_limit() {
         fn fake_known(name: &str) -> Option<PathBuf> {
             match name {
-                "Desktop" => Some(PathBuf::from(r"C:\Users\demo\Desktop")),
-                "Pictures" => Some(PathBuf::from(r"C:\Users\demo\Pictures")),
+                "Desktop" => Some(PathBuf::from(r"C:\Users\aegisub\Desktop")),
+                "Pictures" => Some(PathBuf::from(r"C:\Users\aegisub\Pictures")),
                 _ => None,
             }
         }
@@ -1513,11 +1513,11 @@ mod tests {
         let sub = Path::new(r"C:\subs\ep01.ass");
         assert_eq!(
             resolve_screenshot_dir_with_known("Desktop", Some(vid), Some(sub), Some(fake_known)),
-            Some(PathBuf::from(r"C:\Users\demo\Desktop"))
+            Some(PathBuf::from(r"C:\Users\aegisub\Desktop"))
         );
         assert_eq!(
             resolve_screenshot_dir_with_known("Pictures", Some(vid), Some(sub), Some(fake_known)),
-            Some(PathBuf::from(r"C:\Users\demo\Pictures"))
+            Some(PathBuf::from(r"C:\Users\aegisub\Pictures"))
         );
 
         let args = build_curl_args("10", "https://api.github.com/repos/x/y/releases/latest");
@@ -1525,7 +1525,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
 
         // H15-10: 24-bit 2ch reader exceeding 4GB payload rejects before writing disk; cancel aborts.
+        #[allow(clippy::items_after_statements)]
         struct Giant24BitReader;
+        #[allow(clippy::items_after_statements)]
         impl crate::media::ClipFrameReader for Giant24BitReader {
             fn spec(&self) -> crate::media::ClipSourceSpec {
                 crate::media::ClipSourceSpec {

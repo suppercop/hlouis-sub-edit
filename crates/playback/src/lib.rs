@@ -1009,26 +1009,8 @@ impl PlaybackController {
         if !did_wrap {
             return self.finish_range_stop_cold(new_ms, reached_end);
         }
-        if new_ms < self.next_frame_start_ms {
-            self.current_time_ms = new_ms;
-            (false, 0, reached_end)
-        } else if new_ms < self.after_next_frame_start_ms
-            && self.current_frame + 1 < self.total_frames
-        {
-            let next_f = self.current_frame + 1;
-            self.current_frame = next_f;
-            self.current_time_ms = new_ms;
-            self.next_frame_start_ms = self.after_next_frame_start_ms;
-            self.after_next_frame_start_ms = if next_f + 2 < self.total_frames {
-                self.exact_frame_ms(next_f + 2)
-            } else {
-                i64::MAX
-            };
-            (true, 0, reached_end)
-        } else {
-            let (adv_present, adv_dropped) = self.advance_general_cold(new_ms, did_wrap);
-            (adv_present, adv_dropped, reached_end)
-        }
+        let (adv_present, adv_dropped) = self.advance_general_cold(new_ms, true);
+        (adv_present, adv_dropped, reached_end)
     }
 
     #[cold]

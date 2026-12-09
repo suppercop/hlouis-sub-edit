@@ -677,7 +677,7 @@ impl AppShell {
 
     /// Renders `ActiveDialog::UnsavedChangesPrompt` with the dirty main and/or second subtitle name.
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
-        let main_dirty = self.doc.is_dirty();
+        let main_dirty = self.doc.is_dirty() || self.editbox.has_pending_time_edit();
         let sec_dirty = self.file_menu.second_sub_dirty;
         let main_label = self
             .doc

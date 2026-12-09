@@ -1554,6 +1554,101 @@ public:
         Convert(F, Meta, Width, Height, Dst, Stride);
     }
 
+    static void ConvertSdr10BitDirect(const AVFrame *F, int Width, int Height, int NewCs, int NewRange,
+                                      uint8_t *Dst, ptrdiff_t Stride) noexcept {
+        const bool is_p010 = (F->format == AV_PIX_FMT_P010LE);
+        const int shift = is_p010 ? 6 : 0;
+        const int *tbl = sws_getCoefficients(NewCs);
+        int coeff[4] = {tbl[0], tbl[1], -tbl[2], -tbl[3]};
+        int scale_10;
+        int offset_10;
+        if (NewRange != 0) {
+            for (int k = 0; k < 4; ++k) {
+                const int64_t c_full = (static_cast<int64_t>(coeff[k]) * 224) / 255;
+                coeff[k] = static_cast<int>((c_full * 1020 + 511) / 1023);
+            }
+            scale_10 = (65536 * 1020 + 511) / 1023;
+            offset_10 = 0;
+        } else {
+            scale_10 = (65536 * 255) / 219;
+            offset_10 = 64;
+        }
+
+        const int chroma_h = (Height + 1) / 2;
+        const int last_row = std::max(0, chroma_h - 1);
+        for (int py = 0; py < Height; ++py) {
+            const auto *y_row = reinterpret_cast<const uint16_t *>(
+                F->data[0] + static_cast<ptrdiff_t>(py) * F->linesize[0]);
+            const int r0 = (py <= 0) ? 0 : std::min(last_row, (py - 1) / 2);
+            const int r1 = (py <= 0) ? 0 : std::min(last_row, r0 + 1);
+            const int weight = ((py & 1) != 0) ? 1 : 3;
+            const int w0 = 4 - weight;
+            uint8_t *dst_row = Dst + static_cast<ptrdiff_t>(py) * Stride;
+
+            if (is_p010) {
+                const auto *uv_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r0) * F->linesize[1]);
+                const auto *uv_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r1) * F->linesize[1]);
+                for (int px = 0; px < Width; ++px) {
+                    const int cx2 = (px >> 1) * 2;
+                    const int au = static_cast<int>(uv_r0[cx2] >> shift);
+                    const int av = static_cast<int>(uv_r0[cx2 + 1] >> shift);
+                    const int bu = static_cast<int>(uv_r1[cx2] >> shift);
+                    const int bv = static_cast<int>(uv_r1[cx2 + 1] >> shift);
+                    const int u10 = std::clamp((au * w0 + bu * weight + 2) >> 2, 0, 1023) - 512;
+                    const int v10 = std::clamp((av * w0 + bv * weight + 2) >> 2, 0, 1023) - 512;
+                    const int y_val = std::clamp(static_cast<int>(y_row[px] >> shift), 0, 1023);
+                    const int64_t y_term = static_cast<int64_t>(y_val - offset_10) * scale_10;
+                    const int r = static_cast<int>(
+                        (y_term + static_cast<int64_t>(v10) * coeff[0] + 131072) >> 18);
+                    const int g = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[2] +
+                         static_cast<int64_t>(v10) * coeff[3] + 131072) >>
+                        18);
+                    const int b = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[1] + 131072) >> 18);
+                    dst_row[px * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                    dst_row[px * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                    dst_row[px * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                    dst_row[px * 4 + 3] = 255;
+                }
+            } else {
+                const auto *u_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r0) * F->linesize[1]);
+                const auto *u_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r1) * F->linesize[1]);
+                const auto *v_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[2] + static_cast<ptrdiff_t>(r0) * F->linesize[2]);
+                const auto *v_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[2] + static_cast<ptrdiff_t>(r1) * F->linesize[2]);
+                for (int px = 0; px < Width; ++px) {
+                    const int cx = px >> 1;
+                    const int au = static_cast<int>(u_r0[cx]);
+                    const int bu = static_cast<int>(u_r1[cx]);
+                    const int av = static_cast<int>(v_r0[cx]);
+                    const int bv = static_cast<int>(v_r1[cx]);
+                    const int u10 = std::clamp((au * w0 + bu * weight + 2) >> 2, 0, 1023) - 512;
+                    const int v10 = std::clamp((av * w0 + bv * weight + 2) >> 2, 0, 1023) - 512;
+                    const int y_val = std::clamp(static_cast<int>(y_row[px]), 0, 1023);
+                    const int64_t y_term = static_cast<int64_t>(y_val - offset_10) * scale_10;
+                    const int r = static_cast<int>(
+                        (y_term + static_cast<int64_t>(v10) * coeff[0] + 131072) >> 18);
+                    const int g = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[2] +
+                         static_cast<int64_t>(v10) * coeff[3] + 131072) >>
+                        18);
+                    const int b = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[1] + 131072) >> 18);
+                    dst_row[px * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                    dst_row[px * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                    dst_row[px * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                    dst_row[px * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+
     void Convert(const AVFrame *F, const bs_frame_props *Meta, int Width, int Height, uint8_t *Dst,
                  ptrdiff_t Stride) {
         if (!F || !Dst || !ValidRgbaLayout(Width, Height, Stride))
@@ -1561,6 +1656,13 @@ public:
         const int effective_cs = PopulateFrameProps(F, Meta, nullptr).colorspace;
         int NewCs = bs_rust_sws_colorspace(effective_cs, F->height);
         int NewRange = IsFullRange(F) ? 1 : 0;
+        if (Width == F->width && Height == F->height && F->data[0] && F->data[1] &&
+            F->linesize[0] > 0 && F->linesize[1] > 0 &&
+            (F->format == AV_PIX_FMT_P010LE ||
+             (F->format == AV_PIX_FMT_YUV420P10LE && F->data[2] && F->linesize[2] > 0))) {
+            ConvertSdr10BitDirect(F, Width, Height, NewCs, NewRange, Dst, Stride);
+            return;
+        }
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
             sws_freeContext(Sws);
             Sws = sws_getContext(Width, Height, static_cast<AVPixelFormat>(F->format), Width, Height, AV_PIX_FMT_RGBA,

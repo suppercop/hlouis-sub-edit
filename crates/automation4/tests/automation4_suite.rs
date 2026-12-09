@@ -2450,7 +2450,7 @@ local function run(subs, sel)
 
     -- table.concat oversized range / output cap
     local big = {}
-    for i = 1, 2000 do big[i] = string.rep("A", 16384) end
+    for i = 1, 2049 do big[i] = string.rep("A", 16384) end
     assert(not pcall(function() return table.concat(big) end), "table.concat >32MiB must error")
     assert(not pcall(function() return table.concat({"a"}, ",", 1, 2000000000) end), "table.concat huge j must error")
     assert(table.concat({"x", "y"}, "-") == "x-y")
@@ -2573,11 +2573,9 @@ fn re_not_bol_eol_nosub_gmatch_escaped_amp_and_coroutine_include_recovery() {
     std::fs::write(&inc_path, "this is invalid lua syntax !!!").expect("write broken inc");
 
     let script = sample_script();
-    let policy = AutomationSandboxPolicy {
-        allowed_include_dirs: vec![dir.path().to_path_buf()],
-        ..AutomationSandboxPolicy::default()
-    };
+    let policy = AutomationSandboxPolicy::default();
     let mut host = AutomationHost::new(policy, false);
+    host.configure_paths(Vec::new(), vec![dir.path().to_path_buf()], Vec::new());
     host.load_script_source(
         "re_inc_yield.lua",
         r#"
@@ -2607,9 +2605,9 @@ end)
 aegisub.register_macro("Test/BadYield", "", function()
     coroutine.yield("unexpected")
 end)
-aegisub.register_macro("Test/IncRecover", "", function()
+aegisub.register_macro("Test/IncRecover", "", function(_, sel)
     local ok = pcall(include, "inc_mod.lua")
-    if ok then return {1} end
+    if ok then return {sel[1]} end
     return nil
 end)
 "#,

@@ -117,8 +117,8 @@ fn eval_bwdif_estdif<P: SamplePlane>(
     } else {
         y + 1
     };
-    let ym3 = (y - 3).max(0);
-    let yp3 = (y + 3).min(h_isize - 1);
+    let ym3 = if y >= 3 { y - 3 } else { ym1 };
+    let yp3 = if y + 3 < h_isize { y + 3 } else { yp1 };
 
     let top3 = curr.sample(x, ym3, width, height);
     let top1 = curr.sample(x, ym1, width, height);
@@ -1161,6 +1161,46 @@ mod tests {
                 let off = y * stride + x * 2;
                 let v = u16::from_le_bytes([dst[off], dst[off + 1]]);
                 assert_eq!(v, 3600, "12-bit code clamped or combed at ({x},{y}): {v}");
+            }
+        }
+
+        // BottomFieldFirst (keeps odd rows, interpolates even rows including top-edge y=0, 2).
+        let mut bff_frame = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let code = if y % 2 == 1 {
+                    3600u16
+                } else if (6..16).contains(&x) {
+                    200u16
+                } else {
+                    3600u16
+                };
+                let b = code.to_le_bytes();
+                bff_frame[y * stride + x * 2] = b[0];
+                bff_frame[y * stride + x * 2 + 1] = b[1];
+            }
+        }
+        let mut bff_dst = vec![0u8; stride * h];
+        deinterlace_plane_u16_depth_into(
+            &bff_frame,
+            &bff_frame,
+            &bff_frame,
+            w,
+            h,
+            stride,
+            0,
+            12,
+            DeinterlaceField::BottomFieldFirst,
+            &mut bff_dst,
+        );
+        for y in (0..h).step_by(2) {
+            for x in 6..16 {
+                let off = y * stride + x * 2;
+                let v = u16::from_le_bytes([bff_dst[off], bff_dst[off + 1]]);
+                assert_eq!(
+                    v, 3600,
+                    "BFF 12-bit edge leaked combed row at ({x},{y}): {v}"
+                );
             }
         }
     }

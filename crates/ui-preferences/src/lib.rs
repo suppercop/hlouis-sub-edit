@@ -1874,7 +1874,23 @@ fn show_two_col_general_group<const ROWS: usize>(
         let (outer_rect, group_resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
         let hover_pos = group_resp.hover_pos();
         let pointer_pos = group_resp.interact_pointer_pos();
-        let clicked = group_resp.clicked();
+        let act_pos_click = hover_pos
+            .or(pointer_pos)
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        let fallback_click_pos = if !group_resp.clicked() && !group_resp.dragged() {
+            ui.input(|i| {
+                i.pointer
+                    .primary_clicked()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let clicked = group_resp.clicked()
+            || fallback_click_pos.is_some_and(|pos| {
+                outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            });
         let dragging = group_resp.dragged() || group_resp.is_pointer_button_down_on();
         let drag_delta = if dragging {
             group_resp.drag_delta()
@@ -1936,7 +1952,11 @@ fn show_two_col_general_group<const ROWS: usize>(
         }
 
         if clicked || dragging {
-            let act_pos = hover_pos.or(pointer_pos);
+            let act_pos = if clicked {
+                act_pos_click
+            } else {
+                hover_pos.or(pointer_pos)
+            };
             if let Some(pos) = act_pos {
                 for r in 0..ROWS {
                     let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
@@ -2455,6 +2475,9 @@ fn show_two_col_general_group<const ROWS: usize>(
                                     }
                                 }
                             });
+                        if popup_open && !Popup::is_id_open(ui.ctx(), *popup_id) {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -2965,7 +2988,7 @@ fn paint_cached_tint_row(
 
 pub(crate) fn show_cached_tint_row(
     ui: &mut Ui,
-    id_salt: &str,
+    (id_salt, popup_id): (&str, egui::Id),
     label: &Arc<Galley>,
     reset_lbl: &Arc<Galley>,
     default_rgba: [u8; 4],
@@ -3047,7 +3070,6 @@ pub(crate) fn show_cached_tint_row(
         );
     }
 
-    let popup_id = ui.make_persistent_id(("prefs_tint_popup", id_salt));
     Popup::menu(&swatch_resp)
         .id(popup_id)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -3897,7 +3919,9 @@ mod tests {
 
         // Toggle syntax highlighting on Interface -> updates interface setting live.
         let prev_syntax = settings.borrow().interface.enable_syntax_highlighting;
-        harness.get_by_label("Enable syntax highlighting").click();
+        harness
+            .get_by_label("Enable ASS override syntax highlighting")
+            .click();
         harness.run();
         assert_ne!(
             settings.borrow().interface.enable_syntax_highlighting,
@@ -4745,6 +4769,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn w17_15_opus_08_preferences_popups_open_select_close_on_first_click() {
         use egui::epaint::{ClippedShape, Shape};
         use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
@@ -4760,6 +4785,28 @@ mod tests {
                 }
             }
             shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        fn count_text(shapes: &[ClippedShape], needle: &str) -> usize {
+            fn walk(s: &Shape, needle: &str) -> usize {
+                match s {
+                    Shape::Text(t) => usize::from(t.galley.text() == needle),
+                    Shape::Vec(v) => v.iter().map(|c| walk(c, needle)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|cs| walk(&cs.shape, needle)).sum()
+        }
+
+        fn has_rect_at(shapes: &[ClippedShape], pt: Pos2) -> bool {
+            fn walk(s: &Shape, pt: Pos2) -> bool {
+                match s {
+                    Shape::Rect(r) => r.fill.a() > 0 && r.rect.contains(pt),
+                    Shape::Vec(v) => v.iter().any(|c| walk(c, pt)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, pt))
         }
 
         let cat = Catalog::for_locale(Locale::En);
@@ -4801,41 +4848,60 @@ mod tests {
             let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
             let mut cmds = CommandRegistry::new_default();
 
-            let mut step = |st: &mut PreferencesDialogState,
-                            cfg: &mut AppSettings,
-                            events: Vec<Event>|
+            let mut run_step = |st: &mut PreferencesDialogState,
+                                cfg: &mut AppSettings,
+                                events: Vec<Event>,
+                                settle: bool|
              -> Vec<ClippedShape> {
                 let mut out = ctx.run_ui(raw(events), |ui| {
                     let _ = show_preferences_dialog(ui, st, cfg, &mut theme_ctl, &mut cmds, &cat);
                 });
                 out.textures_delta.clear();
-                out.shapes
+                let mut shapes = out.shapes;
+                if settle {
+                    // egui 0.37 Popup runs a 1-frame invisible Area sizing pass before painting shapes
+                    // (and fast non-a11y path schedules 1 frame to switch into Popup::menu).
+                    for _ in 0..4 {
+                        if !ctx.has_requested_repaint() {
+                            break;
+                        }
+                        let mut next = ctx.run_ui(raw(Vec::new()), |ui| {
+                            let _ = show_preferences_dialog(
+                                ui,
+                                st,
+                                cfg,
+                                &mut theme_ctl,
+                                &mut cmds,
+                                &cat,
+                            );
+                        });
+                        next.textures_delta.clear();
+                        shapes = next.shapes;
+                    }
+                }
+                shapes
             };
 
-            // 1. General -> LinkedCombo ("Ask" -> click opens -> click header closes -> click opens -> click "Always")
-            let s0 = step(&mut state, &mut settings, Vec::new());
+            // 1. General -> LinkedCombo ("Ask" -> single click opens -> click header closes -> click opens -> click "Always")
+            let s0 = run_step(&mut state, &mut settings, Vec::new(), true);
             let linked_pos = find_text_rect(&s0, "Ask").expect("Ask combo").center();
-            let s1 = step(&mut state, &mut settings, click_at(linked_pos));
-            let s_open = if enable_a11y {
-                s1
-            } else {
-                step(&mut state, &mut settings, Vec::new())
-            };
+            let s_open = run_step(&mut state, &mut settings, click_at(linked_pos), true);
             let always_pos = find_text_rect(&s_open, "Always")
                 .expect("LinkedCombo Always option visible")
                 .center();
             // Clicking header while open MUST close on first click (no double-toggle!).
-            let s_closed = step(&mut state, &mut settings, click_at(linked_pos));
+            let s_closed = run_step(&mut state, &mut settings, click_at(linked_pos), false);
             assert!(
                 find_text_rect(&s_closed, "Always").is_none(),
                 "LinkedCombo must close on first click (a11y={enable_a11y})"
             );
             // Re-open and select Always.
-            let _ = step(&mut state, &mut settings, click_at(linked_pos));
-            if !enable_a11y {
-                let _ = step(&mut state, &mut settings, Vec::new());
-            }
-            let _ = step(&mut state, &mut settings, click_at(always_pos));
+            let s_reopen = run_step(&mut state, &mut settings, click_at(linked_pos), true);
+            assert!(
+                find_text_rect(&s_reopen, "Always").is_some(),
+                "LinkedCombo must re-open on first click after closing (a11y={enable_a11y})"
+            );
+            let _ = run_step(&mut state, &mut settings, click_at(always_pos), true);
             assert_eq!(
                 settings.general.autoload_linked_files,
                 LinkedFilesMode::Always
@@ -4843,92 +4909,76 @@ mod tests {
 
             // 2. Interface -> Hidden tag marker (`show_cached_closed_combo`) + Tint swatch (`show_cached_tint_row`)
             state.active_page = PrefsPage::InterfaceColours;
-            let i0 = step(&mut state, &mut settings, Vec::new());
+            let i0 = run_step(&mut state, &mut settings, Vec::new(), true);
             let marker_pos = find_text_rect(&i0, "Aegisub circle")
                 .expect("marker combo")
                 .center();
-            let i1 = step(&mut state, &mut settings, click_at(marker_pos));
-            let i_open = if enable_a11y {
-                i1
-            } else {
-                step(&mut state, &mut settings, Vec::new())
-            };
+            let i_open = run_step(&mut state, &mut settings, click_at(marker_pos), true);
             let dot_pos = find_text_rect(&i_open, "Small dot")
                 .expect("Small dot option visible")
                 .center();
             // Click header to close cleanly on first click!
-            let i_closed = step(&mut state, &mut settings, click_at(marker_pos));
+            let i_closed = run_step(&mut state, &mut settings, click_at(marker_pos), false);
             assert!(
                 find_text_rect(&i_closed, "Small dot").is_none(),
                 "marker combo must close on first click (a11y={enable_a11y})"
             );
             // Re-open & select Small dot!
-            let _ = step(&mut state, &mut settings, click_at(marker_pos));
-            if !enable_a11y {
-                let _ = step(&mut state, &mut settings, Vec::new());
-            }
-            let _ = step(&mut state, &mut settings, click_at(dot_pos));
+            let _ = run_step(&mut state, &mut settings, click_at(marker_pos), true);
+            let _ = run_step(&mut state, &mut settings, click_at(dot_pos), true);
             assert_eq!(
                 settings.interface.hidden_tag_marker,
                 HiddenTagMarker::SmallDot
             );
 
             // Tint swatch (Grid header tint): swatch starts ~8px right of label with width 28px.
-            let i_hdr = step(&mut state, &mut settings, Vec::new());
+            let i_hdr = run_step(&mut state, &mut settings, Vec::new(), true);
+            let baseline_bundled_fonts = count_text(&i_hdr, "HLouis Sans (Bundled)");
+            assert_eq!(baseline_bundled_fonts, 2);
             let hdr_lbl_rect =
                 find_text_rect(&i_hdr, "Grid header tint:").expect("Grid header tint label");
             let swatch_pos = Pos2::new(hdr_lbl_rect.max.x + 20.0, hdr_lbl_rect.center().y);
-            let _ = step(&mut state, &mut settings, click_at(swatch_pos));
-            if !enable_a11y {
-                let _ = step(&mut state, &mut settings, Vec::new());
-            }
-            let hdr_popup_id = ctx.make_persistent_id(("prefs_tint_popup", "grid_hdr"));
+            let popup_probe = Pos2::new(swatch_pos.x, hdr_lbl_rect.max.y + 18.0);
+            let i_hdr_open = run_step(&mut state, &mut settings, click_at(swatch_pos), true);
             assert!(
-                Popup::is_id_open(&ctx, hdr_popup_id),
-                "tint popup must stay open after first click (a11y={enable_a11y})"
+                Popup::is_any_open(&ctx) && has_rect_at(&i_hdr_open, popup_probe),
+                "tint popup must stay open and render swatch content after first click (a11y={enable_a11y})"
             );
             // Click swatch again to close on first click!
-            let _ = step(&mut state, &mut settings, click_at(swatch_pos));
+            let _ = run_step(&mut state, &mut settings, click_at(swatch_pos), false);
             assert!(
-                !Popup::is_id_open(&ctx, hdr_popup_id),
+                !Popup::is_any_open(&ctx),
                 "tint popup must close on first header click (a11y={enable_a11y})"
             );
 
-            // Grid font combo (`grid_font_face`) opens & closes on first click too.
+            // Grid font combo (`grid_font_face`) opens & renders popup items + closes on first click.
             let gr_lbl_rect = find_text_rect(&i_hdr, "Grid font:").expect("Grid font label");
             let gr_box_pos = Pos2::new(gr_lbl_rect.max.x + 24.0, gr_lbl_rect.center().y);
-            let _ = step(&mut state, &mut settings, click_at(gr_box_pos));
-            if !enable_a11y {
-                let _ = step(&mut state, &mut settings, Vec::new());
-            }
-            let gr_popup_id = ctx.make_persistent_id(("pref_cached_combo_popup", "grid_font_face"));
+            let i_gr_open = run_step(&mut state, &mut settings, click_at(gr_box_pos), true);
             assert!(
-                Popup::is_id_open(&ctx, gr_popup_id),
-                "grid_font_face combo must open on first click (a11y={enable_a11y})"
+                Popup::is_any_open(&ctx)
+                    && count_text(&i_gr_open, "HLouis Sans (Bundled)") > baseline_bundled_fonts,
+                "grid_font_face combo must open and render options on first click (a11y={enable_a11y})"
             );
-            let _ = step(&mut state, &mut settings, click_at(gr_box_pos));
+            let _ = run_step(&mut state, &mut settings, click_at(gr_box_pos), false);
             assert!(
-                !Popup::is_id_open(&ctx, gr_popup_id),
+                !Popup::is_any_open(&ctx),
                 "grid_font_face combo must close on first click (a11y={enable_a11y})"
             );
 
-            // Edit Box font combo (`edit_box_font_face`) opens & closes on first click too.
+            // Edit Box font combo (`edit_box_font_face`) opens & renders popup items + closes on first click.
             let eb_lbl_rect =
                 find_text_rect(&i_hdr, "Edit Box font:").expect("Edit Box font label");
             let eb_box_pos = Pos2::new(eb_lbl_rect.max.x + 24.0, eb_lbl_rect.center().y);
-            let _ = step(&mut state, &mut settings, click_at(eb_box_pos));
-            if !enable_a11y {
-                let _ = step(&mut state, &mut settings, Vec::new());
-            }
-            let eb_popup_id =
-                ctx.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face"));
+            let i_eb_open = run_step(&mut state, &mut settings, click_at(eb_box_pos), true);
             assert!(
-                Popup::is_id_open(&ctx, eb_popup_id),
-                "edit_box_font_face combo must open on first click (a11y={enable_a11y})"
+                Popup::is_any_open(&ctx)
+                    && count_text(&i_eb_open, "HLouis Sans (Bundled)") > baseline_bundled_fonts,
+                "edit_box_font_face combo must open and render options on first click (a11y={enable_a11y})"
             );
-            let _ = step(&mut state, &mut settings, click_at(eb_box_pos));
+            let _ = run_step(&mut state, &mut settings, click_at(eb_box_pos), false);
             assert!(
-                !Popup::is_id_open(&ctx, eb_popup_id),
+                !Popup::is_any_open(&ctx),
                 "edit_box_font_face combo must close on first click (a11y={enable_a11y})"
             );
         }

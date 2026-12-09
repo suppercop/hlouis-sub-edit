@@ -1352,36 +1352,50 @@ mod tests {
         let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
         let mut st = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
         st.multi_mode = MultiTrackMode::SeparateScripts;
-        st.picker.set_selected(0, true);
-        st.picker.set_selected(1, true);
+        for trk in tracks.iter().take(2) {
+            if !st.picker.is_selected(trk.number) {
+                st.picker.toggle_select(trk.number);
+            }
+        }
 
         let en = Catalog::for_locale(Locale::En);
         let vi = Catalog::for_locale(Locale::Vi);
-        for (loc_name, cat) in [("en", en), ("vi", vi)] {
+        let fonts = ui_theme::build_fast_font_definitions();
+        for (loc_name, cat, hint_needle) in
+            [("en", en, "Secondary Subtitle"), ("vi", vi, "Phụ đề phụ")]
+        {
+            let summary_prefix = cat
+                .get("mkv-import-selected-tracks")
+                .unwrap_or("Selected tracks: ")
+                .trim_end()
+                .to_owned();
             let st_cell = Rc::new(RefCell::new(st.clone()));
             let st_ui = Rc::clone(&st_cell);
+            let fonts_ui = fonts.clone();
+            let mut inited = false;
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(800.0, 560.0))
                 .with_accessibility_check(false)
                 .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_ui.clone());
+                        inited = true;
+                    }
                     let mut open = true;
                     let mut g = st_ui.borrow_mut();
                     let _ = show_mkv_import_window(ui.ctx(), &mut open, &mut g, &cat);
                 });
             harness.run();
             assert!(
-                harness.query_by_label_contains("#1").is_some(),
+                harness
+                    .query_by_label_contains(&format!("{summary_prefix} #1"))
+                    .is_some(),
                 "{loc_name}: missing selected track #1 summary"
             );
-            let hint = harness
-                .query_by_label_contains("Secondary Subtitle")
-                .is_some();
-            if loc_name == "en" {
-                assert!(
-                    hint,
-                    "EN Separate-mode hint must warn about Secondary Subtitle replacement"
-                );
-            }
+            assert!(
+                harness.query_by_label_contains(hint_needle).is_some(),
+                "{loc_name}: Separate-mode hint must warn about Secondary Subtitle replacement"
+            );
         }
     }
 }

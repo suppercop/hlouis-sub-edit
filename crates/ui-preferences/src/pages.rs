@@ -909,14 +909,13 @@ impl InterfaceGalleyCache {
 
 fn show_cached_closed_combo(
     ui: &mut Ui,
-    id_salt: &str,
+    (id_salt, popup_id): (&str, egui::Id),
     label: &Arc<Galley>,
     selected_galley: &Arc<Galley>,
     max_box_w: f32,
     has_accesskit: bool,
     popup_content: impl FnOnce(&mut Ui),
 ) {
-    let popup_id = ui.make_persistent_id(("pref_cached_combo_popup", id_salt));
     let pad = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
     let arrow_w = 14.0_f32;
@@ -1500,14 +1499,29 @@ fn show_fast_iface_two_col<const ROWS: usize>(
     let (outer_rect, resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
 
     let hover_pos = resp.hover_pos();
-    let clicked = resp.clicked();
     let dragging = resp.dragged() || resp.is_pointer_button_down_on();
+    let fallback_click_pos = if !resp.clicked() && !resp.dragged() {
+        ui.input(|i| {
+            i.pointer
+                .primary_clicked()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        })
+    } else {
+        None
+    };
+    let clicked = resp.clicked()
+        || fallback_click_pos.is_some_and(|pos| {
+            outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+        });
     let drag_delta = if dragging {
         f64::from(resp.drag_delta().x - resp.drag_delta().y)
     } else {
         0.0
     };
-    let act_pos = hover_pos.or_else(|| resp.interact_pointer_pos());
+    let act_pos = hover_pos
+        .or_else(|| resp.interact_pointer_pos())
+        .or_else(|| ui.input(|i| i.pointer.interact_pos()));
     let mut hovered_part: Option<(usize, usize, u8)> = None;
 
     let origin_at = |r: usize, c: usize| {
@@ -2044,6 +2058,35 @@ fn grid_font_col_split(
     (col0_w, col1_w, gr_max_w)
 }
 
+struct InterfacePopupIds {
+    edit_box_font: egui::Id,
+    hidden_tag_marker: egui::Id,
+    grid_font: egui::Id,
+    grid_hdr_tint: egui::Id,
+    grid_linenum_tint: egui::Id,
+}
+
+impl InterfacePopupIds {
+    fn from_page_ui(ui: &Ui) -> Self {
+        Self {
+            edit_box_font: ui.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face")),
+            hidden_tag_marker: ui
+                .make_persistent_id(("pref_cached_combo_popup", "hidden_tag_marker")),
+            grid_font: ui.make_persistent_id(("pref_cached_combo_popup", "grid_font_face")),
+            grid_hdr_tint: ui.make_persistent_id(("prefs_tint_popup", "grid_hdr")),
+            grid_linenum_tint: ui.make_persistent_id(("prefs_tint_popup", "grid_linenum")),
+        }
+    }
+
+    fn any_open(&self, ctx: &egui::Context) -> bool {
+        Popup::is_id_open(ctx, self.edit_box_font)
+            || Popup::is_id_open(ctx, self.hidden_tag_marker)
+            || Popup::is_id_open(ctx, self.grid_font)
+            || Popup::is_id_open(ctx, self.grid_hdr_tint)
+            || Popup::is_id_open(ctx, self.grid_linenum_tint)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn show_interface_page_fast(
     ui: &mut Ui,
@@ -2051,6 +2094,7 @@ fn show_interface_page_fast(
     settings: &mut AppSettings,
     theme_ctl: &mut ui_theme::ThemeController,
     cache: &mut InterfaceGalleyCache,
+    popup_ids: &InterfacePopupIds,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
     if show_fast_eye_group(ui, state, settings, cache) {
@@ -2092,11 +2136,11 @@ fn show_interface_page_fast(
         HiddenTagMarker::AegisubSun => 2,
         HiddenTagMarker::None => 3,
     };
-    let eb_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face"));
-    let mk_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "hidden_tag_marker"));
-    let gr_popup_id = ui.make_persistent_id(("pref_cached_combo_popup", "grid_font_face"));
-    let hdr_popup_id = ui.make_persistent_id(("prefs_tint_popup", "grid_hdr"));
-    let ln_popup_id = ui.make_persistent_id(("prefs_tint_popup", "grid_linenum"));
+    let eb_popup_id = popup_ids.edit_box_font;
+    let mk_popup_id = popup_ids.hidden_tag_marker;
+    let gr_popup_id = popup_ids.grid_font;
+    let hdr_popup_id = popup_ids.grid_hdr_tint;
+    let ln_popup_id = popup_ids.grid_linenum_tint;
 
     let avail_w = ui.available_width().max(280.0);
     let inner_w = (avail_w - 16.0).max(264.0);
@@ -2276,25 +2320,11 @@ pub(crate) fn show_interface_page(
         .take()
         .unwrap_or_else(|| InterfaceGalleyCache::build(ui, catalog));
 
-    let any_popup_open = Popup::is_id_open(
-        ui.ctx(),
-        ui.make_persistent_id(("pref_cached_combo_popup", "edit_box_font_face")),
-    ) || Popup::is_id_open(
-        ui.ctx(),
-        ui.make_persistent_id(("pref_cached_combo_popup", "hidden_tag_marker")),
-    ) || Popup::is_id_open(
-        ui.ctx(),
-        ui.make_persistent_id(("pref_cached_combo_popup", "grid_font_face")),
-    ) || Popup::is_id_open(
-        ui.ctx(),
-        ui.make_persistent_id(("prefs_tint_popup", "grid_hdr")),
-    ) || Popup::is_id_open(
-        ui.ctx(),
-        ui.make_persistent_id(("prefs_tint_popup", "grid_linenum")),
-    );
+    let popup_ids = InterfacePopupIds::from_page_ui(ui);
+    let any_popup_open = popup_ids.any_open(ui.ctx());
 
     if !has_accesskit && state.active_drag_slot.is_none() && !any_popup_open {
-        show_interface_page_fast(ui, state, settings, theme_ctl, &mut cache);
+        show_interface_page_fast(ui, state, settings, theme_ctl, &mut cache, &popup_ids);
         state.chrome_cache.interface = Some(cache);
         return;
     }
@@ -2415,7 +2445,7 @@ pub(crate) fn show_interface_page(
             .unwrap_or("HLouis Sans (Bundled)");
         show_cached_closed_combo(
             &mut c0,
-            "edit_box_font_face",
+            ("edit_box_font_face", popup_ids.edit_box_font),
             &cache.editbox_font_lbl,
             &eb_face_galley,
             (col_w - cache.editbox_font_lbl.size().x - 8.0).max(90.0),
@@ -2625,7 +2655,7 @@ pub(crate) fn show_interface_page(
         let marker_sel = Arc::clone(&cache.marker_galleys[marker_idx]);
         show_cached_closed_combo(
             &mut c0,
-            "hidden_tag_marker",
+            ("hidden_tag_marker", popup_ids.hidden_tag_marker),
             &cache.hidden_marker_lbl,
             &marker_sel,
             135.0,
@@ -2657,7 +2687,7 @@ pub(crate) fn show_interface_page(
         c1.horizontal(|ui| {
             show_cached_closed_combo(
                 ui,
-                "grid_font_face",
+                ("grid_font_face", popup_ids.grid_font),
                 &cache.grid_font_lbl,
                 &grid_face_galley,
                 gr_max_w,
@@ -2711,7 +2741,7 @@ pub(crate) fn show_interface_page(
         // Row 3: Grid header tint | Line-number column tint
         show_cached_tint_row(
             &mut c0,
-            "grid_hdr",
+            ("grid_hdr", popup_ids.grid_hdr_tint),
             &cache.header_tint_lbl,
             &cache.reset_btn,
             [165, 207, 231, 255],
@@ -2720,7 +2750,7 @@ pub(crate) fn show_interface_page(
         );
         show_cached_tint_row(
             &mut c1,
-            "grid_linenum",
+            ("grid_linenum", popup_ids.grid_linenum_tint),
             &cache.linenum_tint_lbl,
             &cache.reset_btn,
             [196, 236, 201, 255],
@@ -2731,6 +2761,10 @@ pub(crate) fn show_interface_page(
         let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
         let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
     });
+
+    if any_popup_open && !popup_ids.any_open(ui.ctx()) {
+        ui.ctx().request_repaint();
+    }
 
     state.chrome_cache.interface = Some(cache);
 }

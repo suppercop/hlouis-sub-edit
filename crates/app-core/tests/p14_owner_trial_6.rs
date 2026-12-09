@@ -216,7 +216,6 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
         ActiveDialog::StyleManager,
         ActiveDialog::Preferences,
         ActiveDialog::MkvImport,
-        ActiveDialog::StyleEditor,
         ActiveDialog::TemplateDoctor,
         ActiveDialog::ShiftTimes,
     ] {
@@ -227,6 +226,10 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
             "dialog {dlg:?} size {sz:?} is not 16:9 (ratio={ratio})"
         );
     }
+    assert_eq!(
+        ActiveDialog::StyleEditor.default_size(),
+        egui::Vec2::new(700.0, 445.0)
+    );
     assert_eq!(
         ActiveDialog::Hotkeys.default_size(),
         egui::Vec2::new(780.0, 540.0)

@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn resizable_modal_keeps_default_width_against_expanding_children() {
         let pal = theme::palette(theme::ThemeSpec::Light);
-        let win_id = Id::new("test_resizable_modal_compact");
+        let win_id = Id::unique("test_resizable_modal_compact");
         let rect_cell = std::rc::Rc::new(std::cell::Cell::new(Rect::NOTHING));
         let rect_ui = std::rc::Rc::clone(&rect_cell);
         let mut harness = egui_kittest::Harness::builder()

@@ -1065,8 +1065,8 @@ mod tests {
 
     #[test]
     fn ssa_distinguishes_v4_plus_alignment_preserves_garbage_extradata_and_escapes_newlines() {
-        let mixed = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nAudio File: clip.mkv\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: TopMid,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,-1,0,110,100,1,0,1,2,1,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,TopMid,,0,0,0,,{=1}Line A\nLine B\n\n[Aegisub Extradata]\nData: 1,k,eVal\n";
-        let (parsed, warnings) = open_ssa(mixed).expect("open mixed v4+ ssa");
+        let mixed = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nAudio File: clip.mkv\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: TopMid,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,-1,0,110,100,1,0,1,2,1,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,TopMid,,0,0,0,,{=1}Line A\\NLine B\n\n[Aegisub Extradata]\nData: 1,k,eVal\n";
+        let (mut parsed, warnings) = open_ssa(mixed).expect("open mixed v4+ ssa");
         assert!(warnings.is_empty(), "{warnings:?}");
         let st = parsed.styles().next().expect("TopMid style");
         // [V4+ Styles] alignment 8 must NOT be remapped through ssa_to_ass_alignment!
@@ -1074,10 +1074,18 @@ mod tests {
         assert_eq!(st.underline(), -1);
         assert!((st.scale_x() - 110.0).abs() < 1e-6);
 
+        // Also ensure literal '\n' / "\r\n" in in-memory event text escapes to `\N` in write_ssa.
+        if let Some(ev) = parsed.events_section_mut().and_then(|s| s.get_event_mut(0)) {
+            ev.set_text("{=1}Line A\nLine B\r\nLine C");
+        }
+
         let exported = write_ssa(&parsed);
         assert!(exported.contains("[Aegisub Project Garbage]\nAudio File: clip.mkv"));
         assert!(exported.contains("[Aegisub Extradata]\nData: 1,k,eVal"));
-        assert!(exported.contains(r"{=1}Line A\NLine B"), "{exported}");
+        assert!(
+            exported.contains(r"{=1}Line A\NLine B\NLine C"),
+            "{exported}"
+        );
 
         let (rt, _) = open_ssa(&exported).expect("reopen exported ssa");
         assert_eq!(rt.styles().next().unwrap().alignment(), 8);

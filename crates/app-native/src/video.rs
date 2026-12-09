@@ -359,11 +359,12 @@ impl NativeVideo {
         if let Some(mut f) = frame {
             if let Some(ref yuv) = f.yuv
                 && let (Ok(w), Ok(h)) = (usize::try_from(f.width), usize::try_from(f.height))
-                && let Some(rgba) = render_ready_yuv_full_rgba(&f, yuv, w, h, true)
+                && let Some(mut rgba) = render_ready_yuv_full_rgba(&f, yuv, w, h, true)
             {
                 f.yuv = None;
+                f.preview_image =
+                    crate::video_player::prepare_preview_image(&mut rgba, f.width, f.height);
                 f.rgba = rgba;
-                f.preview_image = None;
                 self.finish_frame(f, true);
                 return;
             }
@@ -1381,7 +1382,7 @@ impl HdrParams {
 #[allow(clippy::cast_precision_loss)]
 fn ign_dither_srgb(px: usize, py: usize) -> f32 {
     let dot = (px as f32) * 0.067_110_56 + (py as f32) * 0.005_837_15;
-    let n = (52.982_918_9 * dot.fract()).fract();
+    let n = (52.982_918 * dot.fract()).fract();
     (n - 0.5) / 255.0
 }
 
@@ -1731,16 +1732,16 @@ fn interleave_semiplanar_uv(
     uv_pack_stride: usize,
 ) -> Option<(Vec<u8>, usize)> {
     let tight_uv_stride = ch_w.checked_mul(bps * 2)?;
-    let mut out_uv = vec![0u8; ch_h.checked_mul(tight_uv_stride)?];
+    let mut packed_uv = vec![0u8; ch_h.checked_mul(tight_uv_stride)?];
     for row in 0..ch_h {
         for cx in 0..ch_w {
             let s = row * uv_pack_stride + cx * bps;
             let d = row * tight_uv_stride + cx * bps * 2;
-            out_uv[d..d + bps].copy_from_slice(&out_u[s..s + bps]);
-            out_uv[d + bps..d + bps * 2].copy_from_slice(&out_v[s..s + bps]);
+            packed_uv[d..d + bps].copy_from_slice(&out_u[s..s + bps]);
+            packed_uv[d + bps..d + bps * 2].copy_from_slice(&out_v[s..s + bps]);
         }
     }
-    Some((out_uv, tight_uv_stride))
+    Some((packed_uv, tight_uv_stride))
 }
 
 fn deinterlace_semiplanar_yuv(
@@ -1832,9 +1833,9 @@ fn deinterlace_semiplanar_yuv(
         uv_pack_stride,
         &mut out_v,
     );
-    let (out_uv, tight_uv_stride) =
+    let (packed_uv, tight_uv_stride) =
         interleave_semiplanar_uv(&out_u, &out_v, curr.ch_w, curr.ch_h, bps, uv_pack_stride)?;
-    Some((packed_y, out_uv, y_row_bytes, tight_uv_stride))
+    Some((packed_y, packed_uv, y_row_bytes, tight_uv_stride))
 }
 
 fn resolve_neighbor_yuv_view<'a>(
@@ -1853,14 +1854,13 @@ fn resolve_neighbor_yuv_view<'a>(
         let p0 = &owned.planes[0];
         let p1 = &owned.planes[1];
         (p0.raw_slice(), p1.raw_slice(), p0.stride(), p1.stride())
-    } else if let Some(flat_vec) = flat {
+    } else {
+        let flat_vec = flat?;
         let stride_y = usize::try_from(yuv.strides[0]).ok()?;
         let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
         let len_y = stride_y.checked_mul(h)?;
         let (luma, chroma) = flat_vec.split_at_checked(len_y)?;
         (luma, chroma, stride_y, stride_uv)
-    } else {
-        return None;
     };
     Some(YuvPlaneView {
         luma,
@@ -1888,7 +1888,9 @@ fn render_ready_yuv_full_rgba(
     }
     let total_bytes = w.checked_mul(h)?.checked_mul(4)?;
     let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
-    let deint_backing = if yuv.deinterlace != render::yuv::DeinterlaceField::Off {
+    let deint_backing = if yuv.deinterlace == render::yuv::DeinterlaceField::Off {
+        None
+    } else {
         let prev = resolve_neighbor_yuv_view(
             yuv.hw_prev.as_deref(),
             yuv.prev_planes.as_deref(),
@@ -1911,8 +1913,6 @@ fn render_ready_yuv_full_rgba(
             h,
             yuv.deinterlace,
         )?)
-    } else {
-        None
     };
     let effective_planes = if let Some((ref dy, ref duv, sy, suv)) = deint_backing {
         YuvPlaneView {
@@ -1997,18 +1997,18 @@ fn apply_anamorphic_sar_snapshot(
     let scale_x = (sw as f64) / (dw as f64);
     let scale_y = (sh as f64) / (dh as f64);
     for dy in 0..dh {
-        let sy_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f64);
-        let y0 = (sy_f.floor() as usize).min(max_y);
+        let src_row_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f64);
+        let y0 = (src_row_f.floor() as usize).min(max_y);
         let y1 = (y0 + 1).min(max_y);
-        let fy = (sy_f - y0 as f64) as f32;
+        let fy = (src_row_f - y0 as f64) as f32;
         let row0 = &rgba[y0 * sw * 4..(y0 + 1) * sw * 4];
         let row1 = &rgba[y1 * sw * 4..(y1 + 1) * sw * 4];
         let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
         for dx in 0..dw {
-            let sx_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f64);
-            let x0 = (sx_f.floor() as usize).min(max_x);
+            let src_col_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f64);
+            let x0 = (src_col_f.floor() as usize).min(max_x);
             let x1 = (x0 + 1).min(max_x);
-            let fx = (sx_f - x0 as f64) as f32;
+            let fx = (src_col_f - x0 as f64) as f32;
             let w00 = (1.0 - fx) * (1.0 - fy);
             let w10 = fx * (1.0 - fy);
             let w01 = (1.0 - fx) * fy;
@@ -3785,7 +3785,7 @@ mod tests {
         assert!(video.hdr_surface.is_none());
         let latest = video.latest.as_ref().expect("fallback frame rendered");
         assert!(latest.yuv.is_none());
-        assert!(!latest.software_rgba().is_empty());
+        assert_ne!(latest.software_rgba().len(), 0);
         assert!(
             video.frame_image(0).is_some(),
             "software ColorImage must be ready"

@@ -2035,7 +2035,7 @@ mod tests {
             )),
         ]);
 
-        let cmd = recombine_doubles(&script).expect("recombine");
+        let cmd = recombine_lines(&script, &[0, 1]).expect("recombine");
         cmd.apply(&mut script).expect("apply recombine");
         let texts: Vec<_> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["{=5}First", "Middle", "Last"]);

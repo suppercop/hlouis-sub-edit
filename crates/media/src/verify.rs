@@ -1426,12 +1426,13 @@ mod w17_verify_tests {
         let prefix = root.join("nested").join("cache").join("deadbeef");
         assert!(!prefix.parent().unwrap().exists());
         let obj = cache_object(&prefix, "audio").expect("cache_object must create missing dir");
-        assert!(!obj.is_empty());
+        assert_ne!(obj.len(), 0);
         assert!(prefix.parent().unwrap().is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn h13_05_prune_after_repair_preserves_valid_sibling_track_indices() {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;

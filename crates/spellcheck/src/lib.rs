@@ -2237,6 +2237,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn opus_11_clearing_or_switching_user_dict_dir_unloads_prior_overrides_and_allows_retry() {
         let base = std::env::temp_dir().join(format!(
             "hlouis-spell-unload-{}-{}",

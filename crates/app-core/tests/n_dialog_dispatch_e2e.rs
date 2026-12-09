@@ -152,7 +152,32 @@ fn shift_times_frames_without_video_surfaces_error_and_stays_open() {
         a.shell.dialogs.models.shift_times.frames = 10;
     }
 
-    click_dialog_button(&app, "OK");
+    // H10A-06: rendering ShiftTimes without video safely coerces disabled Frames radio to Time.
+    click_dialog_button(&app, "Cancel");
+    {
+        let a = app.borrow();
+        assert_eq!(
+            a.shell.dialogs.models.shift_times.mode,
+            ShiftModeKind::Time,
+            "H10A-06: ShiftTimes UI must fall back from disabled Frames mode to Time without video"
+        );
+    }
+
+    // Programmatic/command dispatch in Frames mode without video still rejects, keeps dialog open,
+    // and surfaces an inline error (never silent).
+    {
+        let mut a = app.borrow_mut();
+        a.shell.dialogs.models.shift_times.mode = ShiftModeKind::Frames;
+        a.shell.dialogs.models.shift_times.frames = 10;
+        a.shell
+            .pending_commands
+            .push("dialog/shift_times/apply".to_owned());
+    }
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.borrow_mut().show(ui, &ZeroClock);
+    });
+    out.textures_delta.clear();
 
     let a = app.borrow();
     assert_eq!(
@@ -225,16 +250,49 @@ fn find_next_replace_one_and_replace_all_work_through_ui_and_undo() {
         assert_eq!(event_text(&a, 2), "Goodbye world");
     }
 
-    // 4. Invalid regex must surface error (never silent).
+    // 4. Invalid regex must surface error inline (H10A-08) and via command dispatch (never silent).
     {
         let mut a = app.borrow_mut();
         a.shell.dialogs.models.find_replace.query = "[unclosed".to_owned();
         a.shell.dialogs.models.find_replace.use_regex = true;
     }
-    click_dialog_button(&app, "Replace All");
+    {
+        let app_ui = Rc::clone(&app);
+        let mut ctx_fonts_installed = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut a = app_ui.borrow_mut();
+                if !ctx_fonts_installed {
+                    a.shell.theme.install_fonts(ui.ctx());
+                    ctx_fonts_installed = true;
+                }
+                a.show(ui, &ZeroClock);
+            });
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .query_by_label("Invalid regular expression.")
+                .is_some(),
+            "H10A-08: invalid regex must display inline error inside FindReplace dialog"
+        );
+    }
+    {
+        let mut a = app.borrow_mut();
+        a.shell
+            .pending_commands
+            .push("dialog/find/replace_all".to_owned());
+    }
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.borrow_mut().show(ui, &ZeroClock);
+    });
+    out.textures_delta.clear();
     assert!(
         app.borrow().shell.pending_error.is_some(),
-        "invalid regex must set pending_error"
+        "invalid regex command dispatch must set pending_error"
     );
 }
 

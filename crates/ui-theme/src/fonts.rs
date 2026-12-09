@@ -299,13 +299,18 @@ pub fn apply_polarity_to_font_definitions(defs: &mut FontDefinitions, dark_mode:
 const CTX_FONT_DEFS_ID: &str = "hlouis_ui_theme_font_defs";
 const CTX_CUSTOM_FACES_ID: &str = "hlouis_ui_theme_custom_faces";
 
+fn ctx_fonts_active(ctx: &egui::Context) -> bool {
+    ctx.cumulative_pass_nr() > 0
+        || ctx.memory(|m| m.areas().is_visible(&egui::LayerId::background()))
+}
+
 fn read_ctx_font_defs(ctx: &egui::Context) -> Option<FontDefinitions> {
     let key = egui::Id::unique(CTX_FONT_DEFS_ID);
     if let Some(cached) = ctx.data(|d| d.get_temp::<FontDefinitions>(key)) {
         return Some(cached);
     }
     // `ctx.fonts(...)` panics in egui 0.37 before the first `Context::run()` pass.
-    if ctx.cumulative_pass_nr() > 0 {
+    if ctx_fonts_active(ctx) {
         return Some(ctx.fonts(|f| f.definitions().clone()));
     }
     None
@@ -358,7 +363,7 @@ pub fn sync_ctx_font_polarity(ctx: &egui::Context, dark_mode: bool) -> bool {
 
     let needs_update = match cached_needs {
         Some(v) => v,
-        None if ctx.cumulative_pass_nr() > 0 => ctx.fonts(|f| {
+        None if ctx_fonts_active(ctx) => ctx.fonts(|f| {
             let defs = f.definitions();
             defs.font_data.contains_key(target)
                 && [
@@ -975,7 +980,7 @@ pub fn register_custom_font_families(
                 .map(|defs| defs_aligned(&defs))
         })
         .unwrap_or_else(|| {
-            if ctx.cumulative_pass_nr() > 0 {
+            if ctx_fonts_active(ctx) {
                 ctx.fonts(|f| defs_aligned(f.definitions()))
             } else {
                 false
@@ -1022,8 +1027,14 @@ pub fn register_custom_font_families(
 /// under a dedicated preview [`FontFamily::Name`] so font picker dialogs can preview the selected
 /// typeface cleanly without affecting UI/Grid/`EditBox` font families.
 ///
+/// Because `egui::Context::set_fonts` activates new [`FontDefinitions`] on the next `begin_pass`
+/// once any text has been laid out in the current pass, this returns `Some(fam)` **only** when
+/// `fam` is already active in `epaint::Fonts`. When registering `face` for the first time, it
+/// installs the updated definitions, requests a repaint, and returns `None` so the caller safely
+/// renders with its fallback family until the next pass.
+///
 /// Returns `None` when `face` resolves to the bundled `HLouis Sans` font or is not installed.
-/// Skips `ctx.set_fonts` when the preview family is already registered.
+/// Skips `ctx.set_fonts` when the preview family is already active.
 #[must_use]
 pub fn ensure_preview_font_family(
     ctx: &egui::Context,
@@ -1032,21 +1043,16 @@ pub fn ensure_preview_font_family(
 ) -> Option<FontFamily> {
     let (key, data) = load_cached_system_font(face)?;
     let fam = FontFamily::Name(Arc::from(key.as_str()));
-    let bundled = bundled_ui_font_key(dark_mode);
-    let already_registered = if ctx.cumulative_pass_nr() > 0 {
-        ctx.fonts(|f| {
+    let already_active = ctx_fonts_active(ctx)
+        && ctx.fonts(|f| {
             let defs = f.definitions();
             defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
-        })
-    } else {
-        read_ctx_font_defs(ctx).is_some_and(|defs| {
-            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
-        })
-    };
-    if already_registered {
+        });
+    if already_active {
         return Some(fam);
     }
 
+    let bundled = bundled_ui_font_key(dark_mode);
     let mut defs = read_ctx_font_defs(ctx)
         .unwrap_or_else(|| build_fast_font_definitions_for_polarity(dark_mode));
     ensure_bundled_font_data(&mut defs);
@@ -1057,9 +1063,10 @@ pub fn ensure_preview_font_family(
         .unwrap_or_else(|| vec![bundled.to_owned()]);
     let chain = build_widget_family_chain(Some(key.as_str()), bundled, &prop_chain);
     defs.font_data.insert(key, data);
-    defs.families.insert(fam.clone(), chain);
+    defs.families.insert(fam, chain);
     install_font_definitions(ctx, defs);
-    Some(fam)
+    ctx.request_repaint();
+    None
 }
 
 #[cfg(test)]
@@ -1075,5 +1082,112 @@ mod tests {
         assert_ne!(a, c);
         assert_ne!(b, c);
         assert_eq!(a, sanitize_custom_font_key("メイリオ"));
+    }
+
+    #[test]
+    fn ensure_preview_font_family_defers_until_active_and_never_panics_mid_frame() {
+        let preview_face = if is_system_font_installed("Arial") {
+            "Arial".to_owned()
+        } else if let Some(first_sys) = installed_system_font_families().into_iter().nth(1) {
+            first_sys
+        } else {
+            return;
+        };
+
+        // Pre-run call before Context::run_ui() must not panic on ctx.fonts(...) and defers cleanly.
+        let pre_ctx = egui::Context::default();
+        assert_eq!(
+            ensure_preview_font_family(&pre_ctx, DEFAULT_UI_FONT_NAME, false),
+            None
+        );
+        assert_eq!(
+            ensure_preview_font_family(&pre_ctx, "NonExistentFontW17", false),
+            None
+        );
+        assert_eq!(
+            ensure_preview_font_family(&pre_ctx, &preview_face, false),
+            None
+        );
+        let mut pre_frame0_fam = None;
+        let mut pre_out = pre_ctx.run_ui(egui::RawInput::default(), |ui| {
+            pre_frame0_fam = ensure_preview_font_family(ui.ctx(), &preview_face, false);
+            let fam = pre_frame0_fam.clone().unwrap_or(FontFamily::Proportional);
+            ui.fonts_mut(|f| {
+                let g = f.layout_no_wrap(
+                    "AaBbYyZz".to_owned(),
+                    egui::FontId::new(16.0, fam),
+                    egui::Color32::WHITE,
+                );
+                assert!(g.rect.width() > 0.0);
+            });
+        });
+        pre_out.textures_delta.clear();
+        assert!(
+            pre_frame0_fam.is_some(),
+            "pre-registered preview font must become active on frame 0"
+        );
+
+        // Mid-frame call inside ctx.run_ui() after prior text layout (frame 0 -> frame 1),
+        // exercising both Light and Dark polarities.
+        for dark_mode in [false, true] {
+            let ctx = egui::Context::default();
+            install_font_definitions(&ctx, build_fast_font_definitions_for_polarity(dark_mode));
+            let mut frame0_fam = Some(FontFamily::Proportional);
+            let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                // Simulate earlier dialog widgets laying out text before the Sample preview box.
+                ui.fonts_mut(|f| {
+                    let _ = f.layout_no_wrap(
+                        "Sample".to_owned(),
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                });
+                frame0_fam = ensure_preview_font_family(ui.ctx(), &preview_face, dark_mode);
+                let fam = frame0_fam.clone().unwrap_or(FontFamily::Proportional);
+                ui.fonts_mut(|f| {
+                    let g = f.layout_no_wrap(
+                        "AaBbYyZz".to_owned(),
+                        egui::FontId::new(16.0, fam),
+                        egui::Color32::WHITE,
+                    );
+                    assert!(g.rect.width() > 0.0);
+                });
+            });
+            out0.textures_delta.clear();
+            assert_eq!(
+                frame0_fam, None,
+                "mid-frame registration pass must return None instead of an unregistered FontFamily"
+            );
+            assert!(
+                ctx.has_requested_repaint(),
+                "mid-frame registration must request repaint so the preview updates on the next pass"
+            );
+
+            let mut frame1_fam = None;
+            let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.fonts_mut(|f| {
+                    let _ = f.layout_no_wrap(
+                        "Sample".to_owned(),
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                });
+                frame1_fam = ensure_preview_font_family(ui.ctx(), &preview_face, dark_mode);
+                let fam = frame1_fam.clone().unwrap_or(FontFamily::Proportional);
+                ui.fonts_mut(|f| {
+                    let g = f.layout_no_wrap(
+                        "AaBbYyZz".to_owned(),
+                        egui::FontId::new(16.0, fam),
+                        egui::Color32::WHITE,
+                    );
+                    assert!(g.rect.width() > 0.0);
+                });
+            });
+            out1.textures_delta.clear();
+            assert!(
+                matches!(frame1_fam, Some(FontFamily::Name(ref name)) if name.starts_with("hlouis_sys_")),
+                "frame 1 (dark_mode={dark_mode}) must return active FontFamily::Name for {preview_face:?}, got {frame1_fam:?}"
+            );
+        }
     }
 }

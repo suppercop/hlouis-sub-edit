@@ -206,12 +206,26 @@ const fn mix_rgb_color(a: Rgba8, b: Rgba8, num: u16, den: u16) -> Color32 {
     )
 }
 
+/// Power-of-two shift variant of [`mix_rgb_color`] (`num / (1 << shift)`).
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn mix_rgb_color_shift(a: Rgba8, b: Rgba8, num: u16, shift: u8) -> Color32 {
+    let inv = (1u16 << shift) - num;
+    Color32::from_rgb(
+        ((a.r as u16 * inv + b.r as u16 * num) >> shift) as u8,
+        ((a.g as u16 * inv + b.g as u16 * num) >> shift) as u8,
+        ((a.b as u16 * inv + b.b as u16 * num) >> shift) as u8,
+    )
+}
+
 #[inline]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
+    let focus_col = rgba(pal.focus_ring);
+    let text_primary_col = rgba(pal.text_primary);
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
-    let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
-    let active_stroke = Stroke::new(1.2, rgba(pal.focus_ring));
-    let text_primary_stroke = Stroke::new(1.0, rgba(pal.text_primary));
+    let focus_stroke = Stroke::new(1.0, focus_col);
+    let active_stroke = Stroke::new(1.2, focus_col);
+    let text_primary_stroke = Stroke::new(1.0, text_primary_col);
     let selection_text_stroke = Stroke::new(1.0, rgba(pal.selection_text));
     let rounding = CornerRadius::same(2);
 
@@ -225,26 +239,26 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.faint_bg_color = rgba(pal.grid_zebra_bg);
     v.extreme_bg_color = rgba(pal.grid_bg);
     v.code_bg_color = panel_bg;
-    v.hyperlink_color = rgba(pal.focus_ring);
+    v.hyperlink_color = focus_col;
     v.window_stroke = border_stroke;
     v.window_corner_radius = CTRL_ROUNDING;
     v.menu_corner_radius = rounding;
     v.warn_fg_color = rgba(pal.warning);
     v.error_fg_color = rgba(pal.error);
-    v.override_text_color = Some(rgba(pal.text_primary));
+    v.override_text_color = Some(text_primary_col);
 
     v.selection = Selection {
         bg_fill: selection_bg,
         stroke: selection_text_stroke,
     };
 
-    v.text_cursor.stroke = Stroke::new(1.5, rgba(pal.focus_ring));
+    v.text_cursor.stroke = Stroke::new(1.5, focus_col);
     v.text_cursor.preview = false;
     v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
 
-    let inactive_fill = mix_rgb_color(pal.grid_bg, pal.panel_bg, 1, 2);
-    let hovered_fill = mix_rgb_color(pal.hover, pal.selection_bg, 1, 4);
-    let active_fill = mix_rgb_color(pal.hover, pal.selection_bg, 3, 8);
+    let inactive_fill = mix_rgb_color_shift(pal.grid_bg, pal.panel_bg, 1, 1);
+    let hovered_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 1, 2);
+    let active_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 3, 3);
 
     let inactive_ctrl = WidgetVisuals {
         bg_fill: inactive_fill,
@@ -335,6 +349,7 @@ fn init_base_style(dark: bool) -> Style {
     style
 }
 
+#[inline]
 fn base_style_template(dark: bool) -> &'static Style {
     static DARK: OnceLock<Style> = OnceLock::new();
     static LIGHT: OnceLock<Style> = OnceLock::new();
@@ -345,53 +360,56 @@ fn base_style_template(dark: bool) -> &'static Style {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn apply_custom_font_sizes(style: &mut Style, fonts: &FontConfig) {
+    for (text_style, font_id) in &mut style.text_styles {
+        match text_style {
+            TextStyle::Body | TextStyle::Button => {
+                *font_id = FontId::proportional(fonts.ui_size);
+            }
+            TextStyle::Small => {
+                *font_id = FontId::proportional(fonts.small_size);
+            }
+            TextStyle::Heading => {
+                *font_id = FontId::proportional(fonts.heading_size);
+            }
+            TextStyle::Monospace => {
+                *font_id = FontId::monospace(fonts.edit_box_size);
+            }
+            TextStyle::Name(_) => {}
+        }
+    }
+    if fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits() {
+        let fam: Arc<str> = Arc::from(GRID_FONT_FAMILY_NAME);
+        style.text_styles.insert(
+            TextStyle::Name(Arc::clone(&fam)),
+            FontId::new(fonts.grid_size, FontFamily::Name(fam)),
+        );
+    }
+    if fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits() {
+        let fam: Arc<str> = Arc::from(EDIT_BOX_FONT_FAMILY_NAME);
+        style.text_styles.insert(
+            TextStyle::Name(Arc::clone(&fam)),
+            FontId::new(fonts.edit_box_size, FontFamily::Name(fam)),
+        );
+    }
+}
+
 /// Maps [`Palette`] + [`FontConfig`] into a full [`egui::Style`] matching Aegisub 3.2.2 density.
+#[inline]
 #[must_use]
 pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     let mut style = base_style_template(dark).clone();
     apply_palette_to_visuals(&mut style.visuals, pal);
 
-    if fonts.ui_size.to_bits() != DEFAULT_UI_SIZE.to_bits()
-        || fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits()
-        || fonts.small_size.to_bits() != DEFAULT_SMALL_SIZE.to_bits()
-        || fonts.heading_size.to_bits() != DEFAULT_HEADING_SIZE.to_bits()
-        || fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits()
-    {
-        for (text_style, font_id) in &mut style.text_styles {
-            match text_style {
-                TextStyle::Body | TextStyle::Button => {
-                    *font_id = FontId::proportional(fonts.ui_size);
-                }
-                TextStyle::Small => {
-                    *font_id = FontId::proportional(fonts.small_size);
-                }
-                TextStyle::Heading => {
-                    *font_id = FontId::proportional(fonts.heading_size);
-                }
-                TextStyle::Monospace => {
-                    *font_id = FontId::monospace(fonts.edit_box_size);
-                }
-                TextStyle::Name(_) => {}
-            }
-        }
-        if fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits() {
-            style.text_styles.insert(
-                TextStyle::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
-                FontId::new(
-                    fonts.grid_size,
-                    FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME)),
-                ),
-            );
-        }
-        if fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits() {
-            style.text_styles.insert(
-                TextStyle::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
-                FontId::new(
-                    fonts.edit_box_size,
-                    FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME)),
-                ),
-            );
-        }
+    let custom_bits = (fonts.ui_size.to_bits() ^ DEFAULT_UI_SIZE.to_bits())
+        | (fonts.grid_size.to_bits() ^ DEFAULT_GRID_SIZE.to_bits())
+        | (fonts.small_size.to_bits() ^ DEFAULT_SMALL_SIZE.to_bits())
+        | (fonts.heading_size.to_bits() ^ DEFAULT_HEADING_SIZE.to_bits())
+        | (fonts.edit_box_size.to_bits() ^ DEFAULT_EDIT_BOX_SIZE.to_bits());
+    if custom_bits != 0 {
+        apply_custom_font_sizes(&mut style, fonts);
     }
 
     style

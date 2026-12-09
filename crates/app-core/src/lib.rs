@@ -182,6 +182,8 @@ fn resolve_autosave_config(settings: &AppSettings) -> AutosaveConfig {
     cfg
 }
 
+type ClipboardImageWriter = fn(u32, u32, &[u8]) -> Result<(), String>;
+
 /// Complete wired desktop editor application controller.
 #[allow(clippy::struct_excessive_bools)]
 pub struct EditorApp {
@@ -258,7 +260,7 @@ pub struct EditorApp {
     global_hotkeys: GlobalHotkeysState,
     global_hotkeys_hook: Option<fn(bool) -> Result<(), String>>,
     color_eyedropper_owner: ColorEyedropperOwner,
-    clipboard_image_writer: Option<fn(u32, u32, &[u8]) -> Result<(), String>>,
+    clipboard_image_writer: Option<ClipboardImageWriter>,
     known_folder_resolver: Option<fn(&str) -> Option<PathBuf>>,
     previous_session_unclean: Option<bool>,
     startup_update_check_started: bool,
@@ -321,8 +323,7 @@ impl EditorApp {
             shell.settings.interface.show_video,
             shell.settings.interface.show_audio,
         );
-        let prefs_log_max =
-            usize::try_from(shell.settings.advanced.log_max_entries.max(0)).unwrap_or(4096);
+        let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
         let mut app = Self {
             shell,
@@ -416,8 +417,7 @@ impl EditorApp {
             shell.settings.interface.show_video,
             shell.settings.interface.show_audio,
         );
-        let prefs_log_max =
-            usize::try_from(shell.settings.advanced.log_max_entries.max(0)).unwrap_or(4096);
+        let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
         let mut app = Self {
             shell,
@@ -573,7 +573,7 @@ impl EditorApp {
     }
 
     pub(crate) fn push_log_line(&mut self, line: String) {
-        let cap = usize::try_from(self.shell.settings.advanced.log_max_entries.max(0)).unwrap_or(0);
+        let cap = self.shell.settings.advanced.log_max_entries;
         self.shell.dialogs.log_lines.push(line);
         if cap > 0 && self.shell.dialogs.log_lines.len() > cap {
             let excess = self.shell.dialogs.log_lines.len() - cap;
@@ -910,8 +910,9 @@ impl EditorApp {
         let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
         let has_bom = self.shell.doc.has_bom();
         let payload = self.encode_save_payload(dest, &enc, has_bom, garbage_patch)?;
+        let mut autobackup_err: Option<String> = None;
         if self.shell.settings.autosave.backup_enabled
-            && dest.try_exists()?
+            && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
             && let Err(err) =
                 autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
         {
@@ -921,13 +922,22 @@ impl EditorApp {
                 &[("error", &err_s)],
                 &format!("Autobackup failed: {err_s}"),
             );
-            self.notify_error(msg);
+            autobackup_err = Some(msg);
         }
         self.cancel_pending_autosaves();
-        self.shell
+        if let Err(e) = self
+            .shell
             .doc
             .save_encoded_bytes_with_durability(dest, &payload, &enc, has_bom, false)
-            .map_err(|e| AppError::Document(e.to_string()))?;
+        {
+            if let Some(msg) = autobackup_err {
+                self.push_log_line(format!("ERROR {msg}"));
+            }
+            return Err(AppError::Document(e.to_string()));
+        }
+        if let Some(msg) = autobackup_err {
+            self.notify_error(msg);
+        }
         let path_changed = self
             .current_path
             .as_deref()
@@ -1115,7 +1125,8 @@ impl EditorApp {
             .second_sub
             .as_ref()
             .filter(|s| {
-                s.has_unsaved_changes() && s.autosave_enqueued_commit != Some(s.doc.commit_id())
+                second_sub_bridge::second_sub_has_unsaved_changes(s)
+                    && s.autosave_enqueued_commit != Some(s.doc.commit_id())
             })
             .map(|_| {
                 if self.shell.settings.autosave.on_every_change {
@@ -1689,7 +1700,7 @@ impl EditorApp {
                 added = true;
             }
         }
-        if added || !self.recovery_candidates.is_empty() {
+        if added {
             self.sync_recovery_dialog_list();
             if !self.recovery_candidates.is_empty() {
                 self.shell.dialogs.open = Some(ActiveDialog::CrashRecovery);
@@ -1924,7 +1935,7 @@ impl EditorApp {
         let second_dirty = self
             .second_sub
             .as_ref()
-            .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
+            .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes);
         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
         if self.close_confirmed || (!main_dirty && !second_dirty) {
             self.second_sub_close_prompt_open = false;
@@ -1987,7 +1998,7 @@ impl EditorApp {
             || self
                 .second_sub
                 .as_ref()
-                .is_some_and(second_sub::SecondSubController::has_unsaved_changes)
+                .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes)
     }
 
     /// Commits any pending uncommitted `EditBox` timing edit (`Start`/`End`/`Duration`) to the
@@ -2312,8 +2323,7 @@ impl EditorApp {
                 (false, false) => layout::ViewMode::SubsOnly,
             };
         }
-        let log_cap =
-            usize::try_from(self.shell.settings.advanced.log_max_entries.max(0)).unwrap_or(0);
+        let log_cap = self.shell.settings.advanced.log_max_entries;
         if self.last_prefs_log_max_entries != Some(log_cap) {
             self.last_prefs_log_max_entries = Some(log_cap);
             if log_cap > 0 && self.shell.dialogs.log_lines.len() > log_cap {
@@ -2322,7 +2332,7 @@ impl EditorApp {
             }
         }
         self.shell.file_menu.max_recent_files =
-            usize::try_from(self.shell.settings.general.clamped_max_recent_files()).unwrap_or(10);
+            self.shell.settings.general.clamped_max_recent_files();
         self.autosave_cfg = resolve_autosave_config(&self.shell.settings);
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.init_style_catalog_storage_dir();
@@ -2675,7 +2685,7 @@ impl EditorApp {
                             .playback
                             .as_ref()
                             .map(|pb| pb.timecodes().clone());
-                        let _ = self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
                         self.second_sub_range_sync_key = None;
                         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
@@ -2727,7 +2737,7 @@ impl EditorApp {
                             .playback
                             .as_ref()
                             .map(|pb| pb.timecodes().clone());
-                        let _ = self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
                         self.second_sub_range_sync_key = None;
                         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
@@ -3957,19 +3967,19 @@ impl EditorApp {
                 is_sel[vp] = true;
             }
             let mut moved = false;
-            if !move_down {
-                for pos in 1..n {
-                    if is_sel[pos] && !is_sel[pos - 1] {
-                        perm.swap(pos, pos - 1);
-                        is_sel.swap(pos, pos - 1);
-                        moved = true;
-                    }
-                }
-            } else {
+            if move_down {
                 for pos in (0..n - 1).rev() {
                     if is_sel[pos] && !is_sel[pos + 1] {
                         perm.swap(pos, pos + 1);
                         is_sel.swap(pos, pos + 1);
+                        moved = true;
+                    }
+                }
+            } else {
+                for pos in 1..n {
+                    if is_sel[pos] && !is_sel[pos - 1] {
+                        perm.swap(pos, pos - 1);
+                        is_sel.swap(pos, pos - 1);
                         moved = true;
                     }
                 }
@@ -5674,7 +5684,7 @@ impl EditorApp {
         let second_dirty = self
             .second_sub
             .as_ref()
-            .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
+            .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes);
         let mut prompt_msg = String::new();
         match (main_dirty, second_dirty) {
             (true, true) => {
@@ -6128,6 +6138,8 @@ impl EditorApp {
         let h = self.video.height();
         self.shell
             .attach_video(tc.clone(), frame_count, kfs.clone(), w, h);
+        self.transport.manual_rotation_override = false;
+        self.apply_auto_display_rotation(self.video.display_rotation_deg());
         self.transport.invalidate();
         if self.shell.keyframes_path.is_none() {
             self.keyframe_ms = kfs
@@ -6438,21 +6450,21 @@ impl EditorApp {
             return fallback;
         }
         #[allow(clippy::cast_precision_loss)]
-        let sx_f = (pos.x / opts.play_res_x * disp_w as f64).round();
+        let col_f = (pos.x / opts.play_res_x * disp_w as f64).round();
         #[allow(clippy::cast_precision_loss)]
-        let sy_f = (pos.y / opts.play_res_y * disp_h as f64).round();
+        let row_f = (pos.y / opts.play_res_y * disp_h as f64).round();
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
-        let sx = sx_f.clamp(0.0, disp_w.saturating_sub(1) as f64) as usize;
+        let sx = col_f.clamp(0.0, disp_w.saturating_sub(1) as f64) as usize;
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
-        let sy = sy_f.clamp(0.0, disp_h.saturating_sub(1) as f64) as usize;
+        let sy = row_f.clamp(0.0, disp_h.saturating_sub(1) as f64) as usize;
         (sx, sy)
     }
 
@@ -6517,10 +6529,10 @@ impl EditorApp {
 
 #[inline]
 fn split_recoverable_raw_stem(file_name: &str) -> Option<&str> {
+    const CRASH_SUFFIX: &str = "-CRASH-RECOVERY.ass";
     if let Some((raw_stem, _)) = file_name.rsplit_once(".AUTOSAVE.") {
         return Some(raw_stem);
     }
-    const CRASH_SUFFIX: &str = "-CRASH-RECOVERY.ass";
     if file_name.len() > CRASH_SUFFIX.len()
         && file_name[file_name.len() - CRASH_SUFFIX.len()..].eq_ignore_ascii_case(CRASH_SUFFIX)
     {
@@ -7815,7 +7827,9 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         let dir = tempfile::tempdir().expect("tempdir");
         let cand0_p = dir.path().join("alpha.101.AUTOSAVE.ass");
         let cand1_p = dir.path().join("beta.202.AUTOSAVE.ass");
-        let sec_orphan = dir.path().join("gamma.second.303.AUTOSAVE.ass");
+        let sec_orphan = dir
+            .path()
+            .join("gamma.second.2026-01-01-00-00-01.AUTOSAVE.ass");
         let ass0 = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,CandZero\n";
         let ass1 = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,CandOne\n";
         fs::write(&cand0_p, ass0).expect("write c0");
@@ -8876,6 +8890,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
 
         // H02-02 / Opus-#3: strict non-UTF-8 encoding rejects unmappable text BEFORE touching disk,
         // keeps `dirty == true`, surfaces warning notice, and aborts `request_close()`.
+        app.shell.dialogs.open = None;
+        assert!(!app.has_open_modal_dialog());
         let sjis_path = dir.path().join("legacy_sjis.ass");
         let sjis_bytes = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n";
         std::fs::write(&sjis_path, sjis_bytes).expect("write sjis");
@@ -8890,7 +8906,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         let err = app
             .save_as(&sjis_path)
             .expect_err("lossy Shift-JIS save must fail");
-        assert!(!err.to_string().is_empty());
+        assert_ne!(err.to_string(), "");
         assert_eq!(
             std::fs::read(&sjis_path).expect("read after"),
             before_disk,
@@ -8954,8 +8970,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 evs.insert_event(
                     i,
                     AssEvent::dialogue(
-                        AssTime::from_cs(i as u32 * 10),
-                        AssTime::from_cs(i as u32 * 10 + 50),
+                        AssTime::from_cs(u32::try_from(i).expect("idx") * 10),
+                        AssTime::from_cs(u32::try_from(i).expect("idx") * 10 + 50),
                         "Line",
                     ),
                 );
@@ -9013,6 +9029,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
     fn w17_12_15_prefs_second_sub_folds_find_hotkeys_and_gpu_align() {
         let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
 
@@ -9268,9 +9285,15 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         align_app.execute_command("edit/undo").expect("undo sec");
         assert_eq!(align_app.shell.editbox.text_buf, "InitialSec");
         assert!(!align_app.shell.file_menu.second_sub_dirty);
+        assert!(!second_sub_bridge::second_sub_has_unsaved_changes(
+            align_app.second_sub.as_ref().expect("sec")
+        ));
         align_app.execute_command("edit/redo").expect("redo sec");
         assert_eq!(align_app.shell.editbox.text_buf, "EditedSec");
         assert!(align_app.shell.file_menu.second_sub_dirty);
+        assert!(second_sub_bridge::second_sub_has_unsaved_changes(
+            align_app.second_sub.as_ref().expect("sec")
+        ));
 
         // H03-05: split_selected_at_video_frame strips `{=<fold_id>}` from the second half.
         let mut split_s = parse_ass(
@@ -9383,6 +9406,18 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         split_app.transport.vad_scan_rx = Some(rx);
         split_app.transport.vad_scan_pending_key = Some("stale".to_owned());
         split_app.open_wav_audio(&wav_p).expect("open wav");
+        assert_ne!(
+            split_app.transport.vad_scan_pending_key.as_deref(),
+            Some("stale"),
+            "H15-08: open_wav_audio must replace stale pending VAD key when smart_timing starts a new scan"
+        );
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        split_app.shell.settings.audio.smart_timing = false;
+        split_app.transport.vad_scan_rx = Some(rx2);
+        split_app.transport.vad_scan_pending_key = Some("stale-off".to_owned());
+        split_app
+            .open_wav_audio(&wav_p)
+            .expect("open wav smart off");
         assert!(split_app.transport.vad_scan_rx.is_none());
         assert!(split_app.transport.vad_scan_pending_key.is_none());
     }

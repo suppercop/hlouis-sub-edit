@@ -564,27 +564,20 @@ mod ffi {
                     .get(want)
                     .and_then(|t| c_int::try_from(t.stream_index).ok())
                     .ok_or(MediaError::InvalidMetadata)?
+            } else if let Ok(tracks) = crate::list_video_tracks(path) {
+                tracks
+                    .first()
+                    .and_then(|t| c_int::try_from(t.stream_index).ok())
+                    .ok_or(MediaError::InvalidMetadata)?
             } else {
-                match crate::list_video_tracks(path) {
-                    Ok(tracks) => tracks
-                        .first()
-                        .and_then(|t| c_int::try_from(t.stream_index).ok())
-                        .ok_or(MediaError::InvalidMetadata)?,
-                    Err(_) => {
-                        // SAFETY: `index.0` is valid.
-                        let first = unsafe {
-                            FFMS_GetFirstTrackOfType(
-                                index.0.as_ptr(),
-                                FFMS_TYPE_VIDEO,
-                                &raw mut err_info,
-                            )
-                        };
-                        if first < 0 {
-                            return Err(MediaError::Ffms(err.message()));
-                        }
-                        first
-                    }
+                // SAFETY: `index.0` is valid.
+                let first = unsafe {
+                    FFMS_GetFirstTrackOfType(index.0.as_ptr(), FFMS_TYPE_VIDEO, &raw mut err_info)
+                };
+                if first < 0 {
+                    return Err(MediaError::Ffms(err.message()));
                 }
+                first
             };
 
             let threads = std::thread::available_parallelism()
@@ -1186,6 +1179,51 @@ mod tests {
         assert_eq!(pts_ms, vec![0, 42, 83, 125, 167]);
     }
 
+    fn split_mp4_boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut boxes = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            let size = if raw_size == 0 {
+                buf.len() - pos
+            } else {
+                usize::try_from(raw_size).expect("box size")
+            };
+            assert!(size >= 8 && pos + size <= buf.len());
+            let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            boxes.push((kind, &buf[pos..pos + size]));
+            pos += size;
+        }
+        boxes
+    }
+
+    fn move_udta_before_trak_in_mp4(bytes: &[u8]) -> Vec<u8> {
+        let mut reordered = Vec::with_capacity(bytes.len());
+        for (kind, box_bytes) in split_mp4_boxes(bytes) {
+            if &kind == b"moov" {
+                let children = split_mp4_boxes(&box_bytes[8..]);
+                let mut body = Vec::with_capacity(box_bytes.len() - 8);
+                for (ck, cb) in &children {
+                    if ck == b"mvhd" || ck == b"udta" {
+                        body.extend_from_slice(cb);
+                    }
+                }
+                for (ck, cb) in &children {
+                    if ck != b"mvhd" && ck != b"udta" {
+                        body.extend_from_slice(cb);
+                    }
+                }
+                let total = u32::try_from(body.len() + 8).expect("moov size");
+                reordered.extend_from_slice(&total.to_be_bytes());
+                reordered.extend_from_slice(b"moov");
+                reordered.extend_from_slice(&body);
+            } else {
+                reordered.extend_from_slice(box_bytes);
+            }
+        }
+        reordered
+    }
+
     #[test]
     fn h13_07_raw_video_source_guards_i32_min_and_skips_attached_pics() {
         let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
@@ -1211,7 +1249,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let cover = dir.join("cover.png");
-        let clip = dir.join("attached_first.mkv");
+        let raw_mp4 = dir.join("attached_raw.mp4");
+        let clip = dir.join("attached_first.mp4");
         let s1 = std::process::Command::new(&ffmpeg)
             .args([
                 "-y",
@@ -1245,16 +1284,29 @@ mod tests {
                 "-c:v:0",
                 "png",
                 "-c:v:1",
-                "ffv1",
+                "mpeg4",
             ])
-            .arg(&clip)
+            .arg(&raw_mp4)
             .status()
             .expect("mux clip with attached_pic");
         assert!(s2.success());
 
+        // MP4 muxers place `udta` (`covr` attached_pic) after `trak`; move `udta` ahead of `trak`
+        // inside `moov` so stream 0 is truly `AV_DISPOSITION_ATTACHED_PIC` and stream 1 is 64x48.
+        let bytes = std::fs::read(&raw_mp4).expect("read raw mp4");
+        let reordered = move_udta_before_trak_in_mp4(&bytes);
+        std::fs::write(&clip, &reordered).expect("write reordered mp4");
+        let tracks = crate::list_video_tracks(&clip).expect("list tracks");
+        assert_eq!(tracks.len(), 1, "expected attached_pic skipped: {tracks:?}");
+        assert_eq!(tracks[0].stream_index, 1);
+
         let cancel = std::sync::atomic::AtomicBool::new(false);
         assert!(matches!(
             FfmsVideo::open_track_with_progress(&clip, i32::MIN, &cancel, |_, _| {}),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert!(matches!(
+            FfmsVideo::open_track_with_progress(&clip, 0, &cancel, |_, _| {}),
             Err(MediaError::InvalidMetadata)
         ));
         let v = FfmsVideo::open_track_with_progress(&clip, -1, &cancel, |_, _| {})

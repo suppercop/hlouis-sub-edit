@@ -2554,7 +2554,7 @@ mod tests {
     #[test]
     fn visual_tags_parse_evaluate_and_update_across_multiple_leading_override_blocks() {
         let script = ScriptFile::new_default();
-        let coords = VisualCoords::from_script(&script, 1280, 720);
+        let coords = ScriptCoords::from_script(&script, 1280.0, 720.0, 1280.0 / 720.0);
         let ev = AssEvent::dialogue(
             AssTime::ZERO,
             AssTime::from_cs(100),
@@ -2574,16 +2574,17 @@ mod tests {
             true,
             &coords,
             0,
-            &VisualEditOp::MovePos(Point2::new(320.0, 440.0)),
+            &VisualEditOp::SetPos(Point2::new(320.0, 440.0)),
             &mut tag,
             &mut out,
         );
         assert_eq!(out, r"{\k100}{\frz45\pos(320,440)}text");
 
+        let after_pos = out.clone();
         apply_visual_op_into(
             &script,
             &ev,
-            &out,
+            &after_pos,
             true,
             &coords,
             0,

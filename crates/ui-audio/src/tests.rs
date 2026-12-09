@@ -4075,15 +4075,18 @@ fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
             vec![egui::Event::PointerMoved(Pos2::new(hx, 64.0))],
         );
         assert_eq!(cursor, egui::CursorIcon::Default);
-        assert!(shapes.iter().any(|s| {
-            matches!(
-                s,
-                egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.color == cursor_col
-                        && (points[0].x - points[1].x).abs() < 0.01
-                        && (points[1].y - points[0].y) > 40.0
-            )
-        }));
+        let hairline_y_range = shapes.iter().find_map(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke }
+                if stroke.color == cursor_col
+                    && (points[0].x - points[1].x).abs() < 0.01
+                    && (points[1].y - points[0].y) > 40.0 =>
+            {
+                Some((points[0].y.min(points[1].y), points[0].y.max(points[1].y)))
+            }
+            _ => None,
+        });
+        let (canvas_top, canvas_bottom) =
+            hairline_y_range.expect("expected vertical hover hairline in waveform canvas");
         let ts = state.last_hover_timestamp().to_owned();
         assert!(ts.starts_with("0:01:50."), "unexpected hover ts: {ts}");
         let collect_text_for = |target_col: Color32| -> String {
@@ -4091,7 +4094,9 @@ fn w15_hover_uses_default_cursor_and_paints_white_hairline_and_timestamp() {
                 .iter()
                 .filter_map(|s| match s {
                     egui::epaint::Shape::Text(t)
-                        if t.override_text_color.unwrap_or(t.fallback_color) == target_col =>
+                        if t.override_text_color.unwrap_or(t.fallback_color) == target_col
+                            && t.pos.y >= canvas_top
+                            && t.pos.y <= canvas_bottom =>
                     {
                         Some((t.pos.x, t.galley.text()))
                     }
@@ -4967,6 +4972,7 @@ fn w17_17_audio_bottom_toolbar_height_reduced_by_2_percent() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn h05_03_karaoke_keys_gated_on_audio_focus_or_hover_and_consumed_cleanly() {
     let ev = ass_core::AssEvent::dialogue(
         ass_core::AssTime::from_cs(0),
@@ -5151,6 +5157,7 @@ fn h09_01_plan_gpu_tile_draws_guards_invalid_bounds_and_preserves_tiny_uv_span()
     state.viewport.scroll_ms = 5_000.0;
     let plan = plan_gpu_tile_draws(&mut state, tiny_vis, sr, None).expect("tiny sliver plan");
     assert_eq!(plan.draws.len(), 1);
+    #[allow(clippy::cast_possible_truncation)]
     let expected_ratio = (1.0 / tile_ms) as f32;
     assert!(
         (plan.draws[0].uniforms.u_span - expected_ratio).abs() < 1e-6,
@@ -5245,7 +5252,7 @@ fn h09_03_calibration_stays_armed_below_64_samples_and_disarms_once_64_plus() {
             b += 2;
         }
         GpuTileDraw {
-            tile: spectrum::GpuSpectrumTile {
+            tile: std::sync::Arc::new(spectrum::GpuSpectrumTile {
                 key: spectrum::GpuTileKey {
                     zoom_bucket: 0,
                     tile_idx: 0,
@@ -5254,8 +5261,16 @@ fn h09_03_calibration_stays_armed_below_64_samples_and_disarms_once_64_plus() {
                 cols,
                 bins,
                 rg8,
-            },
-            uniforms: spectrum::SpectrumShaderUniforms::from_params(0.0, 1.0, 1.0, -62.0, -14.0),
+            }),
+            uniforms: spectrum::SpectrumShaderUniforms::from_params(
+                0.0,
+                1.0,
+                1.0,
+                -62.0,
+                -14.0,
+                spectrum::SpectrumFreqScale::Linear,
+                48_000,
+            ),
             x0_frac: 0.0,
             x1_frac: 1.0,
         }
@@ -5447,6 +5462,7 @@ fn h09_06_playback_scroll_lock_honors_user_scrolled_flag_and_syncs_v_zoom_volume
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
 fn h09_07_karaoke_split_join_respect_auto_commit_accept_commits_and_auto_next_emits_commit_and_next()
  {
     let mut ev = AssEvent::default();
@@ -5591,6 +5607,7 @@ fn h09_07_karaoke_split_join_respect_auto_commit_accept_commits_and_auto_next_em
     let cat_ui = cat.clone();
     let mut harness = Harness::builder()
         .with_size(Vec2::new(920.0, 240.0))
+        .with_max_steps(16)
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             if !inited {

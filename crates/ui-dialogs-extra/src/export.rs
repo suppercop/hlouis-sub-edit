@@ -1283,18 +1283,29 @@ fn apply_microdvd_vfr_timestamps(script: &ScriptFile, tc: &Timecodes, ref_fps: f
     let Some(ev_sec) = out.events_section_mut() else {
         return out;
     };
-    let frame_to_ass_cs = |frame: u32| -> AssTime {
+    let start_frame_to_ass_cs = |frame: u32| -> AssTime {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cs = ((f64::from(frame) * 100.0) / safe_fps).round().max(0.0) as u32;
+        let cs = ((f64::from(frame) * 100.0) / safe_fps + 1e-9)
+            .floor()
+            .max(0.0) as u32;
+        AssTime::from_cs(cs)
+    };
+    let end_frame_to_ass_cs = |frame: u32| -> AssTime {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cs = ((f64::from(frame) * 100.0) / safe_fps - 1e-9)
+            .ceil()
+            .max(0.0) as u32;
         AssTime::from_cs(cs)
     };
     for ev in ev_sec.events_mut() {
         let s_ms = i64::from(ev.start().as_cs()) * 10;
         let e_ms = i64::from(ev.end().as_cs()) * 10;
         let s_frame = tc.time_ms_to_frame(s_ms, TimeType::Start);
-        let e_frame = tc.time_ms_to_frame(e_ms, TimeType::End);
-        ev.set_start(frame_to_ass_cs(s_frame));
-        ev.set_end(frame_to_ass_cs(e_frame.max(s_frame)));
+        let e_frame = tc.time_ms_to_frame(e_ms, TimeType::End).max(s_frame);
+        let start_t = start_frame_to_ass_cs(s_frame);
+        let end_t = end_frame_to_ass_cs(e_frame).max(start_t);
+        ev.set_start(start_t);
+        ev.set_end(end_t);
     }
     out
 }
@@ -3964,7 +3975,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(serialized_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
 
         // 3. H10B-03: MicroDVD VFR export maps variable timecodes directly to VFR frame numbers.
-        let mut vfr_tc = Timecodes::from_vfr_ms(vec![0, 40, 80, 180, 280]).expect("vfr");
+        let vfr_tc = Timecodes::from_vfr_ms(vec![0, 40, 80, 180, 280]).expect("vfr");
         let vfr_script = ass_core::parse_ass(
             "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
              Dialogue: 0,0:00:00.08,0:00:00.28,Default,,0,0,0,,VFR Line\n",
@@ -3973,8 +3984,13 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         let mapped = apply_microdvd_vfr_timestamps(&vfr_script, &vfr_tc, 25.0);
         let mapped_ev = mapped.events().next().expect("ev");
         assert_eq!(mapped_ev.start().as_cs(), 8);
-        assert_eq!(mapped_ev.end().as_cs(), 16);
-        let _ = &mut vfr_tc;
+        assert_eq!(mapped_ev.end().as_cs(), 12);
+        let microdvd_out =
+            serialize_in_format(&mapped, ExportFormat::MicroDvd, 25.0).expect("microdvd serialize");
+        assert!(
+            microdvd_out.contains("{2}{3}VFR Line"),
+            "VFR [80ms, 280ms) must export inclusive frames {{2}}{{3}}, got: {microdvd_out}"
+        );
 
         // 4. H10B-02: Reordering Automation filter before CleanTags runs Automation first!
         let mut exp = ExportDialogState {
@@ -4023,6 +4039,25 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(
             !written.contains("{}"),
             "CleanTags running AFTER reordered Automation filter must strip the injected {{}}"
+        );
+    }
+
+    #[test]
+    fn microdvd_vfr_export_preserves_ntsc_frames_without_centisecond_drift() {
+        let ntsc_vfr_ms: Vec<i64> = vec![0, 42, 83, 125, 167, 209, 300, 400];
+        let ntsc_tc = Timecodes::from_vfr_ms(ntsc_vfr_ms).expect("ntsc vfr");
+        let ntsc_script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.20,0:00:00.40,Default,,0,0,0,,NTSC VFR\n",
+        )
+        .value;
+        let ntsc_fps = 24_000.0 / 1_001.0;
+        let ntsc_mapped = apply_microdvd_vfr_timestamps(&ntsc_script, &ntsc_tc, ntsc_fps);
+        let ntsc_sub = serialize_in_format(&ntsc_mapped, ExportFormat::MicroDvd, ntsc_fps)
+            .expect("ntsc microdvd");
+        assert!(
+            ntsc_sub.contains("{5}{6}NTSC VFR"),
+            "NTSC VFR [200ms, 400ms) must export exact frames {{5}}{{6}}, got: {ntsc_sub}"
         );
     }
 }

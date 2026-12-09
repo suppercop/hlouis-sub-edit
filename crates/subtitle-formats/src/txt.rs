@@ -120,6 +120,13 @@ pub fn open_txt(
     open_txt_with_options(text, &opts)
 }
 
+#[inline]
+fn is_plain_single_line_ass(bytes: &[u8]) -> bool {
+    !bytes
+        .iter()
+        .any(|&b| b == b'{' || b == b'\\' || b == b'\r' || b == b'\n')
+}
+
 /// Appends ASS text to `out` after stripping `{=id}` prefixes and `{...}` override blocks
 /// (tracking `\p1..\p0` and `\r` drawing levels without swallowing unclosed `{`), mapping
 /// `\N`/`\n` -> `nl` and `\h` -> `' '`.
@@ -129,7 +136,17 @@ pub(crate) fn append_stripped_ass_blocks_with_breaks(
     strip_raw_newlines: bool,
     out: &mut String,
 ) {
-    let body = &text[event_extradata_prefix_len(text)..];
+    let all_bytes = text.as_bytes();
+    if is_plain_single_line_ass(all_bytes) {
+        out.push_str(text);
+        return;
+    }
+    let prefix_len = if all_bytes.starts_with(b"{=") {
+        event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    let body = &text[prefix_len..];
     let bytes = body.as_bytes();
     let len = bytes.len();
     let mut drawing_level = 0u32;
@@ -225,7 +242,9 @@ pub(crate) fn strip_ass_blocks_with_breaks_into(
 pub fn write_txt(script: &ScriptFile) -> String {
     let mut num_actor_names = 0usize;
     let mut num_dialogue_lines = 0usize;
+    let mut num_events = 0usize;
     for ev in script.events() {
+        num_events += 1;
         if ev.kind() == EventKind::Dialogue {
             num_dialogue_lines += 1;
             if !ev.name().is_empty() {
@@ -235,12 +254,28 @@ pub fn write_txt(script: &ScriptFile) -> String {
     }
     let write_actors = num_actor_names > num_dialogue_lines / 2;
 
-    let mut out = String::with_capacity(64 + num_dialogue_lines * 48);
+    let mut out = String::with_capacity(64 + num_events * 48);
     out.push_str("# Exported by hlouis-sub-edit\n");
 
     let mut stripped = String::with_capacity(128);
     for ev in script.events() {
-        strip_ass_blocks_with_breaks_into(ev.text(), "\n", false, &mut stripped);
+        let raw = ev.text();
+        if raw.is_empty() {
+            continue;
+        }
+        if is_plain_single_line_ass(raw.as_bytes()) {
+            if ev.kind() == EventKind::Comment {
+                out.push_str("# ");
+            }
+            if write_actors {
+                out.push_str(ev.name());
+                out.push_str(": ");
+            }
+            out.push_str(raw);
+            out.push('\n');
+            continue;
+        }
+        strip_ass_blocks_with_breaks_into(raw, "\n", false, &mut stripped);
         if stripped.is_empty() {
             continue;
         }

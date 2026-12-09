@@ -353,6 +353,12 @@ impl FontDialogState {
         &self.font_name
     }
 
+    /// Sets the selected font family name directly during headless widget tests.
+    #[cfg(test)]
+    pub fn set_preview_font_for_test(&mut self, face: &str) {
+        face.clone_into(&mut self.font_name);
+    }
+
     fn refresh_families(&mut self) {
         self.families = ui_theme::fonts::refresh_installed_system_font_families();
         self.families_lower.clear();

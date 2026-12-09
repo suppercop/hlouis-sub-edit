@@ -77,18 +77,25 @@ pub fn atomic_save_with_fsync(
             "target path must not be empty",
         )));
     }
-    if let Ok(meta) = fs::metadata(target) {
-        if meta.is_dir() {
-            return Err(RecoveryError::Io(std::io::Error::new(
-                ErrorKind::IsADirectory,
-                "target path is a directory",
-            )));
-        }
-        if meta.permissions().readonly() {
-            return Err(RecoveryError::Io(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "target file is read-only",
-            )));
+    if let Ok(sym_meta) = fs::symlink_metadata(target) {
+        let resolved = if sym_meta.file_type().is_symlink() {
+            fs::metadata(target).ok()
+        } else {
+            Some(sym_meta)
+        };
+        if let Some(meta) = resolved {
+            if meta.is_dir() {
+                return Err(RecoveryError::Io(std::io::Error::new(
+                    ErrorKind::IsADirectory,
+                    "target path is a directory",
+                )));
+            }
+            if meta.permissions().readonly() {
+                return Err(RecoveryError::Io(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "target file is read-only",
+                )));
+            }
         }
     }
 
@@ -98,9 +105,10 @@ pub fn atomic_save_with_fsync(
     };
     let seq = RECOVERY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let base = target
-        .file_name()
-        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let base = target.file_name().map_or(
+        std::borrow::Cow::Borrowed("file"),
+        std::ffi::OsStr::to_string_lossy,
+    );
     let short_base = short_tmp_base(&base);
     let tmp_path = parent.join(format!(".{short_base}.tmp-{pid}-{seq}"));
 

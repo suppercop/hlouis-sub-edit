@@ -369,6 +369,7 @@ impl LibassRenderer {
 
     /// Renders `script` at `time_ms` onto coded `frame_rgba` (`width * height * 4`) using
     /// explicit `sar` and `rotation_deg`, surfacing any libass errors instead of ignoring them.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_over_frame_transformed(
         &self,
         script: &ScriptFile,
@@ -597,7 +598,12 @@ mod tests {
         let mut coded = vec![0u8; 320 * 160 * 4];
         renderer.set_transform((4, 3), 90);
         renderer.render_over_frame(&script, 1000, 320, 160, &mut coded);
-        let non_zero = coded.chunks_exact(4).filter(|p| p[0] > 128).count();
+        let non_zero = coded
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 128)
+            .count();
         assert!(
             non_zero > 50,
             "rotated subtitle should render non-zero pixels"

@@ -286,8 +286,6 @@ pub struct SecondSubController {
     pub doc: DocumentController,
     /// Current file path on disk (for saving in ASS/SRT/VTT).
     pub path: Option<PathBuf>,
-    /// Commit ID at the time of last open or save (for exact dirty tracking across all formats).
-    saved_commit_id: u64,
     /// Current mode (default: [`SecondSubMode::ReferenceOnly`]).
     pub mode: SecondSubMode,
     /// Active edit-box target (always [`EditTarget::Main`] in `ReferenceOnly` mode).
@@ -331,12 +329,10 @@ impl SecondSubController {
         let doc = DocumentController::new(loaded.script);
         let mut index = IntervalIndex::new();
         index.rebuild_from_script(doc.script());
-        let cid = doc.commit_id();
         let sync_state = index_sync_key(&doc);
         Self {
             doc,
             path: loaded.path,
-            saved_commit_id: cid,
             mode: SecondSubMode::ReferenceOnly,
             edit_target: EditTarget::Main,
             video_target: VideoSubTarget::Main,
@@ -365,12 +361,10 @@ impl SecondSubController {
         let second_class = LineClassIndex::from_script(doc.script());
         let mut index = IntervalIndex::new();
         index.rebuild_from_script_classified(doc.script(), second_class.classes());
-        let cid = doc.commit_id();
         let sync_state = index_sync_key(&doc);
         Self {
             doc,
             path: loaded.path,
-            saved_commit_id: cid,
             mode: SecondSubMode::ReferenceOnly,
             edit_target: EditTarget::Main,
             video_target: VideoSubTarget::Main,
@@ -602,9 +596,7 @@ impl SecondSubController {
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.mode == SecondSubMode::Editable
-            && (self.doc.is_dirty()
-                || self.doc.commit_id() != self.saved_commit_id
-                || self.doc.amended_text_line().is_some())
+            && (self.doc.is_dirty() || self.doc.amended_text_line().is_some())
     }
 
     /// Single-call hook to plug in per-line matching groups.
@@ -964,12 +956,11 @@ impl SecondSubController {
         }
         self.path = Some(dest.to_path_buf());
         self.format = format;
-        self.saved_commit_id = self.doc.commit_id();
         Ok(())
     }
 
     /// Records an external save (such as encoded non-UTF-8 `save_as_utf8`) so `path`, `format`,
-    /// `saved_commit_id`, and `doc.is_dirty()` stay in sync without re-serializing via UTF-8.
+    /// and `doc.is_dirty()` stay in sync without re-serializing via UTF-8.
     pub fn mark_saved_at_path(
         &mut self,
         dest: &Path,
@@ -980,7 +971,6 @@ impl SecondSubController {
         self.doc.mark_saved_at(dest, encoding, stamp);
         self.path = Some(dest.to_path_buf());
         self.format = format;
-        self.saved_commit_id = self.doc.commit_id();
     }
 
     /// Updates a single row's start/end timing directly (e.g. from waveform drag commit in Mode B).
@@ -1254,6 +1244,7 @@ mod tests {
         assert!(ctrl.has_unsaved_changes());
 
         assert!(ctrl.undo().expect("undo"));
+        assert!(!ctrl.has_unsaved_changes());
         assert_eq!(
             script_get_event(ctrl.doc.script(), 0)
                 .expect("e")
@@ -1492,7 +1483,7 @@ mod tests {
         );
         std::fs::write(&path, &sjis).expect("write sjis srt");
 
-        let loaded = open_second_sub_from_path(&path).expect("open srt");
+        let loaded = open_from_path(&path).expect("open srt");
         let evs: Vec<_> = loaded.script.events().collect();
         assert_eq!(evs.len(), 2);
         // minutes/seconds >= 60 normalized (01:70 -> 02:10 = 130_00 cs), end clamped >= start.

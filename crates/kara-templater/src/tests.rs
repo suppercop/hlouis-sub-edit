@@ -1,4 +1,5 @@
 use super::*;
+use crate::sandbox::create_sandbox;
 use ass_core::{AssStyle, parse_ass};
 use karaskel::TextMetric;
 
@@ -1692,7 +1693,7 @@ fn sandbox_blocks_string_dump_locked_metatable_and_dos_guards() {
         .load("return string.rep(\"\", 2e9)")
         .eval()
         .expect("empty string.rep");
-    assert!(empty_rep.is_empty());
+    assert_eq!(empty_rep, "");
     assert!(started.elapsed() < Duration::from_secs(1));
 
     let rep_err = lua.load("return string.rep(\"a\", 2e9)").exec();
@@ -1706,6 +1707,7 @@ fn sandbox_blocks_string_dump_locked_metatable_and_dos_guards() {
 }
 
 #[test]
+#[allow(clippy::items_after_statements)]
 fn pcall_cannot_swallow_aegisub_cancel_and_external_cancel_is_atomic() {
     let cancel_ass = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,pcall(aegisub.cancel); g_ran = 1\n\
@@ -1755,7 +1757,7 @@ fn pcall_cannot_swallow_aegisub_cancel_and_external_cancel_is_atomic() {
 fn inline_an_alignment_and_synthesized_furigana_style() {
     let ass = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!math.floor(syl.x+0.5)!,!math.floor(syl.y+0.5)!:$x,$y:\n\
-         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank,$text\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank notext,$text\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\an7}}{{\\k50}}漢|か\n",
         base_header()
     );
@@ -1800,7 +1802,8 @@ fn template_char_preserves_syl_and_template_once_runs_once() {
     assert_eq!(line_checks, vec!["nil,nil|ab", "ab,ab|cd"]);
     assert_eq!(report.generated_fx_lines, 9);
 
-    // `template char` on multi-char syllable keeps `syl.*` bound to parent syllable.
+    // `template char` on multi-char syllable binds `syl.*` to the char while keeping `basesyl.*`
+    // bound to the parent syllable (matching `w14_basesyl` & `w5_fast_path_equivalence`).
     let syl_char_ass = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,!syl.text_stripped!:!basesyl.text_stripped!:!char.text_stripped!-\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab\n",
@@ -1809,6 +1812,6 @@ fn template_char_preserves_syl_and_template_once_runs_once() {
     let (sc_script, sc_rep) = run_ass_both(&syl_char_ass);
     assert_eq!(sc_rep.generated_fx_lines, 2);
     let sc_fx = fx_lines(&sc_script);
-    assert_eq!(sc_fx[0].text(), "ab:ab:a-a");
-    assert_eq!(sc_fx[1].text(), "ab:ab:b-b");
+    assert_eq!(sc_fx[0].text(), "a:ab:a-a");
+    assert_eq!(sc_fx[1].text(), "b:ab:b-b");
 }

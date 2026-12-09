@@ -67,13 +67,22 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
     }
 }
 
+/// Returns `true` when `sec` is in Mode B (`Editable`) and has unsaved edits relative to the
+/// last open or save (honoring undo/redo back to the saved depth rather than monotonic `commit_id`).
+#[inline]
+#[must_use]
+pub(crate) fn second_sub_has_unsaved_changes(sec: &SecondSubController) -> bool {
+    sec.mode == SecondSubMode::Editable
+        && (sec.doc.is_dirty() || sec.doc.amended_text_line().is_some())
+}
+
 /// Synchronizes `file_menu.second_sub_dirty` and `second_sub_dirty_label` from `app.second_sub` (`#123`).
 /// Zero heap allocations in steady state (when dirty flag and filename label are unchanged).
 pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
     let desired_label: Option<&str> = app
         .second_sub
         .as_ref()
-        .filter(|sec| sec.has_unsaved_changes())
+        .filter(|sec| second_sub_has_unsaved_changes(sec))
         .map(|sec| {
             sec.path
                 .as_deref()
@@ -93,7 +102,7 @@ pub(crate) fn restore_per_file_prefs(app: &mut EditorApp, main_path: &Path) {
     if app
         .second_sub
         .as_ref()
-        .is_some_and(SecondSubController::has_unsaved_changes)
+        .is_some_and(second_sub_has_unsaved_changes)
     {
         return;
     }
@@ -275,7 +284,6 @@ fn process_pending_second_sort(app: &mut EditorApp) {
                         raw_err = Some(err.to_string());
                     } else {
                         sec.sync_index();
-                        app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
                         invalidate_editbox = sec.mode == SecondSubMode::Editable
                             && sec.edit_target == EditTarget::Second;
                         sorted_key = true;
@@ -287,6 +295,7 @@ fn process_pending_second_sort(app: &mut EditorApp) {
             }
         }
     }
+    update_second_sub_dirty_menu_flags(app);
     if let Some(err_str) = raw_err {
         let msg = app.fmt_msg(
             "err-sort-second-failed",
@@ -520,7 +529,7 @@ pub(crate) fn try_run_second_sub_command(
             if app
                 .second_sub
                 .as_ref()
-                .is_some_and(SecondSubController::has_unsaved_changes)
+                .is_some_and(second_sub_has_unsaved_changes)
             {
                 app.pending_second_sub_action = Some(PendingSecondSubAction::OpenFile);
                 app.second_sub_close_prompt_open = true;
@@ -533,7 +542,7 @@ pub(crate) fn try_run_second_sub_command(
             if app
                 .second_sub
                 .as_ref()
-                .is_some_and(SecondSubController::has_unsaved_changes)
+                .is_some_and(second_sub_has_unsaved_changes)
             {
                 app.pending_second_sub_action = Some(PendingSecondSubAction::OpenFromVideo);
                 app.second_sub_close_prompt_open = true;
@@ -629,7 +638,7 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         let Some(ref sec) = app.second_sub else {
             return Ok(false);
         };
-        if !sec.has_unsaved_changes() {
+        if !second_sub_has_unsaved_changes(sec) {
             return Ok(false);
         }
         let cid = sec.doc.commit_id();
@@ -1044,8 +1053,9 @@ impl EditorApp {
                 self.shell.catalog.get(key).unwrap_or(key).to_owned(),
             ));
         }
+        let mut autobackup_err: Option<String> = None;
         if self.shell.settings.autosave.backup_enabled
-            && dest.try_exists()?
+            && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
             && let Err(err) =
                 autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
         {
@@ -1054,17 +1064,28 @@ impl EditorApp {
                 &[("error", &err.to_string())],
                 &format!("Autobackup failed: {err}"),
             );
-            self.notify_error(msg);
+            autobackup_err = Some(msg);
         }
-        let Some(ref mut sec) = self.second_sub else {
-            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        let save_res = {
+            let Some(ref mut sec) = self.second_sub else {
+                return Err(AppError::Document("no second subtitle is open".to_owned()));
+            };
+            sec.save_as(dest).map(|()| {
+                sec.autosave_enqueued_commit = None;
+            })
         };
-        sec.save_as(dest)
-            .map_err(|e| AppError::Document(e.to_string()))?;
-        sec.autosave_enqueued_commit = None;
+        if let Err(e) = save_res {
+            if let Some(msg) = autobackup_err {
+                self.push_log_line(format!("ERROR {msg}"));
+            }
+            return Err(AppError::Document(e.to_string()));
+        }
         save_per_file_prefs(self);
         update_second_sub_dirty_menu_flags(self);
         self.notify_status(format!("Saved second subtitle: {}", dest.display()));
+        if let Some(msg) = autobackup_err {
+            self.notify_error(msg);
+        }
         Ok(())
     }
 
@@ -1103,7 +1124,7 @@ impl EditorApp {
         if self
             .second_sub
             .as_ref()
-            .is_some_and(SecondSubController::has_unsaved_changes)
+            .is_some_and(second_sub_has_unsaved_changes)
         {
             self.pending_second_sub_action = Some(PendingSecondSubAction::Close);
             self.second_sub_close_prompt_open = true;
@@ -1146,6 +1167,12 @@ impl EditorApp {
     pub fn force_close_second_subtitle(&mut self) {
         self.clear_second_subtitle_state();
         save_per_file_prefs(self);
+    }
+
+    /// Dismisses the second-subtitle unsaved-changes confirmation prompt without closing.
+    pub fn cancel_second_sub_close_prompt(&mut self) {
+        self.second_sub_close_prompt_open = false;
+        self.pending_second_sub_action = None;
     }
 
     /// Copies `style` to the other subtitle (`to_second == true` -> Main to Second; `false` ->
@@ -1265,9 +1292,12 @@ mod tests {
         app.set_second_subtitle_edit_target(EditTarget::Second);
         if let Some(ref mut sec) = app.second_sub {
             app.shell.editbox.open_color_dialog_for_doc(&mut sec.doc, 1);
-            let _ = sec
-                .doc
-                .amend_text(0, "colour_pick", r"{\c&H0000FF&}Preview");
+            assert!(
+                app.shell
+                    .editbox
+                    .apply_color_dialog_eyedropper_rgba([255, 0, 0], &mut sec.doc)
+            );
+            assert_ne!(sec.doc.effective_event_text(0), Some("{=fold1}Second"));
         }
         assert!(app.shell.editbox.has_open_helper_dialog());
         app.shell.audio.karaoke_mode = true;

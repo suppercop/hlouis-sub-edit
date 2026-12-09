@@ -2378,26 +2378,39 @@ pub(crate) fn set_char_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
-    // Never overwrite `syl` (or `basesyl` on `template line char`) with `char_syl`: `syl` stays
-    // bound to the parent syllable (when present) and `char` receives the per-character metrics.
-    if let Some(ps) = parent_syl
-        && tables.usage.need_basesyl
-        && let Some(ref basesyl_tbl) = tables.basesyl
-    {
-        let ps_text = karaskel_out.syllable_text(ps);
-        let ps_fx = karaskel_out.syllable_fx(ps);
-        let style_tbl = tables.current_style_tbl.borrow();
-        let style_ref = style_tbl.as_ref();
-        populate_syl_table(
+    // For `template char` / `code char` (`parent_syl` present), bind `syl` to the character unit
+    // while keeping `basesyl` bound to `parent_syl` (matching Aegisub `basesyl` semantics; callers
+    // restore `syl` via `set_syl_globals` afterwards). For `template line char` (`parent_syl` is
+    // `None`), never overwrite `syl` or `basesyl`; only `char` receives the per-character metrics.
+    if let Some(ps) = parent_syl {
+        if tables.usage.need_basesyl
+            && let Some(ref basesyl_tbl) = tables.basesyl
+        {
+            let ps_text = karaskel_out.syllable_text(ps);
+            let ps_fx = karaskel_out.syllable_fx(ps);
+            let style_tbl = tables.current_style_tbl.borrow();
+            let style_ref = style_tbl.as_ref();
+            populate_syl_table(
+                lua,
+                basesyl_tbl,
+                line,
+                ps,
+                ps_text,
+                ps_fx,
+                style_ref,
+                karaskel_out,
+                SYL_FIELD_ALL,
+            );
+        }
+        set_syl_globals_inner(
             lua,
-            basesyl_tbl,
+            tables,
             line,
-            ps,
-            ps_text,
-            ps_fx,
-            style_ref,
+            char_syl,
+            char_text,
+            syl_fx,
             karaskel_out,
-            SYL_FIELD_ALL,
+            false,
         );
     }
     if !tables.usage.need_char {

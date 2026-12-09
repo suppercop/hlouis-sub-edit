@@ -1156,7 +1156,7 @@ mod tests {
             let g = state.borrow();
             assert_eq!(g.0.open, None);
             assert_eq!(g.0.audio_eq_ui.validation_error, None);
-            assert!(g.0.audio_eq_ui.profile_name_input.is_empty());
+            assert_eq!(g.0.audio_eq_ui.profile_name_input, "");
         }
     }
 }

@@ -806,10 +806,26 @@ mod tests {
             codec_private: None,
             encodings: Vec::new(),
         };
+        let make_non_empty_script = |text: &str| {
+            let mut s = ScriptFile::new_default();
+            s.ensure_events_section_mut()
+                .push_event(ass_core::AssEvent::dialogue(
+                    ass_core::AssTime::ZERO,
+                    ass_core::AssTime::from_cs(200),
+                    text,
+                ));
+            s
+        };
         let tracks = vec![
-            (make_track(1, "eng", true), ScriptFile::new_default()),
-            (make_track(2, "jpn", false), ScriptFile::new_default()),
-            (make_track(3, "vie", false), ScriptFile::new_default()),
+            (make_track(1, "eng", true), make_non_empty_script("Track 1")),
+            (
+                make_track(2, "jpn", false),
+                make_non_empty_script("Track 2"),
+            ),
+            (
+                make_track(3, "vie", false),
+                make_non_empty_script("Track 3"),
+            ),
         ];
 
         apply_imported_mkv_output(
@@ -829,7 +845,7 @@ mod tests {
         apply_imported_mkv_output(
             &mut app,
             Path::new("movie2.mkv"),
-            ImportOutput::Merged(ScriptFile::new_default()),
+            ImportOutput::Merged(make_non_empty_script("Merged clean")),
             &[],
         )
         .expect("import merged mkv");

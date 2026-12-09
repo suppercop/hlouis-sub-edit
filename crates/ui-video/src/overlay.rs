@@ -746,7 +746,7 @@ pub(crate) fn handle_video_canvas_interaction(
         state.overlay.hover_script_pos = None;
     }
 
-    let (mods, press_origin, primary_down) = ui.ctx().input(|i| {
+    let (mods, press_origin, primary_down, primary_pressed) = ui.ctx().input(|i| {
         let mut sh = i.modifiers.shift;
         let mut ct = i.modifiers.ctrl || i.modifiers.command;
         let mut al = i.modifiers.alt;
@@ -770,13 +770,32 @@ pub(crate) fn handle_video_canvas_interaction(
             },
             i.pointer.press_origin(),
             i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
         )
     });
-    let drag_ended = resp.drag_stopped() || (!resp.dragged() && !primary_down);
+    let same_frame_drag = primary_pressed
+        && primary_down
+        && !state.overlay.drag_active
+        && state.tracker_drag_idx.is_none()
+        && resp.is_pointer_button_down_on()
+        && press_origin.is_some_and(|orig| {
+            resp.interact_pointer_pos()
+                .is_some_and(|cur| orig.distance(cur) >= 6.0)
+        });
+    let drag_started = resp.drag_started() || same_frame_drag;
+    let dragged = resp.dragged() || same_frame_drag;
+    let drag_ended = resp.drag_stopped() || (!dragged && !primary_down);
 
     if state.tracker_overlay.is_some()
-        && let Some(act) =
-            handle_tracker_quad_interaction(resp, press_origin, drag_ended, video_rect, state)
+        && let Some(act) = handle_tracker_quad_interaction(
+            resp,
+            press_origin,
+            drag_started,
+            dragged,
+            drag_ended,
+            video_rect,
+            state,
+        )
     {
         return Some(act);
     }
@@ -799,9 +818,7 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::Drag => {
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -846,7 +863,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         tool: ActiveVisualTool::Drag,
                     });
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -907,9 +924,7 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::RotateZ => {
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -937,7 +952,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         tool: ActiveVisualTool::RotateZ,
                     });
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -986,9 +1001,7 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::RotateXY => {
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -1016,7 +1029,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         tool: ActiveVisualTool::RotateXY,
                     });
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -1066,9 +1079,7 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::Scale => {
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -1084,7 +1095,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         tool: ActiveVisualTool::Scale,
                     });
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -1125,9 +1136,7 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::RectClip => {
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -1188,7 +1197,7 @@ pub(crate) fn handle_video_canvas_interaction(
                         tool: ActiveVisualTool::RectClip,
                     });
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -1251,14 +1260,24 @@ pub(crate) fn handle_video_canvas_interaction(
                 resp,
                 video_rect,
                 press_origin,
+                drag_started,
+                dragged,
                 drag_ended,
                 mods,
                 state,
             );
         }
         ActiveVisualTool::Perspective => {
-            action =
-                handle_perspective_input(state, video_rect, resp, press_origin, drag_ended, mods);
+            action = handle_perspective_input(
+                state,
+                video_rect,
+                resp,
+                press_origin,
+                drag_started,
+                dragged,
+                drag_ended,
+                mods,
+            );
         }
     }
 
@@ -1293,11 +1312,13 @@ fn hit_test_vclip_screen(
     best_idx
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn handle_vector_clip_interaction(
     resp: &Response,
     video_rect: Rect,
     press_origin: Option<Pos2>,
+    drag_started: bool,
+    dragged: bool,
     drag_ended: bool,
     mods: Modifiers,
     state: &mut VideoPanelState,
@@ -1357,9 +1378,7 @@ fn handle_vector_clip_interaction(
                     action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
             }
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 state.dragging_vertex = hit_test_vclip_screen(state, video_rect, pos);
                 if let Some(idx) = state.dragging_vertex {
@@ -1381,7 +1400,7 @@ fn handle_vector_clip_interaction(
                         });
                 }
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
                 && drag_vector_clip_vertex_step_with_mods(state, video_rect, pos, !mods.alt)
@@ -1496,9 +1515,7 @@ fn handle_vector_clip_interaction(
             let px_per_script = (f64::from(video_rect.width().max(1.0)) / rx)
                 .min(f64::from(video_rect.height().max(1.0)) / ry)
                 .max(1e-4);
-            if resp.drag_started()
-                && let Some(cur_pos) = resp.interact_pointer_pos()
-            {
+            if drag_started && let Some(cur_pos) = resp.interact_pointer_pos() {
                 let pos = press_origin.unwrap_or(cur_pos);
                 let sp =
                     state
@@ -1508,7 +1525,7 @@ fn handle_vector_clip_interaction(
                 state.overlay.freehand_scratch.push(sp);
                 state.overlay.drag_active = true;
             }
-            if resp.dragged()
+            if dragged
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
@@ -1582,20 +1599,20 @@ fn perspective_screen_center_and_ring_r(
     (qs, center, ring_r)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn handle_perspective_input(
     state: &mut VideoPanelState,
     video_rect: Rect,
     resp: &Response,
     press_origin: Option<Pos2>,
+    drag_started: bool,
+    dragged: bool,
     drag_ended: bool,
     mods: Modifiers,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
     let pointer_pos = resp.interact_pointer_pos();
-    if resp.drag_started()
-        && let Some(pos) = press_origin.or(pointer_pos)
-    {
+    if drag_started && let Some(pos) = press_origin.or(pointer_pos) {
         let (qs, center_scr, ring_r) = perspective_screen_center_and_ring_r(state, video_rect);
         let mut hit = None;
         let mut best = 16.0_f32;
@@ -1633,7 +1650,7 @@ fn handle_perspective_input(
                 tool: ActiveVisualTool::Perspective,
             });
     }
-    if resp.dragged()
+    if dragged
         && state.overlay.drag_active
         && let Some(pos) = pointer_pos
     {
@@ -2295,6 +2312,7 @@ fn paint_bspline_run_cold(
                 contour_pts.clear();
             }
         }
+        contour_pts.reserve(tail_len.saturating_mul(12).saturating_add(16));
         let mut pushed_first = false;
         visit_bspline_spans(verts, anc, run_start, run_end, closed, |span| {
             let b0 = affine.map(span.bezier[0]);
@@ -2358,8 +2376,7 @@ fn paint_vector_clip_overlay(
         handles_mesh.vertices.reserve(verts.len() * 4);
         handles_mesh.indices.reserve(verts.len() * 6);
 
-        let mut contour_pts: Vec<Pos2> =
-            Vec::with_capacity(verts.len().saturating_mul(12).saturating_add(16));
+        let mut contour_pts: Vec<Pos2> = Vec::with_capacity(verts.len() + 1);
         let mut pending_c1: Option<Pos2> = None;
         let mut pending_c2: Option<Pos2> = None;
         let mut last_anchor: Option<Pos2> = None;
@@ -3122,9 +3139,12 @@ fn point_in_quad_screen(p: Pos2, qs: [Pos2; 4]) -> bool {
     !(pos_sign && neg_sign)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tracker_quad_interaction(
     resp: &Response,
     press_origin: Option<Pos2>,
+    drag_started: bool,
+    dragged: bool,
     drag_ended: bool,
     video_rect: Rect,
     state: &mut VideoPanelState,
@@ -3135,9 +3155,7 @@ fn handle_tracker_quad_interaction(
     let vh = state.display.video_h.max(1.0);
     let mut action = None;
 
-    if resp.drag_started()
-        && let Some(cur) = resp.interact_pointer_pos()
-    {
+    if drag_started && let Some(cur) = resp.interact_pointer_pos() {
         let pos = press_origin.unwrap_or(cur);
         let qs: [Pos2; 4] = std::array::from_fn(|i| {
             let sp = aligned.video_to_screen(V2::new(ov.quad[i][0], ov.quad[i][1]));
@@ -3159,7 +3177,7 @@ fn handle_tracker_quad_interaction(
         state.tracker_drag_last_video = Some([vp.x, vp.y]);
     }
 
-    if resp.dragged()
+    if dragged
         && let Some(drag_idx) = state.tracker_drag_idx
         && let Some(pos) = resp.interact_pointer_pos()
     {

@@ -964,7 +964,6 @@ fn h04_03_fallback_pts_ending_in_5_to_9ms_truncates_to_ass_centisecond() {
         &SignExportConfig {
             export_text: true,
             export_mask: false,
-            default_frame_dur_ms: 42,
             ..SignExportConfig::default()
         },
     )

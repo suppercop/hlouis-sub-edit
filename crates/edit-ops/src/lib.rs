@@ -1797,15 +1797,17 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         assert_eq!(dup_texts, vec!["{=5}Line 1", "Line 1", "{=9}Target"]);
 
         // 2. Paste lines must strip `{=5}` when pasted from copied ASS dialogue lines.
-        let pasted_clip = copy_lines(&s, &[0]);
+        let pasted_clip = copy_lines(&s, &[0]).expect("copy");
         let paste_cmd = paste_lines(&s, 2, &pasted_clip).expect("paste");
         let mut s_paste = s.clone();
         paste_cmd.apply(&mut s_paste).expect("apply paste");
         assert_eq!(s_paste.events().nth(2).unwrap().text(), "Line 1");
 
         // 3. Paste Over must keep target's `{=9}` and strip source's `{=5}`.
-        let mut mask = PasteOverMask::default();
-        mask.text = true;
+        let mask = PasteOverMask {
+            text: true,
+            ..PasteOverMask::default()
+        };
         let po_cmd = paste_over(&s, &[1], &pasted_clip, mask).expect("paste over");
         let mut s_po = s.clone();
         po_cmd.apply(&mut s_po).expect("apply po");

@@ -3521,11 +3521,64 @@ fn w16b_vi_font_and_color_close_button_localized_and_rolls_back() {
     }
 }
 
-#[test]
-fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
+fn run_editbox_settled(
+    doc: DocumentController,
+    st: EditBoxState,
+) -> (DocumentController, EditBoxState) {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s) = &mut *g;
+            let _ = show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+    drop(h);
+    Rc::try_unwrap(shared).ok().expect("unique").into_inner()
+}
+
+fn run_editbox_row_switch_frame(
+    doc: DocumentController,
+    st: EditBoxState,
+    target_row: usize,
+) -> (DocumentController, EditBoxState, bool) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+    let shared = Rc::new(RefCell::new((doc, st, false)));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (d, s, changed) = &mut *g;
+            *changed = show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+        });
+    h.run();
+    shared
+        .borrow_mut()
+        .0
+        .set_selection(Some(target_row), &[target_row]);
+    h.step();
+    drop(h);
+    Rc::try_unwrap(shared).ok().expect("unique").into_inner()
+}
+
+#[test]
+fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
     let mut main_s = ScriptFile::new_default();
     main_s
         .ensure_events_section_mut()
@@ -3541,8 +3594,12 @@ fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
             AssTime::from_cs(400),
             "Main line 1",
         ));
-    let mut main_doc = DocumentController::new(main_s);
+    let mut main_doc = DocumentController::new(main_s.clone());
     main_doc.set_selection(Some(0), &[0]);
+    let mut main_doc2 = DocumentController::new(main_s.clone());
+    main_doc2.set_selection(Some(0), &[0]);
+    let mut main_doc_rev = DocumentController::new(main_s);
+    main_doc_rev.set_selection(Some(0), &[0]);
 
     let mut sec_s = ScriptFile::new_default();
     sec_s
@@ -3552,8 +3609,10 @@ fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
             AssTime::from_cs(200),
             "Second subtitle untouched",
         ));
-    let mut sec_doc = DocumentController::new(sec_s);
+    let mut sec_doc = DocumentController::new(sec_s.clone());
     sec_doc.set_selection(Some(0), &[0]);
+    let mut sec_doc_rev = DocumentController::new(sec_s);
+    sec_doc_rev.set_selection(Some(0), &[0]);
 
     let mut st = EditBoxState::default();
     st.sync_active_line(&main_doc, None);
@@ -3563,63 +3622,55 @@ fn p0_h06_01_and_opus_2_color_dialog_cross_doc_guard_and_same_doc_row_switch() {
         main_doc
             .effective_event_text(0)
             .expect("main0")
-            .contains(r"\c&H563412&")
+            .contains(r"\1c&H563412&")
     );
 
     // 1. Cross-doc guard: switching slot to Second without rolling back first MUST NOT touch
     // Second doc, even if `show_edit_box` runs on `&mut sec_doc`.
     st.set_target_doc_slot(1);
     st.invalidate_cache();
-    let pal = theme::palette(ThemeSpec::Light);
-    let cat = Catalog::for_locale(Locale::En);
-    let tc = default_fallback_timecodes();
-    let shared = Rc::new(RefCell::new((sec_doc, st)));
-    let shared_ui = Rc::clone(&shared);
-    let mut h = Harness::builder()
-        .with_size(Vec2::new(760.0, 260.0))
-        .with_accessibility_check(false)
-        .build_ui(move |ui| {
-            let mut g = shared_ui.borrow_mut();
-            let (d, s) = &mut *g;
-            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
-        });
-    h.run();
-    {
-        let g = shared.borrow();
-        assert_eq!(
-            g.0.effective_event_text(0),
-            Some("Second subtitle untouched"),
-            "cross-doc slot switch must NEVER overwrite Second subtitle with Main's rollback text"
-        );
-    }
+    let (sec_doc_after, _) = run_editbox_settled(sec_doc, st);
+    assert_eq!(
+        sec_doc_after.effective_event_text(0),
+        Some("Second subtitle untouched"),
+        "cross-doc slot switch must NEVER overwrite Second subtitle with Main's rollback text"
+    );
+
+    // 1b. Reverse cross-doc guard even before picking a color (Second -> Main).
+    let mut st_rev = EditBoxState {
+        target_doc_slot: 1,
+        ..Default::default()
+    };
+    st_rev.sync_active_line(&sec_doc_rev, None);
+    st_rev.open_color_dialog_for_doc(&mut sec_doc_rev, 1);
+    assert!(st_rev.has_open_helper_dialog());
+    st_rev.set_target_doc_slot(0);
+    st_rev.invalidate_cache();
+    let (main_rev_after, st_rev_after) = run_editbox_settled(main_doc_rev, st_rev);
+    assert_eq!(
+        main_rev_after.effective_event_text(0),
+        Some("Main line 0"),
+        "reverse cross-doc switch before picking color must NEVER overwrite Main subtitle"
+    );
+    assert!(!st_rev_after.has_open_helper_dialog());
 
     // 2. Same-doc row switch: switching from row 0 to row 1 while ColorDialog is open rolls back
     // row 0 AND reports EditBoxChangeKind::FullOrMultiRow so ui-grid refreshes row 0.
     let mut st2 = EditBoxState::default();
-    st2.open_color_dialog_for_doc(&mut main_doc, 1);
-    assert!(st2.apply_color_dialog_eyedropper_rgba([0xAA, 0xBB, 0xCC], &mut main_doc));
-    main_doc.set_selection(Some(1), &[1]);
-    let shared2 = Rc::new(RefCell::new((main_doc, st2, false)));
-    let shared2_ui = Rc::clone(&shared2);
-    let mut h2 = Harness::builder()
-        .with_size(Vec2::new(760.0, 260.0))
-        .with_accessibility_check(false)
-        .build_ui(move |ui| {
-            let mut g = shared2_ui.borrow_mut();
-            let (d, s, changed_flag) = &mut *g;
-            *changed_flag = show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
-        });
-    h2.run();
-    {
-        let g = shared2.borrow();
-        assert_eq!(g.0.effective_event_text(0), Some("Main line 0"));
-        assert!(g.2, "show_edit_box must return true on same-doc rollback");
-        assert_eq!(g.1.last_edit_kind, EditBoxChangeKind::FullOrMultiRow);
-        assert!(!g.1.has_open_helper_dialog());
-    }
+    st2.open_color_dialog_for_doc(&mut main_doc2, 1);
+    assert!(st2.apply_color_dialog_eyedropper_rgba([0xAA, 0xBB, 0xCC], &mut main_doc2));
+    let (main2_after, st2_after, changed_flag) = run_editbox_row_switch_frame(main_doc2, st2, 1);
+    assert_eq!(main2_after.effective_event_text(0), Some("Main line 0"));
+    assert!(
+        changed_flag,
+        "show_edit_box must return true on same-doc rollback"
+    );
+    assert_eq!(st2_after.last_edit_kind, EditBoxChangeKind::FullOrMultiRow);
+    assert!(!st2_after.has_open_helper_dialog());
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_rollback() {
     use egui_kittest::kittest::Queryable as _;
     use std::cell::RefCell;
@@ -3657,13 +3708,16 @@ fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_roll
     let tc = default_fallback_timecodes();
     let shared = Rc::new(RefCell::new((doc, st)));
     let shared_ui = Rc::clone(&shared);
+    let tc_a = tc.clone();
+    let pal_a = pal.clone();
+    let cat_a = cat.clone();
     let mut h = Harness::builder()
         .with_size(Vec2::new(760.0, 260.0))
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             let mut g = shared_ui.borrow_mut();
             let (d, s) = &mut *g;
-            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+            show_edit_box(ui, d, s, Some(&tc_a), &pal_a, &cat_a);
         });
     h.run();
     h.input_mut().events.push(egui::Event::Key {
@@ -3681,7 +3735,7 @@ fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_roll
         assert!(
             g.0.effective_event_text(0)
                 .expect("line 0")
-                .contains(r"\c&H332211&"),
+                .contains(r"\1c&H332211&"),
             "Shift+Enter must preserve committed preview color on row 0"
         );
     }
@@ -3707,9 +3761,9 @@ fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_roll
         ));
     let mut doc_c = DocumentController::new(s_c);
     doc_c.set_selection(Some(0), &[0]);
-    let mut st_c = EditBoxState::default();
-    st_c.open_color_dialog_for_doc(&mut doc_c, 1);
-    let shared_c = Rc::new(RefCell::new((doc_c, st_c)));
+    let mut eb_c = EditBoxState::default();
+    eb_c.open_color_dialog_for_doc(&mut doc_c, 1);
+    let shared_c = Rc::new(RefCell::new((doc_c, eb_c)));
     let shared_c_ui = Rc::clone(&shared_c);
     let mut hc = Harness::builder()
         .with_size(Vec2::new(980.0, 520.0))
@@ -3720,7 +3774,7 @@ fn p0_h06_02_shift_enter_commits_color_and_undo_or_typing_invalidates_stale_roll
             show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
         });
     hc.run();
-    hc.get_by_role_and_label(egui::accesskit::Role::TextInput, "Subtitle Text")
+    hc.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Subtitle Text")
         .focus();
     hc.run();
     hc.input_mut()
@@ -3763,13 +3817,16 @@ fn w17_03_and_w17_10_actor_effect_geometry_and_zero_clear_margins() {
     let tc = default_fallback_timecodes();
     let shared = Rc::new(RefCell::new((doc, st)));
     let shared_ui = Rc::clone(&shared);
+    let tc_a = tc.clone();
+    let pal_a = pal.clone();
+    let cat_a = cat.clone();
     let mut h = Harness::builder()
         .with_size(Vec2::new(760.0, 260.0))
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             let mut g = shared_ui.borrow_mut();
             let (d, s) = &mut *g;
-            show_edit_box(ui, d, s, Some(&tc), &pal, &cat);
+            show_edit_box(ui, d, s, Some(&tc_a), &pal_a, &cat_a);
         });
     h.run();
 
@@ -3820,13 +3877,64 @@ fn w17_03_and_w17_10_actor_effect_geometry_and_zero_clear_margins() {
     );
 }
 
+fn verify_two_frame_preview_fonts(
+    shared: &std::rc::Rc<std::cell::RefCell<(DocumentController, EditBoxState)>>,
+    h: &mut Harness<'_>,
+) {
+    let sys_fonts: Vec<String> = ui_theme::fonts::installed_system_font_families()
+        .into_iter()
+        .filter(|f| f != ui_theme::fonts::DEFAULT_UI_FONT_NAME)
+        .take(2)
+        .collect();
+    if sys_fonts.len() == 2 {
+        let f1 = sys_fonts[0].clone();
+        let f2 = sys_fonts[1].clone();
+        assert_ne!(f1, f2);
+        shared
+            .borrow_mut()
+            .1
+            .font_dialog
+            .set_preview_font_for_test(&f1);
+        h.run();
+        h.run();
+        let fam1 = ui_theme::ensure_preview_font_family(&h.ctx, &f1, false);
+        assert!(
+            matches!(fam1, Some(egui::FontFamily::Name(ref n)) if n.starts_with("hlouis_sys_")),
+            "Opus-#14 preview font 1 ({f1}) must activate cleanly after two frames: {fam1:?}"
+        );
+        shared
+            .borrow_mut()
+            .1
+            .font_dialog
+            .set_preview_font_for_test(&f2);
+        h.run();
+        h.run();
+        let fam2 = ui_theme::ensure_preview_font_family(&h.ctx, &f2, false);
+        assert!(
+            matches!(fam2, Some(egui::FontFamily::Name(ref n)) if n.starts_with("hlouis_sys_")),
+            "Opus-#14 preview font 2 ({f2}) must activate cleanly after two frames: {fam2:?}"
+        );
+        assert_ne!(
+            fam1, fam2,
+            "distinct font selections must yield distinct preview families"
+        );
+    }
+}
+
 #[test]
 fn opus_14_and_h06_08_font_dialog_filter_rnd_and_utf8_boundaries() {
     use egui_kittest::kittest::Queryable as _;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let script = ScriptFile::new_default();
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Font preview test",
+        ));
     let st_line = script.styles().next().cloned().expect("default style");
     let styles = [st_line];
 
@@ -3860,6 +3968,7 @@ fn opus_14_and_h06_08_font_dialog_filter_rnd_and_utf8_boundaries() {
     let mut eb = EditBoxState::default();
     eb.open_font_dialog_for_doc(&mut doc);
     let initial_font = eb.font_dialog.selected_font_name().to_owned();
+    assert_ne!(initial_font, "");
     let pal = theme::palette(ThemeSpec::Light);
     let cat = Catalog::for_locale(Locale::En);
     let tc = default_fallback_timecodes();
@@ -3885,6 +3994,9 @@ fn opus_14_and_h06_08_font_dialog_filter_rnd_and_utf8_boundaries() {
         shared.borrow().1.font_dialog.selected_font_name(),
         initial_font
     );
+
+    // 4. Opus-#14: Selecting two distinct installed fonts renders two-frame preview families cleanly.
+    verify_two_frame_preview_fonts(&shared, &mut h);
 }
 
 #[test]
@@ -3954,6 +4066,7 @@ fn h06_05_and_h01_03_slot_isolation_and_editbox_font_size() {
     st.set_target_doc_slot(0);
     let shared = Rc::new(RefCell::new((d0, d1, st, 0u8, 0.0_f32)));
     let shared_ui = Rc::clone(&shared);
+    let cat_ui = cat.clone();
     let mut h = Harness::builder()
         .with_size(Vec2::new(760.0, 260.0))
         .with_accessibility_check(false)
@@ -3963,9 +4076,9 @@ fn h06_05_and_h01_03_slot_isolation_and_editbox_font_size() {
             let (doc0, doc1, eb, slot, seen_px) = &mut *g;
             *seen_px = ui_theme::edit_box_font_size(ui);
             if *slot == 0 {
-                show_edit_box(ui, doc0, eb, Some(&tc), &pal, &cat);
+                show_edit_box(ui, doc0, eb, Some(&tc), &pal, &cat_ui);
             } else {
-                show_edit_box(ui, doc1, eb, Some(&tc), &pal, &cat);
+                show_edit_box(ui, doc1, eb, Some(&tc), &pal, &cat_ui);
             }
         });
     h.run();

@@ -600,12 +600,14 @@ impl KanjiTimerState {
             let take_src = 1usize;
             let take_dst = if src_rem == 1 {
                 dst_rem
-            } else {
+            } else if self.interpolate_kanji {
                 suggest_dst_len(
                     &self.cached_src_syllables[src_start..],
                     &self.cached_dst_chars[dst_start..],
                 )
                 .clamp(1, dst_rem)
+            } else {
+                1
             };
             self.groups.push(PairedGroup {
                 src_start,

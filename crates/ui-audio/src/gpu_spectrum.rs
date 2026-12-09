@@ -725,7 +725,7 @@ mod tests {
             MAX_INTRA_FRAME_GPU_TILES,
             "single-frame growth must halt cleanly at MAX_INTRA_FRAME_GPU_TILES without evicting active frame draws"
         );
-        for i in 0..MAX_INTRA_FRAME_GPU_TILES as u32 {
+        for i in 0..u32::try_from(MAX_INTRA_FRAME_GPU_TILES).unwrap_or(0) {
             assert!(cache.contains_key(&GpuTileKey {
                 zoom_bucket: 0,
                 tile_idx: i,

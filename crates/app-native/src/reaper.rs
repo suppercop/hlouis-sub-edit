@@ -148,11 +148,13 @@ mod tests {
         let queue = Arc::new(ReaperQueue::new());
         let completed = Arc::new(AtomicUsize::new(0));
 
+        #[allow(clippy::items_after_statements)]
         struct DropCounter {
             queue: Arc<ReaperQueue>,
             completed: Arc<AtomicUsize>,
             recurse: bool,
         }
+        #[allow(clippy::items_after_statements)]
         impl Drop for DropCounter {
             fn drop(&mut self) {
                 std::thread::sleep(Duration::from_millis(20));

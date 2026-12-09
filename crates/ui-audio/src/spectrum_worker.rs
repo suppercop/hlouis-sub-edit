@@ -889,6 +889,6 @@ mod tests {
         let popped = pop_recycled_color_buf(&pool, 64);
         assert_eq!(popped.as_ptr(), orig_ptr);
         assert!(popped.capacity() >= 64);
-        assert!(popped.is_empty());
+        assert_eq!(popped.len(), 0);
     }
 }

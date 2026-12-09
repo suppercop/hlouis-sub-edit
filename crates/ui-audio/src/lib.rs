@@ -1779,6 +1779,24 @@ pub fn show_audio_panel_with_snap(
 ) -> Option<AudioPanelAction> {
     state.play_selection_rect = None;
     let mut action: Option<AudioPanelAction> = None;
+    if !state.viewport.ms_per_px.is_finite() || state.viewport.ms_per_px <= 0.0 {
+        state.viewport.ms_per_px = h_zoom_to_ms_per_px(state.h_zoom);
+    }
+    if !state.h_zoom.is_finite() || state.h_zoom <= 0.0 {
+        state.h_zoom = ms_per_px_to_h_zoom(state.viewport.ms_per_px);
+    }
+    if !state.v_zoom.is_finite() || state.v_zoom <= 0.0 {
+        state.v_zoom = 1.0;
+    }
+    if !state.volume.is_finite() || state.volume < 0.0 {
+        state.volume = 1.0;
+    }
+    if !state.viewport.scroll_ms.is_finite() {
+        state.viewport.scroll_ms = 0.0;
+    }
+    if !state.viewport.target_scroll_ms.is_finite() {
+        state.viewport.target_scroll_ms = state.viewport.scroll_ms;
+    }
     let ppp = ui.ctx().pixels_per_point();
     let generation = state.galley_epoch.sync(ui.ctx());
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1909,6 +1927,7 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
+            let is_first_panel_pass = state.cache_key.is_none();
             let spectrum_cols_per_frame: usize = 32;
             let waveform_cache_missed = state.cache_key != Some(key);
             let gpu_spectrum_active = state.use_gpu_spectrum
@@ -2548,7 +2567,24 @@ pub fn show_audio_panel_with_snap(
                 state.frame_layout_key = Some(fl_key);
             }
 
-            if resp.hovered() {
+            let first_pass_hover_pos = if is_first_panel_pass {
+                ui.input(|i| {
+                    if i.pointer.any_down() {
+                        None
+                    } else {
+                        i.pointer.hover_pos().filter(|p| rect.contains(*p))
+                    }
+                })
+            } else {
+                None
+            };
+            let wheel_hovered = resp.hovered()
+                || first_pass_hover_pos.is_some_and(|p| {
+                    ui.ctx()
+                        .layer_id_at(p)
+                        .is_none_or(|lid| lid == ui.layer_id())
+                });
+            if wheel_hovered {
                 let (wheel_x, wheel_y, ctrl, shift) = ui.input(|i| {
                     let mut mw_ctrl = i.modifiers.ctrl;
                     let mut mw_shift = i.modifiers.shift;
@@ -2944,7 +2980,8 @@ pub fn show_audio_panel_with_snap(
             let interact_pos = resp.interact_pointer_pos();
             let (esc_pressed, shift_held, ctrl_held, alt_held) =
                 if can_escape || interact_pos.is_some() {
-                    let wants_kb = can_escape && ui.ctx().egui_wants_keyboard_input();
+                    let wants_kb =
+                        can_escape && ui.ctx().egui_wants_keyboard_input() && !resp.has_focus();
                     ui.input(|i| {
                         let mut sh = i.modifiers.shift;
                         let mut ct = i.modifiers.ctrl;
@@ -4029,7 +4066,26 @@ pub fn show_audio_panel_with_snap(
                     || resp.hovered()
                     || resp.has_focus()
                     || resp.clicked();
-                if kara_active && !ui.ctx().egui_wants_keyboard_input() && syl_count > 0 {
+                if kbar_resp.has_focus() || (kara_active && resp.has_focus()) {
+                    let focused_id = if kbar_resp.has_focus() {
+                        kbar_resp.id
+                    } else {
+                        resp.id
+                    };
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            focused_id,
+                            egui::EventFilter {
+                                horizontal_arrows: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                }
+                let other_wants_kb = ui.ctx().egui_wants_keyboard_input()
+                    && !kbar_resp.has_focus()
+                    && !resp.has_focus();
+                if kara_active && !other_wants_kb && syl_count > 0 {
                     let (prev_k, next_k, join_k) = ui.input(|i| {
                         let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
                         (

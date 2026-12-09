@@ -771,7 +771,7 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Split End
 
     #[test]
     fn batch_wrapped_permute_and_padded_extradata_header_preserve_folds() {
-        let raw = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{=1}Line B\nDialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{=2}Line A\n\n [Aegisub Extradata] \nData: 1,a_fold,e{\"collapsed\":0;\"id\":1;\"side\":0}\nData: 2,a_fold,e{\"collapsed\":0;\"id\":1;\"side\":1}\n";
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{=1}Line B\nDialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{=2}Line A\n\n [Aegisub Extradata] \nData: 1,_aegi_folddata,e0;0;1\nData: 2,_aegi_folddata,e1;0;1\n";
         let mut script = parse_ass(raw).value;
         assert!(script_has_extradata_section(&script));
 
@@ -790,5 +790,11 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Split End
         assert_eq!(sorted_folds[0].end, 1);
         let texts: Vec<&str> = script.events().map(crate::AssEvent::text).collect();
         assert_eq!(texts, vec!["{=1}Line A", "{=2}Line B"]);
+
+        assert!(hist.undo(&mut script).expect("undo batch permute"));
+        let undone_folds = extract_folds(&script);
+        assert_eq!(undone_folds.len(), 1);
+        assert_eq!(undone_folds[0].start, 0);
+        assert_eq!(undone_folds[0].end, 1);
     }
 }

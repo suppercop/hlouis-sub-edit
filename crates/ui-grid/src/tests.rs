@@ -1493,7 +1493,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
                 AssTime::from_cs(i * 100),
                 AssTime::from_cs(i * 100 + 90),
                 format!(
-                    "Phụ đề tiếng Việt rất dài vượt quá toàn bộ chiều rộng lưới một nghìn hai trăm tám mươi pixel ở dòng số #{i} (Ầ, ữ, ỗ) lặp lại để kiểm tra cắt tràn cột Text"
+                    "Phụ đề tiếng Việt rất dài vượt quá toàn bộ chiều rộng lưới một nghìn hai trăm tám mươi pixel ở dòng số #{i} (Ầ, ữ, ỗ) lặp lại nhiều lần để bảo đảm vượt xa mép phải của cột Text khi giãn toàn bộ chiều rộng bảng phụ đề"
                 ),
             ),
         );
@@ -3144,7 +3144,11 @@ fn w17_06_row_dividers_painted_after_all_row_fills_and_no_trailing_col_divider()
 
     for (i, cs) in out.shapes.iter().enumerate() {
         match &cs.shape {
-            egui::Shape::Rect(r) if r.rect.top() >= body_top - 1.0 && r.rect.width() > 400.0 => {
+            egui::Shape::Rect(r)
+                if r.fill != Color32::TRANSPARENT
+                    && r.rect.top() >= body_top - 1.0
+                    && r.rect.width() > 400.0 =>
+            {
                 max_row_fill_idx = max_row_fill_idx.max(i);
             }
             egui::Shape::LineSegment { points, stroke } => {
@@ -3224,6 +3228,25 @@ fn w17_13_selected_comment_row_uses_distinct_fill() {
         } else {
             rgba(pal.grid_selected_comment_bg)
         };
+        #[allow(clippy::items_after_statements)]
+        fn collect_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::epaint::Shape::Rect(r) => out.push(r.clone()),
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
         assert_ne!(expected_dial_fill, expected_comm_fill);
         assert!(
             collect_rects(&out_dial.shapes)
@@ -3481,13 +3504,14 @@ fn h07_05_and_h07_12_manual_col_visibility_and_delta_quick_filter() {
 
 #[test]
 fn h07_06_trailing_marker_overflow_moves_row_into_clipped_text_batch() {
+    let plain = "Hello trailing tag marker overflow width";
     let mut script = ScriptFile::new_default();
     script.ensure_events_section_mut().insert_event(
         0,
         AssEvent::dialogue(
             AssTime::from_cs(0),
             AssTime::from_cs(200),
-            r"Hello{\b0}{\i0}",
+            format!(r"{plain}{{\b0}}{{\i0}}"),
         ),
     );
     let mut state = SubtitleGridState::default();
@@ -3501,6 +3525,14 @@ fn h07_06_trailing_marker_overflow_moves_row_into_clipped_text_batch() {
     ctx.set_fonts(ui_theme::build_font_definitions(
         &ui_theme::FontConfig::default(),
     ));
+    let mut warm = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 160.0))),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    warm.textures_delta.clear();
     let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
     let n = crate::render::compute_vis_cols_for_test(&state, 420.0, false, &mut vis);
     let text_col_entry = vis[..n]
@@ -3508,32 +3540,33 @@ fn h07_06_trailing_marker_overflow_moves_row_into_clipped_text_batch() {
         .find(|c| c.0 == GridColumn::Text)
         .expect("Text visible");
     let text_x0 = 8.0 + text_col_entry.2;
-    let g_hello = ctx.fonts_mut(|f| {
-        f.layout_no_wrap(
-            "Hello".to_owned(),
-            FontId::proportional(12.0),
-            Color32::WHITE,
-        )
+    let g_plain = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(plain.to_owned(), FontId::proportional(12.0), Color32::WHITE)
     });
-    // Make viewport width give Text exactly `CELL_LEFT_PAD + g_hello.size().x + 2.0` so "Hello"
-    // fits on its own, while the 2 trailing markers overflow into clipped `overflow_text_shapes`.
-    let screen_w = text_x0 + CELL_LEFT_PAD + g_hello.size().x + 2.0 + 8.0;
+    // Make Text column width > 120 px (above compute_vis_cols min) and equal to
+    // `CELL_LEFT_PAD + g_plain.size().x + 2.0` so `plain` fits alone while trailing markers overflow.
+    let target_col_w = (CELL_LEFT_PAD + g_plain.size().x + 2.0).max(124.0);
+    assert!(
+        CELL_LEFT_PAD + g_plain.size().x > 120.0,
+        "test string must exceed compute_vis_cols 120px minimum"
+    );
+    let screen_w = text_x0 + target_col_w + 8.0;
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 160.0));
     let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
     let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
 
-    let expected_right = text_x0 + CELL_LEFT_PAD + g_hello.size().x + 2.0;
-    let mut has_clipped_hello = false;
+    let expected_right = text_x0 + target_col_w;
+    let mut has_clipped_plain = false;
     for cs in &out.shapes {
         if (cs.clip_rect.max.x - expected_right).abs() < 1.5
             && let egui::Shape::Text(ts) = &cs.shape
-            && ts.galley.text() == "Hello"
+            && ts.galley.text() == plain
         {
-            has_clipped_hello = true;
+            has_clipped_plain = true;
         }
     }
     assert!(
-        has_clipped_hello,
+        has_clipped_plain,
         "row with trailing tag marker extending past Text col_w must use text_clip"
     );
 }

@@ -1655,11 +1655,26 @@ mod tests {
 
     #[test]
     fn update_line_fields_with_times_updates_karaoke_translation_pairing() {
-        let script_evs = [
-            make_ev(EventKind::Dialogue, 0, 200, "OP-Romaji", "", r"{\k50}ka"),
-            make_ev(EventKind::Dialogue, 0, 200, "OP-Trans", "", "translation"),
-        ];
-        let mut idx = LineClassIndex::from_events(&script_evs);
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            ass_core::EventEntry::Event(make_ev(
+                EventKind::Dialogue,
+                0,
+                200,
+                "OP-Romaji",
+                "",
+                r"{\k50}ka",
+            )),
+            ass_core::EventEntry::Event(make_ev(
+                EventKind::Dialogue,
+                0,
+                200,
+                "OP-Trans",
+                "",
+                "translation",
+            )),
+        ]);
+        let mut idx = LineClassIndex::from_script(&script);
         assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
 
         // Shifting row 1 timing away from row 0 via update_line_fields_with_times must break pairing.

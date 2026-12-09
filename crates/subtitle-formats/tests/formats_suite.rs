@@ -1431,12 +1431,12 @@ fn all_six_stripped_formats_handle_drawings_unclosed_braces_and_ass_escapes() {
     let mut script = ScriptFile::new_default();
     script.line_ending = LineEnding::Lf;
     script.ensure_events_section_mut().set_entries(vec![
-        EventEntry::Event(AssEvent::dialogue(
+        ass_core::EventEntry::Event(AssEvent::dialogue(
             AssTime::from_cs(100),
             AssTime::from_cs(200),
             r"{=1}{\p1}m 0 0 l 50 50{\p0}Alpha\hBeta\NGamma",
         )),
-        EventEntry::Event(AssEvent::dialogue(
+        ass_core::EventEntry::Event(AssEvent::dialogue(
             AssTime::from_cs(300),
             AssTime::from_cs(400),
             "Keep {unclosed text",
@@ -1472,13 +1472,13 @@ fn all_six_stripped_formats_handle_drawings_unclosed_braces_and_ass_escapes() {
     assert!(sub_out.contains("Alpha Beta|Gamma"), "{sub_out}");
     assert!(sub_out.contains("Keep {unclosed text"), "{sub_out}");
 
-    let ttxt_out = ttxt::write_ttxt(&script);
+    let gpac_out = subtitle_formats::ttxt::write_ttxt(&script);
     assert!(
-        !ttxt_out.contains("m 0 0"),
-        "ttxt leaked drawing: {ttxt_out}"
+        !gpac_out.contains("m 0 0"),
+        "ttxt leaked drawing: {gpac_out}"
     );
-    assert!(ttxt_out.contains("Alpha Beta\nGamma"), "{ttxt_out}");
-    assert!(ttxt_out.contains("Keep {unclosed text"), "{ttxt_out}");
+    assert!(gpac_out.contains("Alpha Beta\nGamma"), "{gpac_out}");
+    assert!(gpac_out.contains("Keep {unclosed text"), "{gpac_out}");
 
     let stl_bytes =
         ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default()).expect("write stl");
@@ -1503,7 +1503,8 @@ fn ebu_stl_diacritic_newline_clamp_zero_warning_and_block_limit_guard() {
     );
 
     let mut inv_stl = empty_stl.clone();
-    let mut tti = [0x8Fu8; 128];
+    let mut tti = [0u8; 128];
+    tti[16..].fill(0x8F);
     tti[1..=2].copy_from_slice(&1u16.to_le_bytes());
     tti[3] = 0xFF;
     tti[5..9].copy_from_slice(&[0, 0, 10, 0]);
@@ -1514,7 +1515,7 @@ fn ebu_stl_diacritic_newline_clamp_zero_warning_and_block_limit_guard() {
     let ev = inv_s.events().next().expect("ev");
     assert_eq!(ev.start(), AssTime::from_cs(1000));
     assert_eq!(ev.end(), AssTime::from_cs(1000));
-    assert!(!inv_w.is_empty());
+    assert_ne!(inv_w.len(), 0);
 
     // 3. A single cue exceeding 254 continuation blocks (> 255 * 112 = 28560 bytes) returns a clean error instead of 0xFE EBN.
     let mut huge = ScriptFile::new_default();

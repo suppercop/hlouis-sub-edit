@@ -318,11 +318,11 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 (re.source_ycbcr_matrix.clone(), opts.dest_x, opts.dest_y)
             };
             app.apply_resample_with_source_matrix(&opts, Some(&source_ycbcr_matrix))?;
-            let dx_s = dx.to_string();
-            let dy_s = dy.to_string();
+            let width_s = dx.to_string();
+            let height_s = dy.to_string();
             app.shell.status_message = app.fmt_msg(
                 "status-resampled-script",
-                &[("w", &dx_s), ("h", &dy_s)],
+                &[("w", &width_s), ("h", &height_s)],
                 &format!("Resampled script to {dx}x{dy}"),
             );
             app.shell.dialogs.open = None;
@@ -419,11 +419,11 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     .then(|| vmat.as_str().to_owned()),
             };
             app.apply_resample(&opts)?;
-            let dx_s = opts.dest_x.to_string();
-            let dy_s = opts.dest_y.to_string();
+            let width_s = opts.dest_x.to_string();
+            let height_s = opts.dest_y.to_string();
             app.shell.status_message = app.fmt_msg(
                 "status-resampled-script",
-                &[("w", &dx_s), ("h", &dy_s)],
+                &[("w", &width_s), ("h", &height_s)],
                 &format!("Resampled script to {}x{}", opts.dest_x, opts.dest_y),
             );
             app.shell.dialogs.open = None;
@@ -2347,7 +2347,7 @@ mod tests {
         );
 
         // 2. H02-09: sync_properties_from_script copies PlayResX == 0 unconditionally & mismatch header keeps YCbCr.
-        let mut zero_script = ScriptFile::new_default();
+        let mut zero_script = ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
         zero_script.ensure_events_section_mut().insert_event(
             0,
             AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "A"),
@@ -2391,7 +2391,7 @@ mod tests {
             r#"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50"/></svg>"#;
         rep_app.shell.dialogs.svg_import.svg_xml = svg_doc.to_owned();
         apply_svg_import_dialog(&mut rep_app).expect("svg import");
-        assert!(!rep_app.shell.doc.selection().is_empty());
+        assert_ne!(rep_app.shell.doc.selection().len(), 0);
         assert!(rep_app.shell.doc.selection().contains(&3));
     }
 }

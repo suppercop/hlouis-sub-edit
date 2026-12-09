@@ -258,8 +258,7 @@ fn mode_b_separate_undo_save_prompt_video_switch_karaoke_guards_and_style_copy()
     assert!(!app.request_close());
     assert!(app.second_sub_close_prompt_open);
     assert!(!app.close_prompt_open);
-    app.second_sub_close_prompt_open = false;
-    app.pending_second_sub_action = None;
+    app.cancel_second_sub_close_prompt();
     assert!(!app.request_close());
     assert!(app.close_prompt_open);
 

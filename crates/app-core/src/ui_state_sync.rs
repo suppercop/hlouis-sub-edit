@@ -1342,10 +1342,10 @@ mod tests {
 
         // H00-11: toggling between CfrToCfr and CfrToVfr must alter the ui_state fingerprint.
         app.shell.export_dialog.options.framerate.mode = FramerateTransformMode::CfrToCfr;
-        let fp_cfr = app.compute_ui_state_fingerprint();
+        let const_fp = app.compute_ui_state_fingerprint();
         app.shell.export_dialog.options.framerate.mode = FramerateTransformMode::CfrToVfr;
-        let fp_vfr = app.compute_ui_state_fingerprint();
-        assert_ne!(fp_cfr, fp_vfr);
+        let var_fp = app.compute_ui_state_fingerprint();
+        assert_ne!(const_fp, var_fp);
 
         // Opus-#7 / H00-09: attach/detach audio preserves all Wave 16 AudioPanelState flags & VAD.
         app.shell.audio.wheel_default_zoom = true;

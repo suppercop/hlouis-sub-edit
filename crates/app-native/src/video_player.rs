@@ -163,7 +163,7 @@ pub(crate) fn resolve_hw_plane_slices<'a>(
     Some([y, uv])
 }
 
-fn prepare_preview_image(
+pub(crate) fn prepare_preview_image(
     rgba: &mut Vec<u8>,
     width: u32,
     height: u32,
@@ -5193,16 +5193,24 @@ mod tests {
         let f0_arc = Arc::clone(f0.yuv.as_ref().unwrap().curr_planes.as_ref().unwrap());
         state.attach_temporal_hw_planes(&mut f0);
 
-        // First render of frame 1 picks up frame 0 as `prev_planes`.
+        let f2 = mk_hw(2, 30);
+        let f2_arc = Arc::clone(f2.yuv.as_ref().unwrap().curr_planes.as_ref().unwrap());
+        state.lookahead.push_back(f2);
+
+        // First render of frame 1 picks up frame 0 as `prev_planes` and frame 2 as `next_planes`.
         let mut f1_first = mk_hw(1, 20);
         state.attach_temporal_hw_planes(&mut f1_first);
         assert!(Arc::ptr_eq(
             f1_first.yuv.as_ref().unwrap().prev_planes.as_ref().unwrap(),
             &f0_arc
         ));
+        assert!(Arc::ptr_eq(
+            f1_first.yuv.as_ref().unwrap().next_planes.as_ref().unwrap(),
+            &f2_arc
+        ));
 
         // Second render of frame 1 (paused subtitle redraw while typing) must STILL retain
-        // frame 0 in `prev_planes` instead of losing BWDIF temporal reference.
+        // frame 0 in `prev_planes` (and frame 2 in `next_planes`) without shifting references.
         let mut f1_redraw = mk_hw(1, 20);
         state.attach_temporal_hw_planes(&mut f1_redraw);
         assert!(
@@ -5217,6 +5225,19 @@ mod tests {
                 &f0_arc
             ),
             "paused redraw on frame 1 must preserve frame 0 prev_planes"
+        );
+        assert!(
+            Arc::ptr_eq(
+                f1_redraw
+                    .yuv
+                    .as_ref()
+                    .unwrap()
+                    .next_planes
+                    .as_ref()
+                    .unwrap(),
+                &f2_arc
+            ),
+            "paused redraw on frame 1 must preserve frame 2 next_planes"
         );
     }
 
@@ -5700,6 +5721,7 @@ mod tests {
             exact: true,
             width: 10,
             height: 10,
+            #[allow(clippy::cast_possible_truncation)]
             rgba: vec![idx as u8; bytes],
             preview_image: None,
             yuv: None,

@@ -587,7 +587,12 @@ pub fn open_subtitle_bytes(
     }
 
     let (text, detected_encoding, has_bom, enc_warning) =
-        decode_with_options(bytes, opts.encoding.as_deref())?;
+        if format == SubtitleFormat::WebVtt && opts.encoding.is_none() {
+            let (cow, enc_name, bom, warn) = vtt::decode_vtt_bytes(bytes);
+            (cow, enc_name.to_owned(), bom, warn)
+        } else {
+            decode_with_options(bytes, opts.encoding.as_deref())?
+        };
     let mut res = open_subtitle_text(&text, format, opts)?;
     res.detected_encoding = detected_encoding;
     res.script.has_bom = has_bom;

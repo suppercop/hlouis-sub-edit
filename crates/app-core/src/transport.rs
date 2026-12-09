@@ -1092,6 +1092,7 @@ impl EditorApp {
                 meta.width,
                 meta.height,
             );
+            self.apply_auto_display_rotation(self.video.display_rotation_deg());
             self.transport.invalidate();
             self.shell.set_video_sar(meta.sar.0, meta.sar.1);
             let restored_track = self.transport.pending_track_restore.take();
@@ -1142,7 +1143,9 @@ impl EditorApp {
                 self.maybe_start_scene_detection();
             }
         }
-        self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        if refined {
+            self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        }
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -3940,11 +3943,14 @@ impl EditorApp {
         if let Some(rx) = self.transport.vad_scan_rx.take() {
             match rx.try_recv() {
                 Ok((key, segs)) => {
-                    self.transport.vad_scan_pending_key = None;
-                    let matches_current = self
-                        .audio_path
-                        .as_ref()
-                        .is_some_and(|p| self.vad_cache_key(p) == key);
+                    let pending_key = self.transport.vad_scan_pending_key.take();
+                    let matches_current = self.audio.is_some()
+                        && self.audio_path.as_ref().is_some_and(|p| {
+                            self.vad_cache_key(p) == key
+                                || (pending_key.as_deref() == Some(key.as_str())
+                                    && !key.contains("#track=")
+                                    && p.to_string_lossy() == key)
+                        });
                     if matches_current {
                         self.vad_cache.set_ready(key, segs);
                     }
@@ -6207,6 +6213,11 @@ mod w14_6b_transport_tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::unnecessary_wraps
+    )]
     fn h04_01_02_05_11_v04_02_v05_01_h15_08_transport_regressions() {
         use std::sync::atomic::{AtomicBool, Ordering};
 

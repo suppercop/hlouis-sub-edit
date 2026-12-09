@@ -1242,13 +1242,13 @@ fn render_storage_group(
         let mut double_clicked_storage: Option<usize> = None;
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(list_w, 246.0), |ui| {
+            ui.allocate_ui(Vec2::new(list_w, 220.0), |ui| {
                 ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 236.0));
+                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 210.0));
                     ScrollArea::vertical()
                         .id_salt("hlouis_style_mgr_storage_scroll")
-                        .min_scrolled_height(236.0)
-                        .max_height(236.0)
+                        .min_scrolled_height(210.0)
+                        .max_height(210.0)
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 if let Some(cat) = state.active_catalog_ref() {
@@ -1551,9 +1551,9 @@ fn render_script_group(
         let gap = ui.spacing().item_spacing.x;
         let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
         let list_h = if state.second_sub_available {
-            222.0
+            196.0
         } else {
-            246.0
+            220.0
         };
         let mut tip_buf = String::new();
         let mut size_buf = String::new();
@@ -2785,10 +2785,16 @@ mod tests {
         let st_err = Rc::new(RefCell::new(mgr_err));
         let st_err_ui = Rc::clone(&st_err);
         let cat_vi_ui = cat_vi.clone();
+        let fonts_vi = ui_theme::build_fast_font_definitions();
+        let mut h_err_inited = false;
         let mut h_err = Harness::builder()
             .with_size(Vec2::new(720.0, 520.0))
             .with_accessibility_check(false)
             .build_ui(move |ui| {
+                if !h_err_inited {
+                    ui.ctx().set_fonts(fonts_vi.clone());
+                    h_err_inited = true;
+                }
                 let mut g = st_err_ui.borrow_mut();
                 let _ = show_styles_manager(ui, &mut g, &broken_script, &cat_vi_ui);
             });
@@ -2845,14 +2851,18 @@ mod tests {
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "On conflict:")
             .click();
         h.run();
-        h.get_by_label("Overwrite").click();
+        let overwrite_lbl = cat_en
+            .get("dlg-styles-conflict-overwrite")
+            .unwrap_or("Overwrite");
+        h.get_by_label(overwrite_lbl).click();
         h.run();
         assert_eq!(st_rc.borrow().conflict_policy, ConflictPolicy::Overwrite);
 
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "On conflict:")
             .click();
         h.run();
-        h.get_by_label("Skip").click();
+        let skip_lbl = cat_en.get("dlg-styles-conflict-skip").unwrap_or("Skip");
+        h.get_by_label(skip_lbl).click();
         h.run();
         assert_eq!(st_rc.borrow().conflict_policy, ConflictPolicy::Skip);
     }

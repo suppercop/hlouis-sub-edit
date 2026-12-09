@@ -515,10 +515,12 @@ fn is_transient_rename_lock(err: &std::io::Error) -> bool {
 ///
 /// # Errors
 /// Returns the underlying `std::io::Error` if renaming and all fallbacks fail.
+#[inline]
 pub fn rename_replacing_with_retry(temp_path: &Path, dest: &Path) -> std::io::Result<()> {
     rename_with_retry(temp_path, dest)
 }
 
+#[inline]
 fn rename_with_retry(temp_path: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::rename(temp_path, dest) {
         Ok(()) => Ok(()),
@@ -786,6 +788,12 @@ fn same_lock_inode(file: &fs::File, lock_path: &Path) -> bool {
     f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
 }
 
+#[inline]
+fn is_windows_lock_contention(err: &std::io::Error) -> bool {
+    // Windows: ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_DELETE_PENDING (303).
+    cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33 | 303))
+}
+
 impl SaveLockGuard {
     /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
     /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
@@ -797,17 +805,34 @@ impl SaveLockGuard {
             .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
         let dest_key = canonical_path_hash(dest);
         let lock_path = autosave_dir.join(format!("{dest_key:016x}.save.lock"));
-        for attempt in 0..4u8 {
+        for attempt in 0..8u8 {
             let file = match open_save_lock_file(&lock_path) {
                 Ok(f) => f,
-                Err(e)
-                    if attempt < 3
-                        && matches!(e.raw_os_error(), Some(5 | 32 | 303))
-                        && fs::symlink_metadata(&lock_path).is_ok() =>
-                {
-                    thread::sleep(Duration::from_millis(1));
+                Err(e) if attempt < 7 && is_windows_lock_contention(&e) => {
+                    if attempt < 3 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     continue;
                 }
+                Err(e)
+                    if attempt < 7
+                        && cfg!(windows)
+                        && matches!(e.raw_os_error(), Some(5))
+                        && !matches!(
+                            fs::symlink_metadata(&lock_path),
+                            Ok(meta) if meta.permissions().readonly()
+                        ) =>
+                {
+                    if attempt < 3 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    continue;
+                }
+                Err(e) if is_windows_lock_contention(&e) => return Ok(None),
                 Err(e) => return Err(classify_io_err(lock_path, e)),
             };
             match file.try_lock() {
@@ -823,6 +848,9 @@ impl SaveLockGuard {
                     }));
                 }
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) if is_windows_lock_contention(&e) => {
+                    return Ok(None);
+                }
                 Err(fs::TryLockError::Error(e)) => return Err(classify_io_err(lock_path, e)),
             }
         }
@@ -2641,6 +2669,33 @@ mod tests {
 
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
         assert!(total_acquires.load(Ordering::SeqCst) > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_lock_guard_treats_windows_sharing_violation_as_contended() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp_test_dir("save_lock_sharing_violation");
+        let target = dir.join("shared.ass");
+        let dest_key = canonical_path_hash(&target);
+        let lock_path = dir.join(format!("{dest_key:016x}.save.lock"));
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+            .expect("open exclusive save lock");
+        let probe = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("ERROR_SHARING_VIOLATION must be treated as Ok(None)");
+        assert!(probe.is_none());
+        drop(exclusive);
+        let acquired = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("acquire after exclusive release")
+            .expect("acquired");
+        drop(acquired);
         let _ = fs::remove_dir_all(&dir);
     }
 

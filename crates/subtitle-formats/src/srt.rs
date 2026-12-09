@@ -49,9 +49,6 @@ fn parse_srt_time(raw: &str) -> Option<AssTime> {
         return None;
     }
     let sec = sec_str.parse::<u64>().ok()?;
-    if m >= 60 || sec >= 60 {
-        return None;
-    }
 
     let ms: u64 = match frac_opt {
         None => 0,
@@ -68,7 +65,10 @@ fn parse_srt_time(raw: &str) -> Option<AssTime> {
         }
     };
 
-    let total_sec = h.checked_mul(3600)?.checked_add(m * 60)?.checked_add(sec)?;
+    let total_sec = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?;
     let total_ms = total_sec.checked_mul(1000)?.checked_add(ms)?;
     Some(AssTime::from_ms_rounded(total_ms))
 }

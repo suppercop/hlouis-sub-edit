@@ -315,7 +315,7 @@ impl Drop for SpectrumWorker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_spectrum_worker(
     shared: &(Mutex<SpectrumWorkerState>, Condvar),
     cancel: &AtomicBool,
@@ -327,6 +327,7 @@ fn run_spectrum_worker(
     ctx: &egui::Context,
 ) {
     const WORKER_READ_CHUNK_FRAMES: usize = 16_384;
+    const Q15_NORM_INV: f32 = 1.0 / (32_768.0 * 32_768.0);
     let (lock, wake) = shared;
     let mut pcm: Vec<i16> = Vec::new();
     let mut mono: Vec<f32> = Vec::new();
@@ -366,7 +367,6 @@ fn run_spectrum_worker(
         }
         mono.reserve(n);
         let inv_scale = 1.0_f32 / (32_768.0 * channels as f32);
-        const Q15_NORM_INV: f32 = 1.0 / (32_768.0 * 32_768.0);
         let itu_weights = peak_layout
             .itu_mono_weights_q15()
             .filter(|w| w.len() == channels);
@@ -2751,6 +2751,7 @@ impl AudioProvider for NativeAudio {
             o.set_volume(volume);
         }
     }
+    #[allow(clippy::too_many_lines)]
     fn render_spectrum_into(
         &self,
         start_ms: i64,
@@ -5899,6 +5900,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn h15_09_51_downmix_uses_itu_bs775_excludes_lfe_and_weights_center_for_mono_spectrum_and_peaks()
      {
         const SR: u32 = 48_000;
@@ -6007,7 +6009,9 @@ mod tests {
         let bg = lut.normal[0];
         assert!(
             rgba_out
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px[0] == bg.r && px[1] == bg.g && px[2] == bg.b),
             "5.1 pure LFE signal must be attenuated to background in ITU-R BS.775 spectrum"
         );

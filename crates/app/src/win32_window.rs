@@ -1688,6 +1688,7 @@ mod native {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     unsafe extern "system" fn caption_subclass_proc(
         hwnd: isize,
         msg: u32,
@@ -2576,7 +2577,7 @@ mod tests {
             classify_caption_hit(500, 102, 100, 100, 1100, 800, 1.0, false, false),
             Some(HTTOP)
         );
-        // Draggable left/middle caption area (below 6 px resize strip, above 30 px).
+        // Draggable left/middle caption area (below 6 px resize strip, above 32 px at 100% DPI).
         assert_eq!(
             classify_caption_hit(350, 118, 100, 100, 1100, 800, 1.0, false, false),
             Some(HTCAPTION)
@@ -2593,21 +2594,33 @@ mod tests {
             classify_caption_hit(1100 - 139, 118, 100, 100, 1100, 800, 1.0, false, false),
             Some(HTCAPTION)
         );
-        // Below 30 px caption bar delegates (`None`).
+        // W17-17 (`+5%`): `CAPTION_HEIGHT_LOGICAL = 31.5` -> `32 px` at 100% DPI (`rel_y = 31` hits, `32` delegates).
         assert_eq!(
-            classify_caption_hit(1080, 130, 100, 100, 1100, 800, 1.0, false, false),
+            classify_caption_hit(1080, 131, 100, 100, 1100, 800, 1.0, false, false),
+            Some(HTCLIENT)
+        );
+        assert_eq!(
+            classify_caption_hit(350, 131, 100, 100, 1100, 800, 1.0, false, false),
+            Some(HTCAPTION)
+        );
+        assert_eq!(
+            classify_caption_hit(1080, 132, 100, 100, 1100, 800, 1.0, false, false),
             None
         );
 
         // Maximized at 150% DPI (`scale = 1.5`): top-right corner pixel hits HTCLIENT (Fitts's Law).
-        // `buttons_w_px = 3 * round(46 * 1.5) = 3 * 69 = 207`, `caption_h_px = 45`.
+        // `buttons_w_px = 3 * round(46 * 1.5) = 3 * 69 = 207`, `caption_h_px = round(31.5 * 1.5) = 47`.
         assert_eq!(
             classify_caption_hit(1919, 0, 0, 0, 1920, 1032, 1.5, true, false),
             Some(HTCLIENT)
         );
         assert_eq!(
-            classify_caption_hit(1920 - 207, 44, 0, 0, 1920, 1032, 1.5, true, false),
+            classify_caption_hit(1920 - 207, 46, 0, 0, 1920, 1032, 1.5, true, false),
             Some(HTCLIENT)
+        );
+        assert_eq!(
+            classify_caption_hit(1920 - 207, 47, 0, 0, 1920, 1032, 1.5, true, false),
+            None
         );
         assert_eq!(
             classify_caption_hit(1920 - 208, 0, 0, 0, 1920, 1032, 1.5, true, false),
