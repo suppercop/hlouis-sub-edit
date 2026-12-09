@@ -134,12 +134,54 @@ pub fn show_ycbcr_mismatch(
 
 /// Renders the combined Resolution + `YCbCr Matrix` mismatch prompt (`H00-08`), exposing
 /// `"Resample Script"` and `"Update Header Only"` resolution actions alongside YCbCr options.
+#[must_use]
 pub fn show_mismatch_prompt(
     ui: &mut Ui,
     info: &YCbCrMismatchInfo,
     catalog: &Catalog,
 ) -> MismatchPromptAction {
     show_mismatch_prompt_inner(ui, info, catalog, true)
+}
+
+fn show_mismatch_info_grid(ui: &mut Ui, info: &YCbCrMismatchInfo, catalog: &Catalog) {
+    Grid::new("hlouis_ycbcr_mismatch_grid")
+        .num_columns(2)
+        .spacing([14.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-script-matrix")
+                        .unwrap_or("Script YCbCr Matrix:"),
+                )
+                .strong(),
+            );
+            ui.label(info.script_matrix.as_str());
+            ui.end_row();
+
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-video-matrix")
+                        .unwrap_or("Video YCbCr Matrix:"),
+                )
+                .strong(),
+            );
+            ui.label(info.video_matrix.as_str());
+            ui.end_row();
+
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-res-pair")
+                        .unwrap_or("Script / Video Res:"),
+                )
+                .strong(),
+            );
+            let vs = catalog.get("dlg-ycbcr-vs").unwrap_or("vs");
+            ui.label(format!("{}  {vs}  {}", info.script_res, info.video_res));
+            ui.end_row();
+        });
 }
 
 fn show_mismatch_prompt_inner(
@@ -183,44 +225,7 @@ fn show_mismatch_prompt_inner(
     ));
     ui.separator();
 
-    Grid::new("hlouis_ycbcr_mismatch_grid")
-        .num_columns(2)
-        .spacing([14.0, 6.0])
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-ycbcr-script-matrix")
-                        .unwrap_or("Script YCbCr Matrix:"),
-                )
-                .strong(),
-            );
-            ui.label(info.script_matrix.as_str());
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-ycbcr-video-matrix")
-                        .unwrap_or("Video YCbCr Matrix:"),
-                )
-                .strong(),
-            );
-            ui.label(info.video_matrix.as_str());
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-ycbcr-res-pair")
-                        .unwrap_or("Script / Video Res:"),
-                )
-                .strong(),
-            );
-            let vs = catalog.get("dlg-ycbcr-vs").unwrap_or("vs");
-            ui.label(format!("{}  {vs}  {}", info.script_res, info.video_res));
-            ui.end_row();
-        });
+    show_mismatch_info_grid(ui, info, catalog);
 
     if res_differs {
         ui.add_space(4.0);

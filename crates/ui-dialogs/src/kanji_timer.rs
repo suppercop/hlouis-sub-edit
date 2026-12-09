@@ -941,9 +941,7 @@ fn parse_dest_segments(text: &str) -> ParsedDestSegments {
                 let raw = esc.as_str();
                 plain.push_str(raw);
                 let marker = match esc {
-                    ass_core::EscapeKind::HardLineBreak | ass_core::EscapeKind::SoftLineBreak => {
-                        '\n'
-                    }
+                    ass_core::EscapeKind::HardNewline | ass_core::EscapeKind::SoftNewline => '\n',
                     ass_core::EscapeKind::HardSpace => ' ',
                 };
                 chars.push(marker);

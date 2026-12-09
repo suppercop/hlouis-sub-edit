@@ -1034,6 +1034,59 @@ pub(crate) fn apply_live_theme(
     );
 }
 
+fn reset_audio_page_prefs(settings: &mut AppSettings) {
+    let def_aud = AudioPrefs::default();
+    settings.audio.lead_in_ms = def_aud.lead_in_ms;
+    settings.audio.lead_out_ms = def_aud.lead_out_ms;
+    settings.audio.spectrum_cutoff = def_aud.spectrum_cutoff;
+    settings.audio.spectrum_scheme = def_aud.spectrum_scheme;
+    settings.audio.spectrum_quality = def_aud.spectrum_quality;
+    settings.audio.smart_timing = def_aud.smart_timing;
+    settings.audio.wheel_default_zoom = def_aud.wheel_default_zoom;
+    settings.audio.lock_scroll_on_cursor = def_aud.lock_scroll_on_cursor;
+    settings.audio.auto_snap_keyframes = def_aud.auto_snap_keyframes;
+    settings.audio.snap_to_lines = def_aud.snap_to_lines;
+    settings.audio.snap_distance_px = def_aud.snap_distance_px;
+    settings.audio.play_on_video_step = def_aud.play_on_video_step;
+    settings.audio.left_drag_moves_end = def_aud.left_drag_moves_end;
+    settings.audio.medusa_hotkeys = def_aud.medusa_hotkeys;
+    settings.audio.inactive_lines_mode = def_aud.inactive_lines_mode;
+    settings.audio.include_commented_inactive = def_aud.include_commented_inactive;
+    settings.audio.draw_keyframes_dialogue = def_aud.draw_keyframes_dialogue;
+    settings.audio.draw_keyframes_karaoke = def_aud.draw_keyframes_karaoke;
+    settings.audio.draw_cursor_time = def_aud.draw_cursor_time;
+    settings.audio.draw_video_position = def_aud.draw_video_position;
+    settings.timing.default_duration_ms = TimingPrefs::default().default_duration_ms;
+}
+
+fn reset_interface_page_prefs(settings: &mut AppSettings) {
+    let def_app = AppearancePrefs::default();
+    settings.appearance.eye_comfort_schedule_enabled = def_app.eye_comfort_schedule_enabled;
+    settings.appearance.eye_comfort_from_min = def_app.eye_comfort_from_min;
+    settings.appearance.eye_comfort_to_min = def_app.eye_comfort_to_min;
+    settings.appearance.grid_font_face = def_app.grid_font_face;
+    settings.appearance.grid_font_size = def_app.grid_font_size;
+    settings.appearance.edit_box_font_face = def_app.edit_box_font_face;
+    settings.appearance.edit_box_font_size = def_app.edit_box_font_size;
+
+    let def_iface = settings::InterfacePrefs::default();
+    settings.interface.enable_call_tips = def_iface.enable_call_tips;
+    settings.interface.overwrite_time_boxes = def_iface.overwrite_time_boxes;
+    settings.interface.shift_enter_adds_soft_break = def_iface.shift_enter_adds_soft_break;
+    settings.interface.enable_syntax_highlighting = def_iface.enable_syntax_highlighting;
+    settings.interface.skip_whitespace_translation = def_iface.skip_whitespace_translation;
+    settings.interface.max_chars_per_line = def_iface.max_chars_per_line;
+    settings.interface.cps_warn_threshold = def_iface.cps_warn_threshold;
+    settings.interface.cps_error_threshold = def_iface.cps_error_threshold;
+    settings.interface.ignore_whitespace = def_iface.ignore_whitespace;
+    settings.interface.ignore_punctuation = def_iface.ignore_punctuation;
+    settings.interface.highlight_visible_subtitles = def_iface.highlight_visible_subtitles;
+    settings.interface.hide_karaoke_only_markers = def_iface.hide_karaoke_only_markers;
+    settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
+    settings.interface.grid_header_color = def_iface.grid_header_color;
+    settings.interface.grid_line_num_color = def_iface.grid_line_num_color;
+}
+
 fn reset_active_page_to_defaults(
     page: PrefsPage,
     state: &mut PreferencesDialogState,
@@ -1053,30 +1106,7 @@ fn reset_active_page_to_defaults(
             settings.general.save_ui_state_in_script = def_gen.save_ui_state_in_script;
             settings.autosave = AutosavePrefs::default();
         }
-        PrefsPage::Audio => {
-            let def_aud = AudioPrefs::default();
-            settings.audio.lead_in_ms = def_aud.lead_in_ms;
-            settings.audio.lead_out_ms = def_aud.lead_out_ms;
-            settings.audio.spectrum_cutoff = def_aud.spectrum_cutoff;
-            settings.audio.spectrum_scheme = def_aud.spectrum_scheme;
-            settings.audio.spectrum_quality = def_aud.spectrum_quality;
-            settings.audio.smart_timing = def_aud.smart_timing;
-            settings.audio.wheel_default_zoom = def_aud.wheel_default_zoom;
-            settings.audio.lock_scroll_on_cursor = def_aud.lock_scroll_on_cursor;
-            settings.audio.auto_snap_keyframes = def_aud.auto_snap_keyframes;
-            settings.audio.snap_to_lines = def_aud.snap_to_lines;
-            settings.audio.snap_distance_px = def_aud.snap_distance_px;
-            settings.audio.play_on_video_step = def_aud.play_on_video_step;
-            settings.audio.left_drag_moves_end = def_aud.left_drag_moves_end;
-            settings.audio.medusa_hotkeys = def_aud.medusa_hotkeys;
-            settings.audio.inactive_lines_mode = def_aud.inactive_lines_mode;
-            settings.audio.include_commented_inactive = def_aud.include_commented_inactive;
-            settings.audio.draw_keyframes_dialogue = def_aud.draw_keyframes_dialogue;
-            settings.audio.draw_keyframes_karaoke = def_aud.draw_keyframes_karaoke;
-            settings.audio.draw_cursor_time = def_aud.draw_cursor_time;
-            settings.audio.draw_video_position = def_aud.draw_video_position;
-            settings.timing.default_duration_ms = TimingPrefs::default().default_duration_ms;
-        }
+        PrefsPage::Audio => reset_audio_page_prefs(settings),
         PrefsPage::Video => {
             let def_vid = VideoPrefs::default();
             settings.video.default_zoom_idx = def_vid.default_zoom_idx;
@@ -1091,32 +1121,7 @@ fn reset_active_page_to_defaults(
             settings.video.check_script_res = def_vid.check_script_res;
         }
         PrefsPage::InterfaceColours => {
-            let def_app = AppearancePrefs::default();
-            settings.appearance.eye_comfort_schedule_enabled = def_app.eye_comfort_schedule_enabled;
-            settings.appearance.eye_comfort_from_min = def_app.eye_comfort_from_min;
-            settings.appearance.eye_comfort_to_min = def_app.eye_comfort_to_min;
-            settings.appearance.grid_font_face = def_app.grid_font_face;
-            settings.appearance.grid_font_size = def_app.grid_font_size;
-            settings.appearance.edit_box_font_face = def_app.edit_box_font_face;
-            settings.appearance.edit_box_font_size = def_app.edit_box_font_size;
-
-            let def_iface = settings::InterfacePrefs::default();
-            settings.interface.enable_call_tips = def_iface.enable_call_tips;
-            settings.interface.overwrite_time_boxes = def_iface.overwrite_time_boxes;
-            settings.interface.shift_enter_adds_soft_break = def_iface.shift_enter_adds_soft_break;
-            settings.interface.enable_syntax_highlighting = def_iface.enable_syntax_highlighting;
-            settings.interface.skip_whitespace_translation = def_iface.skip_whitespace_translation;
-            settings.interface.max_chars_per_line = def_iface.max_chars_per_line;
-            settings.interface.cps_warn_threshold = def_iface.cps_warn_threshold;
-            settings.interface.cps_error_threshold = def_iface.cps_error_threshold;
-            settings.interface.ignore_whitespace = def_iface.ignore_whitespace;
-            settings.interface.ignore_punctuation = def_iface.ignore_punctuation;
-            settings.interface.highlight_visible_subtitles = def_iface.highlight_visible_subtitles;
-            settings.interface.hide_karaoke_only_markers = def_iface.hide_karaoke_only_markers;
-            settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
-            settings.interface.grid_header_color = def_iface.grid_header_color;
-            settings.interface.grid_line_num_color = def_iface.grid_line_num_color;
-
+            reset_interface_page_prefs(settings);
             apply_live_theme(state, ui, settings, theme_ctl);
         }
         PrefsPage::Hotkeys => {

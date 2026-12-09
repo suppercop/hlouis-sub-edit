@@ -141,7 +141,6 @@ pub fn clamped_modal_max_size(screen: Rect) -> Vec2 {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn paint_modal_title_bar(
     ui: &mut Ui,
     id: Id,
@@ -277,6 +276,45 @@ fn paint_modal_backdrop(ctx: &egui::Context, id: Id, screen: egui::Rect, is_ligh
         });
 }
 
+fn build_modal_window_frame(ctx: &egui::Context, dialog_bg: Color32, border_col: Color32) -> Frame {
+    Frame::window(ctx.global_style().as_ref())
+        .fill(dialog_bg)
+        .stroke(Stroke::new(1.0, border_col))
+        .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(32),
+        })
+        .inner_margin(Margin::ZERO)
+}
+
+fn load_modal_pos_state(
+    ctx: &egui::Context,
+    pos_id: Id,
+    cur_pass: u64,
+    clamped_default: Pos2,
+    init_size: Vec2,
+) -> ModalPosState {
+    let stored = ctx.data(|d| d.get_temp::<ModalPosState>(pos_id));
+    let is_new_open = stored.is_none_or(|s| cur_pass.saturating_sub(s.last_pass) > 1);
+    let mut pos_state = stored.unwrap_or(ModalPosState {
+        last_pass: cur_pass,
+        open_frames: 0,
+        pos: clamped_default,
+        size: init_size,
+    });
+    if is_new_open {
+        pos_state.open_frames = 0;
+        pos_state.pos = clamped_default;
+        pos_state.size = init_size;
+    } else {
+        pos_state.open_frames = pos_state.open_frames.saturating_add(1);
+    }
+    pos_state
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -316,35 +354,11 @@ fn show_modal_with_colors<R>(
         Pos2::new(60.0, 60.0)
     };
     let clamped_default = clamp_window_pos(screen, default_raw, init_size);
-    let stored = ctx.data(|d| d.get_temp::<ModalPosState>(pos_id));
-    let is_new_open = stored.is_none_or(|s| cur_pass.saturating_sub(s.last_pass) > 1);
-    let mut pos_state = stored.unwrap_or(ModalPosState {
-        last_pass: cur_pass,
-        open_frames: 0,
-        pos: clamped_default,
-        size: init_size,
-    });
-    if is_new_open {
-        pos_state.open_frames = 0;
-        pos_state.pos = clamped_default;
-        pos_state.size = init_size;
-    } else {
-        pos_state.open_frames = pos_state.open_frames.saturating_add(1);
-    }
+    let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
     let clamp_size = pos_state.size.max(eff_min).min(max_win);
     let win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
 
-    let frame = Frame::window(ctx.global_style().as_ref())
-        .fill(dialog_bg)
-        .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(6))
-        .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 12,
-            spread: 0,
-            color: Color32::from_black_alpha(32),
-        })
-        .inner_margin(Margin::ZERO);
+    let frame = build_modal_window_frame(ctx, dialog_bg, border_col);
 
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;

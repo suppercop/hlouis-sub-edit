@@ -1167,6 +1167,47 @@ impl SubtitleGridState {
         }
     }
 
+    fn sync_hydrated_row_meta(
+        style_interner: &mut HashMap<String, Arc<str>>,
+        slot: &mut HydratedRow,
+        ev: &AssEvent,
+        is_comment: bool,
+        new_start: i32,
+        new_end: i32,
+        rev: u64,
+    ) -> (bool, bool) {
+        let comment_changed = slot.is_comment != is_comment;
+        let effect_changed = slot.effect != ev.effect();
+        let meta_changed = comment_changed
+            || slot.layer != ev.layer()
+            || slot.start_cs != new_start
+            || slot.end_cs != new_end
+            || slot.margin_l != ev.margin_l()
+            || slot.margin_r != ev.margin_r()
+            || slot.margin_v != ev.margin_v()
+            || slot.style.as_ref() != ev.style()
+            || slot.actor != ev.name()
+            || effect_changed;
+        if meta_changed {
+            slot.meta_rev = rev;
+            slot.is_comment = is_comment;
+            slot.layer = ev.layer();
+            slot.start_cs = new_start;
+            slot.end_cs = new_end;
+            slot.margin_l = ev.margin_l();
+            slot.margin_r = ev.margin_r();
+            slot.margin_v = ev.margin_v();
+            if slot.style.as_ref() != ev.style() {
+                slot.style = Self::intern_style(style_interner, ev.style());
+            }
+            slot.actor.clear();
+            slot.actor.push_str(ev.name());
+            slot.effect.clear();
+            slot.effect.push_str(ev.effect());
+        }
+        (comment_changed, effect_changed)
+    }
+
     fn sync_row_inner(
         &mut self,
         row_idx: usize,
@@ -1216,39 +1257,19 @@ impl SubtitleGridState {
             return;
         }
         if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize) {
-            let mut comment_changed = false;
-            let mut effect_changed = false;
-            if update_timing_and_meta {
-                comment_changed = slot.is_comment != is_comment;
-                effect_changed = slot.effect != ev.effect();
-                let meta_changed = comment_changed
-                    || slot.layer != ev.layer()
-                    || slot.start_cs != new_start
-                    || slot.end_cs != new_end
-                    || slot.margin_l != ev.margin_l()
-                    || slot.margin_r != ev.margin_r()
-                    || slot.margin_v != ev.margin_v()
-                    || slot.style.as_ref() != ev.style()
-                    || slot.actor != ev.name()
-                    || effect_changed;
-                if meta_changed {
-                    slot.meta_rev = rev;
-                    slot.is_comment = is_comment;
-                    slot.layer = ev.layer();
-                    slot.start_cs = new_start;
-                    slot.end_cs = new_end;
-                    slot.margin_l = ev.margin_l();
-                    slot.margin_r = ev.margin_r();
-                    slot.margin_v = ev.margin_v();
-                    if slot.style.as_ref() != ev.style() {
-                        slot.style = Self::intern_style(&mut self.style_interner, ev.style());
-                    }
-                    slot.actor.clear();
-                    slot.actor.push_str(ev.name());
-                    slot.effect.clear();
-                    slot.effect.push_str(ev.effect());
-                }
-            }
+            let (comment_changed, effect_changed) = if update_timing_and_meta {
+                Self::sync_hydrated_row_meta(
+                    &mut self.style_interner,
+                    slot,
+                    ev,
+                    is_comment,
+                    new_start,
+                    new_end,
+                    rev,
+                )
+            } else {
+                (false, false)
+            };
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
             self.old_markers_buf.copy_from(&slot.marker_offsets);

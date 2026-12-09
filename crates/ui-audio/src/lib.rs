@@ -671,6 +671,71 @@ fn apply_gpu_tile_calibration(
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn collect_gpu_tile_fallback_draws(
+    state: &mut AudioPanelState,
+    tk: spectrum::GpuTileKey,
+    ts0: f64,
+    tile_ms: f64,
+    vis_s0: f64,
+    vis_s1: f64,
+    span_ms_f: f64,
+    sr: u32,
+    fl: f32,
+    cl: f32,
+    draws: &mut Vec<GpuTileDraw>,
+) -> f64 {
+    let mut covered_ms = 0.0f64;
+    for slice in state
+        .gpu_tile_lru
+        .get_fallback_slices(tk)
+        .into_iter()
+        .flatten()
+    {
+        let slice_t0 = ts0 + f64::from(slice.dst_u0) * tile_ms;
+        let slice_t1 = ts0 + f64::from(slice.dst_u1) * tile_ms;
+        let slice_dur = (slice_t1 - slice_t0).max(1e-6);
+        let sub0 = slice_t0.max(vis_s0);
+        let sub1 = slice_t1.min(vis_s1);
+        if sub1 <= sub0 {
+            continue;
+        }
+        let rel_u0 = ((sub0 - slice_t0) / slice_dur).clamp(0.0, 1.0) as f32;
+        let rel_u_span = ((sub1 - sub0) / slice_dur).clamp(0.0, 1.0) as f32;
+        if rel_u_span <= 0.0 {
+            continue;
+        }
+        let u0 = (slice.src_u0 + rel_u0 * slice.src_u_span).clamp(0.0, 1.0);
+        let u_span = (rel_u_span * slice.src_u_span).clamp(0.0, 1.0);
+        if u_span <= 0.0 {
+            continue;
+        }
+        covered_ms += sub1 - sub0;
+        let x0_frac = ((sub0 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
+        let x1_frac = ((sub1 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
+        draws.push(GpuTileDraw {
+            tile: slice.tile,
+            uniforms: spectrum::SpectrumShaderUniforms::from_params(
+                u0,
+                u_span,
+                state.v_zoom,
+                fl,
+                cl,
+                state.spectrum_freq_scale,
+                sr,
+            )
+            .with_cutoff_hz(state.spectrum_cutoff_hz),
+            x0_frac,
+            x1_frac,
+        });
+    }
+    covered_ms
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn plan_gpu_tile_draws(
     state: &mut AudioPanelState,
@@ -742,51 +807,9 @@ fn plan_gpu_tile_draws(
         let req_vis0 = ts0.max(vis_s0);
         let req_vis1 = ts1.min(vis_s1);
         let req_dur = (req_vis1 - req_vis0).max(0.0);
-        let mut covered_ms = 0.0f64;
-
-        for slice in state
-            .gpu_tile_lru
-            .get_fallback_slices(tk)
-            .into_iter()
-            .flatten()
-        {
-            let slice_t0 = ts0 + f64::from(slice.dst_u0) * tile_ms;
-            let slice_t1 = ts0 + f64::from(slice.dst_u1) * tile_ms;
-            let slice_dur = (slice_t1 - slice_t0).max(1e-6);
-            let sub0 = slice_t0.max(vis_s0);
-            let sub1 = slice_t1.min(vis_s1);
-            if sub1 <= sub0 {
-                continue;
-            }
-            let rel_u0 = ((sub0 - slice_t0) / slice_dur).clamp(0.0, 1.0) as f32;
-            let rel_u_span = ((sub1 - sub0) / slice_dur).clamp(0.0, 1.0) as f32;
-            if rel_u_span <= 0.0 {
-                continue;
-            }
-            let u0 = (slice.src_u0 + rel_u0 * slice.src_u_span).clamp(0.0, 1.0);
-            let u_span = (rel_u_span * slice.src_u_span).clamp(0.0, 1.0);
-            if u_span <= 0.0 {
-                continue;
-            }
-            covered_ms += sub1 - sub0;
-            let x0_frac = ((sub0 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
-            let x1_frac = ((sub1 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
-            draws.push(GpuTileDraw {
-                tile: slice.tile,
-                uniforms: spectrum::SpectrumShaderUniforms::from_params(
-                    u0,
-                    u_span,
-                    state.v_zoom,
-                    fl,
-                    cl,
-                    state.spectrum_freq_scale,
-                    sr,
-                )
-                .with_cutoff_hz(state.spectrum_cutoff_hz),
-                x0_frac,
-                x1_frac,
-            });
-        }
+        let covered_ms = collect_gpu_tile_fallback_draws(
+            state, tk, ts0, tile_ms, vis_s0, vis_s1, span_ms_f, sr, fl, cl, &mut draws,
+        );
         if covered_ms + 0.5 < req_dur {
             all_have_draw = false;
         }

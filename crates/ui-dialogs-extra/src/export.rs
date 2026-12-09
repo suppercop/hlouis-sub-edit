@@ -1088,6 +1088,41 @@ fn apply_export_filters_inner(
     )
 }
 
+fn resolve_export_pipeline_order(
+    filters: &[ExportFilterItem],
+    automation_filters: &[ExportAutomationFilterEntry],
+    pipeline_order: Option<&[ExportPipelineSlot]>,
+) -> Vec<ExportPipelineSlot> {
+    let mut resolved_order: Vec<ExportPipelineSlot> = Vec::new();
+    if let Some(order) = pipeline_order
+        && !order.is_empty()
+    {
+        resolved_order.extend(order.iter().cloned());
+        return resolved_order;
+    }
+    for item in filters {
+        resolved_order.push(ExportPipelineSlot::Builtin(item.kind));
+    }
+    if automation_filters.is_sorted_by(|a, b| a.priority >= b.priority) {
+        for entry in automation_filters {
+            resolved_order.push(ExportPipelineSlot::Automation(entry.id.clone()));
+        }
+    } else {
+        let mut ordered: Vec<(usize, i32)> = automation_filters
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, e.priority))
+            .collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, _) in ordered {
+            resolved_order.push(ExportPipelineSlot::Automation(
+                automation_filters[idx].id.clone(),
+            ));
+        }
+    }
+    resolved_order
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_export_filters_ordered_inner(
     script: &ScriptFile,
@@ -1099,33 +1134,7 @@ fn apply_export_filters_ordered_inner(
     catalog: Option<&Catalog>,
     runners: &mut ExportFilterRunners<'_>,
 ) -> Result<(ScriptFile, ExportSummary), String> {
-    let mut resolved_order: Vec<ExportPipelineSlot> = Vec::new();
-    if let Some(order) = pipeline_order
-        && !order.is_empty()
-    {
-        resolved_order.extend(order.iter().cloned());
-    } else {
-        for item in filters {
-            resolved_order.push(ExportPipelineSlot::Builtin(item.kind));
-        }
-        if automation_filters.is_sorted_by(|a, b| a.priority >= b.priority) {
-            for entry in automation_filters {
-                resolved_order.push(ExportPipelineSlot::Automation(entry.id.clone()));
-            }
-        } else {
-            let mut ordered: Vec<(usize, i32)> = automation_filters
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (i, e.priority))
-                .collect();
-            ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (idx, _) in ordered {
-                resolved_order.push(ExportPipelineSlot::Automation(
-                    automation_filters[idx].id.clone(),
-                ));
-            }
-        }
-    }
+    let resolved_order = resolve_export_pipeline_order(filters, automation_filters, pipeline_order);
 
     let is_slot_enabled = |slot: &ExportPipelineSlot| -> bool {
         match slot {

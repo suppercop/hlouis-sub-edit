@@ -133,6 +133,7 @@ pub(crate) fn retire_join(handle: JoinHandle<()>) {
 
 /// Closes the reaper queue and waits up to `timeout` for pending COM/DX12/D3D11/FFmpeg drops
 /// to finish before process teardown.
+#[must_use]
 pub fn shutdown_and_drain(timeout: Duration) -> bool {
     global_reaper().shutdown_and_drain(timeout)
 }

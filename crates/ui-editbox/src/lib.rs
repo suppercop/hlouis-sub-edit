@@ -5387,6 +5387,115 @@ pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> 
     apply_time_overwrite_edit_with_caret(prev, buf, None)
 }
 
+fn apply_time_overwrite_insert(
+    prev: &str,
+    buf: &mut String,
+    prev_caret: Option<usize>,
+    tens_min: usize,
+    tens_sec: usize,
+) -> Option<usize> {
+    let pb = prev.as_bytes();
+    let cb = buf.as_bytes();
+    let n = pb.len();
+    let k = if let Some(pc) = prev_caret
+        && pc <= n
+        && cb[..pc] == pb[..pc]
+        && cb[pc + 1..] == pb[pc..]
+    {
+        pc
+    } else {
+        let mut k = 0usize;
+        while k < n && pb[k] == cb[k] {
+            k += 1;
+        }
+        k
+    };
+    let inserted = cb[k];
+    if cb[..k] != pb[..k] || cb[k + 1..] != pb[k..] {
+        return None;
+    }
+    if !inserted.is_ascii_digit() {
+        prev.clone_into(buf);
+        return Some(k.min(n));
+    }
+    let mut slot = k;
+    while slot < n && (pb[slot] == b':' || pb[slot] == b'.') {
+        slot += 1;
+    }
+    if slot >= n {
+        prev.clone_into(buf);
+        return Some(n);
+    }
+    if (slot == tens_min || slot == tens_sec) && inserted > b'5' {
+        prev.clone_into(buf);
+        return Some(slot);
+    }
+    let mut out = [0u8; 11];
+    out[..n].copy_from_slice(pb);
+    out[slot] = inserted;
+    if let Ok(s) = std::str::from_utf8(&out[..n]) {
+        s.clone_into(buf);
+    }
+    let mut next = slot + 1;
+    while next < n && (out[next] == b':' || out[next] == b'.') {
+        next += 1;
+    }
+    Some(next)
+}
+
+fn apply_time_overwrite_delete(
+    prev: &str,
+    buf: &mut String,
+    prev_caret: Option<usize>,
+) -> Option<usize> {
+    let pb = prev.as_bytes();
+    let cb = buf.as_bytes();
+    let n = pb.len();
+    let (k, was_forward_delete) = if let Some(pc) = prev_caret
+        && pc <= n
+    {
+        if pc > 0 && cb[..pc - 1] == pb[..pc - 1] && cb[pc - 1..] == pb[pc..] {
+            (pc - 1, false)
+        } else if pc < n && cb[..pc] == pb[..pc] && cb[pc..] == pb[pc + 1..] {
+            (pc, true)
+        } else {
+            let mut k = 0usize;
+            while k < n - 1 && pb[k] == cb[k] {
+                k += 1;
+            }
+            (k, false)
+        }
+    } else {
+        let mut k = 0usize;
+        while k < n - 1 && pb[k] == cb[k] {
+            k += 1;
+        }
+        (k, false)
+    };
+    if cb[..k] != pb[..k] || cb[k..] != pb[k + 1..] {
+        return None;
+    }
+    if pb[k] == b':' || pb[k] == b'.' {
+        prev.clone_into(buf);
+        return Some(if was_forward_delete {
+            (k + 1).min(n)
+        } else {
+            k
+        });
+    }
+    let mut out = [0u8; 11];
+    out[..n].copy_from_slice(pb);
+    out[k] = b'0';
+    if let Ok(s) = std::str::from_utf8(&out[..n]) {
+        s.clone_into(buf);
+    }
+    Some(if was_forward_delete {
+        (k + 1).min(n)
+    } else {
+        k
+    })
+}
+
 /// Caret-aware variant of [`apply_time_overwrite_edit`] that uses `prev_caret` (from egui
 /// `TextEditState` before the keystroke) to disambiguate repeated digits (e.g. Backspace inside
 /// `"0:00:00.00"` or typing `'0'` in the hour field).
@@ -5420,97 +5529,12 @@ pub fn apply_time_overwrite_edit_with_caret(
         prev.clone_into(buf);
         return Some(k.min(n));
     }
-    let cb = buf.as_bytes();
-    if cb.len() == n + 1 {
-        let k = if let Some(pc) = prev_caret
-            && pc <= n
-            && cb[..pc] == pb[..pc]
-            && cb[pc + 1..] == pb[pc..]
-        {
-            pc
-        } else {
-            let mut k = 0usize;
-            while k < n && pb[k] == cb[k] {
-                k += 1;
-            }
-            k
-        };
-        let inserted = cb[k];
-        if cb[..k] != pb[..k] || cb[k + 1..] != pb[k..] {
-            return None;
-        }
-        if !inserted.is_ascii_digit() {
-            prev.clone_into(buf);
-            return Some(k.min(n));
-        }
-        let mut slot = k;
-        while slot < n && (pb[slot] == b':' || pb[slot] == b'.') {
-            slot += 1;
-        }
-        if slot >= n {
-            prev.clone_into(buf);
-            return Some(n);
-        }
-        if (slot == tens_min || slot == tens_sec) && inserted > b'5' {
-            prev.clone_into(buf);
-            return Some(slot);
-        }
-        let mut out = [0u8; 11];
-        out[..n].copy_from_slice(pb);
-        out[slot] = inserted;
-        if let Ok(s) = std::str::from_utf8(&out[..n]) {
-            s.clone_into(buf);
-        }
-        let mut next = slot + 1;
-        while next < n && (out[next] == b':' || out[next] == b'.') {
-            next += 1;
-        }
-        return Some(next);
+    let cb_len = buf.len();
+    if cb_len == n + 1 {
+        return apply_time_overwrite_insert(prev, buf, prev_caret, tens_min, tens_sec);
     }
-    if cb.len() == n - 1 {
-        let (k, was_forward_delete) = if let Some(pc) = prev_caret
-            && pc <= n
-        {
-            if pc > 0 && cb[..pc - 1] == pb[..pc - 1] && cb[pc - 1..] == pb[pc..] {
-                (pc - 1, false)
-            } else if pc < n && cb[..pc] == pb[..pc] && cb[pc..] == pb[pc + 1..] {
-                (pc, true)
-            } else {
-                let mut k = 0usize;
-                while k < n - 1 && pb[k] == cb[k] {
-                    k += 1;
-                }
-                (k, false)
-            }
-        } else {
-            let mut k = 0usize;
-            while k < n - 1 && pb[k] == cb[k] {
-                k += 1;
-            }
-            (k, false)
-        };
-        if cb[..k] != pb[..k] || cb[k..] != pb[k + 1..] {
-            return None;
-        }
-        if pb[k] == b':' || pb[k] == b'.' {
-            prev.clone_into(buf);
-            return Some(if was_forward_delete {
-                (k + 1).min(n)
-            } else {
-                k
-            });
-        }
-        let mut out = [0u8; 11];
-        out[..n].copy_from_slice(pb);
-        out[k] = b'0';
-        if let Ok(s) = std::str::from_utf8(&out[..n]) {
-            s.clone_into(buf);
-        }
-        return Some(if was_forward_delete {
-            (k + 1).min(n)
-        } else {
-            k
-        });
+    if cb_len == n - 1 {
+        return apply_time_overwrite_delete(prev, buf, prev_caret);
     }
     None
 }

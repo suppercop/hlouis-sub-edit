@@ -817,6 +817,7 @@ fn is_bundled_face_name(face: &str) -> bool {
 }
 
 fn sanitize_custom_font_key(lower_face: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut key = String::with_capacity("hlouis_sys_".len() + lower_face.len() + 17);
     key.push_str("hlouis_sys_");
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -832,7 +833,6 @@ fn sanitize_custom_font_key(lower_face: &str) -> String {
         }
     }
     key.push('_');
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for shift in (0..16).rev() {
         let nibble = usize::try_from((hash >> (shift * 4)) & 0x0f).unwrap_or(0);
         key.push(char::from(HEX[nibble]));
@@ -1024,6 +1024,7 @@ pub fn register_custom_font_families(
 ///
 /// Returns `None` when `face` resolves to the bundled `HLouis Sans` font or is not installed.
 /// Skips `ctx.set_fonts` when the preview family is already registered.
+#[must_use]
 pub fn ensure_preview_font_family(
     ctx: &egui::Context,
     face: &str,
