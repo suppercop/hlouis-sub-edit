@@ -220,36 +220,42 @@ const fn mix_rgb_color_shift(a: Rgba8, b: Rgba8, num: u16, shift: u8) -> Color32
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn rgba_fast_opaque(c: Rgba8) -> Color32 {
-    if c.a == 255 {
-        Color32::from_rgb(c.r, c.g, c.b)
-    } else {
-        rgba_premultiply_cold(c)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn rgba_premultiply_cold(c: Rgba8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
-}
-
-#[allow(deprecated)]
-#[inline]
-fn build_visuals(base_v: &Visuals, pal: &Palette) -> Visuals {
-    let focus_col = rgba_fast_opaque(pal.focus_ring);
-    let text_primary_col = rgba_fast_opaque(pal.text_primary);
-    let border_stroke = Stroke::new(1.0, rgba_fast_opaque(pal.border));
+fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
+    let focus_col = rgba(pal.focus_ring);
+    let text_primary_col = rgba(pal.text_primary);
+    let border_stroke = Stroke::new(1.0, rgba(pal.border));
     let focus_stroke = Stroke::new(1.0, focus_col);
     let active_stroke = Stroke::new(1.2, focus_col);
     let text_primary_stroke = Stroke::new(1.0, text_primary_col);
-    let selection_text_stroke = Stroke::new(1.0, rgba_fast_opaque(pal.selection_text));
+    let selection_text_stroke = Stroke::new(1.0, rgba(pal.selection_text));
     let rounding = CornerRadius::same(2);
 
-    let panel_bg = rgba_fast_opaque(pal.panel_bg);
-    let toolbar_bg = rgba_fast_opaque(pal.toolbar_bg);
-    let selection_bg = rgba_fast_opaque(pal.selection_bg);
-    let menu_bg = rgba_fast_opaque(pal.menu_bg);
+    let panel_bg = rgba(pal.panel_bg);
+    let toolbar_bg = rgba(pal.toolbar_bg);
+    let selection_bg = rgba(pal.selection_bg);
+    let menu_bg = rgba(pal.menu_bg);
+
+    v.panel_fill = panel_bg;
+    v.window_fill = rgba(pal.dialog_bg);
+    v.faint_bg_color = rgba(pal.grid_zebra_bg);
+    v.extreme_bg_color = rgba(pal.grid_bg);
+    v.code_bg_color = panel_bg;
+    v.hyperlink_color = focus_col;
+    v.window_stroke = border_stroke;
+    v.window_corner_radius = CTRL_ROUNDING;
+    v.menu_corner_radius = rounding;
+    v.warn_fg_color = rgba(pal.warning);
+    v.error_fg_color = rgba(pal.error);
+    v.override_text_color = Some(text_primary_col);
+
+    v.selection = Selection {
+        bg_fill: selection_bg,
+        stroke: selection_text_stroke,
+    };
+
+    v.text_cursor.stroke = Stroke::new(1.5, focus_col);
+    v.text_cursor.preview = false;
+    v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
 
     let inactive_fill = mix_rgb_color_shift(pal.grid_bg, pal.panel_bg, 1, 1);
     let hovered_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 1, 2);
@@ -280,52 +286,27 @@ fn build_visuals(base_v: &Visuals, pal: &Palette) -> Visuals {
         expansion: 0.0,
     };
 
-    Visuals {
-        override_text_color: Some(text_primary_col),
-        widgets: Widgets {
-            noninteractive: WidgetVisuals {
-                bg_fill: panel_bg,
-                weak_bg_fill: toolbar_bg,
-                bg_stroke: border_stroke,
-                corner_radius: rounding,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
-            inactive: inactive_ctrl,
-            hovered: hovered_ctrl,
-            active: active_ctrl,
-            open: WidgetVisuals {
-                bg_fill: menu_bg,
-                weak_bg_fill: menu_bg,
-                bg_stroke: focus_stroke,
-                corner_radius: CTRL_ROUNDING,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
+    v.widgets = Widgets {
+        noninteractive: WidgetVisuals {
+            bg_fill: panel_bg,
+            weak_bg_fill: toolbar_bg,
+            bg_stroke: border_stroke,
+            corner_radius: rounding,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
         },
-        selection: Selection {
-            bg_fill: selection_bg,
-            stroke: selection_text_stroke,
+        inactive: inactive_ctrl,
+        hovered: hovered_ctrl,
+        active: active_ctrl,
+        open: WidgetVisuals {
+            bg_fill: menu_bg,
+            weak_bg_fill: menu_bg,
+            bg_stroke: focus_stroke,
+            corner_radius: CTRL_ROUNDING,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
         },
-        hyperlink_color: focus_col,
-        faint_bg_color: rgba_fast_opaque(pal.grid_zebra_bg),
-        extreme_bg_color: rgba_fast_opaque(pal.grid_bg),
-        code_bg_color: panel_bg,
-        warn_fg_color: rgba_fast_opaque(pal.warning),
-        error_fg_color: rgba_fast_opaque(pal.error),
-        window_corner_radius: CTRL_ROUNDING,
-        window_fill: rgba_fast_opaque(pal.dialog_bg),
-        window_stroke: border_stroke,
-        menu_corner_radius: rounding,
-        panel_fill: panel_bg,
-        text_cursor: egui::style::TextCursorStyle {
-            stroke: Stroke::new(1.5, focus_col),
-            preview: false,
-            blink: false,
-            ..base_v.text_cursor
-        },
-        ..*base_v
-    }
+    };
 }
 
 fn init_base_style(dark: bool) -> Style {
@@ -369,7 +350,6 @@ fn init_base_style(dark: bool) -> Style {
     style
 }
 
-#[inline]
 fn base_style_template(dark: bool) -> &'static Style {
     static DARK: OnceLock<Style> = OnceLock::new();
     static LIGHT: OnceLock<Style> = OnceLock::new();
@@ -382,11 +362,12 @@ fn base_style_template(dark: bool) -> &'static Style {
 
 #[cold]
 #[inline(never)]
-fn apply_custom_font_sizes(
-    text_styles: &mut std::collections::BTreeMap<TextStyle, FontId>,
+fn clone_custom_text_styles(
+    base_styles: &std::collections::BTreeMap<TextStyle, FontId>,
     fonts: &FontConfig,
-) {
-    for (text_style, font_id) in &mut *text_styles {
+) -> std::collections::BTreeMap<TextStyle, FontId> {
+    let mut text_styles = base_styles.clone();
+    for (text_style, font_id) in &mut text_styles {
         match text_style {
             TextStyle::Body | TextStyle::Button => {
                 *font_id = FontId::proportional(fonts.ui_size);
@@ -417,25 +398,25 @@ fn apply_custom_font_sizes(
             FontId::new(fonts.edit_box_size, FontFamily::Name(fam)),
         );
     }
+    text_styles
 }
 
 /// Maps [`Palette`] + [`FontConfig`] into a full [`egui::Style`] matching Aegisub 3.2.2 density.
-#[inline(never)]
 #[must_use]
 pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     let base = base_style_template(dark);
-    let mut text_styles = base.text_styles.clone();
-
     let custom_bits = (fonts.ui_size.to_bits() ^ DEFAULT_UI_SIZE.to_bits())
         | (fonts.grid_size.to_bits() ^ DEFAULT_GRID_SIZE.to_bits())
         | (fonts.small_size.to_bits() ^ DEFAULT_SMALL_SIZE.to_bits())
         | (fonts.heading_size.to_bits() ^ DEFAULT_HEADING_SIZE.to_bits())
         | (fonts.edit_box_size.to_bits() ^ DEFAULT_EDIT_BOX_SIZE.to_bits());
-    if custom_bits != 0 {
-        apply_custom_font_sizes(&mut text_styles, fonts);
-    }
+    let text_styles = if custom_bits == 0 {
+        base.text_styles.clone()
+    } else {
+        clone_custom_text_styles(&base.text_styles, fonts)
+    };
 
-    Style {
+    let mut style = Style {
         override_text_style: None,
         override_font_id: None,
         override_text_valign: None,
@@ -445,10 +426,12 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
         wrap_mode: None,
         spacing: base.spacing.clone(),
         interaction: base.interaction.clone(),
-        visuals: build_visuals(&base.visuals, pal),
+        visuals: base.visuals.clone(),
         animation_time: MAX_ANIMATION_SECS,
         ..*base
-    }
+    };
+    apply_palette_to_visuals(&mut style.visuals, pal);
+    style
 }
 
 /// Live theme state controller caching the resolved [`ThemeSpec`] and [`Palette`] so egui style
@@ -1040,7 +1023,8 @@ mod tests {
             },
         ] {
             let pal = theme::palette(spec);
-            let visuals = build_visuals(&egui::Visuals::default(), &pal);
+            let mut visuals = egui::Visuals::default();
+            apply_palette_to_visuals(&mut visuals, &pal);
             assert_ne!(
                 visuals.widgets.hovered.weak_bg_fill, visuals.widgets.inactive.weak_bg_fill,
                 "hovered fill must differ from idle for {spec:?}"
@@ -1147,7 +1131,8 @@ mod tests {
             },
         ] {
             let pal = theme::palette(spec);
-            let visuals = build_visuals(&egui::Visuals::default(), &pal);
+            let mut visuals = egui::Visuals::default();
+            apply_palette_to_visuals(&mut visuals, &pal);
             for (name, wv) in [
                 ("noninteractive", visuals.widgets.noninteractive),
                 ("inactive", visuals.widgets.inactive),

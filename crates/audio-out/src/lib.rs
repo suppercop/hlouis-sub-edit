@@ -221,7 +221,7 @@ impl std::fmt::Debug for PlaybackTrigger {
 /// Bounded control-thread prime wait before `shared.play(start, end)` so a seek miss into
 /// [`PrefetchingPcmSource`] warms cached frames before the first RT callback (preventing
 /// 10–20 ms onset silence drop without stalling the UI thread on uncached/slow disk reads).
-const PLAY_PRIME_TIMEOUT: Duration = Duration::from_millis(3);
+const PLAY_PRIME_TIMEOUT: Duration = Duration::from_millis(10);
 
 impl PlaybackTrigger {
     /// Starts playback of source frames `[start, end)` immediately.
