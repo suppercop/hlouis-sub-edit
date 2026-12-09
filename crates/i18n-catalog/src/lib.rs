@@ -227,9 +227,8 @@ fn parse_ftl_checked(src: &'static str) -> (FastMap, Vec<&'static str>) {
         if is_indented && cur_key.is_some() {
             let cont = raw_line.trim();
             if !cont.is_empty() {
-                let buf = multi_val.get_or_insert_with(|| {
-                    single_val.take().map(str::to_owned).unwrap_or_default()
-                });
+                let buf = multi_val
+                    .get_or_insert_with(|| single_val.take().map_or_default(str::to_owned));
                 if !buf.is_empty() {
                     buf.push('\n');
                 }

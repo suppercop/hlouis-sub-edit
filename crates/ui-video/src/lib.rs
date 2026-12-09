@@ -605,7 +605,7 @@ impl VideoPanelState {
                         {
                             ov.pos = opp_pos;
                         }
-                        self.vclip_path.raw_original = None;
+                        self.vclip_path.invalidate_raw_original();
                         self.vclip_path.inverted = self.overlay.vclip_inverted;
                         self.vclip_path
                             .write_tag_into(&mut self.overlay.vclip_tag_scratch);

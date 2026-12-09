@@ -294,6 +294,12 @@ impl VectorClipPath {
         self.raw_original = None;
     }
 
+    /// Invalidates any cached verbatim raw clip string after direct vertex mutations.
+    #[inline]
+    pub fn invalidate_raw_original(&mut self) {
+        self.raw_original = None;
+    }
+
     /// Returns `(anchor_idx, opposite_handle_idx)` if `index` is a cubic Bezier tangent handle
     /// (`BezierCtrl1` or `BezierCtrl2`) sharing a smooth anchor with a paired opposite handle.
     #[inline]
