@@ -203,6 +203,7 @@ struct MenuRowCacheKey {
     font_fam: u64,
     color_rgba: [u8; 4],
     max_w_bits: u32,
+    middle_elide: bool,
     text_sig: (u64, u64, usize),
 }
 
@@ -212,7 +213,7 @@ struct SubmenuWidthCacheKey {
     epoch: u64,
     font_size_bits: u32,
     font_fam: u64,
-    inline_checkbox: bool,
+    mode: u8,
     labels_sig: (u64, u64, usize),
 }
 
@@ -280,6 +281,7 @@ fn elide_label_to_width_uncached(
     font_id: &egui::FontId,
     color: Color32,
     max_width: f32,
+    middle_elide: bool,
 ) -> (Arc<Galley>, bool) {
     let full = painter.layout_no_wrap(label.to_owned(), font_id.clone(), color);
     if full.size().x <= max_width {
@@ -291,10 +293,42 @@ fn elide_label_to_width_uncached(
     }
     let mut bounds: Vec<usize> = label.char_indices().map(|(i, _)| i).collect();
     bounds.push(label.len());
-    let mut lo = 0usize;
-    let mut hi = bounds.len().saturating_sub(1);
-    let mut best_end = 0usize;
+    let total_chars = bounds.len().saturating_sub(1);
     let mut buf = String::with_capacity(label.len() + 3);
+    if middle_elide && total_chars >= 2 {
+        let mut lo = 0usize;
+        let mut hi = total_chars;
+        let mut best_k = 0usize;
+        while lo <= hi {
+            let mid = lo.midpoint(hi);
+            let front = mid.div_ceil(2);
+            let back = mid - front;
+            buf.clear();
+            buf.push_str(&label[..bounds[front]]);
+            buf.push('…');
+            buf.push_str(&label[bounds[total_chars - back]..]);
+            let g = painter.layout_no_wrap(buf.clone(), font_id.clone(), color);
+            if g.size().x <= max_width {
+                best_k = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let front = best_k.div_ceil(2);
+        let back = best_k - front;
+        buf.clear();
+        buf.push_str(&label[..bounds[front]]);
+        buf.push('…');
+        buf.push_str(&label[bounds[total_chars - back]..]);
+        return (painter.layout_no_wrap(buf, font_id.clone(), color), true);
+    }
+
+    let mut lo = 0usize;
+    let mut hi = total_chars;
+    let mut best_end = 0usize;
     while lo <= hi {
         let mid = lo.midpoint(hi);
         let end = bounds[mid];
@@ -323,6 +357,7 @@ fn cached_elide_label_to_width(
     font_id: &egui::FontId,
     color: Color32,
     max_width: Option<f32>,
+    middle_elide: bool,
 ) -> (Arc<Galley>, bool) {
     let (font_size_bits, font_fam) = font_sig(font_id);
     let max_w_bits = max_width.map_or(0, f32::to_bits);
@@ -335,6 +370,7 @@ fn cached_elide_label_to_width(
             font_fam,
             color_rgba: color.to_array(),
             max_w_bits,
+            middle_elide,
             text_sig,
         };
         cache.row_galleys.get(&key).cloned()
@@ -343,7 +379,7 @@ fn cached_elide_label_to_width(
     }
 
     let computed = if let Some(cap) = max_width {
-        elide_label_to_width_uncached(ui.painter(), label, font_id, color, cap)
+        elide_label_to_width_uncached(ui.painter(), label, font_id, color, cap, middle_elide)
     } else {
         (
             ui.painter()
@@ -362,6 +398,7 @@ fn cached_elide_label_to_width(
             font_fam,
             color_rgba: color.to_array(),
             max_w_bits,
+            middle_elide,
             text_sig,
         };
         cache.row_galleys.insert(key, computed.clone());
@@ -392,6 +429,7 @@ fn cached_shortcut_galley(
             font_fam,
             color_rgba: color.to_array(),
             max_w_bits: u32::MAX,
+            middle_elide: false,
             text_sig,
         };
         cache.row_galleys.get(&key).cloned()
@@ -410,6 +448,7 @@ fn cached_shortcut_galley(
             font_fam,
             color_rgba: color.to_array(),
             max_w_bits: u32::MAX,
+            middle_elide: false,
             text_sig,
         };
         cache.row_galleys.insert(key, (Arc::clone(&built), false));
@@ -451,7 +490,11 @@ pub(crate) fn restore_submenu_control_visuals(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 fn paint_menu_row_constrained(
     ui: &mut Ui,
     tex_id: Option<TextureId>,
@@ -463,6 +506,7 @@ fn paint_menu_row_constrained(
     is_open: bool,
     is_submenu: bool,
     max_width: Option<f32>,
+    middle_elide: bool,
 ) -> Response {
     let font_id = TextStyle::Button.resolve(ui.style());
     let text_col = if enabled {
@@ -516,9 +560,9 @@ fn paint_menu_row_constrained(
 
     let (label_galley, was_elided) = if let Some(cap_w) = max_width {
         let max_lbl_w = (cap_w - text_left - trailing_gap - trailing_w - MENU_RIGHT_PAD).max(16.0);
-        cached_elide_label_to_width(ui, label, &font_id, text_col, Some(max_lbl_w))
+        cached_elide_label_to_width(ui, label, &font_id, text_col, Some(max_lbl_w), middle_elide)
     } else {
-        cached_elide_label_to_width(ui, label, &font_id, text_col, None)
+        cached_elide_label_to_width(ui, label, &font_id, text_col, None, false)
     };
 
     let alloc_w = if let Some(cap_w) = max_width {
@@ -766,7 +810,7 @@ fn styled_menu_item(
     enabled: bool,
 ) -> Response {
     paint_menu_row_constrained(
-        ui, tex_id, icon, label, shortcut, enabled, None, false, false, None,
+        ui, tex_id, icon, label, shortcut, enabled, None, false, false, None, false,
     )
 }
 
@@ -791,6 +835,32 @@ fn styled_menu_item_w(
         false,
         false,
         Some(max_width),
+        false,
+    )
+}
+
+#[inline]
+fn styled_menu_item_middle_elided_w(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    max_width: f32,
+) -> Response {
+    paint_menu_row_constrained(
+        ui,
+        tex_id,
+        icon,
+        label,
+        shortcut,
+        enabled,
+        None,
+        false,
+        false,
+        Some(max_width),
+        true,
     )
 }
 
@@ -814,6 +884,7 @@ fn styled_menu_checkbox_w(
         false,
         false,
         max_width,
+        false,
     );
     let changed = if enabled && resp.clicked() {
         *checked = !*checked;
@@ -831,6 +902,7 @@ fn show_side_submenu<R>(
     ui: &Ui,
     button_response: &Response,
     close_on_click_outside: bool,
+    pal: &theme::Palette,
     content: impl FnOnce(&mut Ui) -> R,
 ) {
     let measurement_frame = Frame::menu(ui.style());
@@ -960,10 +1032,17 @@ fn show_side_submenu<R>(
         )
         .show(|ui| {
             MenuState::mark_shown(ui.ctx(), id);
+            let open_t = ui_theme::eval_popup_open_spring(ui.ctx(), id, true);
+            if open_t < 0.999 {
+                ui.set_opacity(0.65 + 0.35 * open_t);
+            }
             if button_response.clicked() || button_response.is_pointer_button_down_on() {
                 ui.ctx().move_to_top(ui.layer_id());
             }
-            content(ui)
+            let out = content(ui);
+            let menu_rect = ui_theme::snap_rect_px(ui.min_rect(), ui.ctx().pixels_per_point());
+            ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, pal, 3, 4.0);
+            out
         });
 
     if let Some(popup_response) = &popup_response {
@@ -1022,6 +1101,7 @@ fn show_side_submenu<R>(
 #[allow(clippy::too_many_arguments)]
 fn styled_submenu_button_impl(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     icon: Option<MenuIcon>,
     label: &str,
@@ -1036,15 +1116,17 @@ fn styled_submenu_button_impl(
             state.open_item == Some(SubMenu::id_from_widget_id(next_id))
         });
     let resp = paint_menu_row_constrained(
-        ui, tex_id, icon, label, "", enabled, None, is_open, true, max_width,
+        ui, tex_id, icon, label, "", enabled, None, is_open, true, max_width, false,
     );
     if enabled {
-        show_side_submenu(ui, &resp, close_on_click_outside, add_contents);
+        show_side_submenu(ui, &resp, close_on_click_outside, pal, add_contents);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn styled_submenu_button_w(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     icon: Option<MenuIcon>,
     label: &str,
@@ -1054,6 +1136,7 @@ fn styled_submenu_button_w(
 ) {
     styled_submenu_button_impl(
         ui,
+        pal,
         tex_id,
         icon,
         label,
@@ -1067,6 +1150,7 @@ fn styled_submenu_button_w(
 #[allow(clippy::too_many_arguments)]
 fn styled_submenu_button_interactive_w(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     icon: Option<MenuIcon>,
     label: &str,
@@ -1076,6 +1160,7 @@ fn styled_submenu_button_interactive_w(
 ) {
     styled_submenu_button_impl(
         ui,
+        pal,
         tex_id,
         icon,
         label,
@@ -1089,13 +1174,24 @@ fn styled_submenu_button_interactive_w(
 #[inline]
 fn styled_submenu_button(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     icon: Option<MenuIcon>,
     label: &str,
     enabled: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    styled_submenu_button_w(ui, tex_id, icon, label, enabled, None, add_contents);
+    styled_submenu_button_w(ui, pal, tex_id, icon, label, enabled, None, add_contents);
+}
+
+fn wrap_top_menu_popup(ui: &mut Ui, pal: &theme::Palette, add_contents: impl FnOnce(&mut Ui)) {
+    let open_t = ui_theme::eval_popup_open_spring(ui.ctx(), ui.scope_id(), true);
+    if open_t < 0.999 {
+        ui.set_opacity(0.65 + 0.35 * open_t);
+    }
+    add_contents(ui);
+    let menu_rect = ui_theme::snap_rect_px(ui.min_rect(), ui.ctx().pixels_per_point());
+    ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, pal, 3, 4.0);
 }
 
 #[inline]
@@ -1117,6 +1213,7 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
         h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (len as u64);
         h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
     }
+    let mode = u8::from(inline_checkbox);
     let labels_sig = (h1, h2, labels.len());
     if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
         let key = SubmenuWidthCacheKey {
@@ -1124,7 +1221,7 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
             epoch: ep,
             font_size_bits,
             font_fam,
-            inline_checkbox,
+            mode,
             labels_sig,
         };
         cache.submenu_widths.get(&key).copied()
@@ -1163,7 +1260,7 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
             epoch: ep,
             font_size_bits,
             font_fam,
-            inline_checkbox,
+            mode,
             labels_sig,
         };
         cache.submenu_widths.insert(key, width);
@@ -1173,6 +1270,89 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
         }
     });
     width
+}
+
+/// Computes dynamic inner width (`320.0..=460.0 dp`, bounded inside the viewport) for
+/// `Video -> Recent` and `Audio -> Recent` submenus (`W18-UI-08`), cached with 0 steady allocs.
+fn recent_submenu_inner_w(
+    ui: &Ui,
+    entries: &[crate::file_menu_state::RecentMenuEntry],
+    empty_lbl: &str,
+) -> f32 {
+    let viewport_cap = (ui.ctx().content_rect().width() - 32.0).max(200.0);
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let (font_size_bits, font_fam) = font_sig(&font_id);
+    let len = if entries.is_empty() { 1 } else { entries.len() };
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ (len as u64);
+    if entries.is_empty() {
+        let (a, b, l) = str_sig(empty_lbl);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (l as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+    } else {
+        for entry in entries {
+            let (a, b, l) = str_sig(&entry.label);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (l as u64);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+        }
+    }
+    let labels_sig = (h1, h2, len);
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            mode: 2,
+            labels_sig,
+        };
+        cache.submenu_widths.get(&key).copied()
+    }) {
+        return hit.min(viewport_cap);
+    }
+
+    let color = ui.visuals().widgets.inactive.text_color();
+    let mut max_label_w = 0.0_f32;
+    ui.fonts_mut(|f| {
+        if entries.is_empty() {
+            max_label_w = f
+                .layout_no_wrap(empty_lbl.to_owned(), font_id.clone(), color)
+                .size()
+                .x;
+        } else {
+            for entry in entries {
+                let w = f
+                    .layout_no_wrap(entry.label.clone(), font_id.clone(), color)
+                    .size()
+                    .x;
+                if w > max_label_w {
+                    max_label_w = w;
+                }
+            }
+        }
+    });
+    let width = (MENU_TEXT_LEFT + max_label_w + MENU_RIGHT_PAD * 2.0)
+        .ceil()
+        .clamp(320.0, 460.0);
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.submenu_widths.len() >= 256 {
+            cache.submenu_widths.clear();
+        }
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            mode: 2,
+            labels_sig,
+        };
+        cache.submenu_widths.insert(key, width);
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    width.min(viewport_cap)
 }
 
 #[cfg(test)]
@@ -1205,9 +1385,17 @@ fn render_recent_entries_list(
         let _ = styled_menu_item_w(ui, None, None, empty_lbl, "", false, width);
     } else {
         for entry in entries {
-            if styled_menu_item_w(ui, None, None, &entry.label, "", entry.exists, width)
-                .on_hover_text(entry.path.to_string_lossy().as_ref())
-                .clicked()
+            if styled_menu_item_middle_elided_w(
+                ui,
+                None,
+                None,
+                &entry.label,
+                "",
+                entry.exists,
+                width,
+            )
+            .on_hover_text(entry.path.to_string_lossy().as_ref())
+            .clicked()
             {
                 clicked = Some((kind, entry.path.clone(), entry.exists));
                 ui.close();
@@ -1218,6 +1406,18 @@ fn render_recent_entries_list(
 }
 
 impl AppShell {
+    /// Returns the exact inner width of the `File` dropdown popup (shared with the Grid context
+    /// menu in `W18-UI-13` so right-click menus match the top `File` menu width).
+    #[must_use]
+    pub(crate) fn file_dropdown_inner_w(&self, ui: &Ui) -> f32 {
+        let popup_margin_h =
+            f32::from(ui.style().spacing.menu_margin.left + ui.style().spacing.menu_margin.right);
+        let file_btn_left = self.menu_bar_btn_rects[0].map_or(4.0, |r| r.left());
+        let auto_mid_x = self.menu_bar_btn_rects[6].map_or(file_btn_left + 250.0, |r| r.center().x);
+        let file_w = (auto_mid_x - file_btn_left).max(210.0);
+        (file_w - popup_margin_h).max(180.0)
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn show_menu_bar(
         &mut self,
@@ -1235,6 +1435,15 @@ impl AppShell {
             Vec2::new(ui.available_width(), menu_h),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                // W18-UI-01 / W18-UI-06: Tier 0 recessed well sandwiched between Caption Bar & Toolbar.
+                let bar_rect = ui_theme::snap_rect_px(ui.max_rect(), ui.ctx().pixels_per_point());
+                let menu_pal = Arc::clone(&self.cached_palette);
+                ui.painter().rect_filled(
+                    bar_rect,
+                    CornerRadius::ZERO,
+                    ui_theme::rgba(menu_pal.well_bg),
+                );
+                ui_theme::paint_cyber_elevation_edges(ui.painter(), bar_rect, &menu_pal, 0, 0.0);
                 // Match Aegisub 3.5.1 menu bar spacing inside exact `(2/3)*H` height.
                 // Slight leading inset (`W17b-02`) aligns "File" start with Toolbar Icon 1 below.
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
@@ -1250,12 +1459,9 @@ impl AppShell {
             let mut recent_clicked: Option<(RecentMenuKind, PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
             let btn_rects = self.menu_bar_btn_rects;
-            let popup_margin_h =
-                f32::from(ui.style().spacing.menu_margin.left + ui.style().spacing.menu_margin.right);
             let file_btn_left = btn_rects[0].map_or(4.0, |r| r.left());
             let auto_mid_x = btn_rects[6].map_or(file_btn_left + 250.0, |r| r.center().x);
-            let file_w = (auto_mid_x - file_btn_left).max(210.0);
-            let file_inner_w = (file_w - popup_margin_h).max(180.0);
+            let file_inner_w = self.file_dropdown_inner_w(ui);
             let help_right_x = btn_rects[8].map_or(file_btn_left + 290.0, |r| r.right());
             let edit_box_comment_right_x = self.editbox.comment_label_right_x.unwrap_or(help_right_x);
             let edit_inner_w = file_inner_w;
@@ -1270,10 +1476,11 @@ impl AppShell {
             // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             self.menu_bar_btn_rects[0] = Some(
                 ui.menu_button(self.cached_menu_labels.title(0), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(file_inner_w);
                     ui.set_max_width(file_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let can_open_from_video = self.can_open_subtitles_from_video();
                     let can_save = self.can_save_subtitles();
@@ -1436,6 +1643,7 @@ impl AppShell {
                     let lbl_recent = self.catalog.get("menu-file-recent").unwrap_or("Recent");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         None,
                         lbl_recent,
@@ -1561,6 +1769,7 @@ impl AppShell {
                         cmd_to_run = Some("app/exit");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -1569,10 +1778,11 @@ impl AppShell {
             // 2. EDIT MENU (Exact 5 groups)
             self.menu_bar_btn_rects[1] = Some(
                 ui.menu_button(self.cached_menu_labels.title(1), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(edit_inner_w);
                     ui.set_max_width(edit_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
 
                     // Group 1: Undo / Redo with dynamic description
@@ -1698,25 +1908,7 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 3: Spell Check (iconless checkbox aligned cleanly at gutter) + Tone Marks
-                    let spell_lbl = self
-                        .catalog
-                        .get("menu-edit-spellcheck")
-                        .unwrap_or("Spell Check");
-                    if styled_menu_checkbox_w(
-                        ui,
-                        tex_id,
-                        None,
-                        &mut self.settings.spellcheck.enabled,
-                        spell_lbl,
-                        true,
-                        Some(edit_inner_w),
-                    )
-                    .0
-                    {
-                        self.sync_spellcheck_enabled();
-                        ui.close();
-                    }
+                    // Group 3: Tone Marks
                     let norm_all_lbl = self
                         .catalog
                         .get("menu-edit-normalize-tones")
@@ -1829,16 +2021,16 @@ impl AppShell {
                         ui,
                         tex_id,
                         None,
-                        &mut self.editbox.auto_save,
+                        &mut self.settings.general.save_on_close,
                         auto_save_lbl,
                         true,
                         Some(edit_inner_w),
                     );
                     let _ = as_resp.on_hover_text(auto_save_tip);
                     if as_changed {
-                        self.settings.general.save_on_close = self.editbox.auto_save;
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -1847,10 +2039,11 @@ impl AppShell {
             // 3. SUBTITLE MENU (Exact 3 groups; width matches shortened Edit menu)
             self.menu_bar_btn_rects[2] = Some(
                 ui.menu_button(self.cached_menu_labels.title(2), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(sub_inner_w);
                     ui.set_max_width(sub_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let can_open_from_video = self.can_open_subtitles_from_video();
                     let can_trans_asst = self.can_open_translation_assistant();
@@ -1957,6 +2150,7 @@ impl AppShell {
                         .unwrap_or("Sort All Lines");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::SortAllLines),
                         sort_all_lbl,
@@ -1995,6 +2189,7 @@ impl AppShell {
                     let has_sel = !self.doc.selection().is_empty();
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         None,
                         sort_sel_lbl,
@@ -2152,6 +2347,7 @@ impl AppShell {
                         .unwrap_or("Mode Second Subtitles");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::SecondSubMode),
                         sec_mode_lbl,
@@ -2230,6 +2426,7 @@ impl AppShell {
                         .unwrap_or("Second Subtitles Tools");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::SecondSubTools),
                         sec_tools_lbl,
@@ -2362,6 +2559,7 @@ impl AppShell {
                         cmd_to_run = Some("subtitle/second/close");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -2370,15 +2568,16 @@ impl AppShell {
             // 4. TIMING MENU (Equal width to File/Edit/Subtitle; W11 redesigned 3 groups + Cyber-HUD icons)
             self.menu_bar_btn_rects[3] = Some(
                 ui.menu_button(self.cached_menu_labels.title(3), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(timing_inner_w);
                     ui.set_max_width(timing_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
-                    let has_video = self.playback.is_some();
+                    let has_video = self.has_loaded_video() || self.playback.is_some();
                     let has_active = self.doc.active_line().is_some();
                     let has_keyframes = !self.loaded_keyframes.is_empty();
-                    let can_snap_scene = has_active && has_keyframes;
+                    let can_snap_scene = has_active && (has_video || has_keyframes);
                     let has_selection = !self.doc.selection().is_empty();
 
                     // Group 1: Shift Times, Timing Post-Processor, Kanji Timer
@@ -2522,6 +2721,7 @@ impl AppShell {
                         .unwrap_or("Make Times Continuous");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         None,
                         cont_lbl,
@@ -2590,6 +2790,7 @@ impl AppShell {
                         cmd_to_run = Some("timing/jump_to_next_speech");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -2598,10 +2799,11 @@ impl AppShell {
             // 5. VIDEO MENU (6 groups, 21 top-level items, matching VIDEO-MENU-SPEC)
             self.menu_bar_btn_rects[4] = Some(
                 ui.menu_button(self.cached_menu_labels.title(4), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(video_inner_w);
                     ui.set_max_width(video_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let has_video = self.has_loaded_video() || self.playback.is_some();
                     let has_active = self.doc.active_line().is_some();
@@ -2644,6 +2846,7 @@ impl AppShell {
                     let vrecent_lbl = self.catalog.get("menu-vid-recent").unwrap_or("Recent");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         None,
                         vrecent_lbl,
@@ -2651,11 +2854,9 @@ impl AppShell {
                         Some(video_inner_w),
                         |ui| {
                             recent_submenu_open = true;
-                            let def_right_x = self
-                                .default_video_pane_right_x
-                                .unwrap_or(auto_mid_x + 220.0);
-                            let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
                             if let Some(hit) = self.file_menu.with_recent_kind(1, |entries| {
+                                let recent_w =
+                                    recent_submenu_inner_w(ui, entries, empty_recent_lbl);
                                 render_recent_entries_list(
                                     ui,
                                     tex_id,
@@ -2711,6 +2912,7 @@ impl AppShell {
                         .unwrap_or("Video Track");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::VideoTrack),
                         vtrack_menu_lbl,
@@ -2808,6 +3010,7 @@ impl AppShell {
                         .unwrap_or("Timecodes");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::Timecodes),
                         tc_menu_lbl,
@@ -2878,6 +3081,7 @@ impl AppShell {
                             }
                             styled_submenu_button_w(
                                 ui,
+                                &pal,
                                 tex_id,
                                 None,
                                 vrecent_lbl,
@@ -2909,6 +3113,7 @@ impl AppShell {
                         .unwrap_or("Keyframes");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::Keyframes),
                         kf_menu_lbl,
@@ -2979,6 +3184,7 @@ impl AppShell {
                             }
                             styled_submenu_button_w(
                                 ui,
+                                &pal,
                                 tex_id,
                                 None,
                                 vrecent_lbl,
@@ -3073,6 +3279,7 @@ impl AppShell {
                         .unwrap_or("Override Aspect Ratio");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::OverrideAspectRatio),
                         ar_lbl,
@@ -3194,6 +3401,7 @@ impl AppShell {
                         .unwrap_or("HDR Mode");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::HdrMode),
                         hdr_lbl,
@@ -3255,6 +3463,7 @@ impl AppShell {
                         .unwrap_or("Deinterlaced");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::Deinterlaced),
                         deint_lbl,
@@ -3353,6 +3562,7 @@ impl AppShell {
                         cmd_to_run = Some("video/align");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -3361,10 +3571,11 @@ impl AppShell {
             // 6. AUDIO MENU (Exact 3 groups matching Video menu layout + live Spatial Sound submenu)
             self.menu_bar_btn_rects[5] = Some(
                 ui.menu_button(self.cached_menu_labels.title(5), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(audio_inner_w);
                     ui.set_max_width(audio_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let has_audio = self.has_loaded_audio();
                     let empty_recent_lbl = self
@@ -3427,6 +3638,7 @@ impl AppShell {
                     let arecent_lbl = self.catalog.get("menu-aud-recent").unwrap_or("Recent");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         None,
                         arecent_lbl,
@@ -3434,9 +3646,9 @@ impl AppShell {
                         Some(audio_inner_w),
                         |ui| {
                             recent_submenu_open = true;
-                            let recent_w =
-                                flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
                             if let Some(hit) = self.file_menu.with_recent_kind(4, |entries| {
+                                let recent_w =
+                                    recent_submenu_inner_w(ui, entries, empty_recent_lbl);
                                 render_recent_entries_list(
                                     ui,
                                     tex_id,
@@ -3454,6 +3666,7 @@ impl AppShell {
                         self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::AudioTrack),
                         track_menu_lbl,
@@ -3487,7 +3700,7 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 2: Open 2h30 Blank Audio, Open 2h30 Noise Audio, Save Selected Line Audio...
+                    // Group 2: Open 2h30 Blank Audio, Open 2h30 Noise Audio
                     let ablank_lbl = self
                         .catalog
                         .get("menu-aud-open-blank")
@@ -3524,24 +3737,6 @@ impl AppShell {
                         cmd_to_run = Some("audio/open/noise");
                         ui.close();
                     }
-                    let save_clip_lbl = self
-                        .catalog
-                        .get("menu-aud-save-clip")
-                        .unwrap_or("Save Selected Line Audio...");
-                    if styled_menu_item_w(
-                        ui,
-                        tex_id,
-                        None,
-                        save_clip_lbl,
-                        "",
-                        has_audio,
-                        audio_inner_w,
-                    )
-                    .clicked()
-                    {
-                        cmd_to_run = Some("audio/save/clip");
-                        ui.close();
-                    }
 
                     ui.separator();
 
@@ -3571,6 +3766,7 @@ impl AppShell {
                     let cur_spatial = self.settings.audio.effective_spatial_mode();
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::SpatialSound),
                         spatial_menu_lbl,
@@ -3680,6 +3876,7 @@ impl AppShell {
                         cmd_to_run = Some("playback/speed_reset");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -3688,11 +3885,12 @@ impl AppShell {
             // 7. AUTOMATION MENU (Uniform 5-group Cyber-HUD layout matching File width)
             self.menu_bar_btn_rects[6] = Some(
                 ui.menu_button(self.cached_menu_labels.title(6), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     auto_menu_open = true;
                     ui.set_min_width(auto_inner_w);
                     ui.set_max_width(auto_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let has_events = self
                         .doc
@@ -3957,11 +4155,13 @@ impl AppShell {
                         ui.separator();
                         render_automation_macro_menu_tree(
                             ui,
+                            &pal,
                             tex_id,
                             &self.automation_macros,
                             &mut chosen_auto_macro,
                         );
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -3973,10 +4173,11 @@ impl AppShell {
             let mut next_locale: Option<Locale> = None;
             self.menu_bar_btn_rects[7] = Some(
                 ui.menu_button(self.cached_menu_labels.title(7), |ui| {
+                    let pal = Arc::clone(&self.cached_palette);
+                    wrap_top_menu_popup(ui, &pal, |ui| {
                     ui.set_min_width(view_inner_w);
                     ui.set_max_width(view_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
 
                     let border_col = Color32::from_rgba_unmultiplied(
@@ -3996,6 +4197,7 @@ impl AppShell {
                     let theme_lbl = self.catalog.get("menu-view-theme").unwrap_or("Theme");
                     styled_submenu_button_interactive_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::Theme),
                         theme_lbl,
@@ -4144,6 +4346,7 @@ impl AppShell {
                     let lang_lbl = self.catalog.get("menu-view-language").unwrap_or("Language");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::Language),
                         lang_lbl,
@@ -4151,7 +4354,7 @@ impl AppShell {
                         Some(view_inner_w),
                         |ui| {
                             let sub_w =
-                                tight_submenu_inner_w(ui, &["English", "Tiếng Việt"], true);
+                                tight_submenu_inner_w(ui, &["English", "Tiếng Việt"], true) + 22.0;
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -4159,7 +4362,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                None,
+                                Some(MenuIcon::LanguageEnglish),
                                 &mut en_chk,
                                 "English",
                                 true,
@@ -4174,7 +4377,7 @@ impl AppShell {
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
-                                None,
+                                Some(MenuIcon::LanguageVietnamese),
                                 &mut vi_chk,
                                 "Tiếng Việt",
                                 true,
@@ -4194,6 +4397,7 @@ impl AppShell {
                         .unwrap_or("Layout Presets");
                     styled_submenu_button_interactive_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::LayoutPresets),
                         presets_lbl,
@@ -4333,6 +4537,7 @@ impl AppShell {
                         .unwrap_or("View Mode");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::ViewMode),
                         view_mode_lbl,
@@ -4402,6 +4607,7 @@ impl AppShell {
                         .unwrap_or("Tags Mode");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::TagsMode),
                         tags_lbl,
@@ -4492,6 +4698,7 @@ impl AppShell {
                         .unwrap_or("Line Filter");
                     styled_submenu_button_w(
                         ui,
+                        &pal,
                         tex_id,
                         Some(MenuIcon::LineFilter),
                         filter_menu_lbl,
@@ -4599,6 +4806,7 @@ impl AppShell {
                         cmd_to_run = Some("app/options");
                         ui.close();
                     }
+                    });
                 })
                 .response
                 .rect,
@@ -4607,10 +4815,11 @@ impl AppShell {
             // 9. HELP MENU
             self.menu_bar_btn_rects[8] = Some(
                 ui.menu_button(self.cached_menu_labels.title(8), |ui| {
+                let pal = Arc::clone(&self.cached_palette);
+                wrap_top_menu_popup(ui, &pal, |ui| {
                 ui.set_min_width(help_inner_w);
                 ui.set_max_width(help_inner_w);
                 ui.spacing_mut().item_spacing.y = 1.0;
-                let pal = Arc::clone(&self.cached_palette);
                 let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                 let topics_lbl = self
                     .catalog
@@ -4618,6 +4827,7 @@ impl AppShell {
                     .unwrap_or("Help Topics");
                 styled_submenu_button_w(
                     ui,
+                    &pal,
                     tex_id,
                     Some(MenuIcon::HelpTopics),
                     topics_lbl,
@@ -4695,6 +4905,7 @@ impl AppShell {
                     cmd_to_run = Some("app/about");
                     ui.close();
                 }
+                });
             })
             .response
             .rect,
@@ -4860,6 +5071,7 @@ fn insert_auto_menu_path<'a>(
 
 fn render_auto_menu_nodes(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     nodes: &[AutoMenuNode<'_>],
     chosen: &mut Option<String>,
@@ -4867,10 +5079,10 @@ fn render_auto_menu_nodes(
     for node in nodes {
         match node {
             AutoMenuNode::Submenu { label, children } => {
-                styled_submenu_button(ui, tex_id, None, label, true, |ui| {
+                styled_submenu_button(ui, pal, tex_id, None, label, true, |ui| {
                     ui.set_min_width(210.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    render_auto_menu_nodes(ui, tex_id, children, chosen);
+                    render_auto_menu_nodes(ui, pal, tex_id, children, chosen);
                 });
             }
             AutoMenuNode::Leaf { label, entry } => {
@@ -4890,6 +5102,7 @@ fn render_auto_menu_nodes(
 
 fn render_automation_macro_menu_tree(
     ui: &mut Ui,
+    pal: &theme::Palette,
     tex_id: Option<TextureId>,
     entries: &[crate::AutomationMenuEntry],
     chosen: &mut Option<String>,
@@ -4898,5 +5111,5 @@ fn render_automation_macro_menu_tree(
     for entry in entries.iter().filter(|e| !e.is_bundled) {
         insert_auto_menu_path(&mut roots, &entry.menu_path, entry);
     }
-    render_auto_menu_nodes(ui, tex_id, &roots, chosen);
+    render_auto_menu_nodes(ui, pal, tex_id, &roots, chosen);
 }

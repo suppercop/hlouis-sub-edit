@@ -484,6 +484,17 @@ impl SubtitleRenderer for LibassRenderer {
             }
         }
     }
+
+    fn try_render_over_frame(
+        &self,
+        script: &ScriptFile,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+        frame_rgba: &mut [u8],
+    ) -> Result<Vec<SubtitleBBox>, String> {
+        Self::try_render_over_frame(self, script, time_ms, width, height, frame_rgba)
+    }
 }
 
 #[cfg(test)]

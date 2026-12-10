@@ -543,13 +543,9 @@ pub fn is_polluted_geometry_on_monitors(
         } else {
             1.0
         };
-        let margin_tolerance = (if ui_state.window_maximized { 2.0 } else { 10.0 }) * scale;
+        let margin_tolerance = 10.0 * scale;
         let edge_tolerance = 16.0 * scale;
-        let maximized_bleed = if ui_state.window_maximized {
-            width >= work.width * 0.90 || height >= work.height * 0.90
-        } else {
-            width >= work.width * 0.90 && height >= work.height * 0.90
-        };
+        let maximized_bleed = width >= work.width * 0.90 && height >= work.height * 0.90;
         if maximized_bleed {
             continue;
         }
@@ -3106,5 +3102,29 @@ mod tests {
         assert!(sync_global_hotkeys(0, true).is_ok());
         assert!(sync_global_hotkeys(0, false).is_ok());
         let _ = drain_win32_global_hotkey_commands();
+    }
+
+    #[test]
+    fn opus19_is_polluted_geometry_preserves_aero_snapped_window_when_maximized() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1032.0,
+            scale: 1.0,
+        };
+        // Win+Left Aero Snap half-screen + invisible DWM ~7px resize borders -> maximized later.
+        let prefs = UiStatePrefs {
+            window_x: Some(-7.0),
+            window_y: Some(0.0),
+            window_width: Some(work.width * 0.5 + 14.0),
+            window_height: Some(work.height + 7.0),
+            window_maximized: true,
+            ..Default::default()
+        };
+        assert!(
+            !is_polluted_geometry_on_monitors(&prefs, &[work], work),
+            "Aero-snapped normal rect must survive startup sanitization when closed maximized"
+        );
     }
 }

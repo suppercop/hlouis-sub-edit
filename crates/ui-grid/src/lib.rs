@@ -383,11 +383,6 @@ pub enum GridAction {
     /// Insert a new subtitle line with smart timing immediately after the active/clicked row.
     InsertAfterSmart,
     FoldChanged,
-    #[allow(dead_code)]
-    SetStyleClassOverride {
-        row: usize,
-        mode: StyleClassOverride,
-    },
 }
 
 /// Compact quick-filter state for the subtitle grid (zero per-frame cost when closed/inactive).

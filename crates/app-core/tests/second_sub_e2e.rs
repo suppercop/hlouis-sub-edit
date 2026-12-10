@@ -607,21 +607,13 @@ fn class_aware_op_karaoke_dialogue_templates_fx_and_filter_switching() {
     let (r7_restored_panel, _) = inspect_row(&app, &mut panel_cache, 7);
     assert_eq!(r7_restored_panel, vec![7]);
 
-    // Per-style override on second subtitle: force CustomStyle to Dialogue in second ->
-    // no longer matches main row 7 (which has \k = Karaoke).
+    // W18-UI-14: classification is permanently locked to `StyleClassOverride::Auto`, so
+    // calling `set_second_subtitle_style_override` leaves row 7 automatically classified as
+    // Karaoke and matching main row 7.
     app.set_second_subtitle_style_override("CustomStyle", StyleClassOverride::Dialogue);
     let (r7_ov_panel, r7_ov_grid) = inspect_row(&app, &mut panel_cache, 7);
-    assert!(r7_ov_panel.is_empty() && r7_ov_grid.is_none());
-
-    // Force CustomStyle to Dialogue in main as well -> now both are Dialogue and match again!
-    app.shell
-        .set_style_class_override_for_row(7, StyleClassOverride::Dialogue);
-    if let Some(ref mut sec) = app.second_sub {
-        sec.sync_main_classes_from(app.shell.grid.model.line_class_index());
-    }
-    let (r7_both_dlg_panel, r7_both_dlg_grid) = inspect_row(&app, &mut panel_cache, 7);
-    assert_eq!(r7_both_dlg_panel, vec![7]);
-    assert_eq!(r7_both_dlg_grid, Some(7));
+    assert_eq!(r7_ov_panel, vec![7]);
+    assert_eq!(r7_ov_grid, Some(7));
 
     // Split/merge in main: join main rows 6 & 7? Instead split dialogue row 6 by hard newline
     // or join second split dialogue rows 5 & 6 into one merged line and verify matching adapts.

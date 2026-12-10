@@ -145,6 +145,8 @@ pub struct FileMenuState {
     pub video_path_loaded: bool,
     /// Whether the editable second subtitle has unsaved changes (synced by `app-core`).
     pub second_sub_dirty: bool,
+    /// Whether the second subtitle is backed by a file path on disk (`Opus #54`).
+    pub second_sub_has_path: bool,
     /// Optional filename/label of the dirty second subtitle shown in Unsaved Changes prompts (`#123-ui`).
     pub second_sub_dirty_label: Option<String>,
     /// Maximum Recent items retained per MRU list (synced from `settings.general.max_recent_files`, default 10, max 64).
@@ -203,6 +205,7 @@ impl Default for FileMenuState {
             video_has_subtitles: false,
             video_path_loaded: false,
             second_sub_dirty: false,
+            second_sub_has_path: false,
             second_sub_dirty_label: None,
             max_recent_files: MAX_RECENT_FILES,
             suppress_non_ass_save_notice: false,
@@ -489,9 +492,7 @@ impl AppShell {
     /// enabled as soon as either the main document or the editable second subtitle has changes.
     #[must_use]
     pub fn can_save_subtitles(&self) -> bool {
-        self.doc.is_dirty()
-            || self.file_menu.second_sub_dirty
-            || self.editbox.has_pending_time_edit()
+        self.doc.is_dirty() || self.file_menu.second_sub_dirty || self.has_unsaved_draft()
     }
 
     /// Returns `true` when `File -> Open Subtitles from Video` should be enabled.
@@ -537,18 +538,7 @@ impl AppShell {
         let video_loaded = self.has_loaded_video();
         self.dialogs.properties_extra.video_loaded = video_loaded;
         if video_loaded {
-            #[allow(clippy::cast_sign_loss)]
-            let vw = if self.video_details.width > 0 {
-                self.video_details.width
-            } else {
-                self.video.display.video_w.max(0.0).round() as u32
-            };
-            #[allow(clippy::cast_sign_loss)]
-            let vh = if self.video_details.height > 0 {
-                self.video_details.height
-            } else {
-                self.video.display.video_h.max(0.0).round() as u32
-            };
+            let (vw, vh) = self.upright_video_details_dimensions();
             self.dialogs.properties_extra.video_width = vw;
             self.dialogs.properties_extra.video_height = vh;
             self.video_details
@@ -580,9 +570,8 @@ impl AppShell {
     /// Handles File menu commands that manage shell-side prompts or dialogs, returning `true` if
     /// handled.
     pub(crate) fn try_handle_file_menu_command(&mut self, cmd_id: &str) -> bool {
-        let any_dirty = self.doc.is_dirty()
-            || self.file_menu.second_sub_dirty
-            || self.editbox.has_pending_time_edit();
+        let any_dirty =
+            self.doc.is_dirty() || self.file_menu.second_sub_dirty || self.has_unsaved_draft();
         match cmd_id {
             "subtitle/new" | "file/new" => {
                 if any_dirty {
@@ -654,11 +643,14 @@ impl AppShell {
                 true
             }
             "app/exit" => {
-                let main_dirty = self.doc.is_dirty() || self.editbox.has_pending_time_edit();
+                let main_dirty = self.doc.is_dirty() || self.has_unsaved_draft();
                 let sec_dirty = self.file_menu.second_sub_dirty;
                 let auto_saved_main =
                     self.settings.general.save_on_close && self.doc.path().is_some();
-                let must_prompt = (main_dirty && !auto_saved_main) || sec_dirty;
+                let auto_saved_second =
+                    self.settings.general.save_on_close && self.file_menu.second_sub_has_path;
+                let must_prompt =
+                    (main_dirty && !auto_saved_main) || (sec_dirty && !auto_saved_second);
                 if must_prompt {
                     self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::Exit);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
@@ -677,7 +669,7 @@ impl AppShell {
 
     /// Renders `ActiveDialog::UnsavedChangesPrompt` with the dirty main and/or second subtitle name.
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
-        let main_dirty = self.doc.is_dirty() || self.editbox.has_pending_time_edit();
+        let main_dirty = self.doc.is_dirty() || self.has_unsaved_draft();
         let sec_dirty = self.file_menu.second_sub_dirty;
         let main_label = self
             .doc
@@ -785,6 +777,55 @@ impl AppShell {
                 }
                 self.status_message = msg;
                 self.dialogs.open = None;
+            }
+            ExportDialogAction::RequestSavePath => {
+                if !self.export_dialog.headless_no_rfd
+                    && let Some(hook) = ui_dialogs_extra::native_file_dialog_hook()
+                {
+                    let title = self
+                        .catalog
+                        .get("dlg-pick-export-subtitles")
+                        .unwrap_or("Export Subtitles");
+                    let all_label = self
+                        .catalog
+                        .get("dlg-pick-all-supported-formats")
+                        .unwrap_or("All Supported Formats");
+                    if let Some(dest) = hook.save_file(
+                        title,
+                        None,
+                        &[(
+                            all_label,
+                            &[
+                                "ass",
+                                "stl",
+                                "encore.txt",
+                                "sub",
+                                "srt",
+                                "ssa",
+                                "ttxt",
+                                "txt",
+                                "vtt",
+                                "transtation.txt",
+                            ],
+                        )],
+                    ) {
+                        let tc = self.loaded_timecodes.as_ref().or_else(|| {
+                            self.playback
+                                .as_ref()
+                                .map(playback::PlaybackController::timecodes)
+                        });
+                        let mut runners = ui_dialogs_extra::ExportFilterRunners::default();
+                        let next_act = ui_dialogs_extra::complete_export_to_path(
+                            &mut self.export_dialog,
+                            self.doc.script(),
+                            tc,
+                            &self.catalog,
+                            &mut runners,
+                            dest,
+                        );
+                        self.handle_export_dialog_action(next_act);
+                    }
+                }
             }
             ExportDialogAction::Help => {
                 self.dialogs.open_help = Some(HelpTopic::Export);

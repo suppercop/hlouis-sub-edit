@@ -237,7 +237,7 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
 
     assert_eq!(PrefsPage::ALL.len(), 6);
     assert!(!PrefsPage::ALL.contains(&PrefsPage::Hotkeys));
-    assert!(ui_editbox::EditBoxState::default().auto_save);
+    assert!(settings::AppSettings::default().general.save_on_close);
 
     let raw = script_with_render_features(3);
     let mut app = EditorApp::new_without_demo_media(parse_ass(&raw).value);

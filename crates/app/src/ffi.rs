@@ -289,13 +289,13 @@ mod known_folder_win32 {
 }
 
 /// Encodes a tightly-packed RGBA8 frame (`width * height * 4`) into a `CF_DIBV5` payload
-/// (`124`-byte `BITMAPV5HEADER` with `BI_BITFIELDS` + bottom-up 32-bit BGRA scanlines).
+/// (`124`-byte `BITMAPV5HEADER` with `BI_RGB` + bottom-up 32-bit BGRA scanlines).
 ///
 /// # Errors
 /// Returns an error if dimensions are zero/overflowing or `rgba.len() != width * height * 4`.
 pub fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     const HEADER_SIZE: usize = 124;
-    const BI_BITFIELDS: u32 = 3;
+    const BI_RGB: u32 = 0;
     const LCS_SRGB: u32 = 0x7352_4742;
     const LCS_GM_IMAGES: u32 = 4;
 
@@ -327,12 +327,8 @@ pub fn build_dibv5_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec
     out[8..12].copy_from_slice(&h_i32.to_le_bytes()); // bV5Height (positive = bottom-up)
     out[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
     out[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
-    out[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes()); // bV5Compression
+    out[16..20].copy_from_slice(&BI_RGB.to_le_bytes()); // bV5Compression (`BI_RGB` avoids 12-byte mask offset mismatch in WPF/GDI+)
     out[20..24].copy_from_slice(&size_image.to_le_bytes()); // bV5SizeImage
-    out[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
-    out[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
-    out[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
-    out[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
     out[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes()); // bV5CSType
     out[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes()); // bV5Intent
 
@@ -419,7 +415,7 @@ mod tests {
         assert_eq!(i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]), 2);
         assert_eq!(i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]), 2);
         assert_eq!(u16::from_le_bytes([dib[14], dib[15]]), 32);
-        assert_eq!(u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]), 3);
+        assert_eq!(u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]), 0);
         assert_eq!(u32::from_le_bytes([dib[20], dib[21], dib[22], dib[23]]), 16);
         // Bottom-up: first DIB row is bottom source row (blue, semi-white) in BGRA.
         assert_eq!(&dib[124..132], &[255, 0, 0, 255, 255, 255, 255, 128]);

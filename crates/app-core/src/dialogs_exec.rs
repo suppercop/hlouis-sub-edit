@@ -17,29 +17,18 @@ use hlouis_tools::{
     apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
     find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
 };
-use script_props::{ScriptProperties, WrapStyle};
+use script_props::ScriptProperties;
 use std::collections::BTreeSet;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
 use template_doctor::{DiagnosticTarget, fix_all_safe, lint_script};
 use ui_dialogs::ActiveDialog;
 
-/// Populates the Script Properties dialog model from the current script header.
+/// Populates the Script Properties dialog model (plus extended metadata) from the current script header.
 pub(crate) fn sync_properties_from_script(app: &mut EditorApp) {
-    let props = ScriptProperties::from_script(app.shell.doc.script());
-    let d = &mut app.shell.dialogs.models.properties;
-    d.title = props.title.unwrap_or_default();
-    d.play_res_x = props.play_res_x;
-    d.play_res_y = props.play_res_y;
-    d.wrap_style = match props.wrap_style.unwrap_or(WrapStyle::SmartTopWider) {
-        WrapStyle::SmartTopWider => 0,
-        WrapStyle::EndOfLine => 1,
-        WrapStyle::NoWrap => 2,
-        WrapStyle::SmartBottomWider => 3,
-    };
-    d.scaled_border_and_shadow = props.scaled_border_and_shadow.unwrap_or(true);
-    d.ycbcr_matrix = props
-        .ycbcr_matrix
-        .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
+    app.shell.dialogs.properties_extra.load_from_script(
+        &mut app.shell.dialogs.models.properties,
+        app.shell.doc.script(),
+    );
 }
 
 /// Synchronizes dialog-model state from the live script/video whenever a dialog opens.
@@ -53,6 +42,28 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
     app.last_open_dialog = open;
     match open {
         Some(ActiveDialog::KaraokeTemplater) => sync_karaoke_counts_on_open(app),
+        Some(ActiveDialog::Properties) => {
+            let video_loaded = app.shell.has_loaded_video();
+            app.shell.dialogs.properties_extra.video_loaded = video_loaded;
+            if video_loaded {
+                let (vw, vh) = app.upright_video_dimensions();
+                app.shell.dialogs.properties_extra.video_width = vw;
+                app.shell.dialogs.properties_extra.video_height = vh;
+                app.shell
+                    .video_details
+                    .ycbcr_matrix
+                    .as_str()
+                    .clone_into(&mut app.shell.dialogs.properties_extra.video_ycbcr_matrix);
+            } else {
+                app.shell.dialogs.properties_extra.video_width = 0;
+                app.shell.dialogs.properties_extra.video_height = 0;
+                app.shell
+                    .dialogs
+                    .properties_extra
+                    .video_ycbcr_matrix
+                    .clear();
+            }
+        }
         Some(ActiveDialog::JumpTo) => {
             app.shell.dialogs.models.jump_to.total_frames = app.video.frame_count();
         }
@@ -389,7 +400,13 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 app.shell.dialogs.recovery_status = None;
                 app.shell.dialogs.recovery_selected_idx = 0;
                 app.shell.dialogs.open = None;
-                "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
+                let msg = app
+                    .shell
+                    .catalog
+                    .get("status-recovery-discarded")
+                    .unwrap_or("Discarded crash recovery snapshots.")
+                    .to_owned();
+                app.shell.status_message = msg;
             } else {
                 let joined = failed.join("; ");
                 let msg = app.fmt_msg(
@@ -674,7 +691,13 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 
     let shifted_count = count_cmd_events(&cmd);
     if shifted_count == 0 {
-        "Shift Times: no lines changed.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("status-shift-none")
+            .unwrap_or("Shift Times: no lines changed.")
+            .to_owned();
+        app.shell.status_message = msg;
         return Ok(());
     }
 
@@ -710,7 +733,13 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .models
         .shift_times
         .record_history_with_detail(filename, detail);
-    app.shell.status_message = format!("Shifted {shifted_count} line(s).");
+    let cnt_s = shifted_count.to_string();
+    let msg = app.fmt_msg(
+        "status-shifted-lines",
+        &[("count", &cnt_s)],
+        &format!("Shifted {cnt_s} line(s)."),
+    );
+    app.notify_status(msg);
     Ok(())
 }
 
@@ -733,7 +762,13 @@ fn apply_kanji_timer_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     if !cmds.is_empty() {
         let count = cmds.len();
         app.commit_and_sync("kanji timer", EditCommand::Batch(cmds), CommitType::TEXT)?;
-        app.shell.status_message = format!("Kanji Timer updated {count} line(s).");
+        let cnt_s = count.to_string();
+        let msg = app.fmt_msg(
+            "status-kanji-timer-updated",
+            &[("count", &cnt_s)],
+            &format!("Kanji Timer updated {cnt_s} line(s)."),
+        );
+        app.notify_status(msg);
     }
     Ok(())
 }
@@ -766,9 +801,21 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let selected_only = app.shell.dialogs.tpp_selected_only;
     app.apply_tpp_selected(opts, selected_only)?;
     if app.shell.doc.revision() == rev_before {
-        "Timing Post-Processor: no lines changed.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("status-tpp-none")
+            .unwrap_or("Timing Post-Processor: no lines changed.")
+            .to_owned();
+        app.shell.status_message = msg;
     } else {
-        "Timing Post-Processor applied.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("status-tpp-applied")
+            .unwrap_or("Timing Post-Processor applied.")
+            .to_owned();
+        app.notify_status(msg);
     }
     Ok(())
 }
@@ -1296,10 +1343,13 @@ fn apply_template_doctor_fix_one(app: &mut EditorApp, diag_idx: usize) -> Result
     };
     app.commit_and_sync("Template Doctor: apply fix", cmd, CommitType::TEXT)?;
     app.shell.dialogs.template_diags = lint_script(app.shell.doc.script());
-    app.shell.status_message = format!(
-        "Applied Template Doctor fix on line {}",
-        diag.line_index + 1
+    let line_s = (diag.line_index + 1).to_string();
+    let msg = app.fmt_msg(
+        "status-doctor-fix-applied",
+        &[("line", &line_s)],
+        &format!("Applied Template Doctor fix on line {line_s}"),
     );
+    app.notify_status(msg);
     Ok(())
 }
 
@@ -1357,7 +1407,7 @@ fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .styles()
         .any(|s| s.name().eq_ignore_ascii_case(&draft.name));
 
-    let (cmd, commit_type, label) = if has_orig || has_draft_name {
+    let (cmd, commit_type, msg) = if has_orig || has_draft_name {
         let target_name = if has_orig {
             orig_candidate.to_owned()
         } else {
@@ -1372,7 +1422,12 @@ fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         } else {
             CommitType::STYLES
         };
-        (cmd, ctype, format!("Updated style '{}'", draft.name))
+        let msg = app.fmt_msg(
+            "status-updated-style",
+            &[("name", &draft.name)],
+            &format!("Updated style '{}'", draft.name),
+        );
+        (cmd, ctype, msg)
     } else {
         draft
             .validate_and_clamp()
@@ -1384,14 +1439,15 @@ fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             index: insert_idx,
             style: Box::new(style),
         };
-        (
-            cmd,
-            CommitType::STYLES,
-            format!("Added style '{}'", draft.name),
-        )
+        let msg = app.fmt_msg(
+            "status-added-style",
+            &[("name", &draft.name)],
+            &format!("Added style '{}'", draft.name),
+        );
+        (cmd, CommitType::STYLES, msg)
     };
     app.commit_and_sync("apply style editor", cmd, commit_type)?;
-    app.shell.status_message = label;
+    app.shell.status_message = msg;
     Ok(())
 }
 
@@ -1975,6 +2031,7 @@ fn browse_svg_dialog(app: &mut EditorApp) {
 pub(crate) fn build_kara_templater_video_ctx(
     app: &mut EditorApp,
 ) -> Option<kara_templater::VideoContext> {
+    app.shell.playback.as_ref()?;
     let (width, height) = app.upright_video_dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -1996,10 +2053,11 @@ pub(crate) fn build_kara_templater_video_ctx(
         )
     } else {
         let frame_count = app.video.frame_count().max(1);
-        let ms = (0..frame_count)
+        let ms: Vec<i64> = (0..frame_count)
             .map(|f| tc.frame_to_time_ms(f, keyframes::TimeType::Exact))
             .collect();
-        (24_000, 1_001, ms)
+        let (fps_num, fps_den) = kara_templater::nominal_fps_from_frame_times(&ms);
+        (fps_num, fps_den, ms)
     };
     Some(kara_templater::VideoContext {
         width,
@@ -2015,35 +2073,12 @@ pub(crate) fn build_kara_templater_video_ctx(
 
 const KARA_TEMPLATER_TIMEOUT_SECS: u64 = 10;
 
-/// Runs Karaoke Templater over `target` in place using live attached fonts, indexed system fonts,
-/// [`crate::text_extents::app_text_extents`], and optional `video_ctx` (`Opus #23`), guarded by
-/// a bounded wall-clock cancellation timeout (`H12-01`).
-pub(crate) fn run_karaoke_templater_on_script(
-    target: &mut ass_core::ScriptFile,
+/// Builds a `Send + Sync` font-byte loader resolving both attached fonts and installed style font
+/// files for [`kara_templater::KaraTemplater`] (shared across sync and background runs, `Opus #47`).
+pub(crate) fn build_kara_font_loader(
+    target: &ass_core::ScriptFile,
     fonts: &dyn crate::media::FontProvider,
-    video_ctx: Option<kara_templater::VideoContext>,
-    abort_on_lint_errors: bool,
-    keep_templates: bool,
-) -> Result<kara_templater::RunReport, String> {
-    run_karaoke_templater_on_script_with_timeout(
-        target,
-        fonts,
-        video_ctx,
-        abort_on_lint_errors,
-        keep_templates,
-        std::time::Duration::from_secs(KARA_TEMPLATER_TIMEOUT_SECS),
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn run_karaoke_templater_on_script_with_timeout(
-    target: &mut ass_core::ScriptFile,
-    fonts: &dyn crate::media::FontProvider,
-    video_ctx: Option<kara_templater::VideoContext>,
-    abort_on_lint_errors: bool,
-    keep_templates: bool,
-    timeout: std::time::Duration,
-) -> Result<kara_templater::RunReport, String> {
+) -> kara_templater::FontBytesLoader {
     let mut attached_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for name in fonts::collect_attached_fonts(target) {
@@ -2081,60 +2116,49 @@ pub(crate) fn run_karaoke_templater_on_script_with_timeout(
             family_paths.entry(fam_lower).or_insert(path);
         }
     }
-    let font_loader: kara_templater::FontBytesLoader =
-        std::sync::Arc::new(move |fam_lower: &str, bold: bool, italic: bool| {
-            if let Some(att_name) = attached_map.get(fam_lower)
-                && let Some(ref fscript) = attached_fonts_script
-                && let Ok(bytes) = ui_dialogs_extra::extract_attachment_bytes(
-                    fscript,
-                    ui_dialogs_extra::AttachmentKind::Font,
-                    att_name,
-                )
-            {
-                return Some(std::sync::Arc::new(bytes));
-            }
-            let path = style_paths
-                .get(&(fam_lower.to_owned(), bold, italic))
-                .or_else(|| family_paths.get(fam_lower))?;
-            std::fs::read(path).ok().map(std::sync::Arc::new)
-        });
+    std::sync::Arc::new(move |fam_lower: &str, bold: bool, italic: bool| {
+        if let Some(att_name) = attached_map.get(fam_lower)
+            && let Some(ref fscript) = attached_fonts_script
+            && let Ok(bytes) = ui_dialogs_extra::extract_attachment_bytes(
+                fscript,
+                ui_dialogs_extra::AttachmentKind::Font,
+                att_name,
+            )
+        {
+            return Some(std::sync::Arc::new(bytes));
+        }
+        let path = style_paths
+            .get(&(fam_lower.to_owned(), bold, italic))
+            .or_else(|| family_paths.get(fam_lower))?;
+        std::fs::read(path).ok().map(std::sync::Arc::new)
+    })
+}
+
+/// Executes Karaoke Templater with a prebuilt [`kara_templater::FontBytesLoader`], cooperative
+/// external `cancel` signal, and in-hook `timeout` (zero extra watchdog thread, `Opus #47`).
+pub(crate) fn run_karaoke_templater_prepared(
+    target: &mut ass_core::ScriptFile,
+    font_loader: kara_templater::FontBytesLoader,
+    video_ctx: Option<kara_templater::VideoContext>,
+    abort_on_lint_errors: bool,
+    keep_templates: bool,
+    timeout: std::time::Duration,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<kara_templater::RunReport, String> {
     let cfg = kara_templater::EngineConfig {
+        timeout,
         abort_on_lint_errors,
         video: video_ctx,
         font_bytes: std::collections::HashMap::new(),
         font_loader: Some(font_loader),
+        cancel: cancel.clone(),
         ..kara_templater::EngineConfig::default()
     };
     let engine = kara_templater::KaraTemplater::new(cfg);
     let metrics = crate::text_extents::app_text_extents(target);
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let wd_cancel = std::sync::Arc::clone(&cancel);
-    let wd_done = std::sync::Arc::clone(&done_pair);
-    let spawn_res = std::thread::Builder::new()
-        .name("hlouis-kara-watchdog".to_owned())
-        .spawn(move || {
-            let (lock, cv) = &*wd_done;
-            if let Ok(guard) = lock.lock() {
-                let wait_res = cv.wait_timeout_while(guard, timeout, |done| !*done);
-                if wait_res.is_ok() {
-                    wd_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        });
-    let report = engine.apply_with_cancel(target, &metrics, Some(cancel));
-    if let (lock, cv) = &*done_pair
-        && let Ok(mut guard) = lock.lock()
-    {
-        *guard = true;
-        cv.notify_all();
-    }
-    if let Ok(handle) = spawn_res
-        && handle.join().is_err()
-    {
-        return Err("karaoke templater watchdog panicked".to_owned());
-    }
-    let report = report.map_err(|e| e.to_string())?;
+    let report = engine
+        .apply_with_cancel(target, &metrics, cancel)
+        .map_err(|e| e.to_string())?;
     if !keep_templates && let Some(sec) = target.events_section_mut() {
         let mut to_remove: Vec<usize> = sec
             .events()
@@ -2149,6 +2173,46 @@ pub(crate) fn run_karaoke_templater_on_script_with_timeout(
         }
     }
     Ok(report)
+}
+
+/// Runs Karaoke Templater over `target` in place using live attached fonts, indexed system fonts,
+/// [`crate::text_extents::app_text_extents`], and optional `video_ctx` (`Opus #23`), guarded by
+/// a bounded wall-clock cancellation timeout (`H12-01`).
+pub(crate) fn run_karaoke_templater_on_script(
+    target: &mut ass_core::ScriptFile,
+    fonts: &dyn crate::media::FontProvider,
+    video_ctx: Option<kara_templater::VideoContext>,
+    abort_on_lint_errors: bool,
+    keep_templates: bool,
+) -> Result<kara_templater::RunReport, String> {
+    run_karaoke_templater_on_script_with_timeout(
+        target,
+        fonts,
+        video_ctx,
+        abort_on_lint_errors,
+        keep_templates,
+        std::time::Duration::from_secs(KARA_TEMPLATER_TIMEOUT_SECS),
+    )
+}
+
+pub(crate) fn run_karaoke_templater_on_script_with_timeout(
+    target: &mut ass_core::ScriptFile,
+    fonts: &dyn crate::media::FontProvider,
+    video_ctx: Option<kara_templater::VideoContext>,
+    abort_on_lint_errors: bool,
+    keep_templates: bool,
+    timeout: std::time::Duration,
+) -> Result<kara_templater::RunReport, String> {
+    let font_loader = build_kara_font_loader(target, fonts);
+    run_karaoke_templater_prepared(
+        target,
+        font_loader,
+        video_ctx,
+        abort_on_lint_errors,
+        keep_templates,
+        timeout,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -2393,5 +2457,36 @@ mod tests {
         apply_svg_import_dialog(&mut rep_app).expect("svg import");
         assert_ne!(rep_app.shell.doc.selection().len(), 0);
         assert!(rep_app.shell.doc.selection().contains(&3));
+    }
+
+    #[test]
+    fn opus28_opus47_properties_upright_dims_and_vfr_nominal_fps() {
+        // Opus #47: VFR ~59.94 fps video derives nominal ~59.94 fps instead of hardcoded 23.976.
+        let mut pts = Vec::with_capacity(120);
+        for i in 0..120 {
+            pts.push(i64::from(i) * 16_683 / 1_000);
+        }
+        let vfr_tc = keyframes::Timecodes::from_vfr_ms(pts).expect("vfr timecodes");
+        let vfr_vid = crate::media::DummyVideoProvider::with_timecodes(1920, 1080, vfr_tc, vec![0]);
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.attach_video_provider(Box::new(vfr_vid), None);
+
+        // Opus #28: Deg90 vertical video -> Properties dialog syncs upright 1080x1920 dimensions.
+        app.set_manual_video_rotation(video_geometry::Rotation::Deg90);
+        app.shell.dialogs.open = Some(ActiveDialog::Properties);
+        sync_dialog_on_open(&mut app);
+        assert!(app.shell.dialogs.properties_extra.video_loaded);
+        assert_eq!(app.shell.dialogs.properties_extra.video_width, 1080);
+        assert_eq!(app.shell.dialogs.properties_extra.video_height, 1920);
+
+        let kctx = build_kara_templater_video_ctx(&mut app).expect("kara video ctx");
+        assert_eq!((kctx.width, kctx.height), (1080, 1920));
+        let fps = f64::from(kctx.fps_num) / f64::from(kctx.fps_den.max(1));
+        assert!(
+            (fps - 59.94).abs() < 1.5,
+            "Opus #47: expected nominal VFR fps near 59.94, got {fps} ({}/{})",
+            kctx.fps_num,
+            kctx.fps_den
+        );
     }
 }

@@ -239,6 +239,10 @@ impl MediaFactory for NativeFactory {
         probe_audio_tracks(path)
     }
 
+    fn supports_fast_header_audio_probe(&self) -> bool {
+        true
+    }
+
     fn populates_audio_tracks_async(&self) -> bool {
         true
     }
@@ -272,6 +276,54 @@ pub fn set_file_dialog_owner_hwnd(hwnd: isize) {
 #[cfg(test)]
 pub(crate) fn file_dialog_owner_hwnd() -> isize {
     FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
+}
+
+/// Registers the owner-`HWND`-parented native file dialog hook with `ui-dialogs-extra`
+/// so all dialog file pickers stay modal over the main window and support multi-file attach (`Opus #20`).
+pub fn install_native_file_dialog_hook() {
+    ui_dialogs_extra::set_native_file_dialog_hook(Some(Arc::new(NativeDialogBridge)));
+}
+
+/// Opens a native OS folder picker parented to `owner_hwnd` when non-zero (`Opus #20`).
+#[must_use]
+pub fn pick_folder_with_owner(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
+    let owner = crate::ffi::OwnerHwnd::new(owner_hwnd)
+        .or_else(|| crate::ffi::OwnerHwnd::new(FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)));
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(ref owner) = owner {
+        dialog = dialog.set_parent(owner);
+    }
+    dialog.pick_folder()
+}
+
+struct NativeDialogBridge;
+
+impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
+    fn pick_files(&self, title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
+        with_parent_dialog(title, |mut d| {
+            for &(label, exts) in filters {
+                d = d.add_filter(label, exts);
+            }
+            d.pick_files().unwrap_or_default()
+        })
+    }
+
+    fn save_file(
+        &self,
+        title: &str,
+        suggested_name: Option<&str>,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf> {
+        with_parent_dialog(title, |mut d| {
+            if let Some(name) = suggested_name {
+                d = d.set_file_name(name);
+            }
+            for &(label, exts) in filters {
+                d = d.add_filter(label, exts);
+            }
+            d.save_file()
+        })
+    }
 }
 
 fn with_parent_dialog<T>(title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
@@ -532,5 +584,13 @@ mod tests {
 
         let missing = probe_audio_tracks(&dir.path().join("does_not_exist.mkv"));
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn opus20_install_native_file_dialog_hook_registers_global_bridge() {
+        let prev = ui_dialogs_extra::native_file_dialog_hook();
+        install_native_file_dialog_hook();
+        assert!(ui_dialogs_extra::native_file_dialog_hook().is_some());
+        ui_dialogs_extra::set_native_file_dialog_hook(prev);
     }
 }

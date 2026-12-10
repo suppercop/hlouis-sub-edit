@@ -47,8 +47,8 @@ use autosave::{
 use document::{CommitType, DocumentController};
 use edit_ops::{
     SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
-    duplicate_selected_with_active, insert_after, insert_before, move_selection_down,
-    move_selection_up, paste_lines_nonempty, stable_sort, swap_lines, toggle_comment_selected,
+    duplicate_selected_with_active, insert_after, insert_before, paste_lines_nonempty, stable_sort,
+    toggle_comment_selected,
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
@@ -131,6 +131,39 @@ pub enum AppError {
     Media(String),
     #[error("settings error: {0}")]
     Settings(String),
+    #[error("encoding error ({encoding}): {message}")]
+    UnmappableEncoding { encoding: String, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LossySaveContinuation {
+    PendingUnsavedAction,
+    CloseWindow,
+    SecondSubAction(second_sub_bridge::PendingSecondSubAction),
+}
+
+struct KaraTemplaterJob {
+    doc_instance_id: u64,
+    start_commit_id: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done_rx: std::sync::mpsc::Receiver<Result<(ScriptFile, kara_templater::RunReport), String>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for KaraTemplaterJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 fn app_user_data_dir() -> Option<PathBuf> {
@@ -219,7 +252,7 @@ pub struct EditorApp {
     pub spellcheck: spellcheck::AsyncSpellChecker,
     /// Off-UI-thread voice activity detection cache for smart timing (cached per audio file).
     pub vad_cache: timing_controller::AsyncVadCache,
-    last_audio_inactive_key: Option<(usize, u8, bool, usize, i64, i64)>,
+    last_audio_inactive_key: Option<AudioInactiveKey>,
     spell_sync: spell_sync::SpellSync,
     ui_state_persist: ui_state_sync::UiStatePersistence,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
@@ -268,6 +301,24 @@ pub struct EditorApp {
     last_prefs_log_max_entries: Option<usize>,
     pub(crate) second_sub_untitled_seq: u64,
     untitled_seq: u64,
+    pub(crate) second_sub_session_lock: Option<autosave::SessionLock>,
+    pub(crate) autosave_consecutive_errors: u32,
+    pub(crate) autosave_backoff_until_ns: u64,
+    last_autosave_error_notice: Option<(u64, String)>,
+    pub(crate) pending_lossy_continuation: Option<LossySaveContinuation>,
+    kara_templater_job: Option<KaraTemplaterJob>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioInactiveKey {
+    is_second: bool,
+    non_text_rev: u64,
+    active_line: Option<usize>,
+    mode: u8,
+    inc_comments: bool,
+    row_count: usize,
+    vis_start_ms: i64,
+    vis_end_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -291,6 +342,81 @@ impl Clock for FallbackClock {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let start = START.get_or_init(std::time::Instant::now);
         u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Auxiliary timing files accepted via CLI or drag-and-drop without replacing open scripts (`Opus #3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxFileKind {
+    Keyframes,
+    Timecodes,
+}
+
+/// Detects whether `path` is a keyframes or timecodes/timestamps file before treating it as
+/// plain-text subtitles (`Opus #3`).
+#[must_use]
+pub fn classify_aux_subtitle_path(path: &Path) -> Option<AuxFileKind> {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+    let has_pass_or_stats_ext = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pass") || ext.eq_ignore_ascii_case("stats"));
+    if lower_name.ends_with(".keyframes.txt")
+        || lower_name.ends_with(".keyframe.txt")
+        || lower_name.ends_with(".keyframes")
+        || has_pass_or_stats_ext
+    {
+        return Some(AuxFileKind::Keyframes);
+    }
+    if lower_name.ends_with(".timecodes.txt")
+        || lower_name.ends_with(".timestamps.txt")
+        || lower_name.ends_with(".timecode.txt")
+        || lower_name.ends_with(".timestamp.txt")
+    {
+        return Some(AuxFileKind::Timecodes);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+    if ext != "txt" && ext != "log" {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if !subtitle_formats::txt::is_keyframes_or_timecodes_text(&head) {
+        return None;
+    }
+    let stripped = head.strip_prefix('\u{FEFF}').unwrap_or(&head);
+    for line in stripped.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let b = t.as_bytes();
+        if (b.len() >= 11 && b[..11].eq_ignore_ascii_case(b"# timestamp"))
+            || (b.len() >= 10 && b[..10].eq_ignore_ascii_case(b"# timecode"))
+        {
+            return Some(AuxFileKind::Timecodes);
+        }
+        return Some(AuxFileKind::Keyframes);
+    }
+    None
+}
+
+fn sync_folds_to_grid_if_extradata(shell: &mut ui_shell::AppShell) {
+    let has_extradata = shell.doc.script().sections.iter().any(|s| {
+        matches!(s, Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(ass_core::EXTRADATA_HEADER))
+    });
+    if has_extradata {
+        let folds = ass_core::extract_folds(shell.doc.script());
+        shell.grid.model.set_folds(folds);
+    } else if !shell.grid.model.folds().is_empty() {
+        shell.grid.model.set_folds(Vec::new());
     }
 }
 
@@ -393,7 +519,14 @@ impl EditorApp {
             last_prefs_log_max_entries: Some(prefs_log_max),
             second_sub_untitled_seq: 0,
             untitled_seq: 0,
+            second_sub_session_lock: None,
+            autosave_consecutive_errors: 0,
+            autosave_backoff_until_ns: 0,
+            last_autosave_error_notice: None,
+            pending_lossy_continuation: None,
+            kara_templater_job: None,
         };
+        app.shell.ring_log.set_capacity(prefs_log_max);
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
         dialogs_exec::sync_properties_from_script(&mut app);
@@ -487,7 +620,14 @@ impl EditorApp {
             last_prefs_log_max_entries: Some(prefs_log_max),
             second_sub_untitled_seq: 0,
             untitled_seq: 0,
+            second_sub_session_lock: None,
+            autosave_consecutive_errors: 0,
+            autosave_backoff_until_ns: 0,
+            last_autosave_error_notice: None,
+            pending_lossy_continuation: None,
+            kara_templater_job: None,
         };
+        app.shell.ring_log.set_capacity(prefs_log_max);
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
         app.init_style_catalog_storage_dir();
@@ -573,12 +713,22 @@ impl EditorApp {
     }
 
     pub(crate) fn push_log_line(&mut self, line: String) {
-        let cap = self.shell.settings.advanced.log_max_entries;
-        self.shell.dialogs.log_lines.push(line);
-        if cap > 0 && self.shell.dialogs.log_lines.len() > cap {
-            let excess = self.shell.dialogs.log_lines.len() - cap;
-            self.shell.dialogs.log_lines.drain(..excess);
-        }
+        let (level, raw_msg) = if let Some(rest) = line.strip_prefix("ERROR ") {
+            (log_window::LogLevel::Error, rest.to_owned())
+        } else if let Some(rest) = line
+            .strip_prefix("WARN  ")
+            .or_else(|| line.strip_prefix("WARN "))
+        {
+            (log_window::LogLevel::Warn, rest.to_owned())
+        } else if let Some(rest) = line
+            .strip_prefix("INFO  ")
+            .or_else(|| line.strip_prefix("INFO "))
+        {
+            (log_window::LogLevel::Info, rest.to_owned())
+        } else {
+            (log_window::LogLevel::Info, line.clone())
+        };
+        self.push_log_entry_level(level, &raw_msg, line);
     }
 
     /// Flushes active autosave slicing, drains/joins the background `AutosaveWorker`, and processes
@@ -735,10 +885,7 @@ impl EditorApp {
                 sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
             }
         }
-        if self.shell.grid.has_any_comment() {
-            let folds = ass_core::extract_folds(self.shell.doc.script());
-            self.shell.grid.model.set_folds(folds);
-        }
+        sync_folds_to_grid_if_extradata(&mut self.shell);
         self.acquire_session_lock_for_current_doc();
         self.finish_subtitle_open_hooks(&pending.path);
     }
@@ -881,6 +1028,7 @@ impl EditorApp {
     pub fn save_as(&mut self, dest: &Path) -> Result<(), AppError> {
         self.flush_pending_post_open();
         self.commit_pending_editbox_time_if_needed();
+        let _ = self.commit_pending_karaoke_if_dirty()?;
         let dest_key = autosave::canonical_path_hash(dest);
         let Some(_save_guard) =
             autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
@@ -952,6 +1100,97 @@ impl EditorApp {
         Ok(())
     }
 
+    pub(crate) fn open_lossy_encoding_prompt(
+        &mut self,
+        target: dialogs_model::LossyEncodingTarget,
+        dest: &Path,
+        encoding: &str,
+        text_utf8: &str,
+    ) -> String {
+        let mut unmappable_count = 0usize;
+        let mut unmappable_preview = String::new();
+        let mut seen_chars: Vec<(char, bool)> = Vec::new();
+        let mut enc_buf = [0u8; 4];
+        for ch in text_utf8.chars() {
+            if ch.is_ascii() && ch != '\\' && ch != '~' {
+                continue;
+            }
+            let mappable = if let Some(&(_, cached)) = seen_chars.iter().find(|&&(c, _)| c == ch) {
+                cached
+            } else {
+                let slice = ch.encode_utf8(&mut enc_buf);
+                let ok = subtitle_formats::check_text_encoding_lossless(slice, encoding).is_ok();
+                if seen_chars.len() < 512 {
+                    seen_chars.push((ch, ok));
+                }
+                ok
+            };
+            if !mappable {
+                unmappable_count = unmappable_count.saturating_add(1);
+                if unmappable_preview.chars().count() < 6
+                    && !unmappable_preview.chars().any(|c| c == ch)
+                {
+                    unmappable_preview.push(ch);
+                }
+            }
+        }
+        let fname = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| dest.display().to_string(), str::to_owned);
+        self.shell.dialogs.lossy_encoding_prompt = dialogs_model::LossyEncodingPromptState {
+            target,
+            filename: fname,
+            encoding: encoding.to_owned(),
+            dest_path: Some(dest.to_path_buf()),
+            unmappable_count,
+            unmappable_preview,
+        };
+        self.shell.dialogs.open = Some(ActiveDialog::LossyEncodingPrompt);
+        let msg = self.fmt_msg(
+            "err-subtitle-unmappable-encoding",
+            &[("encoding", encoding)],
+            &format!(
+                "Cannot save in {encoding}: some characters cannot be represented cleanly in this charset. Save as UTF-8 instead."
+            ),
+        );
+        self.shell.status_message.clone_from(&msg);
+        msg
+    }
+
+    pub(crate) fn commit_pending_karaoke_if_dirty(&mut self) -> Result<bool, AppError> {
+        let Some(k) = self.shell.karaoke.as_ref() else {
+            return Ok(false);
+        };
+        if !k.is_dirty() {
+            return Ok(false);
+        }
+        let line_idx = k.line_index();
+        let Some(orig_text) = self
+            .shell
+            .doc
+            .effective_event_text(line_idx)
+            .map(str::to_owned)
+        else {
+            return Ok(false);
+        };
+        let cmd = self
+            .shell
+            .karaoke
+            .as_mut()
+            .and_then(|kara| kara.commit(&orig_text));
+        let Some(cmd) = cmd else {
+            return Ok(false);
+        };
+        let ct = if matches!(cmd, EditCommand::ModifyEventText { .. }) {
+            CommitType::TEXT
+        } else {
+            CommitType::TEXT.union(CommitType::TIMES)
+        };
+        self.commit_and_sync("karaoke timing", cmd, ct)?;
+        Ok(true)
+    }
+
     fn encode_save_payload(
         &mut self,
         dest: &Path,
@@ -994,13 +1233,22 @@ impl EditorApp {
         let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         match subtitle_formats::encode_text_strict(text_no_bom, enc, has_bom) {
             Ok(encoded) => Ok(encoded),
+            Err(subtitle_formats::SubtitleFormatError::UnmappableCharacters { encoding }) => {
+                let message = self.open_lossy_encoding_prompt(
+                    dialogs_model::LossyEncodingTarget::Main,
+                    dest,
+                    &encoding,
+                    text_no_bom,
+                );
+                Err(AppError::UnmappableEncoding { encoding, message })
+            }
             Err(err) => {
                 let dest_s = dest.display().to_string();
                 let msg = self.fmt_msg(
                     "warn-save-unmappable-chars",
                     &[("encoding", enc), ("path", &dest_s)],
                     &format!(
-                        "Cannot save cleanly in {enc}: some characters cannot be represented when saving '{dest_s}'. Save aborted to protect data; choose UTF-8 or change the encoding."
+                        "Cannot save cleanly in {enc}: some characters cannot be represented when saving '{dest_s}'."
                     ),
                 );
                 self.shell.status_message.clone_from(&msg);
@@ -1111,11 +1359,18 @@ impl EditorApp {
             return Some(std::time::Duration::from_millis(1));
         }
         if self.shell.autosave_interval_ns == 0 && !self.shell.settings.autosave.on_every_change {
-            return None;
+            return if self.autosave_in_flight > 0 {
+                Some(std::time::Duration::from_millis(25))
+            } else {
+                None
+            };
         }
         let interval_ns = self.shell.autosave_interval_ns;
-        let main_rem = self.shell.doc.is_autosave_dirty().then(|| {
-            if self.shell.settings.autosave.on_every_change {
+        let backoff_rem = self.autosave_backoff_until_ns.saturating_sub(now_ns);
+        let main_rem = (self.shell.doc.is_autosave_dirty()
+            && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+        .then(|| {
+            let due_rem = if self.shell.settings.autosave.on_every_change {
                 if self.shell.last_autosave_ns == 0 {
                     0
                 } else {
@@ -1124,7 +1379,8 @@ impl EditorApp {
                 }
             } else {
                 interval_ns.saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
-            }
+            };
+            due_rem.max(backoff_rem)
         });
         let sec_rem = self
             .second_sub
@@ -1134,7 +1390,7 @@ impl EditorApp {
                     && s.autosave_enqueued_commit != Some(s.doc.commit_id())
             })
             .map(|_| {
-                if self.shell.settings.autosave.on_every_change {
+                let due_rem = if self.shell.settings.autosave.on_every_change {
                     if self.second_sub_last_autosave_ns == 0 {
                         0
                     } else {
@@ -1144,22 +1400,23 @@ impl EditorApp {
                 } else {
                     interval_ns
                         .saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
-                }
+                };
+                due_rem.max(backoff_rem)
             });
         let earliest_rem = match (main_rem, sec_rem) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if let Some(rem_ns) = earliest_rem {
-            Some(
-                std::time::Duration::from_nanos(rem_ns)
-                    .saturating_add(std::time::Duration::from_millis(5)),
-            )
-        } else if self.autosave_in_flight > 0 {
-            Some(std::time::Duration::from_millis(25))
-        } else {
-            None
+        let mut delay = earliest_rem.map(|rem_ns| {
+            std::time::Duration::from_nanos(rem_ns)
+                .saturating_add(std::time::Duration::from_millis(5))
+        });
+        if self.autosave_in_flight > 0 {
+            delay = Some(delay.map_or(std::time::Duration::from_millis(25), |d| {
+                d.min(std::time::Duration::from_millis(25))
+            }));
         }
+        delay
     }
 
     pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
@@ -1184,6 +1441,9 @@ impl EditorApp {
             self.autosave_enqueued_commit = None;
             self.autosave_queue.clear();
             self.autosave_slice.cancel();
+            self.autosave_consecutive_errors = 0;
+            self.autosave_backoff_until_ns = 0;
+            self.last_autosave_error_notice = None;
             if let Some(ref mut sec) = self.second_sub {
                 sec.autosave_enqueued_commit = None;
             }
@@ -1213,7 +1473,15 @@ impl EditorApp {
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
         self.cancel_pending_autosaves();
+        self.shell.last_autosave_ns = 0;
+        self.second_sub_last_autosave_ns = 0;
+        self.autosave_consecutive_errors = 0;
+        self.autosave_backoff_until_ns = 0;
+        self.last_autosave_error_notice = None;
+        self.pending_lossy_continuation = None;
+        self.shell.dialogs.lossy_encoding_prompt.clear();
         automation_bridge::cancel_running_macro(self);
+        self.cancel_kara_templater_job();
         mkv_host::cancel_scan_and_preview_jobs(self);
         if let Some(job) = self.transport.fonts_collect_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1578,6 +1846,7 @@ impl EditorApp {
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
     /// atomic autosave on [`AutosaveWorker`] when due without blocking the UI thread on disk I/O.
     pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
+        const BACKOFF_NS: [u64; 4] = [1_500_000_000, 5_000_000_000, 15_000_000_000, 60_000_000_000];
         if self.shell.doc.is_autosave_dirty() {
             self.flush_pending_post_open();
         }
@@ -1597,33 +1866,54 @@ impl EditorApp {
                 }
             }
         }
-
-        if self.autosave_slice.active
-            && let Err(err) = self.advance_autosave_slice(now_ns)
-            && first_err.is_none()
-        {
-            first_err = Some(err);
+        if completed.is_some() && first_err.is_none() {
+            self.autosave_consecutive_errors = 0;
+            self.autosave_backoff_until_ns = 0;
+            self.last_autosave_error_notice = None;
         }
-        if !self.autosave_slice.active
-            && self.autosave_in_flight == 0
-            && self.shell.should_autosave(now_ns)
-        {
-            let commit = self.shell.doc.commit_id();
-            if self.autosave_enqueued_commit != Some(commit)
+
+        if first_err.is_none() && now_ns >= self.autosave_backoff_until_ns {
+            if self.autosave_slice.active
                 && let Err(err) = self.advance_autosave_slice(now_ns)
-                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if first_err.is_none()
+                && !self.autosave_slice.active
+                && self.autosave_in_flight == 0
+                && self.shell.should_autosave(now_ns)
+            {
+                let commit = self.shell.doc.commit_id();
+                if self.autosave_enqueued_commit != Some(commit)
+                    && let Err(err) = self.advance_autosave_slice(now_ns)
+                {
+                    first_err = Some(err);
+                }
+            }
+            if first_err.is_none()
+                && let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
             {
                 first_err = Some(err);
             }
         }
 
-        if let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
-
         if let Some(err) = first_err {
+            self.autosave_consecutive_errors = self.autosave_consecutive_errors.saturating_add(1);
+            let idx = usize::try_from(self.autosave_consecutive_errors.saturating_sub(1))
+                .unwrap_or(3)
+                .min(3);
+            self.autosave_backoff_until_ns = now_ns.saturating_add(BACKOFF_NS[idx]);
+            let commit_key = self.shell.doc.commit_id()
+                ^ self
+                    .second_sub
+                    .as_ref()
+                    .map_or(0, |s| s.doc.commit_id().rotate_left(17));
+            let err_s = err.to_string();
+            if self.last_autosave_error_notice.as_ref() == Some(&(commit_key, err_s.clone())) {
+                self.notify_log_only(format!("Autosave paused (backoff): {err_s}"));
+                return Ok(completed);
+            }
+            self.last_autosave_error_notice = Some((commit_key, err_s));
             return Err(err);
         }
         Ok(completed)
@@ -1754,6 +2044,16 @@ impl EditorApp {
             }
         }
 
+        self.append_orphan_recovery_candidates();
+        self.sync_recovery_dialog_list();
+        self.shell.dialogs.recovery_status = None;
+        if !self.recovery_candidates.is_empty() {
+            self.shell.dialogs.open = Some(ActiveDialog::CrashRecovery);
+        }
+        self.recovery_candidates.len()
+    }
+
+    fn append_orphan_recovery_candidates(&mut self) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
             .previous_session_unclean
@@ -1767,14 +2067,37 @@ impl EditorApp {
                     if !recovery::is_recoverable_autosave_or_crash_filename(&entry.display_name) {
                         continue;
                     }
+                    let is_crash_dump = autosave::is_crash_recovery_filename(&entry.display_name);
                     let is_orphan_second = is_second_sub_autosave_filename(&entry.display_name);
-                    if !is_orphan_second && !unclean_session {
+                    let parsed_parts = recover_stem_and_pid(&entry.display_name);
+                    if let Some((_, _, Some(pid))) = parsed_parts
+                        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
+                    {
                         continue;
                     }
-                    if let Some(raw_stem) = split_recoverable_raw_stem(&entry.display_name)
+                    let mut has_stale_lock = false;
+                    if let Some((_, stem_key, _)) = parsed_parts
                         && let Ok(disc) =
-                            discover_recoveries(&self.autosave_cfg.autosave_dir, raw_stem, None)
-                        && disc.locked_by_live_pid.is_some()
+                            discover_recoveries(&self.autosave_cfg.autosave_dir, stem_key, None)
+                    {
+                        if disc.locked_by_live_pid.is_some() {
+                            continue;
+                        }
+                        has_stale_lock = disc.unclean_shutdown_detected;
+                    }
+                    let is_untitled_dead_second = is_orphan_second
+                        && matches!(
+                            parsed_parts,
+                            Some((_, stem_key, Some(pid)))
+                                if (stem_key.eq_ignore_ascii_case("untitled.second")
+                                    || stem_key.eq_ignore_ascii_case("second_sub.second"))
+                                    && pid != std::process::id()
+                                    && !autosave::is_process_alive(pid, None)
+                        );
+                    if !unclean_session
+                        && !is_crash_dump
+                        && !has_stale_lock
+                        && !is_untitled_dead_second
                     {
                         continue;
                     }
@@ -1797,13 +2120,6 @@ impl EditorApp {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
             }
         }
-
-        self.sync_recovery_dialog_list();
-        self.shell.dialogs.recovery_status = None;
-        if !self.recovery_candidates.is_empty() {
-            self.shell.dialogs.open = Some(ActiveDialog::CrashRecovery);
-        }
-        self.recovery_candidates.len()
     }
 
     /// Recovers raw `.ass` bytes into memory as an untitled dirty document (`current_path = None`,
@@ -1877,11 +2193,28 @@ impl EditorApp {
             .get(index)
             .map(|c| c.path.clone())
             .ok_or_else(|| AppError::Autosave("invalid recovery candidate index".to_owned()))?;
-        let bytes = fs::read(&path)?;
         let is_second = path
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(is_second_sub_autosave_filename);
+        let would_clobber = if is_second {
+            self.second_sub
+                .as_ref()
+                .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes)
+        } else {
+            self.has_unsaved_changes()
+        };
+        if would_clobber {
+            let msg = self
+                .shell
+                .catalog
+                .get("err-recover-would-overwrite-dirty")
+                .unwrap_or("Please save or discard current unsaved edits before recovering another document; the snapshot remains preserved.")
+                .to_owned();
+            self.shell.dialogs.recovery_status = Some(msg.clone());
+            return Err(AppError::Autosave(msg));
+        }
+        let bytes = fs::read(&path)?;
         self.recover_from_path_bytes(&path, &bytes, is_second);
         self.recovery_candidates.remove(index);
         self.sync_recovery_dialog_list();
@@ -1912,6 +2245,7 @@ impl EditorApp {
             || self.shell.dialogs.open_help.is_some()
             || self.shell.file_menu.modal.is_some()
             || self.shell.command_palette_open
+            || self.shell.auto_running_macro.is_some()
     }
 
     /// Alias of [`Self::has_open_modal_dialog`] exposing unified modal-open state to native
@@ -1936,12 +2270,18 @@ impl EditorApp {
             || self.shell.dialogs.open.is_some()
             || self.shell.dialogs.open_help.is_some()
             || self.shell.file_menu.modal.is_some()
-            || self.shell.command_palette_open;
+            || self.shell.command_palette_open
+            || self.shell.auto_running_macro.is_some();
         if !self.close_confirmed && blocking_modal_open {
             return false;
         }
         self.commit_pending_editbox_time_if_needed();
-        let main_dirty = self.shell.doc.is_dirty();
+        let karaoke_dirty = self
+            .shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
+        let main_dirty = self.shell.doc.is_dirty() || karaoke_dirty;
         let second_dirty = self
             .second_sub
             .as_ref()
@@ -1965,7 +2305,9 @@ impl EditorApp {
                 && let Some(path) = self.current_path.clone()
                 && let Err(e) = self.save_as(&path)
             {
-                if self.notice.is_none() {
+                if matches!(e, AppError::UnmappableEncoding { .. }) {
+                    self.pending_lossy_continuation = Some(LossySaveContinuation::CloseWindow);
+                } else if self.notice.is_none() {
                     let err_s = e.to_string();
                     let msg = self.fmt_msg(
                         "err-save-autosave-close-failed",
@@ -1977,7 +2319,9 @@ impl EditorApp {
                 return false;
             }
             if second_dirty && let Err(e) = self.save_second_subtitle() {
-                if self.notice.is_none() {
+                if matches!(e, AppError::UnmappableEncoding { .. }) {
+                    self.pending_lossy_continuation = Some(LossySaveContinuation::CloseWindow);
+                } else if self.notice.is_none() {
                     let err_s = e.to_string();
                     let msg = self.fmt_msg(
                         "err-save-second-autosave-close-failed",
@@ -1999,12 +2343,13 @@ impl EditorApp {
     }
 
     /// Returns `true` if either the main script or an editable second subtitle has unsaved changes
-    /// (including an uncommitted `EditBox` Frame-mode/Time-mode timing edit, B02).
+    /// (including uncommitted `EditBox` timing edits or `KaraokeTimingController` syllable splits,
+    /// B02 + W18-UI-11 / Opus #2).
     #[inline]
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.shell.doc.is_dirty()
-            || self.shell.editbox.has_pending_time_edit()
+            || self.shell.has_unsaved_draft()
             || self
                 .second_sub
                 .as_ref()
@@ -2336,6 +2681,7 @@ impl EditorApp {
         let log_cap = self.shell.settings.advanced.log_max_entries;
         if self.last_prefs_log_max_entries != Some(log_cap) {
             self.last_prefs_log_max_entries = Some(log_cap);
+            self.shell.ring_log.set_capacity(log_cap);
             if log_cap > 0 && self.shell.dialogs.log_lines.len() > log_cap {
                 let excess = self.shell.dialogs.log_lines.len() - log_cap;
                 self.shell.dialogs.log_lines.drain(..excess);
@@ -2433,12 +2779,7 @@ impl EditorApp {
                 sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
             }
         }
-        if self.shell.grid.has_any_comment() {
-            let folds = ass_core::extract_folds(self.shell.doc.script());
-            self.shell.grid.model.set_folds(folds);
-        } else if !self.shell.grid.model.folds().is_empty() {
-            self.shell.grid.model.set_folds(Vec::new());
-        }
+        sync_folds_to_grid_if_extradata(&mut self.shell);
         if self.shell.grid.filter.is_active() {
             self.shell.grid.apply_quick_filter_with_text_override(
                 self.shell.doc.script(),
@@ -2479,12 +2820,7 @@ impl EditorApp {
                     sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
                 }
             }
-            if self.shell.grid.has_any_comment() {
-                let folds = ass_core::extract_folds(self.shell.doc.script());
-                self.shell.grid.model.set_folds(folds);
-            } else if !self.shell.grid.model.folds().is_empty() {
-                self.shell.grid.model.set_folds(Vec::new());
-            }
+            sync_folds_to_grid_if_extradata(&mut self.shell);
         }
         self.shell
             .grid
@@ -2979,22 +3315,34 @@ impl EditorApp {
                 let cmd = frame_tools::recombine_lines(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-                    self.notify_status("No overlapping/consecutive lines to recombine");
+                    self.notify_cat(
+                        "status-recombine-none",
+                        "No overlapping/consecutive lines to recombine",
+                    );
                 } else {
                     self.commit_and_sync(
                         "recombine lines",
                         cmd,
                         CommitType::ORDER.union(CommitType::TIMES),
                     )?;
-                    self.notify_status("Recombined subtitle lines");
+                    self.notify_cat("status-recombine-done", "Recombined subtitle lines");
                 }
             }
             "edit/revert" => {
                 if let Some(path) = self.current_path.clone() {
                     self.open_file(&path)?;
-                    self.notify_status(format!("Reverted '{}'", self.shell.script_name));
+                    let name = self.shell.script_name.clone();
+                    let msg = self.fmt_msg(
+                        "status-reverted-script",
+                        &[("name", &name)],
+                        &format!("Reverted '{name}'"),
+                    );
+                    self.notify_status(msg);
                 } else {
-                    self.notify_status("No saved subtitle file to revert to");
+                    self.notify_cat(
+                        "status-no-file-to-revert",
+                        "No saved subtitle file to revert to",
+                    );
                 }
             }
             "edit/line/comment/toggle" => {
@@ -3097,7 +3445,10 @@ impl EditorApp {
                     }
                 }
                 if vis_hits.is_empty() {
-                    self.notify_status("No visible lines at current video frame");
+                    self.notify_cat(
+                        "status-no-visible-lines-at-frame",
+                        "No visible lines at current video frame",
+                    );
                 } else {
                     let first = vis_hits.first().copied();
                     self.shell.doc.set_selection_presorted(first, vis_hits);
@@ -3108,10 +3459,31 @@ impl EditorApp {
                 let mut sorted: Vec<usize> = sel.clone();
                 sorted.sort_unstable();
                 sorted.dedup();
-                if sorted.len() == 2 {
-                    let cmd = swap_lines(self.shell.doc.script(), sorted[0], sorted[1])
-                        .map_err(|e| AppError::Edit(e.to_string()))?;
-                    self.commit_and_sync("swap lines", cmd, CommitType::ORDER)?;
+                if sorted.len() == 2
+                    && let Some(full_order) = self
+                        .shell
+                        .grid
+                        .model
+                        .swap_lines_permutation(sorted[0], sorted[1])
+                {
+                    let wrapped = ass_core::wrap_move_command_preserving_folds(
+                        self.shell.doc.script(),
+                        EditCommand::PermuteEvents(full_order.clone()),
+                    );
+                    let old_active = self.shell.doc.active_line();
+                    self.commit_and_sync("swap lines", wrapped, CommitType::ORDER)?;
+                    let mut new_sel = Vec::with_capacity(2);
+                    for (new_raw, &old_raw) in full_order.iter().enumerate() {
+                        if old_raw == sorted[0] || old_raw == sorted[1] {
+                            new_sel.push(new_raw);
+                        }
+                    }
+                    new_sel.sort_unstable();
+                    let new_act = old_active
+                        .and_then(|oa| full_order.iter().position(|&src| src == oa))
+                        .or_else(|| new_sel.first().copied());
+                    self.shell.doc.set_selection(new_act, &new_sel);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
             }
             "grid/move/up" | "grid/move/down" => {
@@ -3313,7 +3685,12 @@ impl EditorApp {
                         .model
                         .set_selection(next_active, &filtered_sel);
                 }
-                self.shell.status_message = rep.message_en;
+                self.shell.status_message =
+                    if self.shell.catalog.locale() == i18n_catalog::Locale::Vi {
+                        rep.message_vi
+                    } else {
+                        rep.message_en
+                    };
             }
             "hlouis/clean_whitespace" => {
                 let vis_opt = self.shell.grid.model.visible_slice();
@@ -3384,35 +3761,15 @@ impl EditorApp {
                     second_sub_bridge::edit_target_is_second(self),
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
-                let mut clone = self.shell.doc.script().clone();
-                let video_ctx = dialogs_exec::build_kara_templater_video_ctx(self);
-                let report = dialogs_exec::run_karaoke_templater_on_script(
-                    &mut clone,
-                    self.fonts.as_ref(),
-                    video_ctx,
-                    self.shell.dialogs.kara_run_doctor_first,
-                    self.shell.dialogs.kara_keep_templates,
-                )
-                .map_err(AppError::Edit)?;
-                if let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone) {
-                    self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
+                if from_pending_queue {
+                    self.start_kara_templater_background()?;
+                } else {
+                    self.run_kara_templater_sync()?;
                 }
-                let fx_s = report.generated_fx_lines.to_string();
-                let kara_s = report.processed_karaoke_lines.to_string();
-                let stripped_s = report.stripped_fx_lines.to_string();
-                let summary = self.fmt_msg(
-                    "status-kara-templater-summary",
-                    &[
-                        ("fx", &fx_s),
-                        ("kara", &kara_s),
-                        ("stripped", &stripped_s),
-                    ],
-                    &format!(
-                        "Karaoke Templater: generated {fx_s} fx line(s) ({kara_s} karaoke line(s) processed, {stripped_s} old fx stripped)"
-                    ),
-                );
-                self.shell.dialogs.kara_last_log = summary.clone();
-                self.shell.status_message = summary;
+            }
+            "dialog/lossy_encoding/save_utf8" | "dialog/lossy_encoding/cancel" => {
+                let wake = self.wake_ctx.clone();
+                let _ = self.handle_lossy_encoding_command(cmd_id, wake.as_ref())?;
             }
             "automation/kara_templater/strip_fx" => {
                 let mut clone = self.shell.doc.script().clone();
@@ -3945,122 +4302,39 @@ impl EditorApp {
 
     #[allow(clippy::too_many_lines)]
     fn move_selected_visible_lines(&mut self, move_down: bool) -> Result<(), AppError> {
-        let count = self
-            .shell
-            .doc
-            .script()
-            .events_section()
-            .map_or(0, ass_core::EventsSection::event_count);
-        if count <= 1 {
-            return Ok(());
-        }
         let sel = self.shell.doc.selection().to_vec();
-        if let Some(vis) = self.shell.grid.model.visible_slice() {
-            let mut vis_positions: Vec<usize> = sel
-                .iter()
-                .filter_map(|r| vis.binary_search(r).ok())
-                .collect();
-            vis_positions.sort_unstable();
-            vis_positions.dedup();
-            if vis_positions.is_empty() {
-                return Ok(());
-            }
-            if (!move_down && vis_positions[0] == 0)
-                || (move_down && vis_positions[vis_positions.len() - 1] + 1 >= vis.len())
-            {
-                return Ok(());
-            }
-            let n = vis.len();
-            let mut perm: Vec<usize> = (0..n).collect();
-            let mut is_sel = vec![false; n];
-            for &vp in &vis_positions {
-                is_sel[vp] = true;
-            }
-            let mut moved = false;
-            if move_down {
-                for pos in (0..n - 1).rev() {
-                    if is_sel[pos] && !is_sel[pos + 1] {
-                        perm.swap(pos, pos + 1);
-                        is_sel.swap(pos, pos + 1);
-                        moved = true;
-                    }
-                }
-            } else {
-                for pos in 1..n {
-                    if is_sel[pos] && !is_sel[pos - 1] {
-                        perm.swap(pos, pos - 1);
-                        is_sel.swap(pos, pos - 1);
-                        moved = true;
-                    }
-                }
-            }
-            if !moved {
-                return Ok(());
-            }
-            let mut full_order: Vec<usize> = (0..count).collect();
-            for (slot_i, &vis_raw_idx) in vis.iter().enumerate() {
-                full_order[vis_raw_idx] = vis[perm[slot_i]];
-            }
-            let wrapped = ass_core::wrap_permute_command_preserving_folds(
-                self.shell.doc.script(),
-                EditCommand::PermuteEvents(full_order.clone()),
-            );
-            let old_active = self.shell.doc.active_line();
-            let desc = if move_down {
-                "move lines down"
-            } else {
-                "move lines up"
-            };
-            self.commit_and_sync(desc, wrapped, CommitType::ORDER)?;
-            let mut new_sel = Vec::with_capacity(vis_positions.len());
-            for (new_raw, &old_raw) in full_order.iter().enumerate() {
-                if sel.binary_search(&old_raw).is_ok() || sel.contains(&old_raw) {
-                    new_sel.push(new_raw);
-                }
-            }
-            new_sel.sort_unstable();
-            new_sel.dedup();
-            let new_act = old_active
-                .and_then(|oa| full_order.iter().position(|&src| src == oa))
-                .or_else(|| new_sel.first().copied());
-            self.shell.doc.set_selection(new_act, &new_sel);
-            self.shell.prune_and_sync_selection_to_visible();
+        let Some(full_order) = self
+            .shell
+            .grid
+            .model
+            .move_selection_permutation(move_down, &sel)
+        else {
             return Ok(());
-        }
-
-        let cmd = if move_down {
-            move_selection_down(self.shell.doc.script(), &sel)
+        };
+        let wrapped = ass_core::wrap_move_command_preserving_folds(
+            self.shell.doc.script(),
+            EditCommand::PermuteEvents(full_order.clone()),
+        );
+        let old_active = self.shell.doc.active_line();
+        let desc = if move_down {
+            "move lines down"
         } else {
-            move_selection_up(self.shell.doc.script(), &sel)
+            "move lines up"
+        };
+        self.commit_and_sync(desc, wrapped, CommitType::ORDER)?;
+        let mut new_sel = Vec::with_capacity(sel.len());
+        for (new_raw, &old_raw) in full_order.iter().enumerate() {
+            if sel.contains(&old_raw) {
+                new_sel.push(new_raw);
+            }
         }
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-            let wrapped =
-                ass_core::wrap_permute_command_preserving_folds(self.shell.doc.script(), cmd);
-            let desc = if move_down {
-                "move lines down"
-            } else {
-                "move lines up"
-            };
-            self.commit_and_sync(desc, wrapped, CommitType::ORDER)?;
-            let max_idx = count.saturating_sub(1);
-            let shifted: Vec<usize> = if move_down {
-                sel.iter()
-                    .map(|&i| i.saturating_add(1).min(max_idx))
-                    .collect()
-            } else {
-                sel.iter().map(|&i| i.saturating_sub(1)).collect()
-            };
-            let act = self.shell.doc.active_line().map(|i| {
-                if move_down {
-                    i.saturating_add(1).min(max_idx)
-                } else {
-                    i.saturating_sub(1)
-                }
-            });
-            self.shell.doc.set_selection(act, &shifted);
-            self.shell.prune_and_sync_selection_to_visible();
-        }
+        new_sel.sort_unstable();
+        new_sel.dedup();
+        let new_act = old_active
+            .and_then(|oa| full_order.iter().position(|&src| src == oa))
+            .or_else(|| new_sel.first().copied());
+        self.shell.doc.set_selection(new_act, &new_sel);
+        self.shell.prune_and_sync_selection_to_visible();
         Ok(())
     }
 
@@ -4130,7 +4404,10 @@ impl EditorApp {
             inserted_count += 1;
         }
         if time_changes.is_empty() {
-            self.notify_status("No selected line contains the current video frame.");
+            self.notify_cat(
+                "status-split-no-line-at-frame",
+                "No selected line contains the current video frame.",
+            );
             return Ok(());
         }
         let cmd = EditCommand::Batch(vec![
@@ -4878,30 +5155,52 @@ impl EditorApp {
     #[allow(clippy::too_many_lines)]
     fn sync_audio_snap_and_spans(&mut self) {
         // Keep audio snap prefs synced cheaply and cache inactive spans keyed by
-        // `(active_idx, mode, include_commented_inactive, row_count, vis_start, vis_end)` so
-        // idle frames and same-line text amends never scan rows, while Preferences changes take
-        // effect immediately (`W17-15`).
+        // `(is_second, doc_non_text_rev, active_opt, mode, inc_comments, row_count, vis_start, vis_end)`
+        // so idle frames and same-line text amends never scan rows, while Preferences and direct
+        // `Comment` edits take effect immediately (`W18-UI-10` + `Opus #14`).
         self.shell.audio.auto_snap_keyframes = self.shell.settings.audio.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = self.shell.settings.audio.snap_to_lines;
         self.shell.audio.snap_distance_px = self.shell.settings.audio.snap_distance_px as f32;
-        let active_idx = self.shell.doc.active_line().unwrap_or(0);
+        let is_second = second_sub_bridge::edit_target_is_second(self);
+        let (active_opt, doc_non_text_rev, row_count) =
+            if is_second && let Some(ref sec) = self.second_sub {
+                (
+                    sec.doc.active_line(),
+                    sec.doc.non_text_revision(),
+                    sec.doc
+                        .script()
+                        .events_section()
+                        .map_or(0, ass_core::EventsSection::event_count),
+                )
+            } else {
+                (
+                    self.shell.doc.active_line(),
+                    self.shell.doc.non_text_revision(),
+                    self.shell
+                        .doc
+                        .script()
+                        .events_section()
+                        .map_or(0, ass_core::EventsSection::event_count),
+                )
+            };
         let mode = self.shell.audio.inactive_lines_mode.min(3);
         let inc_comments = self.shell.audio.include_commented_inactive;
-        let row_count = self.shell.grid.model.row_count();
         let (vis_start_ms, vis_end_ms) = if mode == 3 {
             let r = self.shell.audio.viewport.visible_range_ms();
             (r.start_ms, r.end_ms)
         } else {
             (0, 0)
         };
-        let key = (
-            active_idx,
+        let key = AudioInactiveKey {
+            is_second,
+            non_text_rev: doc_non_text_rev,
+            active_line: active_opt,
             mode,
             inc_comments,
             row_count,
             vis_start_ms,
             vis_end_ms,
-        );
+        };
         if self.last_audio_inactive_key == Some(key) {
             return;
         }
@@ -4910,64 +5209,68 @@ impl EditorApp {
             self.last_audio_inactive_key = Some(key);
             return;
         }
-        match mode {
-            1 => {
-                if let Some(prev_i) = active_idx.checked_sub(1)
-                    && prev_i < row_count
-                {
-                    let rt = self.shell.grid.model.row_timing(prev_i);
-                    if inc_comments || !rt.is_comment {
-                        self.shell
-                            .audio
-                            .inactive_spans
-                            .push(timing_controller::TimeRangeMs {
-                                start_ms: i64::from(rt.start_cs) * 10,
-                                end_ms: i64::from(rt.end_cs) * 10,
-                            });
-                    }
-                }
+        let row_meta = |idx: usize| -> Option<(bool, i64, i64)> {
+            if is_second {
+                let ev = self
+                    .second_sub
+                    .as_ref()?
+                    .doc
+                    .script()
+                    .events_section()?
+                    .get_event(idx)?;
+                Some((
+                    ev.kind() == EventKind::Comment,
+                    i64::from(ev.start().as_cs()) * 10,
+                    i64::from(ev.end().as_cs()) * 10,
+                ))
+            } else {
+                let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
+                Some((
+                    ev.kind() == EventKind::Comment,
+                    i64::from(ev.start().as_cs()) * 10,
+                    i64::from(ev.end().as_cs()) * 10,
+                ))
             }
-            2 => {
-                if let Some(prev_i) = active_idx.checked_sub(1)
-                    && prev_i < row_count
-                {
-                    let rt = self.shell.grid.model.row_timing(prev_i);
-                    if inc_comments || !rt.is_comment {
-                        self.shell
-                            .audio
-                            .inactive_spans
-                            .push(timing_controller::TimeRangeMs {
-                                start_ms: i64::from(rt.start_cs) * 10,
-                                end_ms: i64::from(rt.end_cs) * 10,
-                            });
+        };
+        match mode {
+            1 | 2 => {
+                if let Some(active_idx) = active_opt.filter(|&i| i < row_count) {
+                    for prev_i in (0..active_idx).rev() {
+                        if let Some((is_comment, start_ms, end_ms)) = row_meta(prev_i)
+                            && (inc_comments || !is_comment)
+                        {
+                            self.shell
+                                .audio
+                                .inactive_spans
+                                .push(timing_controller::TimeRangeMs { start_ms, end_ms });
+                            break;
+                        }
                     }
-                }
-                if active_idx + 1 < row_count {
-                    let rt = self.shell.grid.model.row_timing(active_idx + 1);
-                    if inc_comments || !rt.is_comment {
-                        self.shell
-                            .audio
-                            .inactive_spans
-                            .push(timing_controller::TimeRangeMs {
-                                start_ms: i64::from(rt.start_cs) * 10,
-                                end_ms: i64::from(rt.end_cs) * 10,
-                            });
+                    if mode == 2 {
+                        for next_i in (active_idx + 1)..row_count {
+                            if let Some((is_comment, start_ms, end_ms)) = row_meta(next_i)
+                                && (inc_comments || !is_comment)
+                            {
+                                self.shell
+                                    .audio
+                                    .inactive_spans
+                                    .push(timing_controller::TimeRangeMs { start_ms, end_ms });
+                                break;
+                            }
+                        }
                     }
                 }
             }
             _ => {
-                let active_row = self.shell.doc.active_line();
                 for idx in 0..row_count {
-                    if Some(idx) == active_row {
+                    if Some(idx) == active_opt {
                         continue;
                     }
-                    let rt = self.shell.grid.model.row_timing(idx);
-                    if !inc_comments && rt.is_comment {
-                        continue;
-                    }
-                    let start_ms = i64::from(rt.start_cs) * 10;
-                    let end_ms = i64::from(rt.end_cs) * 10;
-                    if end_ms >= vis_start_ms && start_ms <= vis_end_ms {
+                    if let Some((is_comment, start_ms, end_ms)) = row_meta(idx)
+                        && (inc_comments || !is_comment)
+                        && end_ms >= vis_start_ms
+                        && start_ms <= vis_end_ms
+                    {
                         self.shell
                             .audio
                             .inactive_spans
@@ -4980,7 +5283,7 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
-    /// Canonical display title (`"HLouisSub Beta 17"`) derived from the single app name/version constants.
+    /// Canonical display title (`"HLouisSub Beta 18"`) derived from the single app name/version constants.
     #[must_use]
     pub fn app_display_title() -> String {
         format!(
@@ -5051,18 +5354,33 @@ impl EditorApp {
         if self.shell.automation_menu_opened_this_frame {
             automation_bridge::on_automation_menu_open(self);
         }
-        self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
         if self.shell.dialogs.open != Some(ActiveDialog::Preferences) {
             self.poll_persist_ui_state(frame_now_ns);
         }
 
-        // Process any dropped files from the OS (video / audio / subtitles by extension).
+        // Process any dropped files from the OS: open media and aux keyframes/timecodes first
+        // without triggering subtitle dirty prompts, then handle subtitle drops (`Opus #3`).
         let dropped = std::mem::take(&mut self.shell.dropped_files);
         let ctx = ui.ctx().clone();
         if !dropped.is_empty() && !self.has_open_modal_dialog() {
+            let mut non_sub_drops = Vec::new();
+            let mut sub_drops = Vec::new();
             for p in dropped {
-                let is_sub_drop = !transport::is_video_path(&p) && !transport::is_audio_path(&p);
-                if is_sub_drop && self.has_unsaved_changes() {
+                let is_media = transport::is_video_path(&p) || transport::is_audio_path(&p);
+                let is_aux = !is_media && classify_aux_subtitle_path(&p).is_some();
+                if is_media || is_aux {
+                    non_sub_drops.push(p);
+                } else {
+                    sub_drops.push(p);
+                }
+            }
+            for p in non_sub_drops {
+                if let Err(err) = self.open_any(&p, &ctx) {
+                    self.notify_error(format!("Open failed: {err}"));
+                }
+            }
+            for p in sub_drops {
+                if self.has_unsaved_changes() {
                     second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                     self.shell.file_menu.pending_unsaved_action = Some(
                         ui_shell::file_menu_state::UnsavedPendingAction::OpenRecent(p),
@@ -5229,7 +5547,7 @@ impl EditorApp {
             run_automation_filter: Some(&mut run_auto_filter),
         };
         let pre_commit = self.shell.doc.commit_id();
-        let pre_can_redo = self.shell.doc.can_redo();
+        let pre_has_redo = self.shell.doc.has_redo_entries();
         self.shell.show_with_providers_second_sub_and_export(
             ui,
             Some(&vid_adapter),
@@ -5240,7 +5558,10 @@ impl EditorApp {
             export_runners,
             clock,
         );
-        if self.shell.doc.commit_id() != pre_commit && pre_can_redo && !self.shell.doc.can_redo() {
+        if self.shell.doc.commit_id() != pre_commit
+            && pre_has_redo
+            && !self.shell.doc.has_redo_entries()
+        {
             self.stage1_tracker.clear_redo();
         }
     }
@@ -5578,14 +5899,24 @@ impl EditorApp {
         match choice {
             UnsavedModalChoice::Save => {
                 self.second_sub_close_prompt_open = false;
+                let act = self
+                    .pending_second_sub_action
+                    .take()
+                    .unwrap_or(second_sub_bridge::PendingSecondSubAction::Close);
                 match self.save_second_subtitle_or_save_as() {
-                    Ok(true) => self.complete_pending_second_sub_action(),
-                    Ok(false) => {
-                        self.pending_second_sub_action = None;
+                    Ok(true) => {
+                        self.pending_second_sub_action = Some(act);
+                        self.complete_pending_second_sub_action();
+                    }
+                    Ok(false) => {}
+                    Err(AppError::UnmappableEncoding { .. }) => {
+                        self.pending_lossy_continuation =
+                            Some(LossySaveContinuation::SecondSubAction(act));
                     }
                     Err(e) => {
-                        self.pending_second_sub_action = None;
-                        self.notify_error(format!("Save second subtitle failed: {e}"));
+                        if self.notice.is_none() {
+                            self.notify_error(format!("Save second subtitle failed: {e}"));
+                        }
                     }
                 }
             }
@@ -5689,12 +6020,7 @@ impl EditorApp {
         }
     }
 
-    fn show_close_prompt(&mut self, ctx: &egui::Context) {
-        let main_dirty = self.shell.doc.is_dirty();
-        let second_dirty = self
-            .second_sub
-            .as_ref()
-            .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes);
+    fn format_unsaved_close_message(&self, main_dirty: bool, second_dirty: bool) -> String {
         let mut prompt_msg = String::new();
         match (main_dirty, second_dirty) {
             (true, true) => {
@@ -5729,6 +6055,22 @@ impl EditorApp {
                 }
             }
         }
+        prompt_msg
+    }
+
+    fn show_close_prompt(&mut self, ctx: &egui::Context) {
+        let main_dirty = self.shell.doc.is_dirty()
+            || self.shell.editbox.has_pending_time_edit()
+            || self
+                .shell
+                .karaoke
+                .as_ref()
+                .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
+        let second_dirty = self
+            .second_sub
+            .as_ref()
+            .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes);
+        let prompt_msg = self.format_unsaved_close_message(main_dirty, second_dirty);
         let title = self
             .shell
             .catalog
@@ -5745,9 +6087,18 @@ impl EditorApp {
             UnsavedModalChoice::Save => {
                 self.close_prompt_open = false;
                 if main_dirty {
+                    if let Err(e) = self.commit_pending_karaoke_if_dirty() {
+                        self.notify_error(format!("Save failed: {e}"));
+                        return;
+                    }
                     match self.save_or_save_as() {
                         Ok(true) => {}
                         Ok(false) => return,
+                        Err(AppError::UnmappableEncoding { .. }) => {
+                            self.pending_lossy_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                            return;
+                        }
                         Err(e) => {
                             if self.notice.is_none() {
                                 self.notify_error(format!("Save failed: {e}"));
@@ -5760,6 +6111,11 @@ impl EditorApp {
                     match self.save_second_subtitle_or_save_as() {
                         Ok(true) => {}
                         Ok(false) => return,
+                        Err(AppError::UnmappableEncoding { .. }) => {
+                            self.pending_lossy_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                            return;
+                        }
                         Err(e) => {
                             if self.notice.is_none() {
                                 self.notify_error(format!("Save second subtitle failed: {e}"));
@@ -6535,20 +6891,375 @@ impl EditorApp {
         }
         Ok(result)
     }
+
+    fn run_kara_templater_sync(&mut self) -> Result<(), AppError> {
+        let mut clone = self.shell.doc.script().clone();
+        let video_ctx = dialogs_exec::build_kara_templater_video_ctx(self);
+        let report = dialogs_exec::run_karaoke_templater_on_script(
+            &mut clone,
+            self.fonts.as_ref(),
+            video_ctx,
+            self.shell.dialogs.kara_run_doctor_first,
+            self.shell.dialogs.kara_keep_templates,
+        )
+        .map_err(AppError::Edit)?;
+        self.apply_kara_templater_report(&clone, &report)?;
+        Ok(())
+    }
+
+    fn apply_kara_templater_report(
+        &mut self,
+        out_script: &ScriptFile,
+        report: &kara_templater::RunReport,
+    ) -> Result<(), AppError> {
+        if let Some(cmd) = diff_events_command(self.shell.doc.script(), out_script) {
+            self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
+        }
+        let fx_s = report.generated_fx_lines.to_string();
+        let kara_s = report.processed_karaoke_lines.to_string();
+        let stripped_s = report.stripped_fx_lines.to_string();
+        let summary = self.fmt_msg(
+            "status-kara-templater-summary",
+            &[
+                ("fx", &fx_s),
+                ("kara", &kara_s),
+                ("stripped", &stripped_s),
+            ],
+            &format!(
+                "Karaoke Templater: generated {fx_s} fx line(s) ({kara_s} karaoke line(s) processed, {stripped_s} old fx stripped)"
+            ),
+        );
+        self.shell.dialogs.kara_last_log = summary.clone();
+        self.shell.status_message = summary;
+        Ok(())
+    }
+
+    pub(crate) fn start_kara_templater_background(&mut self) -> Result<(), AppError> {
+        let _ = self.poll_kara_templater_job();
+        if self.automation.active_runner.is_some() || self.kara_templater_job.is_some() {
+            return Err(AppError::Edit(
+                self.shell
+                    .catalog
+                    .get("err-auto-already-running")
+                    .unwrap_or("Another Automation macro is already running")
+                    .to_owned(),
+            ));
+        }
+        self.commit_pending_editbox_time_if_needed();
+        self.shell
+            .doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let doc_instance_id = self.shell.doc.instance_id();
+        let start_commit_id = self.shell.doc.commit_id();
+        let mut target = self.shell.doc.script().clone();
+        let video_ctx = dialogs_exec::build_kara_templater_video_ctx(self);
+        let font_loader = dialogs_exec::build_kara_font_loader(&target, self.fonts.as_ref());
+        let abort_on_lint = self.shell.dialogs.kara_run_doctor_first;
+        let keep_templates = self.shell.dialogs.kara_keep_templates;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
+        let wake = self.wake_ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("hlouis-kara-templater".to_owned())
+            .spawn(move || {
+                let res = dialogs_exec::run_karaoke_templater_prepared(
+                    &mut target,
+                    font_loader,
+                    video_ctx,
+                    abort_on_lint,
+                    keep_templates,
+                    std::time::Duration::from_secs(10),
+                    Some(worker_cancel),
+                )
+                .map(|report| (target, report));
+                let _ = tx.send(res);
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            })
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+
+        // Wait briefly (50 ms) so small/fast scripts finish synchronously in < 1 ms without
+        // flashing the progress modal, while heavy scripts run off-thread with live Cancel (`Opus #47`).
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(outcome) => {
+                let _ = handle.join();
+                let (out_script, report) = outcome.map_err(AppError::Edit)?;
+                self.apply_kara_templater_report(&out_script, &report)?;
+                return Ok(());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                return Err(AppError::Edit(
+                    "Karaoke Templater worker disconnected".to_owned(),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-karaoke-templater-title")
+            .unwrap_or("Karaoke Templater")
+            .to_owned();
+        let task = self
+            .shell
+            .catalog
+            .get("status-kara-templater-running")
+            .unwrap_or("Applying karaoke templates...")
+            .to_owned();
+        self.shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+            title,
+            task,
+            progress: None,
+            cancel_requested: false,
+        });
+        if self.shell.dialogs.open == Some(ActiveDialog::KaraokeTemplater) {
+            self.shell.dialogs.open = None;
+            self.last_open_dialog = None;
+        }
+        self.kara_templater_job = Some(KaraTemplaterJob {
+            doc_instance_id,
+            start_commit_id,
+            cancel,
+            done_rx: rx,
+            handle: Some(handle),
+        });
+        self.poll_kara_templater_job()
+    }
+
+    pub(crate) fn poll_kara_templater_job(&mut self) -> Result<(), AppError> {
+        let Some(ref job) = self.kara_templater_job else {
+            return Ok(());
+        };
+        if job.doc_instance_id != self.shell.doc.instance_id() {
+            self.cancel_kara_templater_job();
+            return Ok(());
+        }
+        let outcome = match job.done_rx.try_recv() {
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("Karaoke Templater worker disconnected".to_owned())
+            }
+        };
+        let Some(mut finished) = self.kara_templater_job.take() else {
+            return Ok(());
+        };
+        if let Some(h) = finished.handle.take() {
+            let _ = h.join();
+        }
+        if self.automation.active_runner.is_none() {
+            self.shell.auto_running_macro = None;
+        }
+        let was_cancelled = finished.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        match outcome {
+            Ok((out_script, report)) => {
+                if was_cancelled {
+                    self.notify_cat("status-kara-cancelled", "Karaoke Templater cancelled");
+                    return Ok(());
+                }
+                if self.shell.doc.instance_id() != finished.doc_instance_id
+                    || self.shell.doc.commit_id() != finished.start_commit_id
+                    || self.shell.doc.amended_text_line().is_some()
+                {
+                    self.notify_cat(
+                        "status-kara-discarded-changed",
+                        "Karaoke Templater discarded: script changed while running",
+                    );
+                    return Ok(());
+                }
+                self.apply_kara_templater_report(&out_script, &report)?;
+                Ok(())
+            }
+            Err(err) => {
+                if was_cancelled {
+                    self.notify_cat("status-kara-cancelled", "Karaoke Templater cancelled");
+                    Ok(())
+                } else {
+                    Err(AppError::Edit(err))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_kara_templater_job(&mut self) {
+        if let Some(ref mut job) = self.kara_templater_job {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.kara_templater_job.is_some()
+            && self.automation.active_runner.is_none()
+            && let Some(ref mut prog) = self.shell.auto_running_macro
+        {
+            prog.cancel_requested = true;
+        }
+    }
+
+    pub(crate) fn handle_lossy_encoding_command(
+        &mut self,
+        cmd_id: &str,
+        ctx: Option<&egui::Context>,
+    ) -> Result<bool, AppError> {
+        match cmd_id {
+            "dialog/lossy_encoding/cancel" => {
+                self.shell.dialogs.lossy_encoding_prompt.clear();
+                if self.shell.dialogs.open == Some(ActiveDialog::LossyEncodingPrompt) {
+                    self.shell.dialogs.open = None;
+                    self.last_open_dialog = None;
+                }
+                self.pending_lossy_continuation = None;
+                self.shell.file_menu.pending_unsaved_action = None;
+                self.pending_second_sub_action = None;
+                self.close_prompt_open = false;
+                self.second_sub_close_prompt_open = false;
+                self.close_confirmed = false;
+                Ok(true)
+            }
+            "dialog/lossy_encoding/save_utf8" => {
+                let prompt = self.shell.dialogs.lossy_encoding_prompt.clone();
+                let continuation = self.pending_lossy_continuation.take();
+                self.shell.dialogs.lossy_encoding_prompt.clear();
+                if self.shell.dialogs.open == Some(ActiveDialog::LossyEncodingPrompt) {
+                    self.shell.dialogs.open = None;
+                    self.last_open_dialog = None;
+                }
+                let Some(dest) = prompt.dest_path else {
+                    return Ok(true);
+                };
+                let fmt = subtitle_formats::SubtitleFormat::from_path(&dest)
+                    .unwrap_or(subtitle_formats::SubtitleFormat::Ass);
+                match prompt.target {
+                    dialogs_model::LossyEncodingTarget::Main => {
+                        let has_bom = self.shell.doc.has_bom();
+                        if fmt == subtitle_formats::SubtitleFormat::Ass {
+                            self.shell.doc.set_encoding_metadata("UTF-8", has_bom);
+                            self.save_as(&dest)?;
+                        } else {
+                            file_menu::save_subtitle_any_format_for(
+                                self, &dest, "UTF-8", false, None,
+                            )?;
+                        }
+                    }
+                    dialogs_model::LossyEncodingTarget::Second => {
+                        let has_bom = self
+                            .second_sub
+                            .as_ref()
+                            .is_some_and(|sec| sec.doc.has_bom());
+                        if fmt == subtitle_formats::SubtitleFormat::Ass {
+                            if let Some(ref mut sec) = self.second_sub {
+                                sec.set_encoding_metadata("UTF-8", has_bom);
+                            }
+                            self.save_second_subtitle_as(&dest)?;
+                        } else {
+                            file_menu::save_subtitle_any_format_for(
+                                self, &dest, "UTF-8", true, None,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(cont) = continuation {
+                    self.continue_after_lossy_utf8_save(cont, ctx)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn continue_after_lossy_utf8_save(
+        &mut self,
+        continuation: LossySaveContinuation,
+        ctx: Option<&egui::Context>,
+    ) -> Result<(), AppError> {
+        match continuation {
+            LossySaveContinuation::PendingUnsavedAction => {
+                let ctx_val = ctx
+                    .cloned()
+                    .or_else(|| self.wake_ctx.clone())
+                    .unwrap_or_default();
+                file_menu::run_file_menu_host_command(
+                    self,
+                    "file/unsaved/save_and_continue",
+                    &ctx_val,
+                )?;
+            }
+            LossySaveContinuation::CloseWindow => {
+                let second_dirty = self
+                    .second_sub
+                    .as_ref()
+                    .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes);
+                if second_dirty {
+                    match self.save_second_subtitle_or_save_as() {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(e @ AppError::UnmappableEncoding { .. }) => {
+                            self.pending_lossy_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.second_sub_close_prompt_open = false;
+                self.close_prompt_open = false;
+                self.flush_ui_state_save();
+                self.close_confirmed = true;
+                if let Some(c) = ctx.or(self.wake_ctx.as_ref()) {
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            LossySaveContinuation::SecondSubAction(act) => {
+                self.pending_second_sub_action = Some(act);
+                self.complete_pending_second_sub_action();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
-fn split_recoverable_raw_stem(file_name: &str) -> Option<&str> {
-    const CRASH_SUFFIX: &str = "-CRASH-RECOVERY.ass";
-    if let Some((raw_stem, _)) = file_name.rsplit_once(".AUTOSAVE.") {
-        return Some(raw_stem);
+fn recover_stem_and_pid(file_name: &str) -> Option<(&str, &str, Option<u32>)> {
+    if let Some((raw_stem, stem_key, pid, _)) = autosave::parse_crash_recovery_parts(file_name) {
+        return Some((raw_stem, stem_key, pid));
     }
-    if file_name.len() > CRASH_SUFFIX.len()
-        && file_name[file_name.len() - CRASH_SUFFIX.len()..].eq_ignore_ascii_case(CRASH_SUFFIX)
+    let raw_stem = if file_name.len() > 13
+        && file_name.is_char_boundary(file_name.len() - 13)
+        && file_name[file_name.len() - 13..].eq_ignore_ascii_case(".AUTOSAVE.ass")
     {
-        return Some(&file_name[..file_name.len() - CRASH_SUFFIX.len()]);
-    }
-    None
+        let before = &file_name[..file_name.len() - 13];
+        if let Some((stem, ts_tag)) = before.rsplit_once('.')
+            && ts_tag.len() == 19
+            && ts_tag.as_bytes()[4] == b'-'
+            && ts_tag.as_bytes()[7] == b'-'
+            && ts_tag.as_bytes()[10] == b'-'
+            && ts_tag.as_bytes()[13] == b'-'
+            && ts_tag.as_bytes()[16] == b'-'
+        {
+            stem
+        } else {
+            before
+        }
+    } else if let Some((stem, _)) = file_name.rsplit_once(".AUTOSAVE.") {
+        stem
+    } else {
+        return None;
+    };
+    let (stem_key, pid) = if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
+        && let Some(tag) = suffix.strip_prefix('p')
+        && let Some((pid_s, seq_s)) = tag.split_once('-')
+        && !pid_s.is_empty()
+        && !seq_s.is_empty()
+        && pid_s.bytes().all(|b| b.is_ascii_digit())
+        && seq_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        (prefix, pid_s.parse::<u32>().ok())
+    } else {
+        (raw_stem, None)
+    };
+    Some((raw_stem, stem_key, pid))
 }
 
 #[inline]
@@ -6584,12 +7295,14 @@ fn acquire_upright_video_rgba<'a>(
 ) -> Option<(&'a [u8], usize, usize)> {
     let coded_w = video.width();
     let coded_h = video.height();
+    let applied_rot = video.snapshot_applied_rotation_deg();
     let (rgba, w, h): (&[u8], usize, usize) = if let Some((sw, sh, snap)) =
         video.capture_snapshot_rgba(frame, true)
         && !snap.is_empty()
     {
-        let (rw, rh, rot) = if sw == coded_w && sh == coded_h && rot_deg != 0 {
-            sign_tracker_host::rotate_rgba_cw_u8(sw, sh, snap, rot_deg)
+        let delta = (rot_deg - applied_rot).rem_euclid(360);
+        let (rw, rh, rot) = if delta != 0 {
+            sign_tracker_host::rotate_rgba_cw_u8(sw, sh, snap, delta)
         } else {
             (sw, sh, snap)
         };
@@ -7845,6 +8558,11 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         fs::write(&cand0_p, ass0).expect("write c0");
         fs::write(&cand1_p, ass1).expect("write c1");
         fs::write(&sec_orphan, ass1).expect("write orphan sec");
+        fs::write(
+            dir.path().join("gamma.second.session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("write stale sec lock");
 
         let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
         app.shell.settings.paths.autosave_dir = dir.path().to_string_lossy().into_owned();
@@ -8923,14 +9641,30 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             "H02-02: disk file must stay untouched on unmappable save error"
         );
         assert!(app.shell.doc.is_dirty());
-        assert!(app.notice.is_some());
-        app.notice = None;
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::LossyEncodingPrompt),
+            "Opus #1: lossy save must open LossyEncodingPrompt modal instead of OK-only notice"
+        );
+        assert!(app.notice.is_none());
+        app.execute_command("dialog/lossy_encoding/cancel")
+            .expect("cancel lossy");
+        assert!(app.shell.dialogs.open.is_none());
         assert!(
             !app.request_close(),
             "H02-02: request_close must abort when Auto-Save on Close hits unmappable chars"
         );
         assert!(app.shell.doc.is_dirty());
-        assert!(app.notice.is_some());
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::LossyEncodingPrompt)
+        );
+        assert!(app.notice.is_none());
+        app.execute_command("dialog/lossy_encoding/save_utf8")
+            .expect("save as utf8");
+        assert_eq!(app.shell.doc.encoding(), "UTF-8");
+        assert!(!app.shell.doc.is_dirty());
+        assert!(app.close_confirmed);
     }
 
     #[test]
@@ -9126,11 +9860,50 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         audio_app.shell.audio.inactive_lines_mode = 1;
         audio_app.shell.audio.include_commented_inactive = false;
         audio_app.sync_audio_snap_and_spans();
-        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 0);
+        assert_eq!(
+            audio_app.shell.audio.inactive_spans.len(),
+            1,
+            "W18-UI-10: Previous line only must skip Comment row 1 and return Dialogue row 0"
+        );
+        assert_eq!(audio_app.shell.audio.inactive_spans[0].start_ms, 1_000);
         audio_app.shell.audio.include_commented_inactive = true;
         audio_app.sync_audio_snap_and_spans();
         assert_eq!(audio_app.shell.audio.inactive_spans.len(), 1);
         assert_eq!(audio_app.shell.audio.inactive_spans[0].start_ms, 2_500);
+
+        // Opus #14: toggling row 0 to Comment directly on shell.doc bumps non_text_revision and clears span.
+        audio_app.shell.audio.include_commented_inactive = false;
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 1);
+        let ev0_before = audio_app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .clone();
+        let mut ev0_after = ev0_before.clone();
+        ev0_after.set_kind(EventKind::Comment);
+        audio_app
+            .shell
+            .doc
+            .commit(
+                "comment row 0",
+                EditCommand::ModifyEvent {
+                    index: 0,
+                    before: Box::new(ev0_before),
+                    after: Box::new(ev0_after),
+                },
+                CommitType::ORDER,
+            )
+            .expect("comment row 0");
+        audio_app.sync_audio_snap_and_spans();
+        assert_eq!(audio_app.shell.audio.inactive_spans.len(), 0);
+        audio_app
+            .execute_command("edit/undo")
+            .expect("undo comment row 0");
+        audio_app.shell.audio.include_commented_inactive = true;
 
         audio_app.shell.audio.inactive_lines_mode = 2;
         audio_app.sync_audio_snap_and_spans();
@@ -9448,6 +10221,453 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             d1 >= std::time::Duration::from_millis(1_400),
             "expected >=1.4s cooldown wakeup, got {d1:?}"
         );
+    }
+
+    #[test]
+    fn w18_opus01_lossy_encoding_prompt_second_sub_and_unsaved_continuation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_path = dir.path().join("main.ass");
+        let sec_path = dir.path().join("sec_sjis.ass");
+        let ass_base = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n";
+        fs::write(&main_path, ass_base).expect("write main");
+        fs::write(&sec_path, ass_base).expect("write sec");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.open_file(&main_path).expect("open main");
+        app.open_second_subtitle(&sec_path).expect("open sec");
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        let sec = app.second_sub.as_mut().expect("sec");
+        sec.doc.set_encoding_metadata("Shift-JIS", false);
+        sec.doc
+            .amend_text(0, "typing", "Second 🔥 unmappable")
+            .expect("amend sec");
+        sec.doc.flush_amend().expect("flush sec");
+
+        let before_disk = fs::read(&sec_path).expect("read sec before");
+        app.shell.file_menu.pending_unsaved_action =
+            Some(ui_shell::file_menu_state::UnsavedPendingAction::NewSubtitles);
+        let err = file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/unsaved/save_and_continue",
+            &egui::Context::default(),
+        )
+        .expect_err("second lossy save opens prompt");
+        assert!(matches!(err, AppError::UnmappableEncoding { .. }));
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::LossyEncodingPrompt)
+        );
+        assert_eq!(
+            app.shell.dialogs.lossy_encoding_prompt.target,
+            dialogs_model::LossyEncodingTarget::Second
+        );
+        assert!(app.shell.dialogs.lossy_encoding_prompt.unmappable_count >= 1);
+        assert_eq!(fs::read(&sec_path).expect("read sec after"), before_disk);
+
+        // Save as UTF-8 executes the queued NewSubtitles continuation cleanly!
+        app.execute_command("dialog/lossy_encoding/save_utf8")
+            .expect("save utf8 + continue");
+        let saved = fs::read_to_string(&sec_path).expect("read utf8 sec");
+        assert!(saved.contains("Second 🔥 unmappable"));
+        assert!(
+            app.current_path.is_none(),
+            "NewSubtitles continuation must run"
+        );
+        assert!(app.shell.file_menu.pending_unsaved_action.is_none());
+    }
+
+    #[test]
+    fn w18_opus02_ui11_karaoke_amend_text_and_dirty_draft_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kara_draft.ass");
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n";
+        fs::write(&path, raw).expect("write");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.open_file(&path).expect("open");
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell
+            .doc
+            .amend_text(0, "typing", "Hello world")
+            .expect("amend world");
+
+        // Toggling Karaoke Mode while amend_text is uncommitted must read "Hello world", NOT "Hello"!
+        app.execute_command("audio/karaoke/toggle")
+            .expect("toggle karaoke");
+        let rebuilt = app.shell.karaoke.as_ref().expect("karaoke").rebuild_text();
+        assert!(
+            rebuilt.contains("world"),
+            "W18-UI-11: karaoke controller must include uncommitted EditBox text, got {rebuilt:?}"
+        );
+
+        // Split syllable with auto_commit = false -> dirty draft survives Actor edit and guards close/save.
+        app.shell.audio.auto_commit = false;
+        app.shell
+            .karaoke
+            .as_mut()
+            .expect("kara")
+            .split_at(0, 5)
+            .expect("split syllable");
+        assert!(app.shell.karaoke.as_ref().expect("kara").is_dirty());
+        assert!(app.has_unsaved_changes());
+
+        // Flush amend and commit actor change on same line without wiping dirty split.
+        app.shell.doc.flush_amend().expect("flush amend");
+        let ev0 = app.shell.doc.script().events().next().expect("ev0").clone();
+        let mut ev0_actor = ev0.clone();
+        ev0_actor.set_name("Lead");
+        app.commit_and_sync(
+            "set actor",
+            EditCommand::ModifyEvent {
+                index: 0,
+                before: Box::new(ev0),
+                after: Box::new(ev0_actor),
+            },
+            CommitType::TEXT,
+        )
+        .expect("actor edit");
+        assert!(
+            app.shell.karaoke.as_ref().expect("kara").is_dirty(),
+            "Opus #2: auto_commit=false split draft must survive metadata edit"
+        );
+
+        // Save commits the dirty karaoke split into disk file cleanly.
+        app.save_as(&path).expect("save flushes karaoke");
+        let on_disk = fs::read_to_string(&path).expect("read saved");
+        assert!(on_disk.contains(r"{\k") && on_disk.contains("world"));
+    }
+
+    #[test]
+    fn w18_opus03_aux_keyframes_and_timecodes_preserve_scripts_and_multidrop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub_path = dir.path().join("ep01.ass");
+        let sec_path = dir.path().join("ep01_sec.ass");
+        let kf_path = dir.path().join("ep01.keyframes.txt");
+        let tc_path = dir.path().join("notes.txt");
+        let drop_ass = dir.path().join("next_ep.ass");
+        let ass_src = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,KeepMe\n";
+        fs::write(&sub_path, ass_src).expect("write sub");
+        fs::write(&sec_path, ass_src).expect("write sec");
+        fs::write(&drop_ass, ass_src).expect("write next");
+        fs::write(&kf_path, "# keyframe format v1\nfps 23.976\n0\n48\n96\n").expect("write kf");
+        fs::write(&tc_path, "# timestamp format v2\n0\n42\n83\n125\n").expect("write tc");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.open_file(&sub_path).expect("open sub");
+        app.open_second_subtitle(&sec_path).expect("open sec");
+        app.shell
+            .doc
+            .amend_text(0, "edit", "KeepDirtyLine")
+            .expect("dirty main");
+        app.shell.doc.flush_amend().expect("flush dirty");
+
+        // Drop keyframes + timestamp-v2 .txt + another .ass together!
+        app.shell.dropped_files = vec![drop_ass.clone(), kf_path.clone(), tc_path.clone()];
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show(ui, &FallbackClock);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.current_path.as_ref(), Some(&sub_path));
+        assert!(app.second_sub.is_some());
+        assert_eq!(app.shell.loaded_keyframes, vec![0, 48, 96]);
+        assert!(app.shell.loaded_timecodes.is_some());
+        assert_eq!(app.shell.keyframes_path.as_ref(), Some(&kf_path));
+        assert_eq!(app.shell.timecodes_path.as_ref(), Some(&tc_path));
+        assert_eq!(
+            app.shell.file_menu.pending_unsaved_action,
+            Some(ui_shell::file_menu_state::UnsavedPendingAction::OpenRecent(
+                drop_ass
+            ))
+        );
+    }
+
+    #[test]
+    fn w18_opus07_08_autosave_error_backoff_repaint_clamp_clean_second_sub_and_clobber_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let autosave_dir = dir.path().join("autosave");
+        fs::create_dir_all(&autosave_dir).expect("mkdir");
+
+        // 1. Clean shutdown + historical named .second.AUTOSAVE.ass with NO stale lock -> 0 recoveries!
+        let mut clean_app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        clean_app.autosave_cfg.autosave_dir = autosave_dir.clone();
+        assert!(!clean_app.begin_session_sentinel());
+        let hist_second =
+            autosave_dir.join("ep01.0123456789abcdef.second.2026-01-01-00-00-01.AUTOSAVE.ass");
+        let ass_sample = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Second\n";
+        fs::write(&hist_second, ass_sample).expect("write hist");
+        assert_eq!(
+            clean_app.check_crash_recovery(),
+            0,
+            "Opus #8: historical named .second autosave without stale lock must not trigger recovery"
+        );
+
+        // 2. Active crash lock OR dirty doc clobber guard preserves existing recovery candidates.
+        fs::write(
+            autosave_dir.join("ep01.0123456789abcdef.second.session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("stale lock");
+        let main_dump = autosave_dir.join("other-1700000000000-CRASH-RECOVERY.ass");
+        fs::write(&main_dump, ass_sample).expect("write main dump");
+        assert!(clean_app.check_crash_recovery() >= 1);
+        clean_app.shell.doc.mark_recovered_dirty();
+        let cand_before = clean_app.recovery_candidates.len();
+        assert!(clean_app.recover_candidate(0).is_err());
+        assert_eq!(clean_app.recovery_candidates.len(), cand_before);
+
+        // 3. `next_autosave_repaint_delay` clamps <= 25ms when worker in-flight even with 300s interval.
+        clean_app.shell.settings.autosave.enabled = true;
+        clean_app.shell.autosave_interval_ns = 300_000_000_000;
+        clean_app.shell.last_autosave_ns = 1_000_000_000;
+        clean_app.autosave_in_flight = 1;
+        let d = clean_app
+            .next_autosave_repaint_delay(1_100_000_000)
+            .expect("worker poll wakeup");
+        assert!(d <= std::time::Duration::from_millis(25));
+
+        // 4. Error backoff stops immediate re-enqueue and suppresses duplicate error dialog spam.
+        clean_app.autosave_in_flight = 0;
+        clean_app.shell.settings.autosave.on_every_change = true;
+        let bad_dir = dir.path().join("blocked_as_file");
+        fs::write(&bad_dir, b"not a directory").expect("write file blocker");
+        clean_app.autosave_cfg.autosave_dir = bad_dir;
+        clean_app.autosave_worker = None;
+        clean_app.autosave_worker_dir = None;
+        let _ = clean_app.poll_autosave(5_000_000_000);
+        let mut first_err = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while first_err.is_none() && std::time::Instant::now() < deadline {
+            match clean_app.poll_autosave(5_050_000_000) {
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        assert!(
+            first_err.is_some(),
+            "background autosave worker failure must surface as Err on poll_autosave"
+        );
+        assert!(clean_app.autosave_backoff_until_ns > 5_000_000_000);
+        // Right at 1.6s later -> backed off (Ok without spawning redundant error dialog).
+        let second = clean_app.poll_autosave(6_600_000_000);
+        assert!(second.is_ok());
+    }
+
+    #[test]
+    fn w18_opus15_16_36_ring_log_capacity_save_on_close_and_macro_modal_lock() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.settings.advanced.log_max_entries = 128;
+        app.apply_prefs_to_shell();
+        assert_eq!(app.shell.ring_log.capacity(), 128);
+        for i in 0..200 {
+            app.notify_status(format!("Line {i}"));
+        }
+        assert_eq!(app.shell.ring_log.len(), 128);
+        app.notify_error("boom_err");
+        assert!(
+            app.shell
+                .ring_log
+                .snapshot_filtered(log_window::LogLevel::Info, "", "")
+                .iter()
+                .any(|r| r.message.contains("boom_err"))
+        );
+
+        // Opus #15: settings.general.save_on_close = false is preserved across frames!
+        app.shell.settings.general.save_on_close = false;
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show(ui, &FallbackClock);
+        })
+        .textures_delta
+        .clear();
+        assert!(!app.shell.settings.general.save_on_close);
+
+        // Opus #36: active auto_running_macro counts as modal and blocks request_close().
+        app.shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+            title: "Test".to_owned(),
+            task: "Working".to_owned(),
+            progress: None,
+            cancel_requested: false,
+        });
+        assert!(app.has_open_modal_dialog());
+        assert!(!app.request_close());
+    }
+
+    #[test]
+    fn w18_opus27_rotation_180_and_square_90_no_double_rotate() {
+        struct PreRotatedProvider {
+            w: u32,
+            h: u32,
+            rot: i32,
+            tc: keyframes::Timecodes,
+        }
+        impl VideoProvider for PreRotatedProvider {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn frame_count(&self) -> u32 {
+                10
+            }
+            fn timecodes(&self) -> &keyframes::Timecodes {
+                &self.tc
+            }
+            fn keyframes(&self) -> &[u32] {
+                &[]
+            }
+            fn frame_rgba(&self, _f: u32) -> Option<&[u8]> {
+                None
+            }
+            fn display_rotation_deg(&self) -> i32 {
+                self.rot
+            }
+            fn snapshot_applied_rotation_deg(&self) -> i32 {
+                self.rot
+            }
+            fn capture_snapshot_rgba(&mut self, _f: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
+                if !raw {
+                    return None;
+                }
+                let mut px = vec![0u8; (self.w * self.h * 4) as usize];
+                // Distinct top-left marker pixel (255, 0, 0, 255).
+                px[0] = 255;
+                px[3] = 255;
+                Some((self.w, self.h, px))
+            }
+        }
+        let tc = keyframes::Timecodes::from_cfr(24, 1).expect("24");
+        let mut p180 = PreRotatedProvider {
+            w: 4,
+            h: 2,
+            rot: 180,
+            tc: tc.clone(),
+        };
+        let mut buf1 = Vec::new();
+        let (out1, w1, h1) = acquire_upright_video_rgba(&mut p180, 0, 180, &mut buf1).expect("180");
+        assert_eq!((w1, h1), (4, 2));
+        assert_eq!(
+            out1[0], 255,
+            "Deg180 pre-rotated snapshot must not rotate twice"
+        );
+
+        let mut p90_sq = PreRotatedProvider {
+            w: 4,
+            h: 4,
+            rot: 90,
+            tc,
+        };
+        let mut buf2 = Vec::new();
+        let (out2, w2, h2) =
+            acquire_upright_video_rgba(&mut p90_sq, 0, 90, &mut buf2).expect("sq90");
+        assert_eq!((w2, h2), (4, 4));
+        assert_eq!(
+            out2[0], 255,
+            "Square Deg90 pre-rotated snapshot must not rotate twice"
+        );
+    }
+
+    #[test]
+    fn w18_opus33_collapsed_and_open_fold_move_and_swap() {
+        let mut script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Row0\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{=1}Header\n\
+             Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Body1\n\
+             Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Body2\n\
+             Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Row4\n",
+        )
+        .value;
+        ass_core::write_folds(
+            &mut script,
+            &[ass_core::FoldRange {
+                start: 1,
+                end: 3,
+                collapsed: true,
+                id: 1,
+            }],
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.doc.set_selection(Some(1), &[1]);
+        app.execute_command("grid/move/down")
+            .expect("move collapsed fold down");
+        let texts: Vec<&str> = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .map(AssEvent::text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Row0", "Row4", "{=1}Header", "Body1", "{=2}Body2"],
+            "Opus #33: collapsed fold must move atomically preserving Header at start and End at end"
+        );
+        let folds = app.shell.grid.model.folds();
+        assert_eq!(folds.len(), 1);
+        assert_eq!(
+            (folds[0].start, folds[0].end, folds[0].collapsed),
+            (2, 4, true)
+        );
+
+        // Swap collapsed fold at index 2 with Row0 at index 0.
+        app.shell.doc.set_selection(Some(2), &[0, 2]);
+        app.execute_command("grid/swap")
+            .expect("swap collapsed fold");
+        let swapped: Vec<&str> = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .map(AssEvent::text)
+            .collect();
+        assert_eq!(
+            swapped,
+            vec!["{=1}Header", "Body1", "{=2}Body2", "Row4", "Row0"]
+        );
+    }
+
+    #[test]
+    fn w18_opus47_background_kara_templater_cancel_and_vfr() {
+        let mut script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos($center,$middle)}\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}A{\\k50}B\n",
+        )
+        .value;
+        let mut app = EditorApp::new_without_demo_media(script.clone());
+        let ms: Vec<i64> = (0..120).map(|i| (i * 1001 + 30) / 60).collect();
+        let tc = keyframes::Timecodes::from_vfr_ms(ms).expect("vfr 59.94");
+        app.attach_video_provider(
+            Box::new(DummyVideoProvider::with_timecodes(1280, 720, tc, vec![0])),
+            None,
+        );
+        let vctx = dialogs_exec::build_kara_templater_video_ctx(&mut app).expect("vctx");
+        let (fps_num, fps_den) = vctx.effective_fps().expect("effective fps");
+        let eff = f64::from(fps_num) / f64::from(fps_den.max(1));
+        assert!(
+            eff > 59.0 && eff < 60.5,
+            "Opus #47: VFR 59.94 fps expected, got {eff}"
+        );
+
+        app.execute_command_with_origin("automation/kara_templater/apply", true)
+            .expect("start bg kara");
+        // Either finished rapidly or running with auto_running_macro overlay; wait/cancel cleanly.
+        automation_bridge::request_cancel_running_macro(&mut app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.kara_templater_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_kara_templater_job().expect("poll bg kara");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.kara_templater_job.is_none());
+        assert!(app.shell.auto_running_macro.is_none());
+        let _ = &mut script;
     }
 }
 

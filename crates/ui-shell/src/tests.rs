@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 }
 
@@ -1155,7 +1155,7 @@ fn assert_edit_menu_w8_structure(
     assert!(harness.query_by_label("Nothing to redo").is_some());
     assert!(harness.query_by_label("Find / Find Next").is_some());
     assert!(harness.query_by_label("Find and Replace...").is_some());
-    assert!(harness.query_by_label("Spell Check").is_some());
+    assert!(harness.query_by_label("Spell Check").is_none());
     assert!(harness.query_by_label("Normalize tone marks").is_some());
     assert!(harness.query_by_label("Select Lines by Style...").is_some());
     assert!(
@@ -1303,7 +1303,7 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
     // Timing (iconless), Video, Audio, Automation, View, Help (all using shared 25px row helper).
     let checks: &[(&str, &str)] = &[
         ("File", "Save Subtitles"),
-        ("Edit", "Spell Check"),
+        ("Edit", "Auto-Save on Close"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
         ("Video", "Detach Video"),
@@ -1841,7 +1841,6 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
         "Close Audio",
         "Open 2h30 Blank Audio",
         "Open 2h30 Noise Audio",
-        "Save Selected Line Audio...",
         "Audio Equalizer...",
         "Spatial Sound",
         "Playback Speed Up",
@@ -1853,6 +1852,12 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
             "missing Audio `{lbl}`"
         );
     }
+    assert!(
+        harness
+            .query_by_label("Save Selected Line Audio...")
+            .is_none(),
+        "W18-UI-15: Save Selected Line Audio... must be removed from Audio top menu"
+    );
     harness.get_by_label("Playback Speed Up").click();
     harness.run();
     assert!((shell_rc.borrow().settings.playback_speed - 1.25).abs() < 1e-6);
@@ -2263,7 +2268,7 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
         harness.run_steps(2);
         harness.get_by_label("Edit").click();
         harness.run();
-        harness.get_by_label("Spell Check").hover();
+        harness.get_by_label("Auto-Save on Close").hover();
         harness.run();
         assert_eq!(
             harness.output().platform_output.cursor_icon,
@@ -2277,7 +2282,7 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
     let mut widths = [0.0_f32; 5];
     for (idx, (menu_lbl, sample_item)) in [
         ("File", "Save Subtitles"),
-        ("Edit", "Spell Check"),
+        ("Edit", "Auto-Save on Close"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
         ("View", "Preferences"),
@@ -2976,7 +2981,6 @@ fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
         "Audio Track",
         "Open 2h30 Blank Audio",
         "Open 2h30 Noise Audio",
-        "Save Selected Line Audio...",
         "Audio Equalizer...",
         "Spatial Sound",
         "Playback Speed Up",
@@ -2988,20 +2992,15 @@ fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
             "missing expected Audio menu item {present:?}"
         );
     }
+    assert!(
+        harness
+            .query_by_label("Save Selected Line Audio...")
+            .is_none(),
+        "W18-UI-15: Save Selected Line Audio... must be removed from Audio top menu"
+    );
 
-    // Without audio loaded, Close Audio and Save Selected Line Audio... must be disabled.
+    // Without audio loaded, Close Audio must be disabled.
     harness.get_by_label("Close Audio").click();
-    harness.run();
-    assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
-
-    if harness
-        .query_by_label("Save Selected Line Audio...")
-        .is_none()
-    {
-        harness.get_by_label("Audio").click();
-        harness.run();
-    }
-    harness.get_by_label("Save Selected Line Audio...").click();
     harness.run();
     assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
 
@@ -3651,10 +3650,10 @@ fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
     shell.sync_runtime_from_prefs();
     assert!(!shell.theme.spec().is_eye_comfort());
 
-    // Edit -> Spell Check & save_on_close sync bidirectionally.
+    // save_on_close stays configured via settings.general.save_on_close (Edit -> Auto-Save on Close).
     shell.settings.general.save_on_close = false;
     shell.sync_runtime_from_prefs();
-    assert!(!shell.editbox.auto_save);
+    assert!(!shell.settings.general.save_on_close);
     shell.settings.spellcheck.enabled = false;
     shell.sync_spellcheck_enabled();
     assert!(!shell.editbox.spellcheck_enabled);
@@ -4705,12 +4704,12 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         out.textures_delta.clear();
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
-        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05;
+        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05 * 1.05;
         let toolbar_h =
             (s.grid.row_height * 1.35 * 0.98 * 0.97).clamp(31.0 * 0.98 * 0.97, 40.0 * 0.98 * 0.97);
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
-            "menu bar button rect {file_r:?} must fit inside 1.05^3*(2/3)*H = {menu_h}"
+            "menu bar button rect {file_r:?} must fit inside 1.05^4*(2/3)*H = {menu_h}"
         );
 
         let mut galleys = Vec::new();
@@ -5058,10 +5057,10 @@ fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans(
 }
 
 #[test]
-fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
+fn w18_12_main_toolbar_27_icons_7_clusters_and_sparse_menus() {
     use std::collections::HashSet;
 
-    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 25);
+    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 27);
     let div_indices: Vec<usize> = toolbar::TOOLBAR_BUTTONS
         .iter()
         .enumerate()
@@ -5070,14 +5069,14 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
         .collect();
     assert_eq!(
         div_indices,
-        vec![3, 10, 15, 20, 22],
-        "6 clusters (3, 7, 5, 5, 2, 3) require dividers at [3, 10, 15, 20, 22]"
+        vec![3, 10, 15, 17, 22, 24],
+        "7 clusters (3, 7, 5, 2, 5, 2, 3) require dividers at [3, 10, 15, 17, 22, 24]"
     );
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[15].cmd_id, "video/frame/save");
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[16].cmd_id, "video/frame/save/raw");
     for omitted in [
         "video/open",
         "video/detach",
-        "video/frame/save",
-        "video/frame/save/raw",
         "subtitle/attachment",
         "tool/select_lines",
         "tool/kanji_timer",
@@ -5086,14 +5085,14 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
     ] {
         assert!(
             !toolbar::TOOLBAR_BUTTONS.iter().any(|b| b.cmd_id == omitted),
-            "W17-16 Main Toolbar must omit {omitted}"
+            "W18 Main Toolbar must omit {omitted}"
         );
     }
     assert_eq!(
-        toolbar::TOOLBAR_BUTTONS[21].fallback_en,
+        toolbar::TOOLBAR_BUTTONS[23].fallback_en,
         "Apply Karaoke Template"
     );
-    assert_eq!(toolbar::TOOLBAR_BUTTONS[23].cmd_id, "grid/tag_cycle_hiding");
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[25].cmd_id, "grid/tag_cycle_hiding");
 
     for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
         let pal = theme::palette(spec);
@@ -5116,23 +5115,27 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
 
     // W17-14: Help menu retains `Some(MenuIcon::...)`; File..View preserve sparse Wave 15b icons.
     let menus_src = include_str!("menus.rs");
-    let has_sparse_non_help = menus_src.lines().enumerate().any(|(idx, line)| {
-        let line_no = idx + 1;
-        (1222..4586).contains(&line_no)
-            && line.contains("None,")
-            && !line.trim_start().starts_with("//")
-    });
+    let menu_bar_start = menus_src
+        .find("// 1. FILE MENU")
+        .expect("menus.rs must contain // 1. FILE MENU");
+    let help_start = menus_src
+        .find("// 9. HELP MENU")
+        .expect("menus.rs must contain // 9. HELP MENU");
+    let help_end = menus_src[help_start..]
+        .find("if !recent_submenu_open")
+        .map_or(menus_src.len(), |off| help_start + off);
+    let non_help_slice = &menus_src[menu_bar_start..help_start];
     assert!(
-        has_sparse_non_help,
-        "W17-14: File..View menus must preserve Wave 15b sparse menu icons"
+        non_help_slice
+            .lines()
+            .any(|line| line.contains("None,") && !line.trim_start().starts_with("//")),
+        "File..View menus must preserve Wave 15b sparse menu icons"
     );
-    for (idx, line) in menus_src.lines().enumerate() {
-        let line_no = idx + 1;
+    let help_slice = &menus_src[help_start..help_end];
+    for (idx, line) in help_slice.lines().enumerate() {
         assert!(
-            !((4588..4680).contains(&line_no)
-                && line.contains("None,")
-                && !line.trim_start().starts_with("//")),
-            "W17-14: Help menu line menus.rs:{line_no} must retain its icon: {line}"
+            !line.contains("None,") || line.trim_start().starts_with("//"),
+            "Help menu relative line {idx} must retain its icon: {line}"
         );
     }
 }
@@ -6200,6 +6203,7 @@ fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
         has_active_line: true,
         spellcheck_enabled: false,
         hide_overrides_mode: 1,
+        target_second: false,
     };
     let (_, active_mask) = flags.disabled_and_active_masks();
     assert_eq!(active_mask & (1 << ToolbarIcon::CycleTags as u32), 0);
@@ -6221,4 +6225,95 @@ fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
     shell.last_autosave_ns = 100_000_000;
     assert!(!shell.should_autosave(117_000_000));
     assert!(shell.should_autosave(100_000_000 + crate::ON_EVERY_CHANGE_MIN_GAP_NS));
+}
+
+#[test]
+fn w18_status_localized_retranslates_and_preserves_across_locale_switch() {
+    let mut shell = make_w14_test_shell(2);
+    shell.set_locale(Locale::En);
+    shell.execute_command("grid/tags/hide");
+    assert_eq!(shell.status_message, "Override tags: hidden");
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Thẻ override: đang ẩn");
+    shell.execute_command("grid/tags/show");
+    assert_eq!(shell.status_message, "Thẻ override: đang hiện");
+    shell.set_locale(Locale::En);
+    assert_eq!(shell.status_message, "Override tags: shown");
+
+    // Unmatched dynamic status messages are preserved rather than wiped when toggling EN <-> VI.
+    shell.status_message = "Custom status 42".to_owned();
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Custom status 42");
+}
+
+#[test]
+fn w18_prune_selection_preserves_empty_when_filtered_or_folded() {
+    let mut shell = make_w14_test_shell(4);
+    shell.set_line_filter(ui_grid::LineFilter::Dialogue);
+    shell.doc.set_selection(None, &[]);
+    shell.prune_and_sync_selection_to_visible();
+    assert_eq!(shell.doc.active_line(), None);
+    assert_eq!(shell.doc.selection(), [0_usize; 0]);
+}
+
+#[test]
+fn w18_toolbar_undo_redo_mirrors_second_sub_and_screenshot_buttons_exist() {
+    use crate::toolbar::{ToolbarContextFlags, ToolbarIcon};
+
+    let menus_src = include_str!("menus.rs");
+    assert!(!menus_src.contains("menu-edit-spellcheck"));
+    assert!(!menus_src.contains("menu-aud-save-clip"));
+    assert!(menus_src.contains("MenuIcon::LanguageEnglish"));
+    assert!(menus_src.contains("MenuIcon::LanguageVietnamese"));
+
+    let flags = ToolbarContextFlags {
+        can_undo: true,
+        can_redo: false,
+        has_video: false,
+        has_keyframes: false,
+        has_active_line: true,
+        spellcheck_enabled: false,
+        hide_overrides_mode: 1,
+        target_second: true,
+    };
+    let (disabled_mask, _) = flags.disabled_and_active_masks();
+    assert_eq!(disabled_mask & (1 << ToolbarIcon::Undo as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::Redo as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::SaveSnapshot as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::SaveRawFrame as u32), 0);
+}
+
+#[test]
+fn opus20_ui_crates_have_no_raw_rfd_file_dialog_calls() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest.parent().expect("crates dir");
+    for entry in std::fs::read_dir(crates_dir).expect("read crates dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("ui-") {
+            continue;
+        }
+        let src_dir = entry.path().join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(&src_dir).expect("read ui crate src") {
+            let file = file.expect("src entry");
+            let p = file.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("rs")
+                || p.file_name().and_then(|s| s.to_str()) == Some("tests.rs")
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(&p).expect("read rs file");
+            for (idx, line) in content.lines().enumerate() {
+                assert!(
+                    !line.contains("rfd::FileDialog"),
+                    "{}:{} must use NativeFileDialogHook instead of raw rfd::FileDialog",
+                    p.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
 }

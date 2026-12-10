@@ -35,7 +35,13 @@ pub fn apply_ycbcr_matrix(app: &mut EditorApp, matrix: YCbCrMatrix) -> Result<()
     if let Some(cmd) = edit.to_command() {
         app.commit_and_sync("update YCbCr Matrix", cmd, CommitType::SCRIPT_INFO)?;
     }
-    app.shell.status_message = format!("Set YCbCr Matrix to {}", matrix.as_str());
+    let mat_s = matrix.as_str();
+    let msg = app.fmt_msg(
+        "status-ycbcr-set",
+        &[("matrix", mat_s)],
+        &format!("Set YCbCr Matrix to {mat_s}"),
+    );
+    app.notify_status(msg);
     Ok(())
 }
 
@@ -347,10 +353,15 @@ fn open_with_charset_inspection(
         app.shell.choose_encoding =
             ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
         app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
-        app.shell.status_message = format!(
-            "Uncertain encoding ({}); please confirm encoding.",
-            inspection.detected.name
+        let msg = app.fmt_msg(
+            "status-uncertain-encoding",
+            &[("encoding", inspection.detected.name)],
+            &format!(
+                "Uncertain encoding ({}); please confirm encoding.",
+                inspection.detected.name
+            ),
         );
+        app.shell.status_message = msg;
         return Ok(false);
     }
     let norm_enc = normalize_encoding_label(inspection.detected.name);
@@ -470,53 +481,93 @@ fn load_with_stamp_meta(
     encoding: &str,
     has_bom: bool,
 ) -> Result<(), AppError> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
-    {
-        let script = if decoded_text.trim().is_empty() {
-            ScriptFile::new_default()
-        } else {
-            let (parsed, _) = subtitle_formats::srt::open_srt(decoded_text)
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("srt") {
+            let script = if decoded_text.trim().is_empty() {
+                ScriptFile::new_default()
+            } else {
+                let (parsed, _) = subtitle_formats::srt::open_srt(decoded_text)
+                    .map_err(|e| AppError::Document(e.to_string()))?;
+                if parsed.events().count() == 0 {
+                    return Err(AppError::Document(
+                        app.shell
+                            .catalog
+                            .get("err-invalid-srt")
+                            .unwrap_or(
+                                "Not a valid SubRip (.srt) file: no subtitle timestamps found.",
+                            )
+                            .to_owned(),
+                    ));
+                }
+                parsed
+            };
+            let mut document = DocumentController::new(script);
+            document.set_encoding_metadata(normalize_encoding_label(encoding), has_bom);
+            app.shell
+                .editbox
+                .rollback_color_dialog_on(&mut app.shell.doc);
+            app.shell
+                .editbox
+                .rollback_font_dialog_on(&mut app.shell.doc);
+            app.clear_second_subtitle_state();
+            app.shell.doc = document;
+            app.on_new_subtitle_doc_loaded();
+            app.transport.invalidate();
+            app.visual_drag.invalidate();
+            app.shell.video.overlay.pending_events.clear();
+            app.spell_sync.reset_keys();
+            app.close_confirmed = false;
+            app.stage1_tracker.reset_lines();
+            app.pending_reconcile = None;
+            app.pending_post_open = None;
+            app.current_path = None;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("imported");
+            app.shell.script_name = format!("{stem}.ass");
+            app.acquire_session_lock_inner(false);
+            app.sync_ui_from_doc();
+            return Ok(());
+        }
+        if ext.eq_ignore_ascii_case("ssa") {
+            let (script, warns) = subtitle_formats::ssa::open_ssa(decoded_text)
                 .map_err(|e| AppError::Document(e.to_string()))?;
-            if parsed.events().count() == 0 {
-                return Err(AppError::Document(
-                    app.shell
-                        .catalog
-                        .get("err-invalid-srt")
-                        .unwrap_or("Not a valid SubRip (.srt) file: no subtitle timestamps found.")
-                        .to_owned(),
-                ));
+            for w in warns {
+                let trimmed = w.trim();
+                if !trimmed.is_empty() {
+                    app.push_log_line(format!("WARN  {trimmed}"));
+                }
             }
-            parsed
-        };
-        app.shell
-            .editbox
-            .rollback_color_dialog_on(&mut app.shell.doc);
-        app.shell
-            .editbox
-            .rollback_font_dialog_on(&mut app.shell.doc);
-        app.clear_second_subtitle_state();
-        app.shell.doc = DocumentController::new(script);
-        app.on_new_subtitle_doc_loaded();
-        app.transport.invalidate();
-        app.visual_drag.invalidate();
-        app.shell.video.overlay.pending_events.clear();
-        app.spell_sync.reset_keys();
-        app.close_confirmed = false;
-        app.stage1_tracker.reset_lines();
-        app.pending_reconcile = None;
-        app.pending_post_open = None;
-        app.current_path = None;
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("imported");
-        app.shell.script_name = format!("{stem}.ass");
-        app.acquire_session_lock_inner(false);
-        app.sync_ui_from_doc();
-        return Ok(());
+            let mut document = DocumentController::new(script);
+            document.set_encoding_metadata(normalize_encoding_label(encoding), has_bom);
+            app.shell
+                .editbox
+                .rollback_color_dialog_on(&mut app.shell.doc);
+            app.shell
+                .editbox
+                .rollback_font_dialog_on(&mut app.shell.doc);
+            app.clear_second_subtitle_state();
+            app.shell.doc = document;
+            app.on_new_subtitle_doc_loaded();
+            app.transport.invalidate();
+            app.visual_drag.invalidate();
+            app.shell.video.overlay.pending_events.clear();
+            app.spell_sync.reset_keys();
+            app.close_confirmed = false;
+            app.stage1_tracker.reset_lines();
+            app.pending_reconcile = None;
+            app.pending_post_open = None;
+            app.current_path = None;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("imported");
+            app.shell.script_name = format!("{stem}.ass");
+            app.acquire_session_lock_inner(false);
+            app.sync_ui_from_doc();
+            return Ok(());
+        }
     }
 
     if !looks_like_ass_or_ssa(decoded_text) {
@@ -553,10 +604,14 @@ fn load_with_stamp_meta(
     app.clear_second_subtitle_state();
     app.shell.doc = document;
     if warn_count > 0 {
-        app.shell.dialogs.log_lines.push(format!(
-            "ASS parse warnings ({warn_count}) loading {}",
-            path.display()
-        ));
+        let count_s = warn_count.to_string();
+        let path_s = path.display().to_string();
+        let warn_msg = app.fmt_msg(
+            "log-ass-parse-warnings",
+            &[("count", &count_s), ("path", &path_s)],
+            &format!("ASS parse warnings ({count_s}) loading {path_s}"),
+        );
+        app.push_log_line(format!("WARN  {warn_msg}"));
     }
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
@@ -586,7 +641,34 @@ fn load_with_stamp_meta(
     Ok(())
 }
 
-fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: usize) {
+pub(crate) fn apply_pending_project_video_view(app: &mut EditorApp) {
+    if !app.shell.settings.general.save_ui_state_in_script {
+        return;
+    }
+    if let Some(frame) = app.transport.pending_project_video_pos.take() {
+        let total = app.video.frame_count().max(app.shell.loaded_video_frames());
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.seek_frame(frame.min(total.saturating_sub(1)));
+            let ms = pb.current_time_ms();
+            app.shell.set_video_marker_for_current_frame(ms);
+        }
+    }
+    if let Some(pct) = app.transport.pending_project_video_zoom.take()
+        && pct.is_finite()
+        && pct > 0.0
+    {
+        let raw_tenths = (pct * 1000.0).round();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let tenths = (raw_tenths as u16).clamp(
+            video_geometry::MIN_ZOOM_TENTHS,
+            video_geometry::MAX_ZOOM_TENTHS,
+        );
+        app.shell.video.zoom_mode = ui_video::ZoomMode::Fixed;
+        app.shell.video.zoom_tenths = tenths;
+    }
+}
+
+pub(crate) fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: usize) {
     if !app.shell.settings.general.save_ui_state_in_script {
         return;
     }
@@ -601,6 +683,12 @@ fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: usize) {
     }
     app.transport.pending_project_video_pos = links.video_position;
     app.transport.pending_project_video_zoom = links.video_zoom_percent;
+    if app.video_path.is_some()
+        && app.shell.playback.is_some()
+        && app.pending_remembered_video.is_none()
+    {
+        apply_pending_project_video_view(app);
+    }
 }
 
 /// Derives the [`CommitType`] flags affected by a [`PasteOverMask`].
@@ -654,9 +742,21 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
 pub fn process_pending_extra_actions(app: &mut EditorApp) {
     if let Some(mask) = app.shell.pending_paste_over.take() {
         if let Err(err) = apply_paste_over(app, mask) {
-            app.shell.status_message = format!("Paste Over failed: {err}");
+            let err_s = err.to_string();
+            let msg = app.fmt_msg(
+                "err-paste-over-failed",
+                &[("error", &err_s)],
+                &format!("Paste Over failed: {err_s}"),
+            );
+            app.shell.status_message = msg;
         } else {
-            "Pasted selected fields over lines.".clone_into(&mut app.shell.status_message);
+            let msg = app
+                .shell
+                .catalog
+                .get("status-paste-over-done")
+                .unwrap_or("Pasted selected fields over lines.")
+                .to_owned();
+            app.shell.status_message = msg;
         }
     }
 
@@ -683,7 +783,6 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
             .and_then(|e| e.to_str())
             .is_some_and(|ext| {
                 !ext.eq_ignore_ascii_case("ass")
-                    && !ext.eq_ignore_ascii_case("ssa")
                     && (subtitle_formats::SubtitleFormat::from_extension(ext).is_some()
                         || subtitle_formats::SubtitleFormat::is_matroska_extension(ext))
             });
@@ -825,5 +924,26 @@ mod tests {
             app.shell.style_manager.import_panel.loaded_styles[0].name(),
             "ExtraStyle"
         );
+
+        // Opus #11: Open Subtitles with Charset converts `.ssa` (align 7 -> \an9, AlphaLevel) and keeps current_path == None.
+        let ssa_path = dir.path().join("legacy.ssa");
+        let ssa_content = "[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,20,16777215,65535,0,0,0,0,1,2,2,7,10,10,10,0,1\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.00,0:00:03.00,Default,,0000,0000,0000,,TopRightSSA\n";
+        std::fs::write(&ssa_path, ssa_content).expect("write ssa");
+        app.shell.choose_encoding.selected_encoding = "UTF-8".to_owned();
+        app.shell.pending_encoding_open = Some((ssa_path, ssa_content.to_owned()));
+        process_pending_extra_actions(&mut app);
+        assert_eq!(
+            app.current_path, None,
+            "Opus #11: opening .ssa with charset must clear current_path so Ctrl+S prompts Save As .ass"
+        );
+        assert_eq!(app.shell.script_name, "legacy.ass");
+        let st = app
+            .shell
+            .doc
+            .script()
+            .styles()
+            .next()
+            .expect("converted ASS style");
+        assert_eq!(st.alignment(), 9);
     }
 }

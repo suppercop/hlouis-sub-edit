@@ -3003,6 +3003,21 @@ impl AudioProvider for NativeAudio {
             open_native_clip_reader(&source_path, track, &cancel)
         }))
     }
+    fn resolved_source_track(&self) -> i32 {
+        Self::resolved_source_track(self)
+    }
+    fn open_clip_reader_with_cancel(
+        &self,
+        job_cancel: &AtomicBool,
+    ) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
+        Some(Self::open_clip_reader_with_cancel(self, job_cancel))
+    }
+    fn prepare_clip_reader_with_cancel(
+        &self,
+        job_cancel: Arc<AtomicBool>,
+    ) -> Option<Box<dyn FnOnce() -> Result<Box<dyn ClipFrameReader>, String> + Send>> {
+        Self::prepare_clip_reader_with_cancel(self, job_cancel)
+    }
     fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
         Some(open_native_clip_reader(
             &self.source_path,

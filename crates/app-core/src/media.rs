@@ -366,6 +366,12 @@ pub trait VideoProvider {
     /// Notifies an attached HDR / GPU display surface that monitor color spaces or display
     /// topology changed (`WM_DISPLAYCHANGE`, `H14-08`).
     fn notify_display_change(&mut self) {}
+    /// Sets or clears a manual clockwise display rotation override (`0/90/180/270`, `Opus #27`).
+    fn set_manual_rotation_override(&mut self, _rotation_deg: Option<i32>) {}
+    /// Clockwise rotation in degrees already baked into [`Self::capture_snapshot_rgba`] images (`Opus #27`).
+    fn snapshot_applied_rotation_deg(&self) -> i32 {
+        0
+    }
 }
 
 /// Native-format audio stream specification for lossless WAV export.
@@ -479,6 +485,27 @@ pub trait AudioProvider {
     fn prepare_clip_reader(&self) -> Option<ClipReaderFactory> {
         None
     }
+    /// Effective container audio stream index (`>= 0` once resolved, or `-1` if default/unknown).
+    fn resolved_source_track(&self) -> i32 {
+        -1
+    }
+    /// Opens a streaming native-format clip reader bound to an external job cancellation flag (`Opus #30`).
+    fn open_clip_reader_with_cancel(
+        &self,
+        job_cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
+        if job_cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Some(Err("WAV export cancelled.".to_owned()));
+        }
+        self.open_clip_reader()
+    }
+    /// Prepares a worker-thread [`ClipReaderFactory`] wired to `job_cancel` (`Opus #30`).
+    fn prepare_clip_reader_with_cancel(
+        &self,
+        _job_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<ClipReaderFactory> {
+        self.prepare_clip_reader()
+    }
     /// Prepares a `Send` closure exporting `[start_ms..end_ms]` to `path` on a background thread
     /// (`None` falls back to `open_clip_reader` or chunked mono PCM export).
     fn prepare_wav_export(
@@ -532,6 +559,12 @@ pub trait MediaFactory {
     /// Lists audio tracks available in `path` from container headers.
     fn list_audio_tracks(&self, _path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
         Ok(Vec::new())
+    }
+    /// Returns `true` when [`Self::list_audio_tracks`] uses a fast header-only probe (`< 2 ms`)
+    /// so `open_video` can open `ChooseAudioTrack` immediately before spawning audio decode
+    /// (`W18-UI-03`), even if full background track discovery also runs asynchronously.
+    fn supports_fast_header_audio_probe(&self) -> bool {
+        false
     }
     /// Starts decoding audio track `track` (`-1` = first/default track) of `path`.
     fn open_audio_track(
@@ -642,6 +675,19 @@ pub trait SubtitleRenderer {
         height: u32,
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox>;
+
+    /// Composites subtitles over `frame_rgba`, returning any renderer error instead of
+    /// discarding it (`Opus #21`).
+    fn try_render_over_frame(
+        &self,
+        script: &ScriptFile,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+        frame_rgba: &mut [u8],
+    ) -> Result<Vec<SubtitleBBox>, String> {
+        Ok(self.render_over_frame(script, time_ms, width, height, frame_rgba))
+    }
 }
 
 /// Trait querying installed font families, glyph coverage, and backing font files.
@@ -743,6 +789,25 @@ impl DummyVideoProvider {
         prov.keyframes = vec![0];
         prov.scene_cuts = cuts;
         prov.custom_cache_key = cache_key;
+        prov
+    }
+
+    /// Creates a dummy video provider with explicit timecodes (CFR or VFR) and keyframe list.
+    #[must_use]
+    pub fn with_timecodes(
+        width: u32,
+        height: u32,
+        timecodes: Timecodes,
+        keyframes: Vec<u32>,
+    ) -> Self {
+        let frame_count = timecodes
+            .vfr_len()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(120)
+            .max(1);
+        let mut prov = Self::new(width, height, frame_count, 4);
+        prov.timecodes = timecodes;
+        prov.keyframes = keyframes;
         prov
     }
 

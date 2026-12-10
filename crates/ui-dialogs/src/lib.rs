@@ -4515,7 +4515,7 @@ fn show_active_dialog_inner(
                         ui.vertical(|ui| {
                             ui.label(RichText::new("HLouis Sub Edit").strong());
                             ui.label(
-                                RichText::new("Beta 17")
+                                RichText::new("Beta 18")
                                     .small()
                                     .color(rgba(palette.text_secondary)),
                             );
@@ -6173,7 +6173,7 @@ mod tests {
             });
         h.run();
         assert!(h.query_by_label("HLouis Sub Edit").is_some());
-        assert!(h.query_by_label("Beta 17").is_some());
+        assert!(h.query_by_label("Beta 18").is_some());
         assert!(
             h.query_by_label("Licensed under BSD-3-Clause. Third-party notices (FFmpeg/LGPLv2+, FFMS2, BestSource, libass, Hunspell, HarfBuzz, FriBidi, Lua 5.1) in THIRD_PARTY.md / licenses/.")
                 .is_some()

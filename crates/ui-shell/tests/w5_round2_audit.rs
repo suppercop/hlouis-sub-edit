@@ -380,7 +380,7 @@ fn toolbar_buttons_expose_accesskit_labels_and_invoke_commands() {
     let mut harness = make_harness(&shell);
     harness.run();
 
-    // Spot-check buttons across the 25-icon, 6-cluster main toolbar (W17-16).
+    // Spot-check buttons across the 27-icon, 7-cluster main toolbar (W18-UI-12).
     for label in [
         "New subtitles (Ctrl+N)",
         "Open subtitles (Ctrl+O)",
@@ -391,6 +391,8 @@ fn toolbar_buttons_expose_accesskit_labels_and_invoke_commands() {
         "Shift to Current Frame (Ctrl+6)",
         "Shift Times (Ctrl+I)",
         "Timing Post-Processor",
+        "Save Video Screenshot (with Subtitles)",
+        "Save Raw Video Frame (without Subtitles)",
         "Undo (Ctrl+Z)",
         "Find & Replace (Ctrl+H)",
         "Styles Manager",

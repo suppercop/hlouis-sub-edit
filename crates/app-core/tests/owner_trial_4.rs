@@ -152,7 +152,7 @@ fn p9_10_title_shows_both_video_and_audio_indexing_and_clears_independently() {
     app.handle_media_event(app_core::media::MediaEvent::Status(
         "Decoding audio 75%".to_owned(),
     ));
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 18");
     assert!((app.shell.video_indexing_ratio.expect("video ratio") - 0.42).abs() < 1e-4);
     assert!((app.shell.audio_indexing_ratio.expect("audio ratio") - 0.75).abs() < 1e-4);
 
@@ -162,7 +162,7 @@ fn p9_10_title_shows_both_video_and_audio_indexing_and_clears_independently() {
 
     app.handle_media_event(app_core::media::MediaEvent::AudioReady { duration_ms: 5_000 });
     assert!(app.shell.audio_indexing_ratio.is_none());
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 18");
 }
 
 #[test]

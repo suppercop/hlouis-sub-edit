@@ -659,10 +659,9 @@ pub(crate) fn capture_video_frame_rgba(
         } else {
             app.shell.doc.script()
         };
-        drop(
-            app.renderer
-                .render_over_frame(script, time_ms, w, h, &mut rgba),
-        );
+        app.renderer
+            .try_render_over_frame(script, time_ms, w, h, &mut rgba)
+            .map_err(AppError::Media)?;
     }
     Ok((w, h, rgba))
 }
@@ -819,8 +818,8 @@ pub(crate) fn save_audio_clip_dialog(
     let title = app
         .shell
         .catalog
-        .get("menu-aud-save-clip")
-        .unwrap_or("Save Selected Line Audio")
+        .get("grid-ctx-create-audio-clip")
+        .unwrap_or("Create audio clip")
         .trim_end_matches("...")
         .to_owned();
     let Some(dest) = app
@@ -844,11 +843,15 @@ fn prepare_export_job_work(
     dest: &Path,
     start_ms: i64,
     end_ms: i64,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Option<ExportJobWork>, AppError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::Audio("WAV export cancelled.".to_owned()));
+    }
     if let Some(prepared) = audio.prepare_wav_export(dest, start_ms, end_ms) {
         return Ok(Some(ExportJobWork::Prepared(prepared)));
     }
-    if let Some(clip_factory) = audio.prepare_clip_reader() {
+    if let Some(clip_factory) = audio.prepare_clip_reader_with_cancel(Arc::clone(cancel)) {
         let sr = audio.sample_rate().max(1);
         let ch = audio.channels().max(1);
         let dur_ms = audio.duration_ms().max(0);
@@ -870,7 +873,8 @@ fn prepare_export_job_work(
             .map_err(AppError::Audio)?;
         return Ok(Some(ExportJobWork::ClipFactory(clip_factory)));
     }
-    if audio.open_clip_reader().is_some() {
+    if let Some(res) = audio.open_clip_reader_with_cancel(cancel) {
+        let _ = res;
         return Ok(None);
     }
     let sr = audio.sample_rate().max(1);
@@ -934,7 +938,9 @@ pub(crate) fn start_background_wav_export(
         .audio
         .as_deref()
         .ok_or_else(|| AppError::Audio("no audio source is loaded".to_owned()))?;
-    let Some(work) = prepare_export_job_work(audio, dest, start_ms, end_ms)? else {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let Some(work) = prepare_export_job_work(audio, dest, start_ms, end_ms, &worker_cancel)? else {
         let dur_ms = audio.duration_ms().max(0);
         if dur_ms <= 0 || start_ms >= dur_ms {
             return Err(AppError::Audio(format!(
@@ -951,9 +957,6 @@ pub(crate) fn start_background_wav_export(
         app.notify_status(msg);
         return Ok(());
     };
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     let dest_job = dest.to_path_buf();
     let handle = std::thread::Builder::new()
@@ -1174,7 +1177,12 @@ pub(crate) fn poll_background_frame_check(app: &mut EditorApp) {
             fc.checking = false;
             fc.has_run = true;
             fc.error = Some(err.clone());
-            app.notify_error(format!("Frame check failed: {err}"));
+            let msg = app.fmt_msg(
+                "err-frame-check-failed",
+                &[("error", &err)],
+                &format!("Frame check failed: {err}"),
+            );
+            app.notify_error(msg);
         }
         Err(mpsc::TryRecvError::Empty) => {
             app.transport.frame_check_rx = Some((inst, rev, vgen, rx));
@@ -1557,5 +1565,125 @@ mod tests {
         let res = write_clip_reader_wav_cancellable(&out_wav, &mut reader, 0, 5_000_000, &cancel);
         assert!(res.is_err());
         assert!(!out_wav.exists());
+    }
+
+    #[test]
+    fn opus21_try_render_over_frame_error_propagates() {
+        use keyframes::Timecodes;
+
+        struct FailingSubRenderer;
+        impl crate::media::SubtitleRenderer for FailingSubRenderer {
+            fn render_over_frame(
+                &self,
+                _script: &ass_core::ScriptFile,
+                _time_ms: i64,
+                _width: u32,
+                _height: u32,
+                _frame_rgba: &mut [u8],
+            ) -> Vec<crate::media::SubtitleBBox> {
+                Vec::new()
+            }
+            fn try_render_over_frame(
+                &self,
+                _script: &ass_core::ScriptFile,
+                _time_ms: i64,
+                _width: u32,
+                _height: u32,
+                _frame_rgba: &mut [u8],
+            ) -> Result<Vec<crate::media::SubtitleBBox>, String> {
+                Err("simulated libass render failure".to_owned())
+            }
+        }
+
+        struct RawFallbackVideo(Timecodes);
+        impl crate::media::VideoProvider for RawFallbackVideo {
+            fn width(&self) -> u32 {
+                4
+            }
+            fn height(&self) -> u32 {
+                2
+            }
+            fn frame_count(&self) -> u32 {
+                4
+            }
+            fn timecodes(&self) -> &Timecodes {
+                &self.0
+            }
+            fn keyframes(&self) -> &[u32] {
+                &[0]
+            }
+            fn frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
+                None
+            }
+            fn raw_frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
+                static RAW: [u8; 4 * 2 * 4] = [0xAA; 4 * 2 * 4];
+                Some(&RAW)
+            }
+        }
+
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("tc");
+        let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
+        app.shell.attach_video(tc.clone(), 4, vec![0], 4, 2);
+        app.video = Box::new(RawFallbackVideo(tc));
+        app.renderer = Box::new(FailingSubRenderer);
+        let err = capture_video_frame_rgba(&mut app, false)
+            .expect_err("Opus #21: render error must propagate instead of saving raw frame");
+        assert!(err.to_string().contains("simulated libass render failure"));
+    }
+
+    #[test]
+    fn opus30_wav_prepare_cancel_uses_job_cancel_flag() {
+        use audio_peaks::PeakBucket;
+
+        struct CancelSpyAudio(Arc<AtomicBool>);
+        impl crate::media::AudioProvider for CancelSpyAudio {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn duration_ms(&self) -> i64 {
+                5_000
+            }
+            fn read_mono_i16(&self, _start_sample: usize, _count: usize, _out: &mut Vec<i16>) {}
+            fn query_peaks_into(
+                &self,
+                _start_ms: i64,
+                _end_ms: i64,
+                _width_px: usize,
+                _out: &mut Vec<PeakBucket>,
+            ) {
+            }
+            fn prepare_clip_reader_with_cancel(
+                &self,
+                job_cancel: Arc<AtomicBool>,
+            ) -> Option<crate::media::ClipReaderFactory> {
+                self.0.store(true, Ordering::SeqCst);
+                Some(Box::new(move || {
+                    if job_cancel.load(Ordering::Acquire) {
+                        Err("cancelled via WavExportJob".to_owned())
+                    } else {
+                        Err("unexpected non-cancelled call".to_owned())
+                    }
+                }))
+            }
+        }
+
+        let saw_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let aud = CancelSpyAudio(Arc::clone(&saw_flag));
+        let work = prepare_export_job_work(&aud, Path::new("out.wav"), 0, 1_000, &cancel_flag)
+            .expect("work")
+            .expect("clip factory");
+        assert!(saw_flag.load(Ordering::SeqCst));
+        cancel_flag.store(true, Ordering::SeqCst);
+        match work {
+            ExportJobWork::ClipFactory(f) => {
+                let err = f().err().expect("cancelled job error");
+                assert!(err.contains("cancelled via WavExportJob"));
+            }
+            _ => panic!("expected ClipFactory work"),
+        }
     }
 }

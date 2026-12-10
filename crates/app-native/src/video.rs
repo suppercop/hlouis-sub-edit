@@ -2419,6 +2419,12 @@ impl VideoProvider for NativeVideo {
     fn display_rotation_deg(&self) -> i32 {
         self.effective_rotation_deg()
     }
+    fn set_manual_rotation_override(&mut self, rotation_deg: Option<i32>) {
+        Self::set_manual_rotation_override(self, rotation_deg);
+    }
+    fn snapshot_applied_rotation_deg(&self) -> i32 {
+        Self::snapshot_applied_rotation_deg(self)
+    }
     fn set_hdr_display_mode(&mut self, mode: settings::HdrDisplayMode) {
         if self.hdr_mode != mode {
             self.hdr_mode = mode;

@@ -2,7 +2,6 @@
 //! (`#50` & `#53`) connecting `mkv-import` / `ui-mkv-import` to `EditorApp`.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -358,7 +357,13 @@ pub fn cancel_mkv_jobs(app: &mut EditorApp) {
     if was_initial_scan && app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
         app.shell.dialogs.open = None;
         app.last_open_dialog = None;
-        app.notify_status("MKV scan cancelled");
+        let msg = app
+            .shell
+            .catalog
+            .get("status-mkv-scan-cancelled")
+            .unwrap_or("MKV scan cancelled")
+            .to_owned();
+        app.notify_status(msg);
     }
 }
 
@@ -396,13 +401,21 @@ fn attach_extra_separate_mkv_tracks(
             .iter()
             .map(|(t, _)| format!("#{}", t.number))
             .collect();
-        let note = format!(
-            "Loaded first track in main editor and track #{} in Secondary Subtitle; {} additional track(s) skipped: {}",
-            sec_info.number,
-            skipped.len(),
-            skipped.join(", ")
+        let track_s = sec_info.number.to_string();
+        let skipped_cnt_s = skipped.len().to_string();
+        let skipped_list = skipped.join(", ");
+        let note = app.fmt_msg(
+            "warn-mkv-extra-tracks-skipped",
+            &[
+                ("track", &track_s),
+                ("count", &skipped_cnt_s),
+                ("skipped", &skipped_list),
+            ],
+            &format!(
+                "Loaded first track in main editor and track #{track_s} in Secondary Subtitle; {skipped_cnt_s} additional track(s) skipped: {skipped_list}"
+            ),
         );
-        app.shell.dialogs.log_lines.push(format!("WARN  {note}"));
+        app.push_log_line(format!("WARN  {note}"));
         match app.shell.mkv_dialog.status_warning {
             Some(ref mut existing) => {
                 existing.push_str("; ");
@@ -490,8 +503,16 @@ pub(crate) fn apply_imported_mkv_output(
         msg = format!("Imported {imported_lines} subtitle line(s) from '{path_disp}'");
     }
     if !app.shell.mkv_dialog.import_warnings.is_empty() {
-        let w_len = app.shell.mkv_dialog.import_warnings.len();
-        let _ = write!(msg, " ({w_len} warning(s))");
+        let w_len = app.shell.mkv_dialog.import_warnings.len().to_string();
+        let suffix = app.fmt_msg(
+            "status-mkv-warnings-suffix",
+            &[("count", &w_len)],
+            &format!("({w_len} warning(s))"),
+        );
+        if !msg.is_empty() && !msg.ends_with(' ') {
+            msg.push(' ');
+        }
+        msg.push_str(suffix.trim_start());
     }
     app.notify_status(msg);
 
@@ -542,7 +563,13 @@ fn poll_scan_job(app: &mut EditorApp) {
             app.shell.dialogs.open = None;
             app.last_open_dialog = None;
         }
-        app.notify_status("MKV scan cancelled");
+        let msg = app
+            .shell
+            .catalog
+            .get("status-mkv-scan-cancelled")
+            .unwrap_or("MKV scan cancelled")
+            .to_owned();
+        app.notify_status(msg);
         return;
     }
     app.shell.mkv_dialog.progress =
@@ -558,43 +585,16 @@ fn poll_scan_job(app: &mut EditorApp) {
             if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
                 || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
             {
-                app.notify_status("MKV scan cancelled");
+                let msg = app
+                    .shell
+                    .catalog
+                    .get("status-mkv-scan-cancelled")
+                    .unwrap_or("MKV scan cancelled")
+                    .to_owned();
+                app.notify_status(msg);
                 return;
             }
-            match res {
-                MkvScanResult::AutoImported {
-                    path,
-                    output,
-                    warnings,
-                } => {
-                    if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings) {
-                        app.notify_error(format!("MKV import failed: {err}"));
-                    }
-                }
-                MkvScanResult::ShowPicker { path, picker } => {
-                    let cancel = Arc::clone(&app.shell.mkv_dialog.cancel_flag);
-                    cancel.store(false, Ordering::Relaxed);
-                    app.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
-                    app.shell.mkv_dialog.cancel_flag = cancel;
-                    app.mkv_source_path = Some(path);
-                    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
-                    app.last_open_dialog = app.shell.dialogs.open;
-                }
-                MkvScanResult::Cancelled => {
-                    if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
-                        app.shell.dialogs.open = None;
-                        app.last_open_dialog = None;
-                    }
-                    app.notify_status("MKV scan cancelled");
-                }
-                MkvScanResult::Err(err) => {
-                    if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
-                        app.shell.dialogs.open = None;
-                        app.last_open_dialog = None;
-                    }
-                    crate::file_menu::show_error_loading_modal(app, &err);
-                }
-            }
+            handle_mkv_scan_result(app, res);
         }
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => {
@@ -602,6 +602,49 @@ fn poll_scan_job(app: &mut EditorApp) {
                 retire_handle(app, done_job.handle.take());
             }
             app.shell.mkv_dialog.in_progress = false;
+        }
+    }
+}
+
+fn handle_mkv_scan_result(app: &mut EditorApp, res: MkvScanResult) {
+    match res {
+        MkvScanResult::AutoImported {
+            path,
+            output,
+            warnings,
+        } => {
+            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings) {
+                app.notify_error(format!("MKV import failed: {err}"));
+            }
+        }
+        MkvScanResult::ShowPicker { path, picker } => {
+            let cancel = Arc::clone(&app.shell.mkv_dialog.cancel_flag);
+            cancel.store(false, Ordering::Relaxed);
+            app.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
+            app.shell.mkv_dialog.cancel_flag = cancel;
+            app.mkv_source_path = Some(path);
+            app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+            app.last_open_dialog = app.shell.dialogs.open;
+        }
+        MkvScanResult::Cancelled => {
+            if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
+                app.shell.dialogs.open = None;
+                app.last_open_dialog = None;
+            }
+            let msg = app
+                .shell
+                .catalog
+                .get("status-mkv-scan-cancelled")
+                .unwrap_or("MKV scan cancelled")
+                .to_owned();
+            app.notify_status(msg);
+        }
+        MkvScanResult::Err(err) => {
+            if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
+                app.shell.dialogs.open = None;
+                app.last_open_dialog = None;
+            }
+            crate::file_menu::show_error_loading_modal(app, &err);
         }
     }
 }
@@ -685,7 +728,13 @@ fn poll_import_job(app: &mut EditorApp) {
             retire_handle(app, cancelled_job.handle.take());
         }
         app.shell.mkv_dialog.in_progress = false;
-        app.notify_status("MKV import cancelled");
+        let msg = app
+            .shell
+            .catalog
+            .get("status-mkv-import-cancelled")
+            .unwrap_or("MKV import cancelled")
+            .to_owned();
+        app.notify_status(msg);
         return;
     }
     app.shell.mkv_dialog.progress =
@@ -702,7 +751,13 @@ fn poll_import_job(app: &mut EditorApp) {
             if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
                 || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
             {
-                app.notify_status("MKV import cancelled");
+                let msg = app
+                    .shell
+                    .catalog
+                    .get("status-mkv-import-cancelled")
+                    .unwrap_or("MKV import cancelled")
+                    .to_owned();
+                app.notify_status(msg);
                 return;
             }
             match res {
@@ -713,7 +768,13 @@ fn poll_import_job(app: &mut EditorApp) {
                     app.transport.invalidate();
                 }
                 Err(ref err) if is_import_cancelled(err) => {
-                    app.notify_status("MKV import cancelled");
+                    let msg = app
+                        .shell
+                        .catalog
+                        .get("status-mkv-import-cancelled")
+                        .unwrap_or("MKV import cancelled")
+                        .to_owned();
+                    app.notify_status(msg);
                 }
                 Err(err) => {
                     app.shell.mkv_dialog.record_import_result_with_warnings(
