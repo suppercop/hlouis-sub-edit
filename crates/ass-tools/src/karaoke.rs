@@ -67,8 +67,9 @@ impl KaraokeSyllable {
         }
     }
 
-    #[inline]
-    fn clear_raw_original(&mut self) {
+    #[cold]
+    #[inline(never)]
+    fn clear_raw_original_slow(&mut self) {
         if let Some(ref mut ext) = self.extra {
             if ext.inline_tags.is_empty() {
                 self.extra = None;
@@ -79,15 +80,21 @@ impl KaraokeSyllable {
     }
 
     /// Updates the syllable's duration in centiseconds and invalidates cached raw text.
+    #[inline]
     pub fn set_duration_cs(&mut self, duration_cs: u32) {
         self.duration_cs = duration_cs;
-        self.clear_raw_original();
+        if self.extra.is_some() {
+            self.clear_raw_original_slow();
+        }
     }
 
     /// Updates the syllable's text and invalidates cached raw text.
+    #[inline]
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
-        self.clear_raw_original();
+        if self.extra.is_some() {
+            self.clear_raw_original_slow();
+        }
     }
 }
 

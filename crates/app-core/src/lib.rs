@@ -6981,9 +6981,9 @@ impl EditorApp {
             })
             .map_err(|e| AppError::Edit(e.to_string()))?;
 
-        // Wait briefly (50 ms) so small/fast scripts finish synchronously in < 1 ms without
+        // Wait briefly (150 ms) so small/fast scripts finish synchronously in < 1 ms without
         // flashing the progress modal, while heavy scripts run off-thread with live Cancel (`Opus #47`).
-        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(outcome) => {
                 let _ = handle.join();
                 let (out_script, report) = outcome.map_err(AppError::Edit)?;
@@ -7029,6 +7029,12 @@ impl EditorApp {
             handle: Some(handle),
         });
         self.poll_kara_templater_job()
+    }
+
+    /// Returns `true` when an off-thread Karaoke Templater job is currently active (`Opus #47`).
+    #[must_use]
+    pub const fn is_kara_templater_running(&self) -> bool {
+        self.kara_templater_job.is_some()
     }
 
     pub(crate) fn poll_kara_templater_job(&mut self) -> Result<(), AppError> {

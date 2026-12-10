@@ -9,7 +9,7 @@ use egui::{
 use std::sync::Arc;
 use ui_theme::{snap_px, snap_rect_px};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct VisualsHudColors {
     pub card_bg: Color32,
     pub well_bg: Color32,
@@ -19,6 +19,25 @@ pub(crate) struct VisualsHudColors {
     pub accent: Color32,
     pub text_primary: Color32,
     pub is_dark: bool,
+}
+
+#[inline]
+pub(crate) fn snap_px_inv(v: f32, ppp: f32, inv_ppp: f32) -> f32 {
+    (v * ppp).round() * inv_ppp
+}
+
+#[inline]
+pub(crate) fn snap_rect_px_inv(rect: Rect, ppp: f32, inv_ppp: f32) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(
+            snap_px_inv(rect.min.x, ppp, inv_ppp),
+            snap_px_inv(rect.min.y, ppp, inv_ppp),
+        ),
+        egui::pos2(
+            snap_px_inv(rect.max.x, ppp, inv_ppp),
+            snap_px_inv(rect.max.y, ppp, inv_ppp),
+        ),
+    )
 }
 
 #[inline]
@@ -57,6 +76,66 @@ pub(crate) fn hud_colors_from_visuals(v: &egui::Visuals) -> VisualsHudColors {
     }
 }
 
+#[inline]
+fn elevation_edge_quads_inv(
+    snapped_rect: Rect,
+    colors: &VisualsHudColors,
+    tier: u8,
+    rounding: f32,
+    ppp: f32,
+    inv_ppp: f32,
+) -> Option<[(Rect, Color32); 2]> {
+    if !snapped_rect.is_finite() || snapped_rect.width() <= 2.0 || snapped_rect.height() <= 2.0 {
+        return None;
+    }
+    let one_px = inv_ppp;
+    let x_pad = (rounding.clamp(0.0, 12.0) * 0.45).max(one_px);
+    let x0 = snapped_rect.min.x + x_pad;
+    let x1 = snapped_rect.max.x - x_pad;
+    if x1 <= x0 {
+        return None;
+    }
+    let top_y = snap_px_inv(snapped_rect.min.y + one_px * 1.5, ppp, inv_ppp);
+    let bot_y = snap_px_inv(snapped_rect.max.y - one_px * 1.5, ppp, inv_ppp);
+    if bot_y <= top_y {
+        return None;
+    }
+    let (top_col, bot_col) = if tier == 0 {
+        let catch = Color32::from_rgba_unmultiplied(
+            colors.top_highlight.r(),
+            colors.top_highlight.g(),
+            colors.top_highlight.b(),
+            colors.top_highlight.a() >> 1,
+        );
+        (colors.inner_shadow, catch)
+    } else {
+        (colors.top_highlight, colors.inner_shadow)
+    };
+    Some([
+        (
+            Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
+            top_col,
+        ),
+        (
+            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
+            bot_col,
+        ),
+    ])
+}
+
+#[inline]
+fn elevation_edge_quads(
+    rect: Rect,
+    colors: &VisualsHudColors,
+    tier: u8,
+    rounding: f32,
+    ppp: f32,
+) -> Option<[(Rect, Color32); 2]> {
+    let inv_ppp = 1.0 / ppp;
+    let r = snap_rect_px_inv(rect, ppp, inv_ppp);
+    elevation_edge_quads_inv(r, colors, tier, rounding, ppp, inv_ppp)
+}
+
 /// Paints crisp `1 px` physical-pixel elevation edges (`tier 0` recessed well, `tier 2` raised card,
 /// `tier 3+` modal rim) without heap allocation or stroke-path tessellation.
 pub(crate) fn paint_visuals_elevation_edges(
@@ -70,7 +149,8 @@ pub(crate) fn paint_visuals_elevation_edges(
     paint_visuals_elevation_edges_ppp(painter, rect, colors, tier, rounding, ppp);
 }
 
-fn paint_visuals_elevation_edges_ppp(
+#[inline]
+pub(crate) fn paint_visuals_elevation_edges_ppp(
     painter: &egui::Painter,
     rect: Rect,
     colors: &VisualsHudColors,
@@ -78,55 +158,32 @@ fn paint_visuals_elevation_edges_ppp(
     rounding: f32,
     ppp: f32,
 ) {
-    if !rect.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
-        return;
+    if let Some([(q0, c0), (q1, c1)]) = elevation_edge_quads(rect, colors, tier, rounding, ppp) {
+        painter.rect_filled(q0, CornerRadius::ZERO, c0);
+        painter.rect_filled(q1, CornerRadius::ZERO, c1);
     }
-    let r = snap_rect_px(rect, ppp);
-    let one_px = 1.0 / ppp;
-    let x_pad = (rounding.clamp(0.0, 12.0) * 0.45).max(one_px);
-    let x0 = r.min.x + x_pad;
-    let x1 = r.max.x - x_pad;
-    if x1 <= x0 {
-        return;
-    }
-    let top_y = snap_px(r.min.y + one_px * 1.5, ppp);
-    let bot_y = snap_px(r.max.y - one_px * 1.5, ppp);
-    if bot_y <= top_y {
-        return;
-    }
-    if tier == 0 {
-        painter.rect_filled(
-            Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
-            CornerRadius::ZERO,
-            colors.inner_shadow,
-        );
-        let catch = Color32::from_rgba_unmultiplied(
-            colors.top_highlight.r(),
-            colors.top_highlight.g(),
-            colors.top_highlight.b(),
-            colors.top_highlight.a() >> 1,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
-            CornerRadius::ZERO,
-            catch,
-        );
-    } else {
-        painter.rect_filled(
-            Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
-            CornerRadius::ZERO,
-            colors.top_highlight,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
-            CornerRadius::ZERO,
-            colors.inner_shadow,
-        );
+}
+
+#[inline]
+pub(crate) fn push_visuals_elevation_edges_shapes(
+    shapes: &mut Vec<Shape>,
+    snapped_rect: Rect,
+    colors: &VisualsHudColors,
+    tier: u8,
+    rounding: f32,
+    ppp: f32,
+    inv_ppp: f32,
+) {
+    if let Some([(q0, c0), (q1, c1)]) =
+        elevation_edge_quads_inv(snapped_rect, colors, tier, rounding, ppp, inv_ppp)
+    {
+        shapes.push(Shape::rect_filled(q0, CornerRadius::ZERO, c0));
+        shapes.push(Shape::rect_filled(q1, CornerRadius::ZERO, c1));
     }
 }
 
 /// Populates a pre-reserved `Shape::Noop` slot for a Tier 2 Cyber-HUD card background behind children
-/// and draws snapped elevation edges, performing zero heap allocations.
+/// and paints snapped elevation edges, performing zero heap allocations.
 pub(crate) fn finish_no_alloc_card_slot(
     ui: &Ui,
     bg_slot: egui::layers::ShapeIdx,
@@ -135,7 +192,8 @@ pub(crate) fn finish_no_alloc_card_slot(
     rounding: f32,
 ) {
     let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
-    let r = snap_rect_px(rect, ppp);
+    let inv_ppp = 1.0 / ppp;
+    let r = snap_rect_px_inv(rect, ppp, inv_ppp);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let cr = CornerRadius::same(rounding.round().clamp(0.0, 12.0) as u8);
     let painter = ui.painter();
@@ -145,11 +203,163 @@ pub(crate) fn finish_no_alloc_card_slot(
             r,
             cr,
             colors.card_bg,
-            Stroke::new(1.0 / ppp, colors.border),
+            Stroke::new(inv_ppp, colors.border),
             egui::StrokeKind::Inside,
         )),
     );
     paint_visuals_elevation_edges_ppp(painter, r, colors, 2, rounding, ppp);
+}
+
+/// Metadata needed to emit section header quads later (or compare cached geometry on steady frames).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct HeaderQuadSpec {
+    pub raw_rect: Rect,
+    pub galley_w: f32,
+    pub visible: bool,
+}
+
+#[inline]
+fn header_quads_inv(
+    raw_rect: Rect,
+    galley_w: f32,
+    ppp: f32,
+    inv_ppp: f32,
+) -> (Rect, Option<Rect>, Option<Rect>, f32, f32) {
+    let rect = snap_rect_px_inv(raw_rect, ppp, inv_ppp);
+    let one_px = inv_ppp;
+    let bar_x = snap_px_inv(rect.min.x + 1.0, ppp, inv_ppp);
+    let bar_top = snap_px_inv(rect.min.y + 2.0, ppp, inv_ppp);
+    let bar_bot = snap_px_inv(rect.max.y - 2.0, ppp, inv_ppp);
+    let bar_rect = Rect::from_min_max(
+        egui::pos2(bar_x, bar_top),
+        egui::pos2(snap_px_inv(bar_x + 3.0, ppp, inv_ppp), bar_bot),
+    );
+    let text_x = snap_px_inv(bar_rect.max.x + 6.0, ppp, inv_ppp);
+    let rule_x0 = snap_px_inv(text_x + galley_w + 8.0, ppp, inv_ppp);
+    let rule_x1 = rect.max.x - 1.0;
+    let (lead_rect, rest_rect) = if rule_x1 > rule_x0 + 4.0 {
+        let rule_y = snap_px_inv(rect.center().y, ppp, inv_ppp);
+        let lead_x = (rule_x0 + 14.0).min(rule_x1);
+        let lr = Rect::from_min_max(
+            egui::pos2(rule_x0, rule_y),
+            egui::pos2(lead_x, rule_y + one_px),
+        );
+        let rr = (rule_x1 > lead_x).then(|| {
+            Rect::from_min_max(
+                egui::pos2(lead_x, rule_y),
+                egui::pos2(rule_x1, rule_y + one_px),
+            )
+        });
+        (Some(lr), rr)
+    } else {
+        (None, None)
+    };
+    (bar_rect, lead_rect, rest_rect, rect.max.x, text_x)
+}
+
+#[inline]
+pub(crate) fn push_visuals_section_header_quads_shapes(
+    shapes: &mut Vec<Shape>,
+    spec: HeaderQuadSpec,
+    colors: &VisualsHudColors,
+    ppp: f32,
+    inv_ppp: f32,
+) {
+    if !spec.visible {
+        return;
+    }
+    let (bar_rect, lead_rect, rest_rect, _, _) =
+        header_quads_inv(spec.raw_rect, spec.galley_w, ppp, inv_ppp);
+    shapes.push(Shape::rect_filled(
+        bar_rect,
+        CornerRadius::ZERO,
+        colors.accent,
+    ));
+    if let Some(lr) = lead_rect {
+        shapes.push(Shape::rect_filled(lr, CornerRadius::ZERO, colors.accent));
+    }
+    if let Some(rr) = rest_rect {
+        shapes.push(Shape::rect_filled(rr, CornerRadius::ZERO, colors.border));
+    }
+}
+
+/// Allocates section header space and prepares the cached galley shape without locking `Painter`.
+/// When `cached_spec` matches the allocated `raw_rect`, skips all `snap_px` calls completely.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_prepare_visuals_header_text_cached(
+    ui: &mut Ui,
+    galley: &Arc<egui::Galley>,
+    colors: &VisualsHudColors,
+    a11y: bool,
+    ppp: f32,
+    inv_ppp: f32,
+    cached_pos: Option<(HeaderQuadSpec, egui::Pos2, f32)>,
+    out_shapes: &mut Vec<Shape>,
+) -> (HeaderQuadSpec, egui::Pos2, f32) {
+    let text_h = galley.size().y.clamp(12.0, 28.0);
+    let row_h = (text_h + 4.0).ceil();
+    let min_w = (galley.size().x + 24.0).max(80.0);
+    let avail_w = if ui.available_width().is_finite() {
+        ui.available_width().max(min_w)
+    } else {
+        min_w
+    };
+    let (_, raw_rect) = ui.allocate_space(Vec2::new(avail_w, row_h));
+    let visible = ui.is_rect_visible(raw_rect);
+    let (text_pos, max_text_w) = if let Some((prev_spec, prev_pos, prev_max_w)) = cached_pos
+        && prev_spec.raw_rect == raw_rect
+        && (prev_spec.galley_w - galley.size().x).abs() <= f32::EPSILON
+    {
+        (prev_pos, prev_max_w)
+    } else {
+        let rect_x0 = snap_px_inv(raw_rect.min.x, ppp, inv_ppp);
+        let bar_x = snap_px_inv(rect_x0 + 1.0, ppp, inv_ppp);
+        let bar_max_x = snap_px_inv(bar_x + 3.0, ppp, inv_ppp);
+        let text_x = snap_px_inv(bar_max_x + 6.0, ppp, inv_ppp);
+        let text_y = snap_px_inv(raw_rect.center().y - galley.size().y * 0.5, ppp, inv_ppp);
+        let rect_max_x = snap_px_inv(raw_rect.max.x, ppp, inv_ppp);
+        let max_text_w = (rect_max_x - text_x - 4.0).max(0.0);
+        (egui::Pos2::new(text_x, text_y), max_text_w)
+    };
+    if visible && !galley.is_empty() {
+        if galley.size().x <= max_text_w {
+            out_shapes.push(Shape::galley(
+                text_pos,
+                Arc::clone(galley),
+                colors.text_primary,
+            ));
+        } else {
+            let text_clip = Rect::from_min_max(
+                egui::pos2(text_pos.x, raw_rect.min.y),
+                egui::pos2(text_pos.x + max_text_w, raw_rect.max.y),
+            );
+            let painter = ui.painter();
+            painter
+                .with_clip_rect(painter.clip_rect().intersect(text_clip))
+                .galley(text_pos, Arc::clone(galley), colors.text_primary);
+        }
+    }
+    if a11y {
+        let lbl_id = ui
+            .scope_id()
+            .with(("extra_fast_cyber_hdr", galley.text().len()));
+        let label_rect = Rect::from_min_size(
+            text_pos,
+            Vec2::new(galley.size().x.min(max_text_w), galley.size().y),
+        );
+        ui.interact(label_rect, lbl_id, Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Label, true, galley.text()));
+    }
+    (
+        HeaderQuadSpec {
+            raw_rect,
+            galley_w: galley.size().x,
+            visible,
+        },
+        text_pos,
+        max_text_w,
+    )
 }
 
 /// Paints an Accel World chamfered section header using a pre-cached [`Arc<egui::Galley>`] with
@@ -184,7 +394,6 @@ pub(crate) fn fast_paint_visuals_section_header(
     let max_text_w = (rect.max.x - text_x - 4.0).max(0.0);
     if ui.is_rect_visible(raw_rect) {
         let painter = ui.painter();
-        painter.rect_filled(bar_rect, CornerRadius::ZERO, colors.accent);
         if galley.size().x <= max_text_w {
             painter.galley(
                 egui::Pos2::new(text_x, text_y),
@@ -209,6 +418,7 @@ pub(crate) fn fast_paint_visuals_section_header(
         if rule_x1 > rule_x0 + 4.0 {
             let rule_y = snap_px(rect.center().y, ppp);
             let lead_x = (rule_x0 + 14.0).min(rule_x1);
+            painter.rect_filled(bar_rect, CornerRadius::ZERO, colors.accent);
             painter.rect_filled(
                 Rect::from_min_max(
                     egui::pos2(rule_x0, rule_y),
@@ -227,20 +437,24 @@ pub(crate) fn fast_paint_visuals_section_header(
                     colors.border,
                 );
             }
+        } else {
+            painter.rect_filled(bar_rect, CornerRadius::ZERO, colors.accent);
         }
     }
-    let lbl_id = ui
-        .scope_id()
-        .with(("extra_fast_cyber_hdr", galley.text().len()));
     if a11y {
+        let lbl_id = ui
+            .scope_id()
+            .with(("extra_fast_cyber_hdr", galley.text().len()));
         let label_rect = Rect::from_min_size(
             egui::pos2(text_x, text_y),
             Vec2::new(galley.size().x.min(max_text_w), galley.size().y),
         );
         ui.interact(label_rect, lbl_id, Sense::hover())
             .widget_info(|| WidgetInfo::labeled(Role::Label, true, galley.text()));
+        lbl_id
+    } else {
+        egui::Id::NULL
     }
-    lbl_id
 }
 
 pub(crate) fn paint_visuals_section_header(ui: &mut Ui, colors: &VisualsHudColors, title: &str) {

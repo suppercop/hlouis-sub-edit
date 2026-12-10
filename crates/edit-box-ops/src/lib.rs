@@ -59,6 +59,13 @@ impl TextSelection {
         {
             return Self { start, end };
         }
+        Self::clamped_slow(start, end, text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clamped_slow(start: usize, end: usize, text: &str) -> Self {
+        let len = text.len();
         let a = snap_char_boundary(text, start.min(len));
         let b = snap_char_boundary(text, end.min(len));
         if a <= b {
@@ -1209,13 +1216,21 @@ fn set_alignment_extradata_cold(
     res
 }
 
+#[inline(never)]
+fn set_alignment_slow(text: &str, selection: TextSelection, alignment: u8) -> TextEditResult {
+    if text.as_bytes().starts_with(b"{=") {
+        return set_alignment_extradata_cold(text, selection, alignment);
+    }
+    let sel = TextSelection::clamped(selection.start, selection.end, text);
+    set_alignment_body(text, sel, alignment)
+}
+
 /// Sets line alignment `\an1..=9` in the leading override block (matching libass/Aegisub, where
 /// `\an` is line-global and always placed in the first block at byte 0). Strips any conflicting
 /// `\an` and legacy `\a<N>` alignment tags across the line and preserves leading `{=<id>}` extradata.
 ///
 /// # Errors
 /// Returns [`EditBoxError::InvalidAlignment`] if `alignment` is not in `1..=9`.
-#[allow(clippy::too_many_lines)]
 pub fn set_alignment(
     text: &str,
     selection: TextSelection,
@@ -1224,15 +1239,37 @@ pub fn set_alignment(
     if !(1..=9).contains(&alignment) {
         return Err(EditBoxError::InvalidAlignment(alignment));
     }
-    if text.as_bytes().starts_with(b"{=") {
-        return Ok(set_alignment_extradata_cold(text, selection, alignment));
+    let bytes = text.as_bytes();
+    if bytes.len() >= 6
+        && bytes[0] == b'{'
+        && bytes[1] == b'\\'
+        && bytes[2] == b'a'
+        && bytes[3] == b'n'
+        && bytes[4] == b'0' + alignment
+    {
+        let fast_noop = if bytes[5] == b'}' {
+            true
+        } else if bytes[5] == b'\\' {
+            if let Some(rel_close) = find_byte(&bytes[5..], b'}') {
+                !has_align_tag(&bytes[5..5 + rel_close])
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if fast_noop {
+            let sel = TextSelection::clamped(selection.start, selection.end, text);
+            return Ok(TextEditResult {
+                text: text.to_owned(),
+                selection: sel,
+            });
+        }
     }
-    let sel = TextSelection::clamped(selection.start, selection.end, text);
-    Ok(set_alignment_body(text, sel, alignment))
+    Ok(set_alignment_slow(text, selection, alignment))
 }
 
-#[allow(clippy::inline_always, clippy::too_many_lines)]
-#[inline(always)]
+#[allow(clippy::too_many_lines)]
 fn set_alignment_body(text: &str, sel: TextSelection, alignment: u8) -> TextEditResult {
     const AN_TAGS: [&str; 10] = [
         r"\an0", r"\an1", r"\an2", r"\an3", r"\an4", r"\an5", r"\an6", r"\an7", r"\an8", r"\an9",
@@ -2200,8 +2237,9 @@ fn apply_block_binary_dual(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn toggle_binary_tag(
+#[cold]
+#[inline(never)]
+fn toggle_binary_tag_extradata_cold(
     text: &str,
     sel: TextSelection,
     tag_byte: u8,
@@ -2209,7 +2247,7 @@ fn toggle_binary_tag(
     styles: &[AssStyle],
     base_flag_of: fn(&AssStyle) -> bool,
 ) -> TextEditResult {
-    let (prefix, body, prefix_len) = split_extradata_prefix(text);
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
     if prefix_len == 0 {
         return toggle_binary_tag_body(
             text,
@@ -2220,6 +2258,7 @@ fn toggle_binary_tag(
             base_flag_of,
         );
     }
+    let (prefix, body) = text.split_at(prefix_len);
     let body_sel = TextSelection::clamped(
         sel.start.saturating_sub(prefix_len),
         sel.end.saturating_sub(prefix_len),
@@ -2245,6 +2284,28 @@ fn toggle_binary_tag(
     res
 }
 
+fn toggle_binary_tag(
+    text: &str,
+    sel: TextSelection,
+    tag_byte: u8,
+    active_style_name: &str,
+    styles: &[AssStyle],
+    base_flag_of: fn(&AssStyle) -> bool,
+) -> TextEditResult {
+    if text.as_bytes().starts_with(b"{=") {
+        return toggle_binary_tag_extradata_cold(
+            text,
+            sel,
+            tag_byte,
+            active_style_name,
+            styles,
+            base_flag_of,
+        );
+    }
+    toggle_binary_tag_body(text, sel, tag_byte, active_style_name, styles, base_flag_of)
+}
+
+#[inline]
 #[allow(clippy::too_many_lines)]
 fn toggle_binary_tag_body(
     text: &str,

@@ -364,6 +364,28 @@ struct StaticGalleys {
     help_btn: Arc<Galley>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct HudColorsKey {
+    panel_fill: Color32,
+    window_fill: Color32,
+    extreme_bg: Color32,
+    border: Color32,
+    hyperlink: Color32,
+    text_primary: Color32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HudQuadKey {
+    hdr0: crate::hud::HeaderQuadSpec,
+    hdr1: crate::hud::HeaderQuadSpec,
+    hdr2: crate::hud::HeaderQuadSpec,
+    act_rect_raw: egui::Rect,
+    dest_rect_raw: egui::Rect,
+    log_rect_raw: egui::Rect,
+    ppp_bits: u32,
+    colors: crate::hud::VisualsHudColors,
+}
+
 #[derive(Default)]
 struct FontsCheckUiCache {
     epoch: GalleyEpoch,
@@ -374,6 +396,13 @@ struct FontsCheckUiCache {
     script_folder_galley: Option<Arc<Galley>>,
     log_galleys: Vec<Arc<Galley>>,
     jump_galleys: Vec<(usize, Arc<Galley>)>,
+    hud_colors_key: Option<HudColorsKey>,
+    hud_colors: Option<crate::hud::VisualsHudColors>,
+    hud_quad_key: Option<HudQuadKey>,
+    hdr_pos_cached: Option<[(crate::hud::HeaderQuadSpec, egui::Pos2, f32); 3]>,
+    bg_shapes_cached: [Option<RectShape>; 3],
+    hud_shapes: Vec<Shape>,
+    frame_shapes: Vec<Shape>,
 }
 
 thread_local! {
@@ -569,6 +598,7 @@ impl FontsCheckUiCache {
 /// Lightweight radio button rendered directly on `ui` using a cached `Galley`, avoiding
 /// per-frame `WidgetText` wrapping, `add_enabled` child `Ui` scopes, and redundant AccessKit locks.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn fast_radio(
     ui: &mut Ui,
     current: &mut FontsCollectorMode,
@@ -576,6 +606,7 @@ fn fast_radio(
     enabled: bool,
     galley: &Arc<Galley>,
     a11y: bool,
+    out_shapes: &mut Vec<Shape>,
 ) -> Option<egui::Id> {
     let mut selected = *current == option;
     let icon_size = ui.spacing().icon_width;
@@ -621,35 +652,59 @@ fn fast_radio(
         }
         ui.visuals().widgets.noninteractive
     };
-    let painter = ui.painter();
     let center = egui::pos2(rect.min.x + icon_size * 0.5, rect.center().y);
     let radius = icon_size * 0.45;
-    painter.circle(center, radius, visuals.bg_fill, visuals.bg_stroke);
-    if selected {
-        painter.circle_filled(center, radius * 0.45, visuals.fg_stroke.color);
-    }
     let text_pos = egui::pos2(
         rect.min.x + icon_size + icon_spacing,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
+    out_shapes.push(Shape::Circle(egui::epaint::CircleShape {
+        center,
+        radius,
+        fill: visuals.bg_fill,
+        stroke: visuals.bg_stroke,
+    }));
+    if selected {
+        out_shapes.push(Shape::circle_filled(
+            center,
+            radius * 0.45,
+            visuals.fg_stroke.color,
+        ));
+    }
+    if !galley.is_empty() {
+        out_shapes.push(Shape::galley(
+            text_pos,
+            Arc::clone(galley),
+            visuals.text_color(),
+        ));
+    }
     enabled.then_some(id)
 }
 
 #[inline]
-fn paint_disabled_dest_box_in_rect(ui: &Ui, rect: egui::Rect, galley: &Arc<Galley>) {
+fn paint_disabled_dest_box_in_rect(
+    ui: &Ui,
+    rect: egui::Rect,
+    galley: &Arc<Galley>,
+    out_shapes: &mut Vec<Shape>,
+) {
     if ui.is_rect_visible(rect) {
         let visuals = ui.visuals();
-        let painter = ui.painter();
-        painter.rect(
+        out_shapes.push(Shape::Rect(RectShape::new(
             rect,
             visuals.widgets.noninteractive.corner_radius,
             visuals.extreme_bg_color,
             visuals.widgets.noninteractive.bg_stroke,
             egui::StrokeKind::Inside,
-        );
-        let text_pos = egui::pos2(rect.min.x + 6.0, rect.center().y - galley.size().y * 0.5);
-        painter.galley(text_pos, Arc::clone(galley), visuals.weak_text_color());
+        )));
+        if !galley.is_empty() {
+            let text_pos = egui::pos2(rect.min.x + 6.0, rect.center().y - galley.size().y * 0.5);
+            out_shapes.push(Shape::galley(
+                text_pos,
+                Arc::clone(galley),
+                visuals.weak_text_color(),
+            ));
+        }
     }
 }
 
@@ -670,6 +725,7 @@ fn fast_button_in_rect(
     enabled: bool,
     galley: &Arc<Galley>,
     a11y: bool,
+    out_shapes: Option<&mut Vec<Shape>>,
 ) -> bool {
     let (clicked, visuals) = if enabled || a11y {
         let sense = if enabled {
@@ -699,28 +755,54 @@ fn fast_button_in_rect(
         }
         (false, &ui.visuals().widgets.noninteractive)
     };
-    let painter = ui.painter();
-    painter.rect(
+    let bg_shape = Shape::Rect(RectShape::new(
         rect,
         visuals.corner_radius,
         visuals.weak_bg_fill,
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
-    );
-    let text_pos = egui::pos2(
-        rect.center().x - galley.size().x * 0.5,
-        rect.center().y - galley.size().y * 0.5,
-    );
-    painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
+    ));
+    if let Some(shapes) = out_shapes {
+        shapes.push(bg_shape);
+        if !galley.is_empty() {
+            let text_pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            shapes.push(Shape::galley(
+                text_pos,
+                Arc::clone(galley),
+                visuals.text_color(),
+            ));
+        }
+    } else {
+        let painter = ui.painter();
+        if galley.is_empty() {
+            painter.add(bg_shape);
+        } else {
+            let text_pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            let text_shape = Shape::galley(text_pos, Arc::clone(galley), visuals.text_color());
+            painter.extend([bg_shape, text_shape]);
+        }
+    }
     clicked
 }
 
 /// Paints a lightweight labeled button directly on `ui` using a cached `Galley`.
 #[inline]
-fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>, a11y: bool) -> bool {
+fn fast_button(
+    ui: &mut Ui,
+    enabled: bool,
+    galley: &Arc<Galley>,
+    a11y: bool,
+    out_shapes: Option<&mut Vec<Shape>>,
+) -> bool {
     let size = fast_button_size(ui, galley);
     let (id, rect) = ui.allocate_space(size);
-    fast_button_in_rect(ui, rect, id, enabled, galley, a11y)
+    fast_button_in_rect(ui, rect, id, enabled, galley, a11y, out_shapes)
 }
 
 /// Paints a lightweight cached label directly on `ui` without `WidgetText` overhead or `interact` locks.
@@ -772,26 +854,82 @@ pub fn show_fonts_check(
     };
     let log_wrap_w = (avail_w - 16.0).max(240.0);
 
+    let (ppp, esc_pressed) = ui.input(|i| {
+        (
+            i.pixels_per_point.clamp(0.5, 16.0),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let inv_ppp = 1.0 / ppp;
+
     FONTS_CHECK_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.sync(ui, state, catalog, log_wrap_w);
-        let cur_pass = ui.ctx().cumulative_pass_nr();
-        let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
-        cache.last_pass = cur_pass;
-        let Some(ref st) = cache.statics else {
+        let FontsCheckUiCache {
+            statics: Some(ref st),
+            ref mut last_pass,
+            ref script_folder_galley,
+            ref log_galleys,
+            ref jump_galleys,
+            ref mut hud_colors_key,
+            ref mut hud_colors,
+            ref mut hud_quad_key,
+            ref mut hdr_pos_cached,
+            ref mut bg_shapes_cached,
+            ref mut hud_shapes,
+            ref mut frame_shapes,
+            ..
+        } = *cache
+        else {
             return;
         };
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let just_opened = cur_pass.saturating_sub(*last_pass) > 1;
+        *last_pass = cur_pass;
 
         let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
-        let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
-        let group_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let visuals = ui.visuals();
+        let group_stroke = visuals.widgets.noninteractive.bg_stroke;
+        let text_color = visuals.text_color();
+        let colors_key = HudColorsKey {
+            panel_fill: visuals.panel_fill,
+            window_fill: visuals.window_fill,
+            extreme_bg: visuals.extreme_bg_color,
+            border: group_stroke.color,
+            hyperlink: visuals.hyperlink_color,
+            text_primary: visuals.override_text_color.unwrap_or(text_color),
+        };
+        let hud_colors = if *hud_colors_key == Some(colors_key)
+            && let Some(cached_colors) = *hud_colors
+        {
+            cached_colors
+        } else {
+            let computed = crate::hud::hud_colors_from_visuals(visuals);
+            *hud_colors_key = Some(colors_key);
+            *hud_colors = Some(computed);
+            computed
+        };
+
+        frame_shapes.clear();
+        if frame_shapes.capacity() < 48 {
+            frame_shapes.reserve(48);
+        }
 
         // 1. Action radio group (Tier 2 raised Cyber-HUD card, zero child Ui scopes / allocs)
         let bg_action = ui.painter().add(Shape::Noop);
         let act_top = ui.cursor().min;
         ui.add_space(2.0);
-        let _ =
-            crate::hud::fast_paint_visuals_section_header(ui, &st.action_group, &hud_colors, a11y);
+        let hdr0_entry = crate::hud::fast_prepare_visuals_header_text_cached(
+            ui,
+            &st.action_group,
+            &hud_colors,
+            a11y,
+            ppp,
+            inv_ppp,
+            hdr_pos_cached.as_ref().map(|a| a[0]),
+            frame_shapes,
+        );
+        let hdr0 = hdr0_entry.0;
         let first_id = fast_radio(
             ui,
             &mut state.mode,
@@ -799,6 +937,7 @@ pub fn show_fonts_check(
             true,
             &st.mode_check,
             a11y,
+            frame_shapes,
         );
         if just_opened && let Some(id) = first_id {
             ui.ctx().memory_mut(|m| m.request_focus(id));
@@ -810,6 +949,7 @@ pub fn show_fonts_check(
             true,
             &st.mode_folder,
             a11y,
+            frame_shapes,
         );
         fast_radio(
             ui,
@@ -818,6 +958,7 @@ pub fn show_fonts_check(
             !state.is_untitled,
             &st.mode_script_folder,
             a11y,
+            frame_shapes,
         );
         fast_radio(
             ui,
@@ -826,6 +967,7 @@ pub fn show_fonts_check(
             true,
             &st.mode_zip,
             a11y,
+            frame_shapes,
         );
         fast_radio(
             ui,
@@ -834,6 +976,7 @@ pub fn show_fonts_check(
             !state.running,
             &st.mode_attach,
             a11y,
+            frame_shapes,
         );
         fast_radio(
             ui,
@@ -842,21 +985,30 @@ pub fn show_fonts_check(
             !state.running,
             &st.mode_symlink,
             a11y,
+            frame_shapes,
         );
         ui.add_space(2.0);
         let act_rect = egui::Rect::from_min_max(
             act_top - Vec2::new(2.0, 0.0),
             egui::pos2(act_top.x + avail_w, ui.cursor().min.y),
         );
-        crate::hud::finish_no_alloc_card_slot(ui, bg_action, act_rect, &hud_colors, 4.0);
         ui.add_space(4.0);
 
         // 2. Destination group (Tier 2 raised Cyber-HUD card)
         let bg_dest = ui.painter().add(Shape::Noop);
         let dest_top = ui.cursor().min;
         ui.add_space(2.0);
-        let _ =
-            crate::hud::fast_paint_visuals_section_header(ui, &st.dest_group, &hud_colors, a11y);
+        let hdr1_entry = crate::hud::fast_prepare_visuals_header_text_cached(
+            ui,
+            &st.dest_group,
+            &hud_colors,
+            a11y,
+            ppp,
+            inv_ppp,
+            hdr_pos_cached.as_ref().map(|a| a[1]),
+            frame_shapes,
+        );
+        let hdr1 = hdr1_entry.0;
         let dest_enabled = !state.running
             && matches!(
                 state.mode,
@@ -875,7 +1027,7 @@ pub fn show_fonts_check(
                         !state.running,
                         egui::TextEdit::singleline(&mut state.destination).desired_width(edit_w),
                     );
-                    if fast_button(ui, dest_enabled, &st.browse_btn, a11y) {
+                    if fast_button(ui, dest_enabled, &st.browse_btn, a11y, None) {
                         action = FontsCheckAction::BrowseDestination;
                     }
                     if fast_button(
@@ -883,6 +1035,7 @@ pub fn show_fonts_check(
                         !state.running && open_folder_path.is_some(),
                         &st.open_dest_btn,
                         a11y,
+                        None,
                     ) && let Some(dir) = open_folder_path
                     {
                         action = FontsCheckAction::OpenDestinationFolder(dir);
@@ -893,7 +1046,7 @@ pub fn show_fonts_check(
             | FontsCollectorMode::AttachToSubtitles
             | FontsCollectorMode::CopyToScriptFolder => {
                 let box_galley = if state.mode == FontsCollectorMode::CopyToScriptFolder {
-                    cache.script_folder_galley.as_ref()
+                    script_folder_galley.as_ref()
                 } else {
                     Some(&st.na_text)
                 };
@@ -919,7 +1072,7 @@ pub fn show_fonts_check(
                         egui::pos2(x, row_rect.center().y - box_h * 0.5),
                         Vec2::new(box_w, box_h),
                     );
-                    paint_disabled_dest_box_in_rect(ui, box_rect, bg);
+                    paint_disabled_dest_box_in_rect(ui, box_rect, bg, frame_shapes);
                     x += box_w + gap;
                 }
                 let browse_rect = egui::Rect::from_min_size(
@@ -933,6 +1086,7 @@ pub fn show_fonts_check(
                     dest_enabled,
                     &st.browse_btn,
                     a11y,
+                    Some(frame_shapes),
                 ) {
                     action = FontsCheckAction::BrowseDestination;
                 }
@@ -948,6 +1102,7 @@ pub fn show_fonts_check(
                     !state.running && open_folder_path.is_some(),
                     &st.open_dest_btn,
                     a11y,
+                    Some(frame_shapes),
                 ) && let Some(dir) = open_folder_path
                 {
                     action = FontsCheckAction::OpenDestinationFolder(dir);
@@ -967,42 +1122,60 @@ pub fn show_fonts_check(
             dest_top - Vec2::new(2.0, 0.0),
             egui::pos2(dest_top.x + avail_w, ui.cursor().min.y),
         );
-        crate::hud::finish_no_alloc_card_slot(ui, bg_dest, dest_rect, &hud_colors, 4.0);
         ui.add_space(4.0);
 
         // 3. Log box (Tier 0 recessed well; zero ScrollArea when <= 8 items)
-        let _ = crate::hud::fast_paint_visuals_section_header(ui, &st.log_group, &hud_colors, a11y);
+        let hdr2_entry = crate::hud::fast_prepare_visuals_header_text_cached(
+            ui,
+            &st.log_group,
+            &hud_colors,
+            a11y,
+            ppp,
+            inv_ppp,
+            hdr_pos_cached.as_ref().map(|a| a[2]),
+            frame_shapes,
+        );
+        let hdr2 = hdr2_entry.0;
         let bg_log = ui.painter().add(Shape::Noop);
         let log_top = ui.cursor().min;
-        let total_log_items = cache.log_galleys.len() + cache.jump_galleys.len();
+        let total_log_items = log_galleys.len() + jump_galleys.len();
         let line_gap = ui.spacing().item_spacing.y;
         let mut total_log_h = 0.0_f32;
-        for (idx, g) in cache.log_galleys.iter().enumerate() {
+        for (idx, g) in log_galleys.iter().enumerate() {
             if idx > 0 {
                 total_log_h += line_gap;
             }
             total_log_h += g.size().y;
         }
-        if !cache.jump_galleys.is_empty() {
+        if !jump_galleys.is_empty() {
             #[allow(clippy::cast_precision_loss)]
-            let jumps_h =
-                (cache.jump_galleys.len() as f32) * (ui.spacing().interact_size.y + line_gap);
+            let jumps_h = (jump_galleys.len() as f32) * (ui.spacing().interact_size.y + line_gap);
             total_log_h += 4.0 + jumps_h;
         }
         if total_log_items <= 8 && total_log_h <= 185.0 {
-            if cache.log_galleys.is_empty() {
+            if log_galleys.is_empty() {
                 if state.report.is_none() {
-                    paint_galley_line(ui, &st.ready_text);
+                    let (_, rect) = ui.allocate_space(st.ready_text.size());
+                    if ui.is_rect_visible(rect) && !st.ready_text.is_empty() {
+                        frame_shapes.push(Shape::galley(
+                            rect.min,
+                            Arc::clone(&st.ready_text),
+                            text_color,
+                        ));
+                    }
                 }
             } else {
-                for g in &cache.log_galleys {
-                    paint_galley_line(ui, g);
+                for g in log_galleys {
+                    let (_, rect) = ui.allocate_space(g.size());
+                    if ui.is_rect_visible(rect) && !g.is_empty() {
+                        frame_shapes.push(Shape::galley(rect.min, Arc::clone(g), text_color));
+                    }
                 }
             }
-            if !cache.jump_galleys.is_empty() {
+            if !jump_galleys.is_empty() {
                 ui.add_space(4.0);
-                for (line_idx, g) in &cache.jump_galleys {
-                    if fast_button(ui, true, g, a11y) {
+                for (line_idx, g) in jump_galleys {
+                    if fast_button(ui, true, g, a11y, Some(frame_shapes)) {
                         action = FontsCheckAction::JumpToLine(*line_idx);
                     }
                 }
@@ -1019,41 +1192,131 @@ pub fn show_fonts_check(
                 .show(ui, |ui| {
                     ui.set_min_width((avail_w - 8.0).min(log_wrap_w));
                     ui.set_max_width(avail_w - 4.0);
-                    for g in &cache.log_galleys {
+                    for g in log_galleys {
                         paint_galley_line(ui, g);
                     }
-                    if !cache.jump_galleys.is_empty() {
+                    if !jump_galleys.is_empty() {
                         ui.add_space(4.0);
-                        for (line_idx, g) in &cache.jump_galleys {
-                            if fast_button(ui, true, g, a11y) {
+                        for (line_idx, g) in jump_galleys {
+                            if fast_button(ui, true, g, a11y, None) {
                                 action = FontsCheckAction::JumpToLine(*line_idx);
                             }
                         }
                     }
                 });
         }
-        let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
-        let log_rect = ui_theme::snap_rect_px(
-            egui::Rect::from_min_max(
-                log_top - Vec2::splat(2.0),
-                egui::pos2(
-                    log_top.x + avail_w,
-                    ui.cursor().min.y.max(log_top.y + 135.0),
-                ),
+        let log_rect_raw = egui::Rect::from_min_max(
+            log_top - Vec2::splat(2.0),
+            egui::pos2(
+                log_top.x + avail_w,
+                ui.cursor().min.y.max(log_top.y + 135.0),
             ),
-            ppp,
         );
-        ui.painter().set(
-            bg_log,
-            Shape::Rect(RectShape::new(
-                log_rect,
+        let new_quad_key = HudQuadKey {
+            hdr0,
+            hdr1,
+            hdr2,
+            act_rect_raw: act_rect,
+            dest_rect_raw: dest_rect,
+            log_rect_raw,
+            ppp_bits: ppp.to_bits(),
+            colors: hud_colors,
+        };
+        if hud_quad_key.as_ref() != Some(&new_quad_key) {
+            let act_snapped = crate::hud::snap_rect_px_inv(act_rect, ppp, inv_ppp);
+            let dest_snapped = crate::hud::snap_rect_px_inv(dest_rect, ppp, inv_ppp);
+            let log_snapped = crate::hud::snap_rect_px_inv(log_rect_raw, ppp, inv_ppp);
+            let card_stroke = egui::Stroke::new(inv_ppp, hud_colors.border);
+            let card_cr = egui::CornerRadius::same(4);
+            bg_shapes_cached[0] = Some(RectShape::new(
+                act_snapped,
+                card_cr,
+                hud_colors.card_bg,
+                card_stroke,
+                egui::StrokeKind::Inside,
+            ));
+            bg_shapes_cached[1] = Some(RectShape::new(
+                dest_snapped,
+                card_cr,
+                hud_colors.card_bg,
+                card_stroke,
+                egui::StrokeKind::Inside,
+            ));
+            bg_shapes_cached[2] = Some(RectShape::new(
+                log_snapped,
                 egui::CornerRadius::same(3),
                 hud_colors.well_bg,
                 group_stroke,
                 egui::StrokeKind::Inside,
-            )),
-        );
-        crate::hud::paint_visuals_elevation_edges(ui.painter(), log_rect, &hud_colors, 0, 3.0);
+            ));
+            *hdr_pos_cached = Some([hdr0_entry, hdr1_entry, hdr2_entry]);
+            hud_shapes.clear();
+            if hud_shapes.capacity() < 16 {
+                hud_shapes.reserve(16);
+            }
+            crate::hud::push_visuals_section_header_quads_shapes(
+                hud_shapes,
+                hdr0,
+                &hud_colors,
+                ppp,
+                inv_ppp,
+            );
+            crate::hud::push_visuals_section_header_quads_shapes(
+                hud_shapes,
+                hdr1,
+                &hud_colors,
+                ppp,
+                inv_ppp,
+            );
+            crate::hud::push_visuals_section_header_quads_shapes(
+                hud_shapes,
+                hdr2,
+                &hud_colors,
+                ppp,
+                inv_ppp,
+            );
+            crate::hud::push_visuals_elevation_edges_shapes(
+                hud_shapes,
+                act_snapped,
+                &hud_colors,
+                2,
+                4.0,
+                ppp,
+                inv_ppp,
+            );
+            crate::hud::push_visuals_elevation_edges_shapes(
+                hud_shapes,
+                dest_snapped,
+                &hud_colors,
+                2,
+                4.0,
+                ppp,
+                inv_ppp,
+            );
+            crate::hud::push_visuals_elevation_edges_shapes(
+                hud_shapes,
+                log_snapped,
+                &hud_colors,
+                0,
+                3.0,
+                ppp,
+                inv_ppp,
+            );
+            *hud_quad_key = Some(new_quad_key);
+        }
+        let painter = ui.painter();
+        if let Some(ref s0) = bg_shapes_cached[0] {
+            painter.set(bg_action, Shape::Rect(s0.clone()));
+        }
+        if let Some(ref s1) = bg_shapes_cached[1] {
+            painter.set(bg_dest, Shape::Rect(s1.clone()));
+        }
+        if let Some(ref s2) = bg_shapes_cached[2] {
+            painter.set(bg_log, Shape::Rect(s2.clone()));
+        }
+        if !frame_shapes.is_empty() || !hud_shapes.is_empty() {
+            painter.extend(frame_shapes.drain(..).chain(hud_shapes.iter().cloned()));
+        }
 
         let [start_clicked, cancel_clicked, help_clicked] =
             ui_theme::fast_dialog_footer_buttons_a11y(
@@ -1084,7 +1347,7 @@ pub fn show_fonts_check(
         }
     });
 
-    if action == FontsCheckAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if action == FontsCheckAction::None && esc_pressed {
         if state.running {
             state.cancel_requested = true;
             action = FontsCheckAction::CancelRunning;

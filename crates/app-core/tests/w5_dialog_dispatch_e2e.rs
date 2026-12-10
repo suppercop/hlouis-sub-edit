@@ -77,6 +77,13 @@ fn click_button_and_pump(app: EditorApp, button_label: &str) -> EditorApp {
     harness.step();
     // Frame 2: settle UI state.
     harness.step();
+    // If an off-thread job (e.g. Karaoke Templater under CI load) ran past the sync grace window,
+    // pump frames until it reports completion so downstream assertions observe deterministic state.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while harness.state().is_kara_templater_running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
     harness.into_state()
 }
 

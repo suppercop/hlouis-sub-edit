@@ -283,57 +283,36 @@ impl KaraokeTimingController {
         self.boundaries_ms[b] = final_ms;
         if is_last_end {
             let left = &mut self.syllables[b - 1];
-            match left.kind {
-                Some(KaraokeKind::Kt) => {
-                    let abs_cs = ms_diff_to_cs(final_ms - self.line_start_ms);
-                    left.set_duration_cs(abs_cs);
+            let left_cs = if left.kind == Some(KaraokeKind::Kt) {
+                ms_diff_to_cs(final_ms - self.line_start_ms)
+            } else {
+                let cs = ms_diff_to_cs(final_ms - min_ms);
+                if left.kind.is_none() && cs > 0 {
+                    left.kind = Some(KaraokeKind::K);
                 }
-                None => {
-                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
-                    if left_cs > 0 {
-                        left.kind = Some(KaraokeKind::K);
-                    }
-                    left.set_duration_cs(left_cs);
-                }
-                Some(_) => {
-                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
-                    left.set_duration_cs(left_cs);
-                }
-            }
+                cs
+            };
+            left.set_duration_cs(left_cs);
         } else {
             let (head, tail) = self.syllables.split_at_mut(b);
             let left = &mut head[b - 1];
             let right = &mut tail[0];
-            match left.kind {
-                Some(KaraokeKind::Kt) => {
-                    let abs_cs = ms_diff_to_cs(final_ms - self.line_start_ms);
-                    left.set_duration_cs(abs_cs);
+            let left_cs = if left.kind == Some(KaraokeKind::Kt) {
+                ms_diff_to_cs(final_ms - self.line_start_ms)
+            } else {
+                let cs = ms_diff_to_cs(final_ms - min_ms);
+                if left.kind.is_none() && cs > 0 {
+                    left.kind = Some(KaraokeKind::K);
                 }
-                None => {
-                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
-                    if left_cs > 0 {
-                        left.kind = Some(KaraokeKind::K);
-                    }
-                    left.set_duration_cs(left_cs);
+                cs
+            };
+            left.set_duration_cs(left_cs);
+            if right.kind != Some(KaraokeKind::Kt) {
+                let right_cs = ms_diff_to_cs(max_ms - final_ms);
+                if right.kind.is_none() && right_cs > 0 {
+                    right.kind = Some(KaraokeKind::K);
                 }
-                Some(_) => {
-                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
-                    left.set_duration_cs(left_cs);
-                }
-            }
-            match right.kind {
-                Some(KaraokeKind::Kt) => {}
-                None => {
-                    let right_cs = ms_diff_to_cs(max_ms - final_ms);
-                    if right_cs > 0 {
-                        right.kind = Some(KaraokeKind::K);
-                    }
-                    right.set_duration_cs(right_cs);
-                }
-                Some(_) => {
-                    let right_cs = ms_diff_to_cs(max_ms - final_ms);
-                    right.set_duration_cs(right_cs);
-                }
+                right.set_duration_cs(right_cs);
             }
         }
 
