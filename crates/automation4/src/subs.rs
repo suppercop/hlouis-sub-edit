@@ -52,7 +52,8 @@ pub struct SubsState {
     baseline: Arc<ScriptFile>,
     info: Vec<InfoRow>,
     styles: Vec<StyleRow>,
-    events: Vec<EventSlot>,
+    baseline_event_count: usize,
+    events: Option<Vec<EventSlot>>,
     info_deleted_or_reordered: bool,
     styles_deleted_or_reordered: bool,
     events_deleted_or_reordered: bool,
@@ -92,16 +93,16 @@ impl SubsState {
             })
             .collect();
 
-        let ev_count = script
+        let baseline_event_count = script
             .events_section()
             .map_or(0, ass_core::model::EventsSection::event_count);
-        let events = (0..ev_count).map(EventSlot::Baseline).collect();
 
         Self {
             baseline: script,
             info,
             styles,
-            events,
+            baseline_event_count,
+            events: None,
             info_deleted_or_reordered: false,
             styles_deleted_or_reordered: false,
             events_deleted_or_reordered: false,
@@ -109,8 +110,28 @@ impl SubsState {
     }
 
     #[inline]
+    fn events_len(&self) -> usize {
+        self.events
+            .as_ref()
+            .map_or(self.baseline_event_count, Vec::len)
+    }
+
+    #[inline]
+    fn events_mut(&mut self) -> &mut Vec<EventSlot> {
+        let count = self.baseline_event_count;
+        self.events
+            .get_or_insert_with(|| (0..count).map(EventSlot::Baseline).collect())
+    }
+
+    #[inline]
     fn event_at(&self, e_idx: usize) -> Option<&AssEvent> {
-        match self.events.get(e_idx)? {
+        let Some(events) = &self.events else {
+            if e_idx >= self.baseline_event_count {
+                return None;
+            }
+            return self.baseline.events_section()?.get_event(e_idx);
+        };
+        match events.get(e_idx)? {
             EventSlot::Baseline(orig_idx) => self
                 .baseline
                 .events_section()
@@ -146,7 +167,7 @@ impl SubsState {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.info.len() + self.styles.len() + self.events.len()
+        self.info.len() + self.styles.len() + self.events_len()
     }
 
     /// Returns true if the buffer has zero rows.
@@ -171,7 +192,7 @@ impl SubsState {
         active_event: Option<usize>,
     ) -> (Vec<usize>, Option<usize>) {
         let offset = self.event_offset();
-        let ev_count = self.events.len();
+        let ev_count = self.events_len();
         let sel = selected_events
             .iter()
             .copied()
@@ -202,7 +223,7 @@ impl SubsState {
         lua_act: Option<isize>,
     ) -> (Option<Vec<usize>>, Option<usize>) {
         let offset = self.event_offset();
-        let ev_count = self.events.len();
+        let ev_count = self.events_len();
         let translate = |idx1: isize| -> Option<usize> {
             if idx1 <= 0 {
                 return None;
@@ -228,8 +249,8 @@ impl SubsState {
         let styles_dirty = self.styles_deleted_or_reordered || self.styles.iter().any(|r| r.dirty);
         let events_edited = self
             .events
-            .iter()
-            .any(|s| matches!(s, EventSlot::Edited(_)));
+            .as_ref()
+            .is_some_and(|evs| evs.iter().any(|s| matches!(s, EventSlot::Edited(_))));
         let events_dirty = self.events_deleted_or_reordered || events_edited;
 
         if !info_dirty && !styles_dirty && !events_dirty {
@@ -294,8 +315,8 @@ impl SubsState {
         }
 
         // Apply [Events] edits cleanly.
-        if events_dirty {
-            Self::apply_events_edits(&mut script, self.events_deleted_or_reordered, self.events);
+        if events_dirty && let Some(events) = self.events {
+            Self::apply_events_edits(&mut script, self.events_deleted_or_reordered, events);
         }
 
         script
@@ -421,10 +442,10 @@ impl SubsState {
             }
         }
         let e_idx = s_idx - self.styles.len();
-        if e_idx < self.events.len() {
+        if e_idx < self.events_len() {
             match parsed {
                 ParsedLuaLine::Event(ev) => {
-                    self.events[e_idx] = EventSlot::Edited(ev);
+                    self.events_mut()[e_idx] = EventSlot::Edited(ev);
                     return Ok(());
                 }
                 _ => {
@@ -457,7 +478,7 @@ impl SubsState {
             }
             ParsedLuaLine::Event(event) => {
                 self.events_deleted_or_reordered = true;
-                self.events.push(EventSlot::Edited(event));
+                self.events_mut().push(EventSlot::Edited(event));
             }
         }
     }
@@ -497,9 +518,9 @@ impl SubsState {
             ParsedLuaLine::Event(event) => {
                 let pos = idx0
                     .saturating_sub(self.event_offset())
-                    .min(self.events.len());
+                    .min(self.events_len());
                 self.events_deleted_or_reordered = true;
-                self.events.insert(pos, EventSlot::Edited(event));
+                self.events_mut().insert(pos, EventSlot::Edited(event));
             }
         }
         Ok(())
@@ -539,7 +560,25 @@ impl SubsState {
             self.styles_deleted_or_reordered = true;
         }
         if !events_del.is_empty() {
-            retain_excluding_sorted(&mut self.events, styles_end, events_del);
+            if let Some(events) = &mut self.events {
+                retain_excluding_sorted(events, styles_end, events_del);
+            } else {
+                let count = self.baseline_event_count;
+                let mut filtered = Vec::with_capacity(count.saturating_sub(events_del.len()));
+                let mut cursor = 0usize;
+                for orig_idx in 0..count {
+                    let cur_idx1 = styles_end + orig_idx + 1;
+                    while cursor < events_del.len() && events_del[cursor] < cur_idx1 {
+                        cursor += 1;
+                    }
+                    if cursor < events_del.len() && events_del[cursor] == cur_idx1 {
+                        cursor += 1;
+                    } else {
+                        filtered.push(EventSlot::Baseline(orig_idx));
+                    }
+                }
+                self.events = Some(filtered);
+            }
             self.events_deleted_or_reordered = true;
         }
         Ok(())
@@ -565,7 +604,7 @@ impl SubsState {
         let end0 = last1;
         let info_len = self.info.len();
         let styles_len = self.styles.len();
-        let events_len = self.events.len();
+        let events_len = self.events_len();
 
         let info_s = start0.min(info_len);
         let info_e = end0.min(info_len);
@@ -585,7 +624,15 @@ impl SubsState {
         let event_s = start0.saturating_sub(event_base).min(events_len);
         let event_e = end0.saturating_sub(event_base).min(events_len);
         if event_s < event_e {
-            self.events.drain(event_s..event_e);
+            if let Some(events) = &mut self.events {
+                events.drain(event_s..event_e);
+            } else {
+                let kept = events_len - (event_e - event_s);
+                let mut filtered = Vec::with_capacity(kept);
+                filtered.extend((0..event_s).map(EventSlot::Baseline));
+                filtered.extend((event_e..events_len).map(EventSlot::Baseline));
+                self.events = Some(filtered);
+            }
             self.events_deleted_or_reordered = true;
         }
 
@@ -1383,6 +1430,7 @@ mod w14_subs_perf_tests {
         let shared = Arc::new(big);
 
         let mut s1 = SubsState::from_shared_script(Arc::clone(&shared));
+        assert!(s1.events.is_none(), "events slot vec must start lazy");
         let off = s1.event_offset();
         let t0 = Instant::now();
         s1.delete_range(off + 1, off + 100_000)
@@ -1392,10 +1440,12 @@ mod w14_subs_perf_tests {
             "100k delete_range took {:?}",
             t0.elapsed()
         );
-        assert_eq!(s1.events.len(), 100_000);
-        assert!(matches!(s1.events[0], EventSlot::Baseline(100_000)));
+        let s1_events = s1.events.as_deref().expect("materialized after delete");
+        assert_eq!(s1_events.len(), 100_000);
+        assert!(matches!(s1_events[0], EventSlot::Baseline(100_000)));
 
         let mut s2 = SubsState::from_shared_script(Arc::clone(&shared));
+        assert!(s2.events.is_none(), "events slot vec must start lazy");
         let del_indices: Vec<usize> = (0..100_000).map(|i| off + 1 + i * 2).collect();
         let t1 = Instant::now();
         s2.delete_indices(del_indices).expect("delete_indices");
@@ -1404,8 +1454,86 @@ mod w14_subs_perf_tests {
             "100k delete_indices took {:?}",
             t1.elapsed()
         );
-        assert_eq!(s2.events.len(), 100_000);
-        assert!(matches!(s2.events[0], EventSlot::Baseline(1)));
-        assert!(matches!(s2.events[1], EventSlot::Baseline(3)));
+        let s2_events = s2.events.as_deref().expect("materialized after delete");
+        assert_eq!(s2_events.len(), 100_000);
+        assert!(matches!(s2_events[0], EventSlot::Baseline(1)));
+        assert!(matches!(s2_events[1], EventSlot::Baseline(3)));
+    }
+
+    #[test]
+    fn from_shared_script_is_lazy_until_first_event_mutation() {
+        let mut script = ScriptFile::new_default();
+        {
+            let ev_sec = script.ensure_events_section_mut();
+            for i in 0..32u32 {
+                ev_sec.push_event(AssEvent::dialogue(
+                    AssTime::from_cs(i * 10),
+                    AssTime::from_cs(i * 10 + 9),
+                    format!("Line {i}"),
+                ));
+            }
+        }
+        let shared = Arc::new(script);
+
+        // Pure read-only path (e.g. Automation menu validation) must never materialize `events`.
+        let mut ro = SubsState::from_shared_script(Arc::clone(&shared));
+        assert!(ro.events.is_none());
+        assert_eq!(ro.len(), ro.event_offset() + 32);
+        assert_eq!(ro.event_at(0).map(AssEvent::text), Some("Line 0"));
+        assert_eq!(ro.event_at(31).map(AssEvent::text), Some("Line 31"));
+        assert!(ro.event_at(32).is_none());
+        let (lua_sel, lua_act) = ro.events_to_lua_selection(&[0, 31, 99], Some(31));
+        assert_eq!(lua_sel, vec![ro.event_offset() + 1, ro.event_offset() + 32]);
+        assert_eq!(lua_act, Some(ro.event_offset() + 32));
+        // Editing [Script Info] alone must keep `events` unmaterialized.
+        ro.replace_line(
+            1,
+            ParsedLuaLine::Info {
+                key: "Title".to_owned(),
+                value: "Lazy Test".to_owned(),
+            },
+        )
+        .expect("replace info");
+        assert!(ro.events.is_none());
+        let readonly_script = ro.into_script();
+        assert_eq!(
+            readonly_script
+                .events_section()
+                .map_or(0, ass_core::model::EventsSection::event_count),
+            32
+        );
+        assert_eq!(
+            readonly_script.script_info().and_then(|s| s.get("Title")),
+            Some("Lazy Test")
+        );
+
+        // First event mutation materializes `events` and persists edits accurately.
+        let mut rw = SubsState::from_shared_script(Arc::clone(&shared));
+        assert!(rw.events.is_none());
+        let off = rw.event_offset();
+        rw.replace_line(
+            off + 2,
+            ParsedLuaLine::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "Edited 1",
+            )),
+        )
+        .expect("replace event");
+        assert!(rw.events.is_some());
+        let edited_script = rw.into_script();
+        assert_eq!(
+            edited_script
+                .events_section()
+                .map_or(0, ass_core::model::EventsSection::event_count),
+            32
+        );
+        assert_eq!(
+            edited_script
+                .events_section()
+                .and_then(|s| s.get_event(1))
+                .map(AssEvent::text),
+            Some("Edited 1")
+        );
     }
 }
