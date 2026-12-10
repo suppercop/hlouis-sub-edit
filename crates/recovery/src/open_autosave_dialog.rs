@@ -150,6 +150,9 @@ fn show_open_autosave_panes(
     let empty_label = catalog
         .get("dlg-autosave-empty")
         .unwrap_or("No autosave files found.");
+    let select_file_hint = catalog
+        .get("dlg-autosave-no-file-selected")
+        .unwrap_or("Select a file to inspect saved versions.");
 
     ui.horizontal(|ui| {
         // Left pane: Files (one entry per document, newest first).
@@ -161,10 +164,11 @@ fn show_open_autosave_panes(
             ui_theme::sunken_list_frame(ui).show(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("open_autosave_files_list")
-                    .min_scrolled_height(245.0)
+                    .min_scrolled_height(180.0)
                     .max_height(260.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        ui.set_min_size(egui::vec2(ui.available_width(), 180.0));
                         if state.groups.is_empty() {
                             ui.label(RichText::new(empty_label).weak());
                         } else {
@@ -196,10 +200,11 @@ fn show_open_autosave_panes(
             ui_theme::sunken_list_frame(ui).show(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("open_autosave_versions_list")
-                    .min_scrolled_height(245.0)
+                    .min_scrolled_height(180.0)
                     .max_height(260.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        ui.set_min_size(egui::vec2(ui.available_width(), 180.0));
                         if let Some(file_idx) = state.selected_file
                             && let Some(group) = state.groups.get(file_idx)
                         {
@@ -214,6 +219,8 @@ fn show_open_autosave_panes(
                                     state.selected_version = Some(v_idx);
                                 }
                             }
+                        } else {
+                            ui.label(RichText::new(select_file_hint).weak());
                         }
                     });
             });
@@ -392,5 +399,38 @@ mod tests {
             OpenAutosaveAction::Open(ep01_v1.clone())
         );
         assert!(!state.borrow().open);
+    }
+
+    #[test]
+    fn open_autosave_empty_wells_keep_full_min_height_and_show_placeholders() {
+        let state = Rc::new(RefCell::new(OpenAutosaveDialogState {
+            open: true,
+            ..Default::default()
+        }));
+        let cat = Catalog::for_locale(Locale::En);
+        let st = Rc::clone(&state);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(680.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_open_autosave_dialog(ui, &mut st.borrow_mut(), &cat);
+            });
+        harness.run();
+
+        let empty_r = harness
+            .get_by_label("No autosaved subtitle files found.")
+            .rect();
+        let sel_r = harness
+            .get_by_label("Select a file to inspect saved versions.")
+            .rect();
+        let open_btn = harness.get_by_label("Open").rect();
+        assert!(
+            open_btn.top() - empty_r.top() >= 150.0,
+            "empty Files scroll well collapsed: empty={empty_r:?} open={open_btn:?}"
+        );
+        assert!(
+            open_btn.top() - sel_r.top() >= 150.0,
+            "empty Versions scroll well collapsed: sel={sel_r:?} open={open_btn:?}"
+        );
     }
 }

@@ -110,7 +110,8 @@ impl EffectiveStyleState {
 
 /// Zero-allocation borrowed mirror of [`EffectiveStyleState`] used during scanning so we only
 /// parse the final `\fs` and allocate the 5 `String`s once at the end.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn split_extradata_prefix(text: &str) -> (&str, &str, usize) {
     if text.as_bytes().starts_with(b"{=") {
         let len = ass_core::extradata::event_extradata_prefix_len(text);
@@ -768,7 +769,54 @@ pub fn set_color(
     g: u8,
     b: u8,
 ) -> Result<TextEditResult, EditBoxError> {
-    set_color_with_styles(text, selection, channel, r, g, b, &[])
+    if text.as_bytes().starts_with(b"{=") {
+        return set_color_with_styles_extradata_cold(
+            text,
+            selection,
+            u32::from_le_bytes([channel, r, g, b]),
+            &[],
+        );
+    }
+    set_color_with_styles_core(text, selection, channel, r, g, b, &[])
+}
+
+#[cold]
+#[inline(never)]
+fn extradata_prefix_len_cold(text: &str) -> usize {
+    ass_core::extradata::event_extradata_prefix_len(text)
+}
+
+#[cold]
+#[inline(never)]
+fn set_color_with_styles_extradata_cold(
+    text: &str,
+    selection: TextSelection,
+    packed_ch_rgb: u32,
+    styles: &[AssStyle],
+) -> Result<TextEditResult, EditBoxError> {
+    let [channel, r, g, b] = packed_ch_rgb.to_le_bytes();
+    let raw_sel = TextSelection::clamped(selection.start, selection.end, text);
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    if prefix_len == 0 {
+        return set_color_with_styles_core(text, raw_sel, channel, r, g, b, styles);
+    }
+    let (prefix, body) = text.split_at(prefix_len);
+    let body_sel = TextSelection::clamped(
+        raw_sel.start.saturating_sub(prefix_len),
+        raw_sel.end.saturating_sub(prefix_len),
+        body,
+    );
+    let mut res = set_color_with_styles_core(body, body_sel, channel, r, g, b, styles)?;
+    let mut full = String::with_capacity(prefix_len + res.text.len());
+    full.push_str(prefix);
+    full.push_str(&res.text);
+    res.text = full;
+    res.selection = TextSelection::clamped(
+        res.selection.start + prefix_len,
+        res.selection.end + prefix_len,
+        &res.text,
+    );
+    Ok(res)
 }
 
 /// Sets colour channel 1..=4 (`\1c`..`\4c`) while distinguishing `\rStyle` resets from
@@ -786,31 +834,20 @@ pub fn set_color_with_styles(
     b: u8,
     styles: &[AssStyle],
 ) -> Result<TextEditResult, EditBoxError> {
-    let raw_sel = TextSelection::clamped(selection.start, selection.end, text);
-    let (prefix, body, prefix_len) = split_extradata_prefix(text);
-    if prefix_len == 0 {
-        return set_color_with_styles_body(text, raw_sel, channel, r, g, b, styles);
+    if text.as_bytes().starts_with(b"{=") {
+        return set_color_with_styles_extradata_cold(
+            text,
+            selection,
+            u32::from_le_bytes([channel, r, g, b]),
+            styles,
+        );
     }
-    let body_sel = TextSelection::clamped(
-        raw_sel.start.saturating_sub(prefix_len),
-        raw_sel.end.saturating_sub(prefix_len),
-        body,
-    );
-    let mut res = set_color_with_styles_body(body, body_sel, channel, r, g, b, styles)?;
-    let mut full = String::with_capacity(prefix_len + res.text.len());
-    full.push_str(prefix);
-    full.push_str(&res.text);
-    res.text = full;
-    res.selection = TextSelection::clamped(
-        res.selection.start + prefix_len,
-        res.selection.end + prefix_len,
-        &res.text,
-    );
-    Ok(res)
+    set_color_with_styles_core(text, selection, channel, r, g, b, styles)
 }
 
-#[allow(clippy::too_many_lines)]
-fn set_color_with_styles_body(
+#[allow(clippy::inline_always, clippy::too_many_lines)]
+#[inline(always)]
+fn set_color_with_styles_core(
     text: &str,
     selection: TextSelection,
     channel: u8,
@@ -1141,6 +1178,37 @@ fn strip_align_tags_across_tail(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn set_alignment_extradata_cold(
+    text: &str,
+    selection: TextSelection,
+    alignment: u8,
+) -> TextEditResult {
+    let raw_sel = TextSelection::clamped(selection.start, selection.end, text);
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    if prefix_len == 0 {
+        return set_alignment_body(text, raw_sel, alignment);
+    }
+    let (prefix, body) = text.split_at(prefix_len);
+    let body_sel = TextSelection::clamped(
+        raw_sel.start.saturating_sub(prefix_len),
+        raw_sel.end.saturating_sub(prefix_len),
+        body,
+    );
+    let mut res = set_alignment_body(body, body_sel, alignment);
+    let mut full = String::with_capacity(prefix_len + res.text.len());
+    full.push_str(prefix);
+    full.push_str(&res.text);
+    res.text = full;
+    res.selection = TextSelection::clamped(
+        res.selection.start + prefix_len,
+        res.selection.end + prefix_len,
+        &res.text,
+    );
+    res
+}
+
 /// Sets line alignment `\an1..=9` in the leading override block (matching libass/Aegisub, where
 /// `\an` is line-global and always placed in the first block at byte 0). Strips any conflicting
 /// `\an` and legacy `\a<N>` alignment tags across the line and preserves leading `{=<id>}` extradata.
@@ -1156,29 +1224,15 @@ pub fn set_alignment(
     if !(1..=9).contains(&alignment) {
         return Err(EditBoxError::InvalidAlignment(alignment));
     }
-    let raw_sel = TextSelection::clamped(selection.start, selection.end, text);
-    let (prefix, body, prefix_len) = split_extradata_prefix(text);
-    let body_sel = TextSelection::clamped(
-        raw_sel.start.saturating_sub(prefix_len),
-        raw_sel.end.saturating_sub(prefix_len),
-        body,
-    );
-    let mut res = set_alignment_body(body, body_sel, alignment);
-    if prefix_len > 0 {
-        let mut full = String::with_capacity(prefix_len + res.text.len());
-        full.push_str(prefix);
-        full.push_str(&res.text);
-        res.text = full;
-        res.selection = TextSelection::clamped(
-            res.selection.start + prefix_len,
-            res.selection.end + prefix_len,
-            &res.text,
-        );
+    if text.as_bytes().starts_with(b"{=") {
+        return Ok(set_alignment_extradata_cold(text, selection, alignment));
     }
-    Ok(res)
+    let sel = TextSelection::clamped(selection.start, selection.end, text);
+    Ok(set_alignment_body(text, sel, alignment))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::inline_always, clippy::too_many_lines)]
+#[inline(always)]
 fn set_alignment_body(text: &str, sel: TextSelection, alignment: u8) -> TextEditResult {
     const AN_TAGS: [&str; 10] = [
         r"\an0", r"\an1", r"\an2", r"\an3", r"\an4", r"\an5", r"\an6", r"\an7", r"\an8", r"\an9",
@@ -2621,12 +2675,12 @@ fn write_block_with_tag_with_styles(
 
 #[inline]
 fn replace_selection(text: &str, selection: TextSelection, insert: &str) -> TextEditResult {
-    let (_, _, prefix_len) = split_extradata_prefix(text);
-    let sel = TextSelection::clamped(
-        selection.start.max(prefix_len),
-        selection.end.max(prefix_len),
-        text,
-    );
+    let sel = if text.as_bytes().starts_with(b"{=") {
+        let plen = extradata_prefix_len_cold(text);
+        TextSelection::clamped(selection.start.max(plen), selection.end.max(plen), text)
+    } else {
+        TextSelection::clamped(selection.start, selection.end, text)
+    };
     let mut out = String::with_capacity(text.len() - (sel.end - sel.start) + insert.len());
     out.push_str(&text[..sel.start]);
     out.push_str(insert);

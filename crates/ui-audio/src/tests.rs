@@ -6347,3 +6347,200 @@ fn w18_ui_01_02_audio_cyber_hud_elevation_and_link_spring_settle() {
         "W18-UI-02: Link toggle spring must settle cleanly with 0 idle repaints"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w18_ui_11_karaoke_click_and_arrows_preserve_full_line_markers_and_trailing_boundary() {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_cs(0));
+    ev.set_end(AssTime::from_cs(300));
+    ev.set_text(r"{\k80}Ma{\k100}ne{\k120}ta");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.karaoke_mode = true;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 3_000,
+    };
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 240.0));
+
+    let run_step =
+        |raw: egui::RawInput, st: &mut AudioPanelState, k: &mut KaraokeTimingController| {
+            let mut act = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        act = show_audio_panel_with_snap(
+                            ui,
+                            st,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            Some(k),
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            });
+            out.textures_delta.clear();
+            let mut shapes = Vec::new();
+            for cs in &out.shapes {
+                collect_all_shapes(&cs.shape, &mut shapes);
+            }
+            (act, shapes)
+        };
+
+    let (_, init_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+
+    // Trailing boundary at 3000 ms (x = 300.0) must emit yellow dashed segments over Blue end line.
+    let yellow = Color32::from_rgb(255, 230, 59);
+    let trailing_dashes = init_shapes
+        .iter()
+        .filter(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke } => {
+                stroke.color == yellow
+                    && (points[0].x - points[1].x).abs() < 0.5
+                    && (points[0].x - 300.0).abs() <= 2.0
+            }
+            _ => false,
+        })
+        .count();
+    assert!(
+        trailing_dashes >= 4,
+        "W18-UI-11: trailing syllable boundary at line end (x=300) must draw dashed yellow line"
+    );
+
+    // Click first glyph of middle syllable `ne` (index 1) outside the ±4.5px divider join hitbox
+    // so it selects `ne` without joining (`<=4.5px`) or splitting (`char >= 1`).
+    let ne_pos = Pos2::new(
+        state.kara_syl_rects[1].1.left() + 5.5,
+        state.kara_syl_rects[1].1.center().y,
+    );
+    let click_press = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(ne_pos),
+            egui::Event::PointerButton {
+                pos: ne_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let _ = run_step(click_press, &mut state, &mut karaoke);
+    let click_release = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerButton {
+            pos: ne_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let (click_act, _) = run_step(click_release, &mut state, &mut karaoke);
+    assert_eq!(karaoke.syllable_count(), 3);
+    assert_eq!(karaoke.active_syllable(), 1);
+    assert_eq!(
+        click_act,
+        Some(AudioPanelAction::PlayRange(TimeRangeMs {
+            start_ms: 800,
+            end_ms: 1_800,
+        }))
+    );
+    let (_, click_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+    assert_eq!(
+        state.active_selection,
+        TimeRangeMs {
+            start_ms: 0,
+            end_ms: 3_000,
+        },
+        "clicking syllable in split bar must NOT shrink Red/Blue full-line markers"
+    );
+    let violet = karaoke_active_syllable_wash(&pal);
+    let ne_wash = click_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r) if r.fill == violet => Some(r.rect),
+            _ => None,
+        })
+        .expect("active violet wash after clicking ne");
+    assert!((ne_wash.left() - 80.0).abs() <= 2.0 && (ne_wash.width() - 100.0).abs() <= 2.0);
+
+    // Press ArrowRight -> advances to `ta` (index 2, 1800..3000ms) while keeping Red/Blue on 0..3000ms!
+    let arrow_raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let (arrow_act, _) = run_step(arrow_raw, &mut state, &mut karaoke);
+    assert_eq!(karaoke.active_syllable(), 2);
+    assert_eq!(
+        arrow_act,
+        Some(AudioPanelAction::PlayRange(TimeRangeMs {
+            start_ms: 1_800,
+            end_ms: 3_000,
+        }))
+    );
+    let (_, arrow_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+    assert_eq!(
+        state.active_selection,
+        TimeRangeMs {
+            start_ms: 0,
+            end_ms: 3_000,
+        },
+        "ArrowRight must keep Red/Blue markers locked on full line bounds"
+    );
+    let ta_wash = arrow_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r) if r.fill == violet => Some(r.rect),
+            _ => None,
+        })
+        .expect("active violet wash after ArrowRight");
+    assert!((ta_wash.left() - 180.0).abs() <= 2.0 && (ta_wash.width() - 120.0).abs() <= 2.0);
+}

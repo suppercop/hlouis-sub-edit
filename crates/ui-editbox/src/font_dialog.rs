@@ -535,7 +535,7 @@ impl FontDialogState {
         let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
         let border_col = rgba(palette.border);
         let dark_mode = !is_light_palette(palette);
-        let input_bg = rgba(palette.well_bg);
+        let input_bg = rgba(palette.grid_bg);
         let text_col = rgba(palette.text_primary);
 
         let dlg_id = egui::Id::unique(("editbox_font_dlg", self.doc_slot, self.open_gen));

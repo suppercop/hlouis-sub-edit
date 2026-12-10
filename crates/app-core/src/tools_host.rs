@@ -20,9 +20,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use ui_dialogs::FrameCheckRow;
-use version_check::{
-    ReleaseTransport, SemVerWithPre, UpdateError, UpdateStatus, check_for_updates_semver,
-};
+use version_check::{ReleaseTransport, SemVerWithPre, UpdateError, UpdateStatus};
 
 #[inline]
 #[must_use]
@@ -1282,8 +1280,13 @@ fn check_updates_with_transport(
     current: SemVerWithPre,
     transport: &dyn ReleaseTransport,
 ) -> Result<UpdateStatus, String> {
-    check_for_updates_semver(current, true, version_check::DEFAULT_TIMEOUT, transport)
-        .map_err(|e| e.to_string())
+    version_check::check_for_updates_from_releases(
+        current,
+        true,
+        version_check::DEFAULT_TIMEOUT,
+        transport,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) fn start_background_update_check(app: &mut EditorApp, wake: Option<egui::Context>) {
@@ -1346,6 +1349,19 @@ mod tests {
         );
         let status = check_updates_with_transport(pre, &transport).expect("update status");
         assert!(matches!(status, UpdateStatus::UpdateAvailable { .. }));
+
+        let helper_only = MockReleaseTransport(
+            r#"[{"tag_name":"native-deps-v2","name":"Native Deps","draft":false,"prerelease":false}]"#,
+        );
+        let cur = SemVerWithPre::stable(version_check::SemVer {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        });
+        assert_eq!(
+            check_updates_with_transport(cur, &helper_only).expect("skip non-semver release tag"),
+            UpdateStatus::UpToDate { current: cur.core }
+        );
     }
 
     #[test]

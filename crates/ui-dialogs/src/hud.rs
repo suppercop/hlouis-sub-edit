@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Frame, Id, Margin, Rect, Shape, Stroke, TextSt
 use std::sync::Arc;
 use theme::Palette;
 use ui_theme::{
-    eval_modal_open_spring, fast_paint_cyber_section_header, paint_cyber_elevation_edges,
+    eval_modal_open_spring, fast_paint_cyber_section_header_in_rect, paint_cyber_elevation_edges,
     paint_cyber_section_header, rgba, snap_px, snap_rect_px,
 };
 
@@ -118,12 +118,15 @@ fn cyber_card_with_margin<R>(
     let mut frame = ui_theme::cyber_card_frame(palette);
     frame.inner_margin = margin;
     let resp = frame.show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        if !title.is_empty() {
-            paint_cyber_section_header(ui, palette, title);
-            ui.add_space(3.0);
-        }
-        add_contents(ui)
+        ui.vertical(|ui| {
+            ui.set_min_width(ui.available_width());
+            if !title.is_empty() {
+                paint_cyber_section_header(ui, palette, title);
+                ui.add_space(3.0);
+            }
+            add_contents(ui)
+        })
+        .inner
     });
     let ppp = ui.ctx().pixels_per_point();
     paint_cyber_elevation_edges(
@@ -205,17 +208,6 @@ pub(crate) fn paint_visuals_elevation_edges(
             CornerRadius::ZERO,
             colors.top_highlight,
         );
-        if tier >= 3 {
-            let accent_end = (x0 + 22.0).min(x1);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(x0, top_y),
-                    egui::pos2(accent_end, top_y + one_px * 1.5),
-                ),
-                CornerRadius::ZERO,
-                colors.accent,
-            );
-        }
         painter.rect_filled(
             Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
             CornerRadius::ZERO,
@@ -360,26 +352,123 @@ pub(crate) fn cyber_well_visuals<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut 
     resp.inner
 }
 
-/// Zero-allocation painter card wrapper used in Criterion-sensitive hot dialogs (TPP).
-/// Reserves a `Shape::Noop` slot before rendering contents so the Tier 2 fill sits cleanly behind
-/// widgets without creating any nested `Frame` or per-frame heap allocations.
-pub(crate) fn fast_inline_cyber_card<R>(
+#[allow(clippy::too_many_arguments)]
+fn paint_fast_cached_card_shell(
     ui: &mut Ui,
+    outer: Rect,
+    hdr_rect: Rect,
+    ppp: f32,
+    one_px: f32,
+    palette: &Palette,
+    title_galley: &Arc<egui::Galley>,
+    a11y: bool,
+    shapes_buf: &mut Vec<Shape>,
+) {
+    shapes_buf.clear();
+    shapes_buf.push(Shape::Rect(egui::epaint::RectShape::new(
+        outer,
+        CornerRadius::same(4),
+        rgba(palette.elevated_card_bg),
+        Stroke::new(one_px, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    )));
+    ui_theme::push_cyber_elevation_edges_ppp(shapes_buf, outer, ppp, palette, 2, 4.0);
+    let hdr_pushed = ui_theme::push_cyber_section_header_in_rect(
+        shapes_buf,
+        ui,
+        hdr_rect,
+        ppp,
+        palette,
+        title_galley,
+        a11y,
+    );
+    ui.painter().extend(shapes_buf.drain(..));
+    if !hdr_pushed {
+        fast_paint_cyber_section_header_in_rect(ui, hdr_rect, ppp, palette, title_galley, a11y);
+    }
+}
+
+/// Zero-allocation painter card wrapper used in Criterion-sensitive hot dialogs (TPP).
+/// On steady frames where `height_slot` matches `layout_sig`, draws the Tier 2 fill, stroke,
+/// elevation rims, and section header in ONE batched `painter.extend` call (`1` `Graphics` lock,
+/// `0` `Shape::Noop` slots, `0` heap allocations).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_inline_cyber_card_cached<R>(
+    ui: &mut Ui,
+    ppp: f32,
     palette: &Palette,
     outer_left: f32,
     card_w: f32,
     title_galley: &Arc<egui::Galley>,
     a11y: bool,
+    shapes_buf: &mut Vec<Shape>,
+    height_slot: &mut Option<(u64, f32)>,
+    layout_sig: u64,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (Rect, R) {
-    let ppp = ui.ctx().pixels_per_point();
+    let ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+    let one_px = 1.0 / ppp;
     let y_top = snap_px(ui.cursor().top(), ppp);
+    let text_h = title_galley.size().y.clamp(12.0, 28.0);
+    let hdr_h = (text_h + 6.0).ceil();
+    let inner_min_x = ui.cursor().left();
+    let avail_w = if ui.available_width().is_finite() {
+        ui.available_width()
+            .max((title_galley.size().x + 24.0).max(80.0))
+    } else {
+        (title_galley.size().x + 24.0).max(80.0)
+    };
+    let hdr_top = ui.cursor().top() + 5.0;
+    let hdr_rect = Rect::from_min_size(egui::pos2(inner_min_x, hdr_top), Vec2::new(avail_w, hdr_h));
+
+    if let Some((cached_sig, cached_h)) = *height_slot
+        && cached_sig == layout_sig
+        && cached_h >= 28.0
+    {
+        let outer_bottom = snap_px(y_top + cached_h, ppp);
+        let outer = snap_rect_px(
+            Rect::from_min_max(
+                egui::pos2(outer_left, y_top),
+                egui::pos2(outer_left + card_w, outer_bottom),
+            ),
+            ppp,
+        );
+        paint_fast_cached_card_shell(
+            ui,
+            outer,
+            hdr_rect,
+            ppp,
+            one_px,
+            palette,
+            title_galley,
+            a11y,
+            shapes_buf,
+        );
+
+        ui.add_space(5.0 + hdr_h + 3.0);
+        let inner = body(ui);
+        let actual_bottom = snap_px((ui.min_rect().max.y + 7.0).max(y_top + 28.0), ppp);
+        if (actual_bottom - outer_bottom).abs() > 0.5 {
+            *height_slot = Some((layout_sig, actual_bottom - y_top));
+            ui.ctx().request_repaint();
+        }
+        let final_bottom = actual_bottom.max(outer_bottom);
+        let dy = (final_bottom - ui.cursor().top()).max(0.0);
+        if dy > 0.0 {
+            ui.add_space(dy);
+        }
+        return (outer, inner);
+    }
+
     let bg_slot = ui.painter().add(Shape::Noop);
-    ui.add_space(5.0);
-    fast_paint_cyber_section_header(ui, palette, title_galley, a11y);
-    ui.add_space(3.0);
+    ui.add_space(5.0 + hdr_h + 3.0);
     let inner = body(ui);
     let outer_bottom = snap_px((ui.min_rect().max.y + 7.0).max(y_top + 28.0), ppp);
+    *height_slot = Some((layout_sig, outer_bottom - y_top));
     let outer = snap_rect_px(
         Rect::from_min_max(
             egui::pos2(outer_left, y_top),
@@ -387,6 +476,17 @@ pub(crate) fn fast_inline_cyber_card<R>(
         ),
         ppp,
     );
+    shapes_buf.clear();
+    let hdr_pushed = ui_theme::push_cyber_section_header_in_rect(
+        shapes_buf,
+        ui,
+        hdr_rect,
+        ppp,
+        palette,
+        title_galley,
+        a11y,
+    );
+    ui_theme::push_cyber_elevation_edges_ppp(shapes_buf, outer, ppp, palette, 2, 4.0);
     let painter = ui.painter();
     painter.set(
         bg_slot,
@@ -394,11 +494,16 @@ pub(crate) fn fast_inline_cyber_card<R>(
             outer,
             CornerRadius::same(4),
             rgba(palette.elevated_card_bg),
-            Stroke::new(1.0 / ppp.clamp(0.5, 16.0), rgba(palette.border)),
+            Stroke::new(one_px, rgba(palette.border)),
             egui::StrokeKind::Inside,
         )),
     );
-    paint_cyber_elevation_edges(painter, outer, palette, 2, 4.0);
+    if !shapes_buf.is_empty() {
+        painter.extend(shapes_buf.drain(..));
+    }
+    if !hdr_pushed {
+        fast_paint_cyber_section_header_in_rect(ui, hdr_rect, ppp, palette, title_galley, a11y);
+    }
     let dy = (outer_bottom - ui.cursor().top()).max(0.0);
     if dy > 0.0 {
         ui.add_space(dy);

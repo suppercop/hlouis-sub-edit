@@ -604,6 +604,9 @@ pub struct SubtitleGridState {
     /// Reusable buffer for non-ASCII case folding during `apply_quick_filter` (0 per-row allocs).
     filter_scratch: String,
     context_menu_row: Option<usize>,
+    /// Pointer position when the right-click context menu opened (`W18-UI-21`), used to vertically
+    /// center the popup around the cursor instead of placing `Delete Lines` under the pointer.
+    context_menu_anchor_pos: Option<Pos2>,
     /// Column index (`0..12` into `column_widths`) currently being drag-resized in the header.
     resizing_col: Option<usize>,
     galley_epoch: ui_theme::GalleyEpoch,
@@ -714,6 +717,7 @@ impl Default for SubtitleGridState {
             old_markers_buf: InlineMarkers::default(),
             filter_scratch: String::with_capacity(128),
             context_menu_row: None,
+            context_menu_anchor_pos: None,
             resizing_col: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),

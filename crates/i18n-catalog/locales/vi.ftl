@@ -391,6 +391,7 @@ dlg-autosave-files = Tệp
 dlg-autosave-versions = Phiên bản
 dlg-autosave-open = Mở
 dlg-autosave-empty = Không tìm thấy tệp phụ đề tự động lưu nào.
+dlg-autosave-no-file-selected = Chọn một tệp để xem các phiên bản đã lưu.
 
 # Hộp thoại Xuất phụ đề
 dlg-export-title = Xuất phụ đề
@@ -568,6 +569,7 @@ dlg-doctor-title = Tự động hóa · Kiểm tra mẫu (Template Doctor)
 dlg-doctor-summary = { $diags } cảnh báo/lỗi, { $safe } mục có thể tự sửa an toàn
 dlg-doctor-fix-all = Sửa tất cả mục an toàn
 dlg-doctor-fix-one = Sửa
+dlg-doctor-empty = Không phát hiện vấn đề nào.
 dlg-recovery-found = Đã tìm thấy các bản chụp khôi phục chưa lưu:
 dlg-recovery-btn-recover = Khôi phục
 dlg-encoding-title = Chọn bảng mã ký tự

@@ -4225,7 +4225,9 @@ pub fn show_edit_box(
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(egui::Margin::symmetric(5, 3))
                 .show(ui, |ui| {
-                    ui.visuals_mut().extreme_bg_color = rgba(palette.well_bg);
+                    if ui.visuals().extreme_bg_color != rgba(palette.grid_bg) {
+                        ui.visuals_mut().extreme_bg_color = rgba(palette.grid_bg);
+                    }
                     // ── Row 1 (1.0 * H): Comment | Style combo | Edit | Actor combo | Effect combo | char count
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), bar_h),
@@ -4434,7 +4436,7 @@ pub fn show_edit_box(
                                 (tinted, accent, rgba(palette.text_primary))
                             } else {
                                 (
-                                    rgba(palette.well_bg),
+                                    rgba(palette.grid_bg),
                                     rgba(palette.border),
                                     rgba(palette.text_secondary),
                                 )
@@ -5033,7 +5035,23 @@ pub fn show_edit_box(
                     );
                 });
             let ctrl_rect = ui_theme::snap_rect_px(ctrl_resp.response.rect, ppp);
-            ui_theme::paint_cyber_elevation_edges(ui.painter(), ctrl_rect, palette, 2, 3.0);
+            let mut ctrl_edges = Vec::new();
+            let mut ctrl_buf: [egui::Shape; 2] = [egui::Shape::Noop, egui::Shape::Noop];
+            ui_theme::push_cyber_elevation_edges_ppp(
+                &mut ctrl_edges,
+                ctrl_rect,
+                ppp,
+                palette,
+                2,
+                3.0,
+            );
+            if ctrl_edges.len() == 2 {
+                ctrl_buf[0] = ctrl_edges.swap_remove(0);
+                ctrl_buf[1] = ctrl_edges.swap_remove(0);
+                ui.painter().extend(ctrl_buf);
+            } else if !ctrl_edges.is_empty() {
+                ui.painter().extend(ctrl_edges);
+            }
 
             // Optional "Show Original" read-only preview.
             if state.show_original {
@@ -5099,7 +5117,7 @@ pub fn show_edit_box(
             let outer_h = ui.available_height().max(38.0);
             let inner_h = (outer_h - 12.0).max(26.0);
             let _outer_w = ui.available_width().max(80.0);
-            let bg_fill = rgba(palette.well_bg);
+            let bg_fill = rgba(palette.grid_bg);
             let pal_sig = palette_syntax_sig(palette);
             let mut galley_cache = state.galley_cache.take();
             let mut tokenizer = std::mem::take(&mut state.tokenizer);
@@ -5238,13 +5256,32 @@ pub fn show_edit_box(
             } else {
                 Stroke::new(1.0, shade_color(rgba(palette.border), 32))
             };
-            ui_theme::paint_cyber_elevation_edges(ui.painter(), text_box_rect, palette, 0, 2.0);
-            ui.painter().rect_stroke(
+            let mut text_box_edges = Vec::new();
+            ui_theme::push_cyber_elevation_edges_ppp(
+                &mut text_box_edges,
+                text_box_rect,
+                ppp,
+                palette,
+                0,
+                2.0,
+            );
+            let stroke_shape = egui::Shape::rect_stroke(
                 text_box_rect,
                 CornerRadius::same(2),
                 border_stroke,
                 egui::StrokeKind::Inside,
             );
+            if text_box_edges.len() == 2 {
+                let tb_buf = [
+                    text_box_edges.swap_remove(0),
+                    text_box_edges.swap_remove(0),
+                    stroke_shape,
+                ];
+                ui.painter().extend(tb_buf);
+            } else {
+                text_box_edges.push(stroke_shape);
+                ui.painter().extend(text_box_edges);
+            }
 
             if a11y_enabled {
                 a11y::set_label_and_value(

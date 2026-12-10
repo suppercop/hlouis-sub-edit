@@ -917,7 +917,7 @@ impl ActiveDialog {
             Self::DummyVideo => Vec2::new(430.0, 275.0),
             Self::Find => Vec2::new(476.0, 205.0),
             Self::FindReplace => Vec2::new(476.0, 235.0),
-            Self::Resample => Vec2::new(430.0, 405.0),
+            Self::Resample => Vec2::new(520.0, 405.0),
             Self::StylingAssistant => Vec2::new(470.0, 385.0),
             Self::TranslationAssistant => Vec2::new(500.0, 440.0),
             Self::FontsCheck => Vec2::new(560.0, 475.0),
@@ -926,6 +926,7 @@ impl ActiveDialog {
             Self::ChooseAudioTrack => Vec2::new(440.0, 224.0),
             Self::CustomAspectRatio => Vec2::new(340.0, 145.0),
             Self::LossyEncodingPrompt => Vec2::new(470.0, 268.0),
+            Self::MismatchPrompt => Vec2::new(640.0, 240.0),
             Self::VideoDetails => Vec2::new(520.0, 500.0),
             Self::ShiftTimes
             | Self::TemplateDoctor
@@ -1205,6 +1206,7 @@ pub struct DialogHostState {
     last_skip_ws_setting: Option<bool>,
     jump_to_was_open: bool,
     resample_snapshot: Option<(ResampleExtraState, dialogs_model::ResampleDialog)>,
+    modal_reveal_settled: Option<ActiveDialog>,
 }
 
 impl Default for DialogHostState {
@@ -1313,6 +1315,7 @@ impl DialogHostState {
             last_skip_ws_setting: None,
             jump_to_was_open: false,
             resample_snapshot: None,
+            modal_reveal_settled: None,
         }
     }
 
@@ -1467,6 +1470,8 @@ struct TppUiCache {
     focus_edit_slot: Option<usize>,
     styles_key: Option<(u64, Locale, u32)>,
     style_galleys: Vec<(String, Arc<Galley>)>,
+    col1_card_heights: [Option<(u64, f32)>; 4],
+    shapes_buf: Vec<egui::Shape>,
 }
 
 thread_local! {
@@ -1656,19 +1661,20 @@ fn fast_tpp_button_in_rect(
     }
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            visuals.corner_radius,
-            visuals.weak_bg_fill,
-            visuals.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
         let pos = egui::pos2(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,
         );
-        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+        ui.painter().extend([
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                rect,
+                visuals.corner_radius,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            )),
+            egui::Shape::galley(pos, Arc::clone(galley), visuals.text_color()),
+        ]);
     }
     resp.clicked()
 }
@@ -1767,19 +1773,20 @@ fn fast_ms_drag_at(
         }
         &ui.visuals().widgets.noninteractive
     };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        visuals.corner_radius,
-        visuals.bg_fill,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
     let pos = egui::pos2(
         rect.center().x - galley.size().x * 0.5,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    ui.painter().extend([
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        )),
+        egui::Shape::galley(pos, Arc::clone(galley), visuals.text_color()),
+    ]);
 }
 
 fn fast_bias_slider_at(
@@ -1925,40 +1932,45 @@ fn fast_checkbox_in_rect(
     };
     let icon_w = ui.spacing().icon_width;
     let icon_gap = ui.spacing().icon_spacing;
-    let painter = ui.painter();
     let box_rect = egui::Rect::from_center_size(
         egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y),
         Vec2::splat(icon_w),
     );
-    painter.rect(
+    let box_shape = egui::Shape::Rect(egui::epaint::RectShape::new(
         box_rect,
         visuals.corner_radius,
         visuals.bg_fill,
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
-    );
-    if *checked {
-        let s = box_rect.shrink(3.0);
-        painter.line_segment(
-            [
-                egui::pos2(s.min.x, s.center().y),
-                egui::pos2(s.center().x - 1.0, s.max.y),
-            ],
-            visuals.fg_stroke,
-        );
-        painter.line_segment(
-            [
-                egui::pos2(s.center().x - 1.0, s.max.y),
-                egui::pos2(s.max.x, s.min.y),
-            ],
-            visuals.fg_stroke,
-        );
-    }
+    ));
     let pos = egui::pos2(
         rect.min.x + icon_w + icon_gap,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    let text_shape = egui::Shape::galley(pos, Arc::clone(galley), visuals.text_color());
+    if *checked {
+        let s = box_rect.shrink(3.0);
+        ui.painter().extend([
+            box_shape,
+            egui::Shape::line_segment(
+                [
+                    egui::pos2(s.min.x, s.center().y),
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                ],
+                visuals.fg_stroke,
+            ),
+            egui::Shape::line_segment(
+                [
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                    egui::pos2(s.max.x, s.min.y),
+                ],
+                visuals.fg_stroke,
+            ),
+            text_shape,
+        ]);
+    } else {
+        ui.painter().extend([box_shape, text_shape]);
+    }
     clicked
 }
 
@@ -2711,13 +2723,6 @@ fn paint_stacked_help_title_bar(
             ),
         );
         painter.rect_filled(accent_rect, egui::CornerRadius::same(1), header_accent);
-        painter.line_segment(
-            [
-                egui::Pos2::new(bar_rect.min.x + 5.0, hi_y),
-                egui::Pos2::new((bar_rect.min.x + 34.0).min(close_rect.min.x - 4.0), hi_y),
-            ],
-            Stroke::new(one_px * 1.5, header_accent),
-        );
         let sep_y = ui_theme::snap_px(bar_rect.max.y, ppp);
         painter.line_segment(
             [
@@ -2963,6 +2968,7 @@ pub fn show_active_dialog(
     }
 
     let Some(active) = host.open else {
+        host.modal_reveal_settled = None;
         if host.open_help.is_some() {
             show_help_overlay_modal(ui.ctx(), host, palette, catalog);
         }
@@ -3028,11 +3034,16 @@ fn show_active_dialog_inner(
         (false, false, false)
     };
     let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
-    let _open_t = hud::eval_and_paint_modal_reveal(
-        ui,
-        ui.make_persistent_id(("w18_dlg_reveal", active)),
-        palette,
-    );
+    if host.modal_reveal_settled != Some(active) {
+        let open_t = hud::eval_and_paint_modal_reveal(
+            ui,
+            ui.make_persistent_id(("w18_dlg_reveal", active)),
+            palette,
+        );
+        if open_t >= 0.999 {
+            host.modal_reveal_settled = Some(active);
+        }
+    }
     let mut out: Option<DialogAction> = None;
 
     match active {
@@ -3374,6 +3385,8 @@ fn show_active_dialog_inner(
                     ref mut editing_mask,
                     ref mut focus_edit_slot,
                     ref style_galleys,
+                    ref mut col1_card_heights,
+                    ref mut shapes_buf,
                     ..
                 } = *cache
                 else {
@@ -3381,6 +3394,7 @@ fn show_active_dialog_inner(
                 };
                 let [s0, s1, s2, s3, s4, s5, s6] = drag_slots;
                 let [a0, a1, a2, a3, a4, a5, a6] = drag_accum;
+                let [h0, h1, h2, h3] = col1_card_heights;
                 let epoch_gen = sk.epoch;
                 let body_size_bits = sk.body_size_bits;
                 let loc = catalog.locale();
@@ -3404,17 +3418,15 @@ fn show_active_dialog_inner(
                 };
                 let col1_w = (total_w - col0_w - col_gap).max(220.0);
                 let col_layout = egui::Layout::top_down(egui::Align::Min);
-                let paint_inline_group = |ui: &mut Ui,
-                                          outer_left: f32,
-                                          group_w: f32,
-                                          title: &Arc<Galley>,
-                                          body: &mut dyn FnMut(&mut Ui)|
-                 -> f32 {
-                    let (outer, ()) = hud::fast_inline_cyber_card(
-                        ui, palette, outer_left, group_w, title, a11y, body,
-                    );
-                    outer.bottom()
-                };
+                let ppp = ui.ctx().pixels_per_point();
+                let kf_avail = host.keyframes_loaded;
+                let base_layout_sig = (u64::from(col1_w.to_bits()) << 32)
+                    ^ u64::from(ppp.to_bits())
+                    ^ epoch_gen.rotate_left(13)
+                    ^ (u64::from(loc == Locale::Vi) << 7)
+                    ^ u64::from(body_size_bits)
+                    ^ (u64::from(kf_avail) << 9)
+                    ^ u64::from(*editing_mask);
 
                 // Render RIGHT column first to measure exact height for full-height left style box.
                 let col0_left = avail.left();
@@ -3429,60 +3441,94 @@ fn show_active_dialog_inner(
                 );
 
                 // 1. Options
-                paint_inline_group(&mut col1, col1_left, col1_w, &st.group_options, &mut |ui| {
-                    fast_checkbox_pair_or_stack(
-                        ui,
-                        !host.tpp_none_selected,
-                        &mut host.tpp_selected_only,
-                        &st.chk_selected_only,
-                        true,
-                        &mut d.skip_comments,
-                        &st.chk_skip_comments,
-                        a11y,
-                    );
-                    fast_checkbox_enabled_a11y(
-                        ui,
-                        true,
-                        &mut d.prevent_overlap,
-                        &st.chk_prevent_overlap,
-                        a11y,
-                    );
-                });
+                let (_, ()) = hud::fast_inline_cyber_card_cached(
+                    &mut col1,
+                    ppp,
+                    palette,
+                    col1_left,
+                    col1_w,
+                    &st.group_options,
+                    a11y,
+                    shapes_buf,
+                    h0,
+                    base_layout_sig ^ 1,
+                    |ui| {
+                        fast_checkbox_pair_or_stack(
+                            ui,
+                            !host.tpp_none_selected,
+                            &mut host.tpp_selected_only,
+                            &st.chk_selected_only,
+                            true,
+                            &mut d.skip_comments,
+                            &st.chk_skip_comments,
+                            a11y,
+                        );
+                        fast_checkbox_enabled_a11y(
+                            ui,
+                            true,
+                            &mut d.prevent_overlap,
+                            &st.chk_prevent_overlap,
+                            a11y,
+                        );
+                    },
+                );
 
                 col1.add_space(4.0);
                 // 2. Lead-in / Lead-out
-                paint_inline_group(&mut col1, col1_left, col1_w, &st.group_lead, &mut |ui| {
-                    fast_checkbox_drag_pair_or_stack(
-                        ui,
-                        epoch_gen,
-                        loc,
-                        body_size_bits,
-                        editing_mask,
-                        focus_edit_slot,
-                        &mut d.enable_lead_in,
-                        &st.chk_lead_in,
-                        s0,
-                        a0,
-                        &mut d.lead_in_ms,
-                        st.lead_in_a11y,
-                        &mut d.enable_lead_out,
-                        &st.chk_lead_out,
-                        s1,
-                        a1,
-                        &mut d.lead_out_ms,
-                        st.lead_out_a11y,
-                        a11y,
-                    );
-                });
+                let lead_sig = base_layout_sig
+                    ^ 2
+                    ^ (u64::from(d.lead_in_ms).rotate_left(17))
+                    ^ (u64::from(d.lead_out_ms).rotate_left(31));
+                let (_, ()) = hud::fast_inline_cyber_card_cached(
+                    &mut col1,
+                    ppp,
+                    palette,
+                    col1_left,
+                    col1_w,
+                    &st.group_lead,
+                    a11y,
+                    shapes_buf,
+                    h1,
+                    lead_sig,
+                    |ui| {
+                        fast_checkbox_drag_pair_or_stack(
+                            ui,
+                            epoch_gen,
+                            loc,
+                            body_size_bits,
+                            editing_mask,
+                            focus_edit_slot,
+                            &mut d.enable_lead_in,
+                            &st.chk_lead_in,
+                            s0,
+                            a0,
+                            &mut d.lead_in_ms,
+                            st.lead_in_a11y,
+                            &mut d.enable_lead_out,
+                            &st.chk_lead_out,
+                            s1,
+                            a1,
+                            &mut d.lead_out_ms,
+                            st.lead_out_a11y,
+                            a11y,
+                        );
+                    },
+                );
 
                 col1.add_space(4.0);
                 // 3. Make adjacent subtitles continuous
-                paint_inline_group(
+                let (_, ()) = hud::fast_inline_cyber_card_cached(
                     &mut col1,
+                    ppp,
+                    palette,
                     col1_left,
                     col1_w,
                     &st.group_adjacent,
-                    &mut |ui| {
+                    a11y,
+                    shapes_buf,
+                    h2,
+                    base_layout_sig ^ 3,
+                    |ui| {
                         fast_enable_labeled_drag_row(
                             ui,
                             &mut d.enable_adjacent,
@@ -3517,13 +3563,18 @@ fn show_active_dialog_inner(
 
                 col1.add_space(4.0);
                 // 4. Keyframe snapping
-                let col1_bottom = paint_inline_group(
+                let (kf_outer, ()) = hud::fast_inline_cyber_card_cached(
                     &mut col1,
+                    ppp,
+                    palette,
                     col1_left,
                     col1_w,
                     &st.group_keyframes,
-                    &mut |ui| {
-                        let kf_avail = host.keyframes_loaded;
+                    a11y,
+                    shapes_buf,
+                    h3,
+                    base_layout_sig ^ 4,
+                    |ui| {
                         let enable_sz = fast_checkbox_size(ui, &st.chk_enable);
                         let hint_sz = st.keyframes_missing_hint.size();
                         if !kf_avail && enable_sz.x + 12.0 + hint_sz.x <= ui.available_width() {
@@ -3648,10 +3699,9 @@ fn show_active_dialog_inner(
                         );
                     },
                 );
+                let col1_bottom = kf_outer.bottom();
 
                 // Render LEFT column ("Apply to styles") matching exact full height of right column.
-                let ppp = ui.ctx().pixels_per_point();
-                let col0_bg_slot = ui.painter().add(egui::Shape::Noop);
                 let col0_bottom = col1_bottom.max(avail.top() + 260.0);
                 let col0_outer = ui_theme::snap_rect_px(
                     egui::Rect::from_min_max(
@@ -3665,19 +3715,9 @@ fn show_active_dialog_inner(
                 let inner_w = (inner_right - inner_left).max(80.0);
                 let header_h = (st.group_styles.size().y.clamp(12.0, 28.0) + 6.0).ceil();
                 let title_pad = 5.0 + header_h + 3.0;
-                let mut hdr_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(inner_left, avail.top() + 5.0),
-                            egui::pos2(inner_right, avail.top() + 5.0 + header_h),
-                        ))
-                        .layout(col_layout),
-                );
-                ui_theme::fast_paint_cyber_section_header(
-                    &mut hdr_ui,
-                    palette,
-                    &st.group_styles,
-                    a11y,
+                let hdr_rect = egui::Rect::from_min_max(
+                    egui::pos2(inner_left, avail.top() + 5.0),
+                    egui::pos2(inner_right, avail.top() + 5.0 + header_h),
                 );
                 let btn_h = ui.spacing().interact_size.y.max(24.0);
                 let btn_y = col0_bottom - 8.0 - btn_h;
@@ -3690,16 +3730,55 @@ fn show_active_dialog_inner(
                     ),
                     ppp,
                 );
-
-                let visuals = ui.visuals();
-                ui.painter().rect(
+                let (list_fill, list_stroke) = {
+                    let visuals = ui.visuals();
+                    (
+                        visuals.extreme_bg_color,
+                        visuals.widgets.noninteractive.bg_stroke,
+                    )
+                };
+                let one_px = 1.0 / ppp.clamp(0.5, 16.0);
+                shapes_buf.clear();
+                shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+                    col0_outer,
+                    egui::CornerRadius::same(4),
+                    rgba(palette.elevated_card_bg),
+                    Stroke::new(one_px, rgba(palette.border)),
+                    egui::StrokeKind::Inside,
+                )));
+                ui_theme::push_cyber_elevation_edges_ppp(
+                    shapes_buf, col0_outer, ppp, palette, 2, 4.0,
+                );
+                let hdr_pushed = ui_theme::push_cyber_section_header_in_rect(
+                    shapes_buf,
+                    ui,
+                    hdr_rect,
+                    ppp,
+                    palette,
+                    &st.group_styles,
+                    a11y,
+                );
+                shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
                     list_rect,
                     egui::CornerRadius::same(3),
-                    visuals.extreme_bg_color,
-                    visuals.widgets.noninteractive.bg_stroke,
+                    list_fill,
+                    list_stroke,
                     egui::StrokeKind::Inside,
+                )));
+                ui_theme::push_cyber_elevation_edges_ppp(
+                    shapes_buf, list_rect, ppp, palette, 0, 3.0,
                 );
-                ui_theme::paint_cyber_elevation_edges(ui.painter(), list_rect, palette, 0, 3.0);
+                ui.painter().extend(shapes_buf.drain(..));
+                if !hdr_pushed {
+                    ui_theme::fast_paint_cyber_section_header_in_rect(
+                        ui,
+                        hdr_rect,
+                        ppp,
+                        palette,
+                        &st.group_styles,
+                        a11y,
+                    );
+                }
 
                 let row_h = ui.spacing().interact_size.y.max(18.0);
                 let list_inner = list_rect.shrink(4.0);
@@ -3801,22 +3880,6 @@ fn show_active_dialog_inner(
                     host.tpp_styles_none = true;
                     d.styles_filter.clear();
                 }
-                let painter = ui.painter();
-                painter.set(
-                    col0_bg_slot,
-                    egui::Shape::rect_filled(
-                        col0_outer,
-                        egui::CornerRadius::same(4),
-                        rgba(palette.elevated_card_bg),
-                    ),
-                );
-                painter.rect_stroke(
-                    col0_outer,
-                    egui::CornerRadius::same(4),
-                    Stroke::new(1.0 / ppp.clamp(0.5, 16.0), rgba(palette.border)),
-                    egui::StrokeKind::Inside,
-                );
-                ui_theme::paint_cyber_elevation_edges(painter, col0_outer, palette, 2, 4.0);
 
                 let used_bottom = col0_bottom.max(col1_bottom);
                 let used_right = col1_left + col1_w;
@@ -4964,32 +5027,53 @@ fn show_active_dialog_inner(
                     });
                     ui.add_space(4.0);
                     hud::cyber_well(ui, palette, |ui| {
-                        ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                            let fix_lbl = catalog.get("dlg-doctor-fix-one").unwrap_or("Fix");
-                            for (i, d) in host.template_diags.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let col = match d.severity {
-                                        Severity::Error => rgba(palette.error),
-                                        Severity::Warning => rgba(palette.warning),
-                                        Severity::Info => rgba(palette.text_secondary),
-                                    };
+                        ScrollArea::vertical()
+                            .id_salt("template_doctor_scroll")
+                            .min_scrolled_height(155.0)
+                            .max_height(210.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_height(155.0);
+                                if host.template_diags.is_empty() {
                                     ui.colored_label(
-                                        col,
-                                        format!("L{}:C{} [{}]", d.line_index + 1, d.column, d.code),
+                                        rgba(palette.text_secondary),
+                                        catalog
+                                            .get("dlg-doctor-empty")
+                                            .unwrap_or("No diagnostics found."),
                                     );
-                                    let diag_msg = if catalog.locale() == Locale::En {
-                                        d.message_en.as_str()
-                                    } else {
-                                        let key = format!("doc-diag-{}", d.code);
-                                        catalog.get(&key).unwrap_or(d.message_en.as_str())
-                                    };
-                                    ui.label(diag_msg);
-                                    if d.fix.is_some() && ui.button(fix_lbl).clicked() {
-                                        out = Some(DialogAction::TemplateDoctorFixOne(i));
+                                } else {
+                                    let fix_lbl =
+                                        catalog.get("dlg-doctor-fix-one").unwrap_or("Fix");
+                                    for (i, d) in host.template_diags.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            let col = match d.severity {
+                                                Severity::Error => rgba(palette.error),
+                                                Severity::Warning => rgba(palette.warning),
+                                                Severity::Info => rgba(palette.text_secondary),
+                                            };
+                                            ui.colored_label(
+                                                col,
+                                                format!(
+                                                    "L{}:C{} [{}]",
+                                                    d.line_index + 1,
+                                                    d.column,
+                                                    d.code
+                                                ),
+                                            );
+                                            let diag_msg = if catalog.locale() == Locale::En {
+                                                d.message_en.as_str()
+                                            } else {
+                                                let key = format!("doc-diag-{}", d.code);
+                                                catalog.get(&key).unwrap_or(d.message_en.as_str())
+                                            };
+                                            ui.label(diag_msg);
+                                            if d.fix.is_some() && ui.button(fix_lbl).clicked() {
+                                                out = Some(DialogAction::TemplateDoctorFixOne(i));
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                        });
+                                }
+                            });
                     });
                 },
             );
@@ -8117,6 +8201,162 @@ mod tests {
                     "stacked help should remain centered-offset near (268, 146) at ppp={ppp}, got {r:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w18_polish_find_resample_and_template_doctor_regressions() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        // 1. Find & FindReplace: In Field / Limit to headers stay cleanly ABOVE radios, zero width bloat.
+        for dlg in [ActiveDialog::Find, ActiveDialog::FindReplace] {
+            for loc in [Locale::En, Locale::Vi] {
+                let cat = Catalog::for_locale(loc);
+                let mut host = DialogHostState::new();
+                host.open = Some(dlg);
+                let mut settings = AppSettings::default();
+                let mut h = Harness::builder()
+                    .with_size(dlg.default_size())
+                    .with_accessibility_check(false)
+                    .build_ui({
+                        let fonts = fonts.clone();
+                        let pal = pal.clone();
+                        let cat = cat.clone();
+                        let cmds = cmds.clone();
+                        let mut inited = false;
+                        move |ui| {
+                            if !inited {
+                                ui.ctx().set_fonts(fonts.clone());
+                                inited = true;
+                            }
+                            let _ = show_active_dialog(
+                                ui,
+                                &mut host,
+                                &mut settings,
+                                &cmds,
+                                None,
+                                &pal,
+                                &cat,
+                            );
+                        }
+                    });
+                h.run();
+
+                let field_hdr = cat.get("dlg-find-in-field").unwrap_or("In Field");
+                let limit_hdr = cat.get("dlg-find-limit-to").unwrap_or("Limit to");
+                let text_lbl = cat.get("dlg-field-text").unwrap_or("Text");
+                let all_lbl = cat.get("dlg-find-all-rows").unwrap_or("All rows");
+
+                let hdr_rect = h.get_by_label(field_hdr).rect();
+                let radio_rect = h.get_by_label(text_lbl).rect();
+                assert!(
+                    hdr_rect.bottom() <= radio_rect.top() + 0.5,
+                    "{dlg:?} ({loc:?}) In Field header {hdr_rect:?} must not overlap radio {radio_rect:?}"
+                );
+                let lhdr_rect = h.get_by_label(limit_hdr).rect();
+                let lradio_rect = h.get_by_label(all_lbl).rect();
+                assert!(
+                    lhdr_rect.bottom() <= lradio_rect.top() + 0.5,
+                    "{dlg:?} ({loc:?}) Limit to header {lhdr_rect:?} must not overlap radio {lradio_rect:?}"
+                );
+                assert!(
+                    lradio_rect.right() <= dlg.default_size().x,
+                    "{dlg:?} ({loc:?}) radio exceeded dialog width: {lradio_rect:?}"
+                );
+            }
+        }
+
+        // 2. Resample Resolution: widened dialog keeps "From script" & "From video" untruncated inside cards.
+        {
+            let cat = Catalog::for_locale(Locale::En);
+            let mut host = DialogHostState::new();
+            host.open = Some(ActiveDialog::Resample);
+            host.resample_extra.video_loaded = true;
+            host.resample_extra.video_width = 1920;
+            host.resample_extra.video_height = 1080;
+            let mut settings = AppSettings::default();
+            let sz = ActiveDialog::Resample.default_size();
+            assert!(sz.x >= 510.0);
+            let mut h = Harness::builder()
+                .with_size(sz)
+                .with_accessibility_check(false)
+                .build_ui({
+                    let fonts = fonts.clone();
+                    let pal = pal.clone();
+                    let cat = cat.clone();
+                    let cmds = cmds.clone();
+                    let mut inited = false;
+                    move |ui| {
+                        if !inited {
+                            ui.ctx().set_fonts(fonts.clone());
+                            inited = true;
+                        }
+                        let _ = show_active_dialog(
+                            ui,
+                            &mut host,
+                            &mut settings,
+                            &cmds,
+                            None,
+                            &pal,
+                            &cat,
+                        );
+                    }
+                });
+            h.run();
+            let from_script_rect = h.get_by_label("From script").rect();
+            let from_video_rect = h.get_by_label("From Video").rect();
+            assert!(
+                from_script_rect.width() >= 68.0
+                    && from_script_rect.right() < from_video_rect.left(),
+                "From script ({from_script_rect:?}) clipped or collided with From video ({from_video_rect:?})"
+            );
+            assert!(
+                from_video_rect.width() >= 66.0 && from_video_rect.right() <= sz.x,
+                "From video ({from_video_rect:?}) clipped outside dialog width {}",
+                sz.x
+            );
+        }
+
+        // 3. Template Doctor: empty diagnostics well preserves >= 140 dp height + muted placeholder.
+        {
+            let cat = Catalog::for_locale(Locale::En);
+            let mut host = DialogHostState::new();
+            host.open = Some(ActiveDialog::TemplateDoctor);
+            let mut settings = AppSettings::default();
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::TemplateDoctor.default_size())
+                .with_accessibility_check(false)
+                .build_ui({
+                    let cat = cat.clone();
+                    let mut inited = false;
+                    move |ui| {
+                        if !inited {
+                            ui.ctx().set_fonts(fonts.clone());
+                            inited = true;
+                        }
+                        let _ = show_active_dialog(
+                            ui,
+                            &mut host,
+                            &mut settings,
+                            &cmds,
+                            None,
+                            &pal,
+                            &cat,
+                        );
+                    }
+                });
+            h.run();
+            let empty_rect = h.get_by_label("No diagnostics found.").rect();
+            let close_rect = h.get_by_label("Close").rect();
+            assert!(
+                close_rect.top() - empty_rect.top() >= 140.0,
+                "empty Template Doctor diagnostics well collapsed: empty={empty_rect:?} close={close_rect:?}"
+            );
         }
     }
 }

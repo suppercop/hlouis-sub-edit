@@ -142,7 +142,7 @@ impl Default for UpdateCheckerUiState {
             },
             is_prerelease: false,
         });
-        let current_str = current.to_string();
+        let current_str = "HLouisSub Beta 18".to_owned();
         Self {
             current,
             dialog: UpdateDialogState::default(),
@@ -929,5 +929,43 @@ mod tests {
         assert!(h.query_by_label("Invalid regular expression.").is_some());
         assert!(h.get_by_label("OK").accesskit_node().is_disabled());
         assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn update_checker_displays_beta18_brand_version() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cmds = commands::CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(crate::ActiveDialog::UpdateChecker);
+        let mut settings = settings::AppSettings::default();
+        let mut inited = false;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(crate::ActiveDialog::UpdateChecker.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ = crate::show_active_dialog(
+                    ui,
+                    &mut host,
+                    &mut settings,
+                    &cmds,
+                    None,
+                    &pal,
+                    &cat,
+                );
+            });
+        h.run();
+        assert!(
+            h.query_by_label("Current version: HLouisSub Beta 18")
+                .is_some(),
+            "Check for Updates must display HLouisSub Beta 18 instead of 0.1.0"
+        );
     }
 }

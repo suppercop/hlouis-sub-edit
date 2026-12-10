@@ -6317,3 +6317,295 @@ fn opus20_ui_crates_have_no_raw_rfd_file_dialog_calls() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w18_polish_grid_menu_width_cmd_palette_focus_and_checkbox_gutter() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn collect_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shapes(s, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    // 1. W18-UI-13: Grid context "Split lines after current frame" + "Ctrl+Shift+D" must fit inside
+    // `file_dropdown_inner_w` without clipping in both EN and VI locales, AND owner wording matches.
+    for loc in [Locale::En, Locale::Vi] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.set_locale(loc);
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let inner_w_cell = Rc::new(std::cell::Cell::new(0.0_f32));
+        let inner_w_out = Rc::clone(&inner_w_cell);
+        let label_sc_w = Rc::new(std::cell::Cell::new(0.0_f32));
+        let label_sc_out = Rc::clone(&label_sc_w);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+                let inner_w = s.file_dropdown_inner_w(ui);
+                inner_w_out.set(inner_w);
+                let font_id = egui::TextStyle::Button.resolve(ui.style());
+                let split_after = s
+                    .catalog
+                    .get("grid-ctx-split-after")
+                    .unwrap_or("Split lines after current frame")
+                    .to_owned();
+                let color = ui.visuals().text_color();
+                let (lw, sw) = ui.fonts_mut(|f| {
+                    let l = f
+                        .layout_no_wrap(split_after, font_id.clone(), color)
+                        .size()
+                        .x;
+                    let s_w = f
+                        .layout_no_wrap("Ctrl+Shift+D".to_owned(), font_id, color)
+                        .size()
+                        .x;
+                    (l, s_w)
+                });
+                label_sc_out.set(35.0 + lw + 12.0 + sw + 8.0);
+            });
+        harness.run_steps(2);
+        assert!(
+            label_sc_w.get() <= inner_w_cell.get() + 0.5,
+            "Grid context split-after + Ctrl+Shift+D ({}) must fit inside file_dropdown_inner_w ({}) for {loc:?}",
+            label_sc_w.get(),
+            inner_w_cell.get()
+        );
+    }
+
+    let en = Catalog::for_locale(Locale::En);
+    assert_eq!(
+        en.get("grid-ctx-insert-smart"),
+        Some("Insert (smart-timing)")
+    );
+    assert_eq!(en.get("grid-ctx-duplicate"), Some("Duplicate Lines"));
+    assert_eq!(
+        en.get("grid-ctx-cont-start"),
+        Some("Make times continuous (change start)")
+    );
+    assert_eq!(
+        en.get("grid-ctx-cont-end"),
+        Some("Make times continuous (change end)")
+    );
+    assert_eq!(en.get("grid-ctx-cut"), Some("Cut Lines"));
+    assert_eq!(en.get("grid-ctx-copy"), Some("Copy Lines"));
+    assert_eq!(en.get("grid-ctx-paste"), Some("Paste Lines"));
+    assert_eq!(en.get("grid-ctx-paste-over"), Some("Paste Lines Over..."));
+
+    // 2. Command Palette auto-focuses its search TextEdit on the opening frame (and on re-open) so
+    // typing filters commands immediately without clicking inside first.
+    {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.command_palette_open = true;
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+            });
+        harness.run();
+        assert!(
+            harness.ctx.memory(|m| m.focused().is_some()),
+            "Command Palette search field must claim keyboard focus on open"
+        );
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("templater".to_owned()));
+        harness.run();
+        assert_eq!(shell_rc.borrow().command_palette_query, "templater");
+
+        // Close and reopen -> must re-focus cleanly.
+        shell_rc.borrow_mut().command_palette_open = false;
+        shell_rc.borrow_mut().command_palette_query.clear();
+        harness.run();
+        shell_rc.borrow_mut().command_palette_open = true;
+        harness.run();
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("doctor".to_owned()));
+        harness.run();
+        assert_eq!(shell_rc.borrow().command_palette_query, "doctor");
+    }
+
+    // 3. Iconless menu checkbox places the 14x14 checkbox inside the left icon gutter and keeps
+    // menu item text left-aligned at `MENU_TEXT_LEFT` with sibling icon rows.
+    {
+        let mut sys_x = None;
+        let mut light_x = None;
+        let mut chk_box_rect = None;
+        let shell_rc = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui({
+                let shell_ui = Rc::clone(&shell_rc);
+                move |ui| {
+                    let mut s = shell_ui.borrow_mut();
+                    if !inited {
+                        s.theme.install_fonts(ui.ctx());
+                        inited = true;
+                    }
+                    s.show(ui, None, None, &ZeroClock);
+                }
+            });
+        harness.run_steps(2);
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Theme").hover();
+        harness.run();
+        let sys_row_y = harness
+            .get_by_label("Follow Windows System theme")
+            .rect()
+            .center()
+            .y;
+        let mut shapes = Vec::new();
+        for cs in &harness.output().shapes {
+            collect_shapes(&cs.shape, &mut shapes);
+        }
+        for sh in &shapes {
+            if let egui::epaint::Shape::Text(t) = sh {
+                let txt = t.galley.text();
+                if txt == "Follow Windows System theme" {
+                    sys_x = Some(t.pos.x);
+                } else if txt == "Light" {
+                    light_x = Some(t.pos.x);
+                }
+            }
+        }
+        let sys_label_x = sys_x.expect("Follow Windows System theme text shape");
+        let light_label_x = light_x.expect("Light text shape");
+        assert!(
+            (sys_label_x - light_label_x).abs() <= 1.0,
+            "iconless checkbox text x ({sys_label_x}) must align vertically with iconed sibling ({light_label_x})"
+        );
+        for sh in &shapes {
+            if let egui::epaint::Shape::Rect(r) = sh
+                && (r.rect.width() - 14.0).abs() <= 1.5
+                && (r.rect.height() - 14.0).abs() <= 1.5
+                && (r.rect.center().y - sys_row_y).abs() <= 2.0
+            {
+                chk_box_rect = Some(r.rect);
+            }
+        }
+        let box_r = chk_box_rect.expect("14x14 checkbox box in left icon gutter");
+        assert!(
+            box_r.right() < sys_label_x - 4.0,
+            "checkbox {box_r:?} must sit in left icon gutter before text x={sys_label_x}"
+        );
+    }
+}
+
+#[test]
+fn w18_ui_20_light_toolbar_glass_keycaps_keep_dark_and_aqua_untouched() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn collect_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shapes(s, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    let count_untextured_meshes = |theme_mode: settings::ThemeMode| -> (usize, usize) {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.settings.appearance.theme_mode = theme_mode;
+        shell.sync_runtime_from_prefs();
+        let pal = shell.theme.palette().clone();
+        let expected_fill = egui::Color32::from_rgba_unmultiplied(
+            pal.elevated_top_highlight.r.saturating_sub(1),
+            pal.elevated_top_highlight.g.saturating_sub(1),
+            pal.elevated_top_highlight.b,
+            175,
+        );
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        shell_rc.borrow_mut().fonts_installed = true;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(raw.clone(), |ui| {
+                shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+            });
+            out.textures_delta.clear();
+        }
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_shapes(&cs.shape, &mut shapes);
+        }
+        let mut matching_verts = 0usize;
+        for sh in &shapes {
+            if let egui::epaint::Shape::Mesh(m) = sh
+                && m.texture_id == egui::TextureId::default()
+            {
+                matching_verts += m
+                    .vertices
+                    .iter()
+                    .filter(|v| v.color == expected_fill)
+                    .count();
+            }
+        }
+        let has_cache = shell_rc.borrow().toolbar_strip.light_keycap_mesh.is_some();
+        (matching_verts, usize::from(has_cache))
+    };
+
+    let (light_verts, light_cached) = count_untextured_meshes(settings::ThemeMode::Light);
+    assert!(
+        light_verts >= 20 && light_cached == 1,
+        "W18-UI-20: Light toolbar must emit cached elevated glass keycap mesh (verts={light_verts})"
+    );
+    let (ec_light_verts, ec_cached) = count_untextured_meshes(settings::ThemeMode::EyeComfortLight);
+    assert!(
+        ec_light_verts >= 20 && ec_cached == 1,
+        "W18-UI-20: EyeComfort-Light toolbar must emit elevated glass keycaps"
+    );
+    let (dark_verts, dark_cached) = count_untextured_meshes(settings::ThemeMode::Dark);
+    assert_eq!(
+        (dark_verts, dark_cached),
+        (0, 0),
+        "W18-UI-20: Dark theme toolbar must remain 100% untouched"
+    );
+    let (aqua_verts, aqua_cached) = count_untextured_meshes(settings::ThemeMode::AquaSplash);
+    assert_eq!(
+        (aqua_verts, aqua_cached),
+        (0, 0),
+        "W18-UI-20: AquaSplash toolbar must remain 100% untouched"
+    );
+}

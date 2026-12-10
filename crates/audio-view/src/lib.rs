@@ -804,16 +804,11 @@ impl AudioFrameLayout {
             return HitTarget::EndMarker;
         }
 
-        // 3. Internal karaoke boundaries (closest within radius wins)
-        if karaoke_boundaries_ms.len() > 2 {
+        // 3. Internal and trailing karaoke boundaries (closest within radius wins)
+        if karaoke_boundaries_ms.len() >= 2 {
             let mut best_d = radius;
             let mut best_idx = None;
-            for (b_idx, &t_ms) in karaoke_boundaries_ms
-                .iter()
-                .enumerate()
-                .take(karaoke_boundaries_ms.len() - 1)
-                .skip(1)
-            {
+            for (b_idx, &t_ms) in karaoke_boundaries_ms.iter().enumerate().skip(1) {
                 let dist = (x - viewport.ms_to_x(t_ms)).abs();
                 if dist <= best_d {
                     best_d = dist;
@@ -1089,6 +1084,13 @@ fn push_karaoke_layout(
             out.markers.push(MarkerLine {
                 x: ms_to_x_fast(s_ms, scroll_ms, inv_ms_per_px),
                 time_ms: s_ms,
+                role: ColorRole::KaraokeBoundary,
+            });
+        }
+        if i + 1 == syl_count && e_ms >= vis.start_ms && e_ms <= vis.end_ms {
+            out.markers.push(MarkerLine {
+                x: ms_to_x_fast(e_ms, scroll_ms, inv_ms_per_px),
+                time_ms: e_ms,
                 role: ColorRole::KaraokeBoundary,
             });
         }
@@ -1524,5 +1526,34 @@ mod tests {
         vp.ms_per_px = 0.05;
         vp.clamp_zoom();
         assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
+    }
+
+    #[test]
+    fn w18_karaoke_layout_emits_trailing_syllable_boundary_at_last_end() {
+        let vp = AudioViewport::new(1000.0, 200.0, 60_000);
+        let markers = TimelineMarkerIndex::default();
+        let kara = [1000, 1800, 2600, 3400];
+        let input = AudioFrameInput {
+            viewport: vp,
+            selection: TimeRangeMs {
+                start_ms: 1000,
+                end_ms: 4000,
+            },
+            play_cursor_ms: None,
+            video_marker: None,
+            inactive_spans: &[],
+            karaoke_boundaries_ms: &kara,
+            active_karaoke_syllable: Some(0),
+            markers: &markers,
+        };
+        let mut layout = AudioFrameLayout::with_capacity(64);
+        build_frame_layout(&input, None, &mut layout);
+        let boundary_times: Vec<i64> = layout
+            .markers
+            .iter()
+            .filter(|m| m.role == ColorRole::KaraokeBoundary)
+            .map(|m| m.time_ms)
+            .collect();
+        assert_eq!(boundary_times, vec![1800, 2600, 3400]);
     }
 }

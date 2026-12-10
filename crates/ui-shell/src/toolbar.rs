@@ -384,6 +384,8 @@ fn opt_str_sig(s: Option<&str>) -> u64 {
     h ^ ((s.len() as u64).rotate_left(32)) | 1
 }
 
+type KeycapMeshKey = (u32, u32, u32, u32, u32, u32, u32);
+
 pub(crate) struct ToolbarStripCache {
     tooltip_key: Option<(Locale, u64, u8, bool, u64, u64)>,
     tooltips: [String; TOOLBAR_ICON_COUNT],
@@ -392,6 +394,8 @@ pub(crate) struct ToolbarStripCache {
     atlas_cell_px: usize,
     mesh: Option<Arc<Mesh>>,
     mesh_key: Option<(u32, u32, u32, u32, u32, u8, TextureId)>,
+    pub(crate) light_keycap_mesh: Option<Arc<Mesh>>,
+    light_keycap_key: Option<KeycapMeshKey>,
     anim_mesh: Mesh,
     any_spring_active: bool,
     pub(crate) hover_t: [f32; TOOLBAR_ICON_COUNT],
@@ -407,6 +411,8 @@ impl Default for ToolbarStripCache {
             atlas_cell_px: 28,
             mesh: None,
             mesh_key: None,
+            light_keycap_mesh: None,
+            light_keycap_key: None,
             anim_mesh: Mesh::default(),
             any_spring_active: false,
             hover_t: [0.0; TOOLBAR_ICON_COUNT],
@@ -554,6 +560,142 @@ impl ToolbarStripCache {
         (clicked_cmd, hovered_btn_idx, any_pointer_down)
     }
 
+    #[inline]
+    fn push_light_keycap_quad(mesh: &mut Mesh, r: Rect, col: Color32) {
+        let base = u32::try_from(mesh.vertices.len()).unwrap_or(u32::MAX);
+        mesh.colored_vertex(Pos2::new(r.min.x, r.min.y), col);
+        mesh.colored_vertex(Pos2::new(r.max.x, r.min.y), col);
+        mesh.colored_vertex(Pos2::new(r.max.x, r.max.y), col);
+        mesh.colored_vertex(Pos2::new(r.min.x, r.max.y), col);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_light_keycap_btn(
+        mesh: &mut Mesh,
+        r: Rect,
+        one_px: f32,
+        safe_ppp: f32,
+        fill_col: Color32,
+        stroke_col: Color32,
+        sheen_col: Color32,
+    ) {
+        let (x0, y0, x1, y1) = (r.min.x, r.min.y, r.max.x, r.max.y);
+        // Subtle 1 px chamfered glass fill + 4 crisp 1 px border strips + 1 px top specular sheen.
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y0 + one_px),
+                Pos2::new(x1 - one_px, y1 - one_px),
+            ),
+            fill_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y0),
+                Pos2::new(x1 - one_px, y0 + one_px),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y1 - one_px),
+                Pos2::new(x1 - one_px, y1),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0, y0 + one_px),
+                Pos2::new(x0 + one_px, y1 - one_px),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x1 - one_px, y0 + one_px),
+                Pos2::new(x1, y1 - one_px),
+            ),
+            stroke_col,
+        );
+        let sheen_y = snap_px(y0 + one_px, safe_ppp);
+        if x1 - x0 > 8.0 {
+            Self::push_light_keycap_quad(
+                mesh,
+                Rect::from_min_max(
+                    Pos2::new(x0 + 4.0, sheen_y),
+                    Pos2::new(x1 - 4.0, sheen_y + one_px),
+                ),
+                sheen_col,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_light_keycap_mesh_if_needed(
+        &mut self,
+        strip_rect: Rect,
+        btn_top: f32,
+        btn_side: f32,
+        ppp: f32,
+        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        disabled_mask: u32,
+        pal: &Palette,
+    ) {
+        let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+            ppp.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let border_c = pal.border;
+        let hi_c = pal.elevated_top_highlight;
+        let key: KeycapMeshKey = (
+            strip_rect.left().to_bits(),
+            btn_top.to_bits(),
+            btn_side.to_bits(),
+            safe_ppp.to_bits(),
+            disabled_mask,
+            pack_rgba(border_c),
+            pack_rgba(hi_c),
+        );
+        if self.light_keycap_key == Some(key) && self.light_keycap_mesh.is_some() {
+            return;
+        }
+        let fill_col = Color32::from_rgba_unmultiplied(
+            hi_c.r.saturating_sub(1),
+            hi_c.g.saturating_sub(1),
+            hi_c.b,
+            175,
+        );
+        let stroke_col = Color32::from_rgba_unmultiplied(border_c.r, border_c.g, border_c.b, 115);
+        let sheen_col = Color32::from_rgba_unmultiplied(hi_c.r, hi_c.g, hi_c.b, hi_c.a);
+        let one_px = 1.0 / safe_ppp;
+        let enabled_count =
+            TOOLBAR_ICON_COUNT - (disabled_mask.count_ones() as usize).min(TOOLBAR_ICON_COUNT);
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(enabled_count * 24);
+        mesh.indices.reserve(enabled_count * 36);
+        for (i, &bx) in btn_xs.iter().enumerate() {
+            if (disabled_mask & (1 << i)) != 0 {
+                continue;
+            }
+            let r = Rect::from_min_size(
+                Pos2::new(strip_rect.left() + bx, btn_top),
+                Vec2::splat(btn_side),
+            );
+            Self::push_light_keycap_btn(
+                &mut mesh, r, one_px, safe_ppp, fill_col, stroke_col, sheen_col,
+            );
+        }
+        self.light_keycap_mesh = Some(Arc::new(mesh));
+        self.light_keycap_key = Some(key);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rebuild_mesh_if_needed(
         &mut self,
@@ -622,6 +764,7 @@ impl ToolbarStripCache {
         pal: &Palette,
         ppp: f32,
         is_light: bool,
+        paint_light_keycaps: bool,
         strip_h: f32,
         flags: ToolbarContextFlags,
         undo_desc: Option<&str>,
@@ -706,6 +849,21 @@ impl ToolbarStripCache {
                     0.0,
                     sep_col,
                 );
+            }
+        }
+
+        if paint_light_keycaps {
+            self.rebuild_light_keycap_mesh_if_needed(
+                strip_rect,
+                btn_top,
+                btn_side,
+                ppp,
+                &btn_xs,
+                disabled_mask,
+                pal,
+            );
+            if let Some(ref km) = self.light_keycap_mesh {
+                ui.painter().add(Shape::Mesh(Arc::clone(km)));
             }
         }
 

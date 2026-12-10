@@ -1124,7 +1124,7 @@ impl ColorDialogState {
             if open_t < 0.999 {
                 ui.set_opacity(0.65 + 0.35 * open_t);
             }
-            ui.visuals_mut().extreme_bg_color = rgba(palette.well_bg);
+            ui.visuals_mut().extreme_bg_color = rgba(palette.grid_bg);
             let inner_w = ui.available_width().max(COLOR_DIALOG_SIZE.x - 4.0);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;

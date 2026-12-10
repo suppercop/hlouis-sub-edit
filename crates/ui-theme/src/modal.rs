@@ -268,13 +268,6 @@ fn paint_modal_title_bar(
             ),
         );
         painter.rect_filled(accent_rect, CornerRadius::same(1), header_accent);
-        painter.line_segment(
-            [
-                Pos2::new(bar_rect.min.x + 5.0, hi_y),
-                Pos2::new((bar_rect.min.x + 34.0).min(close_rect.min.x - 4.0), hi_y),
-            ],
-            Stroke::new(one_px * 1.5, header_accent),
-        );
 
         let sep_y = snap_px(bar_rect.max.y, ppp);
         painter.line_segment(

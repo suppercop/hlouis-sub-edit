@@ -60,6 +60,81 @@ fn ms_diff_to_cs(diff_ms: i64) -> u32 {
     u32::try_from(diff_ms.max(0) / 10).unwrap_or(u32::MAX)
 }
 
+#[cold]
+#[inline(never)]
+fn finish_split_kt(
+    ctrl: &mut KaraokeTimingController,
+    index: usize,
+    old_start_ms: i64,
+    old_end_ms: i64,
+) {
+    let left_chars = ctrl.syllables[index].text.chars().count() as u64;
+    let total_chars = left_chars + (ctrl.syllables[index + 1].text.chars().count() as u64);
+    let span_cs = ms_diff_to_cs(old_end_ms - old_start_ms);
+    let left_rel_cs = (u64::from(span_cs) * left_chars + total_chars / 2)
+        .checked_div(total_chars)
+        .map_or(span_cs / 2, |v| u32::try_from(v).unwrap_or(span_cs / 2));
+    let start_rel_cs = ms_diff_to_cs(old_start_ms - ctrl.line_start_ms);
+    let end_abs_cs = ms_diff_to_cs(old_end_ms - ctrl.line_start_ms);
+    ctrl.syllables[index].kind = Some(KaraokeKind::Kt);
+    ctrl.syllables[index].set_duration_cs(start_rel_cs.saturating_add(left_rel_cs));
+    ctrl.syllables[index + 1].kind = Some(KaraokeKind::Kt);
+    ctrl.syllables[index + 1].set_duration_cs(end_abs_cs);
+    ctrl.rebuild_boundaries();
+}
+
+#[cold]
+#[inline(never)]
+fn fix_join_duration_and_boundaries_cold(
+    ctrl: &mut KaraokeTimingController,
+    start_index: usize,
+    end_ms: i64,
+    old_span_ms: i64,
+) {
+    let merged = &mut ctrl.syllables[start_index];
+    let expected_cs = if merged.kind == Some(KaraokeKind::Kt) {
+        ms_diff_to_cs(end_ms - ctrl.line_start_ms)
+    } else {
+        ms_diff_to_cs(old_span_ms)
+    };
+    if merged.duration_cs != expected_cs {
+        merged.set_duration_cs(expected_cs);
+    }
+    ctrl.rebuild_boundaries();
+}
+
+#[cold]
+#[inline(never)]
+fn split_at_offset_err(
+    index: usize,
+    char_offset: usize,
+    inside_escape: bool,
+) -> KaraokeTimingError {
+    if inside_escape {
+        KaraokeTimingError::Tools(format!(
+            "cannot split syllable {index} inside escape or combining grapheme at char offset {char_offset}"
+        ))
+    } else {
+        KaraokeTimingError::Tools(format!(
+            "cannot split syllable {index} at char offset {char_offset}"
+        ))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn syllable_oob_err(index: usize, count: usize) -> KaraokeTimingError {
+    KaraokeTimingError::SyllableOutOfBounds { index, count }
+}
+
+#[cold]
+#[inline(never)]
+fn merge_err(start_index: usize, end_index: usize) -> KaraokeTimingError {
+    KaraokeTimingError::Tools(format!(
+        "cannot merge syllables {start_index}..={end_index}"
+    ))
+}
+
 impl KaraokeTimingController {
     /// Loads an [`AssEvent`] into karaoke timing mode.
     ///
@@ -423,22 +498,15 @@ impl KaraokeTimingController {
     /// Returns [`KaraokeTimingError`] if index or split offset is invalid.
     pub fn split_at(&mut self, index: usize, char_offset: usize) -> Result<(), KaraokeTimingError> {
         let Some(syl) = self.syllables.get(index) else {
-            return Err(KaraokeTimingError::SyllableOutOfBounds {
-                index,
-                count: self.syllables.len(),
-            });
+            return Err(syllable_oob_err(index, self.syllables.len()));
         };
         let bytes = syl.text.as_bytes();
         let byte_offset = if syl.text.is_ascii() {
             if char_offset == 0 || char_offset >= bytes.len() {
-                return Err(KaraokeTimingError::Tools(format!(
-                    "cannot split syllable {index} at char offset {char_offset}"
-                )));
+                return Err(split_at_offset_err(index, char_offset, false));
             }
             if bytes[char_offset - 1] == b'\\' && matches!(bytes[char_offset], b'N' | b'n' | b'h') {
-                return Err(KaraokeTimingError::Tools(format!(
-                    "cannot split syllable {index} inside escape or combining grapheme at char offset {char_offset}"
-                )));
+                return Err(split_at_offset_err(index, char_offset, true));
             }
             char_offset
         } else {
@@ -448,9 +516,7 @@ impl KaraokeTimingController {
                 .nth(char_offset)
                 .filter(|&(b, _)| b > 0 && b < syl.text.len())
             else {
-                return Err(KaraokeTimingError::Tools(format!(
-                    "cannot split syllable {index} at char offset {char_offset}"
-                )));
+                return Err(split_at_offset_err(index, char_offset, false));
             };
             if (bytes[byte_offset - 1] == b'\\' && matches!(bytes[byte_offset], b'N' | b'n' | b'h'))
                 || is_combining_mark(next_ch)
@@ -458,38 +524,19 @@ impl KaraokeTimingController {
                     && bytes[byte_offset - 1] == 0x8D
                     && bytes[byte_offset - 3..byte_offset] == [0xE2, 0x80, 0x8D])
             {
-                return Err(KaraokeTimingError::Tools(format!(
-                    "cannot split syllable {index} inside escape or combining grapheme at char offset {char_offset}"
-                )));
+                return Err(split_at_offset_err(index, char_offset, true));
             }
             byte_offset
         };
         let old_kind = syl.kind;
         let old_dur_cs = syl.duration_cs;
-        let old_start_ms = self.boundaries_ms[index];
-        let old_end_ms = self.boundaries_ms[index + 1];
         if !split_syllable(&mut self.syllables, index, byte_offset) {
-            return Err(KaraokeTimingError::Tools(format!(
-                "cannot split syllable {index} at char offset {char_offset}"
-            )));
+            return Err(split_at_offset_err(index, char_offset, false));
         }
         self.dragging_boundary = None;
         self.last_snap_idx = 0;
-        if old_kind == Some(KaraokeKind::Kt) {
-            let left_chars = self.syllables[index].text.chars().count() as u64;
-            let total_chars = left_chars + (self.syllables[index + 1].text.chars().count() as u64);
-            let span_cs = ms_diff_to_cs(old_end_ms - old_start_ms);
-            let left_rel_cs = (u64::from(span_cs) * left_chars + total_chars / 2)
-                .checked_div(total_chars)
-                .map_or(span_cs / 2, |v| u32::try_from(v).unwrap_or(span_cs / 2));
-            let start_rel_cs = ms_diff_to_cs(old_start_ms - self.line_start_ms);
-            let end_abs_cs = ms_diff_to_cs(old_end_ms - self.line_start_ms);
-            self.syllables[index].kind = Some(KaraokeKind::Kt);
-            self.syllables[index].set_duration_cs(start_rel_cs.saturating_add(left_rel_cs));
-            self.syllables[index + 1].kind = Some(KaraokeKind::Kt);
-            self.syllables[index + 1].set_duration_cs(end_abs_cs);
-            self.rebuild_boundaries();
-        } else if self.syllables[index].kind != Some(KaraokeKind::Kt)
+        if old_kind != Some(KaraokeKind::Kt)
+            && self.syllables[index].kind != Some(KaraokeKind::Kt)
             && self.syllables[index + 1].kind != Some(KaraokeKind::Kt)
             && self.syllables[index]
                 .duration_cs
@@ -499,6 +546,10 @@ impl KaraokeTimingController {
             let mid = self.boundaries_ms[index]
                 .saturating_add(i64::from(self.syllables[index].duration_cs) * 10);
             self.boundaries_ms.insert(index + 1, mid);
+        } else if old_kind == Some(KaraokeKind::Kt) {
+            let old_start_ms = self.boundaries_ms[index];
+            let old_end_ms = self.boundaries_ms[index + 1];
+            finish_split_kt(self, index, old_start_ms, old_end_ms);
         } else {
             self.rebuild_boundaries();
         }
@@ -517,30 +568,15 @@ impl KaraokeTimingController {
         end_index: usize,
     ) -> Result<(), KaraokeTimingError> {
         if end_index >= self.syllables.len() || start_index > end_index {
-            return Err(KaraokeTimingError::SyllableOutOfBounds {
-                index: end_index,
-                count: self.syllables.len(),
-            });
+            return Err(syllable_oob_err(end_index, self.syllables.len()));
         }
         let all_non_kt = self.syllables[start_index..=end_index]
             .iter()
             .all(|s| s.kind != Some(KaraokeKind::Kt));
-        let start_ms = self.boundaries_ms[start_index];
         let end_ms = self.boundaries_ms[end_index + 1];
-        let old_span_ms = end_ms - start_ms;
+        let old_span_ms = end_ms - self.boundaries_ms[start_index];
         if !merge_syllables(&mut self.syllables, start_index, end_index) {
-            return Err(KaraokeTimingError::Tools(format!(
-                "cannot merge syllables {start_index}..={end_index}"
-            )));
-        }
-        let merged = &mut self.syllables[start_index];
-        let expected_cs = if merged.kind == Some(KaraokeKind::Kt) {
-            ms_diff_to_cs(end_ms - self.line_start_ms)
-        } else {
-            ms_diff_to_cs(old_span_ms)
-        };
-        if merged.duration_cs != expected_cs {
-            merged.set_duration_cs(expected_cs);
+            return Err(merge_err(start_index, end_index));
         }
         self.dragging_boundary = None;
         self.last_snap_idx = 0;
@@ -553,7 +589,7 @@ impl KaraokeTimingController {
         {
             self.boundaries_ms.drain(start_index + 1..=end_index);
         } else {
-            self.rebuild_boundaries();
+            fix_join_duration_and_boundaries_cold(self, start_index, end_ms, old_span_ms);
         }
         self.dirty = true;
         Ok(())

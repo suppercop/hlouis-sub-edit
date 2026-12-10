@@ -100,12 +100,16 @@ pub(crate) const MENU_TEXT_LEFT: f32 = MENU_LEFT_PAD + MENU_ICON_SIZE + MENU_ICO
 pub(crate) const MENU_SHORTCUT_GAP: f32 = 26.0;
 pub(crate) const MENU_RIGHT_PAD: f32 = 10.0;
 
+type GridCtxWidthKey = (Locale, u32, u64, u32, u64);
+type GridCtxCacheEntry = (GridCtxWidthKey, f32);
+
 pub(crate) struct CachedMenuLabels {
     locale: Locale,
     labels: [String; 9],
     galley_epoch: ui_theme::GalleyEpoch,
     galley_key: Option<(Locale, u64, u32, u32, u64)>,
     galleys: [Option<Arc<Galley>>; 9],
+    grid_ctx_cache: Option<GridCtxCacheEntry>,
 }
 
 impl CachedMenuLabels {
@@ -119,6 +123,7 @@ impl CachedMenuLabels {
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_key: None,
             galleys: std::array::from_fn(|_| None),
+            grid_ctx_cache: None,
         }
     }
 
@@ -132,17 +137,17 @@ impl CachedMenuLabels {
                     .clone_into(&mut self.labels[i]);
             }
             self.galley_key = None;
+            self.grid_ctx_cache = None;
         }
     }
 
-    fn ensure_galleys(&mut self, ui: &Ui, theme_rev: u64, menu_h: f32) {
+    fn ensure_galleys(&mut self, ui: &Ui, theme_rev: u64, menu_h: f32, ppp_bits: u32) -> u64 {
         let epoch = self.galley_epoch.sync(ui.ctx());
-        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let target_size = (menu_h - 2.0).clamp(9.5, 12.0);
         let size_bits = target_size.to_bits();
         let key = (self.locale, theme_rev, ppp_bits, size_bits, epoch);
         if self.galley_key == Some(key) {
-            return;
+            return epoch;
         }
         let mut font_id = TextStyle::Button.resolve(ui.style());
         font_id.size = target_size;
@@ -163,6 +168,27 @@ impl CachedMenuLabels {
             }
         });
         self.galley_key = Some(key);
+        epoch
+    }
+
+    fn ensure_grid_ctx_min_w(
+        &mut self,
+        ui: &Ui,
+        catalog: &Catalog,
+        epoch: u64,
+        ppp_bits: u32,
+    ) -> f32 {
+        let font_id = TextStyle::Button.resolve(ui.style());
+        let (font_size_bits, font_fam) = font_sig(&font_id);
+        let key = (self.locale, ppp_bits, epoch, font_size_bits, font_fam);
+        if let Some((cached_k, w)) = self.grid_ctx_cache
+            && cached_k == key
+        {
+            return w;
+        }
+        let w = grid_ctx_min_inner_w(ui, catalog);
+        self.grid_ctx_cache = Some((key, w));
+        w
     }
 
     #[inline]
@@ -526,12 +552,7 @@ fn paint_menu_row_constrained(
     };
 
     let has_icon = tex_id.is_some() && icon.is_some();
-    let inline_checkbox = !has_icon && checked.is_some();
-    let text_left = if inline_checkbox {
-        MENU_TEXT_LEFT + 21.0
-    } else {
-        MENU_TEXT_LEFT
-    };
+    let text_left = MENU_TEXT_LEFT;
 
     let shortcut_galley = cached_shortcut_galley(ui, shortcut, &font_id, shortcut_col);
 
@@ -629,7 +650,10 @@ fn paint_menu_row_constrained(
                 tint,
             );
         } else if let Some(chk) = checked {
-            let box_center = Pos2::new(rect.left() + MENU_TEXT_LEFT + 7.0, rect.center().y);
+            let box_center = Pos2::new(
+                rect.left() + MENU_LEFT_PAD + MENU_ICON_SIZE * 0.5,
+                rect.center().y,
+            );
             let hovered_chk = enabled && (resp.hovered() || resp.has_focus());
             let pressed_chk = enabled && resp.is_pointer_button_down_on();
             let mut box_rect = Rect::from_center_size(box_center, Vec2::splat(14.0));
@@ -1242,11 +1266,8 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
             }
         }
     });
-    let text_left_pad = if inline_checkbox {
-        MENU_TEXT_LEFT + 21.0
-    } else {
-        MENU_TEXT_LEFT
-    };
+    let _ = inline_checkbox;
+    let text_left_pad = MENU_TEXT_LEFT;
     let equal_right_pad = MENU_TEXT_LEFT;
     let width = (text_left_pad + max_label_w + equal_right_pad)
         .ceil()
@@ -1405,17 +1426,116 @@ fn render_recent_entries_list(
     clicked
 }
 
+fn grid_ctx_min_inner_w(ui: &Ui, catalog: &Catalog) -> f32 {
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let (font_size_bits, font_fam) = font_sig(&font_id);
+    let split_after = catalog
+        .get("grid-ctx-split-after")
+        .unwrap_or("Split lines after current frame");
+    let split_before = catalog
+        .get("grid-ctx-split-before")
+        .unwrap_or("Split lines before current frame");
+    let paste_over = catalog
+        .get("grid-ctx-paste-over")
+        .unwrap_or("Paste Lines Over...");
+    let cont_start = catalog
+        .get("grid-ctx-cont-start")
+        .unwrap_or("Make times continuous (change start)");
+    let cont_end = catalog
+        .get("grid-ctx-cont-end")
+        .unwrap_or("Make times continuous (change end)");
+    let rows: [(&str, &str); 5] = [
+        (split_after, "Ctrl+Shift+D"),
+        (split_before, "Ctrl+D"),
+        (paste_over, "Ctrl+Shift+V"),
+        (cont_start, ""),
+        (cont_end, ""),
+    ];
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &(lbl, sc) in &rows {
+        let (a, b, len) = str_sig(lbl);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (len as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+        let (sa, sb, slen) = str_sig(sc);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ sa ^ (slen as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ sb;
+    }
+    let labels_sig = (h1, h2, rows.len());
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            mode: 3,
+            labels_sig,
+        };
+        cache.submenu_widths.get(&key).copied()
+    }) {
+        return hit;
+    }
+
+    let color = ui.visuals().widgets.inactive.text_color();
+    let mut min_w = 0.0_f32;
+    ui.fonts_mut(|f| {
+        for &(lbl, sc) in &rows {
+            let lw = f
+                .layout_no_wrap(lbl.to_owned(), font_id.clone(), color)
+                .size()
+                .x;
+            let trailing = if sc.is_empty() {
+                0.0
+            } else {
+                12.0 + f
+                    .layout_no_wrap(sc.to_owned(), font_id.clone(), color)
+                    .size()
+                    .x
+            };
+            min_w = min_w.max(35.0 + lw + trailing + 8.0);
+        }
+    });
+    let width = min_w.ceil();
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.submenu_widths.len() >= 256 {
+            cache.submenu_widths.clear();
+        }
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            mode: 3,
+            labels_sig,
+        };
+        cache.submenu_widths.insert(key, width);
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    width
+}
+
 impl AppShell {
-    /// Returns the exact inner width of the `File` dropdown popup (shared with the Grid context
-    /// menu in `W18-UI-13` so right-click menus match the top `File` menu width).
-    #[must_use]
-    pub(crate) fn file_dropdown_inner_w(&self, ui: &Ui) -> f32 {
+    #[inline]
+    fn dropdown_w_from_grid_min(&self, ui: &Ui, grid_min_w: f32) -> f32 {
         let popup_margin_h =
             f32::from(ui.style().spacing.menu_margin.left + ui.style().spacing.menu_margin.right);
         let file_btn_left = self.menu_bar_btn_rects[0].map_or(4.0, |r| r.left());
         let auto_mid_x = self.menu_bar_btn_rects[6].map_or(file_btn_left + 250.0, |r| r.center().x);
         let file_w = (auto_mid_x - file_btn_left).max(210.0);
-        (file_w - popup_margin_h).max(180.0)
+        (file_w - popup_margin_h).max(grid_min_w).max(180.0)
+    }
+
+    /// Returns the exact inner width of the `File` dropdown popup (shared with the Grid context
+    /// menu in `W18-UI-13` so right-click menus match the top `File` menu width while never
+    /// clipping `"Split lines after current frame"` + `"Ctrl+Shift+D"`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn file_dropdown_inner_w(&self, ui: &Ui) -> f32 {
+        let grid_min_w = grid_ctx_min_inner_w(ui, &self.catalog);
+        self.dropdown_w_from_grid_min(ui, grid_min_w)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1424,11 +1544,19 @@ impl AppShell {
         ui: &mut Ui,
         theme_rev: u64,
         menu_h: f32,
+        ppp: f32,
         second_sub: Option<&SecondSubController>,
     ) {
+        let ppp_bits = ppp.to_bits();
         self.cached_menu_labels.sync(&self.catalog);
-        self.cached_menu_labels
-            .ensure_galleys(ui, theme_rev, menu_h);
+        let epoch = self
+            .cached_menu_labels
+            .ensure_galleys(ui, theme_rev, menu_h, ppp_bits);
+        let grid_min_w =
+            self.cached_menu_labels
+                .ensure_grid_ctx_min_w(ui, &self.catalog, epoch, ppp_bits);
+        let precomputed_file_inner_w = self.dropdown_w_from_grid_min(ui, grid_min_w);
+        self.cached_file_dropdown_inner_w = precomputed_file_inner_w;
         self.automation_menu_opened_this_frame = false;
 
         ui.allocate_ui_with_layout(
@@ -1436,14 +1564,23 @@ impl AppShell {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 // W18-UI-01 / W18-UI-06: Tier 0 recessed well sandwiched between Caption Bar & Toolbar.
-                let bar_rect = ui_theme::snap_rect_px(ui.max_rect(), ui.ctx().pixels_per_point());
+                let bar_rect = ui_theme::snap_rect_px(ui.max_rect(), ppp);
                 let menu_pal = Arc::clone(&self.cached_palette);
-                ui.painter().rect_filled(
+                self.chrome_shapes_buf.clear();
+                self.chrome_shapes_buf.push(egui::Shape::rect_filled(
                     bar_rect,
                     CornerRadius::ZERO,
                     ui_theme::rgba(menu_pal.well_bg),
+                ));
+                ui_theme::push_cyber_elevation_edges_ppp(
+                    &mut self.chrome_shapes_buf,
+                    bar_rect,
+                    ppp,
+                    &menu_pal,
+                    0,
+                    0.0,
                 );
-                ui_theme::paint_cyber_elevation_edges(ui.painter(), bar_rect, &menu_pal, 0, 0.0);
+                ui.painter().extend(self.chrome_shapes_buf.drain(..));
                 // Match Aegisub 3.5.1 menu bar spacing inside exact `(2/3)*H` height.
                 // Slight leading inset (`W17b-02`) aligns "File" start with Toolbar Icon 1 below.
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
@@ -1461,7 +1598,7 @@ impl AppShell {
             let btn_rects = self.menu_bar_btn_rects;
             let file_btn_left = btn_rects[0].map_or(4.0, |r| r.left());
             let auto_mid_x = btn_rects[6].map_or(file_btn_left + 250.0, |r| r.center().x);
-            let file_inner_w = self.file_dropdown_inner_w(ui);
+            let file_inner_w = precomputed_file_inner_w;
             let help_right_x = btn_rects[8].map_or(file_btn_left + 290.0, |r| r.right());
             let edit_box_comment_right_x = self.editbox.comment_label_right_x.unwrap_or(help_right_x);
             let edit_inner_w = file_inner_w;

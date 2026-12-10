@@ -2966,27 +2966,10 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Pass 2b: Aegisub-style bright yellow `#FFE63B` dashed karaoke syllable boundaries.
-            if state.karaoke_mode {
-                let kara_col = karaoke_stroke_color(palette, state.spectrum_mode);
-                let kara_w = (1.75 / ppp.max(0.5)).max(1.5);
-                let kara_stroke = Stroke::new(kara_w, kara_col);
-                for m in &state.frame_layout.markers {
-                    if m.role != ColorRole::KaraokeBoundary {
-                        continue;
-                    }
-                    let sx = snap_px(rect_left + m.x, ppp);
-                    push_dashed_vertical_line(
-                        &mut state.shapes_buf,
-                        sx,
-                        rect_top,
-                        rect_bottom,
-                        kara_stroke,
-                    );
-                }
-            }
-
-            // Pass 3: crisp play cursor + solid red/blue selection edges & grab handles.
+            // Pass 2b: solid red/blue active-line markers & corner grab handles first,
+            // followed by bright yellow `#FFE63B` dashed karaoke syllable boundaries (so
+            // trailing yellow boundary at `line_end_ms` stays visible over Blue end marker),
+            // and finally the play cursor on top.
             let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
             let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
             let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
@@ -2995,15 +2978,12 @@ pub fn show_audio_panel_with_snap(
             for m in &state.frame_layout.markers {
                 if !matches!(
                     m.role,
-                    ColorRole::SelectionStartMarker
-                        | ColorRole::SelectionEndMarker
-                        | ColorRole::PlayCursor
+                    ColorRole::SelectionStartMarker | ColorRole::SelectionEndMarker
                 ) {
                     continue;
                 }
                 let sx = snap_px(rect_left + m.x, ppp);
                 let (w, col) = match m.role {
-                    ColorRole::PlayCursor => (thin_w, role_color(m.role, palette)),
                     ColorRole::SelectionStartMarker => (
                         if start_on_kf { snap_kf_w } else { edge_w },
                         if start_on_kf {
@@ -3051,6 +3031,36 @@ pub fn show_audio_panel_with_snap(
                         col,
                     ));
                 }
+            }
+
+            if state.karaoke_mode {
+                let kara_col = karaoke_stroke_color(palette, state.spectrum_mode);
+                let kara_w = (1.75 / ppp.max(0.5)).max(1.5);
+                let kara_stroke = Stroke::new(kara_w, kara_col);
+                for m in &state.frame_layout.markers {
+                    if m.role != ColorRole::KaraokeBoundary {
+                        continue;
+                    }
+                    let sx = snap_px(rect_left + m.x, ppp);
+                    push_dashed_vertical_line(
+                        &mut state.shapes_buf,
+                        sx,
+                        rect_top,
+                        rect_bottom,
+                        kara_stroke,
+                    );
+                }
+            }
+
+            for m in &state.frame_layout.markers {
+                if m.role != ColorRole::PlayCursor {
+                    continue;
+                }
+                let sx = snap_px(rect_left + m.x, ppp);
+                state.shapes_buf.push(Shape::line_segment(
+                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                    Stroke::new(thin_w, role_color(m.role, palette)),
+                ));
             }
 
             // Pass 4: Second Subtitle dashed markers + top-strip grab handles (hidden in karaoke mode).
@@ -4450,8 +4460,15 @@ pub fn show_audio_panel_with_snap(
                     .unwrap_or("Link vertical zoom and volume");
                 let _ = lresp.on_hover_text(link_tip);
             }
+            ui_theme::push_cyber_elevation_edges_ppp(
+                &mut state.shapes_buf,
+                strip_snapped,
+                ppp,
+                palette,
+                2,
+                2.0,
+            );
             ui.painter().extend(state.shapes_buf.drain(..));
-            paint_cyber_elevation_edges(ui.painter(), strip_snapped, palette, 2, 2.0);
         }
     });
 
@@ -5016,9 +5033,16 @@ pub fn show_audio_panel_with_snap(
         ) {
             state.karaoke_mode = !state.karaoke_mode;
         }
+        ui_theme::push_cyber_elevation_edges_ppp(
+            &mut state.shapes_buf,
+            tb_snapped,
+            ppp,
+            palette,
+            2,
+            2.0,
+        );
         let painter = ui.painter();
         painter.extend(state.shapes_buf.drain(..));
-        paint_cyber_elevation_edges(painter, tb_snapped, palette, 2, 2.0);
         if !icon_mesh.is_empty() {
             painter.add(Shape::mesh(icon_mesh));
         }
@@ -5289,11 +5313,10 @@ pub fn show_audio_panel_with_snap(
                     && k.split_at(idx, glyph_char).is_ok()
                 {
                     if let Some((ns, ne)) = k.play_syllable_range(idx) {
-                        state.active_selection = TimeRangeMs {
+                        state.pending_karaoke_play = Some(TimeRangeMs {
                             start_ms: ns,
                             end_ms: ne,
-                        };
-                        state.pending_karaoke_play = Some(state.active_selection);
+                        });
                         ui.ctx().request_repaint();
                     }
                     if state.auto_commit {
@@ -5301,11 +5324,8 @@ pub fn show_audio_panel_with_snap(
                     }
                 } else {
                     k.set_active_syllable(idx);
+                    ui.ctx().request_repaint();
                     if let Some((ns, ne)) = k.play_syllable_range(idx) {
-                        state.active_selection = TimeRangeMs {
-                            start_ms: ns,
-                            end_ms: ne,
-                        };
                         action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
                             start_ms: ns,
                             end_ms: ne,
@@ -5448,6 +5468,7 @@ pub fn show_audio_panel_with_snap(
             {
                 let nidx = active_syl - 1;
                 k.set_active_syllable(nidx);
+                ui.ctx().request_repaint();
                 if let Some((s, e)) = k.play_syllable_range(nidx) {
                     action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
                         start_ms: s,
@@ -5460,6 +5481,7 @@ pub fn show_audio_panel_with_snap(
             {
                 let nidx = active_syl + 1;
                 k.set_active_syllable(nidx);
+                ui.ctx().request_repaint();
                 if let Some((s, e)) = k.play_syllable_range(nidx) {
                     action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
                         start_ms: s,

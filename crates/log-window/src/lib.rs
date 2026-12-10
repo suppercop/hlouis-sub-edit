@@ -1314,12 +1314,16 @@ fn paint_log_controls(
                 state.min_level = lvl;
             }
         }
-        ui.separator();
+    });
+
+    ui.horizontal(|ui| {
         let mod_lbl = ui.label(catalog.get("log-module").unwrap_or("Module:"));
-        ui.text_edit_singleline(&mut state.module_filter)
+        ui.add(egui::TextEdit::singleline(&mut state.module_filter).desired_width(110.0))
             .labelled_by(mod_lbl.id);
+        ui.separator();
         let search_lbl = ui.label(catalog.get("log-search").unwrap_or("Search:"));
-        ui.text_edit_singleline(&mut state.search)
+        let search_w = (ui.available_width() - 4.0).max(180.0);
+        ui.add(egui::TextEdit::singleline(&mut state.search).desired_width(search_w))
             .labelled_by(search_lbl.id);
     });
 
@@ -2018,6 +2022,29 @@ mod tests {
         assert_eq!(
             redact_personal_paths("//nas/share/Users/John Doe/ep01.ass"),
             "<REDACTED_USER>/ep01.ass"
+        );
+    }
+
+    #[test]
+    fn event_log_search_input_receives_generous_width_alongside_module_filter() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let buf = RingLogBuffer::new(32);
+        let settings = AppSettings::default();
+        let mut state = LogWindowState::default();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_log_window(ui, &mut state, &buf, &settings, "0.1.0", &cat);
+            });
+        h.run();
+        let search_box = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search:");
+        assert!(
+            search_box.rect().width() >= 145.0,
+            "Event Log Search input must not be squeezed: rect={:?}",
+            search_box.rect()
         );
     }
 }

@@ -556,14 +556,14 @@ fn count_tex_meshes(shape: &Shape, tex: egui::TextureId, out: &mut usize) {
     }
 }
 
-fn max_menu_rect_width(shape: &Shape, y_min: f32, out_w: &mut f32) {
+fn max_menu_rect_width(shape: &Shape, x_min: f32, out_w: &mut f32) {
     match shape {
-        Shape::Rect(r) if r.rect.top() >= y_min && r.rect.height() > 200.0 => {
+        Shape::Rect(r) if r.rect.left() >= x_min && r.rect.height() > 200.0 => {
             *out_w = out_w.max(r.rect.width());
         }
         Shape::Vec(v) => {
             for s in v {
-                max_menu_rect_width(s, y_min, out_w);
+                max_menu_rect_width(s, x_min, out_w);
             }
         }
         _ => {}
@@ -734,7 +734,7 @@ fn w18_ui_13_14_context_menu_seven_clusters_icons_width_and_gating() {
     // Verify fixed context menu width matches state.context_menu_inner_w (288 px + frame border <= ~302).
     let mut max_menu_rect_w = 0.0_f32;
     for cs in &out.shapes {
-        max_menu_rect_width(&cs.shape, 25.0, &mut max_menu_rect_w);
+        max_menu_rect_width(&cs.shape, 50.0, &mut max_menu_rect_w);
     }
     assert!(
         (288.0..=306.0).contains(&max_menu_rect_w),
@@ -4176,5 +4176,68 @@ fn w18_ui_17_folding_collapsed_and_expanded_visuals() {
         scrolled_probe.fold_frame_segments >= 3,
         "partially scrolled expanded fold must keep clipped rails and visible bottom cap, got {}",
         scrolled_probe.fold_frame_segments
+    );
+}
+
+#[test]
+fn w18_ui_21_context_menu_centers_vertically_around_cursor() {
+    let script = sample_script(45);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // Right-click in the lower half of a 1440x900 window (y = 650). Menu must open vertically
+    // centered around y = 650 (not flipped upward with `Delete Lines` sitting under the cursor).
+    let click_pos = Pos2::new(220.0, 650.0);
+    let rclick = vec![
+        egui::Event::PointerMoved(click_pos),
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = run_grid_frame(&ctx, screen, rclick, &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        flatten_grid_texts(&cs.shape, &mut texts);
+    }
+    let first_r = texts
+        .iter()
+        .find(|(_, _, t)| t == "Insert (before)")
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+        .expect("Insert (before) label in context menu");
+    let del_r = texts
+        .iter()
+        .find(|(_, _, t)| t == "Delete Lines")
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+        .expect("Delete Lines label in context menu");
+    let popup_rect = Rect::from_min_max(
+        Pos2::new(first_r.left() - 36.0, first_r.top() - 8.0),
+        Pos2::new(del_r.right() + 36.0, del_r.bottom() + 8.0),
+    );
+    assert!(
+        popup_rect.top() < 650.0 && popup_rect.bottom() > 750.0,
+        "W18-UI-21: context menu must center vertically around cursor y=650 (popup={popup_rect:?}, delete={del_r:?})"
+    );
+    assert!(
+        del_r.top() > 690.0,
+        "Delete Lines must sit far below the right-click cursor y=650, got {del_r:?}"
     );
 }

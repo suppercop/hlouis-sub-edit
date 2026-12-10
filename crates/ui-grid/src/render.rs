@@ -35,8 +35,8 @@ const GRID_CTX_LEFT_PAD: f32 = 8.0;
 const GRID_CTX_ICON_SIZE: f32 = 16.0;
 const GRID_CTX_ICON_GAP: f32 = 11.0;
 const GRID_CTX_TEXT_LEFT: f32 = GRID_CTX_LEFT_PAD + GRID_CTX_ICON_SIZE + GRID_CTX_ICON_GAP;
-const GRID_CTX_SHORTCUT_GAP: f32 = 24.0;
-const GRID_CTX_RIGHT_PAD: f32 = 10.0;
+const GRID_CTX_SHORTCUT_GAP: f32 = 12.0;
+const GRID_CTX_RIGHT_PAD: f32 = 8.0;
 const MENU_ICON_PAD_PX: usize = 2;
 
 #[inline]
@@ -2881,9 +2881,13 @@ pub fn show_subtitle_grid_with_second_sub(
     let popup_id = ui.make_persistent_id("hlouis_subtitle_grid_ctx_menu");
     let open_cmd = if let Some(r) = ctx_menu_opened_row {
         state.context_menu_row = Some(r);
+        state.context_menu_anchor_pos = ctx
+            .pointer_interact_pos()
+            .or_else(|| ctx.pointer_latest_pos());
         Some(SetOpenCommand::Bool(true))
     } else if ctx_menu_close {
         state.context_menu_row = None;
+        state.context_menu_anchor_pos = None;
         Some(SetOpenCommand::Bool(false))
     } else {
         None
@@ -2901,7 +2905,30 @@ pub fn show_subtitle_grid_with_second_sub(
                 250.0
             };
         let menu_cfg = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-        Popup::new(popup_id, ctx, PopupAnchor::PointerFixed, ui.layer_id())
+        let anchor = if let Some(ptr) = state.context_menu_anchor_pos {
+            let est = Popup::new(
+                popup_id,
+                ctx.clone(),
+                PopupAnchor::PointerFixed,
+                ui.layer_id(),
+            )
+            .get_expected_size()
+            .unwrap_or(Vec2::new(menu_w + 16.0, 500.0));
+            let content_rect = ctx.content_rect();
+            let x0 = if ptr.x + est.x + 6.0 <= content_rect.right() {
+                ptr.x + 2.0
+            } else {
+                (ptr.x - est.x - 2.0).max(content_rect.left() + 4.0)
+            };
+            let max_y0 = (content_rect.bottom() - est.y - 4.0).max(content_rect.top() + 4.0);
+            let y0 = (ptr.y - est.y * 0.5).clamp(content_rect.top() + 4.0, max_y0);
+            PopupAnchor::Position(Pos2::new(snap_px(x0, ppp), snap_px(y0, ppp)))
+        } else {
+            PopupAnchor::PointerFixed
+        };
+        Popup::new(popup_id, ctx, anchor, ui.layer_id())
+            .align(egui::RectAlign::BOTTOM_START)
+            .align_alternatives(&[])
             .kind(PopupKind::Menu)
             .layout(Layout::top_down_justified(Align::LEFT))
             .gap(0.0)
@@ -3411,6 +3438,7 @@ pub fn show_subtitle_grid_with_second_sub(
             });
     } else if state.context_menu_row.is_some() {
         state.context_menu_row = None;
+        state.context_menu_anchor_pos = None;
     }
 
     action

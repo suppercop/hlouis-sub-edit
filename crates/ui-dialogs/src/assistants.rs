@@ -497,7 +497,7 @@ pub(crate) fn show_find_or_replace_dialog(
     const TOP_COL_GAP: f32 = 8.0;
     const TOP_BTN_W: f32 = 104.0;
     const TOP_BTN_H: f32 = 24.0;
-    const BOT_LEFT_W: f32 = 250.0;
+    const BOT_LEFT_W: f32 = 242.0;
     const BOT_GAP_W: f32 = 8.0;
     const BOT_RIGHT_W: f32 = DLG_CONTENT_W - BOT_LEFT_W - BOT_GAP_W;
 
@@ -655,89 +655,97 @@ pub(crate) fn show_find_or_replace_dialog(
     ui.add_space(5.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui(Vec2::new(BOT_LEFT_W, 44.0), |ui| {
-            ui.set_max_width(BOT_LEFT_W);
-            cyber_card_tight(
-                ui,
-                palette,
-                catalog.get("dlg-find-in-field").unwrap_or("In Field"),
-                |ui| {
-                    ui.set_min_width((BOT_LEFT_W - 18.0).max(100.0));
-                    ui.set_max_width((BOT_LEFT_W - 18.0).max(100.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut scope_changed = false;
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Text,
-                                catalog.get("dlg-field-text").unwrap_or("Text"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Style,
-                                catalog.get("dlg-field-style").unwrap_or("Style"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Actor,
-                                catalog.get("dlg-field-actor").unwrap_or("Actor"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Effect,
-                                catalog.get("dlg-field-effect").unwrap_or("Effect"),
-                            )
-                            .changed();
-                        if scope_changed {
-                            host.find_status_msg = None;
-                        }
-                    });
-                },
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(BOT_LEFT_W, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(BOT_LEFT_W);
+                cyber_card_tight(
+                    ui,
+                    palette,
+                    catalog.get("dlg-find-in-field").unwrap_or("In Field"),
+                    |ui| {
+                        ui.set_min_width((BOT_LEFT_W - 16.0).max(100.0));
+                        ui.set_max_width((BOT_LEFT_W - 16.0).max(100.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let mut scope_changed = false;
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Text,
+                                    catalog.get("dlg-field-text").unwrap_or("Text"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Style,
+                                    catalog.get("dlg-field-style").unwrap_or("Style"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Actor,
+                                    catalog.get("dlg-field-actor").unwrap_or("Actor"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Effect,
+                                    catalog.get("dlg-field-effect").unwrap_or("Effect"),
+                                )
+                                .changed();
+                            if scope_changed {
+                                host.find_status_msg = None;
+                            }
+                        });
+                    },
+                );
+            },
+        );
         ui.add_space(BOT_GAP_W);
-        ui.allocate_ui(Vec2::new(BOT_RIGHT_W, 44.0), |ui| {
-            ui.set_max_width(BOT_RIGHT_W);
-            cyber_card_tight(
-                ui,
-                palette,
-                catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
-                |ui| {
-                    ui.set_min_width((BOT_RIGHT_W - 18.0).max(100.0));
-                    ui.set_max_width((BOT_RIGHT_W - 18.0).max(100.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut limit_changed = false;
-                        limit_changed |= ui
-                            .radio_value(
-                                &mut d.selected_only,
-                                false,
-                                catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
-                            )
-                            .changed();
-                        limit_changed |= ui
-                            .radio_value(
-                                &mut d.selected_only,
-                                true,
-                                catalog
-                                    .get("dlg-find-selected-rows")
-                                    .unwrap_or("Selected rows"),
-                            )
-                            .changed();
-                        if limit_changed {
-                            host.find_status_msg = None;
-                        }
-                    });
-                },
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(BOT_RIGHT_W, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(BOT_RIGHT_W);
+                cyber_card_tight(
+                    ui,
+                    palette,
+                    catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
+                    |ui| {
+                        ui.set_min_width((BOT_RIGHT_W - 16.0).max(100.0));
+                        ui.set_max_width((BOT_RIGHT_W - 16.0).max(100.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let mut limit_changed = false;
+                            limit_changed |= ui
+                                .radio_value(
+                                    &mut d.selected_only,
+                                    false,
+                                    catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
+                                )
+                                .changed();
+                            limit_changed |= ui
+                                .radio_value(
+                                    &mut d.selected_only,
+                                    true,
+                                    catalog
+                                        .get("dlg-find-selected-rows")
+                                        .unwrap_or("Selected rows"),
+                                )
+                                .changed();
+                            if limit_changed {
+                                host.find_status_msg = None;
+                            }
+                        });
+                    },
+                );
+            },
+        );
     });
 
     if !d.query.is_empty()

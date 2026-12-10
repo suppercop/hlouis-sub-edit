@@ -607,30 +607,74 @@ pub(crate) fn skip_unknown_size_element<R: Read + Seek>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum EbmlParent {
+    SeekHead,
+    Seek,
+    Info,
+    Tracks,
+    TrackEntry,
+    ContentEncodings,
+    ContentEncoding,
+    ContentCompression,
+    Cues,
+    CuePoint,
+    CueTrackPositions,
+}
+
+impl EbmlParent {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SeekHead => "SeekHead",
+            Self::Seek => "Seek",
+            Self::Info => "Info",
+            Self::Tracks => "Tracks",
+            Self::TrackEntry => "TrackEntry",
+            Self::ContentEncodings => "ContentEncodings",
+            Self::ContentEncoding => "ContentEncoding",
+            Self::ContentCompression => "ContentCompression",
+            Self::Cues => "Cues",
+            Self::CuePoint => "CuePoint",
+            Self::CueTrackPositions => "CueTrackPositions",
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_child_bounds(hdr: &ElementHeader, parent_end: u64, parent: EbmlParent) -> MkvError {
+    let parent_name = parent.name();
+    let id = hdr.id;
+    let header_pos = hdr.header_pos;
+    let Some(sz) = hdr.size else {
+        return MkvError::MalformedEbml(format!(
+            "unknown-size child element 0x{id:X} inside {parent_name} at offset {header_pos}"
+        ));
+    };
+    let Some(elem_end) = hdr.data_pos.checked_add(sz) else {
+        return MkvError::MalformedEbml(format!(
+            "child element 0x{id:X} inside {parent_name} at offset {header_pos} overflows u64 bounds"
+        ));
+    };
+    MkvError::MalformedEbml(format!(
+        "child element 0x{id:X} inside {parent_name} at offset {header_pos} (end {elem_end}) exceeds parent end {parent_end}"
+    ))
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn checked_child_bounds(
     hdr: &ElementHeader,
     parent_end: u64,
-    parent_name: &str,
+    parent: EbmlParent,
 ) -> Result<(u64, u64), MkvError> {
-    let Some(sz) = hdr.size else {
-        return Err(MkvError::MalformedEbml(format!(
-            "unknown-size child element 0x{:X} inside {parent_name} at offset {}",
-            hdr.id, hdr.header_pos
-        )));
-    };
-    let Some(elem_end) = hdr.data_pos.checked_add(sz) else {
-        return Err(MkvError::MalformedEbml(format!(
-            "child element 0x{:X} inside {parent_name} at offset {} overflows u64 bounds",
-            hdr.id, hdr.header_pos
-        )));
-    };
-    if elem_end > parent_end {
-        return Err(MkvError::MalformedEbml(format!(
-            "child element 0x{:X} inside {parent_name} at offset {} (end {elem_end}) exceeds parent end {parent_end}",
-            hdr.id, hdr.header_pos
-        )));
+    if let Some(sz) = hdr.size
+        && let Some(elem_end) = hdr.data_pos.checked_add(sz)
+        && elem_end <= parent_end
+    {
+        return Ok((sz, elem_end));
     }
-    Ok((sz, elem_end))
+    Err(malformed_child_bounds(hdr, parent_end, parent))
 }
 
 fn parse_seek_head<R: Read + Seek>(
@@ -646,12 +690,12 @@ fn parse_seek_head<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let (_, elem_end) = checked_child_bounds(&hdr, end, "SeekHead")?;
+        let (_, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::SeekHead)?;
         if hdr.id == id::SEEK {
             let mut target_id: Option<u32> = None;
             let mut rel_pos: Option<u64> = None;
             while let Some(sub) = reader.read_header(elem_end)? {
-                let (sz, sub_end) = checked_child_bounds(&sub, elem_end, "Seek")?;
+                let (sz, sub_end) = checked_child_bounds(&sub, elem_end, EbmlParent::Seek)?;
                 match sub.id {
                     id::SEEK_ID => {
                         if sz <= 4 {
@@ -692,7 +736,7 @@ fn parse_info<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let (sz, elem_end) = checked_child_bounds(&hdr, end, "Info")?;
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::Info)?;
         if hdr.id == id::TIMESTAMP_SCALE {
             let v = reader.read_uint(sz)?;
             if v == 0 {
@@ -716,7 +760,7 @@ fn parse_tracks<R: Read + Seek>(
     default_durations_ns: &mut HashMap<u64, u64>,
 ) -> Result<(), MkvError> {
     if !unknown_size {
-        let est = usize::try_from(end.saturating_sub(reader.pos()) / 48)
+        let est = usize::try_from(end.saturating_sub(reader.pos()) / 32)
             .unwrap_or(64)
             .clamp(4, 128);
         tracks.reserve(est);
@@ -726,7 +770,7 @@ fn parse_tracks<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let (_, elem_end) = checked_child_bounds(&hdr, end, "Tracks")?;
+        let (_, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::Tracks)?;
         if hdr.id == id::TRACK_ENTRY
             && let Some((track, is_encrypted, default_dur)) = parse_track_entry(reader, elem_end)?
         {
@@ -762,7 +806,7 @@ fn parse_track_entry<R: Read + Seek>(
     let mut is_encrypted = false;
 
     while let Some(hdr) = reader.read_header(end)? {
-        let (sz, elem_end) = checked_child_bounds(&hdr, end, "TrackEntry")?;
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::TrackEntry)?;
         match hdr.id {
             id::TRACK_NUMBER => {
                 number = Some(reader.read_uint(sz)?);
@@ -843,7 +887,7 @@ fn parse_content_encodings<R: Read + Seek>(
     const MAX_CONTENT_ENCODINGS: usize = 32;
     let mut is_encrypted = false;
     while let Some(hdr) = reader.read_header(end)? {
-        let (_, elem_end) = checked_child_bounds(&hdr, end, "ContentEncodings")?;
+        let (_, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::ContentEncodings)?;
         if hdr.id == id::CONTENT_ENCODING {
             if out.len() >= MAX_CONTENT_ENCODINGS {
                 return Err(MkvError::InvalidFormat(format!(
@@ -856,7 +900,8 @@ fn parse_content_encodings<R: Read + Seek>(
             let mut algo: Option<CompressionAlgo> = None;
 
             while let Some(sub) = reader.read_header(elem_end)? {
-                let (sz, sub_end) = checked_child_bounds(&sub, elem_end, "ContentEncoding")?;
+                let (sz, sub_end) =
+                    checked_child_bounds(&sub, elem_end, EbmlParent::ContentEncoding)?;
                 match sub.id {
                     id::CONTENT_ENCODING_ORDER => {
                         order = reader.read_uint(sz)?;
@@ -904,7 +949,7 @@ fn parse_content_compression<R: Read + Seek>(
     let mut algo_id = 0u64; // Matroska default ContentCompAlgo = 0 (zlib).
     let mut settings = Vec::new();
     while let Some(hdr) = reader.read_header(end)? {
-        let (sz, elem_end) = checked_child_bounds(&hdr, end, "ContentCompression")?;
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::ContentCompression)?;
         match hdr.id {
             id::CONTENT_COMP_ALGO => {
                 algo_id = reader.read_uint(sz)?;
@@ -941,20 +986,20 @@ fn parse_cues<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let (_, elem_end) = checked_child_bounds(&hdr, end, "Cues")?;
+        let (_, elem_end) = checked_child_bounds(&hdr, end, EbmlParent::Cues)?;
         if hdr.id == id::CUE_POINT {
             while let Some(sub) = reader.read_header(elem_end)? {
                 if sub.id == id::CUE_POINT || is_segment_top_level_id(sub.id) {
                     reader.seek_to(sub.header_pos)?;
                     break;
                 }
-                let (_, sub_end) = checked_child_bounds(&sub, elem_end, "CuePoint")?;
+                let (_, sub_end) = checked_child_bounds(&sub, elem_end, EbmlParent::CuePoint)?;
                 if sub.id == id::CUE_TRACK_POSITIONS {
                     let mut track: Option<u64> = None;
                     let mut cluster_rel: Option<u64> = None;
                     while let Some(pos_el) = reader.read_header(sub_end)? {
                         let (sz, pos_end) =
-                            checked_child_bounds(&pos_el, sub_end, "CueTrackPositions")?;
+                            checked_child_bounds(&pos_el, sub_end, EbmlParent::CueTrackPositions)?;
                         match pos_el.id {
                             id::CUE_TRACK => {
                                 track = Some(reader.read_uint(sz)?);

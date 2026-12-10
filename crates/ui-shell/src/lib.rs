@@ -288,6 +288,8 @@ pub struct AppShell {
     cached_is_light: bool,
     cached_palette_rev: u64,
     cached_menu_labels: CachedMenuLabels,
+    cached_file_dropdown_inner_w: f32,
+    chrome_shapes_buf: Vec<egui::Shape>,
     pub(crate) menu_bar_btn_rects: [Option<Rect>; 9],
     pub(crate) default_video_pane_right_x: Option<f32>,
     cached_layout: Option<(u32, u32, LayoutState, ComputedLayout)>,
@@ -559,6 +561,8 @@ impl AppShell {
             cached_is_light: p.cached_is_light,
             cached_palette_rev: p.cached_palette_rev,
             cached_menu_labels: p.cached_menu_labels,
+            cached_file_dropdown_inner_w: 250.0,
+            chrome_shapes_buf: Vec::with_capacity(32),
             menu_bar_btn_rects: [None; 9],
             default_video_pane_right_x: None,
             automation_macros: Vec::new(),
@@ -3703,7 +3707,7 @@ impl AppShell {
             .show(ui, |ui| {
                 let chrome_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.show_menu_bar(ui, pal_rev, menu_h, second_sub.as_deref());
+                self.show_menu_bar(ui, pal_rev, menu_h, ppp, second_sub.as_deref());
                 let cur_rev = self.theme.revision();
                 if self.cached_palette_rev != cur_rev {
                     let p = self.theme.palette().clone();
@@ -3717,23 +3721,32 @@ impl AppShell {
                     let (div_rect, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                     let sep_y = ui_theme::snap_px(div_rect.top(), ppp);
-                    ui.painter().line_segment(
+                    let bar_rect = ui.available_rect_before_wrap();
+                    let strip_row_rect =
+                        Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), toolbar_h));
+                    let snapped_strip = ui_theme::snap_rect_px(strip_row_rect, ppp);
+                    self.chrome_shapes_buf.clear();
+                    self.chrome_shapes_buf.push(egui::Shape::line_segment(
                         [
                             Pos2::new(div_rect.left(), sep_y),
                             Pos2::new(div_rect.right(), sep_y),
                         ],
                         Stroke::new(1.0, rgba(pal.border)),
-                    );
-                    let bar_rect = ui.available_rect_before_wrap();
-                    let strip_row_rect =
-                        Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), toolbar_h));
-                    let snapped_strip = ui_theme::snap_rect_px(strip_row_rect, ppp);
-                    ui.painter().rect_filled(
+                    ));
+                    self.chrome_shapes_buf.push(egui::Shape::rect_filled(
                         snapped_strip,
                         egui::CornerRadius::ZERO,
                         rgba(pal.elevated_card_bg),
+                    ));
+                    ui_theme::push_cyber_elevation_edges_ppp(
+                        &mut self.chrome_shapes_buf,
+                        snapped_strip,
+                        ppp,
+                        &pal,
+                        2,
+                        0.0,
                     );
-                    ui_theme::paint_cyber_elevation_edges(ui.painter(), snapped_strip, &pal, 2, 0.0);
+                    ui.painter().extend(self.chrome_shapes_buf.drain(..));
                     let target_second = second_sub.as_deref().is_some_and(|sec| {
                         sec.mode == second_sub::SecondSubMode::Editable
                             && sec.edit_target == second_sub::EditTarget::Second
@@ -3771,6 +3784,8 @@ impl AppShell {
                                 hide_overrides_mode: self.settings.interface.hide_overrides_mode,
                                 target_second,
                             };
+                            let paint_light_keycaps =
+                                self.theme.spec().base_theme() == theme::BaseTheme::Light;
                             let (cmd, strip_rect) = self.toolbar_strip.show(
                                 ui,
                                 &self.catalog,
@@ -3778,6 +3793,7 @@ impl AppShell {
                                 &pal,
                                 ppp,
                                 self.cached_is_light,
+                                paint_light_keycaps,
                                 toolbar_h,
                                 flags,
                                 undo_desc_owned.as_deref(),
@@ -4456,7 +4472,7 @@ impl AppShell {
                             .ok()
                             .map(|ms| u32::try_from(ms / 10).unwrap_or(u32::MAX))
                     });
-                    self.grid.context_menu_inner_w = self.file_dropdown_inner_w(&child);
+                    self.grid.context_menu_inner_w = self.cached_file_dropdown_inner_w;
                     self.grid.menu_icon_atlas =
                         Some(self.file_menu.ensure_menu_icon_atlas(&child, pal_rev, &pal));
                     self.grid.has_video = self.has_loaded_video() || self.playback.is_some();
@@ -4555,8 +4571,9 @@ impl AppShell {
                     }
                 }
 
-                // Clear 1.0 px perimeter frames around every visible workspace panel (Light & Dark).
-                paint_panel_perimeter_frames(ui.painter(), &rects, &pal, ppp);
+                // Clear 1.0 px perimeter frames + 6.0 px tactile sash splitters batched into one extend.
+                self.chrome_shapes_buf.clear();
+                push_panel_perimeter_frames(&mut self.chrome_shapes_buf, &rects, &pal, ppp);
 
                 // Interactive draggable 6.0 px tactile sash splitters (channel + edge hairlines +
                 // centered pill grip highlighting on hover/drag).
@@ -4570,7 +4587,14 @@ impl AppShell {
                 let mh_resp =
                     ui.interact(mh_rect, ui.scope_id().with("split_main_h"), Sense::drag());
                 let mh_active = mh_resp.hovered() || mh_resp.dragged();
-                paint_tactile_sash_splitter(ui.painter(), mh_rect, true, mh_active, &pal, ppp);
+                push_tactile_sash_splitter(
+                    &mut self.chrome_shapes_buf,
+                    mh_rect,
+                    true,
+                    mh_active,
+                    &pal,
+                    ppp,
+                );
                 if mh_active {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                 }
@@ -4597,7 +4621,14 @@ impl AppShell {
                     let tv_resp =
                         ui.interact(tv_rect, ui.scope_id().with("split_top_v"), Sense::drag());
                     let tv_active = tv_resp.hovered() || tv_resp.dragged();
-                    paint_tactile_sash_splitter(ui.painter(), tv_rect, false, tv_active, &pal, ppp);
+                    push_tactile_sash_splitter(
+                        &mut self.chrome_shapes_buf,
+                        tv_rect,
+                        false,
+                        tv_active,
+                        &pal,
+                        ppp,
+                    );
                     if tv_active {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     }
@@ -4624,7 +4655,14 @@ impl AppShell {
                     let ae_resp =
                         ui.interact(ae_rect, ui.scope_id().with("split_ae_h"), Sense::drag());
                     let ae_active = ae_resp.hovered() || ae_resp.dragged();
-                    paint_tactile_sash_splitter(ui.painter(), ae_rect, true, ae_active, &pal, ppp);
+                    push_tactile_sash_splitter(
+                        &mut self.chrome_shapes_buf,
+                        ae_rect,
+                        true,
+                        ae_active,
+                        &pal,
+                        ppp,
+                    );
                     if ae_active {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                     }
@@ -4634,6 +4672,9 @@ impl AppShell {
                         self.layout_state.audio_height_ratio =
                             (self.layout_state.audio_height_ratio + dy).clamp(0.25, 0.75);
                     }
+                }
+                if !self.chrome_shapes_buf.is_empty() {
+                    ui.painter().extend(self.chrome_shapes_buf.drain(..));
                 }
 
                 self.last_pane_rects = rects;
@@ -5707,10 +5748,18 @@ impl AppShell {
                 false,
                 &pal,
                 |ui| {
+                    let cur_pass = ui.ctx().cumulative_pass_nr();
+                    let pass_id = egui::Id::unique("hlouis_cmd_palette_last_pass");
+                    let prev_pass: Option<u64> = ui.ctx().data(|d| d.get_temp(pass_id));
+                    let just_opened = prev_pass.is_none_or(|p| cur_pass.saturating_sub(p) > 1);
+                    ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_palette_query)
                             .hint_text(&search_hint),
                     );
+                    if just_opened {
+                        search_resp.request_focus();
+                    }
                     search_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
@@ -5782,6 +5831,11 @@ impl AppShell {
                     .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
             {
                 self.command_palette_open = false;
+            }
+            if !self.command_palette_open {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<u64>(egui::Id::unique("hlouis_cmd_palette_last_pass"));
+                });
             }
         }
         let modal_open_end = self.any_modal_open();
@@ -6974,8 +7028,8 @@ const fn mix_palette_rgb(a: theme::Rgba8, b: theme::Rgba8, num: u16, den: u16) -
     )
 }
 
-fn paint_panel_perimeter_frames(
-    painter: &egui::Painter,
+fn push_panel_perimeter_frames(
+    out: &mut Vec<egui::Shape>,
     rects: &LastPaneRects,
     pal: &Palette,
     ppp: f32,
@@ -7010,36 +7064,36 @@ fn paint_panel_perimeter_frames(
         // Top edge inside the workspace panel; skip when flush with `ws.top()` because
         // `hlouis_top_chrome` already strokes the separator directly above (`BUG-S1-5`).
         if (r.top() - ws.top()).abs() > eps {
-            painter.line_segment(
+            out.push(egui::Shape::line_segment(
                 [Pos2::new(r.left(), top_y), Pos2::new(r.right(), top_y)],
                 frame_stroke,
-            );
+            ));
         }
         // Never stroke outer left/right/bottom app edges touching `workspace` (`W17-08`),
         // and never stroke `rects.grid`'s bottom edge (`W17-09`).
         if !is_grid && (r.bottom() - ws.bottom()).abs() > eps {
-            painter.line_segment(
+            out.push(egui::Shape::line_segment(
                 [Pos2::new(r.left(), bot_y), Pos2::new(r.right(), bot_y)],
                 frame_stroke,
-            );
+            ));
         }
         if (r.left() - ws.left()).abs() > eps {
-            painter.line_segment(
+            out.push(egui::Shape::line_segment(
                 [Pos2::new(left_x, r.top()), Pos2::new(left_x, r.bottom())],
                 frame_stroke,
-            );
+            ));
         }
         if (r.right() - ws.right()).abs() > eps {
-            painter.line_segment(
+            out.push(egui::Shape::line_segment(
                 [Pos2::new(right_x, r.top()), Pos2::new(right_x, r.bottom())],
                 frame_stroke,
-            );
+            ));
         }
     }
 }
 
-fn paint_tactile_sash_splitter(
-    painter: &egui::Painter,
+fn push_tactile_sash_splitter(
+    out: &mut Vec<egui::Shape>,
     rect: Rect,
     horizontal: bool,
     active: bool,
@@ -7056,7 +7110,7 @@ fn paint_tactile_sash_splitter(
     } else {
         mix_palette_rgb(pal.window_bg, pal.border, 2, 5)
     };
-    painter.rect_filled(rect, 0.0, channel_bg);
+    out.push(egui::Shape::rect_filled(rect, 0.0, channel_bg));
 
     let edge_col = if active {
         mix_palette_rgb(pal.border, pal.focus_ring, 1, 2)
@@ -7067,28 +7121,28 @@ fn paint_tactile_sash_splitter(
     if horizontal {
         let top = ui_theme::snap_px(rect.top(), safe_ppp);
         let bot = ui_theme::snap_px(rect.bottom() - 1.0 / safe_ppp, safe_ppp);
-        painter.line_segment(
+        out.push(egui::Shape::line_segment(
             [Pos2::new(rect.left(), top), Pos2::new(rect.right(), top)],
             edge_stroke,
-        );
-        painter.line_segment(
+        ));
+        out.push(egui::Shape::line_segment(
             [Pos2::new(rect.left(), bot), Pos2::new(rect.right(), bot)],
             edge_stroke,
-        );
+        ));
     } else {
         let left = ui_theme::snap_px(rect.left(), safe_ppp);
         let right = ui_theme::snap_px(rect.right() - 1.0 / safe_ppp, safe_ppp);
-        painter.line_segment(
+        out.push(egui::Shape::line_segment(
             [Pos2::new(left, rect.top()), Pos2::new(left, rect.bottom())],
             edge_stroke,
-        );
-        painter.line_segment(
+        ));
+        out.push(egui::Shape::line_segment(
             [
                 Pos2::new(right, rect.top()),
                 Pos2::new(right, rect.bottom()),
             ],
             edge_stroke,
-        );
+        ));
     }
 }
 

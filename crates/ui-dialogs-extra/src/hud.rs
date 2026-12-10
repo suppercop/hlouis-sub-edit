@@ -117,17 +117,6 @@ fn paint_visuals_elevation_edges_ppp(
             CornerRadius::ZERO,
             colors.top_highlight,
         );
-        if tier >= 3 {
-            let accent_end = (x0 + 22.0).min(x1);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(x0, top_y),
-                    egui::pos2(accent_end, top_y + one_px * 1.5),
-                ),
-                CornerRadius::ZERO,
-                colors.accent,
-            );
-        }
         painter.rect_filled(
             Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
             CornerRadius::ZERO,
