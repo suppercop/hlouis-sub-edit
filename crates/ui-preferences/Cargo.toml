@@ -12,15 +12,15 @@ aegisub-config = { path = "../aegisub-config" }
 commands = { path = "../commands" }
 egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
-rfd = { workspace = true }
 settings = { path = "../settings" }
+spellcheck = { path = "../spellcheck" }
+theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
 criterion.workspace = true
 egui_kittest = "0.37.0"
 tempfile = "3.14"
-theme = { path = "../theme" }
 
 [[bench]]
 name = "ui_preferences"

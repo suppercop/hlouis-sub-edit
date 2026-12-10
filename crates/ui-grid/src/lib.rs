@@ -37,7 +37,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use syntax_highlight::{GridDisplayConfig, TagDisplayMode};
 use theme::Palette;
-use ui_theme::{one_px_stroke, rgba, snap_px};
+use ui_theme::{MenuIcon, one_px_stroke, rgba, snap_px, snap_rect_px};
 
 /// Shared horizontal left padding (px) for all left-aligned column headers and body cells.
 pub(crate) const CELL_LEFT_PAD: f32 = 4.0;
@@ -383,6 +383,7 @@ pub enum GridAction {
     /// Insert a new subtitle line with smart timing immediately after the active/clicked row.
     InsertAfterSmart,
     FoldChanged,
+    #[allow(dead_code)]
     SetStyleClassOverride {
         row: usize,
         mode: StyleClassOverride,
@@ -573,6 +574,16 @@ pub struct SubtitleGridState {
     pub header_bg_override: Option<Color32>,
     /// Optional theme/user override for the `#` line-number column fill.
     pub line_num_bg_override: Option<Color32>,
+    /// Fixed inner width of the right-click context menu (`W18-UI-13`), fed from `File` menu width.
+    pub context_menu_inner_w: f32,
+    /// Shared [`ui_theme::MenuIcon`] texture atlas handle (`W18-UI-13`).
+    pub menu_icon_atlas: Option<egui::TextureId>,
+    /// Whether a video is currently open (gates frame split items in context menu).
+    pub has_video: bool,
+    /// Whether audio is currently open (gates `Create audio clip` in context menu).
+    pub has_audio: bool,
+    /// Whether the grid is targeting `SecondSub` (gates main-only context commands).
+    pub is_second_sub: bool,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
     pub filter: GridFilter,
@@ -684,6 +695,11 @@ impl Default for SubtitleGridState {
             classic_light_colors: true,
             header_bg_override: None,
             line_num_bg_override: None,
+            context_menu_inner_w: 250.0,
+            menu_icon_atlas: None,
+            has_video: false,
+            has_audio: false,
+            is_second_sub: false,
             filter: GridFilter::default(),
             spell: GridSpell {
                 enabled: true,
@@ -1694,6 +1710,36 @@ impl SubtitleGridState {
         let vis_idx = self.model.visible_index_of(row_idx).unwrap_or(row_idx);
         self.cached_second_row_galley_at(vis_idx & mask, row_idx, second_sub, font_bits, generation)
     }
+
+    /// Invokes the pre-shaped ASCII `[+N]` pill badge helper for allocation testing.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_fold_badge_for_bench(
+        &self,
+        shapes: &mut Vec<Shape>,
+        hidden_count: usize,
+        col_cx: f32,
+        cy: f32,
+        col_w: f32,
+        row_h: f32,
+        ppp: f32,
+        pill_bg: Color32,
+        pill_border: Color32,
+        text_col: Color32,
+    ) {
+        self.ascii_galleys.push_fold_badge(
+            shapes,
+            hidden_count,
+            col_cx,
+            cy,
+            col_w,
+            row_h,
+            ppp,
+            pill_bg,
+            pill_border,
+            text_col,
+        );
+    }
 }
 
 /// Returns `true` when `body` (the text inside `{...}`) contains only karaoke timing tags
@@ -1768,6 +1814,17 @@ fn push_truncated_segment(
     false
 }
 
+/// Strips leading Aegisub `{=<id>}` extradata prefixes without allocating (`Opus #59`).
+#[inline]
+fn strip_extradata_prefix(raw: &str) -> &str {
+    if raw.as_bytes().starts_with(b"{=") {
+        let len = ass_core::extradata::event_extradata_prefix_len(raw);
+        &raw[len..]
+    } else {
+        raw
+    }
+}
+
 /// Formats `raw` ASS event text into `out` and records hidden-override marker byte offsets in
 /// `marker_offsets` (both cleared and reused without allocating when empty).
 pub fn format_grid_row_text(
@@ -1784,6 +1841,7 @@ pub fn format_grid_row_text(
     if max_chars == 0 {
         return;
     }
+    let raw = strip_extradata_prefix(raw);
 
     if cfg.mode == TagDisplayMode::Show {
         for (idx, ch) in raw.chars().enumerate() {
@@ -1965,6 +2023,7 @@ fn hydrate_row_text_with_options(
 ) -> (u32, bool) {
     out.clear();
     marker_offsets.clear();
+    let raw = strip_extradata_prefix(raw);
     if out.capacity() == 0 && !raw.is_empty() {
         out.reserve(raw.len());
     }

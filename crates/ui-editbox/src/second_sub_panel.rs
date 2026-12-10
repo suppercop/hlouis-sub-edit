@@ -522,13 +522,14 @@ pub fn show_second_sub_panel_localized(
 
     let mut action = SecondSubPanelAction::None;
 
+    let ppp = ui.ctx().pixels_per_point();
     let frame = Frame::new()
-        .fill(rgba(palette.panel_bg))
+        .fill(rgba(palette.elevated_card_bg))
         .stroke(Stroke::new(1.0, rgba(palette.border)))
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(6, 3));
 
-    frame.show(ui, |ui| {
+    let resp = frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
         action = render_action_bar(
             ui,
@@ -554,6 +555,13 @@ pub fn show_second_sub_panel_localized(
             });
         }
     });
+    ui_theme::paint_cyber_elevation_edges(
+        ui.painter(),
+        ui_theme::snap_rect_px(resp.response.rect, ppp),
+        palette,
+        2,
+        3.0,
+    );
 
     action
 }

@@ -1097,30 +1097,34 @@ impl ColorDialogState {
         let close_label = catalog.get("dlg-close-window").unwrap_or("Close window");
         let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
         let border_col = rgba(palette.border);
-        let dlg_bg = rgba(palette.dialog_bg);
         let frame_stroke = Stroke::new(1.0, Color32::BLACK);
 
         let dlg_id = egui::Id::unique(("editbox_color_dlg", self.doc_slot, self.open_gen));
+        let open_t = ui_theme::eval_modal_open_spring(ctx, dlg_id, true);
+        let ppp = ctx.pixels_per_point();
+        let slide_y = ui_theme::snap_px((1.0 - open_t) * 6.0, ppp);
+        let anim_pos = Pos2::new(
+            ui_theme::snap_px(win_pos.x, ppp),
+            ui_theme::snap_px((win_pos.y + slide_y).clamp(viewport.top(), max_y), ppp),
+        );
         let win = egui::Window::new(title)
             .id(dlg_id)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .movable(false)
-            .current_pos(win_pos)
+            .current_pos(anim_pos)
             .default_size(COLOR_DIALOG_SIZE)
             .min_size(COLOR_DIALOG_SIZE)
             .max_size(COLOR_DIALOG_SIZE)
             .constrain_to(viewport)
-            .frame(
-                egui::Frame::window(&ctx.style_of(ctx.theme()))
-                    .fill(dlg_bg)
-                    .stroke(Stroke::new(1.0, border_col))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::ZERO),
-            );
+            .frame(ui_theme::cyber_dialog_frame(palette));
 
         let win_resp = win.show(ctx, |ui| {
+            if open_t < 0.999 {
+                ui.set_opacity(0.65 + 0.35 * open_t);
+            }
+            ui.visuals_mut().extreme_bg_color = rgba(palette.well_bg);
             let inner_w = ui.available_width().max(COLOR_DIALOG_SIZE.x - 4.0);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1144,14 +1148,16 @@ impl ColorDialogState {
 
                     ui.horizontal_top(|ui| {
                         // ── Left Group: Color spectrum ─────────────────────────────────────────
-                        ui_theme::titled_group_box(
+                        let spec_inner_w = 250.0;
+                        crate::cyber_group_card(
                             ui,
+                            palette,
                             catalog
                                 .get("editbox-color-spectrum-group")
                                 .unwrap_or("Color spectrum"),
+                            spec_inner_w,
                             |ui| {
                                 ui.vertical(|ui| {
-                                    let spec_inner_w = 250.0;
                                     ui.set_width(spec_inner_w);
                                     ui.set_max_width(spec_inner_w);
                                     ui.horizontal(|ui| {
@@ -1350,11 +1356,13 @@ impl ColorDialogState {
                             ui.set_max_width(right_w);
 
                             // RGB color group
-                            ui_theme::titled_group_box(
+                            crate::cyber_group_card(
                                 ui,
+                                palette,
                                 catalog
                                     .get("editbox-color-rgb-group")
                                     .unwrap_or("RGB color"),
+                                right_w - 16.0,
                                 |ui| {
                                     ui.set_width(right_w - 16.0);
                                     ui.set_max_width(right_w - 16.0);
@@ -1553,11 +1561,13 @@ impl ColorDialogState {
                                 let val_lbl =
                                     catalog.get("editbox-color-value").unwrap_or("Value:");
 
-                                ui_theme::titled_group_box(
+                                crate::cyber_group_card(
                                     ui,
+                                    palette,
                                     catalog
                                         .get("editbox-color-hsl-group")
                                         .unwrap_or("HSL color"),
+                                    half_w - 16.0,
                                     |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_width(half_w - 16.0);
@@ -1633,11 +1643,13 @@ impl ColorDialogState {
                                     },
                                 );
 
-                                ui_theme::titled_group_box(
+                                crate::cyber_group_card(
                                     ui,
+                                    palette,
                                     catalog
                                         .get("editbox-color-hsv-group")
                                         .unwrap_or("HSV color"),
+                                    half_w - 16.0,
                                     |ui| {
                                         ui.vertical(|ui| {
                                             ui.set_width(half_w - 16.0);

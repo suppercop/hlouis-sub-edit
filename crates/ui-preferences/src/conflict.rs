@@ -274,6 +274,7 @@ pub fn apply_pending_aegisub_import(
 pub fn show_aegisub_conflict_modal(
     ui: &Ui,
     pending: &PendingAegisubImport,
+    palette: &theme::Palette,
     catalog: &Catalog,
 ) -> Option<ConflictResolution> {
     let title = catalog
@@ -334,7 +335,7 @@ pub fn show_aegisub_conflict_modal(
                 .get("dlg-aegisub-conflict-col-hlouis")
                 .unwrap_or("HLouisSub");
 
-            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+            let well_resp = ui_theme::cyber_well_frame(palette).show(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("aegisub_conflict_table_scroll")
                     .min_scrolled_height(180.0)
@@ -361,6 +362,13 @@ pub fn show_aegisub_conflict_modal(
                             });
                     });
             });
+            ui_theme::paint_cyber_elevation_edges(
+                ui.painter(),
+                ui_theme::snap_rect_px(well_resp.response.rect, ui.ctx().pixels_per_point()),
+                palette,
+                0,
+                3.0,
+            );
 
             let keep_lbl = catalog
                 .get("dlg-aegisub-conflict-keep-hlouis")

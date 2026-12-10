@@ -1885,7 +1885,11 @@ fn w15_layer_and_margins_live_commit_and_clear_to_zero_without_snap() {
                 .events_section()
                 .and_then(|s| s.get_event(0))
                 .expect("ev0");
-        assert_eq!(ev0.margin_l(), 0, "empty field must commit 0 live");
+        assert_eq!(
+            ev0.margin_l(),
+            1,
+            "Opus #6: first Backspace 12->1 commits 1, second Backspace 1->empty must NOT prematurely commit 0"
+        );
         assert_eq!(
             g.1.margin_l_buf, "",
             "focused empty box must remain empty without snapping to '0' under caret"
@@ -1906,7 +1910,7 @@ fn w15_layer_and_margins_live_commit_and_clear_to_zero_without_snap() {
         assert_eq!(g.1.margin_l_buf, "25");
     }
 
-    // Clear Layer completely then press Enter -> commits 0 live and normalizes display to "0".
+    // Clear Layer completely -> preserves 5 while typing, Enter commits 0 and normalizes to "0".
     harness.get_by_label("Layer").focus();
     harness.run();
     harness.key_press(egui::Key::End);
@@ -1921,12 +1925,24 @@ fn w15_layer_and_margins_live_commit_and_clear_to_zero_without_snap() {
             .and_then(|s| s.get_event(0))
             .expect("ev0")
             .layer(),
-        0
+        5,
+        "Opus #6: clearing Layer via Backspace must preserve existing layer until blur/Enter"
     );
     assert_eq!(shared.borrow().1.layer_buf, "");
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(shared.borrow().1.layer_buf, "0");
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .layer(),
+        0
+    );
 }
 
 #[test]
@@ -2130,7 +2146,7 @@ fn b02_commit_pending_time_field_flushes_uncommitted_frame_mode_edit() {
             ev0.start().as_cs(),
             tc.frame_to_time_cs(48, TimeType::Start)
         );
-        assert_eq!(ev0.end().as_cs(), tc.frame_to_time_cs(48, TimeType::Start));
+        assert_eq!(ev0.end().as_cs(), tc.frame_to_time_cs(48, TimeType::End));
     }
 }
 
@@ -4158,5 +4174,391 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Cyan & Black
             |s| matches!(s, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(236, 238, 242))
         ),
         "BUG-S1-2: black AB swatch in Dark theme must paint light contrast pad"
+    );
+}
+
+#[test]
+fn opus_06_multiselect_zero_and_focus_repaint() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Multi-select (0, 5) typing "0" commits 0 across ALL selected rows; focusing requests repaint.
+    let mut s1 = ScriptFile::new_default();
+    let mut e0 = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Row 0");
+    e0.set_layer(0);
+    e0.set_margin_l(0);
+    let mut e1 = AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Row 1");
+    e1.set_layer(5);
+    e1.set_margin_l(5);
+    s1.ensure_events_section_mut().push_event(e0);
+    s1.ensure_events_section_mut().push_event(e1);
+    let mut doc1 = DocumentController::new(s1);
+    doc1.set_selection(Some(0), &[0, 1]);
+
+    let shared1 = Rc::new(RefCell::new((doc1, EditBoxState::default(), false)));
+    let shared1_ui = Rc::clone(&shared1);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h1 = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared1_ui.borrow_mut();
+            let (ref mut d, ref mut st, ref mut had_repaint) = *g;
+            let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+            if ui.ctx().has_requested_repaint() {
+                *had_repaint = true;
+            }
+        });
+    h1.run();
+    shared1.borrow_mut().2 = false;
+    h1.get_by_label("Layer").focus();
+    h1.run();
+    assert_eq!(shared1.borrow().1.layer_buf, "");
+    assert!(
+        shared1.borrow().2,
+        "Opus #6: clearing '0' on focus must call ctx.request_repaint()"
+    );
+    h1.get_by_label("Layer").type_text("0");
+    h1.key_press(Key::Enter);
+    h1.run();
+    {
+        let g = shared1.borrow();
+        let sec = g.0.script().events_section().expect("events");
+        assert_eq!(sec.get_event(0).expect("e0").layer(), 0);
+        assert_eq!(
+            sec.get_event(1).expect("e1").layer(),
+            0,
+            "Opus #6: typing '0' on multi-select (0, 5) must set all selected lines to 0"
+        );
+    }
+
+    h1.get_by_label("Left margin").focus();
+    h1.run();
+    h1.get_by_label("Left margin").type_text("0");
+    h1.key_press(Key::Enter);
+    h1.run();
+    let g = shared1.borrow();
+    let sec = g.0.script().events_section().expect("events");
+    assert_eq!(sec.get_event(0).expect("e0").margin_l(), 0);
+    assert_eq!(sec.get_event(1).expect("e1").margin_l(), 0);
+}
+
+#[test]
+fn opus_06_backspace_defers_zero_and_coalesces_undo() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Multi-select (3, 5) Backspace preserves row 1 = 5 until digits typed; "12" creates 1 Undo step!
+    let mut s2 = ScriptFile::new_default();
+    let mut m0 = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "M0");
+    m0.set_layer(3);
+    let mut m1 = AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "M1");
+    m1.set_layer(5);
+    s2.ensure_events_section_mut().push_event(m0);
+    s2.ensure_events_section_mut().push_event(m1);
+    let mut doc2 = DocumentController::new(s2);
+    doc2.set_selection(Some(0), &[0, 1]);
+    let shared2 = Rc::new(RefCell::new((doc2, EditBoxState::default())));
+    let shared2_ui = Rc::clone(&shared2);
+    let pal2 = theme::palette(ThemeSpec::Dark);
+    let cat2 = Catalog::for_locale(Locale::En);
+    let mut h2 = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared2_ui.borrow_mut();
+            let (ref mut d, ref mut st) = *g;
+            let _ = show_edit_box(ui, d, st, None, &pal2, &cat2);
+        });
+    h2.run();
+    h2.get_by_label("Layer").focus();
+    h2.run();
+    h2.key_press(Key::End);
+    h2.key_press(Key::Backspace);
+    h2.run();
+    {
+        let g = shared2.borrow();
+        let sec = g.0.script().events_section().expect("events");
+        assert_eq!(g.1.layer_buf, "");
+        assert_eq!(sec.get_event(1).expect("e1").layer(), 5);
+        assert!(
+            !g.0.can_undo(),
+            "empty intermediate Backspace must create 0 undo entries"
+        );
+    }
+    h2.get_by_label("Layer").type_text("1");
+    h2.run();
+    h2.get_by_label("Layer").type_text("2");
+    h2.run();
+    h2.key_press(Key::Enter);
+    h2.run();
+    let mut g = shared2.borrow_mut();
+    let sec = g.0.script().events_section().expect("events");
+    assert_eq!(sec.get_event(0).expect("e0").layer(), 12);
+    assert_eq!(sec.get_event(1).expect("e1").layer(), 12);
+    assert!(g.0.undo().is_ok());
+    let sec_after = g.0.script().events_section().expect("events");
+    assert_eq!(sec_after.get_event(0).expect("e0").layer(), 3);
+    assert_eq!(sec_after.get_event(1).expect("e1").layer(), 5);
+    assert!(
+        !g.0.can_undo(),
+        "Opus #6: multi-digit Layer edit must coalesce into exactly 1 Undo step"
+    );
+}
+
+#[test]
+fn opus_13_editbox_font_size_change_refreshes_cached_galley_immediately() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Resize font immediate",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut st = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+
+    let run_size = |edit_sz: f32, d: &mut DocumentController, s: &mut EditBoxState| -> f32 {
+        let fonts = ui_theme::FontConfig {
+            edit_box_size: edit_sz,
+            ..ui_theme::FontConfig::default()
+        };
+        let style = ui_theme::build_style(&pal, false, &fonts);
+        ctx.set_global_style(style);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_edit_box(ui, d, s, None, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        let mut found_h = 0.0_f32;
+        for g in ui_theme::galley_check::text_galleys(&out.shapes) {
+            if g.job.text == "Resize font immediate" {
+                found_h = g.size().y;
+            }
+        }
+        found_h
+    };
+
+    let h1 = run_size(13.0, &mut doc, &mut st);
+    let h2 = run_size(22.0, &mut doc, &mut st);
+    assert!(
+        h2 > h1 + 3.0,
+        "Opus #13: changing edit_box_font_size 13->22 must immediately grow galley height (h1={h1}, h2={h2})"
+    );
+}
+
+#[test]
+fn opus_35_frame_mode_fps_switch_and_vfr_timecodes() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Switching video FPS / VFR timecodes refreshes cached frame buffers and avoids stale blur overwrite.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(1_000),
+            AssTime::from_cs(1_200),
+            "FPS switch line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let st = EditBoxState {
+        frame_mode: true,
+        ..EditBoxState::default()
+    };
+    let tc_24 = Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+    let tc_60 = Timecodes::from_cfr(60, 1).expect("60");
+    let tc_vfr = Timecodes::from_vfr_ms(vec![0, 500, 1_000, 1_500, 2_000, 2_500]).expect("vfr");
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared = Rc::new(RefCell::new((doc, st, Some(tc_24))));
+    let shared_ui = Rc::clone(&shared);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut d, ref mut s, ref tc_opt) = *g;
+            let _ = show_edit_box(ui, d, s, tc_opt.as_ref(), &pal, &cat);
+        });
+    h.run();
+    assert_eq!(shared.borrow().1.start_buf, "240");
+
+    // Switch to 60 fps WITHOUT manual invalidate_cache()!
+    shared.borrow_mut().2 = Some(tc_60);
+    h.run();
+    assert_eq!(shared.borrow().1.start_buf, "600");
+
+    // Focus Start and blur without editing -> ev0.start() MUST stay 0:00:10.00!
+    h.get_by_label("Start").focus();
+    h.run();
+    h.get_by_label("End").focus();
+    h.run();
+    assert_eq!(
+        shared
+            .borrow()
+            .0
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .start(),
+        AssTime::from_cs(1_000)
+    );
+
+    // Switch to VFR timecodes -> Start=1000 cs (10s) uses VFR timestamps cleanly.
+    shared.borrow_mut().2 = Some(tc_vfr.clone());
+    h.run();
+    let expected_vfr_start = tc_vfr.time_cs_to_frame(1_000, TimeType::Start).to_string();
+    assert_eq!(shared.borrow().1.start_buf, expected_vfr_start);
+}
+
+#[test]
+fn opus_35_frame_mode_symmetric_clamp() {
+    // 10..20 setting Start=50 produces 50..50 (Duration = 1);
+    // 50..60 setting End=20 produces 20..20 (Duration = 1).
+    let tc_24 = Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+    let mut s_clamp = ScriptFile::new_default();
+    let sec = s_clamp.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(tc_24.frame_to_time_cs(10, TimeType::Start)),
+        AssTime::from_cs(tc_24.frame_to_time_cs(20, TimeType::End)),
+        "Clamp start",
+    ));
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(tc_24.frame_to_time_cs(50, TimeType::Start)),
+        AssTime::from_cs(tc_24.frame_to_time_cs(60, TimeType::End)),
+        "Clamp end",
+    ));
+    let mut doc_c = DocumentController::new(s_clamp);
+    doc_c.set_selection(Some(0), &[0]);
+    let mut st_c = EditBoxState {
+        frame_mode: true,
+        ..EditBoxState::default()
+    };
+    st_c.sync_active_line(&doc_c, Some(&tc_24));
+    st_c.start_buf = "50".to_owned();
+    let ev0 = doc_c
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0")
+        .clone();
+    assert!(commit_time_field(
+        &mut doc_c,
+        &mut st_c,
+        0,
+        &ev0,
+        TimeFieldKind::Start,
+        Some(&tc_24),
+    ));
+    assert_eq!(st_c.start_buf, "50");
+    assert_eq!(st_c.end_buf, "50");
+    assert_eq!(st_c.dur_buf, "1");
+
+    doc_c.set_selection(Some(1), &[1]);
+    st_c.sync_active_line(&doc_c, Some(&tc_24));
+    st_c.end_buf = "20".to_owned();
+    let ev1 = doc_c
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("ev1")
+        .clone();
+    assert!(commit_time_field(
+        &mut doc_c,
+        &mut st_c,
+        1,
+        &ev1,
+        TimeFieldKind::End,
+        Some(&tc_24),
+    ));
+    assert_eq!(st_c.start_buf, "20");
+    assert_eq!(st_c.end_buf, "20");
+    assert_eq!(st_c.dur_buf, "1");
+}
+
+#[test]
+fn w18_ui_editbox_cyber_hud_tiers_and_dialogs_unclipped() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Cyber HUD EditBox",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1280.0, 720.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let edit_rect = Rect::from_min_max(Pos2::new(620.0, 260.0), Pos2::new(1272.0, 460.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut d, ref mut st) = *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+            });
+        });
+    h.run();
+
+    // Font dialog footer buttons must fit completely inside dialog rect.
+    h.get_by_label("Font").click();
+    h.run();
+    for _ in 0..12 {
+        h.run();
+    }
+    let font_rect = shared.borrow().1.font_dialog_rect().expect("font rect");
+    let ok_font = h.get_by_label("OK").rect();
+    assert!(
+        ok_font.bottom() <= font_rect.bottom() + 0.5 && ok_font.right() <= font_rect.right() + 0.5,
+        "Font dialog footer OK button clipped: ok={ok_font:?}, dlg={font_rect:?}"
+    );
+    h.get_by_label("Cancel").click();
+    h.run();
+
+    // Select Color dialog footer buttons must fit completely inside dialog rect.
+    h.get_by_label("Primary colour (\\1c)").click();
+    h.run();
+    for _ in 0..12 {
+        h.run();
+    }
+    let color_rect = shared.borrow().1.color_dialog_rect().expect("color rect");
+    let help_btn = h.get_by_label("Help").rect();
+    assert!(
+        help_btn.bottom() <= color_rect.bottom() + 0.5
+            && help_btn.right() <= color_rect.right() + 0.5,
+        "Select Color dialog footer Help button clipped: help={help_btn:?}, dlg={color_rect:?}"
     );
 }

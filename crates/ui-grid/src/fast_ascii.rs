@@ -2,7 +2,8 @@
 //! scrolling and jumps (e.g. `Key::End` on 200k-line scripts).
 
 use super::{
-    CELL_LEFT_PAD, Color32, FontId, Galley, HiddenTagMarker, Pos2, push_tag_marker_shapes,
+    CELL_LEFT_PAD, Color32, FontId, Galley, HiddenTagMarker, Pos2, format_u32_bytes,
+    push_tag_marker_shapes, snap_px,
 };
 use egui::Shape;
 use std::sync::Arc;
@@ -344,6 +345,75 @@ impl AsciiGalleyCache {
                     return;
                 }
             }
+        }
+    }
+
+    /// Pushes a zero-allocation `[+N]` hidden-line pill badge near the right edge of the `Text`
+    /// cell using pre-shaped printable ASCII glyphs (`W18-UI-17`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_fold_badge(
+        &self,
+        shapes: &mut Vec<Shape>,
+        hidden_count: usize,
+        col_cx: f32,
+        cy: f32,
+        col_w: f32,
+        row_h: f32,
+        ppp: f32,
+        pill_bg: Color32,
+        pill_border: Color32,
+        text_col: Color32,
+    ) {
+        if col_w < 38.0 || hidden_count == 0 {
+            return;
+        }
+        let mut buf = [0u8; 16];
+        buf[0] = b'[';
+        buf[1] = b'+';
+        let mut num_buf = [0u8; 16];
+        #[allow(clippy::cast_possible_truncation)]
+        let digits = format_u32_bytes(hidden_count.min(u32::MAX as usize) as u32, &mut num_buf);
+        let dlen = digits.len().min(13);
+        buf[2..2 + dlen].copy_from_slice(&digits[..dlen]);
+        buf[2 + dlen] = b']';
+        let bytes = &buf[..3 + dlen];
+
+        let mut pieces: [Option<(&Arc<Galley>, f32)>; 16] = [None; 16];
+        let mut total_w = 0.0_f32;
+        for (i, &b) in bytes.iter().enumerate() {
+            let Some((ref g, adv)) = self.galleys[(b - 0x20) as usize] else {
+                return;
+            };
+            total_w += adv;
+            pieces[i] = Some((g, adv));
+        }
+
+        let pad_x = 5.0_f32;
+        let pill_w = total_w + pad_x * 2.0;
+        let pill_h = (self.height + 2.0).min((row_h - 3.0).max(12.0));
+        let pill_right = snap_px(col_cx + col_w - 6.0, ppp);
+        let pill_left = snap_px((pill_right - pill_w).max(col_cx + 4.0), ppp);
+        let pill_top = snap_px(cy - pill_h * 0.5, ppp);
+        let pill_bot = snap_px(cy + pill_h * 0.5, ppp);
+        if pill_right <= pill_left + 8.0 {
+            return;
+        }
+        let pill_rect = egui::Rect::from_min_max(
+            Pos2::new(pill_left, pill_top),
+            Pos2::new(pill_right, pill_bot),
+        );
+        shapes.push(Shape::Rect(egui::epaint::RectShape::new(
+            pill_rect,
+            3.0,
+            pill_bg,
+            egui::Stroke::new(1.0 / ppp.clamp(0.5, 8.0), pill_border),
+            egui::StrokeKind::Inside,
+        )));
+        let mut dx = pill_left + ((pill_rect.width() - total_w) * 0.5).max(1.0);
+        let dy = cy - self.height * 0.5;
+        for &(g, adv) in pieces[..bytes.len()].iter().flatten() {
+            shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), text_col));
+            dx += adv;
         }
     }
 }

@@ -205,9 +205,107 @@ fn scaling_n_vs_2n() {
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 
+fn folding_steady_frame_zero_alloc() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..24u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("Fold line #{i}"),
+            ),
+        );
+    }
+    let mut state = SubtitleGridState::default();
+    state.row_height = 22.0;
+    state.sync_from_script(&script);
+    state.model.set_folds(vec![
+        grid_model::FoldRange {
+            id: 1,
+            start: 1,
+            end: 3,
+            collapsed: true,
+        },
+        grid_model::FoldRange {
+            id: 2,
+            start: 5,
+            end: 9,
+            collapsed: false,
+        },
+        grid_model::FoldRange {
+            id: 3,
+            start: 6,
+            end: 8,
+            collapsed: false,
+        },
+    ]);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(900.0, 320.0),
+        )),
+        ..Default::default()
+    };
+
+    // Warm up ASCII galley caches, fold `[+N]` pill glyphs, and egui area layouts.
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(raw_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_subtitle_grid_with_second_sub(
+                    ui, &script, &mut state, None, None, &pal, &cat,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    // Exercise the steady-state fold `[+N]` badge formatter + `folds()` range scan directly
+    // (pure ui-grid fold paint path without egui's internal per-frame tessellation vecs).
+    let mut shapes = Vec::with_capacity(64);
+    let before = allocs();
+    for _ in 0..1_000 {
+        shapes.clear();
+        let folds = state.model.folds();
+        for f in folds {
+            if f.collapsed {
+                state.push_fold_badge_for_bench(
+                    &mut shapes,
+                    f.end - f.start,
+                    200.0,
+                    40.0,
+                    360.0,
+                    22.0,
+                    1.0,
+                    egui::Color32::GRAY,
+                    egui::Color32::GRAY,
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+        std::hint::black_box(&shapes);
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "steady-state folding `[+N]` badge & scan allocated {} times",
+        after - before
+    );
+}
+
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
     second_column_cached_steady_state_zero_alloc();
+    folding_steady_frame_zero_alloc();
     scaling_n_vs_2n();
 }
