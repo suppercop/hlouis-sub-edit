@@ -31,12 +31,15 @@ pub(crate) struct StyleRow {
 }
 
 /// Stored `[Events]` entry either referencing the immutable baseline by 0-based index (COW)
-/// or holding a mutated/inserted owned event.
-#[derive(Debug, Clone)]
+/// or indexing into `SubsState::edited_events` (packed to 8 bytes so large-script slot arrays
+/// stay L2-cache resident).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventSlot {
-    Baseline(usize),
-    Edited(AssEvent),
+    Baseline(u32),
+    Edited(u32),
 }
+
+const _: () = assert!(std::mem::size_of::<EventSlot>() == 8);
 
 /// Logical row kind for appending or replacing in `SubsState`.
 #[derive(Debug, Clone)]
@@ -54,6 +57,7 @@ pub struct SubsState {
     styles: Vec<StyleRow>,
     baseline_event_count: usize,
     events: Option<Vec<EventSlot>>,
+    edited_events: Vec<AssEvent>,
     info_deleted_or_reordered: bool,
     styles_deleted_or_reordered: bool,
     events_deleted_or_reordered: bool,
@@ -103,6 +107,7 @@ impl SubsState {
             styles,
             baseline_event_count,
             events: None,
+            edited_events: Vec::new(),
             info_deleted_or_reordered: false,
             styles_deleted_or_reordered: false,
             events_deleted_or_reordered: false,
@@ -117,10 +122,21 @@ impl SubsState {
     }
 
     #[inline]
-    fn events_mut(&mut self) -> &mut Vec<EventSlot> {
-        let count = self.baseline_event_count;
-        self.events
-            .get_or_insert_with(|| (0..count).map(EventSlot::Baseline).collect())
+    fn ensure_events_materialized(&mut self) {
+        if self.events.is_none() {
+            let count = self.baseline_event_count;
+            let slots = (0..count)
+                .map(|i| EventSlot::Baseline(u32::try_from(i).unwrap_or(u32::MAX)))
+                .collect();
+            self.events = Some(slots);
+        }
+    }
+
+    #[inline]
+    fn push_edited_event(&mut self, ev: AssEvent) -> EventSlot {
+        let idx = u32::try_from(self.edited_events.len()).unwrap_or(u32::MAX);
+        self.edited_events.push(ev);
+        EventSlot::Edited(idx)
     }
 
     #[inline]
@@ -131,12 +147,12 @@ impl SubsState {
             }
             return self.baseline.events_section()?.get_event(e_idx);
         };
-        match events.get(e_idx)? {
+        match *events.get(e_idx)? {
             EventSlot::Baseline(orig_idx) => self
                 .baseline
                 .events_section()
-                .and_then(|s| s.get_event(*orig_idx)),
-            EventSlot::Edited(ev) => Some(ev),
+                .and_then(|s| s.get_event(orig_idx as usize)),
+            EventSlot::Edited(edit_idx) => self.edited_events.get(edit_idx as usize),
         }
     }
 
@@ -247,11 +263,7 @@ impl SubsState {
     pub fn into_script(self) -> ScriptFile {
         let info_dirty = self.info_deleted_or_reordered || self.info.iter().any(|r| r.dirty);
         let styles_dirty = self.styles_deleted_or_reordered || self.styles.iter().any(|r| r.dirty);
-        let events_edited = self
-            .events
-            .as_ref()
-            .is_some_and(|evs| evs.iter().any(|s| matches!(s, EventSlot::Edited(_))));
-        let events_dirty = self.events_deleted_or_reordered || events_edited;
+        let events_dirty = self.events_deleted_or_reordered || !self.edited_events.is_empty();
 
         if !info_dirty && !styles_dirty && !events_dirty {
             return Arc::try_unwrap(self.baseline).unwrap_or_else(|arc| (*arc).clone());
@@ -316,7 +328,12 @@ impl SubsState {
 
         // Apply [Events] edits cleanly.
         if events_dirty && let Some(events) = self.events {
-            Self::apply_events_edits(&mut script, self.events_deleted_or_reordered, events);
+            Self::apply_events_edits(
+                &mut script,
+                self.events_deleted_or_reordered,
+                events,
+                self.edited_events,
+            );
         }
 
         script
@@ -326,7 +343,19 @@ impl SubsState {
         script: &mut ScriptFile,
         deleted_or_reordered: bool,
         events: Vec<EventSlot>,
+        mut edited_events: Vec<AssEvent>,
     ) {
+        let take_edited = |edited: &mut [AssEvent], edit_idx: u32| -> AssEvent {
+            edited.get_mut(edit_idx as usize).map_or_else(
+                || AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(0), ""),
+                |src| {
+                    std::mem::replace(
+                        src,
+                        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(0), ""),
+                    )
+                },
+            )
+        };
         let events_sec = script.ensure_events_section_mut();
         if deleted_or_reordered {
             let comments: Vec<EventEntry> = events_sec
@@ -340,7 +369,7 @@ impl SubsState {
             for slot in events {
                 let ev = match slot {
                     EventSlot::Baseline(orig_idx) => {
-                        events_sec.get_event_mut(orig_idx).map_or_else(
+                        events_sec.get_event_mut(orig_idx as usize).map_or_else(
                             || AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(0), ""),
                             |dst| {
                                 std::mem::replace(
@@ -354,25 +383,25 @@ impl SubsState {
                             },
                         )
                     }
-                    EventSlot::Edited(ev) => ev,
+                    EventSlot::Edited(edit_idx) => take_edited(&mut edited_events, edit_idx),
                 };
                 new_entries.push(EventEntry::Event(ev));
             }
             events_sec.set_entries(new_entries);
         } else if let Some(entries) = events_sec.entries_mut_dense() {
             for (idx, slot) in events.into_iter().enumerate() {
-                if let EventSlot::Edited(ev) = slot
+                if let EventSlot::Edited(edit_idx) = slot
                     && let Some(EventEntry::Event(dst)) = entries.get_mut(idx)
                 {
-                    *dst = ev;
+                    *dst = take_edited(&mut edited_events, edit_idx);
                 }
             }
         } else {
             for (idx, slot) in events.into_iter().enumerate() {
-                if let EventSlot::Edited(ev) = slot
+                if let EventSlot::Edited(edit_idx) = slot
                     && let Some(dst) = events_sec.get_event_mut(idx)
                 {
-                    *dst = ev;
+                    *dst = take_edited(&mut edited_events, edit_idx);
                 }
             }
         }
@@ -445,7 +474,18 @@ impl SubsState {
         if e_idx < self.events_len() {
             match parsed {
                 ParsedLuaLine::Event(ev) => {
-                    self.events_mut()[e_idx] = EventSlot::Edited(ev);
+                    self.ensure_events_materialized();
+                    if let Some(events) = &self.events
+                        && let EventSlot::Edited(edit_idx) = events[e_idx]
+                        && let Some(dst) = self.edited_events.get_mut(edit_idx as usize)
+                    {
+                        *dst = ev;
+                        return Ok(());
+                    }
+                    let slot = self.push_edited_event(ev);
+                    if let Some(events) = &mut self.events {
+                        events[e_idx] = slot;
+                    }
                     return Ok(());
                 }
                 _ => {
@@ -478,7 +518,11 @@ impl SubsState {
             }
             ParsedLuaLine::Event(event) => {
                 self.events_deleted_or_reordered = true;
-                self.events_mut().push(EventSlot::Edited(event));
+                self.ensure_events_materialized();
+                let slot = self.push_edited_event(event);
+                if let Some(events) = &mut self.events {
+                    events.push(slot);
+                }
             }
         }
     }
@@ -520,7 +564,11 @@ impl SubsState {
                     .saturating_sub(self.event_offset())
                     .min(self.events_len());
                 self.events_deleted_or_reordered = true;
-                self.events_mut().insert(pos, EventSlot::Edited(event));
+                self.ensure_events_materialized();
+                let slot = self.push_edited_event(event);
+                if let Some(events) = &mut self.events {
+                    events.insert(pos, slot);
+                }
             }
         }
         Ok(())
@@ -574,7 +622,9 @@ impl SubsState {
                     if cursor < events_del.len() && events_del[cursor] == cur_idx1 {
                         cursor += 1;
                     } else {
-                        filtered.push(EventSlot::Baseline(orig_idx));
+                        filtered.push(EventSlot::Baseline(
+                            u32::try_from(orig_idx).unwrap_or(u32::MAX),
+                        ));
                     }
                 }
                 self.events = Some(filtered);
@@ -629,8 +679,13 @@ impl SubsState {
             } else {
                 let kept = events_len - (event_e - event_s);
                 let mut filtered = Vec::with_capacity(kept);
-                filtered.extend((0..event_s).map(EventSlot::Baseline));
-                filtered.extend((event_e..events_len).map(EventSlot::Baseline));
+                filtered.extend(
+                    (0..event_s).map(|i| EventSlot::Baseline(u32::try_from(i).unwrap_or(u32::MAX))),
+                );
+                filtered.extend(
+                    (event_e..events_len)
+                        .map(|i| EventSlot::Baseline(u32::try_from(i).unwrap_or(u32::MAX))),
+                );
                 self.events = Some(filtered);
             }
             self.events_deleted_or_reordered = true;
@@ -1516,11 +1571,23 @@ mod w14_subs_perf_tests {
             ParsedLuaLine::Event(AssEvent::dialogue(
                 AssTime::from_cs(100),
                 AssTime::from_cs(200),
-                "Edited 1",
+                "Edited 1a",
             )),
         )
         .expect("replace event");
         assert!(rw.events.is_some());
+        assert_eq!(rw.edited_events.len(), 1);
+        // Overwriting the same event line again reuses its arena slot in-place.
+        rw.replace_line(
+            off + 2,
+            ParsedLuaLine::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "Edited 1",
+            )),
+        )
+        .expect("replace event again");
+        assert_eq!(rw.edited_events.len(), 1);
         let edited_script = rw.into_script();
         assert_eq!(
             edited_script
