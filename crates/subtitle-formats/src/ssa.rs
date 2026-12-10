@@ -134,8 +134,12 @@ fn format_ssa_float(v: f64, out: &mut String) {
     }
 }
 
+#[inline]
 fn push_no_commas(s: &str, out: &mut String) {
-    if !s.contains(',') {
+    if s.is_empty() {
+        return;
+    }
+    if !s.as_bytes().contains(&b',') {
         out.push_str(s);
         return;
     }
@@ -144,8 +148,36 @@ fn push_no_commas(s: &str, out: &mut String) {
     }
 }
 
+#[inline]
+fn push_i32_ascii(val: i32, out: &mut String) {
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 12];
+    let mut pos = buf.len();
+    let neg = val < 0;
+    let mut n = val.unsigned_abs();
+    while n != 0 {
+        pos -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[pos] = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(ascii) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(ascii);
+    }
+}
+
 fn push_no_newlines(s: &str, out: &mut String) {
-    if !s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'\n') && !bytes.contains(&b'\r') {
         out.push_str(s);
         return;
     }
@@ -156,8 +188,10 @@ fn push_no_newlines(s: &str, out: &mut String) {
     }
 }
 
+#[inline]
 fn push_ssa_event_text(s: &str, out: &mut String) {
-    if !s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'\n') && !bytes.contains(&b'\r') {
         out.push_str(s);
         return;
     }
@@ -789,7 +823,7 @@ pub fn write_ssa(script: &ScriptFile) -> String {
     let event_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(512 + event_count * 72);
+    let mut out = String::with_capacity(512 + event_count * 112);
 
     out.push_str("[Script Info]");
     out.push_str(nl);
@@ -931,19 +965,35 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         ev.start().write_ass(&mut out);
         out.push(',');
         ev.end().write_ass(&mut out);
-        out.push(',');
-        push_no_commas(ev.style(), &mut out);
-        out.push(',');
-        push_no_commas(ev.name(), &mut out);
-        let _ = write!(
-            out,
-            ",{},{},{},",
-            ev.margin_l(),
-            ev.margin_r(),
-            ev.margin_v()
-        );
-        push_no_commas(ev.effect(), &mut out);
-        out.push(',');
+        if ev.style() == "Default"
+            && ev.name().is_empty()
+            && (ev.margin_l() | ev.margin_r() | ev.margin_v()) == 0
+            && ev.effect().is_empty()
+        {
+            out.push_str(",Default,,0,0,0,,");
+        } else {
+            if ev.style() == "Default" {
+                out.push_str(",Default,");
+            } else {
+                out.push(',');
+                push_no_commas(ev.style(), &mut out);
+                out.push(',');
+            }
+            push_no_commas(ev.name(), &mut out);
+            if (ev.margin_l() | ev.margin_r() | ev.margin_v()) == 0 {
+                out.push_str(",0,0,0,");
+            } else {
+                out.push(',');
+                push_i32_ascii(ev.margin_l(), &mut out);
+                out.push(',');
+                push_i32_ascii(ev.margin_r(), &mut out);
+                out.push(',');
+                push_i32_ascii(ev.margin_v(), &mut out);
+                out.push(',');
+            }
+            push_no_commas(ev.effect(), &mut out);
+            out.push(',');
+        }
         push_ssa_event_text(ev.text(), &mut out);
         out.push_str(nl);
     }
@@ -1098,5 +1148,38 @@ mod tests {
             s,
             Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case("[Aegisub Extradata]") && !r.lines.is_empty()
         )));
+    }
+
+    #[test]
+    fn write_ssa_fast_and_nonzero_margin_paths_match_expected_lines() {
+        let mut script = ScriptFile::new_default();
+        script.line_ending = LineEnding::Lf;
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(250),
+            "Default fast path",
+        ));
+        let mut custom = AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(450),
+            "Line1\r\nLine2",
+        );
+        custom.set_kind(EventKind::Comment);
+        custom.set_style("Alt,Style");
+        custom.set_name("Alice,Bob");
+        custom.set_margin_l(i32::MIN);
+        custom.set_margin_r(-7);
+        custom.set_margin_v(42);
+        custom.set_effect("Kara,oke");
+        sec.push_event(custom);
+
+        let out = write_ssa(&script);
+        assert!(out.contains(
+            "Dialogue: Marked=0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Default fast path\n"
+        ));
+        assert!(out.contains(
+            "Comment: Marked=0,0:00:03.00,0:00:04.50,Alt;Style,Alice;Bob,-2147483648,-7,42,Kara;oke,Line1\\NLine2\n"
+        ));
     }
 }

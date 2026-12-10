@@ -304,15 +304,22 @@ pub fn effective_state_at(
 #[inline]
 fn find_tag_end(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
-    let is_transform = start < len
+    if start < len
         && bytes[start] == b't'
-        && !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic);
-    if !is_transform {
-        return match find_byte(&bytes[start..], b'\\') {
-            Some(rel) => start + rel,
-            None => len,
-        };
+        && !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        return find_transform_tag_end(bytes, start);
     }
+    match find_byte(&bytes[start..], b'\\') {
+        Some(rel) => start + rel,
+        None => len,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn find_transform_tag_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
     let mut j = start;
     let mut parens = 0usize;
     while j < len {
@@ -776,15 +783,27 @@ pub fn set_color(
     g: u8,
     b: u8,
 ) -> Result<TextEditResult, EditBoxError> {
-    if text.as_bytes().starts_with(b"{=") {
-        return set_color_with_styles_extradata_cold(
+    if !(1..=4).contains(&channel) {
+        return Err(EditBoxError::InvalidColorChannel(channel));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'=' {
+        return Ok(set_color_with_styles_extradata_cold(
             text,
             selection,
             u32::from_le_bytes([channel, r, g, b]),
             &[],
-        );
+        ));
     }
-    set_color_with_styles_core(text, selection, channel, r, g, b, &[])
+    Ok(set_color_impl::<false>(
+        text,
+        selection,
+        channel,
+        r,
+        g,
+        b,
+        &[],
+    ))
 }
 
 #[cold]
@@ -800,12 +819,12 @@ fn set_color_with_styles_extradata_cold(
     selection: TextSelection,
     packed_ch_rgb: u32,
     styles: &[AssStyle],
-) -> Result<TextEditResult, EditBoxError> {
+) -> TextEditResult {
     let [channel, r, g, b] = packed_ch_rgb.to_le_bytes();
     let raw_sel = TextSelection::clamped(selection.start, selection.end, text);
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
     if prefix_len == 0 {
-        return set_color_with_styles_core(text, raw_sel, channel, r, g, b, styles);
+        return set_color_impl::<true>(text, raw_sel, channel, r, g, b, styles);
     }
     let (prefix, body) = text.split_at(prefix_len);
     let body_sel = TextSelection::clamped(
@@ -813,7 +832,7 @@ fn set_color_with_styles_extradata_cold(
         raw_sel.end.saturating_sub(prefix_len),
         body,
     );
-    let mut res = set_color_with_styles_core(body, body_sel, channel, r, g, b, styles)?;
+    let mut res = set_color_impl::<true>(body, body_sel, channel, r, g, b, styles);
     let mut full = String::with_capacity(prefix_len + res.text.len());
     full.push_str(prefix);
     full.push_str(&res.text);
@@ -823,7 +842,7 @@ fn set_color_with_styles_extradata_cold(
         res.selection.end + prefix_len,
         &res.text,
     );
-    Ok(res)
+    res
 }
 
 /// Sets colour channel 1..=4 (`\1c`..`\4c`) while distinguishing `\rStyle` resets from
@@ -831,7 +850,6 @@ fn set_color_with_styles_extradata_cold(
 ///
 /// # Errors
 /// Returns [`EditBoxError::InvalidColorChannel`] if `channel` is not in `1..=4`.
-#[allow(clippy::too_many_lines)]
 pub fn set_color_with_styles(
     text: &str,
     selection: TextSelection,
@@ -841,20 +859,62 @@ pub fn set_color_with_styles(
     b: u8,
     styles: &[AssStyle],
 ) -> Result<TextEditResult, EditBoxError> {
-    if text.as_bytes().starts_with(b"{=") {
-        return set_color_with_styles_extradata_cold(
+    if !(1..=4).contains(&channel) {
+        return Err(EditBoxError::InvalidColorChannel(channel));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'=' {
+        return Ok(set_color_with_styles_extradata_cold(
             text,
             selection,
             u32::from_le_bytes([channel, r, g, b]),
             styles,
-        );
+        ));
     }
-    set_color_with_styles_core(text, selection, channel, r, g, b, styles)
+    if styles.is_empty() {
+        Ok(set_color_impl::<false>(
+            text,
+            selection,
+            channel,
+            r,
+            g,
+            b,
+            &[],
+        ))
+    } else {
+        Ok(set_color_impl::<true>(
+            text, selection, channel, r, g, b, styles,
+        ))
+    }
 }
 
-#[allow(clippy::inline_always, clippy::too_many_lines)]
-#[inline(always)]
-fn set_color_with_styles_core(
+#[cold]
+#[inline(never)]
+fn replace_duplicate_color_block_cold(
+    text: &str,
+    open_idx: usize,
+    close_idx: usize,
+    tag: &str,
+    val_str: &str,
+    styles: &[AssStyle],
+) -> (String, usize, usize, usize) {
+    let mut out = String::with_capacity(text.len() + 12);
+    out.push_str(&text[..=open_idx]);
+    write_block_with_tag_with_styles(
+        &mut out,
+        &text[open_idx + 1..close_idx],
+        tag,
+        Some(val_str),
+        styles,
+    );
+    out.push('}');
+    let emitted_end = out.len();
+    out.push_str(&text[close_idx + 1..]);
+    (out, open_idx, close_idx + 1, emitted_end)
+}
+
+#[allow(clippy::too_many_lines)]
+fn set_color_impl<const WITH_STYLES: bool>(
     text: &str,
     selection: TextSelection,
     channel: u8,
@@ -862,13 +922,12 @@ fn set_color_with_styles_core(
     g: u8,
     b: u8,
     styles: &[AssStyle],
-) -> Result<TextEditResult, EditBoxError> {
+) -> TextEditResult {
     let (tag, ch_digit) = match channel {
         1 => ("1c", b'1'),
         2 => ("2c", b'2'),
         3 => ("3c", b'3'),
-        4 => ("4c", b'4'),
-        _ => return Err(EditBoxError::InvalidColorChannel(channel)),
+        _ => ("4c", b'4'),
     };
     let sel = TextSelection::clamped(selection.start, selection.end, text);
     let bytes = text.as_bytes();
@@ -888,58 +947,73 @@ fn set_color_with_styles_core(
             let mut has_duplicate = false;
             let len = block_bytes.len();
             let mut cur = 0usize;
-            while cur < len {
-                if block_bytes[cur] != b'\\' {
-                    if let Some(rel) = find_byte(&block_bytes[cur..], b'\\') {
-                        cur += rel;
+            while let Some(rel) = find_byte(&block_bytes[cur..], b'\\') {
+                let slash = cur + rel;
+                let after = slash + 1;
+                if after >= len {
+                    break;
+                }
+                let b1 = block_bytes[after];
+                if b1 == b't'
+                    && !block_bytes
+                        .get(after + 1)
+                        .is_some_and(u8::is_ascii_alphabetic)
+                {
+                    cur = find_transform_tag_end(block_bytes, after);
+                    continue;
+                }
+                if b1 == b'r' {
+                    let tag_end = match find_byte(&block_bytes[after..], b'\\') {
+                        Some(r) => after + r,
+                        None => len,
+                    };
+                    let is_reset = if WITH_STYLES {
+                        is_r_reset_tag(&block_bytes[after..tag_end], styles)
                     } else {
-                        break;
+                        !is_vsfiltermod_rnd(&block_bytes[after..tag_end])
+                    };
+                    if is_reset {
+                        first_span = None;
+                        has_duplicate = false;
                     }
+                    cur = tag_end;
+                    continue;
                 }
-                let tag_end = find_tag_end(block_bytes, cur + 1);
-                let rem = tag_end - (cur + 1);
-                // Preserve any colour tags before a `\r` reset in the same block.
-                if rem >= 1 && is_r_reset_tag(&block_bytes[cur + 1..tag_end], styles) {
-                    first_span = None;
-                    has_duplicate = false;
-                } else {
-                    let is_match = (rem >= 2
-                        && block_bytes[cur + 1] == tag_b[0]
-                        && block_bytes[cur + 2] == tag_b[1])
-                        || (channel == 1
-                            && rem >= 1
-                            && block_bytes[cur + 1] == b'c'
-                            && (rem == 1 || !block_bytes[cur + 2].is_ascii_alphabetic()));
-                    if is_match {
-                        if first_span.is_none() {
-                            first_span = Some((block_start + cur, block_start + tag_end));
-                        } else {
-                            has_duplicate = true;
-                        }
+                if (b1 == tag_b[0] && block_bytes.get(after + 1) == Some(&tag_b[1]))
+                    || (channel == 1
+                        && b1 == b'c'
+                        && !block_bytes
+                            .get(after + 1)
+                            .is_some_and(u8::is_ascii_alphabetic))
+                {
+                    let tag_end = match find_byte(&block_bytes[after..], b'\\') {
+                        Some(r) => after + r,
+                        None => len,
+                    };
+                    if first_span.is_none() {
+                        first_span = Some((block_start + slash, block_start + tag_end));
+                    } else {
+                        has_duplicate = true;
                     }
+                    cur = tag_end;
+                    continue;
                 }
-                cur = tag_end;
+                cur = after + 1;
             }
             if has_duplicate {
-                let mut out = String::with_capacity(text.len() + 12);
-                out.push_str(&text[..=open_idx]);
-                write_block_with_tag_with_styles(
-                    &mut out,
-                    &text[block_start..close_idx],
+                replace_duplicate_color_block_cold(
+                    text,
+                    open_idx,
+                    close_idx,
                     tag,
-                    Some(val_str),
-                    styles,
-                );
-                out.push('}');
-                let emitted_end = out.len();
-                out.push_str(&text[close_idx + 1..]);
-                (out, open_idx, close_idx + 1, emitted_end)
+                    val_str,
+                    if WITH_STYLES { styles } else { &[] },
+                )
             } else if let Some((s, e)) = first_span {
-                let mut out = String::with_capacity(text.len() - (e - s) + 12);
+                let mut out = String::with_capacity(text.len() + 12 - (e - s));
                 out.push_str(&text[..s]);
                 out.push_str(tag_str);
-                let delta = out.len().cast_signed() - e.cast_signed();
-                let emitted_block_end = (close_idx + 1).saturating_add_signed(delta);
+                let emitted_block_end = (close_idx + 13) - (e - s);
                 out.push_str(&text[e..]);
                 (out, open_idx, close_idx + 1, emitted_block_end)
             } else {
@@ -963,10 +1037,10 @@ fn set_color_with_styles_core(
     let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
     let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
     let selection = TextSelection::clamped(new_start, new_end, &new_text);
-    Ok(TextEditResult {
+    TextEditResult {
         text: new_text,
         selection,
-    })
+    }
 }
 
 /// Sets alpha (`0` -> `\alpha`, `1..=4` -> `\1a`..`\4a`) formatted as `&HAA&`.

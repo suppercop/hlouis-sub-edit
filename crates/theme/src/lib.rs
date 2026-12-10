@@ -16,9 +16,9 @@ pub use color::{
     simulate_cvd, srgb_u8_to_linear, warm,
 };
 use color::{
-    SrgbLuts, WarmTransform, cap_chroma_with_lab, cap_chroma_with_lut, contrast_from_luminance,
-    lab_to_rgba_with_lut, nudge_contrast_with_bg_lum, relative_luminance_with_lut,
-    rgba_to_lab_with_lut, srgb_luts,
+    SRGB_TO_LINEAR, SrgbLuts, WarmTransform, cap_chroma_with_lab, cap_chroma_with_lut,
+    contrast_from_luminance, lab_to_rgba_with_lut, nudge_contrast_with_bg_lum,
+    relative_luminance_with_lut, rgba_to_lab_with_lut, srgb_luts,
 };
 
 /// Base theme polarity / variant.
@@ -138,7 +138,7 @@ pub const fn eye_comfort_active(now_minutes: u16, from_minutes: u16, to_minutes:
 }
 
 /// Complete semantic color palette for `hlouis-sub-edit`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Palette {
     // Surfaces & chrome
     pub window_bg: Rgba8,
@@ -217,23 +217,80 @@ pub struct Palette {
     // Status
     pub warning: Rgba8,
     pub error: Rgba8,
+
+    // Lossless 58-byte packed snapshot cache for O(1) verified `mean_linear_blue()` fast path.
+    blue_snapshot_words: [u64; 8],
+    cached_mean_blue_bits: u64,
 }
 
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn acc_f64_8(lut: &[f64; 256], s: &mut [f64; 8], b: [u8; 8]) {
-    s[0] += lut[usize::from(b[0])];
-    s[1] += lut[usize::from(b[1])];
-    s[2] += lut[usize::from(b[2])];
-    s[3] += lut[usize::from(b[3])];
-    s[4] += lut[usize::from(b[4])];
-    s[5] += lut[usize::from(b[5])];
-    s[6] += lut[usize::from(b[6])];
-    s[7] += lut[usize::from(b[7])];
+impl PartialEq for Palette {
+    fn eq(&self, other: &Self) -> bool {
+        self.window_bg == other.window_bg
+            && self.panel_bg == other.panel_bg
+            && self.menu_bg == other.menu_bg
+            && self.toolbar_bg == other.toolbar_bg
+            && self.dialog_bg == other.dialog_bg
+            && self.border == other.border
+            && self.hover == other.hover
+            && self.focus_ring == other.focus_ring
+            && self.well_bg == other.well_bg
+            && self.well_inner_shadow == other.well_inner_shadow
+            && self.elevated_card_bg == other.elevated_card_bg
+            && self.elevated_top_highlight == other.elevated_top_highlight
+            && self.cyber_header_accent == other.cyber_header_accent
+            && self.text_primary == other.text_primary
+            && self.text_secondary == other.text_secondary
+            && self.text_disabled == other.text_disabled
+            && self.text_inverse == other.text_inverse
+            && self.selection_bg == other.selection_bg
+            && self.selection_text == other.selection_text
+            && self.active_line_bg == other.active_line_bg
+            && self.grid_bg == other.grid_bg
+            && self.grid_zebra_bg == other.grid_zebra_bg
+            && self.grid_comment_bg == other.grid_comment_bg
+            && self.grid_selected_bg == other.grid_selected_bg
+            && self.grid_selected_comment_bg == other.grid_selected_comment_bg
+            && self.grid_active_bg == other.grid_active_bg
+            && self.grid_fold_collapsed_bg == other.grid_fold_collapsed_bg
+            && self.grid_fold_expanded_tint == other.grid_fold_expanded_tint
+            && self.grid_fold_frame_border == other.grid_fold_frame_border
+            && self.grid_overlap == other.grid_overlap
+            && self.grid_cps_ok == other.grid_cps_ok
+            && self.grid_cps_warn == other.grid_cps_warn
+            && self.grid_cps_error == other.grid_cps_error
+            && self.syntax_plain == other.syntax_plain
+            && self.syntax_brace == other.syntax_brace
+            && self.syntax_tag_name == other.syntax_tag_name
+            && self.syntax_tag_value == other.syntax_tag_value
+            && self.syntax_karaoke == other.syntax_karaoke
+            && self.syntax_escape == other.syntax_escape
+            && self.syntax_comment == other.syntax_comment
+            && self.syntax_drawing == other.syntax_drawing
+            && self.syntax_error == other.syntax_error
+            && self.audio_bg == other.audio_bg
+            && self.audio_waveform == other.audio_waveform
+            && self.audio_waveform_selected == other.audio_waveform_selected
+            && self.audio_selection == other.audio_selection
+            && self.audio_inactive == other.audio_inactive
+            && self.audio_inactive_border == other.audio_inactive_border
+            && self.audio_keyframe == other.audio_keyframe
+            && self.audio_line_boundary == other.audio_line_boundary
+            && self.audio_play_cursor == other.audio_play_cursor
+            && self.audio_video_marker == other.audio_video_marker
+            && self.audio_karaoke_label == other.audio_karaoke_label
+            && self.spectrum_stops == other.spectrum_stops
+            && self.overlay_handle == other.overlay_handle
+            && self.overlay_cross == other.overlay_cross
+            && self.overlay_clip_outline == other.overlay_clip_outline
+            && self.warning == other.warning
+            && self.error == other.error
+    }
 }
+
+impl Eq for Palette {}
 
 impl Palette {
-    #[cfg(test)]
+    #[inline]
     const fn token_blue_channels(&self) -> [u8; 58] {
         [
             self.window_bg.b,
@@ -363,13 +420,20 @@ impl Palette {
         ]
     }
 
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn sum_ui_blue(&self, lut: &[f64; 256], s: &mut [f64; 8]) {
-        acc_f64_8(
-            lut,
-            s,
-            [
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn pack_blue_8(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u64 {
+        let lo =
+            u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16) | (u32::from(b3) << 24);
+        let hi =
+            u32::from(b4) | (u32::from(b5) << 8) | (u32::from(b6) << 16) | (u32::from(b7) << 24);
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
+    #[inline]
+    fn token_blue_words(&self) -> [u64; 8] {
+        [
+            Self::pack_blue_8(
                 self.window_bg.b,
                 self.panel_bg.b,
                 self.menu_bg.b,
@@ -378,12 +442,8 @@ impl Palette {
                 self.border.b,
                 self.hover.b,
                 self.focus_ring.b,
-            ],
-        );
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.well_bg.b,
                 self.well_inner_shadow.b,
                 self.elevated_card_bg.b,
@@ -392,12 +452,8 @@ impl Palette {
                 self.text_primary.b,
                 self.text_secondary.b,
                 self.text_disabled.b,
-            ],
-        );
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.text_inverse.b,
                 self.selection_bg.b,
                 self.selection_text.b,
@@ -406,12 +462,8 @@ impl Palette {
                 self.grid_zebra_bg.b,
                 self.grid_comment_bg.b,
                 self.grid_selected_bg.b,
-            ],
-        );
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.grid_selected_comment_bg.b,
                 self.grid_active_bg.b,
                 self.grid_fold_collapsed_bg.b,
@@ -420,17 +472,8 @@ impl Palette {
                 self.grid_overlap.b,
                 self.grid_cps_ok.b,
                 self.grid_cps_warn.b,
-            ],
-        );
-    }
-
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn sum_editor_blue(&self, lut: &[f64; 256], s: &mut [f64; 8]) {
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.grid_cps_error.b,
                 self.syntax_plain.b,
                 self.syntax_brace.b,
@@ -439,12 +482,8 @@ impl Palette {
                 self.syntax_karaoke.b,
                 self.syntax_escape.b,
                 self.syntax_comment.b,
-            ],
-        );
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.syntax_drawing.b,
                 self.syntax_error.b,
                 self.audio_bg.b,
@@ -453,12 +492,8 @@ impl Palette {
                 self.audio_selection.b,
                 self.audio_inactive.b,
                 self.audio_inactive_border.b,
-            ],
-        );
-        acc_f64_8(
-            lut,
-            s,
-            [
+            ),
+            Self::pack_blue_8(
                 self.audio_keyframe.b,
                 self.audio_line_boundary.b,
                 self.audio_play_cursor.b,
@@ -467,22 +502,65 @@ impl Palette {
                 self.overlay_handle.b,
                 self.overlay_cross.b,
                 self.overlay_clip_outline.b,
-            ],
-        );
-        s[0] += lut[usize::from(self.warning.b)];
-        s[1] += lut[usize::from(self.error.b)];
+            ),
+            u64::from(self.warning.b) | (u64::from(self.error.b) << 8),
+        ]
     }
 
     /// Computes mean linear-light blue channel across all palette tokens (zero heap allocations).
     #[inline]
     #[must_use]
     pub fn mean_linear_blue(&self) -> f64 {
-        let lut = &srgb_luts().to_linear;
-        let mut s = [0.0_f64; 8];
-        // All 58 scalar tokens matching `token_blue_channels()`.
-        self.sum_ui_blue(lut, &mut s);
-        self.sum_editor_blue(lut, &mut s);
-        (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))) * (1.0 / 58.0)
+        let w = self.token_blue_words();
+        let s = &self.blue_snapshot_words;
+        let diff = (w[0] ^ s[0])
+            | (w[1] ^ s[1])
+            | (w[2] ^ s[2])
+            | (w[3] ^ s[3])
+            | (w[4] ^ s[4])
+            | (w[5] ^ s[5])
+            | (w[6] ^ s[6])
+            | (w[7] ^ s[7]);
+        if diff == 0 {
+            f64::from_bits(self.cached_mean_blue_bits)
+        } else {
+            self.compute_mean_linear_blue_uncached()
+        }
+    }
+
+    #[inline]
+    fn compute_mean_linear_blue_from_bytes(blues: &[u8; 58]) -> f64 {
+        let lut = &SRGB_TO_LINEAR;
+        let (chunks, rem) = blues.as_chunks::<6>();
+        let mut s0 = lut[usize::from(rem[0])];
+        let mut s1 = lut[usize::from(rem[1])];
+        let mut s2 = lut[usize::from(rem[2])];
+        let mut s3 = lut[usize::from(rem[3])];
+        let mut s4 = 0.0_f64;
+        let mut s5 = 0.0_f64;
+        for &[b0, b1, b2, b3, b4, b5] in chunks {
+            s0 += lut[usize::from(b0)];
+            s1 += lut[usize::from(b1)];
+            s2 += lut[usize::from(b2)];
+            s3 += lut[usize::from(b3)];
+            s4 += lut[usize::from(b4)];
+            s5 += lut[usize::from(b5)];
+        }
+        (((s0 + s1) + (s2 + s3)) + (s4 + s5)) * (1.0 / 58.0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_mean_linear_blue_uncached(&self) -> f64 {
+        let blues = self.token_blue_channels();
+        Self::compute_mean_linear_blue_from_bytes(&blues)
+    }
+
+    #[inline]
+    fn refresh_mean_blue_cache(&mut self) {
+        self.blue_snapshot_words = self.token_blue_words();
+        let blues = self.token_blue_channels();
+        self.cached_mean_blue_bits = Self::compute_mean_linear_blue_from_bytes(&blues).to_bits();
     }
 }
 
@@ -589,6 +667,9 @@ const fn base_light() -> Palette {
 
         warning: Rgba8::rgb(154, 92, 0),
         error: Rgba8::rgb(182, 32, 38),
+
+        blue_snapshot_words: [0; 8],
+        cached_mean_blue_bits: 0,
     }
 }
 
@@ -669,6 +750,9 @@ const fn base_dark() -> Palette {
 
         warning: Rgba8::rgb(236, 178, 76),
         error: Rgba8::rgb(242, 116, 116),
+
+        blue_snapshot_words: [0; 8],
+        cached_mean_blue_bits: 0,
     }
 }
 
@@ -750,6 +834,9 @@ const fn base_aqua_splash() -> Palette {
 
         warning: Rgba8::rgb(154, 92, 0),
         error: Rgba8::rgb(176, 28, 38),
+
+        blue_snapshot_words: [0; 8],
+        cached_mean_blue_bits: 0,
     }
 }
 
@@ -1093,6 +1180,7 @@ fn enforce_rules(
     p.grid_cps_warn = s_warn;
     p.grid_cps_error = s_err;
     p.grid_overlap = s_over;
+    p.refresh_mean_blue_cache();
 
     p
 }
@@ -1560,5 +1648,120 @@ mod tests {
                 blues.iter().map(|&b| srgb_u8_to_linear(b)).sum::<f64>() / (blues.len() as f64);
             assert!((p.mean_linear_blue() - exact_mean).abs() < 1e-14);
         }
+    }
+
+    #[test]
+    fn uniform_byte_palettes_mean_linear_blue_matches_exact_formula() {
+        for byte in 0..=255u8 {
+            let c = Rgba8::rgba(byte, byte, byte, 255);
+            let p = Palette {
+                window_bg: c,
+                panel_bg: c,
+                menu_bg: c,
+                toolbar_bg: c,
+                dialog_bg: c,
+                border: c,
+                hover: c,
+                focus_ring: c,
+                well_bg: c,
+                well_inner_shadow: c,
+                elevated_card_bg: c,
+                elevated_top_highlight: c,
+                cyber_header_accent: c,
+                text_primary: c,
+                text_secondary: c,
+                text_disabled: c,
+                text_inverse: c,
+                selection_bg: c,
+                selection_text: c,
+                active_line_bg: c,
+                grid_bg: c,
+                grid_zebra_bg: c,
+                grid_comment_bg: c,
+                grid_selected_bg: c,
+                grid_selected_comment_bg: c,
+                grid_active_bg: c,
+                grid_fold_collapsed_bg: c,
+                grid_fold_expanded_tint: c,
+                grid_fold_frame_border: c,
+                grid_overlap: c,
+                grid_cps_ok: c,
+                grid_cps_warn: c,
+                grid_cps_error: c,
+                syntax_plain: c,
+                syntax_brace: c,
+                syntax_tag_name: c,
+                syntax_tag_value: c,
+                syntax_karaoke: c,
+                syntax_escape: c,
+                syntax_comment: c,
+                syntax_drawing: c,
+                syntax_error: c,
+                audio_bg: c,
+                audio_waveform: c,
+                audio_waveform_selected: c,
+                audio_selection: c,
+                audio_inactive: c,
+                audio_inactive_border: c,
+                audio_keyframe: c,
+                audio_line_boundary: c,
+                audio_play_cursor: c,
+                audio_video_marker: c,
+                audio_karaoke_label: c,
+                overlay_handle: c,
+                overlay_cross: c,
+                overlay_clip_outline: c,
+                warning: c,
+                error: c,
+                spectrum_stops: [c; 5],
+                blue_snapshot_words: [0; 8],
+                cached_mean_blue_bits: 0,
+            };
+            let expected = srgb_u8_to_linear(byte);
+            assert!(
+                (p.mean_linear_blue() - expected).abs() < 1e-14,
+                "byte {byte}: got {} vs {expected}",
+                p.mean_linear_blue()
+            );
+        }
+    }
+
+    #[test]
+    fn mutating_any_public_palette_field_recomputes_mean_linear_blue_and_preserves_eq() {
+        let base = palette(ThemeSpec::Light);
+        let mut p = base.clone();
+        p.window_bg.b = p.window_bg.b.wrapping_add(37);
+        p.error.b = p.error.b.wrapping_add(91);
+
+        let blues = p.token_blue_channels();
+        let exact_mean: f64 =
+            blues.iter().map(|&b| srgb_u8_to_linear(b)).sum::<f64>() / (blues.len() as f64);
+        assert!(
+            (p.mean_linear_blue() - exact_mean).abs() < 1e-14,
+            "mutated palette mean mismatch: got {} vs {exact_mean}",
+            p.mean_linear_blue()
+        );
+
+        let mut p_refreshed = p.clone();
+        p_refreshed.refresh_mean_blue_cache();
+        assert_eq!(p, p_refreshed);
+
+        let mut p_stale_cache = base.clone();
+        p_stale_cache.blue_snapshot_words[0] ^= 1;
+        p_stale_cache.cached_mean_blue_bits ^= 1;
+        assert_eq!(base, p_stale_cache);
+        assert!((p_stale_cache.mean_linear_blue() - base.mean_linear_blue()).abs() < 1e-14);
+
+        let expected_words: [u64; 8] = [
+            u64::from_le_bytes(blues[0..8].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[8..16].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[16..24].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[24..32].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[32..40].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[40..48].try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(blues[48..56].try_into().unwrap_or([0; 8])),
+            u64::from(blues[56]) | (u64::from(blues[57]) << 8),
+        ];
+        assert_eq!(p.token_blue_words(), expected_words);
     }
 }
