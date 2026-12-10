@@ -406,7 +406,7 @@ mod tests {
         );
         assert_eq!(
             en.get("grid-ctx-insert-smart"),
-            Some("Insert (smart timing)")
+            Some("Insert (smart-timing)")
         );
         assert_eq!(
             vi.get("grid-ctx-insert-smart"),

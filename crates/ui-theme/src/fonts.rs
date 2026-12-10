@@ -3,7 +3,7 @@
 //! per-widget (`hlouis_grid` / `hlouis_editbox`) custom font family registration.
 
 use egui::{FontData, FontDefinitions, FontFamily};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -298,6 +298,70 @@ pub fn apply_polarity_to_font_definitions(defs: &mut FontDefinitions, dark_mode:
 
 const CTX_FONT_DEFS_ID: &str = "hlouis_ui_theme_font_defs";
 const CTX_CUSTOM_FACES_ID: &str = "hlouis_ui_theme_custom_faces";
+const CTX_PREVIEW_FONT_STATE_ID: &str = "hlouis_ui_theme_preview_font_state";
+
+/// Maximum number of custom preview font families retained simultaneously by
+/// [`PreviewFontState`] and the in-memory font byte cache (`Opus #23`).
+pub const MAX_PREVIEW_FONT_FAMILIES: usize = 24;
+
+/// Per-`egui::Context` bounded LRU tracker for custom font-dialog preview families (`Opus #23`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewFontState {
+    /// Least-recently-used key at the front, most-recently-used key at the back.
+    lru: VecDeque<String>,
+}
+
+impl PreviewFontState {
+    /// Number of tracked custom preview font families (`<= MAX_PREVIEW_FONT_FAMILIES`).
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    /// Returns `true` if no custom preview font families are currently tracked.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lru.is_empty()
+    }
+
+    /// Returns `true` if `key` is currently retained in the preview LRU cache.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.lru.iter().any(|k| k == key)
+    }
+
+    /// Promotes `key` to most-recently-used if already tracked. Returns `true` if order changed.
+    pub fn touch(&mut self, key: &str) -> bool {
+        if self.lru.back().is_some_and(|back| back == key) {
+            return false;
+        }
+        if let Some(pos) = self.lru.iter().position(|k| k == key)
+            && let Some(item) = self.lru.remove(pos)
+        {
+            self.lru.push_back(item);
+            return true;
+        }
+        false
+    }
+
+    /// Records `key` as most-recently-used and evicts any least-recently-used keys past `cap`.
+    pub fn record_access_and_evict(&mut self, key: String, cap: usize) -> Vec<String> {
+        let limit = cap.max(1);
+        if !self.touch(&key) {
+            self.lru.push_back(key);
+        }
+        let mut evicted = Vec::new();
+        while self.lru.len() > limit {
+            if let Some(old) = self.lru.pop_front() {
+                evicted.push(old);
+            }
+        }
+        evicted
+    }
+}
 
 fn ctx_fonts_active(ctx: &egui::Context) -> bool {
     ctx.cumulative_pass_nr() > 0
@@ -431,10 +495,56 @@ struct SystemFontCatalog {
     by_lower: HashMap<String, SystemFontEntry>,
 }
 
-type CustomFontCacheMap = HashMap<String, Option<(String, Arc<FontData>)>>;
+#[derive(Debug, Default)]
+struct CustomFontByteLru {
+    entries: HashMap<String, (String, Arc<FontData>)>,
+    lru: VecDeque<String>,
+}
+
+impl CustomFontByteLru {
+    fn get_and_touch(&mut self, lower_face: &str) -> Option<(String, Arc<FontData>)> {
+        let hit = self.entries.get(lower_face)?.clone();
+        if self.lru.back().is_some_and(|k| k == lower_face) {
+            return Some(hit);
+        }
+        if let Some(pos) = self.lru.iter().position(|k| k == lower_face)
+            && let Some(k) = self.lru.remove(pos)
+        {
+            self.lru.push_back(k);
+        }
+        Some(hit)
+    }
+
+    fn insert_bounded(&mut self, lower_face: String, val: (String, Arc<FontData>), cap: usize) {
+        let limit = cap.max(1);
+        if self.entries.contains_key(&lower_face) {
+            self.entries.insert(lower_face.clone(), val);
+            let _ = self.get_and_touch(&lower_face);
+            return;
+        }
+        self.entries.insert(lower_face.clone(), val);
+        self.lru.push_back(lower_face);
+        while self.lru.len() > limit {
+            if let Some(evicted) = self.lru.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn remove(&mut self, lower_face: &str) {
+        if self.entries.remove(lower_face).is_some() {
+            self.lru.retain(|k| k != lower_face);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+}
 
 static SYSTEM_FONT_CATALOG: RwLock<Option<Arc<SystemFontCatalog>>> = RwLock::new(None);
-static CUSTOM_FONT_CACHE: OnceLock<Mutex<CustomFontCacheMap>> = OnceLock::new();
+static CUSTOM_FONT_CACHE: OnceLock<Mutex<CustomFontByteLru>> = OnceLock::new();
 
 #[inline]
 fn read_be_u16(buf: &[u8], off: usize) -> Option<u16> {
@@ -859,11 +969,11 @@ fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
         }
         return None;
     };
-    let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(&lower)
+    let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(CustomFontByteLru::default()));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(cached) = guard.get_and_touch(&lower)
     {
-        return cached.clone();
+        return Some(cached);
     }
 
     let loaded = std::fs::read(&entry.path).ok().map(|bytes| {
@@ -875,7 +985,7 @@ fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
 
     if let Ok(mut guard) = cache.lock() {
         if let Some(ref hit) = loaded {
-            guard.insert(lower, Some(hit.clone()));
+            guard.insert_bounded(lower, hit.clone(), MAX_PREVIEW_FONT_FAMILIES);
         } else {
             guard.remove(&lower);
         }
@@ -1023,9 +1133,106 @@ pub fn register_custom_font_families(
     install_font_definitions(ctx, defs);
 }
 
+#[inline]
+fn key_used_by_core_family(defs: &FontDefinitions, key: &str) -> bool {
+    let grid_fam = grid_font_family();
+    let edit_fam = edit_box_font_family();
+    [
+        &FontFamily::Proportional,
+        &FontFamily::Monospace,
+        &grid_fam,
+        &edit_fam,
+    ]
+    .into_iter()
+    .any(|fam| {
+        defs.families
+            .get(fam)
+            .is_some_and(|list| list.iter().any(|name| name == key))
+    })
+}
+
+fn touch_preview_lru_if_needed(ctx: &egui::Context, key: &str) {
+    let state_id = egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID);
+    let needs_touch = ctx.data(|d| {
+        d.get_temp::<PreviewFontState>(state_id)
+            .is_none_or(|s| s.lru.back().map(String::as_str) != Some(key))
+    });
+    if needs_touch {
+        ctx.data_mut(|d| {
+            let mut state = d.get_temp::<PreviewFontState>(state_id).unwrap_or_default();
+            let _ = state.record_access_and_evict(key.to_owned(), MAX_PREVIEW_FONT_FAMILIES);
+            d.insert_temp(state_id, state);
+        });
+    }
+}
+
+fn ensure_preview_font_entry(
+    ctx: &egui::Context,
+    key: String,
+    data: Arc<FontData>,
+    dark_mode: bool,
+) -> Option<FontFamily> {
+    let fam = FontFamily::Name(Arc::from(key.as_str()));
+    let already_active = ctx_fonts_active(ctx)
+        && ctx.fonts(|f| {
+            let defs = f.definitions();
+            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
+        });
+    if already_active {
+        touch_preview_lru_if_needed(ctx, &key);
+        return Some(fam);
+    }
+
+    let defs_key = egui::Id::unique(CTX_FONT_DEFS_ID);
+    let already_pending = ctx.data(|d| {
+        d.get_temp::<FontDefinitions>(defs_key).is_some_and(|defs| {
+            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
+        })
+    });
+    if already_pending {
+        touch_preview_lru_if_needed(ctx, &key);
+        return None;
+    }
+
+    let bundled = bundled_ui_font_key(dark_mode);
+    let mut defs = read_ctx_font_defs(ctx)
+        .unwrap_or_else(|| build_fast_font_definitions_for_polarity(dark_mode));
+    ensure_bundled_font_data(&mut defs);
+    let prop_chain = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_else(|| vec![bundled.to_owned()]);
+    let chain = build_widget_family_chain(Some(key.as_str()), bundled, &prop_chain);
+
+    let state_id = egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID);
+    let mut state = ctx
+        .data(|d| d.get_temp::<PreviewFontState>(state_id))
+        .unwrap_or_default();
+    let evicted = state.record_access_and_evict(key.clone(), MAX_PREVIEW_FONT_FAMILIES);
+    for old_key in evicted {
+        if old_key != key {
+            let old_fam = FontFamily::Name(Arc::from(old_key.as_str()));
+            defs.families.remove(&old_fam);
+            if !key_used_by_core_family(&defs, &old_key) {
+                defs.font_data.remove(&old_key);
+            }
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(state_id, state));
+
+    defs.font_data.insert(key, data);
+    defs.families.insert(fam, chain);
+    install_font_definitions(ctx, defs);
+    ctx.request_repaint();
+    None
+}
+
 /// Ensures `face` (if it resolves to an installed system TTF/OTF/TTC font) is registered on `ctx`
 /// under a dedicated preview [`FontFamily::Name`] so font picker dialogs can preview the selected
-/// typeface cleanly without affecting UI/Grid/`EditBox` font families.
+/// typeface cleanly without affecting UI/Grid/`EditBox` font families, capped by a bounded LRU
+/// cache ([`MAX_PREVIEW_FONT_FAMILIES`] = 24) that evicts least-recently-used entries from both
+/// `font_data` and `families` (`Opus #23`).
 ///
 /// Because `egui::Context::set_fonts` activates new [`FontDefinitions`] on the next `begin_pass`
 /// once any text has been laid out in the current pass, this returns `Some(fam)` **only** when
@@ -1042,31 +1249,7 @@ pub fn ensure_preview_font_family(
     dark_mode: bool,
 ) -> Option<FontFamily> {
     let (key, data) = load_cached_system_font(face)?;
-    let fam = FontFamily::Name(Arc::from(key.as_str()));
-    let already_active = ctx_fonts_active(ctx)
-        && ctx.fonts(|f| {
-            let defs = f.definitions();
-            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
-        });
-    if already_active {
-        return Some(fam);
-    }
-
-    let bundled = bundled_ui_font_key(dark_mode);
-    let mut defs = read_ctx_font_defs(ctx)
-        .unwrap_or_else(|| build_fast_font_definitions_for_polarity(dark_mode));
-    ensure_bundled_font_data(&mut defs);
-    let prop_chain = defs
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_else(|| vec![bundled.to_owned()]);
-    let chain = build_widget_family_chain(Some(key.as_str()), bundled, &prop_chain);
-    defs.font_data.insert(key, data);
-    defs.families.insert(fam, chain);
-    install_font_definitions(ctx, defs);
-    ctx.request_repaint();
-    None
+    ensure_preview_font_entry(ctx, key, data, dark_mode)
 }
 
 #[cfg(test)]
@@ -1187,6 +1370,126 @@ mod tests {
             assert!(
                 matches!(frame1_fam, Some(FontFamily::Name(ref name)) if name.starts_with("hlouis_sys_")),
                 "frame 1 (dark_mode={dark_mode}) must return active FontFamily::Name for {preview_face:?}, got {frame1_fam:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opus_23_byte_lru_evicts_least_recently_used_at_cap_24() {
+        let data = Arc::new(FontData::from_static(BUNDLED_UI_LIGHT_FONT_BYTES));
+        let mut byte_lru = CustomFontByteLru::default();
+        for i in 0..24usize {
+            byte_lru.insert_bounded(
+                format!("face_{i}"),
+                (format!("hlouis_sys_lru_{i}"), Arc::clone(&data)),
+                MAX_PREVIEW_FONT_FAMILIES,
+            );
+        }
+        assert_eq!(byte_lru.entries.len(), MAX_PREVIEW_FONT_FAMILIES);
+        assert!(byte_lru.get_and_touch("face_0").is_some());
+        for i in 24..40usize {
+            byte_lru.insert_bounded(
+                format!("face_{i}"),
+                (format!("hlouis_sys_lru_{i}"), Arc::clone(&data)),
+                MAX_PREVIEW_FONT_FAMILIES,
+            );
+        }
+        assert_eq!(byte_lru.entries.len(), MAX_PREVIEW_FONT_FAMILIES);
+        assert!(byte_lru.entries.contains_key("face_0"));
+        assert!(!byte_lru.entries.contains_key("face_1"));
+        assert!(byte_lru.entries.contains_key("face_39"));
+    }
+
+    #[test]
+    fn opus_23_preview_font_lru_caps_at_24_and_evicts_least_recently_used() {
+        let data = Arc::new(FontData::from_static(BUNDLED_UI_LIGHT_FONT_BYTES));
+        let ctx = egui::Context::default();
+        install_font_definitions(&ctx, build_fast_font_definitions_for_polarity(false));
+        let flush = |c: &egui::Context| {
+            let mut out = c.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        };
+        flush(&ctx);
+
+        // Register an active custom grid font key to verify preview eviction never drops core families.
+        let active_grid_key = "hlouis_sys_active_grid_sentinel".to_owned();
+        {
+            let mut defs = active_font_definitions(&ctx).expect("defs");
+            defs.font_data
+                .insert(active_grid_key.clone(), Arc::clone(&data));
+            if let Some(list) = defs.families.get_mut(&grid_font_family()) {
+                list.insert(0, active_grid_key.clone());
+            }
+            install_font_definitions(&ctx, defs);
+        }
+        flush(&ctx);
+
+        let keys: Vec<String> = (0..40)
+            .map(|i| format!("hlouis_sys_preview_test_{i:02}"))
+            .collect();
+        for key in &keys[..24] {
+            let _ = ensure_preview_font_entry(&ctx, key.clone(), Arc::clone(&data), false);
+            flush(&ctx);
+        }
+        assert!(
+            ensure_preview_font_entry(&ctx, keys[0].clone(), Arc::clone(&data), false).is_some()
+        );
+
+        for key in &keys[24..40] {
+            let _ = ensure_preview_font_entry(&ctx, key.clone(), Arc::clone(&data), false);
+            flush(&ctx);
+        }
+        // Previewing active_grid_key then pushing 24 more must evict its preview family without dropping its font_data.
+        let _ = ensure_preview_font_entry(&ctx, active_grid_key.clone(), Arc::clone(&data), false);
+        flush(&ctx);
+        for i in 0..24usize {
+            let extra = format!("hlouis_sys_preview_extra_{i:02}");
+            let _ = ensure_preview_font_entry(&ctx, extra, Arc::clone(&data), false);
+            flush(&ctx);
+        }
+
+        let state = ctx
+            .data(|d| d.get_temp::<PreviewFontState>(egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID)))
+            .expect("preview font state");
+        assert!(state.len() <= MAX_PREVIEW_FONT_FAMILIES);
+        let defs = active_font_definitions(&ctx).expect("active defs");
+        let preview_data_n = defs
+            .font_data
+            .keys()
+            .filter(|k| k.starts_with("hlouis_sys_") && *k != &active_grid_key)
+            .count();
+        let preview_fam_n = defs
+            .families
+            .keys()
+            .filter(|f| matches!(f, FontFamily::Name(n) if n.starts_with("hlouis_sys_")))
+            .count();
+        assert!(preview_data_n <= MAX_PREVIEW_FONT_FAMILIES);
+        assert!(preview_fam_n <= MAX_PREVIEW_FONT_FAMILIES);
+        assert!(!defs.font_data.contains_key(&keys[1]));
+        assert!(defs.font_data.contains_key(&active_grid_key));
+
+        // End-to-end check on real system fonts when installed on host.
+        let sys_fonts: Vec<String> = installed_system_font_families()
+            .into_iter()
+            .filter(|f| f != DEFAULT_UI_FONT_NAME)
+            .take(40)
+            .collect();
+        if !sys_fonts.is_empty() {
+            let sys_ctx = egui::Context::default();
+            install_font_definitions(&sys_ctx, build_fast_font_definitions_for_polarity(false));
+            flush(&sys_ctx);
+            for face in &sys_fonts {
+                let _ = ensure_preview_font_family(&sys_ctx, face, false);
+                flush(&sys_ctx);
+            }
+            let sys_defs = active_font_definitions(&sys_ctx).expect("sys defs");
+            assert!(
+                sys_defs
+                    .families
+                    .keys()
+                    .filter(|f| matches!(f, FontFamily::Name(n) if n.starts_with("hlouis_sys_")))
+                    .count()
+                    <= MAX_PREVIEW_FONT_FAMILIES
             );
         }
     }

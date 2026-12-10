@@ -3184,6 +3184,7 @@ fn v_zoom_volume_link_equal_slider_heights_and_audio_volume_label() {
 
     let mut harness = Harness::builder()
         .with_size(Vec2::new(640.0, 200.0))
+        .with_max_steps(16)
         .build_ui(move |ui| {
             let mut st = state_ui.borrow_mut();
             let _ = show_audio_panel(
@@ -3432,6 +3433,7 @@ fn background_spectrum_uses_five_stop_perceptual_lut() {
     let state_ui = std::rc::Rc::clone(&state_rc);
     let mut harness = Harness::builder()
         .with_size(Vec2::new(640.0, 200.0))
+        .with_max_steps(16)
         .build_ui(move |ui| {
             let mut st = state_ui.borrow_mut();
             let _ = show_audio_panel(
@@ -4157,15 +4159,22 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
         shapes
     };
 
-    // None -> palette-derived dark scrollbar track, overlay_handle thumb, no indexing sweep fill, and compact PlaySel button height matching toolbar_height.
-    let expected_sb_track = shade_color(rgba(light_pal.audio_bg), -8);
+    // None -> palette-derived dark slate scrollbar track, steel-blue top separator, overlay_handle thumb + bright rim.
+    let expected_sb_track = audio_scrollbar_track_color(&light_pal);
+    let expected_sb_sep = audio_canvas_separator_color(&light_pal);
     let expected_sb_thumb = rgba(light_pal.overlay_handle);
     let shapes_idle = run_panel(&mut state);
     assert!(
         shapes_idle
             .iter()
             .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == expected_sb_track)),
-        "expected dark scrollbar track {expected_sb_track:?} in Light theme"
+        "expected dark slate scrollbar track {expected_sb_track:?} in Light theme"
+    );
+    assert!(
+        shapes_idle
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == expected_sb_sep)),
+        "expected crisp steel-blue separator line {expected_sb_sep:?} above scrollbar in Light theme"
     );
     assert!(
         shapes_idle
@@ -5001,7 +5010,7 @@ fn h05_03_karaoke_keys_gated_on_audio_focus_or_hover_and_consumed_cleanly() {
         &ctx,
         egui::RawInput {
             screen_rect: Some(screen),
-            events: vec![egui::Event::PointerMoved(Pos2::new(799.0, 219.0))],
+            events: vec![egui::Event::PointerMoved(Pos2::new(820.0, 250.0))],
             ..Default::default()
         },
         &mut state,
@@ -5805,4 +5814,733 @@ fn w17b_05_06_08_selection_fill_unmultiplied_link_flush_and_toolbar_margin() {
         pr.left(),
         panel_left + 6.0
     );
+}
+
+#[test]
+fn w18_ui_04_lin_log_mel_button_renders_as_normal_action_button_not_selected_blue() {
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = true;
+    state.spectrum_freq_scale = SpectrumFreqScale::Linear;
+    let provider = SpeechLikePcmProvider::new(30_000, 16_000);
+    let markers = TimelineMarkerIndex::default();
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 240.0));
+
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark, ThemeSpec::AquaSplash] {
+        let pal = theme::palette(spec);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel(
+                            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        let lin_text_rect = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Lin" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("Lin freq scale label shape");
+
+        // No permanently highlighted resting selection pill wraps "Lin" (`active == false`).
+        let sel_fill = rgba(pal.selection_bg);
+        let grid_sel_fill = rgba(pal.grid_selected_bg);
+        let highlighted = shapes.iter().any(|s| {
+            matches!(
+                s,
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.intersects(lin_text_rect)
+                        && (r.fill == sel_fill || r.fill == grid_sel_fill)
+            )
+        });
+        assert!(
+            !highlighted,
+            "W18-UI-04: Lin/Log/Mel button must NOT stay highlighted blue at rest on {spec:?}"
+        );
+    }
+}
+
+#[test]
+fn w18_ui_09_scrollbar_separator_and_distinct_slate_track_against_black_spectrogram() {
+    let provider = SpeechLikePcmProvider::new(60_000, 16_000);
+    let markers = TimelineMarkerIndex::default();
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 220.0));
+
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark] {
+        let pal = theme::palette(spec);
+        let mut state = AudioPanelState::new(60_000);
+        state.spectrum_mode = true;
+        state.spectrum_scheme = SpectrumColorScheme::IcyBlue;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel(
+                            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+
+        let sb_track = audio_scrollbar_track_color(&pal);
+        assert_ne!(sb_track, Color32::BLACK);
+        assert!(
+            u16::from(sb_track.r()) + u16::from(sb_track.g()) + u16::from(sb_track.b()) >= 140
+                && sb_track.b() > sb_track.r().saturating_add(15),
+            "W18-UI-09: scrollbar track {sb_track:?} must be distinct slate-blue clearly separated from pure black spectrogram"
+        );
+
+        let sb_sep = audio_canvas_separator_color(&pal);
+        assert!(
+            shapes.iter().any(|s| matches!(
+                s,
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == sb_sep && (points[0].y - points[1].y).abs() < 0.5 && (points[1].x - points[0].x) > 100.0
+            )),
+            "W18-UI-09: missing crisp 1px steel-blue separator line above scrollbar on {spec:?}"
+        );
+        let thumb_rim = brighten_color(rgba(pal.overlay_handle), 64);
+        assert!(
+            shapes.iter().any(|s| matches!(
+                s,
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == Color32::TRANSPARENT && r.stroke.color == thumb_rim
+            )),
+            "W18-UI-09: missing crisp bright rim around scrollbar thumb on {spec:?}"
+        );
+    }
+}
+
+#[test]
+fn w18_ui_10_inactive_lines_render_fill_and_crisp_boundary_lines_with_caps() {
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark, ThemeSpec::AquaSplash] {
+        let pal = theme::palette(spec);
+        assert_eq!(
+            role_color(ColorRole::InactiveBoundary, &pal),
+            rgba(pal.audio_inactive_border)
+        );
+    }
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.inactive_lines_mode = 2;
+    state.viewport.scroll_ms = 0.0;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_500,
+        end_ms: 2_500,
+    };
+    state.inactive_spans = vec![
+        // Left extends off-screen (-500..1_200): 1200 visible, -500 must NOT draw clamped at x=0.
+        TimeRangeMs {
+            start_ms: -500,
+            end_ms: 1_200,
+        },
+        // Right shares start with active_selection.end_ms (2500..3500): 2500 skipped, 3500 drawn.
+        TimeRangeMs {
+            start_ms: 2_500,
+            end_ms: 3_500,
+        },
+    ];
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 220.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui,
+                        &mut state,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+    let mut shapes = Vec::new();
+    for cs in &out.shapes {
+        collect_all_shapes(&cs.shape, &mut shapes);
+    }
+    let bd_col = role_color(ColorRole::InactiveBoundary, &pal);
+    let vertical_xs: Vec<f32> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke }
+                if stroke.color == bd_col
+                    && (points[0].x - points[1].x).abs() < 0.5
+                    && (points[1].y - points[0].y) > 40.0 =>
+            {
+                Some(points[0].x)
+            }
+            _ => None,
+        })
+        .collect();
+    // Expect x=120.0 (1200ms) and x=350.0 (3500ms); NOT x=0.0 (clipped -500ms) and NOT x=250.0 (colliding with End marker).
+    assert_eq!(
+        vertical_xs.len(),
+        2,
+        "expected exactly 2 inactive boundary lines (1200ms & 3500ms), got {vertical_xs:?}"
+    );
+    assert!((vertical_xs[0] - 120.0).abs() <= 1.0);
+    assert!((vertical_xs[1] - 350.0).abs() <= 1.0);
+
+    let tick_caps = shapes
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == bd_col
+                        && (points[0].y - points[1].y).abs() < 0.5
+                        && (points[1].x - points[0].x).abs() > 1.0
+            )
+        })
+        .count();
+    assert_eq!(
+        tick_caps, 4,
+        "expected top+bottom tick caps on both visible inactive boundary lines"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w18_ui_11_karaoke_bar_below_toolbar_and_canvas_dashed_labels_active_violet() {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_cs(0));
+    ev.set_end(AssTime::from_cs(300));
+    ev.set_text(r"{\k80}Ma{\k100}ne{\k120}ta");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.karaoke_mode = true;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 3_000,
+    };
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 240.0));
+
+    let run_once = |st: &mut AudioPanelState, k: &mut KaraokeTimingController| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel_with_snap(
+                            ui,
+                            st,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            Some(k),
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        shapes
+    };
+
+    let _warm = run_once(&mut state, &mut karaoke);
+    let shapes = run_once(&mut state, &mut karaoke);
+
+    let tb_r = state.toolbar_rect.expect("toolbar_rect populated");
+    let kb_r = state.karaoke_bar_rect.expect("karaoke_bar_rect populated");
+    assert!(
+        kb_r.top() >= tb_r.bottom(),
+        "W18-UI-11: karaoke split bar top ({}) must sit directly BELOW audio icon toolbar bottom ({})",
+        kb_r.top(),
+        tb_r.bottom()
+    );
+    assert!(
+        kb_r.width() >= tb_r.width() - 1.0,
+        "W18-UI-11: karaoke bar must span full Audio pane width ({} vs {})",
+        kb_r.width(),
+        tb_r.width()
+    );
+
+    // Bright yellow dashed vertical lines (`#FFE63B`) at syllable boundaries (`800ms`, `1800ms`, `3000ms` etc).
+    let yellow = Color32::from_rgb(255, 230, 59);
+    let yellow_dashes: Vec<(f32, f32)> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke }
+                if stroke.color == yellow && (points[0].x - points[1].x).abs() < 0.5 =>
+            {
+                Some((points[0].x, (points[1].y - points[0].y).abs()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        yellow_dashes.len() >= 10 && yellow_dashes.iter().all(|&(_, len)| len <= 6.0),
+        "W18-UI-11: expected dashed yellow #FFE63B segments for syllable boundaries, got {yellow_dashes:?}"
+    );
+
+    // Vivid translucent violet active syllable wash (`Ma`: 0..800ms -> width ~80px).
+    let violet = karaoke_active_syllable_wash(&pal);
+    let wash = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r) if r.fill == violet => Some(r.rect),
+            _ => None,
+        })
+        .expect("W18-UI-11: active karaoke syllable violet wash");
+    assert!((wash.width() - 80.0).abs() <= 2.0, "wash={wash:?}");
+
+    // Crisp centered bold white syllable text labels cached cleanly on canvas.
+    assert_eq!(state.kara_canvas_syl_galleys.len(), 3);
+    assert_eq!(state.karaoke_canvas_label_rects.len(), 3);
+    let g0 = Arc::clone(&state.kara_canvas_syl_galleys[0].1);
+    let g1 = Arc::clone(&state.kara_canvas_syl_galleys[1].1);
+    let g2 = Arc::clone(&state.kara_canvas_syl_galleys[2].1);
+    let _shapes2 = run_once(&mut state, &mut karaoke);
+    assert!(Arc::ptr_eq(&g0, &state.kara_canvas_syl_galleys[0].1));
+    assert!(Arc::ptr_eq(&g1, &state.kara_canvas_syl_galleys[1].1));
+    assert!(Arc::ptr_eq(&g2, &state.kara_canvas_syl_galleys[2].1));
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn opus_12_and_51_spectrum_quality_clears_gpu_cpu_cache_and_unified_zoom_bounds() {
+    let reader: TilePcmReader = Arc::new(|start, count, out| {
+        out.clear();
+        out.extend((0..count).map(|i| {
+            let t = (start + i) as f32 * 0.05;
+            (t.sin() * 18_000.0) as i16
+        }));
+    });
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    let dummy_tile = spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: 0,
+            tile_idx: 0,
+        },
+        revision: 1,
+        cols: 4,
+        bins: 4,
+        rg8: vec![1; 32],
+    };
+    state.gpu_tile_lru.insert(dummy_tile);
+    assert!(state.gpu_tile_lru.contains(spectrum::GpuTileKey {
+        zoom_bucket: 0,
+        tile_idx: 0
+    }));
+
+    // Setting quality 1 -> 3 (2048-pt) clears stale LRU & updates worker quality immediately.
+    state.set_spectrum_quality(3);
+    assert_eq!(state.spectrum_quality, 3);
+    assert_eq!(
+        state.gpu_tile_worker.quality(),
+        spectrum::SpectrumQuality::Insane
+    );
+    assert!(state.gpu_tile_lru.is_empty());
+
+    // Rendering CPU path at quality 3 initializes 2048-pt renderer and quality 0 switches to 256-pt.
+    let provider = DynamicSpectrumProvider {
+        sample_rate: std::sync::atomic::AtomicU32::new(48_000),
+        has_background: std::sync::atomic::AtomicBool::new(false),
+        reader,
+    };
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 200.0));
+    state.use_gpu_spectrum = false;
+    // Opus #51: out-of-range zoom gets clamped into unified 0.5..=120.0 ms/px & syncs h_zoom.
+    state.viewport.ms_per_px = 0.05;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        },
+    );
+    out.textures_delta.clear();
+    assert!((state.viewport.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-6);
+    assert!((state.h_zoom - ms_per_px_to_h_zoom(AEGISUB_MIN_MS_PER_PX)).abs() < 1e-5);
+    assert_eq!(state.spectrum_renderer_fft, 2048);
+
+    state.viewport.ms_per_px = 500.0;
+    state.spectrum_quality = 0;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        },
+    );
+    out2.textures_delta.clear();
+    assert!((state.viewport.ms_per_px - AEGISUB_MAX_MS_PER_PX).abs() < 1e-6);
+    assert!((state.h_zoom - ms_per_px_to_h_zoom(AEGISUB_MAX_MS_PER_PX)).abs() < 1e-5);
+    assert_eq!(state.spectrum_renderer_fft, 256);
+}
+
+#[test]
+fn w18_ui_01_02_audio_cyber_hud_elevation_and_link_spring_settle() {
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 240.0));
+
+    let run = |st: &mut AudioPanelState| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel(
+                            ui,
+                            st,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all_shapes(&cs.shape, &mut shapes);
+        }
+        (
+            shapes,
+            out.viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+        )
+    };
+
+    let (shapes1, _) = run(&mut state);
+    assert!(
+        shapes1
+            .iter()
+            .filter(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == rgba(pal.elevated_card_bg)))
+            .count()
+            >= 2,
+        "W18-UI-01: audio slider strip and bottom toolbar must elevate to Tier 2 elevated_card_bg"
+    );
+    assert!(
+        shapes1
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == rgba(pal.elevated_top_highlight))),
+        "W18-UI-01: Tier 2 Cyber-HUD strips must emit 1px elevated_top_highlight glass edge"
+    );
+
+    // Toggle Link spring and verify it settles to 0 idle repaints within 12 frames.
+    state.link_zoom_volume = !state.link_zoom_volume;
+    let mut final_rep = true;
+    for _ in 0..12 {
+        let (_, rep) = run(&mut state);
+        final_rep = rep;
+    }
+    assert!(
+        !final_rep,
+        "W18-UI-02: Link toggle spring must settle cleanly with 0 idle repaints"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w18_ui_11_karaoke_click_and_arrows_preserve_full_line_markers_and_trailing_boundary() {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_cs(0));
+    ev.set_end(AssTime::from_cs(300));
+    ev.set_text(r"{\k80}Ma{\k100}ne{\k120}ta");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.karaoke_mode = true;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 3_000,
+    };
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 240.0));
+
+    let run_step =
+        |raw: egui::RawInput, st: &mut AudioPanelState, k: &mut KaraokeTimingController| {
+            let mut act = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        act = show_audio_panel_with_snap(
+                            ui,
+                            st,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            Some(k),
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            });
+            out.textures_delta.clear();
+            let mut shapes = Vec::new();
+            for cs in &out.shapes {
+                collect_all_shapes(&cs.shape, &mut shapes);
+            }
+            (act, shapes)
+        };
+
+    let (_, init_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+
+    // Trailing boundary at 3000 ms (x = 300.0) must emit yellow dashed segments over Blue end line.
+    let yellow = Color32::from_rgb(255, 230, 59);
+    let trailing_dashes = init_shapes
+        .iter()
+        .filter(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke } => {
+                stroke.color == yellow
+                    && (points[0].x - points[1].x).abs() < 0.5
+                    && (points[0].x - 300.0).abs() <= 2.0
+            }
+            _ => false,
+        })
+        .count();
+    assert!(
+        trailing_dashes >= 4,
+        "W18-UI-11: trailing syllable boundary at line end (x=300) must draw dashed yellow line"
+    );
+
+    // Click first glyph of middle syllable `ne` (index 1) outside the ±4.5px divider join hitbox
+    // so it selects `ne` without joining (`<=4.5px`) or splitting (`char >= 1`).
+    let ne_pos = Pos2::new(
+        state.kara_syl_rects[1].1.left() + 5.5,
+        state.kara_syl_rects[1].1.center().y,
+    );
+    let click_press = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(ne_pos),
+            egui::Event::PointerButton {
+                pos: ne_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let _ = run_step(click_press, &mut state, &mut karaoke);
+    let click_release = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerButton {
+            pos: ne_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let (click_act, _) = run_step(click_release, &mut state, &mut karaoke);
+    assert_eq!(karaoke.syllable_count(), 3);
+    assert_eq!(karaoke.active_syllable(), 1);
+    assert_eq!(
+        click_act,
+        Some(AudioPanelAction::PlayRange(TimeRangeMs {
+            start_ms: 800,
+            end_ms: 1_800,
+        }))
+    );
+    let (_, click_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+    assert_eq!(
+        state.active_selection,
+        TimeRangeMs {
+            start_ms: 0,
+            end_ms: 3_000,
+        },
+        "clicking syllable in split bar must NOT shrink Red/Blue full-line markers"
+    );
+    let violet = karaoke_active_syllable_wash(&pal);
+    let ne_wash = click_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r) if r.fill == violet => Some(r.rect),
+            _ => None,
+        })
+        .expect("active violet wash after clicking ne");
+    assert!((ne_wash.left() - 80.0).abs() <= 2.0 && (ne_wash.width() - 100.0).abs() <= 2.0);
+
+    // Press ArrowRight -> advances to `ta` (index 2, 1800..3000ms) while keeping Red/Blue on 0..3000ms!
+    let arrow_raw = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let (arrow_act, _) = run_step(arrow_raw, &mut state, &mut karaoke);
+    assert_eq!(karaoke.active_syllable(), 2);
+    assert_eq!(
+        arrow_act,
+        Some(AudioPanelAction::PlayRange(TimeRangeMs {
+            start_ms: 1_800,
+            end_ms: 3_000,
+        }))
+    );
+    let (_, arrow_shapes) = run_step(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+    );
+    assert_eq!(
+        state.active_selection,
+        TimeRangeMs {
+            start_ms: 0,
+            end_ms: 3_000,
+        },
+        "ArrowRight must keep Red/Blue markers locked on full line bounds"
+    );
+    let ta_wash = arrow_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r) if r.fill == violet => Some(r.rect),
+            _ => None,
+        })
+        .expect("active violet wash after ArrowRight");
+    assert!((ta_wash.left() - 180.0).abs() <= 2.0 && (ta_wash.width() - 120.0).abs() <= 2.0);
 }

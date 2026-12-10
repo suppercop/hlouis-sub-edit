@@ -130,7 +130,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
 
-    for (zero_idx, (raw_line, term)) in split_lines_with_endings(body).enumerate() {
+    for (zero_idx, (raw_line, term)) in split_lines_with_endings(body, no_cr_in_file).enumerate() {
         if let Some(le) = term {
             if let Some(ref mut endings) = mixed_endings {
                 endings.push(le);
@@ -226,10 +226,43 @@ fn detect_line_ending(text: &str) -> LineEnding {
     LineEnding::CrLf
 }
 
-fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<LineEnding>)> {
+#[inline]
+fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
+    const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+    const LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xr = word ^ CR;
+        let xl = word ^ LF;
+        let mr = xr.wrapping_sub(0x0101_0101_0101_0101) & !xr & 0x8080_8080_8080_8080;
+        let ml = xl.wrapping_sub(0x0101_0101_0101_0101) & !xl & 0x8080_8080_8080_8080;
+        let mask = mr | ml;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &b) in remainder.iter().enumerate() {
+        if b == b'\r' || b == b'\n' {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
+fn split_lines_with_endings(
+    text: &str,
+    no_cr_in_file: bool,
+) -> impl Iterator<Item = (&str, Option<LineEnding>)> {
     struct LineIter<'a> {
         rest: &'a str,
-        cr_only: bool,
+        no_cr: bool,
     }
     impl<'a> Iterator for LineIter<'a> {
         type Item = (&'a str, Option<LineEnding>);
@@ -238,40 +271,35 @@ fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<Li
             if self.rest.is_empty() {
                 return None;
             }
-            if !self.cr_only {
+            if self.no_cr {
                 if let Some(pos) = self.rest.find('\n') {
-                    let (line, le) = if pos > 0 && self.rest.as_bytes()[pos - 1] == b'\r' {
-                        (&self.rest[..pos - 1], LineEnding::CrLf)
-                    } else {
-                        (&self.rest[..pos], LineEnding::Lf)
-                    };
+                    let line = &self.rest[..pos];
                     self.rest = &self.rest[pos + 1..];
-                    return Some((line, Some(le)));
-                }
-                if let Some(cr) = self.rest.find('\r') {
-                    let line = &self.rest[..cr];
-                    self.rest = &self.rest[cr + 1..];
-                    self.cr_only = true;
                     return Some((line, Some(LineEnding::Lf)));
                 }
                 let line = self.rest;
                 self.rest = "";
                 return Some((line, None));
             }
-            if let Some(cr) = self.rest.find('\r') {
-                let line = &self.rest[..cr];
-                self.rest = &self.rest[cr + 1..];
-                Some((line, Some(LineEnding::Lf)))
-            } else {
-                let line = self.rest;
-                self.rest = "";
-                Some((line, None))
+            let bytes = self.rest.as_bytes();
+            if let Some(pos) = find_cr_or_lf(bytes) {
+                let line = &self.rest[..pos];
+                let (le, advance) = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    (LineEnding::CrLf, pos + 2)
+                } else {
+                    (LineEnding::Lf, pos + 1)
+                };
+                self.rest = &self.rest[advance..];
+                return Some((line, Some(le)));
             }
+            let line = self.rest;
+            self.rest = "";
+            Some((line, None))
         }
     }
     LineIter {
         rest: text,
-        cr_only: false,
+        no_cr: no_cr_in_file,
     }
 }
 
@@ -1296,5 +1324,25 @@ mod tests {
         assert_eq!(outcome.value.styles().count(), 1);
         let texts: Vec<_> = outcome.value.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["Line 1", "Line 2"]);
+    }
+
+    #[test]
+    fn opus_24_parses_mac_cr_file_even_with_trailing_or_mixed_lf_and_crlf() {
+        // Classic Mac `\r` script with a single trailing `\n` must still split every `\r` line
+        // rather than collapsing everything before `\n` into [Script Info].
+        let mac_plus_lf = "[Script Info]\rScriptType: v4.00+\r\r[V4+ Styles]\rFormat: Name, Fontname, Fontsize\rStyle: Default,Arial,24\r\r[Events]\rFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\rDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\rDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n";
+        let out1 = parse_ass(mac_plus_lf);
+        assert!(out1.warnings.is_empty(), "{:?}", out1.warnings);
+        assert_eq!(out1.value.styles().count(), 1);
+        let texts1: Vec<_> = out1.value.events().map(AssEvent::text).collect();
+        assert_eq!(texts1, vec!["Line A", "Line B"]);
+
+        // CRLF file with embedded bare `\r` lines before a later `\r\n` must split cleanly.
+        let crlf_with_cr = "[Script Info]\r\nScriptType: v4.00+\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,First\rDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Second\r\n";
+        let out2 = parse_ass(crlf_with_cr);
+        assert_eq!(
+            out2.value.events().map(AssEvent::text).collect::<Vec<_>>(),
+            vec!["First", "Second"]
+        );
     }
 }

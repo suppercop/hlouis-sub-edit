@@ -160,8 +160,9 @@ fn build_app_harness(app: EditorApp) -> (Rc<RefCell<EditorApp>>, Harness<'static
 fn w12_multi_audio_chooser_sync_confirm_and_switch() {
     let entries = sample_audio_entries();
 
-    // 1. Synchronous track discovery on open_video -> ChooseAudioTrack opens preselecting Track 01 (stream 1),
-    // and clicking OK on the already-active track does NOT trigger a redundant audio reopen.
+    // 1. W18-UI-03: Header-only track discovery on open_video -> ChooseAudioTrack opens IMMEDIATELY
+    // preselecting Track 01 (stream 1) WITHOUT spawning audio decode before confirmation, and
+    // clicking OK opens the chosen track (stream 1) once.
     let opened_same = Arc::new(Mutex::new(Vec::new()));
     let mut app_same = EditorApp::new_without_demo_media(ScriptFile::new_default());
     app_same.factory = Some(Box::new(MultiAudioFactory {
@@ -176,6 +177,7 @@ fn w12_multi_audio_chooser_sync_confirm_and_switch() {
             .expect("open video");
         assert_eq!(s.shell.dialogs.open, Some(ActiveDialog::ChooseAudioTrack));
         assert_eq!(s.shell.dialogs.choose_audio_track.tracks.len(), 2);
+        assert_eq!(s.shell.dialogs.choose_audio_track_meta.len(), 2);
         assert_eq!(
             s.shell.dialogs.choose_audio_track.tracks[0].format_label(0),
             "Track 01: eac3 - [jpn]"
@@ -185,27 +187,34 @@ fn w12_multi_audio_chooser_sync_confirm_and_switch() {
             "Track 02: eac3 - [eng] - Commentary"
         );
         assert_eq!(s.shell.active_audio_track, Some(1));
-        assert_eq!(*opened_same.lock().expect("lock"), vec![-1]);
+        assert_eq!(
+            *opened_same.lock().expect("lock"),
+            Vec::<i32>::new(),
+            "W18-UI-03: multi-track video open must defer opening audio until user confirms"
+        );
+        assert!(s.audio.is_none());
     }
     h_same.run();
     h_same.get_by_label("OK").click();
     h_same.run_steps(2);
     assert_eq!(shared_same.borrow().shell.dialogs.open, None);
-    assert_eq!(*opened_same.lock().expect("lock"), vec![-1]);
+    assert!(shared_same.borrow().audio.is_some());
+    assert_eq!(*opened_same.lock().expect("lock"), vec![1]);
 
-    // 2. Selecting Track 02 and clicking OK switches to stream 2.
+    // 2. Selecting Track 02 and clicking OK opens stream 2 directly (zero wasted stream 1 open).
     let opened_switch = Arc::new(Mutex::new(Vec::new()));
     let mut app_switch = EditorApp::new_without_demo_media(ScriptFile::new_default());
     app_switch.factory = Some(Box::new(MultiAudioFactory {
         async_discovery: false,
         opened_streams: Arc::clone(&opened_switch),
-        entries,
+        entries: entries.clone(),
     }));
     let (shared_switch, mut h_switch) = build_app_harness(app_switch);
     shared_switch
         .borrow_mut()
         .open_video(Path::new("sample_dual_audio_switch.mkv"), &h_switch.ctx)
         .expect("open video switch");
+    assert_eq!(*opened_switch.lock().expect("lock"), Vec::<i32>::new());
     h_switch.run();
     h_switch
         .get_by_label("Track 02: eac3 - [eng] - Commentary")
@@ -215,7 +224,24 @@ fn w12_multi_audio_chooser_sync_confirm_and_switch() {
     h_switch.run_steps(2);
     assert_eq!(shared_switch.borrow().shell.dialogs.open, None);
     assert_eq!(shared_switch.borrow().shell.active_audio_track, Some(2));
-    assert_eq!(*opened_switch.lock().expect("lock"), vec![-1, 2]);
+    assert_eq!(*opened_switch.lock().expect("lock"), vec![2]);
+
+    // 3. Single-track video opens track 0 directly without popping up ChooseAudioTrack.
+    let opened_single = Arc::new(Mutex::new(Vec::new()));
+    let mut app_single = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app_single.factory = Some(Box::new(MultiAudioFactory {
+        async_discovery: false,
+        opened_streams: Arc::clone(&opened_single),
+        entries: vec![entries[0].clone()],
+    }));
+    let (shared_single, h_single) = build_app_harness(app_single);
+    shared_single
+        .borrow_mut()
+        .open_video(Path::new("sample_single_audio.mkv"), &h_single.ctx)
+        .expect("open single track");
+    assert_eq!(shared_single.borrow().shell.dialogs.open, None);
+    assert_eq!(shared_single.borrow().shell.active_audio_track, Some(1));
+    assert_eq!(*opened_single.lock().expect("lock"), vec![1]);
 }
 
 #[test]

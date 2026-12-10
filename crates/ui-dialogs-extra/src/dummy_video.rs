@@ -1,8 +1,6 @@
 //! Aegisub "Use Dummy Video" configuration dialog.
 
-use egui::{
-    Color32, ComboBox, CornerRadius, DragValue, Margin, Rect, Stroke, StrokeKind, Ui, Vec2,
-};
+use egui::{Color32, ComboBox, CornerRadius, DragValue, Margin, Rect, StrokeKind, Ui, Vec2};
 use i18n_catalog::Catalog;
 
 /// Configuration produced by [`show_dummy_video_dialog`].
@@ -216,7 +214,11 @@ fn paint_preview_swatch(ui: &mut Ui, cfg: DummyVideoConfig) {
         ((max_h * aspect).max(28.0), max_h)
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(max_w, max_h), egui::Sense::hover());
-    let box_rect = Rect::from_center_size(rect.center(), Vec2::new(pw, ph));
+    let ppp = ui.ctx().pixels_per_point();
+    let box_rect = ui_theme::snap_rect_px(
+        Rect::from_center_size(rect.center(), Vec2::new(pw, ph)),
+        ppp,
+    );
     if !ui.is_rect_visible(box_rect) {
         return;
     }
@@ -257,6 +259,8 @@ fn paint_preview_swatch(ui: &mut Ui, cfg: DummyVideoConfig) {
         ui.visuals().widgets.noninteractive.bg_stroke,
         StrokeKind::Inside,
     );
+    let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
+    crate::hud::paint_visuals_elevation_edges(painter, box_rect, &hud_colors, 0, 2.0);
 }
 
 fn render_dummy_res_and_fps(ui: &mut Ui, state: &mut DummyVideoDialogState, catalog: &Catalog) {
@@ -431,14 +435,10 @@ pub fn show_dummy_video_dialog(
     egui::Frame::NONE
         .inner_margin(Margin::symmetric(2, 2))
         .show(ui, |ui| {
-            render_dummy_video_grid(ui, state, catalog);
+            crate::hud::cyber_card_visuals(ui, "", |ui| {
+                render_dummy_video_grid(ui, state, catalog);
+            });
 
-            ui.add_space(8.0);
-            ui.painter().hline(
-                ui.available_rect_before_wrap().x_range(),
-                ui.cursor().top(),
-                Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            );
             ui.add_space(6.0);
 
             let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");

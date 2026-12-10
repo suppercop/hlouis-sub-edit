@@ -560,14 +560,13 @@ fn unsaved_changes_prompt_footer_is_right_aligned_and_handles_enter_and_dont_sav
 }
 
 #[test]
-fn file_menu_auto_save_checkbox_syncs_editbox_and_save_on_close_setting() {
+fn file_menu_auto_save_checkbox_syncs_save_on_close_setting() {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
-    assert!(shell.borrow().editbox.auto_save);
     assert!(shell.borrow().settings.general.save_on_close);
 
     let s_ui = Rc::clone(&shell);
@@ -593,14 +592,12 @@ fn file_menu_auto_save_checkbox_syncs_editbox_and_save_on_close_setting() {
     harness.run();
     harness.get_by_label("Auto-Save on Close").click();
     harness.run();
-    assert!(!shell.borrow().editbox.auto_save);
     assert!(!shell.borrow().settings.general.save_on_close);
 
     harness.get_by_label("Edit").click();
     harness.run();
     harness.get_by_label("Auto-Save on Close").click();
     harness.run();
-    assert!(shell.borrow().editbox.auto_save);
     assert!(shell.borrow().settings.general.save_on_close);
 }
 

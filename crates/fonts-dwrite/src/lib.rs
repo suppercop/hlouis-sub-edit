@@ -888,6 +888,47 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn opus_37_live_families_include_win32_gdi_subfamilies_and_cjk_localized_names() {
+        let provider = DWriteFontProvider::new().expect("system DirectWrite");
+        let live = provider.list_live_installed_families();
+        let has_ci = |target: &str| live.iter().any(|n| n.eq_ignore_ascii_case(target));
+
+        // Standard Windows Win32/GDI split families under WWS `Arial` / `Segoe UI`:
+        if Path::new(r"C:\Windows\Fonts\ariblk.ttf").is_file() {
+            assert!(
+                has_ci("Arial Black"),
+                "missing Win32 GDI family Arial Black"
+            );
+        }
+        if Path::new(r"C:\Windows\Fonts\ARIALN.TTF").is_file() {
+            assert!(
+                has_ci("Arial Narrow"),
+                "missing Win32 GDI family Arial Narrow"
+            );
+        }
+        if Path::new(r"C:\Windows\Fonts\seguisb.ttf").is_file() {
+            assert!(
+                has_ci("Segoe UI Semibold"),
+                "missing Win32 GDI family Segoe UI Semibold"
+            );
+        }
+
+        // Standard Windows CJK localized family names alongside en-us WWS names:
+        if Path::new(r"C:\Windows\Fonts\YuGothR.ttc").is_file() {
+            assert!(
+                has_ci("Yu Gothic") && live.iter().any(|n| n == "游ゴシック"),
+                "missing localized Yu Gothic name 游ゴシック"
+            );
+        }
+        if Path::new(r"C:\Windows\Fonts\meiryo.ttc").is_file() {
+            assert!(
+                has_ci("Meiryo") && live.iter().any(|n| n == "メイリオ"),
+                "missing localized Meiryo name メイリオ"
+            );
+        }
+    }
 }
 
 #[cfg(windows)]

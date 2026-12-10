@@ -302,6 +302,45 @@ impl RingLogBuffer {
         out
     }
 
+    /// Resizes the retained ring capacity (`new_capacity.max(1)`), preserving the most recent
+    /// entries in chronological order without wiping the log.
+    pub fn set_capacity(&self, new_capacity: usize) {
+        let new_cap = new_capacity.max(1);
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.capacity == new_cap {
+            return;
+        }
+        let total = guard.entries.len();
+        let skip = total.saturating_sub(new_cap);
+        let mut kept = Vec::with_capacity(new_cap);
+        kept.extend(guard.iter_chronological().skip(skip).cloned());
+        guard.entries = kept;
+        guard.capacity = new_cap;
+        guard.head = 0;
+        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared
+            .len
+            .store(guard.entries.len(), Ordering::Release);
+        self.shared
+            .revision
+            .store(guard.revision, Ordering::Release);
+    }
+
+    /// Returns the configured maximum entry capacity of the ring buffer.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity
+    }
+
     /// Clears all buffered entries.
     pub fn clear(&self) {
         let mut guard = self
@@ -680,10 +719,11 @@ fn find_next_slash(bytes: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Finds the end byte offset of the username segment immediately after a personal path prefix.
-/// Supports Windows usernames containing spaces (e.g. `C:\Users\John Doe\subs\ep01.ass`) when
-/// terminated by a path separator before any delimiter or another path prefix.
+/// Supports Windows usernames containing spaces (e.g. `C:\Users\John Doe\subs\ep01.ass` or
+/// `C:/Users/John Doe/subs/ep01.ass`) when terminated by `expected_sep` (matching the separator
+/// immediately before the username) prior to any delimiter or mismatched separator.
 #[inline]
-fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
+fn username_segment_end(bytes: &[u8], is_windows: bool, expected_sep: u8) -> usize {
     let len = bytes.len();
     let mut basic_end = 0usize;
     while basic_end < len {
@@ -713,16 +753,18 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
     }
     let mut k = basic_end + 1;
     while k < len {
-        match bytes[k] {
-            b'\\' => {
-                if bytes[k - 1] != b' ' {
-                    return k;
-                }
-                return basic_end;
+        let ch = bytes[k];
+        if ch == expected_sep {
+            if bytes[k - 1] != b' ' {
+                return k;
             }
+            return basic_end;
+        }
+        match ch {
+            b'\\' | b'/' => return basic_end,
             b' ' if bytes[k - 1] == b' ' => return basic_end,
-            b'/' | b'\t' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
-            | b'=' | b'?' | b'&' | b'\n' | b'\r' | b':' => {
+            b'\t' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'='
+            | b'?' | b'&' | b'\n' | b'\r' | b':' => {
                 return basic_end;
             }
             _ => k += 1,
@@ -847,13 +889,14 @@ pub fn redact_personal_paths(input: &str) -> String {
                 out.push_str(&input[last_copy..m_start]);
                 out.push_str("<REDACTED_USER>");
                 let after_start = slash + 9;
-                let end_rel = username_segment_end(&bytes[after_start..], true);
+                let end_rel = username_segment_end(&bytes[after_start..], true, b'\\');
                 i = after_start + end_rel;
                 last_copy = i;
             } else if let Some(after_start) = match_unc_users_prefix(bytes, slash) {
                 out.push_str(&input[last_copy..slash]);
                 out.push_str("<REDACTED_USER>");
-                let end_rel = username_segment_end(&bytes[after_start..], true);
+                let end_rel =
+                    username_segment_end(&bytes[after_start..], true, bytes[after_start - 1]);
                 i = after_start + end_rel;
                 last_copy = i;
             } else if b == b'\\'
@@ -866,7 +909,7 @@ pub fn redact_personal_paths(input: &str) -> String {
                 out.push_str(&input[last_copy..slash]);
                 out.push_str("<REDACTED_USER>");
                 let after_start = slash + 9;
-                let end_rel = username_segment_end(&bytes[after_start..], true);
+                let end_rel = username_segment_end(&bytes[after_start..], true, b'\\');
                 i = after_start + end_rel;
                 last_copy = i;
             } else {
@@ -876,20 +919,24 @@ pub fn redact_personal_paths(input: &str) -> String {
             && slash + 7 <= len
             && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
         {
-            let sep_ok = if b == b'\\' {
+            let has_drive = slash >= last_copy + 2
+                && bytes[slash - 1] == b':'
+                && bytes[slash - 2].is_ascii_alphabetic();
+            let sep_ok = if b == b'\\' || has_drive {
                 bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/'
             } else {
                 bytes[slash + 6] == b'/'
             };
             if sep_ok {
-                let has_drive = slash >= last_copy + 2
-                    && bytes[slash - 1] == b':'
-                    && bytes[slash - 2].is_ascii_alphabetic();
                 let m_start = if has_drive { slash - 2 } else { slash };
                 out.push_str(&input[last_copy..m_start]);
                 out.push_str("<REDACTED_USER>");
                 let after_start = slash + 7;
-                let end_rel = username_segment_end(&bytes[after_start..], has_drive || b == b'\\');
+                let end_rel = username_segment_end(
+                    &bytes[after_start..],
+                    has_drive || b == b'\\',
+                    bytes[slash + 6],
+                );
                 i = after_start + end_rel;
                 last_copy = i;
             } else {
@@ -903,7 +950,7 @@ pub fn redact_personal_paths(input: &str) -> String {
             out.push_str(&input[last_copy..slash]);
             out.push_str("<REDACTED_USER>");
             let after_start = slash + 6;
-            let end_rel = username_segment_end(&bytes[after_start..], false);
+            let end_rel = username_segment_end(&bytes[after_start..], false, b'/');
             i = after_start + end_rel;
             last_copy = i;
         } else {
@@ -1267,12 +1314,16 @@ fn paint_log_controls(
                 state.min_level = lvl;
             }
         }
-        ui.separator();
+    });
+
+    ui.horizontal(|ui| {
         let mod_lbl = ui.label(catalog.get("log-module").unwrap_or("Module:"));
-        ui.text_edit_singleline(&mut state.module_filter)
+        ui.add(egui::TextEdit::singleline(&mut state.module_filter).desired_width(110.0))
             .labelled_by(mod_lbl.id);
+        ui.separator();
         let search_lbl = ui.label(catalog.get("log-search").unwrap_or("Search:"));
-        ui.text_edit_singleline(&mut state.search)
+        let search_w = (ui.available_width() - 4.0).max(180.0);
+        ui.add(egui::TextEdit::singleline(&mut state.search).desired_width(search_w))
             .labelled_by(search_lbl.id);
     });
 
@@ -1919,6 +1970,81 @@ mod tests {
         assert_eq!(
             redact_personal_paths(r"Keep C:\work\subtitles\ep01.ass untouched"),
             r"Keep C:\work\subtitles\ep01.ass untouched"
+        );
+    }
+
+    #[test]
+    fn opus_16_and_55_ring_set_capacity_and_mixed_slash_spaced_usernames() {
+        // Opus #16: set_capacity preserves the most recent chronological entries without wiping.
+        let buf = RingLogBuffer::new(4);
+        for ts in 1..=6u64 {
+            buf.push(LogRecord {
+                timestamp_ms: ts,
+                level: LogLevel::Info,
+                target: "app".to_owned(),
+                message: format!("m{ts}"),
+            });
+        }
+        buf.set_capacity(2);
+        assert_eq!(buf.capacity(), 2);
+        assert_eq!(buf.len(), 2);
+        let msgs: Vec<String> = buf
+            .snapshot_filtered(LogLevel::Trace, "", "")
+            .into_iter()
+            .map(|r| r.message)
+            .collect();
+        assert_eq!(msgs, vec!["m5", "m6"]);
+
+        buf.set_capacity(8);
+        buf.push(LogRecord {
+            timestamp_ms: 7,
+            level: LogLevel::Info,
+            target: "app".to_owned(),
+            message: "m7".to_owned(),
+        });
+        assert_eq!(buf.len(), 3);
+        let msgs_after: Vec<String> = buf
+            .snapshot_filtered(LogLevel::Trace, "", "")
+            .into_iter()
+            .map(|r| r.message)
+            .collect();
+        assert_eq!(msgs_after, vec!["m5", "m6", "m7"]);
+
+        // Opus #55: forward-slash and mixed-slash Windows user paths with spaces are redacted fully.
+        assert_eq!(
+            redact_personal_paths("C:/Users/John Doe/Documents/ep01.ass"),
+            "<REDACTED_USER>/Documents/ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths("C:/Users\\Alice\\ep01.ass"),
+            "<REDACTED_USER>\\ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths("//nas/share/Users/John Doe/ep01.ass"),
+            "<REDACTED_USER>/ep01.ass"
+        );
+    }
+
+    #[test]
+    fn event_log_search_input_receives_generous_width_alongside_module_filter() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let buf = RingLogBuffer::new(32);
+        let settings = AppSettings::default();
+        let mut state = LogWindowState::default();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_log_window(ui, &mut state, &buf, &settings, "0.1.0", &cat);
+            });
+        h.run();
+        let search_box = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search:");
+        assert!(
+            search_box.rect().width() >= 145.0,
+            "Event Log Search input must not be squeezed: rect={:?}",
+            search_box.rect()
         );
     }
 }

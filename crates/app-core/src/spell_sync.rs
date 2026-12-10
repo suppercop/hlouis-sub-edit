@@ -79,7 +79,7 @@ struct ResolvedCfg {
 fn hash_lang_tone(lang: &SpellLanguage, tone: ToneStyle) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::mem::discriminant(lang).hash(&mut h);
+    lang.hash(&mut h);
     tone.hash(&mut h);
     h.finish()
 }
@@ -1014,5 +1014,16 @@ mod w14_6b_spell_tests {
         app.flush_spellcheck_visible();
         assert_ne!(app.spell_sync.active_key, prev_active_key);
         assert_ne!(app.spell_sync.grid_key, prev_grid_key);
+    }
+
+    #[test]
+    fn opus_40_hash_lang_tone_distinguishes_custom_languages() {
+        let tone = ToneStyle::Modern;
+        let fr = hash_lang_tone(&SpellLanguage::Custom("fr_FR".to_owned()), tone);
+        let de = hash_lang_tone(&SpellLanguage::Custom("de_DE".to_owned()), tone);
+        assert_ne!(
+            fr, de,
+            "Opus #40: SpellLanguage::Custom inner string must contribute to hash_lang_tone"
+        );
     }
 }

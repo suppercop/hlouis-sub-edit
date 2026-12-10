@@ -314,6 +314,33 @@ impl<R: Read + Seek> EbmlReader<R> {
             return Ok(None);
         }
         let id_first = avail[0];
+        if id_first >= 0x80 && avail.len() >= 2 {
+            let sz_first = avail[1];
+            if sz_first >= 0x80 {
+                let vint_data = id_first & 0x7f;
+                if vint_data == 0 || vint_data == 0x7f {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "reserved RFC 8794 EBML element ID 0x{id_first:X} at offset {header_pos}"
+                    )));
+                }
+                let val = sz_first & 0x7f;
+                let size = (val != 0x7f).then_some(u64::from(val));
+                self.buf_pos += 2;
+                let data_pos = header_pos + 2;
+                self.pos = data_pos;
+                if data_pos > limit {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "EBML element header at offset {header_pos} exceeds parent limit {limit}"
+                    )));
+                }
+                return Ok(Some(ElementHeader {
+                    id: u32::from(id_first),
+                    size,
+                    header_pos,
+                    data_pos,
+                }));
+            }
+        }
         let id_lz = id_first.leading_zeros();
         if id_lz > 3 {
             return Err(MkvError::MalformedEbml(format!(
@@ -540,10 +567,15 @@ impl<R: Read + Seek> EbmlReader<R> {
         }
         let avail = self.buffered();
         if avail.len() >= n {
-            let mut val = 0u64;
-            for &b in &avail[..n] {
-                val = (val << 8) | u64::from(b);
-            }
+            let val = if n == 1 {
+                u64::from(avail[0])
+            } else {
+                let mut acc = 0u64;
+                for &b in &avail[..n] {
+                    acc = (acc << 8) | u64::from(b);
+                }
+                acc
+            };
             self.buf_pos += n;
             self.pos += size;
             return Ok(val);

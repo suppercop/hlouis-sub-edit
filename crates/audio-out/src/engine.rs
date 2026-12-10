@@ -838,6 +838,9 @@ impl Engine {
         self.stretcher.set_speed(speed);
         self.finish_pending_eq_disable();
         self.eq.reset_states();
+        if let Some(sp) = self.rt_spatial.as_mut() {
+            sp.reset();
+        }
         if let Some(rs) = self.resampler.as_mut() {
             rs.reset();
             self.skip = rs.output_delay();
@@ -1125,6 +1128,9 @@ impl Engine {
                     self.stretcher.set_speed(target_speed);
                     self.playing = false;
                     self.natural_eof = true;
+                    if let Some(sp) = self.rt_spatial.as_mut() {
+                        sp.reset();
+                    }
                 } else {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let resume_pos = snap.src_pos_at_cb.round().max(0.0) as u64;
@@ -1149,6 +1155,9 @@ impl Engine {
                     self.stretcher.reset();
                     self.finish_pending_eq_disable();
                     self.eq.reset_states();
+                    if let Some(sp) = self.rt_spatial.as_mut() {
+                        sp.reset();
+                    }
                     self.crossfade_pos = 0;
                     self.crossfade_len = 0;
                 }
@@ -1566,6 +1575,9 @@ impl Engine {
         if self.playing && draining_done {
             self.playing = false;
             self.speed_change_audible_ns = 0;
+            if let Some(sp) = self.rt_spatial.as_mut() {
+                sp.reset();
+            }
             if self.end >= self.requested_end {
                 self.natural_eof = true;
             }
@@ -2922,6 +2934,65 @@ mod tests {
         assert!(
             buf.iter().any(|&s| s.abs() > 0.1),
             "Engine single-owner RT spatial path must render non-zero audio"
+        );
+    }
+
+    #[test]
+    fn opus52_rt_spatial_reset_on_eof_and_stop_prevents_reverb_tail_leak() {
+        let sr = 48_000u32;
+        let total = 48_000usize;
+        let mut cfg = audio_cache::AudioCacheConfig::new(sr, 2, total as u64, 1 << 20);
+        cfg.block_frames = total;
+        let cache = Arc::new(audio_cache::AudioCache::<i16>::new(cfg).expect("cache"));
+        let mut samples = vec![0i16; total * 2];
+        // Loud stereo burst only on frames [0..480]; everything after frame 480 is exact zero.
+        for f in 0..480usize {
+            let s = if f % 2 == 0 { 24_000 } else { -24_000 };
+            samples[f * 2] = s;
+            samples[f * 2 + 1] = -s;
+        }
+        cache
+            .put_block(0, samples.into_boxed_slice())
+            .expect("put impulse+silence");
+        let raw: Arc<dyn PcmSource> =
+            Arc::new(crate::LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let hlouis = crate::hlouis_spatial::HLouisSpatialSource::wrap(raw);
+
+        let shared = Shared::new();
+        let mut eng = Engine::new(hlouis, sr, 2).expect("engine");
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        // 1) Play across the burst [0, 960) into natural EOF so RT spatial ER/reverb lines charge up.
+        shared.play(0, 960);
+        for cb in 0..8u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, 0);
+        }
+        assert!(!eng.is_actively_playing());
+
+        // Start playback on CONTIGUOUS pure silence [960, 1_920): previously `start_frame ==
+        // expected_next_frame` skipped reset and bled Hadamard FDN reverb tail into line 2!
+        shared.play(960, 1_920);
+        eng.render(&shared, &mut buf, 100_000_000, 0);
+        assert!(
+            buf.iter().all(|&s| s == 0.0),
+            "reverb tail leaked across natural EOF into contiguous playback start: max={}",
+            buf.iter().copied().fold(0.0f32, |m, x| m.max(x.abs()))
+        );
+
+        // 2) Play burst and manually stop mid-stream, then play contiguous silence: must also emit exact zeros.
+        shared.play(0, 20_000);
+        eng.render(&shared, &mut buf, 200_000_000, 0);
+        assert!(buf.iter().any(|&s| s.abs() > 0.05));
+        shared.stop();
+        eng.render(&shared, &mut buf, 210_000_000, 0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let stopped_at = shared.snapshot().src_pos_at_cb.max(0.0) as u64;
+        shared.play(stopped_at, stopped_at + 1_000);
+        eng.render(&shared, &mut buf, 220_000_000, 0);
+        assert!(
+            buf.iter().all(|&s| s == 0.0),
+            "reverb tail leaked across manual stop() into next playback start: max={}",
+            buf.iter().copied().fold(0.0f32, |m, x| m.max(x.abs()))
         );
     }
 }

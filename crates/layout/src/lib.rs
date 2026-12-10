@@ -480,17 +480,18 @@ impl LayoutState {
     fn compute_scaled_slow(&self, w: f32, h: f32) -> ComputedLayout {
         let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
         let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
-        let sp = self.mins.splitter.max(0.0);
+        let mins = sanitize_mins(self.mins);
+        let sp = mins.splitter;
         let show_video = self.mode.shows_video() && !self.detached_video.detached;
         let show_audio = self.mode.shows_audio();
 
         let right_min_h = if show_audio {
-            self.mins.audio_h + sp + self.mins.edit_h
+            mins.audio_h + sp + mins.edit_h
         } else {
-            self.mins.edit_h
+            mins.edit_h
         };
         let min_top_h = if show_video {
-            self.mins.video_h.max(right_min_h)
+            mins.video_h.max(right_min_h)
         } else {
             right_min_h
         };
@@ -506,11 +507,13 @@ impl LayoutState {
             None
         };
         let eff_grid_min_h = if pref_size.is_some() {
-            self.mins.grid_h.min(72.0)
+            mins.grid_h.min(72.0)
         } else {
-            self.mins.grid_h
+            mins.grid_h
         };
-        let max_top_h = (h - sp - eff_grid_min_h).max(min_top_h.min(h * 0.8));
+        let max_top_h = (h - sp - eff_grid_min_h)
+            .max(min_top_h.min(h * 0.8))
+            .clamp(0.0, h);
         let lo_top_h = min_top_h.min(max_top_h);
         let base_top_h = clamp_fast(h * self.top_height_ratio, lo_top_h, max_top_h);
         let top_h = match pref_size {
@@ -537,21 +540,23 @@ impl LayoutState {
         if show_video {
             let right_min_w = if pref_size.is_some() {
                 if show_audio {
-                    self.mins.audio_w.min(220.0)
+                    mins.audio_w.min(220.0)
                 } else {
                     180.0
                 }
             } else if show_audio {
-                self.mins.audio_w
+                mins.audio_w
             } else {
                 200.0
             };
-            let max_vid_w = (w - sp - right_min_w).max(self.mins.video_w.min(w * 0.7));
+            let max_vid_w = (w - sp - right_min_w)
+                .max(mins.video_w.min(w * 0.7))
+                .clamp(0.0, w);
             let (wanted_w, eff_min_vid_w) = match pref_size {
                 Some((pref_w, _)) => {
                     // Allow shrinking below `mins.video_w` down to a compact chrome floor (160 pt)
                     // so small video zooms give freed horizontal space to audio + edit box.
-                    (pref_w, 160.0f32.min(self.mins.video_w))
+                    (pref_w, 160.0f32.min(mins.video_w))
                 }
                 _ => match self.video_aspect {
                     Some(aspect) if aspect.is_finite() && aspect > 0.0 => {
@@ -563,10 +568,10 @@ impl LayoutState {
                             };
                         (
                             vid_chrome_w + (top_h - VIDEO_PANEL_CHROME_H).max(1.0) * aspect,
-                            self.mins.video_w,
+                            mins.video_w,
                         )
                     }
-                    _ => (w * self.video_width_ratio, self.mins.video_w),
+                    _ => (w * self.video_width_ratio, mins.video_w),
                 },
             };
             let vid_w = clamp_fast(wanted_w, eff_min_vid_w.min(max_vid_w), max_vid_w);
@@ -588,7 +593,7 @@ impl LayoutState {
 
             if show_audio {
                 let (audio, ae_split, edit_box) =
-                    split_audio_and_edit(rx, rw, top_h, self.audio_height_ratio, self.mins);
+                    split_audio_and_edit(rx, rw, top_h, self.audio_height_ratio, mins);
                 ComputedLayout {
                     video: Some(video),
                     audio: Some(audio),
@@ -617,7 +622,7 @@ impl LayoutState {
         } else if show_audio {
             // AudioAndSubs (or Full with detached video): audio + edit box span full width.
             let (audio, ae_split, edit_box) =
-                split_audio_and_edit(0.0, w, top_h, self.audio_height_ratio, self.mins);
+                split_audio_and_edit(0.0, w, top_h, self.audio_height_ratio, mins);
             ComputedLayout {
                 video: None,
                 audio: Some(audio),
@@ -652,6 +657,7 @@ impl LayoutState {
         if !self.detached_video.detached {
             return;
         }
+        let mins = sanitize_mins(self.mins);
         let mon_x = if mon.x.is_finite() { mon.x } else { 0.0 };
         let mon_y = if mon.y.is_finite() { mon.y } else { 0.0 };
         let monitor_w = if mon.w.is_finite() {
@@ -665,15 +671,30 @@ impl LayoutState {
             0.0
         };
         let max_w = monitor_w.max(1.0);
-        let min_w = self.mins.video_w.min(max_w);
+        let min_w = mins.video_w.min(max_w);
         self.detached_video.w = clamp_fast(self.detached_video.w, min_w, max_w);
         let max_h = monitor_h.max(1.0);
-        let min_h = self.mins.video_h.min(max_h);
+        let min_h = mins.video_h.min(max_h);
         self.detached_video.h = clamp_fast(self.detached_video.h, min_h, max_h);
         let max_x = (mon_x + monitor_w - self.detached_video.w).max(mon_x);
         let max_y = (mon_y + monitor_h - self.detached_video.h).max(mon_y);
         self.detached_video.x = clamp_fast(self.detached_video.x, mon_x, max_x);
         self.detached_video.y = clamp_fast(self.detached_video.y, mon_y, max_y);
+    }
+}
+
+#[inline]
+fn sanitize_mins(mins: MinPanelSizes) -> MinPanelSizes {
+    let def = MinPanelSizes::default();
+    let clean = |v: f32, fallback: f32| if v.is_finite() { v.max(0.0) } else { fallback };
+    MinPanelSizes {
+        video_w: clean(mins.video_w, def.video_w),
+        video_h: clean(mins.video_h, def.video_h),
+        audio_w: clean(mins.audio_w, def.audio_w),
+        audio_h: clean(mins.audio_h, def.audio_h),
+        edit_h: clean(mins.edit_h, def.edit_h),
+        grid_h: clean(mins.grid_h, def.grid_h),
+        splitter: clean(mins.splitter, def.splitter),
     }
 }
 
@@ -685,8 +706,11 @@ fn split_audio_and_edit(
     audio_ratio: f32,
     mins: MinPanelSizes,
 ) -> (Rect, Rect, Rect) {
-    let sp = mins.splitter.max(0.0);
-    let max_aud_h = (top_h - sp - mins.edit_h).max(mins.audio_h.min(top_h * 0.7));
+    let mins = sanitize_mins(mins);
+    let sp = mins.splitter;
+    let max_aud_h = (top_h - sp - mins.edit_h)
+        .max(mins.audio_h.min(top_h * 0.7))
+        .clamp(0.0, top_h);
     let aud_h = clamp_fast(top_h * audio_ratio, mins.audio_h.min(max_aud_h), max_aud_h);
     let audio = Rect {
         x,
@@ -958,5 +982,45 @@ mod tests {
             "edit_box height must stay >= 164.0, got {}",
             out.edit_box.h
         );
+    }
+
+    #[test]
+    fn opus_59_invalid_negative_and_inf_mins_clamp_safely_before_sanitize() {
+        let mut st = LayoutState {
+            mins: MinPanelSizes {
+                video_w: -200.0,
+                video_h: f32::INFINITY,
+                audio_w: f32::NEG_INFINITY,
+                audio_h: -10.0,
+                edit_h: f32::NAN,
+                grid_h: f32::INFINITY,
+                splitter: -4.0,
+            },
+            detached_video: DetachedVideoState {
+                detached: false,
+                ..DetachedVideoState::default()
+            },
+            ..LayoutState::default()
+        };
+        let out = st.compute(800.0, 600.0, 1.0);
+        let assert_rect_ok = |r: Rect| {
+            assert!(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite());
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.w >= 0.0 && r.h >= 0.0);
+            assert!(r.x + r.w <= 800.01 && r.y + r.h <= 600.01);
+        };
+        assert_rect_ok(out.video.expect("vid"));
+        assert_rect_ok(out.audio.expect("aud"));
+        assert_rect_ok(out.edit_box);
+        assert_rect_ok(out.grid);
+
+        st.detached_video.detached = true;
+        st.clamp_detached_to_monitor(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 300.0,
+        });
+        assert!(st.detached_video.w.is_finite() && st.detached_video.w <= 400.0);
+        assert!(st.detached_video.h.is_finite() && st.detached_video.h <= 300.0);
     }
 }

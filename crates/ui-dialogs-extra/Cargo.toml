@@ -18,7 +18,6 @@ i18n-catalog = { path = "../i18n-catalog" }
 kara-templater = { path = "../kara-templater" }
 karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
-rfd = { workspace = true }
 script-props = { path = "../script-props" }
 styles-catalog = { path = "../styles-catalog" }
 subtitle-formats = { path = "../subtitle-formats" }

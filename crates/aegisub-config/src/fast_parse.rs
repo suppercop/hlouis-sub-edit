@@ -216,8 +216,11 @@ const INV_SCALE_255: [f32; 7] = [255.0, 25.5, 2.55, 0.255, 0.0255, 0.002_55, 0.0
 #[inline]
 fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
     let n = a_bytes.len();
-    // Fast path for fractional alpha `0.xx` / `1.xx` (up to 6 fractional digits, no division).
-    if (3..=8).contains(&n) && a_bytes[1] == b'.' && matches!(a_bytes[0], b'0' | b'1') {
+    // Fast path for fractional alpha `0.xx` or `1.0...` (up to 6 fractional digits, no division).
+    if (3..=8).contains(&n)
+        && a_bytes[1] == b'.'
+        && (a_bytes[0] == b'0' || (a_bytes[0] == b'1' && a_bytes[2..].iter().all(|&b| b == b'0')))
+    {
         let mut frac_int = u32::from(a_bytes[0] - b'0');
         let mut ok = true;
         for &ch in &a_bytes[2..] {
@@ -264,11 +267,12 @@ fn parse_alpha_fallback(a_bytes: &[u8]) -> Option<u8> {
     }
     let a_str = std::str::from_utf8(a_bytes).ok()?;
     let frac = a_str.parse::<f32>().ok()?;
-    if !frac.is_finite() {
+    if !frac.is_finite() || !(0.0..=255.0).contains(&frac) {
         return None;
     }
+    let byte_val = if frac <= 1.0 { frac * 255.0 } else { frac };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some((frac.clamp(0.0, 1.0) * 255.0).round() as u8)
+    Some(byte_val.round().min(255.0) as u8)
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,6 +1173,31 @@ mod tests {
         // Out-of-range integer alpha (> 255) must be rejected, not silently clamped to 255.
         assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 256)"), None);
         assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 9999)"), None);
+    }
+
+    #[test]
+    fn opus_59_float_alpha_rejects_out_of_range_and_maps_1_to_255_consistently() {
+        assert_eq!(
+            parse_aegisub_color("rgba(10, 20, 30, 128.0)"),
+            Some(RgbaColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 128,
+            })
+        );
+        assert_eq!(
+            parse_aegisub_color("rgba(10, 20, 30, 1.5)"),
+            Some(RgbaColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 2,
+            })
+        );
+        assert_eq!(parse_aegisub_color("rgba(10, 20, 30, -5)"), None);
+        assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 256.0)"), None);
+        assert_eq!(parse_aegisub_color("rgba(10, 20, 30, NaN)"), None);
     }
 
     #[test]

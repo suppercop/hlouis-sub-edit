@@ -23,7 +23,8 @@ use thiserror::Error;
 pub use charset::{DetectedEncoding, decode_bytes, decode_bytes_cow};
 pub use extradata::{
     EXTRADATA_HEADER, ExtradataEntry, FOLD_DATA_KEY, FoldRange, extract_folds, parse_extradata,
-    remapped_folds_for_permutation, wrap_permute_command_preserving_folds, write_folds,
+    remapped_folds_for_permutation, remapped_folds_preserving_order,
+    wrap_move_command_preserving_folds, wrap_permute_command_preserving_folds, write_folds,
 };
 pub use history::{
     DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand, EventTimeChange,

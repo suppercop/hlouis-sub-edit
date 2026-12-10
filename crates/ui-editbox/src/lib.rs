@@ -65,6 +65,7 @@ pub enum SpellContextAction {
 struct CachedEditGalley {
     text: String,
     wrap_width_bits: u32,
+    font_bits: u32,
     use_monospace: bool,
     enable_syntax_highlighting: bool,
     pal_sig: [u32; 9],
@@ -107,6 +108,7 @@ impl std::fmt::Debug for CachedEditGalley {
         f.debug_struct("CachedEditGalley")
             .field("len", &self.text.len())
             .field("wrap_width_bits", &self.wrap_width_bits)
+            .field("font_bits", &self.font_bits)
             .finish_non_exhaustive()
     }
 }
@@ -210,6 +212,52 @@ pub fn compute_non_overlapping_pos(
     Pos2::new(x_centered, y)
 }
 
+fn paint_floating_close_x(
+    painter: &egui::Painter,
+    close_rect: Rect,
+    x_hovered: bool,
+    x_pressed: bool,
+    text_primary: Color32,
+) {
+    let x_color = if x_pressed || x_hovered {
+        let fill = if x_pressed {
+            Color32::from_rgb(177, 35, 22)
+        } else {
+            Color32::from_rgb(196, 43, 28)
+        };
+        painter.rect_filled(
+            close_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 5,
+                sw: 0,
+                se: 0,
+            },
+            fill,
+        );
+        Color32::WHITE
+    } else {
+        text_primary
+    };
+    let cx = close_rect.center();
+    let half = 4.5_f32;
+    let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
+    painter.line_segment(
+        [
+            Pos2::new(cx.x - half, cx.y - half),
+            Pos2::new(cx.x + half, cx.y + half),
+        ],
+        x_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(cx.x + half, cx.y - half),
+            Pos2::new(cx.x - half, cx.y + half),
+        ],
+        x_stroke,
+    );
+}
+
 /// Renders a clean `28 px` floating-dialog caption bar matching `ui_theme::modal`, with a
 /// localized `[✕]` close button (`WidgetInfo::labeled(Role::Button, true, close_label)`) and
 /// a draggable title strip returning `(closed_x, drag_delta)`.
@@ -233,7 +281,9 @@ pub(crate) fn show_floating_caption_bar(
     let x_pressed = close_resp.is_pointer_button_down_on();
     let x_hovered = close_resp.hovered();
 
-    let panel_bg = rgba(palette.panel_bg);
+    let ppp = ui.ctx().pixels_per_point();
+    let hdr_bg = rgba(palette.elevated_card_bg);
+    let accent_col = rgba(palette.cyber_header_accent);
     let border_col = rgba(palette.border);
     let text_primary = rgba(palette.text_primary);
     let title_font = egui::TextStyle::Body.resolve(ui.style());
@@ -242,72 +292,46 @@ pub(crate) fn show_floating_caption_bar(
 
     {
         let painter = ui.painter();
+        let snapped_bar = ui_theme::snap_rect_px(bar_rect, ppp);
         painter.rect_filled(
-            bar_rect,
+            snapped_bar,
             CornerRadius {
-                nw: 4,
-                ne: 4,
+                nw: 5,
+                ne: 5,
                 sw: 0,
                 se: 0,
             },
-            panel_bg,
+            hdr_bg,
         );
+        ui_theme::paint_cyber_elevation_edges(painter, snapped_bar, palette, 3, 5.0);
+        let accent_bar = ui_theme::snap_rect_px(
+            Rect::from_min_max(
+                Pos2::new(snapped_bar.min.x + 1.0, snapped_bar.min.y + 6.0),
+                Pos2::new(snapped_bar.min.x + 4.0, snapped_bar.max.y - 6.0),
+            ),
+            ppp,
+        );
+        painter.rect_filled(accent_bar, CornerRadius::ZERO, accent_col);
         painter.line_segment(
             [
-                Pos2::new(bar_rect.min.x, bar_rect.max.y),
-                Pos2::new(bar_rect.max.x, bar_rect.max.y),
+                Pos2::new(snapped_bar.min.x, snapped_bar.max.y),
+                Pos2::new(snapped_bar.max.x, snapped_bar.max.y),
             ],
             Stroke::new(1.0, border_col),
         );
 
-        let x_color = if x_pressed || x_hovered {
-            let fill = if x_pressed {
-                Color32::from_rgb(177, 35, 22)
-            } else {
-                Color32::from_rgb(196, 43, 28)
-            };
-            painter.rect_filled(
-                close_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 4,
-                    sw: 0,
-                    se: 0,
-                },
-                fill,
-            );
-            Color32::WHITE
-        } else {
-            text_primary
-        };
-        let cx = close_rect.center();
-        let half = 4.5_f32;
-        let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
-        painter.line_segment(
-            [
-                Pos2::new(cx.x - half, cx.y - half),
-                Pos2::new(cx.x + half, cx.y + half),
-            ],
-            x_stroke,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(cx.x + half, cx.y - half),
-                Pos2::new(cx.x - half, cx.y + half),
-            ],
-            x_stroke,
-        );
+        paint_floating_close_x(painter, close_rect, x_hovered, x_pressed, text_primary);
 
         let title_clip = Rect::from_min_max(
-            Pos2::new(bar_rect.min.x + 10.0, bar_rect.min.y),
+            Pos2::new(snapped_bar.min.x + 12.0, snapped_bar.min.y),
             Pos2::new(
-                (close_rect.min.x - 6.0).max(bar_rect.min.x + 10.0),
-                bar_rect.max.y,
+                (close_rect.min.x - 6.0).max(snapped_bar.min.x + 12.0),
+                snapped_bar.max.y,
             ),
         );
-        let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+        let text_y = ui_theme::snap_px(snapped_bar.center().y - title_galley.size().y * 0.5, ppp);
         painter.with_clip_rect(title_clip).galley(
-            Pos2::new(title_clip.min.x, text_y),
+            Pos2::new(ui_theme::snap_px(title_clip.min.x, ppp), text_y),
             title_galley,
             text_primary,
         );
@@ -324,6 +348,41 @@ pub(crate) fn show_floating_caption_bar(
         Vec2::ZERO
     };
     (closed_x, drag_delta)
+}
+
+/// Renders a Tier 2 Cyber-HUD grouped card with subtle top elevation rim and accented section
+/// heading inside floating `EditBox` helper dialogs (`W18-UI-01`).
+pub(crate) fn cyber_group_card<R>(
+    ui: &mut Ui,
+    palette: &Palette,
+    title: &str,
+    inner_w: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let ppp = ui.ctx().pixels_per_point();
+    let outer_w = inner_w + 16.0;
+    let avail = ui.available_rect_before_wrap();
+    let card_max = Rect::from_min_max(avail.min, Pos2::new(avail.min.x + outer_w, avail.max.y));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(card_max)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            let frame_resp = ui_theme::cyber_card_frame(palette)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui_theme::paint_cyber_section_header(ui, palette, title);
+                    ui.add_space(2.0);
+                    add_contents(ui)
+                });
+            let card_rect = ui_theme::snap_rect_px(frame_resp.response.rect, ppp);
+            ui_theme::paint_cyber_elevation_edges(ui.painter(), card_rect, palette, 2, 4.0);
+            frame_resp.inner
+        },
+    )
+    .inner
 }
 
 #[inline]
@@ -501,8 +560,6 @@ pub struct EditBoxState {
     pub text_buf: String,
     pub original_snapshot: String,
     pub show_original: bool,
-    /// Single Auto Save toggle (right of Show Original; persisted in settings).
-    pub auto_save: bool,
     pub frame_mode: bool,
     pub use_monospace: bool,
     pub shift_enter_mode: ShiftEnterMode,
@@ -611,6 +668,11 @@ pub struct EditBoxState {
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
     cached_script_addr: Option<usize>,
+    cached_tc_sig: Option<u64>,
+    layer_edited_since_focus: bool,
+    margin_l_edited_since_focus: bool,
+    margin_r_edited_since_focus: bool,
+    margin_v_edited_since_focus: bool,
     event_cache_refreshes: u64,
     event_lookups: u64,
     max_len_buf: String,
@@ -652,7 +714,6 @@ impl Default for EditBoxState {
             text_buf: String::with_capacity(512),
             original_snapshot: String::with_capacity(512),
             show_original: false,
-            auto_save: true,
             frame_mode: false,
             use_monospace: false,
             shift_enter_mode: ShiftEnterMode::InsertHardNewline,
@@ -725,6 +786,11 @@ impl Default for EditBoxState {
             cached_event_key: None,
             cached_doc_rev: None,
             cached_script_addr: None,
+            cached_tc_sig: None,
+            layer_edited_since_focus: false,
+            margin_l_edited_since_focus: false,
+            margin_r_edited_since_focus: false,
+            margin_v_edited_since_focus: false,
             event_cache_refreshes: 0,
             event_lookups: 0,
             max_len_buf: String::with_capacity(12),
@@ -1076,9 +1142,18 @@ impl EditBoxState {
     pub fn invalidate_cache(&mut self) {
         self.cached_doc_rev = None;
         self.cached_event_key = None;
+        self.cached_tc_sig = None;
         self.biu_cache = None;
         self.vis_cps_cache = None;
         self.pending_external_cursor_sync = true;
+    }
+
+    #[inline]
+    const fn reset_numeric_focus_flags(&mut self) {
+        self.layer_edited_since_focus = false;
+        self.margin_l_edited_since_focus = false;
+        self.margin_r_edited_since_focus = false;
+        self.margin_v_edited_since_focus = false;
     }
 
     /// Returns `true` when both `cached_doc_rev` and `cached_event_key` are currently populated.
@@ -1119,6 +1194,54 @@ impl EditBoxState {
         self.tokenizer_text.clear();
     }
 
+    /// Fast path: same document, same active line, and only an in-place `amend_text` bumped
+    /// `doc_rev` or the active video/external timecodes changed (`Opus #35`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_sync_active_line_fast_path(
+        &mut self,
+        doc: &DocumentController,
+        timecodes: Option<&Timecodes>,
+        idx: usize,
+        doc_rev: u64,
+        non_text_rev: u64,
+        script_addr: usize,
+        tc_sig: u64,
+    ) -> bool {
+        if self.active_line != Some(idx)
+            || self.cached_script_addr != Some(script_addr)
+            || self.cached_event_key != Some((non_text_rev, idx))
+            || self.cached_event.is_none()
+        {
+            return false;
+        }
+        let text_changed = self.cached_doc_rev != Some(doc_rev);
+        if text_changed && let Some(text) = doc.effective_event_text(idx) {
+            if self.text_buf != text {
+                self.text_buf.clear();
+                self.text_buf.push_str(text);
+                self.clamp_selection_bytes();
+                self.set_tokenizer_for_text_buf();
+            }
+            if let Some(ref mut ce) = self.cached_event
+                && ce.text() != text
+            {
+                ce.set_text_str(text);
+            }
+        }
+        if self.cached_tc_sig != Some(tc_sig)
+            && let Some((ev_start, ev_end)) =
+                self.cached_event.as_ref().map(|ce| (ce.start(), ce.end()))
+        {
+            sync_time_buffers_except(self, ev_start, ev_end, timecodes, self.dirty_time_field);
+        }
+        self.cached_doc_rev = Some(doc_rev);
+        self.cached_tc_sig = Some(tc_sig);
+        if text_changed {
+            self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
+        }
+        true
+    }
+
     /// Synchronizes buffers when the active line, document identity, or revision changes, reusing
     /// the cached [`AssEvent`] snapshot on idle frames and during in-place same-line text amends.
     pub fn sync_active_line(&mut self, doc: &DocumentController, timecodes: Option<&Timecodes>) {
@@ -1126,10 +1249,12 @@ impl EditBoxState {
         let doc_rev = doc.revision();
         let non_text_rev = doc.non_text_revision();
         let script_addr = std::ptr::from_ref(doc.script()).addr();
+        let tc_sig = timecodes_sig(timecodes);
 
         if self.active_line == active
             && self.cached_doc_rev == Some(doc_rev)
             && self.cached_script_addr == Some(script_addr)
+            && self.cached_tc_sig == Some(tc_sig)
         {
             return;
         }
@@ -1140,36 +1265,26 @@ impl EditBoxState {
             self.reset_selection_bytes();
             self.dirty_time_field = None;
             self.focus_baseline_times = None;
+            self.reset_numeric_focus_flags();
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
             self.cached_script_addr = Some(script_addr);
+            self.cached_tc_sig = Some(tc_sig);
             self.pending_external_cursor_sync = false;
             self.clear_line_buffers();
             return;
         };
 
-        // Fast path: same document, same active line, and only an in-place `amend_text` bumped `doc_rev`.
-        if self.active_line == Some(idx)
-            && self.cached_script_addr == Some(script_addr)
-            && self.cached_event_key == Some((non_text_rev, idx))
-            && self.cached_event.is_some()
-        {
-            if let Some(text) = doc.effective_event_text(idx) {
-                if self.text_buf != text {
-                    self.text_buf.clear();
-                    self.text_buf.push_str(text);
-                    self.clamp_selection_bytes();
-                    self.set_tokenizer_for_text_buf();
-                }
-                if let Some(ref mut ce) = self.cached_event
-                    && ce.text() != text
-                {
-                    ce.set_text_str(text);
-                }
-            }
-            self.cached_doc_rev = Some(doc_rev);
-            self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
+        if self.try_sync_active_line_fast_path(
+            doc,
+            timecodes,
+            idx,
+            doc_rev,
+            non_text_rev,
+            script_addr,
+            tc_sig,
+        ) {
             return;
         }
 
@@ -1178,6 +1293,7 @@ impl EditBoxState {
         self.active_line = Some(idx);
         self.cached_doc_rev = Some(doc_rev);
         self.cached_script_addr = Some(script_addr);
+        self.cached_tc_sig = Some(tc_sig);
         self.focus_baseline_times = None;
         self.text_buf.clear();
         if line_changed {
@@ -1185,6 +1301,7 @@ impl EditBoxState {
             self.reset_selection_bytes();
             self.original_snapshot.clear();
             self.dirty_time_field = None;
+            self.reset_numeric_focus_flags();
             self.secondary_click_byte = None;
             self.pending_paste_span = None;
             self.pending_external_cursor_sync = false;
@@ -1971,6 +2088,74 @@ pub fn format_duration_field(
     format_time_field_typed(dur, false, TimeType::Exact, None, out);
 }
 
+fn timecodes_sig(tc: Option<&Timecodes>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x0100_0000_01b3);
+    };
+    match tc {
+        None => mix(&mut h, 0),
+        Some(Timecodes::Cfr { num, den, .. }) => {
+            mix(&mut h, 1);
+            mix(&mut h, *num);
+            mix(&mut h, *den);
+        }
+        Some(Timecodes::Vfr {
+            timestamps_ms,
+            default_num,
+            default_den,
+            ..
+        }) => {
+            mix(&mut h, 2);
+            mix(&mut h, timestamps_ms.len() as u64);
+            mix(&mut h, *default_num);
+            mix(&mut h, *default_den);
+            mix(&mut h, timestamps_ms.as_ptr().addr() as u64);
+            if let Some(&first) = timestamps_ms.first() {
+                mix(&mut h, first.cast_unsigned());
+            }
+            if let Some(&mid) = timestamps_ms.get(timestamps_ms.len() / 2) {
+                mix(&mut h, mid.cast_unsigned());
+            }
+            if let Some(&last) = timestamps_ms.last() {
+                mix(&mut h, last.cast_unsigned());
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+fn frame_clamped_end(
+    start: AssTime,
+    start_frame: u32,
+    cur_end: AssTime,
+    tc: &Timecodes,
+) -> AssTime {
+    let cur_end_frame = tc.time_cs_to_frame(cur_end.as_cs(), TimeType::End);
+    if cur_end <= start || start_frame > cur_end_frame {
+        AssTime::from_cs(tc.frame_to_time_cs(start_frame, TimeType::End)).max(start)
+    } else {
+        cur_end
+    }
+}
+
+#[inline]
+fn frame_clamped_start(
+    cur_start: AssTime,
+    end: AssTime,
+    end_frame: u32,
+    tc: &Timecodes,
+) -> AssTime {
+    let cur_start_frame = tc.time_cs_to_frame(cur_start.as_cs(), TimeType::Start);
+    if cur_start > end || end_frame < cur_start_frame {
+        AssTime::from_cs(tc.frame_to_time_cs(end_frame, TimeType::Start)).min(end)
+    } else {
+        cur_start
+    }
+}
+
 fn sync_numeric_buf(out: &mut String, val: i32) {
     out.clear();
     let _ = write!(out, "{}", val.clamp(0, 9999));
@@ -2155,6 +2340,18 @@ fn commit_time_field_inner(
         .unwrap_or_else(|| ev_snapshot.clone());
     let mut after = live_ev.clone();
     let mut duration_frames: Option<u32> = None;
+    let fallback_tc;
+    let active_tc = if state.frame_mode {
+        Some(if let Some(tc) = timecodes {
+            tc
+        } else {
+            fallback_tc = default_fallback_timecodes();
+            &fallback_tc
+        })
+    } else {
+        None
+    };
+    let mut parsed_frame_bound: Option<u32> = None;
     if state.frame_mode && state.dirty_time_field != Some(field) {
         let mut expected = String::with_capacity(16);
         let unchanged = match field {
@@ -2210,11 +2407,21 @@ fn commit_time_field_inner(
                 }
                 return false;
             };
-            let base_end = state
-                .focus_baseline_times
-                .filter(|_| !state.frame_mode)
-                .map_or_else(|| live_ev.end(), |(_, be)| be);
-            let new_end = base_end.max(new_start);
+            let new_end = if let Some(tc) = active_tc {
+                let sf = state
+                    .start_buf
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .unwrap_or_else(|| tc.time_cs_to_frame(new_start.as_cs(), TimeType::Start));
+                parsed_frame_bound = Some(sf);
+                frame_clamped_end(new_start, sf, live_ev.end(), tc)
+            } else {
+                let base_end = state
+                    .focus_baseline_times
+                    .map_or_else(|| live_ev.end(), |(_, be)| be);
+                base_end.max(new_start)
+            };
             if new_start == live_ev.start() && new_end == live_ev.end() {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 if state.dirty_time_field == Some(field) {
@@ -2236,11 +2443,21 @@ fn commit_time_field_inner(
                 }
                 return false;
             };
-            let base_start = state
-                .focus_baseline_times
-                .filter(|_| !state.frame_mode)
-                .map_or_else(|| live_ev.start(), |(bs, _)| bs);
-            let new_start = base_start.min(new_end);
+            let new_start = if let Some(tc) = active_tc {
+                let ef = state
+                    .end_buf
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .unwrap_or_else(|| tc.time_cs_to_frame(new_end.as_cs(), TimeType::End));
+                parsed_frame_bound = Some(ef);
+                frame_clamped_start(live_ev.start(), new_end, ef, tc)
+            } else {
+                let base_start = state
+                    .focus_baseline_times
+                    .map_or_else(|| live_ev.start(), |(bs, _)| bs);
+                base_start.min(new_end)
+            };
             if new_end == live_ev.end() && new_start == live_ev.start() {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 if state.dirty_time_field == Some(field) {
@@ -2340,6 +2557,8 @@ fn commit_time_field_inner(
                     TimeFieldKind::Start => {
                         if idx == line_idx {
                             (new_start, new_end)
+                        } else if let (Some(tc), Some(sf)) = (active_tc, parsed_frame_bound) {
+                            (new_start, frame_clamped_end(new_start, sf, before_end, tc))
                         } else {
                             (new_start, before_end.max(new_start))
                         }
@@ -2347,6 +2566,8 @@ fn commit_time_field_inner(
                     TimeFieldKind::End => {
                         if idx == line_idx {
                             (new_start, new_end)
+                        } else if let (Some(tc), Some(ef)) = (active_tc, parsed_frame_bound) {
+                            (frame_clamped_start(before_start, new_end, ef, tc), new_end)
                         } else {
                             (before_start.min(new_end), new_end)
                         }
@@ -3208,28 +3429,48 @@ fn parse_sanitized_nonneg_digits(buf: &mut String) -> i32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct NumericBoxEvent {
+    commit: Option<i32>,
+    coalesce: bool,
+    break_coalescing: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_zero_box_focus_and_restore(
     ui: &Ui,
     resp: &egui::Response,
     buf: &mut String,
     prev_val: i32,
+    is_multi_sel: bool,
     enter_pressed: bool,
-    commit: &mut Option<i32>,
+    edited_since_focus: &mut bool,
+    ev: &mut NumericBoxEvent,
 ) {
-    if resp.gained_focus() && buf.trim() == "0" {
-        buf.clear();
-        if let Some(mut te_state) = egui::text_edit::TextEditState::load(ui.ctx(), resp.id) {
-            te_state
-                .cursor
-                .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
-            te_state.store(ui.ctx(), resp.id);
+    if resp.gained_focus() {
+        *edited_since_focus = false;
+        if buf.trim() == "0" {
+            buf.clear();
+            if let Some(mut te_state) = egui::text_edit::TextEditState::load(ui.ctx(), resp.id) {
+                te_state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
+                te_state.store(ui.ctx(), resp.id);
+            }
+            ui.ctx().request_repaint();
         }
     }
-    if (resp.lost_focus() || (resp.has_focus() && enter_pressed)) && buf.is_empty() {
-        buf.push('0');
-        if prev_val != 0 {
-            *commit = Some(0);
+    let commit_trigger = resp.lost_focus() || (resp.has_focus() && enter_pressed);
+    if commit_trigger {
+        if buf.is_empty() {
+            buf.push('0');
+            if *edited_since_focus && (prev_val != 0 || is_multi_sel) {
+                ev.commit = Some(0);
+                ev.coalesce = true;
+            }
         }
+        *edited_since_focus = false;
+        ev.break_coalescing = true;
     }
 }
 
@@ -3240,10 +3481,12 @@ fn show_margin_text_input(
     id_salt: (&str, u8),
     label: &str,
     prev_val: i32,
+    is_multi_sel: bool,
+    edited_since_focus: &mut bool,
     bar_h: f32,
     enter_pressed: bool,
     a11y_enabled: bool,
-) -> Option<i32> {
+) -> NumericBoxEvent {
     let box_w = square_num_box_width(buf, bar_h);
     let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
     let resp = ui
@@ -3261,15 +3504,28 @@ fn show_margin_text_input(
     if a11y_enabled {
         a11y::set_label_and_value(ui.ctx(), resp.id, label, buf.as_str());
     }
-    let mut commit = None;
+    let mut ev = NumericBoxEvent::default();
     if resp.changed() {
-        let v = parse_sanitized_nonneg_digits(buf);
-        if v != prev_val {
-            commit = Some(v);
+        *edited_since_focus = true;
+        if !buf.is_empty() {
+            let v = parse_sanitized_nonneg_digits(buf);
+            if v != prev_val || is_multi_sel {
+                ev.commit = Some(v);
+                ev.coalesce = true;
+            }
         }
     }
-    handle_zero_box_focus_and_restore(ui, &resp, buf, prev_val, enter_pressed, &mut commit);
-    commit
+    handle_zero_box_focus_and_restore(
+        ui,
+        &resp,
+        buf,
+        prev_val,
+        is_multi_sel,
+        enter_pressed,
+        edited_since_focus,
+        &mut ev,
+    );
+    ev
 }
 
 /// Paints a text-backed Layer spin box with exact-square numeric input + compact up/down arrows.
@@ -3279,13 +3535,15 @@ fn layer_spin_box(
     buf: &mut String,
     id_salt: (&str, u8),
     prev_val: i32,
+    is_multi_sel: bool,
+    edited_since_focus: &mut bool,
     enter_pressed: bool,
     bar_h: f32,
     pal: &Palette,
     a11y_enabled: bool,
     catalog: &Catalog,
-) -> Option<i32> {
-    let mut commit = None;
+) -> NumericBoxEvent {
+    let mut ev = NumericBoxEvent::default();
     let layer_lbl = catalog.get("editbox-layer").unwrap_or("Layer");
     let box_w = square_num_box_width(buf, bar_h);
     let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
@@ -3307,9 +3565,13 @@ fn layer_spin_box(
             a11y::set_label_and_value(ui.ctx(), text_resp.id, layer_lbl, buf.as_str());
         }
         if text_resp.changed() {
-            let v = parse_sanitized_nonneg_digits(buf);
-            if v != prev_val {
-                commit = Some(v);
+            *edited_since_focus = true;
+            if !buf.is_empty() {
+                let v = parse_sanitized_nonneg_digits(buf);
+                if v != prev_val || is_multi_sel {
+                    ev.commit = Some(v);
+                    ev.coalesce = true;
+                }
             }
         }
         handle_zero_box_focus_and_restore(
@@ -3317,8 +3579,10 @@ fn layer_spin_box(
             &text_resp,
             buf,
             prev_val,
+            is_multi_sel,
             enter_pressed,
-            &mut commit,
+            edited_since_focus,
+            &mut ev,
         );
         let arrow_h = (bar_h * 0.5).floor().clamp(8.0, 14.0);
         ui.vertical(|ui| {
@@ -3346,22 +3610,71 @@ fn layer_spin_box(
             paint_spin_arrow_btn(ui, up_r, up_resp.hovered(), true, pal);
             paint_spin_arrow_btn(ui, dn_r, dn_resp.hovered(), false, pal);
             if up_resp.clicked() {
-                let next = (parse_sanitized_nonneg_digits(buf).saturating_add(1)).min(9999);
+                let base = if buf.is_empty() {
+                    prev_val.clamp(0, 9999)
+                } else {
+                    parse_sanitized_nonneg_digits(buf)
+                };
+                let next = (base.saturating_add(1)).min(9999);
                 sync_numeric_buf(buf, next);
-                if next != prev_val {
-                    commit = Some(next);
+                *edited_since_focus = false;
+                ev.break_coalescing = true;
+                if next != prev_val || is_multi_sel {
+                    ev.commit = Some(next);
+                    ev.coalesce = false;
                 }
             }
             if dn_resp.clicked() {
-                let next = (parse_sanitized_nonneg_digits(buf).saturating_sub(1)).max(0);
+                let base = if buf.is_empty() {
+                    prev_val.clamp(0, 9999)
+                } else {
+                    parse_sanitized_nonneg_digits(buf)
+                };
+                let next = (base.saturating_sub(1)).max(0);
                 sync_numeric_buf(buf, next);
-                if next != prev_val {
-                    commit = Some(next);
+                *edited_since_focus = false;
+                ev.break_coalescing = true;
+                if next != prev_val || is_multi_sel {
+                    ev.commit = Some(next);
+                    ev.coalesce = false;
                 }
             }
         });
     });
-    commit
+    ev
+}
+
+fn apply_numeric_box_event(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    line_idx: usize,
+    desc: &str,
+    ev: NumericBoxEvent,
+    mut mutate: impl FnMut(&mut AssEvent, i32),
+) -> bool {
+    let mut changed = false;
+    if ev.coalesce {
+        if let Some(val) = ev.commit {
+            commit_field_coalesced_and_refresh_state(doc, state, line_idx, desc, |row| {
+                mutate(row, val);
+            });
+            changed = true;
+        }
+        if ev.break_coalescing {
+            doc.break_coalescing();
+        }
+    } else {
+        if ev.break_coalescing {
+            doc.break_coalescing();
+        }
+        if let Some(val) = ev.commit {
+            commit_field_and_refresh_state(doc, state, line_idx, desc, |row| {
+                mutate(row, val);
+            });
+            changed = true;
+        }
+    }
+    changed
 }
 
 impl ComboSuggestionCache {
@@ -3653,13 +3966,18 @@ fn commit_pending_editbox_buffers(
         .and_then(|s| s.get_event(line_idx))
         .cloned()
     {
+        let is_multi_sel = doc.selection().len() > 1;
         let diff_style = !state.style_buf.is_empty() && cur_ev.style() != state.style_buf;
         let diff_actor = cur_ev.name() != state.actor_buf;
         let diff_effect = cur_ev.effect() != state.effect_buf;
-        let diff_layer = cur_ev.layer() != parsed_layer;
-        let changed_margin_l = cur_ev.margin_l() != parsed_ml;
-        let changed_margin_r = cur_ev.margin_r() != parsed_mr;
-        let changed_margin_v = cur_ev.margin_v() != parsed_mv;
+        let diff_layer =
+            cur_ev.layer() != parsed_layer || (is_multi_sel && state.layer_edited_since_focus);
+        let changed_margin_l =
+            cur_ev.margin_l() != parsed_ml || (is_multi_sel && state.margin_l_edited_since_focus);
+        let changed_margin_r =
+            cur_ev.margin_r() != parsed_mr || (is_multi_sel && state.margin_r_edited_since_focus);
+        let changed_margin_v =
+            cur_ev.margin_v() != parsed_mv || (is_multi_sel && state.margin_v_edited_since_focus);
 
         if diff_style
             || diff_actor
@@ -3669,6 +3987,7 @@ fn commit_pending_editbox_buffers(
             || changed_margin_r
             || changed_margin_v
         {
+            doc.break_coalescing();
             let new_style = state.style_buf.clone();
             let new_actor = state.actor_buf.clone();
             let new_effect = state.effect_buf.clone();
@@ -3698,6 +4017,7 @@ fn commit_pending_editbox_buffers(
             changed = true;
         }
     }
+    state.reset_numeric_focus_flags();
 
     if !state.show_original && doc.effective_event_text(line_idx) != Some(state.text_buf.as_str()) {
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
@@ -3897,40 +4217,53 @@ pub fn show_edit_box(
         })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = EDITBOX_ROW_GAP_Y;
-            // ── Row 1 (1.0 * H): Comment | Style combo | Edit | Actor combo | Effect combo | char count
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), bar_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().interact_size.y = bar_h;
-                    let comment_resp = ui.checkbox(
-                        &mut is_comment,
-                        catalog.get("panel-edit-comment").unwrap_or("Comment"),
-                    );
-                    state.comment_label_right_x = Some(comment_resp.rect.right());
-                    if comment_resp.changed() {
-                        let kind = if is_comment {
-                            EventKind::Comment
-                        } else {
-                            EventKind::Dialogue
-                        };
-                        commit_field_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "toggle comment",
-                            |ev| {
-                                ev.set_kind(kind);
-                            },
-                        );
-                        non_text_or_multi_changed = true;
+            let ppp = ui.ctx().pixels_per_point();
+            let is_multi_sel = doc.selection().len() > 1;
+            let ctrl_resp = egui::Frame::NONE
+                .fill(rgba(palette.elevated_card_bg))
+                .stroke(Stroke::new(1.0, rgba(palette.border)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    if ui.visuals().extreme_bg_color != rgba(palette.grid_bg) {
+                        ui.visuals_mut().extreme_bg_color = rgba(palette.grid_bg);
                     }
+                    // ── Row 1 (1.0 * H): Comment | Style combo | Edit | Actor combo | Effect combo | char count
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), bar_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.y = bar_h;
+                            let comment_resp = ui.checkbox(
+                                &mut is_comment,
+                                catalog.get("panel-edit-comment").unwrap_or("Comment"),
+                            );
+                            state.comment_label_right_x = Some(comment_resp.rect.right());
+                            if comment_resp.changed() {
+                                let kind = if is_comment {
+                                    EventKind::Comment
+                                } else {
+                                    EventKind::Dialogue
+                                };
+                                commit_field_and_refresh_state(
+                                    doc,
+                                    state,
+                                    line_idx,
+                                    "toggle comment",
+                                    |ev| {
+                                        ev.set_kind(kind);
+                                    },
+                                );
+                                non_text_or_multi_changed = true;
+                            }
 
-                    let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
-                    let mut style_changed = false;
-                    let style_combo_resp =
-                        egui::ComboBox::from_id_salt(("edit_style_combo", state.target_doc_slot))
+                            let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
+                            let mut style_changed = false;
+                            let style_combo_resp = egui::ComboBox::from_id_salt((
+                                "edit_style_combo",
+                                state.target_doc_slot,
+                            ))
                             .width(style_w)
                             .selected_text(&state.style_buf)
                             .show_ui(ui, |ui| {
@@ -3958,703 +4291,767 @@ pub fn show_edit_box(
                                 }
                             })
                             .response;
-                    if a11y_enabled {
-                        a11y::set_label_and_value(
-                            ui.ctx(),
-                            style_combo_resp.id,
-                            catalog.get("grid-col-style").unwrap_or("Style"),
-                            &state.style_buf,
-                        );
-                    }
-                    if style_changed {
-                        let new_style = state.style_buf.clone();
-                        commit_field_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "change style",
-                            |ev| {
-                                ev.set_style(new_style.clone());
-                            },
-                        );
-                        state.sync_colour_swatches(doc.script(), &new_style);
-                        non_text_or_multi_changed = true;
-                    }
-                    if ui
-                        .add_sized(
-                            Vec2::new(40.0, btn_side),
-                            egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-                        )
-                        .on_hover_text(
-                            catalog
-                                .get("editbox-edit-style-tip")
-                                .unwrap_or("Edit active style"),
-                        )
-                        .clicked()
-                    {
-                        state.edit_style_requested = true;
-                    }
-
-                    // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned square char-count box.
-                    let len_box_w = square_num_box_width(&state.max_len_buf, bar_h);
-                    let rem_for_combos = (ui.available_width() - len_box_w - 54.0).max(80.0);
-                    let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
-                    let effect_w = (rem_for_combos - actor_w).max(50.0);
-
-                    let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
-                    let non_text_rev = doc.non_text_revision();
-                    let (actor_changed, actor_done) = editable_combo(
-                        ui,
-                        ("edit_actor", state.target_doc_slot),
-                        &mut state.actor_buf,
-                        catalog.get("grid-col-actor").unwrap_or("Actor"),
-                        none_lbl,
-                        actor_w,
-                        bar_h,
-                        doc.script(),
-                        non_text_rev,
-                        true,
-                        &mut state.actor_suggestions,
-                        a11y_enabled,
-                    );
-                    if actor_changed {
-                        let new_actor = state.actor_buf.clone();
-                        commit_field_coalesced_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "change actor",
-                            |ev| {
-                                ev.set_name(new_actor.clone());
-                            },
-                        );
-                        non_text_or_multi_changed = true;
-                    }
-                    if actor_done {
-                        doc.break_coalescing();
-                    }
-
-                    let (effect_changed, effect_done) = editable_combo(
-                        ui,
-                        ("edit_effect", state.target_doc_slot),
-                        &mut state.effect_buf,
-                        catalog.get("grid-col-effect").unwrap_or("Effect"),
-                        none_lbl,
-                        effect_w,
-                        bar_h,
-                        doc.script(),
-                        non_text_rev,
-                        false,
-                        &mut state.effect_suggestions,
-                        a11y_enabled,
-                    );
-                    if effect_changed {
-                        let new_effect = state.effect_buf.clone();
-                        commit_field_coalesced_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "change effect",
-                            |ev| {
-                                ev.set_effect(new_effect.clone());
-                            },
-                        );
-                        non_text_or_multi_changed = true;
-                    }
-                    if effect_done {
-                        doc.break_coalescing();
-                    }
-
-                    // Max line length square readout with full 4-side border & theme warning/error tint.
-                    let (box_rect, box_resp) =
-                        ui.allocate_exact_size(Vec2::new(len_box_w, bar_h), egui::Sense::hover());
-                    if a11y_enabled {
-                        a11y::emit_readout(
-                            ui.ctx(),
-                            box_resp.id,
-                            catalog
-                                .get("editbox-max-len-a11y")
-                                .unwrap_or("Maximum line length"),
-                            &state.max_len_buf,
-                            box_rect,
-                        );
-                    }
-                    let max_limit = state.max_chars_per_line as usize;
-                    let over_limit = max_line_len > max_limit;
-                    let (box_fill, box_border, cnt_col) = if over_limit {
-                        let accent = if max_line_len > max_limit.saturating_add(15) {
-                            rgba(palette.error)
-                        } else {
-                            rgba(palette.warning)
-                        };
-                        let bg = rgba(palette.panel_bg);
-                        #[allow(clippy::cast_possible_truncation)]
-                        let tinted = Color32::from_rgb(
-                            ((u16::from(bg.r()) * 184 + u16::from(accent.r()) * 71) / 255) as u8,
-                            ((u16::from(bg.g()) * 184 + u16::from(accent.g()) * 71) / 255) as u8,
-                            ((u16::from(bg.b()) * 184 + u16::from(accent.b()) * 71) / 255) as u8,
-                        );
-                        (tinted, accent, rgba(palette.text_primary))
-                    } else {
-                        (
-                            rgba(palette.panel_bg),
-                            rgba(palette.border),
-                            rgba(palette.text_secondary),
-                        )
-                    };
-                    let bp = ui.painter();
-                    bp.rect_filled(box_rect, 2.0, box_fill);
-                    bp.rect_stroke(
-                        box_rect,
-                        2.0,
-                        Stroke::new(if over_limit { 1.2 } else { 1.0 }, box_border),
-                        egui::StrokeKind::Inside,
-                    );
-                    let cnt_galley = match &state.max_len_galley {
-                        Some((n, g, c, gal))
-                            if *n == max_line_len && *g == generation && *c == cnt_col =>
-                        {
-                            Arc::clone(gal)
-                        }
-                        _ => {
-                            let gal = ui.ctx().fonts_mut(|f| {
-                                f.layout_no_wrap(
-                                    state.max_len_buf.clone(),
-                                    FontId::proportional(11.5),
-                                    cnt_col,
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    style_combo_resp.id,
+                                    catalog.get("grid-col-style").unwrap_or("Style"),
+                                    &state.style_buf,
+                                );
+                            }
+                            if style_changed {
+                                let new_style = state.style_buf.clone();
+                                commit_field_and_refresh_state(
+                                    doc,
+                                    state,
+                                    line_idx,
+                                    "change style",
+                                    |ev| {
+                                        ev.set_style(new_style.clone());
+                                    },
+                                );
+                                state.sync_colour_swatches(doc.script(), &new_style);
+                                non_text_or_multi_changed = true;
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(40.0, btn_side),
+                                    egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
                                 )
-                            });
-                            state.max_len_galley =
-                                Some((max_line_len, generation, cnt_col, Arc::clone(&gal)));
-                            gal
-                        }
-                    };
-                    let gsz = cnt_galley.size();
-                    bp.galley(
-                        Pos2::new(
-                            box_rect.center().x - gsz.x * 0.5,
-                            box_rect.center().y - gsz.y * 0.5,
-                        ),
-                        cnt_galley,
-                        cnt_col,
-                    );
-                    let _ = box_resp.on_hover_text(
-                        catalog
-                            .get("editbox-max-len-tip")
-                            .unwrap_or("Maximum line length (characters)"),
-                    );
-                    ui.add_space(4.0);
-                },
-            );
+                                .on_hover_text(
+                                    catalog
+                                        .get("editbox-edit-style-tip")
+                                        .unwrap_or("Edit active style"),
+                                )
+                                .clicked()
+                            {
+                                state.edit_style_requested = true;
+                            }
 
-            // ── Row 2 (1.0 * H): Layer spin box | Start | End | Duration | Margin L R V
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), bar_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().interact_size.y = bar_h;
-                    let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-                    if let Some(new_layer) = layer_spin_box(
-                        ui,
-                        &mut state.layer_buf,
-                        ("edit_layer", state.target_doc_slot),
-                        layer,
-                        enter_pressed,
-                        bar_h,
-                        palette,
-                        a11y_enabled,
-                        catalog,
-                    ) {
-                        commit_field_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "change layer",
-                            |ev| {
-                                ev.set_layer(new_layer);
-                            },
-                        );
-                        non_text_or_multi_changed = true;
-                    }
-                    let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
-                    let time_overwrite = state.overwrite_time_boxes && !state.frame_mode;
-                    let start_resp = show_overwrite_time_edit(
-                        ui,
-                        &mut state.start_buf,
-                        82.0,
-                        bar_h,
-                        ("edit_start", state.target_doc_slot),
-                        time_overwrite,
-                    )
-                    .on_hover_text(start_lbl);
-                    if a11y_enabled {
-                        a11y::set_label_and_value(
-                            ui.ctx(),
-                            start_resp.id,
-                            start_lbl,
-                            &state.start_buf,
-                        );
-                    }
-                    if start_resp.gained_focus() || (line_switched && start_resp.has_focus()) {
-                        let live_times = doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(line_idx))
-                            .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
-                        state.focus_baseline_times = Some(live_times);
-                    }
-                    if start_resp.changed() {
-                        state.dirty_time_field = Some(TimeFieldKind::Start);
-                        if !state.frame_mode
-                            && let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field_live(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::Start,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                    }
-                    if start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed) {
-                        if let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::Start,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                        let _ = doc.flush_amend();
-                        if state.dirty_time_field == Some(TimeFieldKind::Start) {
-                            state.dirty_time_field = None;
-                        }
-                        state.focus_baseline_times = None;
-                    }
-                    let end_lbl = catalog.get("grid-col-end").unwrap_or("End");
-                    let end_resp = show_overwrite_time_edit(
-                        ui,
-                        &mut state.end_buf,
-                        82.0,
-                        bar_h,
-                        ("edit_end", state.target_doc_slot),
-                        time_overwrite,
-                    )
-                    .on_hover_text(end_lbl);
-                    if a11y_enabled {
-                        a11y::set_label_and_value(ui.ctx(), end_resp.id, end_lbl, &state.end_buf);
-                    }
-                    if end_resp.gained_focus() || (line_switched && end_resp.has_focus()) {
-                        let live_times = doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(line_idx))
-                            .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
-                        state.focus_baseline_times = Some(live_times);
-                    }
-                    if end_resp.changed() {
-                        state.dirty_time_field = Some(TimeFieldKind::End);
-                        if !state.frame_mode
-                            && let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field_live(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::End,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                    }
-                    if end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed) {
-                        if let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::End,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                        let _ = doc.flush_amend();
-                        if state.dirty_time_field == Some(TimeFieldKind::End) {
-                            state.dirty_time_field = None;
-                        }
-                        state.focus_baseline_times = None;
-                    }
-                    let dur_lbl = catalog.get("editbox-duration").unwrap_or("Duration");
-                    let dur_resp = show_overwrite_time_edit(
-                        ui,
-                        &mut state.dur_buf,
-                        82.0,
-                        bar_h,
-                        ("edit_dur", state.target_doc_slot),
-                        time_overwrite,
-                    )
-                    .on_hover_text(dur_lbl);
-                    if a11y_enabled {
-                        a11y::set_label_and_value(ui.ctx(), dur_resp.id, dur_lbl, &state.dur_buf);
-                    }
-                    if dur_resp.gained_focus() {
-                        state.focus_baseline_times = None;
-                    }
-                    if dur_resp.changed() {
-                        state.dirty_time_field = Some(TimeFieldKind::Duration);
-                        if !state.frame_mode
-                            && let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field_live(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::Duration,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                    }
-                    if dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed) {
-                        if let Some(ev_snap) = state.cached_event.clone()
-                            && commit_time_field(
-                                doc,
-                                state,
-                                line_idx,
-                                &ev_snap,
-                                TimeFieldKind::Duration,
-                                timecodes,
-                            )
-                        {
-                            non_text_or_multi_changed = true;
-                        }
-                        let _ = doc.flush_amend();
-                        if state.dirty_time_field == Some(TimeFieldKind::Duration) {
-                            state.dirty_time_field = None;
-                        }
-                        state.focus_baseline_times = None;
-                    }
+                            // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned square char-count box.
+                            let len_box_w = square_num_box_width(&state.max_len_buf, bar_h);
+                            let rem_for_combos =
+                                (ui.available_width() - len_box_w - 54.0).max(80.0);
+                            let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
+                            let effect_w = (rem_for_combos - actor_w).max(50.0);
 
-                    // Plain text-backed margin number boxes (live-commit, "" -> 0 without snapping while focused).
-                    let left_lbl = catalog.get("editbox-margin-left").unwrap_or("Left margin");
-                    let right_lbl = catalog
-                        .get("editbox-margin-right")
-                        .unwrap_or("Right margin");
-                    let vert_lbl = catalog
-                        .get("editbox-margin-vertical")
-                        .unwrap_or("Vertical margin");
-                    let left_new = show_margin_text_input(
-                        ui,
-                        &mut state.margin_l_buf,
-                        ("edit_ml", state.target_doc_slot),
-                        left_lbl,
-                        ml,
-                        bar_h,
-                        enter_pressed,
-                        a11y_enabled,
-                    );
-                    let right_new = show_margin_text_input(
-                        ui,
-                        &mut state.margin_r_buf,
-                        ("edit_mr", state.target_doc_slot),
-                        right_lbl,
-                        mr,
-                        bar_h,
-                        enter_pressed,
-                        a11y_enabled,
-                    );
-                    let vert_new = show_margin_text_input(
-                        ui,
-                        &mut state.margin_v_buf,
-                        ("edit_mv", state.target_doc_slot),
-                        vert_lbl,
-                        mv,
-                        bar_h,
-                        enter_pressed,
-                        a11y_enabled,
-                    );
-                    if left_new.is_some() || right_new.is_some() || vert_new.is_some() {
-                        commit_field_and_refresh_state(
-                            doc,
-                            state,
-                            line_idx,
-                            "change margins",
-                            |ev| {
-                                if let Some(v) = left_new {
-                                    ev.set_margin_l(v);
+                            let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
+                            let non_text_rev = doc.non_text_revision();
+                            let (actor_changed, actor_done) = editable_combo(
+                                ui,
+                                ("edit_actor", state.target_doc_slot),
+                                &mut state.actor_buf,
+                                catalog.get("grid-col-actor").unwrap_or("Actor"),
+                                none_lbl,
+                                actor_w,
+                                bar_h,
+                                doc.script(),
+                                non_text_rev,
+                                true,
+                                &mut state.actor_suggestions,
+                                a11y_enabled,
+                            );
+                            if actor_changed {
+                                let new_actor = state.actor_buf.clone();
+                                commit_field_coalesced_and_refresh_state(
+                                    doc,
+                                    state,
+                                    line_idx,
+                                    "change actor",
+                                    |ev| {
+                                        ev.set_name(new_actor.clone());
+                                    },
+                                );
+                                non_text_or_multi_changed = true;
+                            }
+                            if actor_done {
+                                doc.break_coalescing();
+                            }
+
+                            let (effect_changed, effect_done) = editable_combo(
+                                ui,
+                                ("edit_effect", state.target_doc_slot),
+                                &mut state.effect_buf,
+                                catalog.get("grid-col-effect").unwrap_or("Effect"),
+                                none_lbl,
+                                effect_w,
+                                bar_h,
+                                doc.script(),
+                                non_text_rev,
+                                false,
+                                &mut state.effect_suggestions,
+                                a11y_enabled,
+                            );
+                            if effect_changed {
+                                let new_effect = state.effect_buf.clone();
+                                commit_field_coalesced_and_refresh_state(
+                                    doc,
+                                    state,
+                                    line_idx,
+                                    "change effect",
+                                    |ev| {
+                                        ev.set_effect(new_effect.clone());
+                                    },
+                                );
+                                non_text_or_multi_changed = true;
+                            }
+                            if effect_done {
+                                doc.break_coalescing();
+                            }
+
+                            // Max line length square readout with full 4-side border & theme warning/error tint.
+                            let (box_rect, box_resp) = ui.allocate_exact_size(
+                                Vec2::new(len_box_w, bar_h),
+                                egui::Sense::hover(),
+                            );
+                            if a11y_enabled {
+                                a11y::emit_readout(
+                                    ui.ctx(),
+                                    box_resp.id,
+                                    catalog
+                                        .get("editbox-max-len-a11y")
+                                        .unwrap_or("Maximum line length"),
+                                    &state.max_len_buf,
+                                    box_rect,
+                                );
+                            }
+                            let max_limit = state.max_chars_per_line as usize;
+                            let over_limit = max_line_len > max_limit;
+                            let (box_fill, box_border, cnt_col) = if over_limit {
+                                let accent = if max_line_len > max_limit.saturating_add(15) {
+                                    rgba(palette.error)
+                                } else {
+                                    rgba(palette.warning)
+                                };
+                                let bg = rgba(palette.panel_bg);
+                                #[allow(clippy::cast_possible_truncation)]
+                                let tinted = Color32::from_rgb(
+                                    ((u16::from(bg.r()) * 184 + u16::from(accent.r()) * 71) / 255)
+                                        as u8,
+                                    ((u16::from(bg.g()) * 184 + u16::from(accent.g()) * 71) / 255)
+                                        as u8,
+                                    ((u16::from(bg.b()) * 184 + u16::from(accent.b()) * 71) / 255)
+                                        as u8,
+                                );
+                                (tinted, accent, rgba(palette.text_primary))
+                            } else {
+                                (
+                                    rgba(palette.grid_bg),
+                                    rgba(palette.border),
+                                    rgba(palette.text_secondary),
+                                )
+                            };
+                            let bp = ui.painter();
+                            bp.rect_filled(box_rect, 2.0, box_fill);
+                            bp.rect_stroke(
+                                box_rect,
+                                2.0,
+                                Stroke::new(if over_limit { 1.2 } else { 1.0 }, box_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let cnt_galley = match &state.max_len_galley {
+                                Some((n, g, c, gal))
+                                    if *n == max_line_len && *g == generation && *c == cnt_col =>
+                                {
+                                    Arc::clone(gal)
                                 }
-                                if let Some(v) = right_new {
-                                    ev.set_margin_r(v);
+                                _ => {
+                                    let gal = ui.ctx().fonts_mut(|f| {
+                                        f.layout_no_wrap(
+                                            state.max_len_buf.clone(),
+                                            FontId::proportional(11.5),
+                                            cnt_col,
+                                        )
+                                    });
+                                    state.max_len_galley =
+                                        Some((max_line_len, generation, cnt_col, Arc::clone(&gal)));
+                                    gal
                                 }
-                                if let Some(v) = vert_new {
-                                    ev.set_margin_v(v);
+                            };
+                            let gsz = cnt_galley.size();
+                            bp.galley(
+                                Pos2::new(
+                                    box_rect.center().x - gsz.x * 0.5,
+                                    box_rect.center().y - gsz.y * 0.5,
+                                ),
+                                cnt_galley,
+                                cnt_col,
+                            );
+                            let _ = box_resp.on_hover_text(
+                                catalog
+                                    .get("editbox-max-len-tip")
+                                    .unwrap_or("Maximum line length (characters)"),
+                            );
+                            ui.add_space(4.0);
+                        },
+                    );
+
+                    // ── Row 2 (1.0 * H): Layer spin box | Start | End | Duration | Margin L R V
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), bar_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.y = bar_h;
+                            let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                            let layer_ev = layer_spin_box(
+                                ui,
+                                &mut state.layer_buf,
+                                ("edit_layer", state.target_doc_slot),
+                                layer,
+                                is_multi_sel,
+                                &mut state.layer_edited_since_focus,
+                                enter_pressed,
+                                bar_h,
+                                palette,
+                                a11y_enabled,
+                                catalog,
+                            );
+                            if apply_numeric_box_event(
+                                doc,
+                                state,
+                                line_idx,
+                                "change layer",
+                                layer_ev,
+                                ass_core::AssEvent::set_layer,
+                            ) {
+                                non_text_or_multi_changed = true;
+                            }
+                            let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
+                            let time_overwrite = state.overwrite_time_boxes && !state.frame_mode;
+                            let start_resp = show_overwrite_time_edit(
+                                ui,
+                                &mut state.start_buf,
+                                82.0,
+                                bar_h,
+                                ("edit_start", state.target_doc_slot),
+                                time_overwrite,
+                            )
+                            .on_hover_text(start_lbl);
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    start_resp.id,
+                                    start_lbl,
+                                    &state.start_buf,
+                                );
+                            }
+                            if start_resp.gained_focus()
+                                || (line_switched && start_resp.has_focus())
+                            {
+                                let live_times = doc
+                                    .script()
+                                    .events_section()
+                                    .and_then(|s| s.get_event(line_idx))
+                                    .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+                                state.focus_baseline_times = Some(live_times);
+                            }
+                            if start_resp.changed() {
+                                state.dirty_time_field = Some(TimeFieldKind::Start);
+                                if !state.frame_mode
+                                    && let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field_live(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::Start,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
                                 }
-                            },
-                        );
-                        non_text_or_multi_changed = true;
-                    }
-                },
-            );
+                            }
+                            if start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed)
+                            {
+                                if let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::Start,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
+                                }
+                                let _ = doc.flush_amend();
+                                if state.dirty_time_field == Some(TimeFieldKind::Start) {
+                                    state.dirty_time_field = None;
+                                }
+                                state.focus_baseline_times = None;
+                            }
+                            let end_lbl = catalog.get("grid-col-end").unwrap_or("End");
+                            let end_resp = show_overwrite_time_edit(
+                                ui,
+                                &mut state.end_buf,
+                                82.0,
+                                bar_h,
+                                ("edit_end", state.target_doc_slot),
+                                time_overwrite,
+                            )
+                            .on_hover_text(end_lbl);
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    end_resp.id,
+                                    end_lbl,
+                                    &state.end_buf,
+                                );
+                            }
+                            if end_resp.gained_focus() || (line_switched && end_resp.has_focus()) {
+                                let live_times = doc
+                                    .script()
+                                    .events_section()
+                                    .and_then(|s| s.get_event(line_idx))
+                                    .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+                                state.focus_baseline_times = Some(live_times);
+                            }
+                            if end_resp.changed() {
+                                state.dirty_time_field = Some(TimeFieldKind::End);
+                                if !state.frame_mode
+                                    && let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field_live(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::End,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
+                                }
+                            }
+                            if end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed) {
+                                if let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::End,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
+                                }
+                                let _ = doc.flush_amend();
+                                if state.dirty_time_field == Some(TimeFieldKind::End) {
+                                    state.dirty_time_field = None;
+                                }
+                                state.focus_baseline_times = None;
+                            }
+                            let dur_lbl = catalog.get("editbox-duration").unwrap_or("Duration");
+                            let dur_resp = show_overwrite_time_edit(
+                                ui,
+                                &mut state.dur_buf,
+                                82.0,
+                                bar_h,
+                                ("edit_dur", state.target_doc_slot),
+                                time_overwrite,
+                            )
+                            .on_hover_text(dur_lbl);
+                            if a11y_enabled {
+                                a11y::set_label_and_value(
+                                    ui.ctx(),
+                                    dur_resp.id,
+                                    dur_lbl,
+                                    &state.dur_buf,
+                                );
+                            }
+                            if dur_resp.gained_focus() {
+                                state.focus_baseline_times = None;
+                            }
+                            if dur_resp.changed() {
+                                state.dirty_time_field = Some(TimeFieldKind::Duration);
+                                if !state.frame_mode
+                                    && let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field_live(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::Duration,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
+                                }
+                            }
+                            if dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed) {
+                                if let Some(ev_snap) = state.cached_event.clone()
+                                    && commit_time_field(
+                                        doc,
+                                        state,
+                                        line_idx,
+                                        &ev_snap,
+                                        TimeFieldKind::Duration,
+                                        timecodes,
+                                    )
+                                {
+                                    non_text_or_multi_changed = true;
+                                }
+                                let _ = doc.flush_amend();
+                                if state.dirty_time_field == Some(TimeFieldKind::Duration) {
+                                    state.dirty_time_field = None;
+                                }
+                                state.focus_baseline_times = None;
+                            }
 
-            // ── Row 3 (1.0 * H): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), bar_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-                    ui.spacing_mut().interact_size.y = bar_h;
-                    let biu_key = (state.target_doc_slot, doc.revision(), line_idx, sel.start);
-                    let eff_flags = if let Some((k, cached)) = state.biu_cache
-                        && k == biu_key
-                    {
-                        cached
-                    } else {
-                        let computed = effective_biu_flags_at(
-                            &state.text_buf,
-                            &state.style_buf,
-                            doc.script(),
-                            sel.start,
-                        );
-                        state.biu_cache = Some((biu_key, computed));
-                        computed
-                    };
-                    if tag_toggle_button(
-                        ui,
-                        RichText::new("B").strong(),
-                        eff_flags[0],
-                        palette,
-                        catalog.get("editbox-bold-tip").unwrap_or("Bold (\\b1)"),
-                        catalog.get("editbox-bold-lbl").unwrap_or("Bold"),
-                        a11y_enabled,
-                        btn_side,
-                    ) {
-                        let non_text_rev = doc.non_text_revision();
-                        let mut cache = std::mem::take(&mut state.styles_cache);
-                        let res = toggle_bold(
-                            &state.text_buf,
-                            sel,
-                            &state.style_buf,
-                            cache.as_slice(doc.script(), non_text_rev),
-                        );
-                        state.styles_cache = cache;
-                        pending_cursor_sync =
-                            Some(apply_edit_result(state, doc, line_idx, "bold", res));
-                        state.request_focus = true;
-                        text_only_changed = true;
-                    }
-                    if tag_toggle_button(
-                        ui,
-                        RichText::new("I").italics(),
-                        eff_flags[1],
-                        palette,
-                        catalog.get("editbox-italic-tip").unwrap_or("Italic (\\i1)"),
-                        catalog.get("editbox-italic-lbl").unwrap_or("Italic"),
-                        a11y_enabled,
-                        btn_side,
-                    ) {
-                        let non_text_rev = doc.non_text_revision();
-                        let mut cache = std::mem::take(&mut state.styles_cache);
-                        let res = toggle_italic(
-                            &state.text_buf,
-                            sel,
-                            &state.style_buf,
-                            cache.as_slice(doc.script(), non_text_rev),
-                        );
-                        state.styles_cache = cache;
-                        pending_cursor_sync =
-                            Some(apply_edit_result(state, doc, line_idx, "italic", res));
-                        state.request_focus = true;
-                        text_only_changed = true;
-                    }
-                    if tag_toggle_button(
-                        ui,
-                        RichText::new("U").underline(),
-                        eff_flags[2],
-                        palette,
-                        catalog
-                            .get("editbox-underline-tip")
-                            .unwrap_or("Underline (\\u1)"),
-                        catalog.get("editbox-underline-lbl").unwrap_or("Underline"),
-                        a11y_enabled,
-                        btn_side,
-                    ) {
-                        let non_text_rev = doc.non_text_revision();
-                        let mut cache = std::mem::take(&mut state.styles_cache);
-                        let res = toggle_underline(
-                            &state.text_buf,
-                            sel,
-                            &state.style_buf,
-                            cache.as_slice(doc.script(), non_text_rev),
-                        );
-                        state.styles_cache = cache;
-                        pending_cursor_sync =
-                            Some(apply_edit_result(state, doc, line_idx, "underline", res));
-                        state.request_focus = true;
-                        text_only_changed = true;
-                    }
-                    if tag_toggle_button(
-                        ui,
-                        RichText::new("S").strikethrough(),
-                        eff_flags[3],
-                        palette,
-                        catalog
-                            .get("editbox-strike-tip")
-                            .unwrap_or("Strikeout (\\s1)"),
-                        catalog.get("editbox-strike-lbl").unwrap_or("Strikeout"),
-                        a11y_enabled,
-                        btn_side,
-                    ) {
-                        let non_text_rev = doc.non_text_revision();
-                        let mut cache = std::mem::take(&mut state.styles_cache);
-                        let res = toggle_strikeout(
-                            &state.text_buf,
-                            sel,
-                            &state.style_buf,
-                            cache.as_slice(doc.script(), non_text_rev),
-                        );
-                        state.styles_cache = cache;
-                        pending_cursor_sync =
-                            Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
-                        state.request_focus = true;
-                        text_only_changed = true;
-                    }
-                    let fn_resp = ui
-                        .add_sized(
-                            Vec2::new(24.0, btn_side),
-                            egui::Button::new(RichText::new("fn").italics()),
-                        )
-                        .on_hover_text(
-                            catalog
-                                .get("editbox-font-tip")
-                                .unwrap_or("Insert font override (\\fn)"),
-                        );
-                    if a11y_enabled {
-                        a11y::set_label(
-                            ui.ctx(),
-                            fn_resp.id,
-                            catalog.get("editbox-font-lbl").unwrap_or("Font"),
-                        );
-                    }
-                    if fn_resp.clicked() {
-                        deferred_font_open = true;
-                    }
+                            // Plain text-backed margin number boxes (coalesced undo, defer empty->0 until blur/Enter).
+                            let left_lbl =
+                                catalog.get("editbox-margin-left").unwrap_or("Left margin");
+                            let right_lbl = catalog
+                                .get("editbox-margin-right")
+                                .unwrap_or("Right margin");
+                            let vert_lbl = catalog
+                                .get("editbox-margin-vertical")
+                                .unwrap_or("Vertical margin");
+                            let left_ev = show_margin_text_input(
+                                ui,
+                                &mut state.margin_l_buf,
+                                ("edit_ml", state.target_doc_slot),
+                                left_lbl,
+                                ml,
+                                is_multi_sel,
+                                &mut state.margin_l_edited_since_focus,
+                                bar_h,
+                                enter_pressed,
+                                a11y_enabled,
+                            );
+                            let right_ev = show_margin_text_input(
+                                ui,
+                                &mut state.margin_r_buf,
+                                ("edit_mr", state.target_doc_slot),
+                                right_lbl,
+                                mr,
+                                is_multi_sel,
+                                &mut state.margin_r_edited_since_focus,
+                                bar_h,
+                                enter_pressed,
+                                a11y_enabled,
+                            );
+                            let vert_ev = show_margin_text_input(
+                                ui,
+                                &mut state.margin_v_buf,
+                                ("edit_mv", state.target_doc_slot),
+                                vert_lbl,
+                                mv,
+                                is_multi_sel,
+                                &mut state.margin_v_edited_since_focus,
+                                bar_h,
+                                enter_pressed,
+                                a11y_enabled,
+                            );
+                            if apply_numeric_box_event(
+                                doc,
+                                state,
+                                line_idx,
+                                "change margins",
+                                left_ev,
+                                ass_core::AssEvent::set_margin_l,
+                            ) {
+                                non_text_or_multi_changed = true;
+                            }
+                            if apply_numeric_box_event(
+                                doc,
+                                state,
+                                line_idx,
+                                "change margins",
+                                right_ev,
+                                ass_core::AssEvent::set_margin_r,
+                            ) {
+                                non_text_or_multi_changed = true;
+                            }
+                            if apply_numeric_box_event(
+                                doc,
+                                state,
+                                line_idx,
+                                "change margins",
+                                vert_ev,
+                                ass_core::AssEvent::set_margin_v,
+                            ) {
+                                non_text_or_multi_changed = true;
+                            }
+                        },
+                    );
 
-                    ui.add_space(4.0);
-                    let ab_channels: [(usize, u8, &str); 4] = [
-                        (
-                            0,
-                            1,
-                            catalog
-                                .get("editbox-color-1c")
-                                .unwrap_or("Primary colour (\\1c)"),
-                        ),
-                        (
-                            1,
-                            2,
-                            catalog
-                                .get("editbox-color-2c")
-                                .unwrap_or("Secondary colour (\\2c)"),
-                        ),
-                        (
-                            2,
-                            3,
-                            catalog
-                                .get("editbox-color-3c")
-                                .unwrap_or("Outline colour (\\3c)"),
-                        ),
-                        (
-                            3,
-                            4,
-                            catalog
-                                .get("editbox-color-4c")
-                                .unwrap_or("Shadow colour (\\4c)"),
-                        ),
-                    ];
-                    for (idx, chan, tip) in ab_channels {
-                        if paint_ab_colour_button(
-                            ui,
-                            state.colour_swatches[idx],
-                            &mut state.ab_galleys[idx],
-                            generation,
-                            palette,
-                            tip,
-                            (a11y_enabled, btn_side),
-                        ) {
-                            if let Some(sw) = state.color_picker_override {
+                    // ── Row 3 (1.0 * H): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), bar_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                            ui.spacing_mut().interact_size.y = bar_h;
+                            let biu_key =
+                                (state.target_doc_slot, doc.revision(), line_idx, sel.start);
+                            let eff_flags = if let Some((k, cached)) = state.biu_cache
+                                && k == biu_key
+                            {
+                                cached
+                            } else {
+                                let computed = effective_biu_flags_at(
+                                    &state.text_buf,
+                                    &state.style_buf,
+                                    doc.script(),
+                                    sel.start,
+                                );
+                                state.biu_cache = Some((biu_key, computed));
+                                computed
+                            };
+                            if tag_toggle_button(
+                                ui,
+                                RichText::new("B").strong(),
+                                eff_flags[0],
+                                palette,
+                                catalog.get("editbox-bold-tip").unwrap_or("Bold (\\b1)"),
+                                catalog.get("editbox-bold-lbl").unwrap_or("Bold"),
+                                a11y_enabled,
+                                btn_side,
+                            ) {
                                 let non_text_rev = doc.non_text_revision();
                                 let mut cache = std::mem::take(&mut state.styles_cache);
-                                let res_opt = set_color_with_styles(
+                                let res = toggle_bold(
                                     &state.text_buf,
                                     sel,
-                                    chan,
-                                    sw.r(),
-                                    sw.g(),
-                                    sw.b(),
+                                    &state.style_buf,
                                     cache.as_slice(doc.script(), non_text_rev),
                                 );
                                 state.styles_cache = cache;
-                                if let Ok(res) = res_opt {
-                                    pending_cursor_sync = Some(apply_edit_result(
-                                        state, doc, line_idx, "colour", res,
-                                    ));
-                                    state.request_focus = true;
-                                    text_only_changed = true;
-                                }
-                            } else {
-                                deferred_color_open = Some(chan);
+                                pending_cursor_sync =
+                                    Some(apply_edit_result(state, doc, line_idx, "bold", res));
+                                state.request_focus = true;
+                                text_only_changed = true;
                             }
-                        }
-                    }
+                            if tag_toggle_button(
+                                ui,
+                                RichText::new("I").italics(),
+                                eff_flags[1],
+                                palette,
+                                catalog.get("editbox-italic-tip").unwrap_or("Italic (\\i1)"),
+                                catalog.get("editbox-italic-lbl").unwrap_or("Italic"),
+                                a11y_enabled,
+                                btn_side,
+                            ) {
+                                let non_text_rev = doc.non_text_revision();
+                                let mut cache = std::mem::take(&mut state.styles_cache);
+                                let res = toggle_italic(
+                                    &state.text_buf,
+                                    sel,
+                                    &state.style_buf,
+                                    cache.as_slice(doc.script(), non_text_rev),
+                                );
+                                state.styles_cache = cache;
+                                pending_cursor_sync =
+                                    Some(apply_edit_result(state, doc, line_idx, "italic", res));
+                                state.request_focus = true;
+                                text_only_changed = true;
+                            }
+                            if tag_toggle_button(
+                                ui,
+                                RichText::new("U").underline(),
+                                eff_flags[2],
+                                palette,
+                                catalog
+                                    .get("editbox-underline-tip")
+                                    .unwrap_or("Underline (\\u1)"),
+                                catalog.get("editbox-underline-lbl").unwrap_or("Underline"),
+                                a11y_enabled,
+                                btn_side,
+                            ) {
+                                let non_text_rev = doc.non_text_revision();
+                                let mut cache = std::mem::take(&mut state.styles_cache);
+                                let res = toggle_underline(
+                                    &state.text_buf,
+                                    sel,
+                                    &state.style_buf,
+                                    cache.as_slice(doc.script(), non_text_rev),
+                                );
+                                state.styles_cache = cache;
+                                pending_cursor_sync =
+                                    Some(apply_edit_result(state, doc, line_idx, "underline", res));
+                                state.request_focus = true;
+                                text_only_changed = true;
+                            }
+                            if tag_toggle_button(
+                                ui,
+                                RichText::new("S").strikethrough(),
+                                eff_flags[3],
+                                palette,
+                                catalog
+                                    .get("editbox-strike-tip")
+                                    .unwrap_or("Strikeout (\\s1)"),
+                                catalog.get("editbox-strike-lbl").unwrap_or("Strikeout"),
+                                a11y_enabled,
+                                btn_side,
+                            ) {
+                                let non_text_rev = doc.non_text_revision();
+                                let mut cache = std::mem::take(&mut state.styles_cache);
+                                let res = toggle_strikeout(
+                                    &state.text_buf,
+                                    sel,
+                                    &state.style_buf,
+                                    cache.as_slice(doc.script(), non_text_rev),
+                                );
+                                state.styles_cache = cache;
+                                pending_cursor_sync =
+                                    Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
+                                state.request_focus = true;
+                                text_only_changed = true;
+                            }
+                            let fn_resp = ui
+                                .add_sized(
+                                    Vec2::new(24.0, btn_side),
+                                    egui::Button::new(RichText::new("fn").italics()),
+                                )
+                                .on_hover_text(
+                                    catalog
+                                        .get("editbox-font-tip")
+                                        .unwrap_or("Insert font override (\\fn)"),
+                                );
+                            if a11y_enabled {
+                                a11y::set_label(
+                                    ui.ctx(),
+                                    fn_resp.id,
+                                    catalog.get("editbox-font-lbl").unwrap_or("Font"),
+                                );
+                            }
+                            if fn_resp.clicked() {
+                                deferred_font_open = true;
+                            }
 
-                    ui.add_space(4.0);
-                    if paint_commit_check_button(ui, palette, a11y_enabled, catalog, btn_side) {
-                        let _ = commit_pending_editbox_buffers(state, doc, line_idx, timecodes);
-                        commit_and_advance_line(state, doc, line_idx);
-                        non_text_or_multi_changed = true;
-                    }
+                            ui.add_space(4.0);
+                            let ab_channels: [(usize, u8, &str); 4] = [
+                                (
+                                    0,
+                                    1,
+                                    catalog
+                                        .get("editbox-color-1c")
+                                        .unwrap_or("Primary colour (\\1c)"),
+                                ),
+                                (
+                                    1,
+                                    2,
+                                    catalog
+                                        .get("editbox-color-2c")
+                                        .unwrap_or("Secondary colour (\\2c)"),
+                                ),
+                                (
+                                    2,
+                                    3,
+                                    catalog
+                                        .get("editbox-color-3c")
+                                        .unwrap_or("Outline colour (\\3c)"),
+                                ),
+                                (
+                                    3,
+                                    4,
+                                    catalog
+                                        .get("editbox-color-4c")
+                                        .unwrap_or("Shadow colour (\\4c)"),
+                                ),
+                            ];
+                            for (idx, chan, tip) in ab_channels {
+                                if paint_ab_colour_button(
+                                    ui,
+                                    state.colour_swatches[idx],
+                                    &mut state.ab_galleys[idx],
+                                    generation,
+                                    palette,
+                                    tip,
+                                    (a11y_enabled, btn_side),
+                                ) {
+                                    if let Some(sw) = state.color_picker_override {
+                                        let non_text_rev = doc.non_text_revision();
+                                        let mut cache = std::mem::take(&mut state.styles_cache);
+                                        let res_opt = set_color_with_styles(
+                                            &state.text_buf,
+                                            sel,
+                                            chan,
+                                            sw.r(),
+                                            sw.g(),
+                                            sw.b(),
+                                            cache.as_slice(doc.script(), non_text_rev),
+                                        );
+                                        state.styles_cache = cache;
+                                        if let Ok(res) = res_opt {
+                                            pending_cursor_sync = Some(apply_edit_result(
+                                                state, doc, line_idx, "colour", res,
+                                            ));
+                                            state.request_focus = true;
+                                            text_only_changed = true;
+                                        }
+                                    } else {
+                                        deferred_color_open = Some(chan);
+                                    }
+                                }
+                            }
 
-                    ui.add_space(6.0);
-                    let prev_frame_mode = state.frame_mode;
-                    ui.radio_value(
-                        &mut state.frame_mode,
-                        false,
-                        catalog.get("editbox-time").unwrap_or("Time"),
-                    );
-                    ui.radio_value(
-                        &mut state.frame_mode,
-                        true,
-                        catalog.get("editbox-frame").unwrap_or("Frame"),
-                    );
-                    if state.frame_mode != prev_frame_mode {
-                        state.dirty_time_field = None;
-                        state.focus_baseline_times = None;
-                        let (cur_start, cur_end) = state
-                            .cached_event
-                            .as_ref()
-                            .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
-                        sync_time_buffers(state, cur_start, cur_end, timecodes);
-                    }
+                            ui.add_space(4.0);
+                            if paint_commit_check_button(
+                                ui,
+                                palette,
+                                a11y_enabled,
+                                catalog,
+                                btn_side,
+                            ) {
+                                let _ =
+                                    commit_pending_editbox_buffers(state, doc, line_idx, timecodes);
+                                commit_and_advance_line(state, doc, line_idx);
+                                non_text_or_multi_changed = true;
+                            }
 
-                    ui.checkbox(
-                        &mut state.show_original,
-                        catalog
-                            .get("editbox-show-original")
-                            .unwrap_or("Show Original"),
+                            ui.add_space(6.0);
+                            let prev_frame_mode = state.frame_mode;
+                            ui.radio_value(
+                                &mut state.frame_mode,
+                                false,
+                                catalog.get("editbox-time").unwrap_or("Time"),
+                            );
+                            ui.radio_value(
+                                &mut state.frame_mode,
+                                true,
+                                catalog.get("editbox-frame").unwrap_or("Frame"),
+                            );
+                            if state.frame_mode != prev_frame_mode {
+                                state.dirty_time_field = None;
+                                state.focus_baseline_times = None;
+                                let (cur_start, cur_end) = state
+                                    .cached_event
+                                    .as_ref()
+                                    .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+                                sync_time_buffers(state, cur_start, cur_end, timecodes);
+                            }
+
+                            ui.checkbox(
+                                &mut state.show_original,
+                                catalog
+                                    .get("editbox-show-original")
+                                    .unwrap_or("Show Original"),
+                            );
+                        },
                     );
-                },
+                });
+            let ctrl_rect = ui_theme::snap_rect_px(ctrl_resp.response.rect, ppp);
+            let mut ctrl_edges = Vec::new();
+            let mut ctrl_buf: [egui::Shape; 2] = [egui::Shape::Noop, egui::Shape::Noop];
+            ui_theme::push_cyber_elevation_edges_ppp(
+                &mut ctrl_edges,
+                ctrl_rect,
+                ppp,
+                palette,
+                2,
+                3.0,
             );
+            if ctrl_edges.len() == 2 {
+                ctrl_buf[0] = ctrl_edges.swap_remove(0);
+                ctrl_buf[1] = ctrl_edges.swap_remove(0);
+                ui.painter().extend(ctrl_buf);
+            } else if !ctrl_edges.is_empty() {
+                ui.painter().extend(ctrl_edges);
+            }
 
             // Optional "Show Original" read-only preview.
             if state.show_original {
@@ -4709,6 +5106,7 @@ pub fn show_edit_box(
                 avail
             };
             let edit_px = ui_theme::edit_box_font_size(ui);
+            let edit_px_bits = edit_px.to_bits();
             let edit_font = if use_monospace {
                 FontId::monospace((edit_px - 0.5).max(8.0))
             } else if use_custom_editbox_font {
@@ -4757,6 +5155,7 @@ pub fn show_edit_box(
                         if let Some(ref c) = galley_cache
                             && c.generation == generation
                             && c.wrap_width_bits == wrap_bits
+                            && c.font_bits == edit_px_bits
                             && c.use_monospace == use_monospace
                             && c.enable_syntax_highlighting == enable_syntax
                             && c.pal_sig == pal_sig
@@ -4797,6 +5196,7 @@ pub fn show_edit_box(
                             old.text.clear();
                             old.text.push_str(s);
                             old.wrap_width_bits = wrap_bits;
+                            old.font_bits = edit_px_bits;
                             old.use_monospace = use_monospace;
                             old.enable_syntax_highlighting = enable_syntax;
                             old.pal_sig = pal_sig;
@@ -4808,6 +5208,7 @@ pub fn show_edit_box(
                             CachedEditGalley {
                                 text: s.to_owned(),
                                 wrap_width_bits: wrap_bits,
+                                font_bits: edit_px_bits,
                                 use_monospace,
                                 enable_syntax_highlighting: enable_syntax,
                                 pal_sig,
@@ -4855,12 +5256,32 @@ pub fn show_edit_box(
             } else {
                 Stroke::new(1.0, shade_color(rgba(palette.border), 32))
             };
-            ui.painter().rect_stroke(
+            let mut text_box_edges = Vec::new();
+            ui_theme::push_cyber_elevation_edges_ppp(
+                &mut text_box_edges,
+                text_box_rect,
+                ppp,
+                palette,
+                0,
+                2.0,
+            );
+            let stroke_shape = egui::Shape::rect_stroke(
                 text_box_rect,
                 CornerRadius::same(2),
                 border_stroke,
                 egui::StrokeKind::Inside,
             );
+            if text_box_edges.len() == 2 {
+                let tb_buf = [
+                    text_box_edges.swap_remove(0),
+                    text_box_edges.swap_remove(0),
+                    stroke_shape,
+                ];
+                ui.painter().extend(tb_buf);
+            } else {
+                text_box_edges.push(stroke_shape);
+                ui.painter().extend(text_box_edges);
+            }
 
             if a11y_enabled {
                 a11y::set_label_and_value(

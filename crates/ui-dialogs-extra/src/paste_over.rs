@@ -335,16 +335,26 @@ pub fn show_paste_over(
         };
 
         let mut action = PasteOverAction::None;
-        let strong_color = ui.visuals().strong_text_color();
         let weak_color = ui.visuals().weak_text_color();
+        let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
+        let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        let avail_w = ui.available_width();
 
-        paint_galley_label(ui, &st.heading, strong_color);
+        let bg_slot = ui.painter().add(egui::Shape::Noop);
+        let top = ui.cursor().min;
+        ui.add_space(4.0);
+        let _ = crate::hud::fast_paint_visuals_section_header(ui, &st.heading, &hud_colors, a11y);
         paint_galley_label(ui, sum_g, weak_color);
-        ui.separator();
-
+        ui.add_space(4.0);
         show_paste_over_fields(ui, &mut state.mask, st);
+        ui.add_space(4.0);
+        let card_rect = egui::Rect::from_min_max(
+            top - Vec2::new(4.0, 0.0),
+            egui::pos2(top.x + avail_w, ui.cursor().min.y),
+        );
+        crate::hud::finish_no_alloc_card_slot(ui, bg_slot, card_rect, &hud_colors, 4.0);
 
-        ui.separator();
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if fast_button(ui, &st.btn_all) {
                 state.mask = PasteOverMask::all();

@@ -3524,6 +3524,11 @@ mod tests {
             "112.5% must clamp to 100% (7), not Fit (8)"
         );
 
+        assert_eq!(
+            over.video.default_zoom_idx, 7,
+            "112.5% must clamp to 100% (7), not Fit (8)"
+        );
+
         // Aegisub Default Zoom = 7 is 100%: 0 zoom conflict and imports 7.
         let mut imp7 = ImportedSettings::default();
         imp7.video.default_zoom = 7;
@@ -3535,5 +3540,33 @@ mod tests {
         let mut over7 = s;
         over7.import_from_aegisub(&imp7);
         assert_eq!(over7.video.default_zoom_idx, 7);
+    }
+
+    #[test]
+    fn opus_15_16_legacy_auto_save_key_ignored_and_log_max_entries_clamped() {
+        let legacy_json = r#"{
+            "schema_version": 2,
+            "general": {
+                "language": "vi",
+                "auto_save": false,
+                "save_on_close": false
+            },
+            "editbox": {
+                "auto_save": false
+            },
+            "advanced": {
+                "log_max_entries": 25000
+            }
+        }"#;
+        let mut loaded = AppSettings::load_json(legacy_json).expect("legacy JSON must load");
+        assert!(!loaded.general.save_on_close);
+        assert_eq!(loaded.advanced.log_max_entries, 25_000);
+        loaded.advanced.log_max_entries = 12;
+        loaded.validate_and_clamp();
+        assert_eq!(loaded.advanced.log_max_entries, 100);
+        assert!(
+            AppSettings::default().general.save_on_close,
+            "default save_on_close remains true"
+        );
     }
 }

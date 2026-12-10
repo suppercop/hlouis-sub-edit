@@ -6,6 +6,7 @@
 //! shortcuts or automatic kanji/kana interpolation and commit all updated lines
 //! as one atomic undo batch.
 
+use crate::hud::{cyber_card, cyber_well};
 use ass_core::{KaraokeKind, OverrideItem, TagArgs, TextBlock, parse_text_blocks};
 use egui::{Color32, Key, RichText, Stroke, Ui, Vec2};
 use i18n_catalog::Catalog;
@@ -1098,9 +1099,13 @@ fn show_kanji_style_row(
     palette: &Palette,
     catalog: &Catalog,
 ) {
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-kanji-styles-header")
+            .unwrap_or("Styles & Pairs"),
+        |ui| {
             ui.columns(2, |cols| {
                 for (col_idx, (salt, lbl_key, lbl_fb, is_source)) in [
                     (
@@ -1186,7 +1191,8 @@ fn show_kanji_style_row(
                     ),
                 );
             }
-        });
+        },
+    );
 }
 
 fn show_kanji_pairing_workspace(
@@ -1195,9 +1201,13 @@ fn show_kanji_pairing_workspace(
     palette: &Palette,
     catalog: &Catalog,
 ) {
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-kanji-workspace-header")
+            .unwrap_or("Syllable Pairing"),
+        |ui| {
             let src_cursor = state.src_cursor();
             let dst_cursor = state.dst_cursor();
 
@@ -1271,20 +1281,16 @@ fn show_kanji_pairing_workspace(
             ui.add_space(8.0);
             ui.label(RichText::new(tr(catalog, "dlg-kanji-preview-label", "Preview:")).strong());
             let preview = state.preview_output_text();
-            egui::Frame::new()
-                .fill(rgba(palette.grid_bg))
-                .stroke(Stroke::new(1.0, rgba(palette.border)))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new(preview)
-                            .monospace()
-                            .color(rgba(palette.text_primary)),
-                    );
-                });
-        });
+            cyber_well(ui, palette, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(preview)
+                        .monospace()
+                        .color(rgba(palette.text_primary)),
+                );
+            });
+        },
+    );
 }
 
 fn show_kanji_toolbar(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {

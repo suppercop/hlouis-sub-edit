@@ -7,7 +7,8 @@ use egui::{
     Color32, CornerRadius, Id, Image, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
     TextureId, Ui, Vec2, WidgetInfo,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use theme::Palette;
 
 /// Number of currently stored non-resting spring states across active UI contexts.
@@ -31,6 +32,15 @@ pub const SPRING_DISABLED_OPACITY: f32 = 0.38;
 pub const SPRING_SETTLE_POS_EPS: f32 = 0.002;
 /// Settling velocity tolerance (`|vel| <= 0.005`).
 pub const SPRING_SETTLE_VEL_EPS: f32 = 0.005;
+
+/// Critically damped spring damping ratio (`zeta = 1.0`, zero overshoot — `W18-UI-02`).
+pub const CRIT_SPRING_DAMPING_RATIO: f32 = 1.0;
+/// Natural angular frequency (`rad/s`) for critically damped UI transitions (`settles < 160 ms`).
+pub const CRIT_SPRING_OMEGA_N: f32 = 62.0;
+/// Settling position threshold for normalized `0..=1` / unit critically damped transitions.
+const CRIT_SETTLE_POS_EPS: f32 = 0.0025;
+/// Settling normalized velocity threshold (`|vel| / omega_n <= 0.0025`).
+const CRIT_SETTLE_VEL_NORM_EPS: f32 = 0.0025;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SpringButtonState {
@@ -497,6 +507,232 @@ pub fn show_spring_atlas_button(
     resp
 }
 
+// ---------------------------------------------------------------------------
+// W18-UI-02: Critically Damped iOS Transitions (zeta = 1.0, settles < 160 ms)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sanitize_spring_dt(ctx: &egui::Context) -> f32 {
+    let raw_dt = ctx.input(|i| i.stable_dt);
+    if raw_dt.is_finite() && raw_dt > 0.0 {
+        raw_dt.min(0.05)
+    } else {
+        0.0
+    }
+}
+
+/// Exact analytical step for a critically damped (`zeta = 1.0`) harmonic oscillator.
+/// Guaranteed zero overshoot across arbitrary positive time steps.
+#[inline]
+fn step_critically_damped(value: &mut f32, vel: &mut f32, target: f32, dt: f32) -> bool {
+    if dt > 0.0 {
+        let omega = CRIT_SPRING_OMEGA_N;
+        let y0 = *value - target;
+        let c = *vel + omega * y0;
+        let e = (-omega * dt).exp();
+        let y1 = e * (y0 + c * dt);
+        let v1 = e * (*vel - omega * c * dt);
+        // Guard against tiny floating-point sign flip near zero.
+        if (y0 < 0.0 && y1 > 0.0) || (y0 > 0.0 && y1 < 0.0) {
+            *value = target;
+            *vel = 0.0;
+            return false;
+        }
+        *value = target + y1;
+        *vel = v1;
+    }
+
+    let pos_err = (*value - target).abs();
+    let vel_norm = vel.abs() / CRIT_SPRING_OMEGA_N;
+    let still_moving = pos_err > CRIT_SETTLE_POS_EPS || vel_norm > CRIT_SETTLE_VEL_NORM_EPS;
+    if !still_moving {
+        *value = target;
+        *vel = 0.0;
+    }
+    still_moving
+}
+
+#[derive(Debug)]
+struct CritOpenShared {
+    value_bits: AtomicU32,
+    vel_bits: AtomicU32,
+    last_pass: AtomicU64,
+    target_open: AtomicBool,
+    settled: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+struct CritOpenSlot(Arc<CritOpenShared>);
+
+impl CritOpenShared {
+    fn new(is_open: bool, pass: u64) -> Self {
+        Self {
+            value_bits: AtomicU32::new(0.0_f32.to_bits()),
+            vel_bits: AtomicU32::new(0.0_f32.to_bits()),
+            last_pass: AtomicU64::new(pass),
+            target_open: AtomicBool::new(is_open),
+            settled: AtomicBool::new(!is_open),
+        }
+    }
+}
+
+fn eval_open_close_spring(ctx: &egui::Context, slot_id: Id, is_open: bool) -> f32 {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let existing = ctx.data(|d| d.get_temp::<CritOpenSlot>(slot_id));
+
+    let Some(slot) = existing else {
+        if !is_open {
+            return 0.0;
+        }
+        let shared = Arc::new(CritOpenShared::new(true, cur_pass));
+        let dt = sanitize_spring_dt(ctx);
+        let mut val = 0.0_f32;
+        let mut vel = 0.0_f32;
+        let moving = step_critically_damped(&mut val, &mut vel, 1.0, dt);
+        val = val.clamp(0.0, 1.0);
+        shared.value_bits.store(val.to_bits(), Ordering::Relaxed);
+        shared.vel_bits.store(vel.to_bits(), Ordering::Relaxed);
+        shared.settled.store(!moving, Ordering::Relaxed);
+        if moving {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(slot_id, CritOpenSlot(shared)));
+        return val;
+    };
+
+    let s = &slot.0;
+    let prev_pass = s.last_pass.load(Ordering::Relaxed);
+    let was_target_open = s.target_open.load(Ordering::Relaxed);
+    let was_settled = s.settled.load(Ordering::Relaxed);
+    let is_new_open = is_open && cur_pass.saturating_sub(prev_pass) > 1;
+
+    // Fast path when settled in the requested polarity (0 write locks, 0 repaints, 0 allocs).
+    if !is_new_open && was_settled && was_target_open == is_open {
+        s.last_pass.store(cur_pass, Ordering::Relaxed);
+        if !is_open {
+            ctx.data_mut(|d| {
+                d.remove::<CritOpenSlot>(slot_id);
+            });
+            return 0.0;
+        }
+        return 1.0;
+    }
+
+    // Same-pass duplicate query with unchanged polarity: return cached value without double-step.
+    if !is_new_open && cur_pass > 0 && prev_pass == cur_pass && was_target_open == is_open {
+        return f32::from_bits(s.value_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    }
+
+    let (mut val, mut vel) = if is_new_open {
+        (0.0_f32, 0.0_f32)
+    } else {
+        (
+            f32::from_bits(s.value_bits.load(Ordering::Relaxed)),
+            f32::from_bits(s.vel_bits.load(Ordering::Relaxed)),
+        )
+    };
+    let target = if is_open { 1.0_f32 } else { 0.0_f32 };
+    let dt = sanitize_spring_dt(ctx);
+    let moving = step_critically_damped(&mut val, &mut vel, target, dt);
+    val = val.clamp(0.0, 1.0);
+
+    s.last_pass.store(cur_pass, Ordering::Relaxed);
+    s.target_open.store(is_open, Ordering::Relaxed);
+    s.value_bits.store(val.to_bits(), Ordering::Relaxed);
+    s.vel_bits.store(vel.to_bits(), Ordering::Relaxed);
+    s.settled.store(!moving, Ordering::Relaxed);
+
+    if moving {
+        ctx.request_repaint();
+    } else if !is_open {
+        ctx.data_mut(|d| {
+            d.remove::<CritOpenSlot>(slot_id);
+        });
+        return 0.0;
+    }
+    val
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CritTargetState {
+    value: f32,
+    vel: f32,
+    target: f32,
+    last_pass: u64,
+    settled: bool,
+}
+
+fn eval_persistent_target_spring(ctx: &egui::Context, slot_id: Id, target: f32) -> f32 {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let existing = ctx.data(|d| d.get_temp::<CritTargetState>(slot_id));
+
+    let Some(mut state) = existing else {
+        let init = CritTargetState {
+            value: target,
+            vel: 0.0,
+            target,
+            last_pass: cur_pass,
+            settled: true,
+        };
+        ctx.data_mut(|d| d.insert_temp(slot_id, init));
+        return target;
+    };
+
+    if state.settled && (state.target - target).abs() <= f32::EPSILON {
+        return state.target;
+    }
+    if cur_pass > 0 && state.last_pass == cur_pass && (state.target - target).abs() <= f32::EPSILON
+    {
+        return state.value;
+    }
+
+    state.target = target;
+    state.last_pass = cur_pass;
+    let dt = sanitize_spring_dt(ctx);
+    let moving = step_critically_damped(&mut state.value, &mut state.vel, target, dt);
+    state.settled = !moving;
+    if moving {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(slot_id, state));
+    state.value
+}
+
+/// Evaluates a zero-alloc critically damped spring (`zeta = 1.0`, settles `< 160 ms`) for
+/// modal open/close transitions (`0.0..=1.0`, returning exact `1.0` when settled open for
+/// `0.96 -> 1.0` scale and backdrop fade, and `0.0` with zero repaints at rest).
+#[must_use]
+pub fn eval_modal_open_spring(ctx: &egui::Context, id: egui::Id, is_open: bool) -> f32 {
+    eval_open_close_spring(ctx, id.with("__w18_modal_open"), is_open)
+}
+
+/// Evaluates a zero-alloc critically damped spring (`zeta = 1.0`, settles `< 160 ms`) for
+/// dropdown / context menu / `ComboBox` popup transitions (`0.0..=1.0` for `4.0 dp -> 0.0` slide
+/// and fade, snapping cleanly with `0` repaints at rest).
+#[must_use]
+pub fn eval_popup_open_spring(ctx: &egui::Context, id: egui::Id, is_open: bool) -> f32 {
+    eval_open_close_spring(ctx, id.with("__w18_popup_open"), is_open)
+}
+
+/// Evaluates a zero-alloc critically damped spring (`zeta = 1.0`, settles `< 160 ms`) smoothly
+/// tracking the active tab index as `f32`, snapping cleanly to `active_idx as f32` with `0`
+/// repaints at rest.
+#[must_use]
+pub fn eval_tab_transition_spring(ctx: &egui::Context, id: egui::Id, active_idx: usize) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let target = active_idx.min(1_000_000) as f32;
+    eval_persistent_target_spring(ctx, id.with("__w18_tab_idx"), target).max(0.0)
+}
+
+/// Evaluates a zero-alloc critically damped spring (`zeta = 1.0`, settles `< 160 ms`) for
+/// switches, checkboxes, and segmented pills (`0.0..=1.0`), snapping cleanly to exact `0.0`/`1.0`
+/// with `0` idle repaints.
+#[must_use]
+pub fn eval_toggle_spring(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    eval_persistent_target_spring(ctx, id.with("__w18_toggle"), target).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +1004,142 @@ mod tests {
             "Aqua Splash active pill must use sunlit light fill for dark icons, got {fill_col:?}"
         );
         assert_eq!(fill_col, rgba(pal.grid_selected_bg));
+    }
+
+    #[test]
+    fn w18_critically_damped_springs_settle_under_160ms_with_zero_overshoot_and_zero_idle_repaints()
+    {
+        let ctx = Context::default();
+        warmup_ctx(&ctx);
+
+        let modal_id = test_id("w18_modal_open");
+        let popup_id = test_id("w18_popup_open");
+        let tab_id = test_id("w18_tab_spring");
+        let toggle_id = test_id("w18_toggle_spring");
+        let dt = 1.0_f32 / 60.0;
+
+        // Initialize tab at 0 and toggle at false -> immediately settled, 0 repaints.
+        let mut init_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                predicted_dt: dt,
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(eval_tab_transition_spring(ui.ctx(), tab_id, 0), 0.0);
+                assert_eq!(eval_toggle_spring(ui.ctx(), toggle_id, false), 0.0);
+            },
+        );
+        init_out.textures_delta.clear();
+        assert!(!ctx.has_requested_repaint());
+
+        // Trigger all 4 transitions and verify < 160 ms settle (<= 9 frames = 150 ms) & 0 overshoot.
+        let mut prev = [0.0_f32; 4];
+        let mut settled_at_150ms = false;
+        for frame in 0..12 {
+            let mut vals = [0.0_f32; 4];
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                    predicted_dt: dt,
+                    ..Default::default()
+                },
+                |ui| {
+                    vals = [
+                        eval_modal_open_spring(ui.ctx(), modal_id, true),
+                        eval_popup_open_spring(ui.ctx(), popup_id, true),
+                        eval_tab_transition_spring(ui.ctx(), tab_id, 1),
+                        eval_toggle_spring(ui.ctx(), toggle_id, true),
+                    ];
+                },
+            );
+            out.textures_delta.clear();
+            for i in 0..4 {
+                assert!(
+                    (0.0..=1.0).contains(&vals[i]) && vals[i] >= prev[i],
+                    "overshoot/regression spring[{i}] frame {frame}: {} < {}",
+                    vals[i],
+                    prev[i]
+                );
+            }
+            prev = vals;
+            if frame == 8 {
+                assert!(vals.iter().all(|&v| (v - 1.0).abs() < f32::EPSILON));
+                settled_at_150ms = !out
+                    .viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero());
+            }
+        }
+        assert!(settled_at_150ms);
+
+        // Resting frame requests 0 repaints and stays at exact 1.0.
+        let mut rest_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                predicted_dt: dt,
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(eval_modal_open_spring(ui.ctx(), modal_id, true), 1.0);
+                assert_eq!(eval_popup_open_spring(ui.ctx(), popup_id, true), 1.0);
+                assert_eq!(eval_tab_transition_spring(ui.ctx(), tab_id, 1), 1.0);
+                assert_eq!(eval_toggle_spring(ui.ctx(), toggle_id, true), 1.0);
+            },
+        );
+        rest_out.textures_delta.clear();
+        assert!(!ctx.has_requested_repaint());
+    }
+
+    #[test]
+    fn w18_modal_reopen_after_gap_and_toggle_off_snap_cleanly() {
+        let ctx = Context::default();
+        warmup_ctx(&ctx);
+        let modal_id = test_id("w18_modal_reopen");
+        let toggle_id = test_id("w18_toggle_off");
+        let dt = 1.0_f32 / 60.0;
+        let run_step = |f: &mut dyn FnMut(&mut Ui)| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                    predicted_dt: dt,
+                    ..Default::default()
+                },
+                f,
+            );
+            out.textures_delta.clear();
+        };
+
+        for _ in 0..10 {
+            run_step(&mut |ui| {
+                let _ = eval_modal_open_spring(ui.ctx(), modal_id, true);
+                let _ = eval_toggle_spring(ui.ctx(), toggle_id, true);
+            });
+        }
+        for _ in 0..2 {
+            run_step(&mut |_| {});
+        }
+        let mut reopen_m = 1.0_f32;
+        run_step(&mut |ui| {
+            reopen_m = eval_modal_open_spring(ui.ctx(), modal_id, true);
+        });
+        assert!(reopen_m > 0.0 && reopen_m < 0.9, "got {reopen_m}");
+
+        let mut off_prev = 1.0_f32;
+        for frame in 0..10 {
+            let mut tg = 1.0_f32;
+            run_step(&mut |ui| {
+                tg = eval_toggle_spring(ui.ctx(), toggle_id, false);
+            });
+            assert!((0.0..=1.0).contains(&tg) && tg <= off_prev);
+            off_prev = tg;
+            if frame == 8 {
+                assert_eq!(tg, 0.0);
+                assert!(
+                    !ctx.has_requested_repaint(),
+                    "toggle-off spring must clear all egui repaints by 150 ms (< 160 ms)"
+                );
+            }
+        }
     }
 }

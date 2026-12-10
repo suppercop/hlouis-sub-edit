@@ -502,7 +502,9 @@ impl VectorClipPath {
                 }
                 false
             }
-            VectorVertexKind::Spline => self.convert_spline_to_bezier_at(index),
+            VectorVertexKind::Spline | VectorVertexKind::SplineExtend => {
+                self.convert_spline_to_bezier_at(index)
+            }
             _ => false,
         }
     }
@@ -581,11 +583,21 @@ impl VectorClipPath {
     /// - `B2 = (S1 + 2*S2) / 3`
     /// - `B3 = (S1 + 4*S2 + S3) / 6`
     pub fn convert_spline_to_bezier_at(&mut self, index: usize) -> bool {
-        if index >= self.vertices.len() || self.vertices[index].kind != VectorVertexKind::Spline {
+        if index >= self.vertices.len()
+            || !matches!(
+                self.vertices[index].kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            )
+        {
             return false;
         }
         let mut run_start = index;
-        while run_start > 0 && self.vertices[run_start - 1].kind == VectorVertexKind::Spline {
+        while run_start > 0
+            && matches!(
+                self.vertices[run_start - 1].kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            )
+        {
             run_start -= 1;
         }
         if run_start == 0 || self.vertices[run_start - 1].kind == VectorVertexKind::SplineClose {
@@ -593,7 +605,10 @@ impl VectorClipPath {
         }
         let mut run_end = run_start;
         while run_end < self.vertices.len()
-            && self.vertices[run_end].kind == VectorVertexKind::Spline
+            && matches!(
+                self.vertices[run_end].kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            )
         {
             run_end += 1;
         }
@@ -601,52 +616,49 @@ impl VectorClipPath {
         if spline_count < 3 {
             return false;
         }
-
-        // Collect all control points of the run: [s0, s1, ..., s_n]
-        let mut pts = Vec::with_capacity(spline_count + 1);
-        pts.push(self.vertices[run_start - 1].pos);
-        for v in &self.vertices[run_start..run_end] {
-            pts.push(v.pos);
-        }
-
-        // Convert every cubic B-spline span. A run with `k` Spline vertices (`pts.len() == k + 1`)
-        // defines `k - 2` cubic Bezier spans (for `k == 3`, 1 span; for `k > 3`, `k - 2` spans).
-        let span_count = spline_count - 2;
-        let first_s0 = pts[0];
-        let first_s1 = pts[1];
-        let first_s2 = pts[2];
-        let b0 = Vec2::new(
-            (first_s0.x + 4.0 * first_s1.x + first_s2.x) / 6.0,
-            (first_s0.y + 4.0 * first_s1.y + first_s2.y) / 6.0,
+        let closed = self
+            .vertices
+            .get(run_end)
+            .is_some_and(|v| v.kind == VectorVertexKind::SplineClose);
+        let span_cap = if closed {
+            1 + spline_count
+        } else {
+            spline_count - 2
+        };
+        let mut first_b0 = None;
+        let mut replacement = Vec::with_capacity(span_cap * 3);
+        visit_bspline_spans(
+            &self.vertices,
+            run_start - 1,
+            run_start,
+            run_end,
+            closed,
+            |span| {
+                if first_b0.is_none() {
+                    first_b0 = Some(span.bezier[0]);
+                }
+                replacement.push(VectorVertex {
+                    kind: VectorVertexKind::BezierCtrl1,
+                    pos: span.bezier[1],
+                });
+                replacement.push(VectorVertex {
+                    kind: VectorVertexKind::BezierCtrl2,
+                    pos: span.bezier[2],
+                });
+                replacement.push(VectorVertex {
+                    kind: VectorVertexKind::BezierEnd,
+                    pos: span.bezier[3],
+                });
+            },
         );
-        let mut replacement = Vec::with_capacity(span_count * 3);
-        for w in 0..span_count {
-            let s1 = pts[w + 1];
-            let s2 = pts[w + 2];
-            let s3 = pts[w + 3];
-            let b1 = Vec2::new((2.0 * s1.x + s2.x) / 3.0, (2.0 * s1.y + s2.y) / 3.0);
-            let b2 = Vec2::new((s1.x + 2.0 * s2.x) / 3.0, (s1.y + 2.0 * s2.y) / 3.0);
-            let b3 = Vec2::new(
-                (s1.x + 4.0 * s2.x + s3.x) / 6.0,
-                (s1.y + 4.0 * s2.y + s3.y) / 6.0,
-            );
-            replacement.push(VectorVertex {
-                kind: VectorVertexKind::BezierCtrl1,
-                pos: b1,
-            });
-            replacement.push(VectorVertex {
-                kind: VectorVertexKind::BezierCtrl2,
-                pos: b2,
-            });
-            replacement.push(VectorVertex {
-                kind: VectorVertexKind::BezierEnd,
-                pos: b3,
-            });
-        }
+        let Some(b0) = first_b0 else {
+            return false;
+        };
+        let splice_end = if closed { run_end + 1 } else { run_end };
 
         if self.vertices[run_start - 1].kind == VectorVertexKind::Move {
             self.vertices[run_start - 1].pos = b0;
-            self.vertices.splice(run_start..run_end, replacement);
+            self.vertices.splice(run_start..splice_end, replacement);
         } else {
             let mut with_move = Vec::with_capacity(replacement.len() + 1);
             with_move.push(VectorVertex {
@@ -654,7 +666,7 @@ impl VectorClipPath {
                 pos: b0,
             });
             with_move.extend(replacement);
-            self.vertices.splice(run_start..run_end, with_move);
+            self.vertices.splice(run_start..splice_end, with_move);
         }
         self.raw_original = None;
         true
@@ -1881,5 +1893,60 @@ mod tests {
             Some(VectorVertexKind::SplineClose),
             "must never insert Line after SplineClose"
         );
+    }
+
+    #[test]
+    fn opus48_convert_mode_handles_spline_extend_and_spline_close_without_orphans() {
+        let src = "m 0 0 s 100 0 100 100 0 100 p -50 50 c";
+        let orig = VectorClipPath::parse(src, false);
+        assert_eq!(orig.vertices.len(), 6);
+        assert_eq!(orig.vertices[4].kind, VectorVertexKind::SplineExtend);
+        assert_eq!(orig.vertices[5].kind, VectorVertexKind::SplineClose);
+
+        // Collect all reference B-spline Bezier spans (5 cyclic closed spans).
+        let mut expected_spans = Vec::new();
+        visit_bspline_spans(&orig.vertices, 0, 1, 5, true, |span| {
+            expected_spans.push(span.bezier);
+        });
+        assert_eq!(expected_spans.len(), 5);
+
+        // Clicking EITHER a `SplineExtend` vertex (index 4) OR a `Spline` vertex (index 2) must
+        // convert the entire `s ... p ... c` run cleanly into 5 Bezier segments with zero orphan `p`/`c`.
+        for click_idx in [4usize, 2usize] {
+            let mut path = orig.clone();
+            assert!(
+                path.convert_segment_at(click_idx),
+                "convert_segment_at({click_idx}) must succeed"
+            );
+            assert!(
+                !path.vertices.iter().any(|v| matches!(
+                    v.kind,
+                    VectorVertexKind::Spline
+                        | VectorVertexKind::SplineExtend
+                        | VectorVertexKind::SplineClose
+                )),
+                "orphaned spline vertex remained: {:?}",
+                path.vertices
+            );
+            let mut tag = String::new();
+            path.write_tag_into(&mut tag);
+            assert!(
+                !tag.contains(" p ") && !tag.ends_with(" c)") && !tag.contains(" c "),
+                "orphaned p/c token in {tag}"
+            );
+            // Move + 5 * 3 Bezier vertices = 16 vertices total, closing back onto Move.
+            assert_eq!(path.vertices.len(), 16);
+            assert_eq!(path.vertices[0].kind, VectorVertexKind::Move);
+            assert!((path.vertices[0].pos.x - expected_spans[0][0].x).abs() < 1e-9);
+            assert!((path.vertices[0].pos.y - expected_spans[0][0].y).abs() < 1e-9);
+            assert!((path.vertices[15].pos.x - expected_spans[4][3].x).abs() < 1e-9);
+            assert!((path.vertices[15].pos.y - expected_spans[4][3].y).abs() < 1e-9);
+            for (s_idx, span) in expected_spans.iter().enumerate() {
+                let base = 1 + s_idx * 3;
+                assert!((path.vertices[base].pos.x - span[1].x).abs() < 1e-9);
+                assert!((path.vertices[base + 1].pos.x - span[2].x).abs() < 1e-9);
+                assert!((path.vertices[base + 2].pos.x - span[3].x).abs() < 1e-9);
+            }
+        }
     }
 }

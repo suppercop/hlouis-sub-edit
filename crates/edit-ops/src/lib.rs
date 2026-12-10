@@ -363,7 +363,7 @@ fn is_strictly_ascending_in_bounds(selected: &[usize], count: usize) -> bool {
     selected.windows(2).all(|w| w[0] < w[1])
 }
 
-/// Swaps two events by index.
+/// Swaps two events by index (preserving `{=<id>}` fold markers if present).
 ///
 /// # Errors
 /// Returns [`EditOpsError`] if `[Events]` is missing or either index is out of bounds.
@@ -391,51 +391,39 @@ pub fn swap_lines(
     if index_a == index_b {
         return Ok(EditCommand::Batch(Vec::new()));
     }
-    let Some(ev_a) = sec.get_event(index_a) else {
+    if sec.get_event(index_a).is_none() {
         return Err(EditOpsError::IndexOutOfBounds {
             index: index_a,
             count,
         });
-    };
-    let Some(ev_b) = sec.get_event(index_b) else {
-        return Err(EditOpsError::IndexOutOfBounds {
-            index: index_b,
-            count,
-        });
-    };
-    Ok(EditCommand::Batch(vec![
-        EditCommand::ModifyEvent {
-            index: index_a,
-            before: Box::new(ev_a.clone()),
-            after: Box::new(ev_b.clone()),
-        },
-        EditCommand::ModifyEvent {
-            index: index_b,
-            before: Box::new(ev_b.clone()),
-            after: Box::new(ev_a.clone()),
-        },
-    ]))
-}
-
-fn emit_range_permutation(sec: &EventsSection, min_i: usize, perm: &[usize]) -> EditCommand {
-    let mut cmds = Vec::new();
-    for (offset, &src_idx) in perm.iter().enumerate() {
-        let dst_idx = min_i + offset;
-        if src_idx != dst_idx
-            && let (Some(before_ev), Some(after_ev)) =
-                (sec.get_event(dst_idx), sec.get_event(src_idx))
-        {
-            cmds.push(EditCommand::ModifyEvent {
-                index: dst_idx,
-                before: Box::new(before_ev.clone()),
-                after: Box::new(after_ev.clone()),
-            });
-        }
     }
-    EditCommand::Batch(cmds)
+    if sec.get_event(index_b).is_none() {
+        return Err(EditOpsError::IndexOutOfBounds {
+            index: index_b,
+            count,
+        });
+    }
+    let mut full_order: Vec<usize> = (0..count).collect();
+    full_order.swap(index_a, index_b);
+    Ok(ass_core::wrap_move_command_preserving_folds(
+        script,
+        EditCommand::PermuteEvents(full_order),
+    ))
 }
 
-/// Moves the selected lines up by one row (preserving relative order; no-op if row 0 is selected).
+fn emit_window_permutation_preserving_folds(
+    script: &ScriptFile,
+    count: usize,
+    min_i: usize,
+    perm: &[usize],
+) -> EditCommand {
+    let mut full_order: Vec<usize> = (0..count).collect();
+    full_order[min_i..min_i + perm.len()].copy_from_slice(perm);
+    ass_core::wrap_move_command_preserving_folds(script, EditCommand::PermuteEvents(full_order))
+}
+
+/// Moves the selected lines up by one row (preserving relative order and `{=<id>}` folds; no-op
+/// if row 0 is selected).
 ///
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
@@ -446,7 +434,8 @@ pub fn move_selection_up(
     let sec = script
         .events_section()
         .ok_or(EditOpsError::MissingEventsSection)?;
-    let idxs = normalize_selection(selected, sec.event_count());
+    let count = sec.event_count();
+    let idxs = normalize_selection(selected, count);
     if idxs.is_empty() || idxs[0] == 0 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
@@ -465,11 +454,13 @@ pub fn move_selection_up(
             is_sel.swap(pos, pos - 1);
         }
     }
-    Ok(emit_range_permutation(sec, min_i, &perm))
+    Ok(emit_window_permutation_preserving_folds(
+        script, count, min_i, &perm,
+    ))
 }
 
-/// Moves the selected lines down by one row (preserving relative order; no-op if last row is
-/// selected).
+/// Moves the selected lines down by one row (preserving relative order and `{=<id>}` folds; no-op
+/// if last row is selected).
 ///
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
@@ -500,7 +491,9 @@ pub fn move_selection_down(
             is_sel.swap(pos, pos + 1);
         }
     }
-    Ok(emit_range_permutation(sec, min_i, &perm))
+    Ok(emit_window_permutation_preserving_folds(
+        script, count, min_i, &perm,
+    ))
 }
 
 /// Sets `EventKind::Comment` on all selected lines that are not already comments.
@@ -1817,5 +1810,64 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         let parsed_ws = parse_clipboard_lines("   \n\t\nHello\n  \r\n");
         assert_eq!(parsed_ws.len(), 1);
         assert_eq!(parsed_ws[0].text(), "Hello");
+    }
+
+    #[test]
+    fn opus_33_move_and_swap_preserve_and_unwrap_extradata_folds() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,20
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 0
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Fold Start
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Fold End
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Line 3
+";
+        let mut script = ass_core::parse_ass(raw).value;
+        ass_core::write_folds(
+            &mut script,
+            &[ass_core::FoldRange {
+                id: 1,
+                start: 1,
+                end: 2,
+                collapsed: false,
+            }],
+        );
+
+        // Moving the whole fold block [1, 2] up shifts fold cleanly to 0..=1.
+        let mut s_block = script.clone();
+        let mv_block = move_selection_up(&s_block, &[1, 2]).expect("move block up");
+        mv_block.apply(&mut s_block).expect("apply move block up");
+        let block_folds = ass_core::extract_folds(&s_block);
+        assert_eq!(block_folds.len(), 1);
+        assert_eq!((block_folds[0].start, block_folds[0].end), (0, 1));
+        assert!(
+            s_block
+                .events()
+                .next()
+                .expect("0")
+                .text()
+                .starts_with("{=1}Fold Start")
+        );
+
+        // Moving only the end row [2] up above Fold Start drops the broken fold instead of inverting it.
+        let mut s_split = script.clone();
+        let mv_split = move_selection_up(&s_split, &[2]).expect("move split up");
+        mv_split.apply(&mut s_split).expect("apply move split");
+        assert_eq!(ass_core::extract_folds(&s_split), []);
+        assert!(s_split.events().all(|e| !e.text().starts_with("{=")));
+
+        // Swapping row 1 with row 2 drops/unwraps the inverted fold cleanly.
+        let mut s_swap = script;
+        let swap_cmd = swap_lines(&s_swap, 1, 2).expect("swap");
+        swap_cmd.apply(&mut s_swap).expect("apply swap");
+        assert_eq!(ass_core::extract_folds(&s_swap), []);
+        assert!(s_swap.events().all(|e| !e.text().starts_with("{=")));
     }
 }

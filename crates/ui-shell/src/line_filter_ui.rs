@@ -1,15 +1,10 @@
 //! Grid line-filter (`All` / `Dialogue` / `Karaoke`) UI helpers, per-file persistence,
-//! `[Script Info]` style-class override commits, and zero-allocation cached status-bar formatting.
+//! and zero-allocation cached status-bar formatting (`W18-UI-14`: permanent `Auto` line class).
 
 use crate::AppShell;
-use ass_core::EditCommand;
-use ass_core::line_class_meta::{
-    LINE_CLASS_INFO_KEY, format_style_class_overrides, read_style_class_overrides,
-};
-use document::CommitType;
 use i18n_catalog::Locale;
 use std::path::Path;
-use ui_grid::{LineFilter, StyleClassOverride};
+use ui_grid::LineFilter;
 
 /// Cached status-bar badge string for active line filtering (0 heap allocs per frame).
 #[derive(Debug, Default)]
@@ -94,54 +89,6 @@ impl AppShell {
             .and_then(|tok| LineFilter::from_token(tok))
             .unwrap_or(LineFilter::All);
         self.grid.set_line_filter(mode, self.doc.script());
-        self.grid.scroll_to_active();
-        let sel = self.grid.model.selected_indices();
-        let act = self
-            .grid
-            .model
-            .active_row()
-            .or_else(|| sel.first().copied());
-        self.doc.set_selection(act, &sel);
-    }
-
-    /// Sets a manual per-style line-class override (`Auto` / `Dialogue` / `Karaoke`) for the style
-    /// of `row`, persisting it into `[Script Info]` via undoable `EditCommand::SetScriptInfo` so
-    /// it survives save/load and stays untouched in Aegisub 3.5.1.
-    pub fn set_style_class_override_for_row(&mut self, row: usize, mode: StyleClassOverride) {
-        let Some(style_name) = self
-            .doc
-            .script()
-            .events_section()
-            .and_then(|sec| sec.get_event(row))
-            .map(|ev| ev.style().to_owned())
-        else {
-            return;
-        };
-
-        let mut map = read_style_class_overrides(self.doc.script());
-        let before_str = format_style_class_overrides(&map);
-        let before = (!before_str.is_empty()).then_some(before_str);
-        if mode == StyleClassOverride::Auto {
-            map.remove(&style_name);
-        } else {
-            map.insert(style_name.clone(), mode);
-        }
-        let after_str = format_style_class_overrides(&map);
-        let after = (!after_str.is_empty()).then_some(after_str);
-
-        if before != after {
-            let _ = self.doc.commit(
-                "set style line class",
-                EditCommand::SetScriptInfo {
-                    key: LINE_CLASS_INFO_KEY.to_owned(),
-                    before,
-                    after,
-                },
-                CommitType::SCRIPT_INFO,
-            );
-        }
-
-        self.grid.model.set_style_class_override(&style_name, mode);
         self.grid.scroll_to_active();
         let sel = self.grid.model.selected_indices();
         let act = self

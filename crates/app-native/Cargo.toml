@@ -26,6 +26,7 @@ ass-core = { path = "../ass-core" }
 settings = { path = "../settings" }
 spectrum = { path = "../spectrum" }
 theme = { path = "../theme" }
+ui-dialogs-extra = { path = "../ui-dialogs-extra" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -42,7 +43,6 @@ windows = { version = "0.62", features = [
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 pollster = "1"
 tempfile = "3"
-ui-dialogs-extra = { path = "../ui-dialogs-extra" }
 
 [lints]
 workspace = true

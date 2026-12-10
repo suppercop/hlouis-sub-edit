@@ -489,6 +489,7 @@ impl DocumentController {
     }
 
     fn apply_selection_state(&mut self, active: Option<usize>, selected: &[usize]) {
+        self.undo.break_coalescing();
         let count = self
             .script
             .events_section()
@@ -536,6 +537,7 @@ impl DocumentController {
     /// Fast path for pre-sorted, deduplicated, in-bounds selection lists (`select_all()`, etc.)
     /// avoiding `sort_unstable()`, `dedup()`, and redundant bounds scans.
     pub fn set_selection_presorted(&mut self, active: Option<usize>, sorted_unique: Vec<usize>) {
+        self.undo.break_coalescing();
         if let Err(err) = self.flush_amend_for_selection(active) {
             eprintln!("document: set_selection_presorted failed to flush pending amend: {err}");
             self.last_flush_error = Some(err.to_string());
@@ -609,6 +611,13 @@ impl DocumentController {
     #[inline]
     pub fn mark_autosaved(&mut self) {
         self.autosave_dirty = false;
+    }
+
+    /// Last observed file metadata stamp on disk, if saved or loaded from a backing file.
+    #[inline]
+    #[must_use]
+    pub const fn disk_stamp(&self) -> Option<DiskStamp> {
+        self.last_disk_stamp
     }
 
     /// Current file path, if saved or loaded from disk.
@@ -821,6 +830,14 @@ impl DocumentController {
         self.amend_state.is_none() && self.undo.redo_len() > 0
     }
 
+    /// Whether the underlying undo stack holds any redo entries, regardless of an active
+    /// un-flushed amend buffer (`Opus #9`).
+    #[inline]
+    #[must_use]
+    pub fn has_redo_entries(&self) -> bool {
+        self.undo.redo_len() > 0
+    }
+
     /// Commits an [`EditCommand`] with a human-readable description and [`CommitType`] mask,
     /// flushing any open amend first and notifying listeners.
     ///
@@ -916,7 +933,9 @@ impl DocumentController {
                 .descs
                 .get(self.desc_cursor - 1)
                 .is_some_and(|e| e.desc == desc_str);
-        if !same_desc {
+        // Never coalesce over the entry matching `saved_undo_depth` (or across a changed description):
+        // mutating a saved undo entry in place destroys the clean save point and breaks `is_dirty()`.
+        if !same_desc || self.saved_undo_depth == Some(self.undo.undo_len()) {
             self.undo.break_coalescing();
         }
         let prev_len = self.undo.undo_len();
@@ -927,7 +946,7 @@ impl DocumentController {
         let new_len = self.undo.undo_len();
         if coalesced {
             if new_len < prev_len {
-                self.trim_after_eviction(prev_len, new_len);
+                self.trim_after_eviction_exact(prev_len - new_len, new_len);
             }
             self.dirty = true;
         } else {
@@ -1094,8 +1113,7 @@ impl DocumentController {
 
     #[cold]
     #[inline(never)]
-    fn trim_after_eviction(&mut self, prev_len: usize, new_len: usize) {
-        let evicted = (prev_len + 1).saturating_sub(new_len);
+    fn trim_after_eviction_exact(&mut self, evicted: usize, new_len: usize) {
         if evicted > 0 {
             self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
         }
@@ -1104,6 +1122,12 @@ impl DocumentController {
             let _ = self.descs.pop_front();
             self.desc_cursor -= 1;
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trim_after_eviction(&mut self, prev_len: usize, new_len: usize) {
+        self.trim_after_eviction_exact((prev_len + 1).saturating_sub(new_len), new_len);
     }
 
     #[inline(never)]
@@ -1285,6 +1309,7 @@ impl DocumentController {
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
         self.flush_amend()?;
+        self.undo.break_coalescing();
         let bytes = serialize_ass_bytes(&self.script);
         let meta = if durability_sync {
             write_atomic_with_durability(dest, &bytes, true)?
@@ -1410,6 +1435,7 @@ impl DocumentController {
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
         self.flush_amend()?;
+        self.undo.break_coalescing();
         let meta = if durability_sync {
             write_atomic_with_durability(dest, bytes, true)?
         } else {
@@ -1441,6 +1467,7 @@ impl DocumentController {
         has_bom: bool,
         stamp: Option<DiskStamp>,
     ) {
+        self.undo.break_coalescing();
         self.path = Some(dest.to_path_buf());
         encoding.clone_into(&mut self.encoding);
         encoding.clone_into(&mut self.detected_encoding);
@@ -2313,5 +2340,105 @@ mod tests {
                 .effect(),
             ""
         );
+    }
+
+    #[test]
+    fn opus_04_09_coalescing_breaks_at_save_and_selection_and_has_redo_entries() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Line 1",
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("coalesce_save.ass");
+        let mut doc = DocumentController::new(script);
+        doc.save_as(&file).expect("init save");
+
+        let commit_actor = |doc: &mut DocumentController, actor: &str| {
+            let before = doc
+                .script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .clone();
+            let mut after = before.clone();
+            after.set_name(actor.to_owned());
+            doc.commit_coalesced(
+                "change actor",
+                EditCommand::ModifyEvent {
+                    index: 0,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+                CommitType::TEXT,
+            )
+            .expect("commit_coalesced");
+        };
+
+        // Type "A" -> "AB", save without leaving field, then type "ABC".
+        commit_actor(&mut doc, "A");
+        commit_actor(&mut doc, "AB");
+        assert_eq!(doc.undo_len(), 1);
+        doc.save_as(&file).expect("save AB");
+        assert!(!doc.is_dirty());
+
+        commit_actor(&mut doc, "ABC");
+        assert_eq!(
+            doc.undo_len(),
+            2,
+            "typing after save must start a new undo entry instead of overwriting saved step"
+        );
+        assert!(doc.is_dirty());
+
+        // Undo returns to saved "AB" cleanly (!is_dirty), redo returns to unsaved "ABC" (is_dirty).
+        assert!(doc.undo().expect("undo ABC").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .name(),
+            "AB"
+        );
+        assert!(!doc.is_dirty());
+
+        assert!(doc.redo().expect("redo ABC").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .name(),
+            "ABC"
+        );
+        assert!(doc.is_dirty());
+
+        // Selection switch breaks coalescing.
+        doc.set_selection(Some(1), &[1]);
+        commit_actor(&mut doc, "ABCD");
+        assert_eq!(doc.undo_len(), 3);
+
+        // Opus #9: has_redo_entries reflects undo stack redo entries even while amend_text is active.
+        doc.undo().expect("undo ABCD");
+        assert!(doc.can_redo());
+        assert!(doc.has_redo_entries());
+        doc.amend_text(0, "typing", "Temporary").expect("amend");
+        assert!(!doc.can_redo());
+        assert!(doc.has_redo_entries());
+        doc.amend_text(0, "typing", "Line 0").expect("revert amend");
+        doc.flush_amend().expect("noop flush");
+        assert!(doc.can_redo());
+        assert!(doc.has_redo_entries());
+        assert!(doc.disk_stamp().is_some());
     }
 }

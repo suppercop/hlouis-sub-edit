@@ -235,22 +235,180 @@ fn dialogue_events(script: &ScriptFile) -> Vec<(usize, &AssEvent)> {
         .collect()
 }
 
+#[inline]
+fn push_clean_csv(buf: &mut String, s: &str) {
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            buf.push(ch);
+        }
+    }
+}
+
+#[inline]
+fn push_clean_ass_text(buf: &mut String, s: &str) {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            buf.push_str(r"\N");
+        } else if ch == '\n' {
+            buf.push_str(r"\N");
+        } else {
+            buf.push(ch);
+        }
+    }
+}
+
 /// Appends `ev` to `buf` as a single `Dialogue:` line.
 fn write_dialogue_line(buf: &mut String, ev: &AssEvent) {
-    let _ = writeln!(
+    let _ = write!(
         buf,
-        "Dialogue: {},{},{},{},{},{},{},{},{},{}",
+        "Dialogue: {},{},{},",
         ev.layer(),
         ev.start().to_ass_string(),
         ev.end().to_ass_string(),
-        ev.style(),
-        ev.name(),
+    );
+    push_clean_csv(buf, ev.style());
+    buf.push(',');
+    push_clean_csv(buf, ev.name());
+    let _ = write!(
+        buf,
+        ",{},{},{},",
         ev.margin_l(),
         ev.margin_r(),
         ev.margin_v(),
-        ev.effect(),
-        ev.text(),
     );
+    push_clean_csv(buf, ev.effect());
+    buf.push(',');
+    push_clean_ass_text(buf, ev.text());
+    buf.push('\n');
+}
+
+/// Appends an unconditionally opaque centered probe event carrying `(ev.layer, ev.start, ev.end,
+/// ev.style)` so `[Start, End)` frame-boundary checks never misfire on `\fad` / `\t` / `\move`.
+fn write_opaque_probe_line(buf: &mut String, ev: &AssEvent) {
+    let _ = write!(
+        buf,
+        "Dialogue: {},{},{},",
+        ev.layer(),
+        ev.start().to_ass_string(),
+        ev.end().to_ass_string(),
+    );
+    push_clean_csv(buf, ev.style());
+    buf.push_str(r",,1,1,1,,{\an5\alpha&H00&\1a&H00&\3a&H00&\4a&H00&\fscx100\fscy100}X");
+    buf.push('\n');
+}
+
+fn check_single_event(
+    renderer: &mut AssSubRenderer,
+    pts_ms: &[i64],
+    timecodes: &Timecodes,
+    index: usize,
+    ev: &AssEvent,
+    event_line: &mut String,
+) -> Result<EventResult, FrameCheckError> {
+    let nframes = pts_ms.len();
+    let last_index = u32::try_from(nframes - 1).unwrap_or(u32::MAX);
+    let first_pts_ms = pts_ms[0];
+    let start_cs = ev.start().as_cs();
+    let end_cs = ev.end().as_cs();
+    let first = timecodes.time_cs_to_frame(start_cs, TimeType::Start);
+    let mut result = EventResult {
+        index,
+        start_cs,
+        end_cs,
+        first_frame: first,
+        last_frame: None,
+        verdict: Verdict::Ok,
+        text_preview: ev.text().chars().take(40).collect(),
+    };
+    if first as usize >= nframes {
+        result.verdict = Verdict::BeyondVideo;
+        return Ok(result);
+    }
+    // An event ending at or before the first frame's PTS spans zero frames (Timecodes::End
+    // clamps times <= pts_ms[0] to frame 0).
+    if end_cs <= start_cs || i64::from(end_cs) * 10 <= first_pts_ms {
+        result.verdict = Verdict::ZeroFrames;
+        return Ok(result);
+    }
+    // `End` gives the last frame strictly before the end time; an event that ends before the
+    // next frame boundary after its start spans no frame at all.
+    let last = timecodes.time_cs_to_frame(end_cs, TimeType::End);
+    if last < first {
+        result.verdict = Verdict::ZeroFrames;
+        return Ok(result);
+    }
+    let last = last.min(last_index);
+    result.last_frame = Some(last);
+
+    event_line.clear();
+    write_dialogue_line(event_line, ev);
+    renderer.replace_events_raw(event_line)?;
+    let present = |r: &mut AssSubRenderer, frame: u32| -> Result<bool, FrameCheckError> {
+        let t = pts_ms[frame as usize];
+        // ASS timestamps are non-negative; negative video PTS precedes frame 0.
+        Ok(t >= 0 && r.has_bitmaps_at(t))
+    };
+
+    let on_first = present(renderer, first)?;
+    let on_last = if last == first {
+        on_first
+    } else {
+        present(renderer, last)?
+    };
+    let before_first = first > 0 && present(renderer, first - 1)?;
+    let after_last = last < last_index && present(renderer, last + 1)?;
+    if !on_first && !on_last && !before_first && !after_last {
+        let on_mid = if last > first + 1 {
+            present(renderer, first + (last - first) / 2)?
+        } else {
+            let mid_ms = (i64::from(start_cs) + i64::from(end_cs)) * 5;
+            mid_ms >= 0 && renderer.has_bitmaps_at(mid_ms)
+        };
+        if !on_mid {
+            result.verdict = Verdict::NoBitmap;
+            return Ok(result);
+        }
+    }
+
+    let (eff_on_first, eff_before_first, eff_on_last, eff_after_last) =
+        if on_first && on_last && !before_first && !after_last {
+            (true, false, true, false)
+        } else {
+            event_line.clear();
+            write_opaque_probe_line(event_line, ev);
+            renderer.replace_events_raw(event_line)?;
+            let pf = present(renderer, first)?;
+            let pl = if last == first {
+                pf
+            } else {
+                present(renderer, last)?
+            };
+            let pb = first > 0 && present(renderer, first - 1)?;
+            let pa = last < last_index && present(renderer, last + 1)?;
+            (pf, pb, pl, pa)
+        };
+
+    let mut bad = Vec::new();
+    if !eff_on_first {
+        bad.push(Mismatch::MissingOnFirst);
+    }
+    if eff_before_first {
+        bad.push(Mismatch::PresentBeforeFirst);
+    }
+    if !eff_on_last {
+        bad.push(Mismatch::MissingOnLast);
+    }
+    if eff_after_last {
+        bad.push(Mismatch::PresentAfterLast);
+    }
+    if !bad.is_empty() {
+        result.verdict = Verdict::Mismatch(bad);
+    }
+    Ok(result)
 }
 
 /// Runs the self-check against the frame timestamps `pts_ms` of a `width`x`height` video.
@@ -274,100 +432,20 @@ pub fn check_script(
     let mut renderer = AssSubRenderer::new(width, height)?;
     renderer.load_ass_memory(&ass_buf)?;
     let mut event_line = String::with_capacity(256);
-    let nframes = pts_ms.len();
-    let last_index = u32::try_from(nframes - 1).unwrap_or(u32::MAX);
-    let first_pts_ms = pts_ms[0];
     let mut results = Vec::with_capacity(events.len());
-
     for (index, ev) in events {
-        let start_cs = ev.start().as_cs();
-        let end_cs = ev.end().as_cs();
-        let first = timecodes.time_cs_to_frame(start_cs, TimeType::Start);
-        let mut result = EventResult {
+        results.push(check_single_event(
+            &mut renderer,
+            pts_ms,
+            timecodes,
             index,
-            start_cs,
-            end_cs,
-            first_frame: first,
-            last_frame: None,
-            verdict: Verdict::Ok,
-            text_preview: ev.text().chars().take(40).collect(),
-        };
-        if first as usize >= nframes {
-            result.verdict = Verdict::BeyondVideo;
-            results.push(result);
-            continue;
-        }
-        // An event ending at or before the first frame's PTS spans zero frames (Timecodes::End
-        // clamps times <= pts_ms[0] to frame 0).
-        if end_cs <= start_cs || i64::from(end_cs) * 10 <= first_pts_ms {
-            result.verdict = Verdict::ZeroFrames;
-            results.push(result);
-            continue;
-        }
-        // `End` gives the last frame strictly before the end time; an event that ends before the
-        // next frame boundary after its start spans no frame at all.
-        let last = timecodes.time_cs_to_frame(end_cs, TimeType::End);
-        if last < first {
-            result.verdict = Verdict::ZeroFrames;
-            results.push(result);
-            continue;
-        }
-        let last = last.min(last_index);
-        result.last_frame = Some(last);
-
-        event_line.clear();
-        write_dialogue_line(&mut event_line, ev);
-        renderer.replace_events_raw(&event_line)?;
-        let mut present = |frame: u32| -> Result<bool, FrameCheckError> {
-            let t = pts_ms[frame as usize];
-            if t < 0 {
-                // ASS timestamps are non-negative; negative video PTS precedes frame 0.
-                return Ok(false);
-            }
-            Ok(renderer.has_bitmaps_at(t))
-        };
-
-        let on_first = present(first)?;
-        let on_last = if last == first {
-            on_first
-        } else {
-            present(last)?
-        };
-        let before_first = first > 0 && present(first - 1)?;
-        let after_last = last < last_index && present(last + 1)?;
-        if !on_first && !on_last && !before_first && !after_last {
-            let on_mid = if last > first + 1 {
-                present(first + (last - first) / 2)?
-            } else {
-                false
-            };
-            if !on_mid {
-                result.verdict = Verdict::NoBitmap;
-                results.push(result);
-                continue;
-            }
-        }
-        let mut bad = Vec::new();
-        if !on_first {
-            bad.push(Mismatch::MissingOnFirst);
-        }
-        if before_first {
-            bad.push(Mismatch::PresentBeforeFirst);
-        }
-        if !on_last {
-            bad.push(Mismatch::MissingOnLast);
-        }
-        if after_last {
-            bad.push(Mismatch::PresentAfterLast);
-        }
-        if !bad.is_empty() {
-            result.verdict = Verdict::Mismatch(bad);
-        }
-        results.push(result);
+            ev,
+            &mut event_line,
+        )?);
     }
     Ok(FrameCheckReport {
         results,
-        frames: nframes,
+        frames: pts_ms.len(),
     })
 }
 

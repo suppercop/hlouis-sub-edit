@@ -2,6 +2,7 @@ use super::{
     ColorImage, ColorLut, RealtimeSpectrumRenderer, SpectrumViewportSpec, TextureCacheKey,
     TilePcmReader,
 };
+use spectrum::SpectrumQuality;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ pub(super) struct Job {
     pub spec: SpectrumViewportSpec,
     pub reader: TilePcmReader,
     pub lut: ColorLut,
+    pub quality: SpectrumQuality,
     pub cutoff_hz: f32,
     pub calibrate: bool,
     /// When `true` on wide viewports (`width_px > 600`), emit a 4x coarse preview immediately
@@ -296,7 +298,8 @@ fn run(
     publish_lock: &Mutex<u64>,
     recycle_pool: &Mutex<Vec<Vec<egui::Color32>>>,
 ) {
-    let mut renderer = RealtimeSpectrumRenderer::new(512);
+    let mut renderer_fft = SpectrumQuality::Better.fft_size();
+    let mut renderer = RealtimeSpectrumRenderer::new(renderer_fft);
     let mut pixels = Vec::new();
     let mut pcm = Vec::new();
     let mut next_job: Option<(u64, Job)> = None;
@@ -315,6 +318,11 @@ fn run(
         let (revision, job) = current;
         if latest_revision.load(Ordering::Acquire) != revision {
             continue;
+        }
+        let want_fft = job.quality.fft_size();
+        if renderer_fft != want_fft {
+            renderer = RealtimeSpectrumRenderer::new(want_fft);
+            renderer_fft = want_fft;
         }
         let _trace = perf_metrics::frame_trace::span("worker.spectrum_fft");
         let spec = job.spec;
@@ -413,6 +421,7 @@ mod tests {
             cutoff_hz_bits: 0.0_f32.to_bits(),
             v_zoom_bits: 1.0_f32.to_bits(),
             ms_per_px_bits: 10.0_f64.to_bits(),
+            spectrum_quality: SpectrumQuality::Better.as_u8(),
             palette_rev: 1,
         }
     }
@@ -459,6 +468,7 @@ mod tests {
                 spec: zero_spec,
                 reader: Arc::clone(&reader),
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: true,
                 coarse_first: false,
@@ -479,6 +489,7 @@ mod tests {
                 spec: overflow_spec,
                 reader,
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: true,
                 coarse_first: false,
@@ -512,6 +523,7 @@ mod tests {
                 spec,
                 reader: panicking_reader,
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: true,
                 coarse_first: false,
@@ -552,6 +564,7 @@ mod tests {
                 },
                 reader: Arc::clone(&loud_reader),
                 lut: lut.clone(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: true,
                 coarse_first: false,
@@ -576,6 +589,7 @@ mod tests {
                 },
                 reader: loud_reader,
                 lut,
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: false,
                 coarse_first: false,
@@ -611,6 +625,7 @@ mod tests {
                 },
                 reader,
                 lut,
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: true,
                 coarse_first: true,
@@ -671,6 +686,7 @@ mod tests {
                 spec,
                 reader: slow_reader,
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate,
                 coarse_first: false,
@@ -731,6 +747,7 @@ mod tests {
                 spec,
                 reader: fast_reader,
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: false,
                 coarse_first: false,
@@ -826,6 +843,7 @@ mod tests {
                     spec,
                     reader: Arc::clone(&fast_reader),
                     lut: dummy_lut(),
+                    quality: SpectrumQuality::Better,
                     cutoff_hz: 0.0,
                     calibrate: false,
                     coarse_first: false,
@@ -866,6 +884,7 @@ mod tests {
                 spec,
                 reader: fast_reader,
                 lut: dummy_lut(),
+                quality: SpectrumQuality::Better,
                 cutoff_hz: 0.0,
                 calibrate: false,
                 coarse_first: false,
@@ -890,5 +909,69 @@ mod tests {
         assert_eq!(popped.as_ptr(), orig_ptr);
         assert!(popped.capacity() >= 64);
         assert_eq!(popped.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn opus_12_worker_switches_fft_resolution_across_quality_presets() {
+        let ctx = egui::Context::default();
+        let mut worker = SpectrumWorker::default();
+        let lut = dummy_lut();
+        let sr = 48_000_u32;
+        let reader: TilePcmReader = Arc::new(move |start, count, out| {
+            out.clear();
+            out.extend((0..count).map(|i| {
+                let t = (start + i) as f32 / sr as f32;
+                ((std::f32::consts::TAU * 1_000.0 * t).sin() * 24_000.0) as i16
+            }));
+        });
+        let spec = SpectrumViewportSpec {
+            width_px: 32,
+            height_px: 128,
+            start_ms: 0,
+            end_ms: 400,
+            sample_rate: sr,
+            v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
+        };
+        let mut key_low = dummy_key(32, 128, sr);
+        key_low.end_ms = 400;
+        key_low.spectrum_quality = SpectrumQuality::Regular.as_u8();
+        worker.request(
+            Job {
+                key: key_low,
+                spec,
+                reader: Arc::clone(&reader),
+                lut: lut.clone(),
+                quality: SpectrumQuality::Regular,
+                cutoff_hz: 4_000.0,
+                calibrate: true,
+                coarse_first: false,
+            },
+            &ctx,
+        );
+        let low_res = wait_result(&mut worker, key_low).expect("256-pt regular result");
+
+        let mut key_ultra = key_low;
+        key_ultra.spectrum_quality = SpectrumQuality::Insane.as_u8();
+        worker.request(
+            Job {
+                key: key_ultra,
+                spec,
+                reader,
+                lut,
+                quality: SpectrumQuality::Insane,
+                cutoff_hz: 4_000.0,
+                calibrate: true,
+                coarse_first: false,
+            },
+            &ctx,
+        );
+        let ultra_res = wait_result(&mut worker, key_ultra).expect("2048-pt insane result");
+
+        assert_ne!(
+            low_res.image.pixels, ultra_res.image.pixels,
+            "Opus #12: 256-pt Regular vs 2048-pt Insane FFT quality must yield distinct spectrogram pixels"
+        );
     }
 }

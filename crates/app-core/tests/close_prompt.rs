@@ -317,7 +317,6 @@ fn close_dirty_save_untitled_opens_save_as_and_closes() {
 
     let mut app = dirty_app();
     app.shell.settings.general.save_on_close = false;
-    app.shell.editbox.auto_save = false;
     app.file_dialogs = Some(Box::new(StubDialogs {
         save_path: Some(dest.clone()),
         save_calls: Arc::clone(&calls),
@@ -372,7 +371,6 @@ fn close_dirty_save_failure_keeps_app_open_and_shows_error() {
 
     let mut app = dirty_app();
     app.shell.settings.general.save_on_close = false;
-    app.shell.editbox.auto_save = false;
     app.current_path = Some(bad_dest);
 
     assert!(!app.request_close());
@@ -442,7 +440,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
     app.factory = Some(Box::new(StubMediaFactory));
     app.new_script();
     assert!(!app.shell.doc.is_dirty());
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 18");
 
     let ctx = egui::Context::default();
     app.open_video(Path::new("episode01.mkv"), &ctx)
@@ -461,7 +459,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
         !app.shell.doc.is_dirty(),
         "opening video/audio alone must not mark the script dirty"
     );
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 18");
     assert!(app.request_close());
 }
 

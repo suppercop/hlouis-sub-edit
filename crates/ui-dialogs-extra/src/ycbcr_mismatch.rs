@@ -192,59 +192,45 @@ fn show_mismatch_prompt_inner(
 ) -> MismatchPromptAction {
     let mut action = MismatchPromptAction::None;
 
-    let res_differs = include_resolution_actions && info.has_resolution_mismatch();
-    if res_differs {
-        let mut res_msg = String::new();
-        if !catalog.format_into(
-            "prompt-res-mismatch-body",
-            &[
-                ("script_res", info.script_res.as_str()),
-                ("video_res", info.video_res.as_str()),
-            ],
-            &mut res_msg,
-        ) {
-            res_msg = format!(
-                "Script resolution ({}) differs from video ({}). Resample script?",
-                info.script_res, info.video_res
+    crate::hud::cyber_card_visuals(ui, "", |ui| {
+        let res_differs = include_resolution_actions && info.has_resolution_mismatch();
+        if res_differs {
+            let mut res_msg = String::new();
+            if !catalog.format_into(
+                "prompt-res-mismatch-body",
+                &[
+                    ("script_res", info.script_res.as_str()),
+                    ("video_res", info.video_res.as_str()),
+                ],
+                &mut res_msg,
+            ) {
+                res_msg = format!(
+                    "Script resolution ({}) differs from video ({}). Resample script?",
+                    info.script_res, info.video_res
+                );
+            }
+            ui.colored_label(ui.visuals().warn_fg_color, RichText::new(res_msg).strong());
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                RichText::new(
+                    catalog
+                        .get("prompt-ycbcr-mismatch-title")
+                        .unwrap_or("The script's YCbCr Matrix does not match the loaded video."),
+                )
+                .strong(),
             );
         }
-        ui.colored_label(ui.visuals().warn_fg_color, RichText::new(res_msg).strong());
-    } else {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            RichText::new(
-                catalog
-                    .get("prompt-ycbcr-mismatch-title")
-                    .unwrap_or("The script's YCbCr Matrix does not match the loaded video."),
-            )
-            .strong(),
-        );
-    }
-    ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
-        "Rendered subtitle colours may differ from expectations unless the header matches.",
-    ));
-    ui.separator();
-
-    show_mismatch_info_grid(ui, info, catalog);
-
-    if res_differs {
+        ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
+            "Rendered subtitle colours may differ from expectations unless the header matches.",
+        ));
         ui.add_space(4.0);
-        let resample_lbl = catalog
-            .get("prompt-res-mismatch-resample")
-            .unwrap_or("Resample Script");
-        let header_lbl = catalog
-            .get("prompt-res-mismatch-set-header")
-            .unwrap_or("Update Header Only");
-        ui.horizontal_wrapped(|ui| {
-            if ui_theme::dialog_button(ui, resample_lbl, true).clicked() {
-                action = MismatchPromptAction::ResampleToVideo;
-            }
-            if ui_theme::dialog_button(ui, header_lbl, false).clicked() {
-                action = MismatchPromptAction::MatchHeaderResolution;
-            }
+        crate::hud::cyber_well_visuals(ui, |ui| {
+            show_mismatch_info_grid(ui, info, catalog);
         });
-    }
+    });
 
+    let res_differs = include_resolution_actions && info.has_resolution_mismatch();
     let mut set_btn = String::new();
     if !catalog.format_into(
         "dlg-ycbcr-set-header",
@@ -258,15 +244,44 @@ fn show_mismatch_prompt_inner(
         .get("prompt-res-mismatch-ignore")
         .or_else(|| catalog.get("btn-cancel"))
         .unwrap_or("Keep As Is");
-    let [set_c, none_c, keep_c] = ui_theme::dialog_footer_buttons(
-        ui,
-        [
-            (set_btn.as_str(), true, !res_differs),
-            (none_lbl, true, false),
-            (keep_lbl, true, false),
-        ],
-    );
-    if action == MismatchPromptAction::None {
+
+    if res_differs {
+        let resample_lbl = catalog
+            .get("prompt-res-mismatch-resample")
+            .unwrap_or("Resample Script");
+        let header_lbl = catalog
+            .get("prompt-res-mismatch-set-header")
+            .unwrap_or("Update Header Only");
+        let [res_c, hdr_c, set_c, none_c, keep_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [
+                (resample_lbl, true, true),
+                (header_lbl, true, false),
+                (set_btn.as_str(), true, false),
+                (none_lbl, true, false),
+                (keep_lbl, true, false),
+            ],
+        );
+        if res_c {
+            action = MismatchPromptAction::ResampleToVideo;
+        } else if hdr_c {
+            action = MismatchPromptAction::MatchHeaderResolution;
+        } else if set_c {
+            action = MismatchPromptAction::SetHeaderToVideo(info.video_matrix);
+        } else if none_c {
+            action = MismatchPromptAction::SetHeaderNone;
+        } else if keep_c {
+            action = MismatchPromptAction::KeepScript;
+        }
+    } else {
+        let [set_c, none_c, keep_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [
+                (set_btn.as_str(), true, true),
+                (none_lbl, true, false),
+                (keep_lbl, true, false),
+            ],
+        );
         if set_c {
             action = MismatchPromptAction::SetHeaderToVideo(info.video_matrix);
         } else if none_c {
@@ -315,5 +330,50 @@ mod tests {
         h.get_by_label("Resample Script").click();
         h.run();
         assert_eq!(picked.get(), MismatchPromptAction::ResampleToVideo);
+    }
+
+    #[test]
+    fn mismatch_prompt_places_all_footer_buttons_on_one_horizontal_row() {
+        let info = YCbCrMismatchInfo {
+            script_matrix: YCbCrMatrix::Tv601,
+            video_matrix: YCbCrMatrix::Tv709,
+            script_res: "1280 x 720".to_owned(),
+            video_res: "1920 x 1080".to_owned(),
+        };
+        let cat = Catalog::for_locale(Locale::En);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 240.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_mismatch_prompt(ui, &info, &cat);
+            });
+        h.run();
+
+        let labels = [
+            "Resample Script",
+            "Update Header Only",
+            "Set Header to TV.709",
+            "Set to None",
+            "Keep As Is",
+        ];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|lbl| h.get_by_label(lbl).rect())
+            .collect();
+        let y0 = rects[0].center().y;
+        for w in rects.windows(2) {
+            assert!(
+                (w[0].center().y - y0).abs() <= 1.0 && (w[1].center().y - y0).abs() <= 1.0,
+                "footer buttons must sit on one single row: {rects:?}"
+            );
+            assert!(
+                w[0].right() <= w[1].left() + 0.5,
+                "footer buttons overlapped horizontally: {rects:?}"
+            );
+        }
+        assert!(
+            rects[4].right() <= 640.0,
+            "last footer button overflowed 640 dp dialog: {rects:?}"
+        );
     }
 }

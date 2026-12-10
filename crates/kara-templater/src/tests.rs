@@ -1754,26 +1754,74 @@ fn pcall_cannot_swallow_aegisub_cancel_and_external_cancel_is_atomic() {
 }
 
 #[test]
-fn inline_an_alignment_and_synthesized_furigana_style() {
+fn inline_an_alignment_never_synthesizes_furigana_style() {
     let ass = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!math.floor(syl.x+0.5)!,!math.floor(syl.y+0.5)!:$x,$y:\n\
          Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank notext,$text\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\an7}}{{\\k50}}漢|か\n",
         base_header()
     );
+    let orig_styles: Vec<String> = parse_ass(&ass)
+        .value
+        .styles()
+        .map(|s| s.name().to_owned())
+        .collect();
     let (script, report) = run_ass_both(&ass);
     assert_eq!(report.generated_fx_lines, 2);
     let fx = fx_lines(&script);
     assert_eq!(fx[0].text(), "10,10:10,10:漢");
-    assert_eq!(fx[1].style(), "Default-furigana");
+    assert_eq!(fx[1].style(), "Default");
     assert_eq!(fx[1].text(), "か");
-    let synth = script
-        .styles()
-        .find(|s| s.name() == "Default-furigana")
-        .expect("synthesized Default-furigana style");
-    assert!((synth.fontsize() - 20.0).abs() < 1e-6);
-    assert!((synth.outline() - 1.0).abs() < 1e-6);
-    assert!((synth.shadow() - 1.0).abs() < 1e-6);
+    let after_styles: Vec<String> = script.styles().map(|s| s.name().to_owned()).collect();
+    assert_eq!(after_styles, orig_styles);
+    assert!(
+        script
+            .styles()
+            .all(|s| !s.name().eq_ignore_ascii_case("Default-furigana"))
+    );
+}
+
+#[test]
+fn opus_47_vfr_video_context_derives_nominal_fps_and_extrapolates_both_ways() {
+    // 59.94 fps VFR timestamps (~16.683 ms/frame): must derive ~59.94 fps (not 23.976 fps).
+    let frame_times: Vec<i64> = (0..120).map(|i| (i * 1001 + 30) / 60).collect();
+    let (num, den) = super::nominal_fps_from_frame_times(&frame_times);
+    let fps = f64::from(num) / f64::from(den);
+    assert!((fps - 59.94).abs() < 0.5, "unexpected fps={fps}");
+
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local m200 = aegisub.ms_from_frame(200); \
+         local f200 = aegisub.frame_from_ms(m200); \
+         assert(m200 > 3000 and m200 < 3600 and f200 == 200, tostring(m200)..'/'..tostring(f200)); \
+         g_m200 = m200\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line notext,!g_m200!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let cfg = EngineConfig {
+        video: Some(VideoContext {
+            width: 1920,
+            height: 1080,
+            aspect_ratio: 0.0,
+            aspect_ratio_type: 2,
+            fps_num: 0,
+            fps_den: 0,
+            frame_times_ms: frame_times,
+            keyframes: vec![0],
+        }),
+        ..EngineConfig::default()
+    };
+    let mut script = parse_ass(&ass).value;
+    let rep = KaraTemplater::new(cfg)
+        .apply(&mut script, &MonoExtents)
+        .expect("vfr apply");
+    assert_eq!(rep.generated_fx_lines, 1);
+    let ms_val: i64 = fx_lines(&script)[0].text().parse().expect("ms int");
+    assert!(
+        (ms_val - 3337).abs() < 30,
+        "expected ~3337ms at 59.94fps, got {ms_val}"
+    );
 }
 
 #[test]

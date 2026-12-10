@@ -3,13 +3,408 @@
 use super::{
     Align, Arc, CELL_LEFT_PAD, CachedGridRowGalleys, CachedHeaderGalley, CachedRow,
     CachedSecondRowGalley, Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn,
-    GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, Palette, Popup,
+    GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, MenuIcon, Palette, Popup,
     PopupAnchor, PopupKind, Pos2, Rect, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape,
-    Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
+    Stroke, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
     fill_spell_underlines, format_ass_time_bytes, format_i32_bytes, format_u32_bytes,
     is_light_color32, is_light_palette, marker_advance, marker_diameter, marker_text_job,
-    one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
+    one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px, snap_rect_px,
 };
+use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
+use egui::{
+    CornerRadius, FocusDirection, Frame, PointerButton, PopupCloseBehavior, RectAlign, Response,
+    Role, TextStyle, TextureId, UiKind, UiStackInfo, WidgetInfo,
+};
+
+/// Blends an alpha-pre-specified palette tint over opaque `bg` (`0` allocations).
+#[inline]
+#[must_use]
+fn blend_tint_over(bg: Color32, tint: theme::Rgba8) -> Color32 {
+    let a = u16::from(tint.a);
+    let inv = 255 - a;
+    #[allow(clippy::cast_possible_truncation)]
+    Color32::from_rgb(
+        ((u16::from(bg.r()) * inv + u16::from(tint.r) * a + 127) / 255) as u8,
+        ((u16::from(bg.g()) * inv + u16::from(tint.g) * a + 127) / 255) as u8,
+        ((u16::from(bg.b()) * inv + u16::from(tint.b) * a + 127) / 255) as u8,
+    )
+}
+
+const GRID_CTX_ROW_HEIGHT: f32 = 23.0;
+const GRID_CTX_LEFT_PAD: f32 = 8.0;
+const GRID_CTX_ICON_SIZE: f32 = 16.0;
+const GRID_CTX_ICON_GAP: f32 = 11.0;
+const GRID_CTX_TEXT_LEFT: f32 = GRID_CTX_LEFT_PAD + GRID_CTX_ICON_SIZE + GRID_CTX_ICON_GAP;
+const GRID_CTX_SHORTCUT_GAP: f32 = 12.0;
+const GRID_CTX_RIGHT_PAD: f32 = 8.0;
+const MENU_ICON_PAD_PX: usize = 2;
+
+#[inline]
+fn grid_menu_icon_uv(icon: MenuIcon, ppp: f32) -> Rect {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_px = ((18.0 * safe_ppp).round() as usize).clamp(18, 56);
+    icon.uv_inset(inner_px + MENU_ICON_PAD_PX * 2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_ctx_row(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    is_open: bool,
+    is_submenu: bool,
+    fixed_w: f32,
+) -> Response {
+    let ppp = ui.ctx().pixels_per_point();
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let text_col = if enabled {
+        ui.visuals().widgets.inactive.text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let shortcut_col = if enabled {
+        ui.visuals().weak_text_color()
+    } else {
+        Color32::from_rgba_unmultiplied(
+            ui.visuals().weak_text_color().r(),
+            ui.visuals().weak_text_color().g(),
+            ui.visuals().weak_text_color().b(),
+            128,
+        )
+    };
+    let label_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), text_col));
+    let shortcut_galley = if shortcut.is_empty() {
+        None
+    } else {
+        Some(ui.fonts_mut(|f| f.layout_no_wrap(shortcut.to_owned(), font_id.clone(), shortcut_col)))
+    };
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(fixed_w, GRID_CTX_ROW_HEIGHT), sense);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+
+    if ui.is_rect_visible(raw_rect) {
+        let rect = snap_rect_px(raw_rect, ppp);
+        let painter = ui.painter();
+        if enabled && (resp.hovered() || resp.has_focus() || is_open) {
+            let bg = if is_open || resp.is_pointer_button_down_on() {
+                ui.visuals().widgets.open.weak_bg_fill
+            } else {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            };
+            painter.rect_filled(rect, CornerRadius::same(3), bg);
+        }
+        let icon_rect = snap_rect_px(
+            Rect::from_min_size(
+                Pos2::new(
+                    rect.left() + GRID_CTX_LEFT_PAD,
+                    rect.center().y - GRID_CTX_ICON_SIZE * 0.5,
+                ),
+                Vec2::splat(GRID_CTX_ICON_SIZE),
+            ),
+            ppp,
+        );
+        if let (Some(tid), Some(ic)) = (tex_id, icon) {
+            let tint = if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 105)
+            };
+            painter.image(tid, icon_rect, grid_menu_icon_uv(ic, ppp), tint);
+        }
+
+        let trailing_w = if is_submenu {
+            12.0
+        } else if let Some(ref sg) = shortcut_galley {
+            sg.size().x
+        } else {
+            0.0
+        };
+        let trailing_gap = if trailing_w > 0.0 {
+            GRID_CTX_SHORTCUT_GAP
+        } else {
+            GRID_CTX_RIGHT_PAD
+        };
+        let label_max_x = (rect.right() - GRID_CTX_RIGHT_PAD - trailing_w - trailing_gap)
+            .max(rect.left() + GRID_CTX_TEXT_LEFT + 16.0);
+        let label_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + GRID_CTX_TEXT_LEFT, rect.top()),
+            Pos2::new(label_max_x, rect.bottom()),
+        );
+        let label_pos = Pos2::new(
+            snap_px(rect.left() + GRID_CTX_TEXT_LEFT, ppp),
+            snap_px(rect.center().y - label_galley.size().y * 0.5, ppp),
+        );
+        painter
+            .with_clip_rect(painter.clip_rect().intersect(label_clip))
+            .galley(label_pos, label_galley, text_col);
+
+        if is_submenu {
+            let arrow_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - GRID_CTX_RIGHT_PAD - 4.0, rect.center().y),
+                Vec2::splat(10.0),
+            );
+            painter.add(SubMenuButton::arrow_shape(arrow_rect, text_col));
+        } else if let Some(sg) = shortcut_galley {
+            let sx = snap_px(rect.right() - GRID_CTX_RIGHT_PAD - sg.size().x, ppp);
+            let sy = snap_px(rect.center().y - sg.size().y * 0.5, ppp);
+            painter.galley(Pos2::new(sx, sy), sg, shortcut_col);
+        }
+    }
+    resp
+}
+
+fn submenu_alignment(
+    ui: &Ui,
+    response: &egui::Response,
+    gap: f32,
+) -> (RectAlign, &'static [RectAlign]) {
+    let content_rect = ui.ctx().content_rect();
+    let btn_global = ui
+        .ctx()
+        .layer_transform_to_global(response.layer_id)
+        .map_or(response.interact_rect, |t| t * response.interact_rect);
+    let est_sub_w = Popup::from_response(response)
+        .id(SubMenu::id_from_widget_id(response.id))
+        .get_expected_size()
+        .map_or(210.0, |sz| sz.x);
+    let right_space = content_rect.right() - btn_global.right() - gap;
+    let left_space = btn_global.left() - content_rect.left() - gap;
+    if right_space >= est_sub_w || right_space >= left_space {
+        (
+            RectAlign::RIGHT_START,
+            &[
+                RectAlign::LEFT_START,
+                RectAlign::RIGHT_END,
+                RectAlign::LEFT_END,
+            ],
+        )
+    } else {
+        (
+            RectAlign::LEFT_START,
+            &[
+                RectAlign::RIGHT_START,
+                RectAlign::LEFT_END,
+                RectAlign::RIGHT_END,
+            ],
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_submenu_open_state(
+    ui: &mut Ui,
+    btn_resp: &egui::Response,
+    menu_id: egui::Id,
+    sub_id: egui::Id,
+    open_item: Option<egui::Id>,
+    is_hovered: bool,
+) -> (bool, Option<bool>) {
+    let is_any_open = open_item.is_some();
+    let mut is_open = open_item == Some(sub_id);
+    let was_open = is_open;
+    let mut set_open = None;
+
+    let clicked = btn_resp.clicked();
+    let clicked_by_pointer = btn_resp.clicked_by(PointerButton::Primary);
+    let clicked_by_kbd = clicked && !clicked_by_pointer;
+    let focused = btn_resp.enabled() && btn_resp.has_focus();
+    let arrow_right = focused && ui.input(|i| i.key_pressed(Key::ArrowRight));
+    if arrow_right {
+        ui.memory_mut(|mem| mem.move_focus(FocusDirection::None));
+    }
+    let enter = arrow_right || (focused && clicked_by_kbd);
+    if is_open && clicked_by_kbd && !enter {
+        set_open = Some(false);
+        is_open = false;
+    }
+    if btn_resp.enabled() && (enter || (!was_open && clicked) || (is_hovered && !is_any_open)) {
+        set_open = Some(true);
+        is_open = true;
+        MenuState::from_id(ui.ctx(), menu_id, |state| {
+            state.open_item = None;
+        });
+    }
+    (is_open, set_open)
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+struct SubmenuPopupFlags {
+    btn_clicked: bool,
+    is_hovered: bool,
+    is_hovering_menu: bool,
+    is_open: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submenu_popup_events(
+    ui: &mut Ui,
+    sub_id: egui::Id,
+    flags: SubmenuPopupFlags,
+    menu_config: &MenuConfig,
+    menu_root_response: &egui::Response,
+    popup_response: &egui::InnerResponse<()>,
+    set_open: &mut Option<bool>,
+) {
+    let is_deepest_submenu = MenuState::is_deepest_open_sub_menu(ui.ctx(), sub_id);
+    let clicked_outside = is_deepest_submenu
+        && popup_response.response.clicked_elsewhere()
+        && menu_root_response.clicked_elsewhere();
+    let hover_pos = ui.ctx().pointer_hover_pos();
+    let clicked_inside = is_deepest_submenu
+        && !flags.btn_clicked
+        && ui.ctx().input(|i| i.pointer.any_click())
+        && hover_pos.is_some_and(|pos| popup_response.response.interact_rect.contains(pos));
+
+    let click_close = match menu_config.close_behavior {
+        PopupCloseBehavior::CloseOnClick => clicked_outside || clicked_inside,
+        PopupCloseBehavior::CloseOnClickOutside => clicked_outside,
+        PopupCloseBehavior::IgnoreClicks => false,
+    };
+    if click_close {
+        *set_open = Some(false);
+        ui.close();
+    }
+    let is_moving_towards_rect = ui.input(|i| {
+        i.pointer
+            .is_moving_towards_rect(&popup_response.response.rect)
+    });
+    if is_moving_towards_rect {
+        ui.request_repaint();
+    }
+    let hovering_other = flags.is_open
+        && !flags.is_hovered
+        && !popup_response.response.contains_pointer()
+        && !is_moving_towards_rect
+        && flags.is_hovering_menu;
+    if popup_response.response.should_close() {
+        ui.close();
+    }
+    if hovering_other {
+        *set_open = Some(false);
+    }
+    if ui.will_parent_close() {
+        ui.data_mut(egui::util::IdTypeMap::remove_by_type::<MenuState>);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_grid_ctx_submenu(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    label: &str,
+    fixed_w: f32,
+    content: impl FnOnce(&mut Ui),
+) {
+    let next_id = ui.next_auto_id();
+    let is_open_now = MenuState::from_ui(ui, |state, _| {
+        state.open_item == Some(SubMenu::id_from_widget_id(next_id))
+    });
+    let btn_resp = paint_grid_ctx_row(
+        ui,
+        tex_id,
+        icon,
+        label,
+        "",
+        true,
+        is_open_now,
+        true,
+        fixed_w,
+    );
+
+    let measurement_frame = Frame::menu(ui.style());
+    let id = SubMenu::id_from_widget_id(btn_resp.id);
+    let (open_item, menu_id) =
+        MenuState::from_ui(ui, |state, stack| (state.open_item, stack.unique_id));
+    MenuState::mark_shown(ui.ctx(), menu_id);
+
+    let parent_config = MenuConfig::find(ui);
+    let menu_config = MenuConfig::new()
+        .close_behavior(parent_config.close_behavior)
+        .style(parent_config.style)
+        .submenu_gap(parent_config.submenu_gap);
+
+    let Some(menu_root_response) = ui.ctx().read_response(menu_id) else {
+        return;
+    };
+    let hover_pos = ui.ctx().pointer_hover_pos();
+    let menu_rect = menu_root_response.rect - measurement_frame.total_margin();
+    let is_hovering_menu = hover_pos.is_some_and(|pos| {
+        ui.ctx().layer_id_at(pos) == Some(menu_root_response.layer_id) && menu_rect.contains(pos)
+    });
+    let button_rect = btn_resp.rect.expand2(ui.style().spacing.item_spacing / 2.0);
+    let is_hovered = hover_pos.is_some_and(|pos| button_rect.contains(pos));
+
+    let (is_open, mut set_open) =
+        compute_submenu_open_state(ui, &btn_resp, menu_id, id, open_item, is_hovered);
+
+    let gap = measurement_frame.total_margin().sum().x * 0.5 + menu_config.submenu_gap;
+    let mut response = btn_resp.clone();
+    response.interact_rect = response.interact_rect.expand2(Vec2::new(
+        0.0,
+        measurement_frame.total_margin().sum().y * 0.5,
+    ));
+
+    let (primary_align, horiz_alts) = submenu_alignment(ui, &response, gap);
+    let popup_response = Popup::from_response(&response)
+        .id(id)
+        .kind(PopupKind::Menu)
+        .open(is_open)
+        .align(primary_align)
+        .align_alternatives(horiz_alts)
+        .layout(Layout::top_down_justified(Align::Min))
+        .gap(gap)
+        .style(menu_config.style.clone())
+        .close_behavior(PopupCloseBehavior::IgnoreClicks)
+        .info(
+            UiStackInfo::new(UiKind::Menu)
+                .with_tag_value(MenuConfig::MENU_CONFIG_TAG, menu_config.clone()),
+        )
+        .show(|ui| {
+            MenuState::mark_shown(ui.ctx(), id);
+            if btn_resp.clicked() || btn_resp.is_pointer_button_down_on() {
+                ui.ctx().move_to_top(ui.layer_id());
+            }
+            content(ui);
+        });
+
+    if let Some(popup_response) = &popup_response {
+        handle_submenu_popup_events(
+            ui,
+            id,
+            SubmenuPopupFlags {
+                btn_clicked: btn_resp.clicked(),
+                is_hovered,
+                is_hovering_menu,
+                is_open,
+            },
+            &menu_config,
+            &menu_root_response,
+            popup_response,
+            &mut set_open,
+        );
+    }
+    if let Some(set_open) = set_open {
+        MenuState::from_id(ui.ctx(), menu_id, |state| {
+            state.open_item = set_open.then_some(id);
+        });
+    }
+}
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
 const RESIZE_HIT_HALF_PX: f32 = 5.0;
@@ -209,90 +604,106 @@ pub fn show_subtitle_grid_with_second_sub(
     catalog: &Catalog,
 ) -> Option<GridAction> {
     let mut action: Option<GridAction> = None;
+    let ppp = ui.ctx().pixels_per_point();
     if state.filter.open {
         let mut changed = false;
         let mut any_filter_focus = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let filter_lbl = ui.label(
-                egui::RichText::new(catalog.get("grid-filter-label").unwrap_or("Filter:"))
-                    .small()
-                    .strong(),
-            );
-            let r_style = ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.filter.style)
-                        .desired_width(72.0)
-                        .hint_text(catalog.get("grid-col-style").unwrap_or("Style")),
-                )
-                .labelled_by(filter_lbl.id);
-            let r_actor = ui.add(
-                egui::TextEdit::singleline(&mut state.filter.actor)
-                    .desired_width(72.0)
-                    .hint_text(catalog.get("grid-col-actor").unwrap_or("Actor")),
-            );
-            let r_effect = ui.add(
-                egui::TextEdit::singleline(&mut state.filter.effect)
-                    .desired_width(72.0)
-                    .hint_text(catalog.get("grid-col-effect").unwrap_or("Effect")),
-            );
-            let r_text = ui.add(
-                egui::TextEdit::singleline(&mut state.filter.text)
-                    .desired_width(130.0)
-                    .hint_text(catalog.get("grid-col-text").unwrap_or("Text")),
-            );
-            any_filter_focus = r_style.has_focus()
-                || r_actor.has_focus()
-                || r_effect.has_focus()
-                || r_text.has_focus();
-            changed |=
-                r_style.changed() || r_actor.changed() || r_effect.changed() || r_text.changed();
-            if ui
-                .selectable_label(
-                    state.filter.overlaps_only,
-                    catalog.get("grid-filter-overlaps").unwrap_or("Overlaps"),
-                )
-                .on_hover_text(
-                    catalog
-                        .get("grid-filter-overlaps-tip")
-                        .unwrap_or("Show only overlapping lines"),
-                )
-                .clicked()
-            {
-                state.filter.overlaps_only = !state.filter.overlaps_only;
-                changed = true;
-            }
-            if ui
-                .add_enabled(
-                    state.filter.is_active(),
-                    egui::Button::new(catalog.get("grid-filter-clear").unwrap_or("Clear")).small(),
-                )
-                .clicked()
-            {
-                state.filter.clear();
-                changed = true;
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}/{}",
-                    state.model.visible_row_count(),
-                    state.model.row_count()
-                ))
-                .small()
-                .weak(),
-            );
-            if ui
-                .small_button("×")
-                .on_hover_text(
-                    catalog
-                        .get("grid-filter-close-tip")
-                        .unwrap_or("Close filter bar"),
-                )
-                .clicked()
-            {
-                state.filter.open = false;
-            }
-        });
+        let qf_resp = ui_theme::cyber_well_frame(palette)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.visuals_mut().extreme_bg_color = rgba(palette.panel_bg);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let filter_lbl = ui.label(
+                        egui::RichText::new(catalog.get("grid-filter-label").unwrap_or("Filter:"))
+                            .small()
+                            .strong(),
+                    );
+                    let r_style = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.filter.style)
+                                .desired_width(72.0)
+                                .hint_text(catalog.get("grid-col-style").unwrap_or("Style")),
+                        )
+                        .labelled_by(filter_lbl.id);
+                    let r_actor = ui.add(
+                        egui::TextEdit::singleline(&mut state.filter.actor)
+                            .desired_width(72.0)
+                            .hint_text(catalog.get("grid-col-actor").unwrap_or("Actor")),
+                    );
+                    let r_effect = ui.add(
+                        egui::TextEdit::singleline(&mut state.filter.effect)
+                            .desired_width(72.0)
+                            .hint_text(catalog.get("grid-col-effect").unwrap_or("Effect")),
+                    );
+                    let r_text = ui.add(
+                        egui::TextEdit::singleline(&mut state.filter.text)
+                            .desired_width(130.0)
+                            .hint_text(catalog.get("grid-col-text").unwrap_or("Text")),
+                    );
+                    any_filter_focus = r_style.has_focus()
+                        || r_actor.has_focus()
+                        || r_effect.has_focus()
+                        || r_text.has_focus();
+                    changed |= r_style.changed()
+                        || r_actor.changed()
+                        || r_effect.changed()
+                        || r_text.changed();
+                    if ui
+                        .selectable_label(
+                            state.filter.overlaps_only,
+                            catalog.get("grid-filter-overlaps").unwrap_or("Overlaps"),
+                        )
+                        .on_hover_text(
+                            catalog
+                                .get("grid-filter-overlaps-tip")
+                                .unwrap_or("Show only overlapping lines"),
+                        )
+                        .clicked()
+                    {
+                        state.filter.overlaps_only = !state.filter.overlaps_only;
+                        changed = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            state.filter.is_active(),
+                            egui::Button::new(catalog.get("grid-filter-clear").unwrap_or("Clear"))
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        state.filter.clear();
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}/{}",
+                            state.model.visible_row_count(),
+                            state.model.row_count()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(
+                            catalog
+                                .get("grid-filter-close-tip")
+                                .unwrap_or("Close filter bar"),
+                        )
+                        .clicked()
+                    {
+                        state.filter.open = false;
+                    }
+                });
+            });
+        ui_theme::paint_cyber_elevation_edges(
+            ui.painter(),
+            snap_rect_px(qf_resp.response.rect, ppp),
+            palette,
+            0,
+            3.0,
+        );
         if any_filter_focus
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -310,7 +721,6 @@ pub fn show_subtitle_grid_with_second_sub(
     }
     let total_rows = state.model.visible_row_count();
     let ctx = ui.ctx().clone();
-    let ppp = ctx.pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
     let divider_col_stroke =
         col_divider_stroke(palette.border, palette.grid_bg, border_stroke.width);
@@ -480,7 +890,7 @@ pub fn show_subtitle_grid_with_second_sub(
     let header_bg = state.header_bg_override.unwrap_or(if use_classic_light {
         Color32::from_rgb(165, 207, 231)
     } else {
-        rgba(palette.toolbar_bg)
+        rgba(palette.elevated_card_bg)
     });
     let header_text_col = if state.header_bg_override.is_some() {
         crate::contrast_ink_for_fill(header_bg, palette)
@@ -492,6 +902,18 @@ pub fn show_subtitle_grid_with_second_sub(
     let mut header_shapes = std::mem::take(&mut state.paint_scratch);
     header_shapes.clear();
     header_shapes.push(Shape::rect_filled(header_rect, 0.0, header_bg));
+    if !use_classic_light && state.header_bg_override.is_none() {
+        let hi_y = snap_px(header_rect.top() + border_stroke.width * 1.5, ppp);
+        if hi_y < header_rect.bottom() - border_stroke.width {
+            header_shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(header_rect.left(), hi_y),
+                    Pos2::new(header_rect.right(), hi_y),
+                ],
+                Stroke::new(border_stroke.width, rgba(palette.elevated_top_highlight)),
+            ));
+        }
+    }
     let y_bot = snap_px(header_rect.bottom(), ppp);
     header_shapes.push(Shape::line_segment(
         [
@@ -1470,13 +1892,29 @@ pub fn show_subtitle_grid_with_second_sub(
             }
             last_row_bottom = y_bot;
 
-            let bg = if use_classic_light {
+            let folds = state.model.folds();
+            let fold_hdr = if folds.is_empty() {
+                None
+            } else {
+                state.model.fold_header_at(row_idx)
+            };
+            let collapsed_fold_count = fold_hdr.and_then(|(c, cnt)| c.then_some(cnt));
+            let in_expanded_fold = !folds.is_empty()
+                && collapsed_fold_count.is_none()
+                && folds
+                    .iter()
+                    .take_while(|f| f.start <= row_idx)
+                    .any(|f| !f.collapsed && f.end >= row_idx);
+
+            let base_bg = if use_classic_light {
                 if is_active || is_selected {
                     if is_comment {
                         Color32::from_rgb(211, 238, 238)
                     } else {
                         Color32::from_rgb(206, 255, 231)
                     }
+                } else if collapsed_fold_count.is_some() {
+                    rgba(palette.grid_fold_collapsed_bg)
                 } else if is_comment {
                     Color32::from_rgb(216, 222, 245)
                 } else if is_vis_frame || collides_with_sel {
@@ -1490,6 +1928,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 rgba(palette.grid_active_bg)
             } else if is_selected {
                 rgba(palette.grid_selected_bg)
+            } else if collapsed_fold_count.is_some() {
+                rgba(palette.grid_fold_collapsed_bg)
             } else if is_comment {
                 rgba(palette.grid_comment_bg)
             } else if is_vis_frame || collides_with_sel {
@@ -1499,12 +1939,21 @@ pub fn show_subtitle_grid_with_second_sub(
             } else {
                 rgba(palette.grid_bg)
             };
+            let bg = if in_expanded_fold
+                && !(is_active || is_selected || is_comment || is_vis_frame || collides_with_sel)
+            {
+                blend_tint_over(base_bg, palette.grid_fold_expanded_tint)
+            } else {
+                base_bg
+            };
 
             shapes.push(Shape::rect_filled(row_fill_rect, 0.0, bg));
 
             let text_col = if use_classic_light {
                 if collides_with_sel {
                     Color32::from_rgb(235, 0, 0)
+                } else if collapsed_fold_count.is_some() && !(is_active || is_selected) {
+                    crate::contrast_ink_for_fill(bg, palette)
                 } else if is_comment {
                     Color32::from_rgb(56, 70, 110)
                 } else {
@@ -1527,6 +1976,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 } else {
                     Color32::from_rgb(255, 96, 96)
                 }
+            } else if collapsed_fold_count.is_some() {
+                crate::contrast_ink_for_fill(bg, palette)
             } else if is_comment {
                 dark_comment_text_color(palette)
             } else {
@@ -1623,8 +2074,19 @@ pub fn show_subtitle_grid_with_second_sub(
                             };
                             shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                         }
-                        if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
-                            let mx = cell_rect.left() + 6.0;
+                        if let Some((collapsed, _cnt)) = fold_hdr {
+                            let fold_accent = rgba(palette.grid_fold_frame_border);
+                            if collapsed {
+                                let bar_rect = Rect::from_min_max(
+                                    cell_rect.min,
+                                    Pos2::new(
+                                        snap_px(cell_rect.left() + 3.0, ppp),
+                                        cell_rect.bottom(),
+                                    ),
+                                );
+                                shapes.push(Shape::rect_filled(bar_rect, 0.0, fold_accent));
+                            }
+                            let mx = cell_rect.left() + if collapsed { 8.5 } else { 7.5 };
                             let my = cell_rect.center().y;
                             let tri = if collapsed {
                                 vec![
@@ -2144,6 +2606,38 @@ pub fn show_subtitle_grid_with_second_sub(
             }
         }
 
+        // Paint compact zero-alloc `[+N]` pill badges on collapsed fold header rows AFTER
+        // overflowing text so long lines never collide visually with the badge (`W18-UI-17`).
+        let folds = state.model.folds();
+        if !folds.is_empty()
+            && !first_row_top.is_nan()
+            && let Some(&(_, _, tx_rel, tx_w)) =
+                active_cols.iter().find(|c| c.0 == GridColumn::Text)
+        {
+            let pill_col = rgba(palette.grid_fold_frame_border);
+            let pill_ink = crate::contrast_ink_for_fill(pill_col, palette);
+            let col_cx = body_left + tx_rel;
+            for (local_i, &(_, row_idx)) in vis_rows.iter().enumerate() {
+                if let Some((true, total_cnt)) = state.model.fold_header_at(row_idx) {
+                    let hidden_cnt = total_cnt.saturating_sub(1);
+                    #[allow(clippy::cast_precision_loss)]
+                    let cy = first_row_top + (local_i as f32 + 0.5) * row_height;
+                    state.ascii_galleys.push_fold_badge(
+                        &mut shapes,
+                        hidden_cnt,
+                        col_cx,
+                        cy,
+                        tx_w,
+                        row_height,
+                        ppp,
+                        pill_col,
+                        pill_col,
+                        pill_ink,
+                    );
+                }
+            }
+        }
+
         // Emit 1-px horizontal row dividers & vertical column dividers AFTER all row fills so
         // white/light cells on row `i + 1` never overpaint row `i`'s horizontal border (`W17-06`),
         // and omit the trailing outer-right vertical divider.
@@ -2161,6 +2655,124 @@ pub fn show_subtitle_grid_with_second_sub(
                     [Pos2::new(sx, first_row_top), Pos2::new(sx, last_row_bottom)],
                     divider_col_stroke,
                 ));
+            }
+        }
+
+        // Paint crisp `1.5 px` Cyber-HUD bounding frames and `#` gutter rails around expanded
+        // `Folding` groups (`O(F_visible)`, 0 heap allocations, `W18-UI-17`).
+        if !folds.is_empty() && !vis_rows.is_empty() && !first_row_top.is_nan() {
+            let first_vis_logical = vis_rows[0].1;
+            let last_vis_logical = vis_rows[vis_rows.len() - 1].1;
+            let num_col_x = active_cols
+                .iter()
+                .find(|c| c.0 == GridColumn::LineNumber)
+                .map(|c| c.2);
+            let fold_border_col = rgba(palette.grid_fold_frame_border);
+            let frame_stroke = Stroke::new(1.5, fold_border_col);
+            for (fi, f) in folds.iter().enumerate() {
+                if f.start > last_vis_logical {
+                    break;
+                }
+                if f.collapsed || f.end < first_vis_logical {
+                    continue;
+                }
+                let lo = vis_rows.partition_point(|&(_, r)| r < f.start);
+                let hi = vis_rows.partition_point(|&(_, r)| r <= f.end);
+                if lo >= hi {
+                    continue;
+                }
+                let first_pos = lo;
+                let last_pos = hi - 1;
+                let top_visible = vis_rows[first_pos].1 == f.start;
+                let bot_visible = vis_rows[last_pos].1 == f.end;
+                let depth = folds[..fi]
+                    .iter()
+                    .filter(|g| {
+                        !g.collapsed
+                            && g.start <= f.start
+                            && g.end >= f.end
+                            && !(g.start == f.start && g.end == f.end)
+                    })
+                    .count();
+                #[allow(clippy::cast_precision_loss)]
+                let y0 = snap_px(
+                    first_row_top
+                        + (first_pos as f32) * row_height
+                        + if top_visible { 1.0 } else { 0.0 },
+                    ppp,
+                );
+                #[allow(clippy::cast_precision_loss)]
+                let y1 = snap_px(
+                    first_row_top + ((last_pos + 1) as f32) * row_height
+                        - if bot_visible { 1.0 } else { 0.0 },
+                    ppp,
+                );
+                #[allow(clippy::cast_precision_loss)]
+                let inset_x = 1.5 + (depth.min(3) as f32) * 2.5;
+                let x0 = snap_px(body_left + inset_x, ppp);
+                let x1 = snap_px(body_left + avail_w - inset_x, ppp);
+                if x1 > x0 + 2.0 && y1 > y0 {
+                    shapes.push(Shape::line_segment(
+                        [Pos2::new(x0, y0), Pos2::new(x0, y1)],
+                        frame_stroke,
+                    ));
+                    shapes.push(Shape::line_segment(
+                        [Pos2::new(x1, y0), Pos2::new(x1, y1)],
+                        frame_stroke,
+                    ));
+                    if top_visible {
+                        shapes.push(Shape::line_segment(
+                            [Pos2::new(x0, y0), Pos2::new(x1, y0)],
+                            frame_stroke,
+                        ));
+                    }
+                    if bot_visible {
+                        shapes.push(Shape::line_segment(
+                            [Pos2::new(x0, y1), Pos2::new(x1, y1)],
+                            frame_stroke,
+                        ));
+                    }
+                }
+                if let Some(nx) = num_col_x {
+                    #[allow(clippy::cast_precision_loss)]
+                    let rail_x = snap_px(body_left + nx + 7.5 + (depth.min(2) as f32) * 3.0, ppp);
+                    #[allow(clippy::cast_precision_loss)]
+                    let rail_top = if top_visible {
+                        snap_px(
+                            first_row_top
+                                + (first_pos as f32) * row_height
+                                + row_height * 0.5
+                                + 3.0,
+                            ppp,
+                        )
+                    } else {
+                        y0
+                    };
+                    #[allow(clippy::cast_precision_loss)]
+                    let rail_bot = if bot_visible {
+                        snap_px(
+                            first_row_top + (last_pos as f32) * row_height + row_height * 0.5,
+                            ppp,
+                        )
+                    } else {
+                        y1
+                    };
+                    if rail_bot > rail_top {
+                        shapes.push(Shape::line_segment(
+                            [Pos2::new(rail_x, rail_top), Pos2::new(rail_x, rail_bot)],
+                            frame_stroke,
+                        ));
+                    }
+                    if bot_visible {
+                        shapes.push(Shape::line_segment(
+                            [
+                                Pos2::new(rail_x, rail_bot),
+                                Pos2::new(snap_px(rail_x + 5.0, ppp), rail_bot),
+                            ],
+                            frame_stroke,
+                        ));
+                    }
+                }
             }
         }
 
@@ -2264,374 +2876,569 @@ pub fn show_subtitle_grid_with_second_sub(
         a11y::finish_grid_container(&ctx, gid, a11y_active_node, state.model.scroll_y);
     }
 
-    // Single grid-level context menu popup (avoids 20 per-row `resp.context_menu` checks per frame).
-    // Aegisub 3.5.1: right-clicking any row preserves the current selection untouched.
+    // Single grid-level 7-cluster context menu popup (`W18-UI-13` & `W18-UI-14`), matching `File`
+    // menu width, `MenuIcon` left gutter, right-aligned shortcuts/arrows, and popup open spring.
     let popup_id = ui.make_persistent_id("hlouis_subtitle_grid_ctx_menu");
     let open_cmd = if let Some(r) = ctx_menu_opened_row {
         state.context_menu_row = Some(r);
+        state.context_menu_anchor_pos = ctx
+            .pointer_interact_pos()
+            .or_else(|| ctx.pointer_latest_pos());
         Some(SetOpenCommand::Bool(true))
     } else if ctx_menu_close {
         state.context_menu_row = None;
+        state.context_menu_anchor_pos = None;
         Some(SetOpenCommand::Bool(false))
     } else {
         None
     };
+    let is_open_or_opening =
+        open_cmd == Some(SetOpenCommand::Bool(true)) || Popup::is_id_open(&ctx, popup_id);
     if open_cmd.is_some() || Popup::is_id_open(&ctx, popup_id) {
+        let open_t = ui_theme::eval_popup_open_spring(&ctx, popup_id, is_open_or_opening);
         let sel_count = state.model.selected_count();
-        Popup::new(popup_id, ctx, PopupAnchor::PointerFixed, ui.layer_id())
+        let tex_id = state.menu_icon_atlas;
+        let menu_w =
+            if state.context_menu_inner_w.is_finite() && state.context_menu_inner_w >= 140.0 {
+                state.context_menu_inner_w
+            } else {
+                250.0
+            };
+        let menu_cfg = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        let anchor = if let Some(ptr) = state.context_menu_anchor_pos {
+            let est = Popup::new(
+                popup_id,
+                ctx.clone(),
+                PopupAnchor::PointerFixed,
+                ui.layer_id(),
+            )
+            .get_expected_size()
+            .unwrap_or(Vec2::new(menu_w + 16.0, 500.0));
+            let content_rect = ctx.content_rect();
+            let x0 = if ptr.x + est.x + 6.0 <= content_rect.right() {
+                ptr.x + 2.0
+            } else {
+                (ptr.x - est.x - 2.0).max(content_rect.left() + 4.0)
+            };
+            let max_y0 = (content_rect.bottom() - est.y - 4.0).max(content_rect.top() + 4.0);
+            let y0 = (ptr.y - est.y * 0.5).clamp(content_rect.top() + 4.0, max_y0);
+            PopupAnchor::Position(Pos2::new(snap_px(x0, ppp), snap_px(y0, ppp)))
+        } else {
+            PopupAnchor::PointerFixed
+        };
+        Popup::new(popup_id, ctx, anchor, ui.layer_id())
+            .align(egui::RectAlign::BOTTOM_START)
+            .align_alternatives(&[])
             .kind(PopupKind::Menu)
             .layout(Layout::top_down_justified(Align::LEFT))
             .gap(0.0)
+            .style(menu_cfg.style.clone())
+            .close_behavior(PopupCloseBehavior::IgnoreClicks)
+            .info(
+                UiStackInfo::new(UiKind::Menu)
+                    .with_tag_value(MenuConfig::MENU_CONFIG_TAG, menu_cfg),
+            )
             .open_memory(open_cmd)
             .show(|ui| {
-                // Clean borderless menu rows matching top-bar menus (`BUG-S2-1`).
-                ui.set_min_width(185.0);
-                ui.visuals_mut().button_frame = false;
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-insert-before")
-                            .unwrap_or("Insert (before)"),
-                    )
-                    .clicked()
+                MenuState::mark_shown(ui.ctx(), popup_id);
+                if open_t < 0.999 {
+                    ui.set_opacity(0.65 + 0.35 * open_t);
+                }
+                ui.set_min_width(menu_w);
+                ui.set_max_width(menu_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // ── Cluster 1: Insert (before / after / smart-timing — ALWAYS VISIBLE) ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-insert-before")
+                        .unwrap_or("Insert (before)"),
+                    "",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("subtitle/insert/before"));
                     ui.close();
                 }
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-insert-after")
-                            .unwrap_or("Insert (after)"),
-                    )
-                    .clicked()
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-insert-after")
+                        .unwrap_or("Insert (after)"),
+                    "",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("subtitle/insert/after"));
                     ui.close();
                 }
-                if state.smart_timing_enabled
-                    && ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-insert-smart")
-                                .unwrap_or("Insert (smart timing)"),
-                        )
-                        .clicked()
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::InsertSmartTiming),
+                    catalog
+                        .get("grid-ctx-insert-smart")
+                        .unwrap_or("Insert (smart-timing)"),
+                    "",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::InsertAfterSmart);
                     ui.close();
                 }
-                if ui
-                    .button(catalog.get("grid-ctx-duplicate").unwrap_or("Duplicate"))
-                    .clicked()
+
+                ui.separator();
+
+                // ── Cluster 2: Duplicate Lines, Split before/after current frame ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::DuplicateLines),
+                    catalog
+                        .get("grid-ctx-duplicate")
+                        .unwrap_or("Duplicate Lines"),
+                    "",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/duplicate"));
                     ui.close();
                 }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-split-before")
+                        .unwrap_or("Split lines before current frame"),
+                    "Ctrl+D",
+                    state.has_video,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/split/before"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-split-after")
+                        .unwrap_or("Split lines after current frame"),
+                    "Ctrl+Shift+D",
+                    state.has_video,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/split/after"));
+                    ui.close();
+                }
+
                 ui.separator();
-                ui.menu_button(catalog.get("grid-ctx-folding").unwrap_or("Folding"), |ui| {
-                    ui.visuals_mut().button_frame = false;
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                    if ui
-                        .add_enabled(
-                            sel_count >= 2,
-                            egui::Button::new(
-                                catalog
-                                    .get("grid-ctx-fold-create")
-                                    .unwrap_or("Create Fold from Selection"),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("grid/fold/create"));
-                        ui.close();
-                    }
-                    if ui
-                        .button(catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"))
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("grid/fold/toggle"));
-                        ui.close();
-                    }
-                    if ui
-                        .button(catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"))
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("grid/fold/remove"));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-fold-expand-all")
-                                .unwrap_or("Expand All Folds"),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("grid/fold/expand_all"));
-                        ui.close();
-                    }
-                    if ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-fold-collapse-all")
-                                .unwrap_or("Collapse All Folds"),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("grid/fold/collapse_all"));
-                        ui.close();
-                    }
-                });
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-quick-filter")
-                            .unwrap_or("Quick Filter..."),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("grid/filter/toggle"));
-                    ui.close();
-                }
-                if let Some(ctx_row) = state.context_menu_row {
-                    let cur_override = state.model.style_class_override_for_row(ctx_row);
-                    let style_cls_lbl = catalog
-                        .get("grid-ctx-style-class")
-                        .unwrap_or("This style is");
-                    ui.menu_button(style_cls_lbl, |ui| {
-                        ui.visuals_mut().button_frame = false;
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                        let auto_lbl = catalog.get("grid-ctx-style-class-auto").unwrap_or("Auto");
-                        if ui
-                            .selectable_label(cur_override == StyleClassOverride::Auto, auto_lbl)
-                            .clicked()
-                        {
-                            action = Some(GridAction::SetStyleClassOverride {
-                                row: ctx_row,
-                                mode: StyleClassOverride::Auto,
-                            });
-                            ui.close();
-                        }
-                        let dlg_lbl = catalog
-                            .get("grid-ctx-style-class-dialogue")
-                            .unwrap_or("Dialogue");
-                        if ui
-                            .selectable_label(cur_override == StyleClassOverride::Dialogue, dlg_lbl)
-                            .clicked()
-                        {
-                            action = Some(GridAction::SetStyleClassOverride {
-                                row: ctx_row,
-                                mode: StyleClassOverride::Dialogue,
-                            });
-                            ui.close();
-                        }
-                        let kara_lbl = catalog
-                            .get("grid-ctx-style-class-karaoke")
-                            .unwrap_or("Karaoke");
-                        if ui
-                            .selectable_label(cur_override == StyleClassOverride::Karaoke, kara_lbl)
-                            .clicked()
-                        {
-                            action = Some(GridAction::SetStyleClassOverride {
-                                row: ctx_row,
-                                mode: StyleClassOverride::Karaoke,
-                            });
-                            ui.close();
-                        }
-                    });
-                }
-                ui.separator();
-                if ui
-                    .button(catalog.get("grid-ctx-cut").unwrap_or("Cut"))
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/cut"));
-                    ui.close();
-                }
-                if ui
-                    .button(catalog.get("grid-ctx-copy").unwrap_or("Copy"))
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/copy"));
-                    ui.close();
-                }
-                if ui
-                    .button(catalog.get("grid-ctx-paste").unwrap_or("Paste"))
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/paste"));
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-paste-over")
-                            .unwrap_or("Paste Over..."),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/paste/over"));
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        sel_count >= 2,
-                        egui::Button::new(
-                            catalog
-                                .get("grid-ctx-cont-start")
-                                .unwrap_or("Make Times Continuous (Change Start)"),
-                        ),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("time/continuous/start"));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        sel_count >= 2,
-                        egui::Button::new(
-                            catalog
-                                .get("grid-ctx-cont-end")
-                                .unwrap_or("Make Times Continuous (Change End)"),
-                        ),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("time/continuous/end"));
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-snap-scene")
-                            .unwrap_or("Snap to Scene"),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("time/snap/scene"));
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("grid-ctx-jump-next-speech")
-                            .unwrap_or("Jump to next speech"),
-                    )
-                    .clicked()
-                {
-                    action = Some(GridAction::Command("timing/jump_to_next_speech"));
-                    ui.close();
-                }
-                ui.separator();
-                ui.menu_button(catalog.get("grid-ctx-hlouis").unwrap_or("HLouis"), |ui| {
-                    if ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-hlouis-select-quick")
-                                .unwrap_or("Select Lines by Style (Quick)"),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("hlouis/select_by_style"));
-                        ui.close();
-                    }
-                    if ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-hlouis-select-dialog")
-                                .unwrap_or("Select Lines by Style..."),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("hlouis/select_by_style_dialog"));
-                        ui.close();
-                    }
-                    if ui
-                        .button(
-                            catalog
-                                .get("grid-ctx-hlouis-clean")
-                                .unwrap_or("Clean Text & Punctuation..."),
-                        )
-                        .clicked()
-                    {
-                        action = Some(GridAction::Command("hlouis/clean_whitespace"));
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        sel_count == 2,
-                        egui::Button::new(catalog.get("grid-ctx-swap").unwrap_or("Swap Lines")),
-                    )
-                    .clicked()
+
+                // ── Cluster 3: Swap Lines, Join (concatenate / keep first / as Karaoke) ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SwapLines),
+                    catalog.get("grid-ctx-swap").unwrap_or("Swap Lines"),
+                    "",
+                    sel_count == 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("grid/swap"));
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        sel_count >= 2,
-                        egui::Button::new(
-                            catalog
-                                .get("grid-ctx-join-concat")
-                                .unwrap_or("Join (concatenate)"),
-                        ),
-                    )
-                    .clicked()
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-join-concat")
+                        .unwrap_or("Join (concatenate)"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/concatenate"));
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        sel_count >= 2,
-                        egui::Button::new(
-                            catalog
-                                .get("grid-ctx-join-first")
-                                .unwrap_or("Join (keep first)"),
-                        ),
-                    )
-                    .clicked()
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-join-first")
+                        .unwrap_or("Join (keep first)"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/keep_first"));
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        sel_count >= 2,
-                        egui::Button::new(
-                            catalog
-                                .get("grid-ctx-join-kara")
-                                .unwrap_or("Join (as Karaoke)"),
-                        ),
-                    )
-                    .clicked()
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-join-kara")
+                        .unwrap_or("Join (as Karaoke)"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/as_karaoke"));
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        sel_count >= 1,
-                        egui::Button::new(catalog.get("grid-ctx-delete").unwrap_or("Delete Lines")),
-                    )
-                    .clicked()
+
+                ui.separator();
+
+                // ── Cluster 4: Continuous Start / End, Recombine Lines ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-cont-start")
+                        .unwrap_or("Make times continuous (change start)"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("time/continuous/start"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-cont-end")
+                        .unwrap_or("Make times continuous (change end)"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("time/continuous/end"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-recombine")
+                        .unwrap_or("Recombine Lines"),
+                    "",
+                    sel_count >= 2,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/recombine"));
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // ── Cluster 5: Folding >, Quick Filter..., Create audio clip ──
+                let fold_sub_w = 216.0_f32;
+                let mut fold_sub_clicked = false;
+                show_grid_ctx_submenu(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::Folding),
+                    catalog.get("grid-ctx-folding").unwrap_or("Folding"),
+                    menu_w,
+                    |ui| {
+                        ui.set_min_width(fold_sub_w);
+                        ui.set_max_width(fold_sub_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if paint_grid_ctx_row(
+                            ui,
+                            tex_id,
+                            None,
+                            catalog
+                                .get("grid-ctx-fold-create")
+                                .unwrap_or("Create Fold from Selection"),
+                            "",
+                            sel_count >= 2,
+                            false,
+                            false,
+                            fold_sub_w,
+                        )
+                        .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/create"));
+                            fold_sub_clicked = true;
+                            ui.close();
+                        }
+                        if paint_grid_ctx_row(
+                            ui,
+                            tex_id,
+                            None,
+                            catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"),
+                            "",
+                            true,
+                            false,
+                            false,
+                            fold_sub_w,
+                        )
+                        .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/toggle"));
+                            fold_sub_clicked = true;
+                            ui.close();
+                        }
+                        if paint_grid_ctx_row(
+                            ui,
+                            tex_id,
+                            None,
+                            catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"),
+                            "",
+                            true,
+                            false,
+                            false,
+                            fold_sub_w,
+                        )
+                        .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/remove"));
+                            fold_sub_clicked = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if paint_grid_ctx_row(
+                            ui,
+                            tex_id,
+                            None,
+                            catalog
+                                .get("grid-ctx-fold-expand-all")
+                                .unwrap_or("Expand All Folds"),
+                            "",
+                            true,
+                            false,
+                            false,
+                            fold_sub_w,
+                        )
+                        .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/expand_all"));
+                            fold_sub_clicked = true;
+                            ui.close();
+                        }
+                        if paint_grid_ctx_row(
+                            ui,
+                            tex_id,
+                            None,
+                            catalog
+                                .get("grid-ctx-fold-collapse-all")
+                                .unwrap_or("Collapse All Folds"),
+                            "",
+                            true,
+                            false,
+                            false,
+                            fold_sub_w,
+                        )
+                        .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/collapse_all"));
+                            fold_sub_clicked = true;
+                            ui.close();
+                        }
+                    },
+                );
+                if fold_sub_clicked {
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::QuickFilter),
+                    catalog
+                        .get("grid-ctx-quick-filter")
+                        .unwrap_or("Quick Filter..."),
+                    "",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("grid/filter/toggle"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-create-audio-clip")
+                        .unwrap_or("Create audio clip"),
+                    "",
+                    state.has_audio && sel_count >= 1 && !state.is_second_sub,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("audio/save/clip"));
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // ── Cluster 6: Cut / Copy / Paste / Paste Over... ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::CutLines),
+                    catalog.get("grid-ctx-cut").unwrap_or("Cut Lines"),
+                    "Ctrl+X",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/cut"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::CopyLines),
+                    catalog.get("grid-ctx-copy").unwrap_or("Copy Lines"),
+                    "Ctrl+C",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/copy"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::PasteLines),
+                    catalog.get("grid-ctx-paste").unwrap_or("Paste Lines"),
+                    "Ctrl+V",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/paste"));
+                    ui.close();
+                }
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    None,
+                    catalog
+                        .get("grid-ctx-paste-over")
+                        .unwrap_or("Paste Lines Over..."),
+                    "Ctrl+Shift+V",
+                    true,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/paste/over"));
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // ── Cluster 7: Delete Lines ──
+                if paint_grid_ctx_row(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::DeleteLines),
+                    catalog.get("grid-ctx-delete").unwrap_or("Delete Lines"),
+                    "Ctrl+Delete",
+                    sel_count >= 1,
+                    false,
+                    false,
+                    menu_w,
+                )
+                .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/delete"));
                     ui.close();
                 }
+
+                let menu_rect = snap_rect_px(ui.min_rect(), ppp);
+                ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, palette, 3, 4.0);
             });
     } else if state.context_menu_row.is_some() {
         state.context_menu_row = None;
+        state.context_menu_anchor_pos = None;
     }
 
     action

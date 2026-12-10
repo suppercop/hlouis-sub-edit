@@ -3,9 +3,10 @@
 //! zero outer scrollbars across all pages.
 
 use crate::{
-    PreferencesDialogState, apply_live_theme, fast_checkbox, paint_galley, paint_gen_check,
-    paint_gen_drag, pick_folder, show_cached_hh_mm_row, show_cached_tint_row,
-    show_labeled_cached_drag,
+    PreferencesDialogState, apply_live_theme, cyber_card_bg_shape, fast_checkbox,
+    paint_cyber_card_header_trim, paint_galley, pick_folder, push_cyber_card_shell_and_title,
+    push_cyber_well_box, push_gen_check, push_gen_drag, show_cached_hh_mm_row,
+    show_cached_tint_row, show_labeled_cached_drag,
 };
 use egui::{
     Color32, DragValue, Galley, Popup, PopupCloseBehavior, RichText, ScrollArea, Sense, TextStyle,
@@ -32,10 +33,88 @@ pub(crate) fn localized_fallback<'a>(
         })
 }
 
-fn two_col_group(ui: &mut Ui, title: &str, add_cols: impl FnOnce(&mut Ui, &mut Ui)) {
+fn cyber_card_group_box_galley<R>(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    galley: Option<&Arc<Galley>>,
+    a11y: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let (title_w, title_h) =
+        galley.map_or((0.0, 14.0), |g| (g.size().x, g.size().y.clamp(12.0, 32.0)));
+    let top_pad = (title_h + 4.0).ceil();
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
+    let avail = ui.available_rect_before_wrap();
+    let inner_min = egui::pos2(avail.left() + 8.0, avail.top() + top_pad);
+    let inner_max = egui::pos2(
+        (avail.right() - 8.0).max(inner_min.x),
+        (avail.bottom() - 8.0).max(inner_min.y),
+    );
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(inner_min, inner_max))
+            .layout(*ui.layout()),
+    );
+    let min_w = title_w + 22.0;
+    if child_ui.available_width() >= min_w {
+        child_ui.set_min_width(min_w);
+    }
+    let result = add_contents(&mut child_ui);
+    let used = child_ui.min_rect();
+    let outer_w = if ui.layout().cross_justify() && avail.right().is_finite() {
+        avail.width().max(used.width() + 16.0)
+    } else {
+        used.width() + 16.0
+    };
+    let outer_size = Vec2::new(outer_w, used.height() + top_pad + 8.0);
+    let (_, outer) = ui.allocate_space(outer_size);
+    if ui.is_rect_visible(outer) {
+        let ppp = ui.ctx().pixels_per_point();
+        ui.painter()
+            .set(bg_slot, cyber_card_bg_shape(outer, palette, ppp));
+        paint_cyber_card_header_trim(ui.painter(), outer, palette, galley, ppp);
+    }
+    if a11y
+        && let Some(title_g) = galley
+        && !title_g.text().is_empty()
+    {
+        let title_a11y_rect = egui::Rect::from_min_size(
+            egui::pos2(outer.left() + 14.0, outer.top() + 2.0),
+            Vec2::new((title_w).min((outer.width() - 20.0).max(0.0)), title_h),
+        );
+        ui.interact(
+            title_a11y_rect,
+            ui.scope_id().with(("cyber_card_title", title_g.text())),
+            Sense::hover(),
+        )
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title_g.text()));
+    }
+    result
+}
+
+fn cyber_card_group_box<R>(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    title: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let text_col = ui_theme::rgba(palette.text_primary);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(title.to_owned(), egui::FontId::proportional(11.5), text_col);
+    let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    cyber_card_group_box_galley(ui, palette, Some(&galley), a11y, add_contents)
+}
+
+fn two_col_group(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    title: &str,
+    add_cols: impl FnOnce(&mut Ui, &mut Ui),
+) {
     let col_gap = 12.0_f32;
     let avail_w = ui.available_width().max(320.0);
-    ui_theme::titled_group_box(ui, title, |ui| {
+    cyber_card_group_box(ui, palette, title, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
         let top = ui.cursor().top();
@@ -76,14 +155,19 @@ fn two_col_group(ui: &mut Ui, title: &str, add_cols: impl FnOnce(&mut Ui, &mut U
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+pub(crate) fn show_audio_page(
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    palette: &theme::Palette,
+    catalog: &Catalog,
+) {
     ui.spacing_mut().item_spacing.y = 4.0;
 
     // Group 1 — Audio & Spectrum Mode
     let sec_display = catalog
         .get("prefs-audio-section-display")
         .unwrap_or("Audio & Spectrum Mode");
-    two_col_group(ui, sec_display, |left, right| {
+    two_col_group(ui, palette, sec_display, |left, right| {
         left.horizontal(|ui| {
             let lbl = ui.label(
                 catalog
@@ -213,7 +297,7 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
     let sec_timing = catalog
         .get("prefs-audio-section-timing")
         .unwrap_or("Timing & Snapping");
-    two_col_group(ui, sec_timing, |left, right| {
+    two_col_group(ui, palette, sec_timing, |left, right| {
         left.checkbox(
             &mut settings.audio.smart_timing,
             catalog
@@ -349,7 +433,7 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
     let sec_overlays = catalog
         .get("prefs-audio-section-overlays")
         .unwrap_or("Timeline Overlays");
-    two_col_group(ui, sec_overlays, |left, right| {
+    two_col_group(ui, palette, sec_overlays, |left, right| {
         left.checkbox(
             &mut settings.audio.draw_keyframes_dialogue,
             catalog
@@ -382,14 +466,19 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+pub(crate) fn show_video_page(
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    palette: &theme::Palette,
+    catalog: &Catalog,
+) {
     ui.spacing_mut().item_spacing.y = 4.0;
 
     // Group 1 — Display & Controls (3x2)
     let sec_playback = catalog
         .get("prefs-video-section-playback")
         .unwrap_or("Playback & Viewport");
-    two_col_group(ui, sec_playback, |left, right| {
+    two_col_group(ui, palette, sec_playback, |left, right| {
         left.horizontal(|ui| {
             let lbl = ui.label(
                 catalog
@@ -490,7 +579,7 @@ pub(crate) fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
     let sec_script = catalog
         .get("prefs-video-section-script")
         .unwrap_or("Script Resolution & Capture");
-    ui_theme::titled_group_box(ui, sec_script, |ui| {
+    cyber_card_group_box(ui, palette, sec_script, |ui| {
         let col_gap = 12.0_f32;
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
@@ -646,6 +735,7 @@ pub(crate) struct InterfaceGalleyCache {
     pub(crate) bundled_font_galley: Arc<Galley>,
     pub(crate) custom_edit_face: Option<(String, Arc<Galley>)>,
     pub(crate) custom_grid_face: Option<(String, Arc<Galley>)>,
+    pub(crate) popup_ids_cache: Option<(egui::Id, InterfacePopupIds)>,
 }
 
 impl InterfaceGalleyCache {
@@ -882,8 +972,22 @@ impl InterfaceGalleyCache {
                 bundled_font_galley: layout(bundled_lbl, &button_font),
                 custom_edit_face: None,
                 custom_grid_face: None,
+                popup_ids_cache: None,
             }
         })
+    }
+
+    #[inline]
+    fn popup_ids(&mut self, ui: &Ui) -> InterfacePopupIds {
+        let uid = ui.scope_id();
+        if let Some((cached_uid, ids)) = self.popup_ids_cache
+            && cached_uid == uid
+        {
+            return ids;
+        }
+        let ids = InterfacePopupIds::from_page_ui(ui);
+        self.popup_ids_cache = Some((uid, ids));
+        ids
     }
 
     fn face_galley(&mut self, ui: &Ui, face: &str, is_grid: bool) -> Arc<Galley> {
@@ -1051,10 +1155,30 @@ enum IfaceCell<'a> {
     },
 }
 
+type ClippedGalley = (egui::Rect, egui::Pos2, Arc<Galley>, Color32);
+
+#[inline]
+fn push_clipped_slot(
+    slots: &mut [Option<ClippedGalley>; 8],
+    count: &mut usize,
+    item: Option<ClippedGalley>,
+) {
+    if let Some(entry) = item
+        && *count < slots.len()
+    {
+        slots[*count] = Some(entry);
+        *count += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_iface_combo_clipped(
-    ui: &Ui,
+fn push_iface_combo_clipped(
+    out: &mut Vec<egui::Shape>,
+    text_col: Color32,
     wv: &egui::style::WidgetVisuals,
+    hovered: bool,
+    palette: &theme::Palette,
+    ppp: f32,
     origin: egui::Pos2,
     row_h: f32,
     gap_x: f32,
@@ -1062,14 +1186,13 @@ fn paint_iface_combo_clipped(
     box_sz: Vec2,
     label: &Arc<Galley>,
     sel: &Arc<Galley>,
-) {
-    let painter = ui.painter();
+) -> Option<ClippedGalley> {
     let lbl_y = origin.y + (row_h - label.size().y) * 0.5;
-    painter.galley(
+    out.push(egui::Shape::galley(
         egui::pos2(origin.x, lbl_y),
         Arc::clone(label),
-        ui.visuals().text_color(),
-    );
+        text_col,
+    ));
     let box_rect = egui::Rect::from_min_size(
         egui::pos2(
             origin.x + label.size().x + gap_x,
@@ -1077,13 +1200,7 @@ fn paint_iface_combo_clipped(
         ),
         box_sz,
     );
-    painter.rect(
-        box_rect,
-        wv.corner_radius,
-        wv.weak_bg_fill,
-        wv.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
+    push_cyber_well_box(out, box_rect, wv, hovered, true, palette, ppp);
     let arrow_w = 14.0_f32;
     let text_clip = egui::Rect::from_min_max(
         egui::pos2(box_rect.min.x + pad_x, box_rect.min.y),
@@ -1092,24 +1209,29 @@ fn paint_iface_combo_clipped(
             box_rect.max.y,
         ),
     );
-    painter
-        .with_clip_rect(painter.clip_rect().intersect(text_clip))
-        .galley(
-            egui::pos2(text_clip.min.x, box_rect.center().y - sel.size().y * 0.5),
+    let sel_pos = egui::pos2(text_clip.min.x, box_rect.center().y - sel.size().y * 0.5);
+    let clipped = if sel.size().x <= text_clip.width() {
+        out.push(egui::Shape::galley(
+            sel_pos,
             Arc::clone(sel),
             wv.text_color(),
-        );
+        ));
+        None
+    } else {
+        Some((text_clip, sel_pos, Arc::clone(sel), wv.text_color()))
+    };
     let cx = box_rect.max.x - arrow_w * 0.5 - 2.0;
     let cy = box_rect.center().y;
     let st = egui::Stroke::new(1.2, wv.text_color());
-    painter.line_segment(
+    out.push(egui::Shape::line_segment(
         [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
         st,
-    );
-    painter.line_segment(
+    ));
+    out.push(egui::Shape::line_segment(
         [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
         st,
-    );
+    ));
+    clipped
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1133,9 +1255,16 @@ fn drag_update_u32(ui: &Ui, slot: usize, target: &mut u32, min: f64, max: f64, d
 )]
 fn show_fast_eye_group(
     ui: &mut Ui,
-    state: &mut PreferencesDialogState,
+    num_galleys: &mut [Option<(u64, Arc<Galley>)>; 15],
+    active_drag_slot: &mut Option<usize>,
+    pending_drag_focus_slot: &mut Option<usize>,
     settings: &mut AppSettings,
+    palette: &theme::Palette,
+    ppp: f32,
     cache: &InterfaceGalleyCache,
+    shapes_buf: &mut Vec<egui::Shape>,
+    clipped_slots: &mut [Option<ClippedGalley>; 8],
+    clipped_n: &mut usize,
 ) -> bool {
     let spacing = ui.spacing();
     let pad = spacing.button_padding;
@@ -1151,10 +1280,10 @@ fn show_fast_eye_group(
     let t_hh = u64::from((to_m / 60).min(23));
     let t_mm = u64::from((to_m % 60).min(59));
 
-    let g_fh = state.chrome_cache.numeric_galley_fmt(ui, 6, f_hh, true);
-    let g_fm = state.chrome_cache.numeric_galley_fmt(ui, 7, f_mm, true);
-    let g_th = state.chrome_cache.numeric_galley_fmt(ui, 8, t_hh, true);
-    let g_tm = state.chrome_cache.numeric_galley_fmt(ui, 9, t_mm, true);
+    let g_fh = crate::ChromeGalleyCache::numeric_galley_in_slots(num_galleys, ui, 6, f_hh, true);
+    let g_fm = crate::ChromeGalleyCache::numeric_galley_in_slots(num_galleys, ui, 7, f_mm, true);
+    let g_th = crate::ChromeGalleyCache::numeric_galley_in_slots(num_galleys, ui, 8, t_hh, true);
+    let g_tm = crate::ChromeGalleyCache::numeric_galley_in_slots(num_galleys, ui, 9, t_mm, true);
 
     let box_fh = Vec2::new(
         (g_fh.size().x + pad.x * 2.0).max(28.0),
@@ -1229,13 +1358,13 @@ fn show_fast_eye_group(
     let hov_tm = sched_on && hover_pos.is_some_and(|p| tm_rect.contains(p));
 
     if hov_fh {
-        state.active_drag_slot = Some(6);
+        *active_drag_slot = Some(6);
     } else if hov_fm {
-        state.active_drag_slot = Some(7);
+        *active_drag_slot = Some(7);
     } else if hov_th {
-        state.active_drag_slot = Some(8);
+        *active_drag_slot = Some(8);
     } else if hov_tm {
-        state.active_drag_slot = Some(9);
+        *active_drag_slot = Some(9);
     }
 
     if clicked && act_pos.is_some_and(|p| chk_rect.contains(p)) {
@@ -1252,9 +1381,9 @@ fn show_fast_eye_group(
                 if !act_pos.is_some_and(|p| rect.contains(p)) {
                     return false;
                 }
-                state.active_drag_slot = Some(slot);
+                *active_drag_slot = Some(slot);
                 if clicked {
-                    state.pending_drag_focus_slot = Some(slot);
+                    *pending_drag_focus_slot = Some(slot);
                 }
                 if delta != 0.0 {
                     let mut h = (*target_mins / 60).min(23);
@@ -1304,15 +1433,22 @@ fn show_fast_eye_group(
 
     if ui.is_rect_visible(outer_rect) {
         let visuals = ui.visuals();
-        let painter = ui.painter();
+        let clipped_title = push_cyber_card_shell_and_title(
+            shapes_buf,
+            outer_rect,
+            palette,
+            Some(&cache.theme_group),
+            ppp,
+        );
+        push_clipped_slot(clipped_slots, clipped_n, clipped_title);
         let w_inactive = &visuals.widgets.inactive;
         let w_hovered = &visuals.widgets.hovered;
         let w_disabled = &visuals.widgets.noninteractive;
         let text_enabled = visuals.text_color();
         let text_disabled = w_disabled.fg_stroke.color;
 
-        paint_gen_check(
-            painter,
+        push_gen_check(
+            shapes_buf,
             if hov_chk { w_hovered } else { w_inactive },
             chk_rect.min,
             row_h,
@@ -1326,10 +1462,26 @@ fn show_fast_eye_group(
         } else {
             text_disabled
         };
-        painter.galley(from_lbl_pos, Arc::clone(&cache.eye_from), sub_col);
-        painter.galley(colon1_pos, Arc::clone(&cache.colon), sub_col);
-        painter.galley(to_lbl_pos, Arc::clone(&cache.eye_to), sub_col);
-        painter.galley(colon2_pos, Arc::clone(&cache.colon), sub_col);
+        shapes_buf.push(egui::Shape::galley(
+            from_lbl_pos,
+            Arc::clone(&cache.eye_from),
+            sub_col,
+        ));
+        shapes_buf.push(egui::Shape::galley(
+            colon1_pos,
+            Arc::clone(&cache.colon),
+            sub_col,
+        ));
+        shapes_buf.push(egui::Shape::galley(
+            to_lbl_pos,
+            Arc::clone(&cache.eye_to),
+            sub_col,
+        ));
+        shapes_buf.push(egui::Shape::galley(
+            colon2_pos,
+            Arc::clone(&cache.colon),
+            sub_col,
+        ));
 
         for (r, g, hov) in [
             (fh_rect, &g_fh, hov_fh),
@@ -1344,34 +1496,34 @@ fn show_fast_eye_group(
             } else {
                 w_inactive
             };
-            painter.rect(
-                r,
-                wv.corner_radius,
-                wv.weak_bg_fill,
-                wv.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-            painter.galley(
+            push_cyber_well_box(shapes_buf, r, wv, hov, sched_on, palette, ppp);
+            shapes_buf.push(egui::Shape::galley(
                 egui::pos2(
                     r.center().x - g.size().x * 0.5,
                     r.center().y - g.size().y * 0.5,
                 ),
                 Arc::clone(g),
                 wv.text_color(),
-            );
+            ));
         }
-        ui_theme::paint_titled_group_frame(ui, outer_rect, &cache.theme_group, text_enabled, false);
     }
 
     theme_changed
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn show_fast_iface_two_col<const ROWS: usize>(
     ui: &mut Ui,
+    palette: &theme::Palette,
+    ppp: f32,
+    fallback_click_pos: Option<egui::Pos2>,
+    fallback_interact_pos: Option<egui::Pos2>,
     title_galley: &Arc<Galley>,
     active_drag_slot: &mut Option<usize>,
     pending_focus_slot: &mut Option<usize>,
+    shapes_buf: &mut Vec<egui::Shape>,
+    clipped_slots: &mut [Option<ClippedGalley>; 8],
+    clipped_n: &mut usize,
     mut grid: [[IfaceCell<'_>; 2]; ROWS],
 ) {
     let spacing = ui.spacing();
@@ -1502,28 +1654,23 @@ fn show_fast_iface_two_col<const ROWS: usize>(
 
     let hover_pos = resp.hover_pos();
     let dragging = resp.dragged() || resp.is_pointer_button_down_on();
-    let fallback_click_pos = if !resp.clicked() && !resp.dragged() {
-        ui.input(|i| {
-            i.pointer
-                .primary_clicked()
-                .then(|| i.pointer.interact_pos())
-                .flatten()
-        })
-    } else {
-        None
-    };
     let clicked = resp.clicked()
-        || fallback_click_pos.is_some_and(|pos| {
-            outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-        });
+        || (!resp.dragged()
+            && fallback_click_pos.is_some_and(|pos| {
+                outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            }));
     let drag_delta = if dragging {
         f64::from(resp.drag_delta().x - resp.drag_delta().y)
     } else {
         0.0
     };
-    let act_pos = hover_pos
-        .or_else(|| resp.interact_pointer_pos())
-        .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+    let act_pos = if clicked || dragging || hover_pos.is_some() {
+        hover_pos
+            .or_else(|| resp.interact_pointer_pos())
+            .or(fallback_interact_pos)
+    } else {
+        None
+    };
     let mut hovered_part: Option<(usize, usize, u8)> = None;
 
     let origin_at = |r: usize, c: usize| {
@@ -1737,7 +1884,14 @@ fn show_fast_iface_two_col<const ROWS: usize>(
 
     if ui.is_rect_visible(outer_rect) {
         let visuals = ui.visuals();
-        let painter = ui.painter();
+        let clipped_title = push_cyber_card_shell_and_title(
+            shapes_buf,
+            outer_rect,
+            palette,
+            Some(title_galley),
+            ppp,
+        );
+        push_clipped_slot(clipped_slots, clipped_n, clipped_title);
         let text_enabled = visuals.text_color();
         let w_inactive = &visuals.widgets.inactive;
         let w_hovered = &visuals.widgets.hovered;
@@ -1752,8 +1906,8 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                 match cell {
                     IfaceCell::Empty => {}
                     IfaceCell::Check { label, checked } => {
-                        paint_gen_check(
-                            painter,
+                        push_gen_check(
+                            shapes_buf,
                             if hov_part == Some(0) {
                                 w_hovered
                             } else {
@@ -1772,14 +1926,15 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                     } => {
                         let bw = (num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
                         let bh = (num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
-                        paint_gen_drag(
-                            painter,
-                            if hov_part == Some(0) {
-                                w_hovered
-                            } else {
-                                w_inactive
-                            },
+                        let hov = hov_part == Some(0);
+                        push_gen_drag(
+                            shapes_buf,
+                            if hov { w_hovered } else { w_inactive },
                             text_enabled,
+                            hov,
+                            true,
+                            palette,
+                            ppp,
                             origin,
                             rh,
                             interact_sz.y,
@@ -1799,13 +1954,14 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                             .max(76.0)
                             .min(*max_box_w);
                         let bh = (sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
-                        paint_iface_combo_clipped(
-                            ui,
-                            if hov_part == Some(0) {
-                                w_hovered
-                            } else {
-                                w_inactive
-                            },
+                        let hov = hov_part == Some(0);
+                        let clipped = push_iface_combo_clipped(
+                            shapes_buf,
+                            text_enabled,
+                            if hov { w_hovered } else { w_inactive },
+                            hov,
+                            palette,
+                            ppp,
                             origin,
                             rh,
                             gap_x,
@@ -1814,6 +1970,7 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                             label,
                             sel_galley,
                         );
+                        push_clipped_slot(clipped_slots, clipped_n, clipped);
                     }
                     IfaceCell::ComboDragU32 {
                         c_label,
@@ -1827,13 +1984,14 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                             .max(76.0)
                             .min(*c_max_box_w);
                         let ch = (c_sel_galley.size().y + pad.y * 2.0).max(interact_sz.y);
-                        paint_iface_combo_clipped(
-                            ui,
-                            if hov_part == Some(0) {
-                                w_hovered
-                            } else {
-                                w_inactive
-                            },
+                        let hov_c = hov_part == Some(0);
+                        let clipped = push_iface_combo_clipped(
+                            shapes_buf,
+                            text_enabled,
+                            if hov_c { w_hovered } else { w_inactive },
+                            hov_c,
+                            palette,
+                            ppp,
                             origin,
                             rh,
                             gap_x,
@@ -1842,17 +2000,19 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                             c_label,
                             c_sel_galley,
                         );
+                        push_clipped_slot(clipped_slots, clipped_n, clipped);
                         let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
                         let dh = (d_num_galley.size().y + pad.y * 2.0).max(interact_sz.y);
                         let dx = origin.x + c_label.size().x + gap_x + cw + gap_x;
-                        paint_gen_drag(
-                            painter,
-                            if hov_part == Some(1) {
-                                w_hovered
-                            } else {
-                                w_inactive
-                            },
+                        let hov_d = hov_part == Some(1);
+                        push_gen_drag(
+                            shapes_buf,
+                            if hov_d { w_hovered } else { w_inactive },
                             text_enabled,
+                            hov_d,
+                            true,
+                            palette,
+                            ppp,
                             egui::pos2(dx, origin.y),
                             rh,
                             interact_sz.y,
@@ -1873,67 +2033,49 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         let w2 = (g_err.size().x + pad.x * 2.0).max(interact_sz.x);
                         let bh =
                             (g_warn.size().y.max(g_err.size().y) + pad.y * 2.0).max(interact_sz.y);
-                        painter.galley(
+                        shapes_buf.push(egui::Shape::galley(
                             egui::pos2(origin.x, origin.y + (rh - label.size().y) * 0.5),
                             Arc::clone(label),
                             text_enabled,
-                        );
+                        ));
                         let x1 = origin.x + label.size().x + gap_x;
                         let b1 = egui::Rect::from_min_size(
                             egui::pos2(x1, origin.y + (rh - bh) * 0.5),
                             Vec2::new(w1, bh),
                         );
-                        let wv1 = if hov_part == Some(0) {
-                            w_hovered
-                        } else {
-                            w_inactive
-                        };
-                        painter.rect(
-                            b1,
-                            wv1.corner_radius,
-                            wv1.weak_bg_fill,
-                            wv1.bg_stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.galley(
+                        let hov1 = hov_part == Some(0);
+                        let wv1 = if hov1 { w_hovered } else { w_inactive };
+                        push_cyber_well_box(shapes_buf, b1, wv1, hov1, true, palette, ppp);
+                        shapes_buf.push(egui::Shape::galley(
                             egui::pos2(
                                 b1.center().x - g_warn.size().x * 0.5,
                                 b1.center().y - g_warn.size().y * 0.5,
                             ),
                             Arc::clone(g_warn),
                             wv1.text_color(),
-                        );
+                        ));
                         let sx = x1 + w1 + gap_x;
-                        painter.galley(
+                        shapes_buf.push(egui::Shape::galley(
                             egui::pos2(sx, origin.y + (rh - slash.size().y) * 0.5),
                             Arc::clone(slash),
                             text_enabled,
-                        );
+                        ));
                         let x2 = sx + slash.size().x + gap_x;
                         let b2 = egui::Rect::from_min_size(
                             egui::pos2(x2, origin.y + (rh - bh) * 0.5),
                             Vec2::new(w2, bh),
                         );
-                        let wv2 = if hov_part == Some(1) {
-                            w_hovered
-                        } else {
-                            w_inactive
-                        };
-                        painter.rect(
-                            b2,
-                            wv2.corner_radius,
-                            wv2.weak_bg_fill,
-                            wv2.bg_stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.galley(
+                        let hov2 = hov_part == Some(1);
+                        let wv2 = if hov2 { w_hovered } else { w_inactive };
+                        push_cyber_well_box(shapes_buf, b2, wv2, hov2, true, palette, ppp);
+                        shapes_buf.push(egui::Shape::galley(
                             egui::pos2(
                                 b2.center().x - g_err.size().x * 0.5,
                                 b2.center().y - g_err.size().y * 0.5,
                             ),
                             Arc::clone(g_err),
                             wv2.text_color(),
-                        );
+                        ));
                     }
                     IfaceCell::Tint {
                         label,
@@ -1943,8 +2085,8 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         ..
                     } => {
                         let active = color_opt.is_some();
-                        paint_gen_check(
-                            painter,
+                        push_gen_check(
+                            shapes_buf,
                             if hov_part == Some(0) {
                                 w_hovered
                             } else {
@@ -1969,13 +2111,13 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         } else {
                             w_inactive
                         };
-                        painter.rect(
+                        shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
                             sw_rect,
                             sv.corner_radius,
                             Color32::from_rgba_unmultiplied(eff[0], eff[1], eff[2], eff[3]),
                             sv.bg_stroke,
                             egui::StrokeKind::Inside,
-                        );
+                        )));
                         let rs_rect = egui::Rect::from_min_size(
                             egui::pos2(sw_rect.max.x + gap_x, origin.y + (rh - swatch_h) * 0.5),
                             Vec2::new(reset_w, swatch_h),
@@ -1987,14 +2129,14 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                         } else {
                             w_inactive
                         };
-                        painter.rect(
+                        shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
                             rs_rect,
                             rv.corner_radius,
                             rv.weak_bg_fill,
                             rv.bg_stroke,
                             egui::StrokeKind::Inside,
-                        );
-                        painter.galley(
+                        )));
+                        shapes_buf.push(egui::Shape::galley(
                             egui::pos2(
                                 rs_rect.center().x - reset_lbl.size().x * 0.5,
                                 rs_rect.center().y - reset_lbl.size().y * 0.5,
@@ -2005,12 +2147,11 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                             } else {
                                 visuals.weak_text_color()
                             },
-                        );
+                        ));
                     }
                 }
             }
         }
-        ui_theme::paint_titled_group_frame(ui, outer_rect, title_galley, text_enabled, false);
     }
 }
 
@@ -2060,7 +2201,8 @@ fn grid_font_col_split(
     (col0_w, col1_w, gr_max_w)
 }
 
-struct InterfacePopupIds {
+#[derive(Clone, Copy)]
+pub(crate) struct InterfacePopupIds {
     edit_box_font: egui::Id,
     hidden_tag_marker: egui::Id,
     grid_font: egui::Id,
@@ -2089,46 +2231,94 @@ impl InterfacePopupIds {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn show_interface_page_fast(
     ui: &mut Ui,
-    state: &mut PreferencesDialogState,
+    num_galleys: &mut [Option<(u64, Arc<Galley>)>; 15],
+    active_drag_slot: &mut Option<usize>,
+    pending_drag_focus_slot: &mut Option<usize>,
+    system_is_dark: Option<bool>,
+    now_minutes: Option<u16>,
     settings: &mut AppSettings,
     theme_ctl: &mut ui_theme::ThemeController,
+    ppp: f32,
     cache: &mut InterfaceGalleyCache,
+    shapes_buf: &mut Vec<egui::Shape>,
     popup_ids: &InterfacePopupIds,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
-    if show_fast_eye_group(ui, state, settings, cache) {
-        apply_live_theme(state, ui, settings, theme_ctl);
+    shapes_buf.clear();
+    let mut clipped_slots: [Option<ClippedGalley>; 8] = Default::default();
+    let mut clipped_n = 0usize;
+    if show_fast_eye_group(
+        ui,
+        num_galleys,
+        active_drag_slot,
+        pending_drag_focus_slot,
+        settings,
+        theme_ctl.palette(),
+        ppp,
+        cache,
+        shapes_buf,
+        &mut clipped_slots,
+        &mut clipped_n,
+    ) {
+        let sys_dark = system_is_dark.unwrap_or_else(|| ui.visuals().dark_mode);
+        let now_min = now_minutes.unwrap_or_else(crate::fallback_now_minutes);
+        let spec = ui_theme::resolve_theme_spec(&settings.appearance, sys_dark, now_min);
+        let _ = theme_ctl.set_spec(spec);
+        ui_theme::register_custom_font_families(
+            ui.ctx(),
+            &settings.appearance.grid_font_face,
+            &settings.appearance.edit_box_font_face,
+            ui_theme::is_dark_spec(spec),
+        );
     }
+    let active_pal = theme_ctl.palette();
     ui.add_space(3.0);
+    let (fallback_click_pos, fallback_interact_pos) = ui.input(|i| {
+        let ip = i.pointer.interact_pos();
+        (i.pointer.primary_clicked().then_some(ip).flatten(), ip)
+    });
 
-    let g_edit_pt = state.chrome_cache.numeric_galley(
+    let g_edit_pt = crate::ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
         ui,
         11,
         u64::from(settings.appearance.edit_box_font_size),
+        false,
     );
-    let g_max_chars =
-        state
-            .chrome_cache
-            .numeric_galley(ui, 12, u64::from(settings.interface.max_chars_per_line));
-    let g_cps_warn =
-        state
-            .chrome_cache
-            .numeric_galley(ui, 13, u64::from(settings.interface.cps_warn_threshold));
+    let g_max_chars = crate::ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        12,
+        u64::from(settings.interface.max_chars_per_line),
+        false,
+    );
+    let g_cps_warn = crate::ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        13,
+        u64::from(settings.interface.cps_warn_threshold),
+        false,
+    );
     if settings.interface.cps_error_threshold < settings.interface.cps_warn_threshold {
         settings.interface.cps_error_threshold = settings.interface.cps_warn_threshold;
     }
-    let g_cps_err = state.chrome_cache.numeric_galley(
+    let g_cps_err = crate::ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
         ui,
         14,
         u64::from(settings.interface.cps_error_threshold),
+        false,
     );
-    let g_grid_pt =
-        state
-            .chrome_cache
-            .numeric_galley(ui, 10, u64::from(settings.appearance.grid_font_size));
+    let g_grid_pt = crate::ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        10,
+        u64::from(settings.appearance.grid_font_size),
+        false,
+    );
 
     let eb_face_galley = cache.face_galley(ui, &settings.appearance.edit_box_font_face, false);
     let grid_face_galley = cache.face_galley(ui, &settings.appearance.grid_font_face, true);
@@ -2204,9 +2394,16 @@ fn show_interface_page_fast(
     ];
     show_fast_iface_two_col(
         ui,
+        active_pal,
+        ppp,
+        fallback_click_pos,
+        fallback_interact_pos,
         &cache.editbox_group,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
+        active_drag_slot,
+        pending_drag_focus_slot,
+        shapes_buf,
+        &mut clipped_slots,
+        &mut clipped_n,
         g2,
     );
     ui.add_space(3.0);
@@ -2243,9 +2440,16 @@ fn show_interface_page_fast(
     ];
     show_fast_iface_two_col(
         ui,
+        active_pal,
+        ppp,
+        fallback_click_pos,
+        fallback_interact_pos,
         &cache.cps_group,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
+        active_drag_slot,
+        pending_drag_focus_slot,
+        shapes_buf,
+        &mut clipped_slots,
+        &mut clipped_n,
         g3,
     );
     ui.add_space(3.0);
@@ -2300,45 +2504,92 @@ fn show_interface_page_fast(
     ];
     show_fast_iface_two_col(
         ui,
+        active_pal,
+        ppp,
+        fallback_click_pos,
+        fallback_interact_pos,
         &cache.grid_group,
-        &mut state.active_drag_slot,
-        &mut state.pending_drag_focus_slot,
+        active_drag_slot,
+        pending_drag_focus_slot,
+        shapes_buf,
+        &mut clipped_slots,
+        &mut clipped_n,
         g4,
     );
+    if !shapes_buf.is_empty() {
+        ui.painter().extend(shapes_buf.drain(..));
+    }
+    if clipped_n > 0 {
+        let p = ui.painter();
+        let base_clip = p.clip_rect();
+        for (clip, pos, g, col) in clipped_slots[..clipped_n].iter().flatten() {
+            p.with_clip_rect(base_clip.intersect(*clip))
+                .galley(*pos, Arc::clone(g), *col);
+        }
+    }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn show_interface_page(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
     theme_ctl: &mut ui_theme::ThemeController,
     catalog: &Catalog,
+    ppp: f32,
+    has_accesskit: bool,
+    any_popup_open_global: bool,
 ) {
-    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
-    let mut cache = state
-        .chrome_cache
-        .interface
-        .take()
-        .unwrap_or_else(|| InterfaceGalleyCache::build(ui, catalog));
-
-    let popup_ids = InterfacePopupIds::from_page_ui(ui);
-    let any_popup_open = popup_ids.any_open(ui.ctx());
+    if state.chrome_cache.interface.is_none() {
+        state.chrome_cache.interface = Some(InterfaceGalleyCache::build(ui, catalog));
+    }
+    let popup_ids = if let Some(ref mut iface) = state.chrome_cache.interface {
+        iface.popup_ids(ui)
+    } else {
+        InterfacePopupIds::from_page_ui(ui)
+    };
+    let any_popup_open = any_popup_open_global && popup_ids.any_open(ui.ctx());
 
     if !has_accesskit && state.active_drag_slot.is_none() && !any_popup_open {
-        show_interface_page_fast(ui, state, settings, theme_ctl, &mut cache, &popup_ids);
-        state.chrome_cache.interface = Some(cache);
+        let crate::ChromeGalleyCache {
+            ref mut num_galleys,
+            ref mut shapes_buf,
+            interface: Some(ref mut iface_cache),
+            ..
+        } = state.chrome_cache
+        else {
+            return;
+        };
+        show_interface_page_fast(
+            ui,
+            num_galleys,
+            &mut state.active_drag_slot,
+            &mut state.pending_drag_focus_slot,
+            state.system_is_dark,
+            state.now_minutes,
+            settings,
+            theme_ctl,
+            ppp,
+            iface_cache,
+            shapes_buf,
+            &popup_ids,
+        );
         return;
     }
+
+    let Some(mut cache) = state.chrome_cache.interface.take() else {
+        return;
+    };
 
     let focused_id = ui.memory(egui::Memory::focused);
 
     ui.spacing_mut().item_spacing.y = 3.0;
     let mut theme_changed = false;
+    let mut active_pal = theme_ctl.palette().clone();
 
     // Group 1 — Eye Comfort Schedule (From/To ALWAYS inline on the SAME row, dimmed when OFF!)
     let theme_title = Arc::clone(&cache.theme_group);
-    ui_theme::fast_titled_group_box_a11y(ui, &theme_title, has_accesskit, |ui| {
+    cyber_card_group_box_galley(ui, &active_pal, Some(&theme_title), has_accesskit, |ui| {
         ui.horizontal(|ui| {
             let prev_sched = settings.appearance.eye_comfort_schedule_enabled;
             fast_checkbox(
@@ -2389,6 +2640,7 @@ pub(crate) fn show_interface_page(
 
     if theme_changed {
         apply_live_theme(state, ui, settings, theme_ctl);
+        active_pal = theme_ctl.palette().clone();
     }
 
     ui.add_space(3.0);
@@ -2397,7 +2649,7 @@ pub(crate) fn show_interface_page(
     let eb_title = Arc::clone(&cache.editbox_group);
     let eb_face_galley = cache.face_galley(ui, &settings.appearance.edit_box_font_face, false);
     let col_gap = 12.0_f32;
-    ui_theme::fast_titled_group_box_a11y(ui, &eb_title, has_accesskit, |ui| {
+    cyber_card_group_box_galley(ui, &active_pal, Some(&eb_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
         let top = ui.cursor().top();
@@ -2510,7 +2762,7 @@ pub(crate) fn show_interface_page(
 
     // Group 3 — Character Counter & CPS (2x2)
     let cps_title = Arc::clone(&cache.cps_group);
-    ui_theme::fast_titled_group_box_a11y(ui, &cps_title, has_accesskit, |ui| {
+    cyber_card_group_box_galley(ui, &active_pal, Some(&cps_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
         let top = ui.cursor().top();
@@ -2611,7 +2863,7 @@ pub(crate) fn show_interface_page(
         HiddenTagMarker::AegisubSun => 2,
         HiddenTagMarker::None => 3,
     };
-    ui_theme::fast_titled_group_box_a11y(ui, &grid_title, has_accesskit, |ui| {
+    cyber_card_group_box_galley(ui, &active_pal, Some(&grid_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let (col0_w, col1_w, gr_max_w) = grid_font_col_split(
             inner_w,
@@ -2837,6 +3089,7 @@ pub(crate) fn show_spelling_page(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
+    palette: &theme::Palette,
     catalog: &Catalog,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -2845,7 +3098,7 @@ pub(crate) fn show_spelling_page(
     let sec_spell = catalog
         .get("prefs-spell-section-general")
         .unwrap_or("Spell Checker");
-    ui_theme::titled_group_box(ui, sec_spell, |ui| {
+    cyber_card_group_box(ui, palette, sec_spell, |ui| {
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut settings.spellcheck.enabled,
@@ -2938,7 +3191,7 @@ pub(crate) fn show_spelling_page(
         );
     }
 
-    ui_theme::titled_group_box(ui, &dict_hdr, |ui| {
+    cyber_card_group_box(ui, palette, &dict_hdr, |ui| {
         let mut commit_word = false;
         ui.horizontal(|ui| {
             let hint = localized_fallback(
@@ -2985,24 +3238,28 @@ pub(crate) fn show_spelling_page(
         if commit_word {
             let trimmed = state.dict_word_input.trim();
             if !trimmed.is_empty() {
-                let trimmed_lower = trimmed.to_lowercase();
-                if !settings
-                    .spellcheck
-                    .user_dictionary
-                    .iter()
-                    .any(|w| w.to_lowercase() == trimmed_lower)
-                {
-                    settings.spellcheck.user_dictionary.push(trimmed.to_owned());
+                let nfc_owned = spellcheck::to_nfc(trimmed);
+                let nfc = nfc_owned.trim();
+                if !nfc.is_empty() {
+                    let nfc_lower = nfc.to_lowercase();
+                    if !settings
+                        .spellcheck
+                        .user_dictionary
+                        .iter()
+                        .any(|w| spellcheck::to_nfc(w.trim()).to_lowercase() == nfc_lower)
+                    {
+                        settings.spellcheck.user_dictionary.push(nfc.to_owned());
+                    }
                 }
             }
             state.dict_word_input.clear();
         }
 
         ui.add_space(4.0);
-        let filter_q = state.dict_word_input.trim().to_lowercase();
+        let filter_q = spellcheck::to_nfc(state.dict_word_input.trim()).to_lowercase();
         let mut remove_idx: Option<usize> = None;
 
-        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        let well_resp = ui_theme::cyber_well_frame(palette).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if settings.spellcheck.user_dictionary.is_empty() {
                 ui.set_min_height(110.0);
@@ -3022,7 +3279,9 @@ pub(crate) fn show_spelling_page(
                     ui.horizontal_wrapped(|ui| {
                         for (idx, word) in settings.spellcheck.user_dictionary.iter().enumerate() {
                             if !filter_q.is_empty()
-                                && !word.to_lowercase().contains(&filter_q)
+                                && !spellcheck::to_nfc(word.trim())
+                                    .to_lowercase()
+                                    .contains(&filter_q)
                             {
                                 continue;
                             }
@@ -3078,6 +3337,13 @@ pub(crate) fn show_spelling_page(
                 }
             }
         });
+        ui_theme::paint_cyber_elevation_edges(
+            ui.painter(),
+            ui_theme::snap_rect_px(well_resp.response.rect, ui.ctx().pixels_per_point()),
+            palette,
+            0,
+            3.0,
+        );
 
         if let Some(idx) = remove_idx {
             settings.spellcheck.user_dictionary.remove(idx);
@@ -3094,6 +3360,7 @@ pub(crate) fn show_advanced_page(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
+    palette: &theme::Palette,
     catalog: &Catalog,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -3102,7 +3369,7 @@ pub(crate) fn show_advanced_page(
     let sec_engine = catalog
         .get("prefs-adv-engine-heading")
         .unwrap_or("Engine, Memory & Diagnostics");
-    two_col_group(ui, sec_engine, |left, right| {
+    two_col_group(ui, palette, sec_engine, |left, right| {
         left.horizontal(|ui| {
             let lbl = ui.label(
                 catalog
@@ -3160,6 +3427,15 @@ pub(crate) fn show_advanced_page(
                 .get("prefs-iface-perf-overlay")
                 .unwrap_or("Show performance overlay in status bar"),
         );
+        right.horizontal(|ui| {
+            let lbl = ui.label(
+                catalog
+                    .get("prefs-adv-log-max-entries")
+                    .unwrap_or("Max log entries:"),
+            );
+            ui.add(DragValue::new(&mut settings.advanced.log_max_entries).range(100..=50_000))
+                .labelled_by(lbl.id);
+        });
     });
 
     ui.add_space(4.0);
@@ -3168,7 +3444,7 @@ pub(crate) fn show_advanced_page(
     let sec_auto = catalog
         .get("prefs-adv-auto-heading")
         .unwrap_or("Automation 4 (.lua)");
-    ui_theme::titled_group_box(ui, sec_auto, |ui| {
+    cyber_card_group_box(ui, palette, sec_auto, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut settings.automation.safe_sandbox,
@@ -3288,7 +3564,7 @@ pub(crate) fn show_advanced_page(
         .get("prefs-adv-paths-heading")
         .unwrap_or("Storage Directories");
     let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
-    ui_theme::titled_group_box(ui, sec_paths, |ui| {
+    cyber_card_group_box(ui, palette, sec_paths, |ui| {
         egui::Grid::new("prefs_adv_paths_grid")
             .num_columns(3)
             .spacing([8.0, 4.0])

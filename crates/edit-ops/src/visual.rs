@@ -958,6 +958,60 @@ pub fn build_visual_edit_command(
     }
 }
 
+fn find_top_level_target_span(
+    after_extradata: &str,
+    blocks_end: usize,
+    tag_name: &str,
+    also_remove: Option<&str>,
+) -> (Option<(usize, usize)>, bool, usize) {
+    let keep_first = matches!(tag_name, "pos" | "move" | "org" | "an");
+    let mut target_abs: Option<(usize, usize)> = None;
+    let mut has_dup = false;
+    let mut last_block_start = 0usize;
+    for_each_leading_block(after_extradata, blocks_end, |bs, body| {
+        last_block_start = bs;
+        if keep_first {
+            let mut local_first: Option<(usize, usize)> = None;
+            let mut local_dup = false;
+            scan_first_top_level_span(
+                body,
+                tag_name,
+                also_remove,
+                &mut local_first,
+                &mut local_dup,
+            );
+            if let Some((fs, fe)) = local_first {
+                if target_abs.is_some() || local_dup {
+                    has_dup = true;
+                }
+                if target_abs.is_none() {
+                    target_abs = Some((bs + fs, bs + fe));
+                }
+            }
+        } else {
+            let mut local_last: Option<(usize, usize)> = None;
+            let mut local_dup = false;
+            scan_last_two_top_level_spans(
+                body,
+                tag_name,
+                also_remove,
+                None,
+                &mut local_last,
+                &mut local_dup,
+                &mut None,
+                &mut false,
+            );
+            if let Some((ls, le)) = local_last {
+                if target_abs.is_some() || local_dup {
+                    has_dup = true;
+                }
+                target_abs = Some((bs + ls, bs + le));
+            }
+        }
+    });
+    (target_abs, has_dup, last_block_start)
+}
+
 /// Upserts `tag_with_value` (replacing `tag_name` or `also_remove` if present) across all
 /// leading contiguous `{...}` blocks, or inside an active `\t(...)` block when `rel_window`
 /// matches an animated block containing `tag_name`. Writes directly into `out`.
@@ -996,39 +1050,18 @@ pub fn upsert_tag_replacing_into(
             }
         }
 
-        // Top-level tag replacement across all contiguous leading `{...}` blocks: replace the LAST
-        // matching occurrence and strip earlier duplicates so libass sees the edited value.
-        let mut last_abs: Option<(usize, usize)> = None;
-        let mut has_dup = false;
-        let mut last_block_start = 0usize;
-        for_each_leading_block(after_extradata, blocks_end, |bs, body| {
-            last_block_start = bs;
-            let mut local_last: Option<(usize, usize)> = None;
-            let mut local_dup = false;
-            scan_last_two_top_level_spans(
-                body,
-                tag_name,
-                also_remove,
-                None,
-                &mut local_last,
-                &mut local_dup,
-                &mut None,
-                &mut false,
-            );
-            if let Some((ls, le)) = local_last {
-                if last_abs.is_some() || local_dup {
-                    has_dup = true;
-                }
-                last_abs = Some((bs + ls, bs + le));
-            }
-        });
+        // Top-level tag replacement across all contiguous leading `{...}` blocks:
+        // first-wins tags (`pos`, `move`, `org`, `an`) update FIRST occurrence and drop duplicates;
+        // other override tags replace LAST occurrence and drop earlier duplicates.
+        let (target_abs, has_dup, last_block_start) =
+            find_top_level_target_span(after_extradata, blocks_end, tag_name, also_remove);
 
         for_each_leading_block(after_extradata, blocks_end, |bs, body| {
             let be = bs + body.len();
             let is_last_block = bs == last_block_start;
             let block_open = out.len();
             out.push('{');
-            let local_rep = last_abs.and_then(|(ls, le)| {
+            let local_rep = target_abs.and_then(|(ls, le)| {
                 (ls >= bs && le <= be).then(|| ((ls - bs, le - bs), tag_with_value))
             });
             if has_dup {
@@ -1047,7 +1080,7 @@ pub fn upsert_tag_replacing_into(
                 out.push_str(&body[le..]);
             } else {
                 out.push_str(body);
-                if is_last_block && last_abs.is_none() {
+                if is_last_block && target_abs.is_none() {
                     out.push_str(tag_with_value);
                 }
             }
@@ -1204,9 +1237,62 @@ fn upsert_two_tags_replacing_into(
 }
 
 #[inline]
+const fn ssa_to_ass_alignment(ssa: u8) -> Option<u8> {
+    match ssa {
+        1..=3 => Some(ssa),
+        5..=7 => Some(ssa + 2),
+        9..=11 => Some(ssa - 5),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_vsfiltermod_rnd_tag(raw: &[u8]) -> bool {
+    if raw.len() < 4 || !raw[..3].eq_ignore_ascii_case(b"rnd") {
+        return false;
+    }
+    if matches!(raw[3], b'0'..=b'9' | b'-' | b'+') {
+        return true;
+    }
+    matches!(raw[3], b'x' | b'y' | b'z' | b's') && (raw.len() == 4 || !raw[4].is_ascii_alphabetic())
+}
+
+#[inline]
 fn tag_raw_matches(raw: &[u8], target: &[u8]) -> bool {
     raw.starts_with(target)
         && (raw.len() == target.len() || !raw[target.len()].is_ascii_alphabetic())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_first_top_level_span(
+    body: &str,
+    tag1: &str,
+    also1: Option<&str>,
+    first1: &mut Option<(usize, usize)>,
+    dup1: &mut bool,
+) {
+    let bytes = body.as_bytes();
+    let t1 = tag1.as_bytes();
+    let a1 = also1.map(str::as_bytes);
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let j = scan_tag_end(bytes, start);
+        let raw = &bytes[start + 1..j];
+        if tag_raw_matches(raw, t1) || a1.is_some_and(|alt| tag_raw_matches(raw, alt)) {
+            if first1.is_none() {
+                *first1 = Some((start, j));
+            } else {
+                *dup1 = true;
+            }
+        }
+        i = j;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1479,47 +1565,52 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
         let j = scan_tag_end(bytes, start);
         let raw = body[start + 1..j].trim_end();
         if let Some(inner) = strip_tag_parens(raw, "pos") {
-            if let Some((a, b)) = inner.split_once(',')
+            if out.pos.is_none()
+                && out.move_tag.is_none()
+                && let Some((a, b)) = inner.split_once(',')
                 && let (Some(x), Some(y)) = (parse_finite_f64(a), parse_finite_f64(b))
             {
                 out.pos = Some(Point2::new(x, y));
             }
         } else if let Some(inner) = strip_tag_parens(raw, "move") {
-            let mut parts = [""; 6];
-            let mut n = 0usize;
-            let mut overflow = false;
-            for p in inner.split(',') {
-                if n < 6 {
-                    parts[n] = p.trim();
-                    n += 1;
-                } else {
-                    overflow = true;
-                    break;
+            if out.pos.is_none() && out.move_tag.is_none() {
+                let mut parts = [""; 6];
+                let mut n = 0usize;
+                let mut overflow = false;
+                for p in inner.split(',') {
+                    if n < 6 {
+                        parts[n] = p.trim();
+                        n += 1;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if !overflow
+                    && (n == 4 || n == 6)
+                    && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                        parse_finite_f64(parts[0]),
+                        parse_finite_f64(parts[1]),
+                        parse_finite_f64(parts[2]),
+                        parse_finite_f64(parts[3]),
+                    )
+                {
+                    let (t1, t2) = if n == 6 {
+                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
+                    } else {
+                        (None, None)
+                    };
+                    out.move_tag = Some(MoveSpec {
+                        p1: Point2::new(x1, y1),
+                        p2: Point2::new(x2, y2),
+                        t1,
+                        t2,
+                    });
                 }
             }
-            if !overflow
-                && (n == 4 || n == 6)
-                && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                    parse_finite_f64(parts[0]),
-                    parse_finite_f64(parts[1]),
-                    parse_finite_f64(parts[2]),
-                    parse_finite_f64(parts[3]),
-                )
-            {
-                let (t1, t2) = if n == 6 {
-                    (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
-                } else {
-                    (None, None)
-                };
-                out.move_tag = Some(MoveSpec {
-                    p1: Point2::new(x1, y1),
-                    p2: Point2::new(x2, y2),
-                    t1,
-                    t2,
-                });
-            }
         } else if let Some(inner) = strip_tag_parens(raw, "org") {
-            if let Some((a, b)) = inner.split_once(',')
+            if out.org.is_none()
+                && let Some((a, b)) = inner.split_once(',')
                 && let (Some(x), Some(y)) = (parse_finite_f64(a), parse_finite_f64(b))
             {
                 out.org = Some(Point2::new(x, y));
@@ -1555,11 +1646,28 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
             .strip_prefix("an")
             .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
         {
-            if let Ok(v) = val.trim().parse::<u8>()
+            if out.an.is_none()
+                && let Ok(v) = val.trim().parse::<u8>()
                 && (1..=9).contains(&v)
             {
                 out.an = Some(v);
             }
+        } else if let Some(val) = raw
+            .strip_prefix('a')
+            .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            if out.an.is_none()
+                && let Ok(ssa) = val.trim().parse::<u8>()
+                && let Some(v) = ssa_to_ass_alignment(ssa)
+            {
+                out.an = Some(v);
+            }
+        } else if raw.starts_with('r') && !is_vsfiltermod_rnd_tag(raw.as_bytes()) {
+            out.frz = None;
+            out.frx = None;
+            out.fry = None;
+            out.fscx = None;
+            out.fscy = None;
         } else if let Some(inner) = strip_tag_parens(raw, "clip") {
             parse_clip_payload(inner, false, out);
         } else if let Some(inner) = strip_tag_parens(raw, "iclip") {
@@ -2596,5 +2704,45 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, r"{\k100}{\frz90\pos(320,440)}text");
+    }
+
+    #[test]
+    fn opus_44_first_wins_pos_move_org_an_legacy_a_and_r_resets() {
+        let script = ScriptFile::new_default();
+        let coords = ScriptCoords::from_script(&script, 1920.0, 1080.0, 16.0 / 9.0);
+
+        // 1. `\pos` before `\move`: `\pos` wins cleanly over later `\move`.
+        let ev1 = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\pos(100,200)}{\move(300,400,500,600)}Sign",
+        );
+        let st1 = evaluate_visual_state(&script, &ev1, &coords, 1000);
+        assert_eq!(st1.pos, Point2::new(100.0, 200.0));
+        assert!(st1.move_tag.is_none());
+
+        // Rewriting `\pos` on conflicting `\pos`+`\move` keeps the first tag updated and strips dup.
+        let mut out = String::new();
+        upsert_tag_replacing_into(
+            ev1.text(),
+            "pos",
+            Some("move"),
+            r"\pos(120,220)",
+            None,
+            &mut out,
+        );
+        assert_eq!(out, r"{\pos(120,220)}Sign");
+
+        // 2. Legacy `\a6` (top-center == \an8) and first-wins `\org` / `\an` + `\r` reset.
+        let ev2 = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\a6\an1\org(11,22)\org(99,88)\frz45\rndx5\r\fscx150}Sign",
+        );
+        let tags2 = parse_visual_tags(ev2.text());
+        assert_eq!(tags2.an, Some(8));
+        assert_eq!(tags2.org, Some(Point2::new(11.0, 22.0)));
+        assert_eq!(tags2.frz, None);
+        assert_eq!(tags2.fscx, Some(150.0));
     }
 }

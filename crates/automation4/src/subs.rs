@@ -574,6 +574,64 @@ impl SubsState {
         Ok(())
     }
 
+    fn insert_many_before(
+        &mut self,
+        base_idx1: usize,
+        parsed_lines: Vec<ParsedLuaLine>,
+    ) -> Result<(), AutomationError> {
+        let total = self.len();
+        if base_idx1 == 0 || base_idx1 > total + 1 {
+            return Err(AutomationError::SubsError(format!(
+                "insert index {base_idx1} out of range (1..={})",
+                total + 1
+            )));
+        }
+        if parsed_lines.is_empty() {
+            return Ok(());
+        }
+        let idx0 = base_idx1 - 1;
+        let info_pos = idx0.min(self.info.len());
+        let style_pos = idx0.saturating_sub(self.info.len()).min(self.styles.len());
+        let event_pos = idx0
+            .saturating_sub(self.event_offset())
+            .min(self.events_len());
+
+        let mut info_batch = Vec::new();
+        let mut style_batch = Vec::new();
+        let mut event_batch = Vec::new();
+        for parsed in parsed_lines {
+            match parsed {
+                ParsedLuaLine::Info { key, value } => info_batch.push(InfoRow {
+                    key,
+                    value,
+                    original_entry_idx: None,
+                    dirty: true,
+                }),
+                ParsedLuaLine::Style(style) => style_batch.push(StyleRow { style, dirty: true }),
+                ParsedLuaLine::Event(event) => {
+                    self.ensure_events_materialized();
+                    event_batch.push(self.push_edited_event(event));
+                }
+            }
+        }
+        if !info_batch.is_empty() {
+            self.info_deleted_or_reordered = true;
+            self.info.splice(info_pos..info_pos, info_batch);
+        }
+        if !style_batch.is_empty() {
+            self.styles_deleted_or_reordered = true;
+            self.styles.splice(style_pos..style_pos, style_batch);
+        }
+        if !event_batch.is_empty() {
+            self.events_deleted_or_reordered = true;
+            self.ensure_events_materialized();
+            if let Some(events) = &mut self.events {
+                events.splice(event_pos..event_pos, event_batch);
+            }
+        }
+        Ok(())
+    }
+
     fn delete_indices(&mut self, mut indices1: Vec<usize>) -> Result<(), AutomationError> {
         let total = self.len();
         for &idx1 in &indices1 {
@@ -1281,10 +1339,8 @@ fn build_insert_fn(lua: &Lua, handle: SubsInner) -> mlua::Result<mlua::Function>
                 st.len() + 1
             ))));
         }
-        for (offset, parsed) in parsed_lines.into_iter().enumerate() {
-            st.insert_before(base_idx + offset, parsed)
-                .map_err(mlua::Error::external)?;
-        }
+        st.insert_many_before(base_idx, parsed_lines)
+            .map_err(mlua::Error::external)?;
         Ok(())
     })
 }
@@ -1602,5 +1658,35 @@ mod w14_subs_perf_tests {
                 .map(AssEvent::text),
             Some("Edited 1")
         );
+    }
+
+    #[test]
+    fn opus_41_insert_many_before_preserves_order_even_below_event_offset() {
+        let mut script = ScriptFile::new_default();
+        {
+            let ev_sec = script.ensure_events_section_mut();
+            ev_sec.push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "Existing",
+            ));
+        }
+        let shared = Arc::new(script);
+        let mut st = SubsState::from_shared_script(shared);
+        assert!(st.event_offset() > 1);
+        assert!(st.events.is_none());
+
+        let mk_ev = |txt: &str| {
+            ParsedLuaLine::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                txt,
+            ))
+        };
+        st.insert_many_before(1, vec![mk_ev("A"), mk_ev("B"), mk_ev("C")])
+            .expect("insert_many_before");
+        let out_script = st.into_script();
+        let texts: Vec<&str> = out_script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["A", "B", "C", "Existing"]);
     }
 }

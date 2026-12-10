@@ -1,6 +1,7 @@
 //! Dedicated Find, Replace, Resample Resolution, Styling Assistant, and Translation Assistant
 //! dialog views matching Aegisub 3.5.1 layouts cleanly inside `ui-dialogs`.
 
+use crate::hud::{cyber_card_tight, cyber_well};
 use crate::properties_help::{HelpTopic, YCBCR_MATRICES};
 use crate::{
     ActiveDialog, DialogAction, DialogHostState, focus_first_on_open, labeled_drag_info,
@@ -11,7 +12,7 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{Color32, FontId, Key, Modifiers, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use i18n_catalog::Catalog;
 use theme::Palette;
-use ui_theme::rgba;
+use ui_theme::{eval_popup_open_spring, paint_cyber_elevation_edges, rgba, snap_rect_px};
 
 /// Extra Resample Resolution state held on [`DialogHostState`] (source override, `LayoutRes` /
 /// video metadata, Manual AR mode, and symmetrical margin lock).
@@ -341,6 +342,36 @@ fn paint_combo_arrow_cell(
     );
 }
 
+fn show_history_combo_popup(
+    arrow_resp: &egui::Response,
+    popup_id: egui::Id,
+    popup_t: f32,
+    total_w: f32,
+    text: &mut String,
+    history: &[String],
+    empty_lbl: &str,
+) {
+    egui::Popup::menu(arrow_resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            if popup_t < 0.999 {
+                ui.multiply_opacity(0.65 + 0.35 * popup_t);
+            }
+            ui.set_min_width(total_w);
+            if history.is_empty() {
+                ui.label(empty_lbl);
+            } else {
+                for entry in history {
+                    if ui.selectable_label(*text == *entry, entry).clicked() {
+                        entry.clone_into(text);
+                        ui.close();
+                    }
+                }
+            }
+        });
+}
+
 fn unified_history_combo(
     ui: &mut Ui,
     id_salt: &str,
@@ -384,7 +415,7 @@ fn unified_history_combo(
     let mut te_resp_opt: Option<egui::Response> = None;
     let mut arrow_resp_opt: Option<egui::Response> = None;
 
-    egui::Frame::NONE
+    let resp = egui::Frame::NONE
         .fill(extreme_bg_color)
         .stroke(egui::Stroke::new(1.0, border_col))
         .corner_radius(egui::CornerRadius::same(2))
@@ -422,23 +453,29 @@ fn unified_history_combo(
             });
         });
 
+    let popup_t = eval_popup_open_spring(ui.ctx(), popup_id, popup_open);
+    if !(has_focus || popup_open) {
+        let ppp = ui.ctx().pixels_per_point();
+        let r = snap_rect_px(resp.response.rect, ppp);
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.min.x + 2.0, r.min.y + 1.0),
+                egui::pos2(r.max.x - 2.0, r.min.y + 1.0),
+            ],
+            egui::Stroke::new(1.0 / ppp.clamp(0.5, 16.0), Color32::from_black_alpha(32)),
+        );
+    }
+
     if let Some(arrow_resp) = arrow_resp_opt {
-        egui::Popup::menu(&arrow_resp)
-            .id(popup_id)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(total_w);
-                if history.is_empty() {
-                    ui.label(empty_lbl);
-                } else {
-                    for entry in history {
-                        if ui.selectable_label(*text == *entry, entry).clicked() {
-                            entry.clone_into(text);
-                            ui.close();
-                        }
-                    }
-                }
-            });
+        show_history_combo_popup(
+            &arrow_resp,
+            popup_id,
+            popup_t,
+            total_w,
+            text,
+            history,
+            empty_lbl,
+        );
     }
 
     te_resp_opt.unwrap_or_else(|| ui.label(""))
@@ -460,7 +497,7 @@ pub(crate) fn show_find_or_replace_dialog(
     const TOP_COL_GAP: f32 = 8.0;
     const TOP_BTN_W: f32 = 104.0;
     const TOP_BTN_H: f32 = 24.0;
-    const BOT_LEFT_W: f32 = 250.0;
+    const BOT_LEFT_W: f32 = 242.0;
     const BOT_GAP_W: f32 = 8.0;
     const BOT_RIGHT_W: f32 = DLG_CONTENT_W - BOT_LEFT_W - BOT_GAP_W;
 
@@ -615,90 +652,100 @@ pub(crate) fn show_find_or_replace_dialog(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(5.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui(Vec2::new(BOT_LEFT_W, 44.0), |ui| {
-            ui.set_max_width(BOT_LEFT_W);
-            ui_theme::titled_group_box(
-                ui,
-                catalog.get("dlg-find-in-field").unwrap_or("In Field"),
-                |ui| {
-                    ui.set_min_width((BOT_LEFT_W - 16.0).max(100.0));
-                    ui.set_max_width((BOT_LEFT_W - 16.0).max(100.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut scope_changed = false;
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Text,
-                                catalog.get("dlg-field-text").unwrap_or("Text"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Style,
-                                catalog.get("dlg-field-style").unwrap_or("Style"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Actor,
-                                catalog.get("dlg-field-actor").unwrap_or("Actor"),
-                            )
-                            .changed();
-                        scope_changed |= ui
-                            .radio_value(
-                                &mut d.field,
-                                DialogFieldKind::Effect,
-                                catalog.get("dlg-field-effect").unwrap_or("Effect"),
-                            )
-                            .changed();
-                        if scope_changed {
-                            host.find_status_msg = None;
-                        }
-                    });
-                },
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(BOT_LEFT_W, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(BOT_LEFT_W);
+                cyber_card_tight(
+                    ui,
+                    palette,
+                    catalog.get("dlg-find-in-field").unwrap_or("In Field"),
+                    |ui| {
+                        ui.set_min_width((BOT_LEFT_W - 16.0).max(100.0));
+                        ui.set_max_width((BOT_LEFT_W - 16.0).max(100.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let mut scope_changed = false;
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Text,
+                                    catalog.get("dlg-field-text").unwrap_or("Text"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Style,
+                                    catalog.get("dlg-field-style").unwrap_or("Style"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Actor,
+                                    catalog.get("dlg-field-actor").unwrap_or("Actor"),
+                                )
+                                .changed();
+                            scope_changed |= ui
+                                .radio_value(
+                                    &mut d.field,
+                                    DialogFieldKind::Effect,
+                                    catalog.get("dlg-field-effect").unwrap_or("Effect"),
+                                )
+                                .changed();
+                            if scope_changed {
+                                host.find_status_msg = None;
+                            }
+                        });
+                    },
+                );
+            },
+        );
         ui.add_space(BOT_GAP_W);
-        ui.allocate_ui(Vec2::new(BOT_RIGHT_W, 44.0), |ui| {
-            ui.set_max_width(BOT_RIGHT_W);
-            ui_theme::titled_group_box(
-                ui,
-                catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
-                |ui| {
-                    ui.set_min_width((BOT_RIGHT_W - 16.0).max(100.0));
-                    ui.set_max_width((BOT_RIGHT_W - 16.0).max(100.0));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut limit_changed = false;
-                        limit_changed |= ui
-                            .radio_value(
-                                &mut d.selected_only,
-                                false,
-                                catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
-                            )
-                            .changed();
-                        limit_changed |= ui
-                            .radio_value(
-                                &mut d.selected_only,
-                                true,
-                                catalog
-                                    .get("dlg-find-selected-rows")
-                                    .unwrap_or("Selected rows"),
-                            )
-                            .changed();
-                        if limit_changed {
-                            host.find_status_msg = None;
-                        }
-                    });
-                },
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(BOT_RIGHT_W, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(BOT_RIGHT_W);
+                cyber_card_tight(
+                    ui,
+                    palette,
+                    catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
+                    |ui| {
+                        ui.set_min_width((BOT_RIGHT_W - 16.0).max(100.0));
+                        ui.set_max_width((BOT_RIGHT_W - 16.0).max(100.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let mut limit_changed = false;
+                            limit_changed |= ui
+                                .radio_value(
+                                    &mut d.selected_only,
+                                    false,
+                                    catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
+                                )
+                                .changed();
+                            limit_changed |= ui
+                                .radio_value(
+                                    &mut d.selected_only,
+                                    true,
+                                    catalog
+                                        .get("dlg-find-selected-rows")
+                                        .unwrap_or("Selected rows"),
+                                )
+                                .changed();
+                            if limit_changed {
+                                host.find_status_msg = None;
+                            }
+                        });
+                    },
+                );
+            },
+        );
     });
 
     if !d.query.is_empty()
@@ -735,283 +782,275 @@ pub(crate) fn show_resample_dialog(
     let d = &mut host.models.resample;
 
     ui.columns(2, |cols| {
-        cols[0].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-resample-source-title")
-                        .unwrap_or("Source Resolution"),
-                )
-                .small()
-                .strong(),
-            );
-            ui.horizontal(|ui| {
-                let mut sx = re.source_x;
-                let mut sy = re.source_y;
-                let width_resp = ui.add(egui::DragValue::new(&mut sx).range(1..=16384));
-                let source_width_a11y = catalog
-                    .get("dlg-resample-src-w-a11y")
-                    .unwrap_or("Source width");
-                width_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(sx), source_width_a11y)
-                });
-                ui.label("×");
-                let height_resp = ui.add(egui::DragValue::new(&mut sy).range(1..=16384));
-                let source_height_a11y = catalog
-                    .get("dlg-resample-src-h-a11y")
-                    .unwrap_or("Source height");
-                height_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(sy), source_height_a11y)
-                });
-                if width_resp.changed() || height_resp.changed() {
-                    re.source_x = sx;
-                    re.source_y = sy;
-                    re.source_override_active = true;
-                    d.source_override = Some((sx, sy));
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("dlg-resample-from-script")
-                            .unwrap_or("From script"),
-                    )
-                    .clicked()
-                {
-                    re.source_x = re.script_width.max(1);
-                    re.source_y = re.script_height.max(1);
-                    re.source_override_active = false;
-                    d.source_override = None;
-                    if !re.script_ycbcr_matrix.is_empty() {
-                        re.source_ycbcr_matrix.clone_from(&re.script_ycbcr_matrix);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(
-                    catalog
-                        .get("dlg-resample-ycbcr-matrix")
-                        .unwrap_or("YCbCr Matrix:"),
-                );
-                let cur = if re.source_ycbcr_matrix.is_empty() {
-                    "None"
-                } else {
-                    re.source_ycbcr_matrix.as_str()
-                };
-                egui::ComboBox::from_id_salt("resample_src_ycbcr")
-                    .width(96.0)
-                    .selected_text(cur)
-                    .show_ui(ui, |ui| {
-                        for m in YCBCR_MATRICES {
-                            ui.selectable_value(&mut re.source_ycbcr_matrix, m.to_owned(), m);
-                        }
+        cyber_card_tight(
+            &mut cols[0],
+            palette,
+            catalog
+                .get("dlg-resample-source-title")
+                .unwrap_or("Source Resolution"),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let mut sx = re.source_x;
+                    let mut sy = re.source_y;
+                    let width_resp = ui.add(egui::DragValue::new(&mut sx).range(1..=16384));
+                    let source_width_a11y = catalog
+                        .get("dlg-resample-src-w-a11y")
+                        .unwrap_or("Source width");
+                    width_resp.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(sx), source_width_a11y)
                     });
-            });
-        });
-
-        cols[1].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-resample-dest-title")
-                        .unwrap_or("Destination Resolution"),
-                )
-                .small()
-                .strong(),
-            );
-            ui.horizontal(|ui| {
-                let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
-                focus_first_on_open(ui, ActiveDialog::Resample, &dx);
-                let width_lbl = catalog
-                    .get("dlg-resample-dst-w-a11y")
-                    .unwrap_or("Destination width");
-                dx.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), width_lbl)
-                });
-                ui.label("×");
-                let dy = ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
-                let height_lbl = catalog
-                    .get("dlg-resample-dst-h-a11y")
-                    .unwrap_or("Destination height");
-                dy.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), height_lbl)
-                });
-                let vid_ok = re.video_loaded && re.video_width > 0 && re.video_height > 0;
-                if ui
-                    .add_enabled(
-                        vid_ok,
-                        egui::Button::new(
+                    ui.label("×");
+                    let height_resp = ui.add(egui::DragValue::new(&mut sy).range(1..=16384));
+                    let source_height_a11y = catalog
+                        .get("dlg-resample-src-h-a11y")
+                        .unwrap_or("Source height");
+                    height_resp.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(sy), source_height_a11y)
+                    });
+                    if width_resp.changed() || height_resp.changed() {
+                        re.source_x = sx;
+                        re.source_y = sy;
+                        re.source_override_active = true;
+                        d.source_override = Some((sx, sy));
+                    }
+                    if ui
+                        .button(
                             catalog
-                                .get("dlg-resample-from-video")
-                                .unwrap_or("From video"),
-                        ),
-                    )
-                    .clicked()
-                {
-                    d.dest_x = re.video_width;
-                    d.dest_y = re.video_height;
-                    if !re.video_ycbcr_matrix.is_empty() {
-                        d.ycbcr_matrix = Some(re.video_ycbcr_matrix.clone());
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(
-                    catalog
-                        .get("dlg-resample-ycbcr-matrix")
-                        .unwrap_or("YCbCr Matrix:"),
-                );
-                let cur = d.ycbcr_matrix.as_deref().unwrap_or("None").to_owned();
-                egui::ComboBox::from_id_salt("resample_dst_ycbcr")
-                    .width(96.0)
-                    .selected_text(&cur)
-                    .show_ui(ui, |ui| {
-                        for m in YCBCR_MATRICES {
-                            let sel = cur == m;
-                            if ui.selectable_label(sel, m).clicked() {
-                                d.ycbcr_matrix = Some(m.to_owned());
-                            }
+                                .get("dlg-resample-from-script")
+                                .unwrap_or("From script"),
+                        )
+                        .clicked()
+                    {
+                        re.source_x = re.script_width.max(1);
+                        re.source_y = re.script_height.max(1);
+                        re.source_override_active = false;
+                        d.source_override = None;
+                        if !re.script_ycbcr_matrix.is_empty() {
+                            re.source_ycbcr_matrix.clone_from(&re.script_ycbcr_matrix);
                         }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        catalog
+                            .get("dlg-resample-ycbcr-matrix")
+                            .unwrap_or("YCbCr Matrix:"),
+                    );
+                    let cur = if re.source_ycbcr_matrix.is_empty() {
+                        "None"
+                    } else {
+                        re.source_ycbcr_matrix.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("resample_src_ycbcr")
+                        .width(96.0)
+                        .selected_text(cur)
+                        .show_ui(ui, |ui| {
+                            for m in YCBCR_MATRICES {
+                                ui.selectable_value(&mut re.source_ycbcr_matrix, m.to_owned(), m);
+                            }
+                        });
+                });
+            },
+        );
+
+        cyber_card_tight(
+            &mut cols[1],
+            palette,
+            catalog
+                .get("dlg-resample-dest-title")
+                .unwrap_or("Destination Resolution"),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
+                    focus_first_on_open(ui, ActiveDialog::Resample, &dx);
+                    let width_lbl = catalog
+                        .get("dlg-resample-dst-w-a11y")
+                        .unwrap_or("Destination width");
+                    dx.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), width_lbl)
                     });
-            });
-        });
+                    ui.label("×");
+                    let dy = ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
+                    let height_lbl = catalog
+                        .get("dlg-resample-dst-h-a11y")
+                        .unwrap_or("Destination height");
+                    dy.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), height_lbl)
+                    });
+                    let vid_ok = re.video_loaded && re.video_width > 0 && re.video_height > 0;
+                    if ui
+                        .add_enabled(
+                            vid_ok,
+                            egui::Button::new(
+                                catalog
+                                    .get("dlg-resample-from-video")
+                                    .unwrap_or("From video"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        d.dest_x = re.video_width;
+                        d.dest_y = re.video_height;
+                        if !re.video_ycbcr_matrix.is_empty() {
+                            d.ycbcr_matrix = Some(re.video_ycbcr_matrix.clone());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        catalog
+                            .get("dlg-resample-ycbcr-matrix")
+                            .unwrap_or("YCbCr Matrix:"),
+                    );
+                    let cur = d.ycbcr_matrix.as_deref().unwrap_or("None").to_owned();
+                    egui::ComboBox::from_id_salt("resample_dst_ycbcr")
+                        .width(96.0)
+                        .selected_text(&cur)
+                        .show_ui(ui, |ui| {
+                            for m in YCBCR_MATRICES {
+                                let sel = cur == m;
+                                if ui.selectable_label(sel, m).clicked() {
+                                    d.ycbcr_matrix = Some(m.to_owned());
+                                }
+                            }
+                        });
+                });
+            },
+        );
     });
 
     ui.add_space(6.0);
     ui.columns(2, |cols| {
-        cols[0].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-resample-ar-title")
-                        .unwrap_or("Aspect Ratio Handling"),
-                )
-                .small()
-                .strong(),
-            );
-            let stretch_sel = !re.manual_ar && d.ar_mode == ArModeKind::Stretch;
-            if ui
-                .radio(
-                    stretch_sel,
-                    catalog.get("dlg-resample-ar-stretch").unwrap_or("Stretch"),
-                )
-                .clicked()
-            {
-                re.manual_ar = false;
-                d.ar_mode = ArModeKind::Stretch;
-            }
-            let add_sel = !re.manual_ar && d.ar_mode == ArModeKind::AddBorders;
-            if ui
-                .radio(
-                    add_sel,
-                    catalog.get("dlg-resample-ar-add").unwrap_or("Add borders"),
-                )
-                .clicked()
-            {
-                re.manual_ar = false;
-                d.ar_mode = ArModeKind::AddBorders;
-            }
-            let rem_sel = !re.manual_ar && d.ar_mode == ArModeKind::RemoveBorders;
-            if ui
-                .radio(
-                    rem_sel,
-                    catalog
-                        .get("dlg-resample-ar-crop")
-                        .unwrap_or("Remove borders"),
-                )
-                .clicked()
-            {
-                re.manual_ar = false;
-                d.ar_mode = ArModeKind::RemoveBorders;
-            }
-            if ui
-                .radio(
-                    re.manual_ar,
-                    catalog.get("dlg-resample-ar-manual").unwrap_or("Manual"),
-                )
-                .clicked()
-            {
-                re.manual_ar = true;
-            }
-        });
+        cyber_card_tight(
+            &mut cols[0],
+            palette,
+            catalog
+                .get("dlg-resample-ar-title")
+                .unwrap_or("Aspect Ratio Handling"),
+            |ui| {
+                let stretch_sel = !re.manual_ar && d.ar_mode == ArModeKind::Stretch;
+                if ui
+                    .radio(
+                        stretch_sel,
+                        catalog.get("dlg-resample-ar-stretch").unwrap_or("Stretch"),
+                    )
+                    .clicked()
+                {
+                    re.manual_ar = false;
+                    d.ar_mode = ArModeKind::Stretch;
+                }
+                let add_sel = !re.manual_ar && d.ar_mode == ArModeKind::AddBorders;
+                if ui
+                    .radio(
+                        add_sel,
+                        catalog.get("dlg-resample-ar-add").unwrap_or("Add borders"),
+                    )
+                    .clicked()
+                {
+                    re.manual_ar = false;
+                    d.ar_mode = ArModeKind::AddBorders;
+                }
+                let rem_sel = !re.manual_ar && d.ar_mode == ArModeKind::RemoveBorders;
+                if ui
+                    .radio(
+                        rem_sel,
+                        catalog
+                            .get("dlg-resample-ar-crop")
+                            .unwrap_or("Remove borders"),
+                    )
+                    .clicked()
+                {
+                    re.manual_ar = false;
+                    d.ar_mode = ArModeKind::RemoveBorders;
+                }
+                if ui
+                    .radio(
+                        re.manual_ar,
+                        catalog.get("dlg-resample-ar-manual").unwrap_or("Manual"),
+                    )
+                    .clicked()
+                {
+                    re.manual_ar = true;
+                }
+            },
+        );
 
-        cols[1].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-resample-margin-offset")
-                        .unwrap_or("Margin offset"),
-                )
-                .small()
-                .strong(),
-            );
-            ui.add_enabled_ui(re.manual_ar, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(46.0);
-                    let mt = ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
-                    let mt_lbl = catalog
-                        .get("dlg-resample-margin-t-a11y")
-                        .unwrap_or("Margin Top");
-                    mt.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), mt_lbl)
+        cyber_card_tight(
+            &mut cols[1],
+            palette,
+            catalog
+                .get("dlg-resample-margin-offset")
+                .unwrap_or("Margin offset"),
+            |ui| {
+                ui.add_enabled_ui(re.manual_ar, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(46.0);
+                        let mt = ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
+                        let mt_lbl = catalog
+                            .get("dlg-resample-margin-t-a11y")
+                            .unwrap_or("Margin Top");
+                        mt.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), mt_lbl)
+                        });
+                        if mt.changed() && re.symmetrical {
+                            d.margin_bottom = d.margin_top;
+                        }
                     });
-                    if mt.changed() && re.symmetrical {
+                    ui.horizontal(|ui| {
+                        let ml = ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
+                        let left_label = catalog
+                            .get("dlg-resample-margin-l-a11y")
+                            .unwrap_or("Margin Left");
+                        ml.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), left_label)
+                        });
+                        if ml.changed() && re.symmetrical {
+                            d.margin_right = d.margin_left;
+                        }
+                        let mr = ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
+                        let right_label = catalog
+                            .get("dlg-resample-margin-r-a11y")
+                            .unwrap_or("Margin Right");
+                        mr.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.margin_right),
+                                right_label,
+                            )
+                        });
+                        if mr.changed() && re.symmetrical {
+                            d.margin_left = d.margin_right;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(46.0);
+                        let mb = ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
+                        let mb_lbl = catalog
+                            .get("dlg-resample-margin-b-a11y")
+                            .unwrap_or("Margin Bottom");
+                        mb.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(d.margin_bottom), mb_lbl)
+                        });
+                        if mb.changed() && re.symmetrical {
+                            d.margin_top = d.margin_bottom;
+                        }
+                    });
+                    if ui
+                        .checkbox(
+                            &mut re.symmetrical,
+                            catalog
+                                .get("dlg-resample-symmetrical")
+                                .unwrap_or("Symmetrical"),
+                        )
+                        .changed()
+                        && re.symmetrical
+                    {
+                        d.margin_right = d.margin_left;
                         d.margin_bottom = d.margin_top;
                     }
                 });
-                ui.horizontal(|ui| {
-                    let ml = ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
-                    let left_label = catalog
-                        .get("dlg-resample-margin-l-a11y")
-                        .unwrap_or("Margin Left");
-                    ml.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), left_label)
-                    });
-                    if ml.changed() && re.symmetrical {
-                        d.margin_right = d.margin_left;
-                    }
-                    let mr = ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
-                    let right_label = catalog
-                        .get("dlg-resample-margin-r-a11y")
-                        .unwrap_or("Margin Right");
-                    mr.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_right), right_label)
-                    });
-                    if mr.changed() && re.symmetrical {
-                        d.margin_left = d.margin_right;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(46.0);
-                    let mb = ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
-                    let mb_lbl = catalog
-                        .get("dlg-resample-margin-b-a11y")
-                        .unwrap_or("Margin Bottom");
-                    mb.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_bottom), mb_lbl)
-                    });
-                    if mb.changed() && re.symmetrical {
-                        d.margin_top = d.margin_bottom;
-                    }
-                });
-                if ui
-                    .checkbox(
-                        &mut re.symmetrical,
-                        catalog
-                            .get("dlg-resample-symmetrical")
-                            .unwrap_or("Symmetrical"),
-                    )
-                    .changed()
-                    && re.symmetrical
-                {
-                    d.margin_right = d.margin_left;
-                    d.margin_bottom = d.margin_top;
-                }
-            });
-        });
+            },
+        );
     });
 
     let valid = d.validate().is_ok();
@@ -1071,143 +1110,139 @@ pub(crate) fn show_styling_assistant_dialog(
     let mut out = None;
     let sa = &mut host.styling_assistant;
 
-    ui.group(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(catalog.get("dlg-sa-current-line").unwrap_or("Current line"))
-                    .small()
-                    .strong(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ckey = (sa.line_index, sa.total_lines, catalog.locale());
-                if sa.counter_key != Some(ckey) {
-                    use std::fmt::Write as _;
-                    let cur_s = (sa.line_index + 1).to_string();
-                    let tot_s = sa.total_lines.max(1).to_string();
-                    sa.counter_buf.clear();
-                    if !catalog.format_into(
-                        "dlg-assistant-line-counter",
-                        &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
-                        &mut sa.counter_buf,
-                    ) {
+    cyber_card_tight(
+        ui,
+        palette,
+        catalog.get("dlg-sa-current-line").unwrap_or("Current line"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ckey = (sa.line_index, sa.total_lines, catalog.locale());
+                    if sa.counter_key != Some(ckey) {
+                        use std::fmt::Write as _;
+                        let cur_s = (sa.line_index + 1).to_string();
+                        let tot_s = sa.total_lines.max(1).to_string();
                         sa.counter_buf.clear();
-                        let _ = write!(sa.counter_buf, "{cur_s}/{tot_s}");
+                        if !catalog.format_into(
+                            "dlg-assistant-line-counter",
+                            &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
+                            &mut sa.counter_buf,
+                        ) {
+                            sa.counter_buf.clear();
+                            let _ = write!(sa.counter_buf, "{cur_s}/{tot_s}");
+                        }
+                        sa.counter_key = Some(ckey);
                     }
-                    sa.counter_key = Some(ckey);
-                }
-                ui.small(sa.counter_buf.as_str());
+                    ui.small(sa.counter_buf.as_str());
+                });
             });
-        });
-        ScrollArea::vertical()
-            .id_salt("styling_assistant_cur_line")
-            .max_height(58.0)
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(sa.current_line_text.as_str()).wrap());
+            cyber_well(ui, palette, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("styling_assistant_cur_line")
+                    .max_height(50.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(sa.current_line_text.as_str()).wrap());
+                    });
             });
-    });
+        },
+    );
 
     ui.add_space(6.0);
     ui.columns(2, |cols| {
-        cols[0].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-sa-styles-available")
-                        .unwrap_or("Styles available"),
-                )
-                .small()
-                .strong(),
-            );
-            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("styling_assistant_list")
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        let mut clicked_idx: Option<usize> = None;
-                        let mut double_clicked_idx: Option<usize> = None;
-                        for (idx, st) in sa.available_styles.iter().enumerate() {
-                            let is_cur = sa.set_style_buf.eq_ignore_ascii_case(st);
-                            let resp = ui.selectable_label(is_cur, st.as_str());
-                            if resp.clicked() {
-                                clicked_idx = Some(idx);
+        cyber_card_tight(
+            &mut cols[0],
+            palette,
+            catalog
+                .get("dlg-sa-styles-available")
+                .unwrap_or("Styles available"),
+            |ui| {
+                cyber_well(ui, palette, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("styling_assistant_list")
+                        .max_height(182.0)
+                        .show(ui, |ui| {
+                            let mut clicked_idx: Option<usize> = None;
+                            let mut double_clicked_idx: Option<usize> = None;
+                            for (idx, st) in sa.available_styles.iter().enumerate() {
+                                let is_cur = sa.set_style_buf.eq_ignore_ascii_case(st);
+                                let resp = ui.selectable_label(is_cur, st.as_str());
+                                if resp.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                                if resp.double_clicked() {
+                                    double_clicked_idx = Some(idx);
+                                }
                             }
-                            if resp.double_clicked() {
-                                double_clicked_idx = Some(idx);
+                            if let Some(idx) = double_clicked_idx
+                                && let Some(st) = sa.available_styles.get(idx)
+                            {
+                                sa.set_style_buf.clone_from(st);
+                                out = Some(DialogAction::StylingSetStyle(st.clone()));
+                            } else if let Some(idx) = clicked_idx
+                                && let Some(st) = sa.available_styles.get(idx)
+                            {
+                                sa.set_style_buf.clone_from(st);
+                                sa.request_focus = true;
                             }
-                        }
-                        if let Some(idx) = double_clicked_idx
-                            && let Some(st) = sa.available_styles.get(idx)
-                        {
-                            sa.set_style_buf.clone_from(st);
-                            out = Some(DialogAction::StylingSetStyle(st.clone()));
-                        } else if let Some(idx) = clicked_idx
-                            && let Some(st) = sa.available_styles.get(idx)
-                        {
-                            sa.set_style_buf.clone_from(st);
-                            sa.request_focus = true;
-                        }
-                    });
-            });
-        });
+                        });
+                });
+            },
+        );
 
         cols[1].vertical(|ui| {
-            ui.group(|ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(catalog.get("dlg-sa-set-style").unwrap_or("Set style"))
-                        .small()
-                        .strong(),
-                );
-                let set_id = ui.make_persistent_id("sa_set_style_input");
-                let set_resp = ui.add(
-                    TextEdit::singleline(&mut sa.set_style_buf)
-                        .id(set_id)
-                        .desired_width(ui.available_width()),
-                );
-                focus_first_on_open(ui, ActiveDialog::StylingAssistant, &set_resp);
-                if sa.request_focus {
-                    set_resp.request_focus();
-                    sa.request_focus = false;
-                }
-                if let Some(matched) =
-                    match_style_completion(&sa.available_styles, &sa.set_style_buf)
-                    && !sa.set_style_buf.trim().is_empty()
-                    && !matched.eq_ignore_ascii_case(sa.set_style_buf.trim())
-                {
-                    sa.hint_buf.clear();
-                    sa.hint_buf.push_str("-> ");
-                    sa.hint_buf.push_str(matched);
-                    ui.colored_label(rgba(palette.text_secondary), sa.hint_buf.as_str());
-                }
-            });
+            cyber_card_tight(
+                ui,
+                palette,
+                catalog.get("dlg-sa-set-style").unwrap_or("Set style"),
+                |ui| {
+                    let set_id = ui.make_persistent_id("sa_set_style_input");
+                    let set_resp = ui.add(
+                        TextEdit::singleline(&mut sa.set_style_buf)
+                            .id(set_id)
+                            .desired_width(ui.available_width()),
+                    );
+                    focus_first_on_open(ui, ActiveDialog::StylingAssistant, &set_resp);
+                    if sa.request_focus {
+                        set_resp.request_focus();
+                        sa.request_focus = false;
+                    }
+                    if let Some(matched) =
+                        match_style_completion(&sa.available_styles, &sa.set_style_buf)
+                        && !sa.set_style_buf.trim().is_empty()
+                        && !matched.eq_ignore_ascii_case(sa.set_style_buf.trim())
+                    {
+                        sa.hint_buf.clear();
+                        sa.hint_buf.push_str("-> ");
+                        sa.hint_buf.push_str(matched);
+                        ui.colored_label(rgba(palette.text_secondary), sa.hint_buf.as_str());
+                    }
+                },
+            );
 
             ui.add_space(4.0);
-            ui.group(|ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(catalog.get("dlg-assistant-keys").unwrap_or("Keys"))
-                        .small()
-                        .strong(),
-                );
-                ui.small(
-                    catalog
-                        .get("dlg-sa-key-enter")
-                        .unwrap_or("Enter: Apply & Next"),
-                );
-                ui.small(
-                    catalog
-                        .get("dlg-sa-key-pg")
-                        .unwrap_or("PgUp / PgDn: Prev / Next"),
-                );
-                ui.small(
-                    catalog
-                        .get("dlg-sa-key-he")
-                        .unwrap_or("Home / End: Video / Audio"),
-                );
-                ui.small(catalog.get("dlg-sa-key-f8").unwrap_or("F8: Preview"));
-            });
+            cyber_card_tight(
+                ui,
+                palette,
+                catalog.get("dlg-assistant-keys").unwrap_or("Keys"),
+                |ui| {
+                    ui.small(
+                        catalog
+                            .get("dlg-sa-key-enter")
+                            .unwrap_or("Enter: Apply & Next"),
+                    );
+                    ui.small(
+                        catalog
+                            .get("dlg-sa-key-pg")
+                            .unwrap_or("PgUp / PgDn: Prev / Next"),
+                    );
+                    ui.small(
+                        catalog
+                            .get("dlg-sa-key-he")
+                            .unwrap_or("Home / End: Video / Audio"),
+                    );
+                    ui.small(catalog.get("dlg-sa-key-f8").unwrap_or("F8: Preview"));
+                },
+            );
 
             ui.add_space(4.0);
             if ui
@@ -1224,42 +1259,41 @@ pub(crate) fn show_styling_assistant_dialog(
             }
 
             ui.add_space(4.0);
-            ui.group(|ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(catalog.get("dlg-assistant-actions").unwrap_or("Actions"))
-                        .small()
-                        .strong(),
-                );
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(
-                            catalog
-                                .get("dlg-assistant-play-audio")
-                                .unwrap_or("Play Audio"),
-                        )
-                        .clicked()
-                    {
-                        ui.ctx().memory_mut(|m| {
-                            m.request_focus(ui.make_persistent_id("sa_set_style_input"));
-                        });
-                        out = Some(DialogAction::StylingPlayAudio);
-                    }
-                    if ui
-                        .button(
-                            catalog
-                                .get("dlg-assistant-play-video")
-                                .unwrap_or("Play Video"),
-                        )
-                        .clicked()
-                    {
-                        ui.ctx().memory_mut(|m| {
-                            m.request_focus(ui.make_persistent_id("sa_set_style_input"));
-                        });
-                        out = Some(DialogAction::StylingPlayVideo);
-                    }
-                });
-            });
+            cyber_card_tight(
+                ui,
+                palette,
+                catalog.get("dlg-assistant-actions").unwrap_or("Actions"),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                catalog
+                                    .get("dlg-assistant-play-audio")
+                                    .unwrap_or("Play Audio"),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().memory_mut(|m| {
+                                m.request_focus(ui.make_persistent_id("sa_set_style_input"));
+                            });
+                            out = Some(DialogAction::StylingPlayAudio);
+                        }
+                        if ui
+                            .button(
+                                catalog
+                                    .get("dlg-assistant-play-video")
+                                    .unwrap_or("Play Video"),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().memory_mut(|m| {
+                                m.request_focus(ui.make_persistent_id("sa_set_style_input"));
+                            });
+                            out = Some(DialogAction::StylingPlayVideo);
+                        }
+                    });
+                },
+            );
         });
     });
 
@@ -1430,59 +1464,60 @@ pub(crate) fn show_translation_assistant_dialog(
     let mut out = None;
     let ta = &mut host.translation_assistant;
 
-    ui.group(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(catalog.get("dlg-ta-original").unwrap_or("Original"))
-                    .small()
-                    .strong(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ckey = (ta.line_index, ta.total_lines, catalog.locale());
-                if ta.counter_key != Some(ckey) {
-                    use std::fmt::Write as _;
-                    let cur_s = (ta.line_index + 1).to_string();
-                    let tot_s = ta.total_lines.max(1).to_string();
-                    ta.counter_buf.clear();
-                    if !catalog.format_into(
-                        "dlg-ta-current-line-fmt",
-                        &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
-                        &mut ta.counter_buf,
-                    ) {
+    cyber_card_tight(
+        ui,
+        palette,
+        catalog.get("dlg-ta-original").unwrap_or("Original"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ckey = (ta.line_index, ta.total_lines, catalog.locale());
+                    if ta.counter_key != Some(ckey) {
+                        use std::fmt::Write as _;
+                        let cur_s = (ta.line_index + 1).to_string();
+                        let tot_s = ta.total_lines.max(1).to_string();
                         ta.counter_buf.clear();
-                        let _ = write!(ta.counter_buf, "Current line: {cur_s}/{tot_s}");
+                        if !catalog.format_into(
+                            "dlg-ta-current-line-fmt",
+                            &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
+                            &mut ta.counter_buf,
+                        ) {
+                            ta.counter_buf.clear();
+                            let _ = write!(ta.counter_buf, "Current line: {cur_s}/{tot_s}");
+                        }
+                        ta.counter_key = Some(ckey);
                     }
-                    ta.counter_key = Some(ckey);
-                }
-                ui.small(ta.counter_buf.as_str());
+                    ui.small(ta.counter_buf.as_str());
+                });
             });
-        });
-        let avail_w = (ui.available_width() - 10.0).max(80.0);
-        let avail_bits = avail_w.to_bits();
-        let norm_col = rgba(palette.text_primary);
-        let tag_col = rgba(palette.focus_ring);
-        let need_rebuild = !matches!(
-            &ta.orig_job_cache,
-            Some((t, w, nc, tc, _))
-                if *t == ta.original_text && *w == avail_bits && *nc == norm_col && *tc == tag_col
-        );
-        if need_rebuild {
-            let job = build_ass_highlighted_job(&ta.original_text, avail_w, norm_col, tag_col);
-            ta.orig_job_cache =
-                Some((ta.original_text.clone(), avail_bits, norm_col, tag_col, job));
-        }
-        let job_ref = ta
-            .orig_job_cache
-            .as_ref()
-            .map_or_else(LayoutJob::default, |c| c.4.clone());
-        ScrollArea::vertical()
-            .id_salt("ta_original_scroll")
-            .max_height(84.0)
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(job_ref).wrap());
+            let avail_w = (ui.available_width() - 22.0).max(80.0);
+            let avail_bits = avail_w.to_bits();
+            let norm_col = rgba(palette.text_primary);
+            let tag_col = rgba(palette.focus_ring);
+            let need_rebuild = !matches!(
+                &ta.orig_job_cache,
+                Some((t, w, nc, tc, _))
+                    if *t == ta.original_text && *w == avail_bits && *nc == norm_col && *tc == tag_col
+            );
+            if need_rebuild {
+                let job = build_ass_highlighted_job(&ta.original_text, avail_w, norm_col, tag_col);
+                ta.orig_job_cache =
+                    Some((ta.original_text.clone(), avail_bits, norm_col, tag_col, job));
+            }
+            let job_ref = ta
+                .orig_job_cache
+                .as_ref()
+                .map_or_else(LayoutJob::default, |c| c.4.clone());
+            cyber_well(ui, palette, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("ta_original_scroll")
+                    .max_height(74.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(job_ref).wrap());
+                    });
             });
-    });
+        },
+    );
 
     ui.add_space(6.0);
     let tr_id = ui.make_persistent_id("ta_translation_multiline");
@@ -1524,110 +1559,115 @@ pub(crate) fn show_translation_assistant_dialog(
         ta.translation_buf.clone_from(&ta.plain_original);
     }
 
-    ui.group(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(
-            RichText::new(catalog.get("dlg-ta-translation").unwrap_or("Translation"))
-                .small()
-                .strong(),
-        );
-        let te_out = TextEdit::multiline(&mut ta.translation_buf)
-            .id(tr_id)
-            .desired_rows(4)
-            .desired_width(ui.available_width())
-            .show(ui);
-        focus_first_on_open(ui, ActiveDialog::TranslationAssistant, &te_out.response);
-        if ta.request_focus {
-            te_out.response.request_focus();
-            ta.request_focus = false;
-        }
-    });
+    cyber_card_tight(
+        ui,
+        palette,
+        catalog.get("dlg-ta-translation").unwrap_or("Translation"),
+        |ui| {
+            let te_out = TextEdit::multiline(&mut ta.translation_buf)
+                .id(tr_id)
+                .desired_rows(4)
+                .desired_width(ui.available_width())
+                .show(ui);
+            let ppp = ui.ctx().pixels_per_point();
+            paint_cyber_elevation_edges(
+                ui.painter(),
+                snap_rect_px(te_out.response.rect, ppp),
+                palette,
+                0,
+                2.0,
+            );
+            focus_first_on_open(ui, ActiveDialog::TranslationAssistant, &te_out.response);
+            if ta.request_focus {
+                te_out.response.request_focus();
+                ta.request_focus = false;
+            }
+        },
+    );
 
     ui.add_space(6.0);
     ui.columns(2, |cols| {
-        cols[0].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(catalog.get("dlg-assistant-keys").unwrap_or("Keys"))
-                    .small()
-                    .strong(),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-enter")
-                    .unwrap_or("Enter: Commit & Next"),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-shift-enter")
-                    .unwrap_or(r"Shift+Enter: Insert \N"),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-insert")
-                    .unwrap_or("Insert: Copy Original"),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-pg")
-                    .unwrap_or("PgUp / PgDn: Prev / Next"),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-del")
-                    .unwrap_or("Ctrl+Del: Delete Line"),
-            );
-            ui.small(
-                catalog
-                    .get("dlg-ta-key-he")
-                    .unwrap_or("Home / End: Video / Audio"),
-            );
-            ui.small(catalog.get("dlg-ta-key-f8").unwrap_or("F8: Preview"));
-            ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut ta.enable_preview,
+        cyber_card_tight(
+            &mut cols[0],
+            palette,
+            catalog.get("dlg-assistant-keys").unwrap_or("Keys"),
+            |ui| {
+                ui.small(
                     catalog
-                        .get("dlg-ta-enable-preview")
-                        .unwrap_or("Enable preview"),
-                )
-                .changed()
-            {
-                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
-            }
-        });
+                        .get("dlg-ta-key-enter")
+                        .unwrap_or("Enter: Commit & Next"),
+                );
+                ui.small(
+                    catalog
+                        .get("dlg-ta-key-shift-enter")
+                        .unwrap_or(r"Shift+Enter: Insert \N"),
+                );
+                ui.small(
+                    catalog
+                        .get("dlg-ta-key-insert")
+                        .unwrap_or("Insert: Copy Original"),
+                );
+                ui.small(
+                    catalog
+                        .get("dlg-ta-key-pg")
+                        .unwrap_or("PgUp / PgDn: Prev / Next"),
+                );
+                ui.small(
+                    catalog
+                        .get("dlg-ta-key-del")
+                        .unwrap_or("Ctrl+Del: Delete Line"),
+                );
+                ui.small(
+                    catalog
+                        .get("dlg-ta-key-he")
+                        .unwrap_or("Home / End: Video / Audio"),
+                );
+                ui.small(catalog.get("dlg-ta-key-f8").unwrap_or("F8: Preview"));
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut ta.enable_preview,
+                        catalog
+                            .get("dlg-ta-enable-preview")
+                            .unwrap_or("Enable preview"),
+                    )
+                    .changed()
+                {
+                    ui.ctx().memory_mut(|m| m.request_focus(tr_id));
+                }
+            },
+        );
 
-        cols[1].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(catalog.get("dlg-assistant-actions").unwrap_or("Actions"))
-                    .small()
-                    .strong(),
-            );
-            if ui
-                .button(
-                    catalog
-                        .get("dlg-assistant-play-audio")
-                        .unwrap_or("Play Audio"),
-                )
-                .clicked()
-            {
-                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
-                out = Some(DialogAction::TranslationPlayAudio);
-            }
-            ui.add_space(4.0);
-            if ui
-                .button(
-                    catalog
-                        .get("dlg-assistant-play-video")
-                        .unwrap_or("Play Video"),
-                )
-                .clicked()
-            {
-                ui.ctx().memory_mut(|m| m.request_focus(tr_id));
-                out = Some(DialogAction::TranslationPlayVideo);
-            }
-        });
+        cyber_card_tight(
+            &mut cols[1],
+            palette,
+            catalog.get("dlg-assistant-actions").unwrap_or("Actions"),
+            |ui| {
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-assistant-play-audio")
+                            .unwrap_or("Play Audio"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().memory_mut(|m| m.request_focus(tr_id));
+                    out = Some(DialogAction::TranslationPlayAudio);
+                }
+                ui.add_space(4.0);
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-assistant-play-video")
+                            .unwrap_or("Play Video"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().memory_mut(|m| m.request_focus(tr_id));
+                    out = Some(DialogAction::TranslationPlayVideo);
+                }
+            },
+        );
     });
 
     if out.is_none() {

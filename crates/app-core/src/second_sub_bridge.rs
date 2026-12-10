@@ -7,8 +7,11 @@ use crate::{AppError, EditorApp};
 use ass_core::{AssStyle, EditCommand};
 use autosave::{discover_recoveries, namespaced_second_sub_stem};
 use document::CommitType;
-use second_sub::{EditTarget, SecondSubController, SecondSubFormat, SecondSubMode, VideoSubTarget};
+use second_sub::{
+    EditTarget, SecondSubController, SecondSubError, SecondSubFormat, SecondSubMode, VideoSubTarget,
+};
 use std::path::{Path, PathBuf};
+use subtitle_formats::SubtitleFormatError;
 use ui_editbox::SecondSubPanelAction;
 
 fn normalized_main_key(path: &Path) -> String {
@@ -92,6 +95,10 @@ pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
                 .unwrap_or("second_subtitle.ass")
         });
     app.shell.file_menu.second_sub_dirty = desired_label.is_some();
+    app.shell.file_menu.second_sub_has_path = app
+        .second_sub
+        .as_ref()
+        .is_some_and(|sec| sec.path.is_some());
     if app.shell.file_menu.second_sub_dirty_label.as_deref() != desired_label {
         app.shell.file_menu.second_sub_dirty_label = desired_label.map(str::to_owned);
     }
@@ -200,9 +207,13 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         let _ = app.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
         let _ = app.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
         if let Err(err) = sec.doc.flush_amend() {
-            errs.push(format!(
-                "Failed to flush pending second subtitle edit: {err}"
-            ));
+            let err_text = err.to_string();
+            let msg = app.shell.format_catalog(
+                "err-flush-second-sub-edit",
+                &[("error", &err_text)],
+                || format!("Failed to flush pending second subtitle edit: {err_text}"),
+            );
+            errs.push(msg);
         }
         sec.set_edit_target(EditTarget::Main);
         app.shell.editbox.set_target_doc_slot(0);
@@ -423,6 +434,19 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
         }
     }
 
+    // 4b. Style Editor commit targeting the second subtitle (`Opus #17`).
+    if app.shell.second_sub_ui.second_style_committed {
+        app.shell.second_sub_ui.second_style_committed = false;
+        app.second_sub_range_sync_key = None;
+        update_second_sub_dirty_menu_flags(app);
+        if edit_target_is_second(app) {
+            app.shell.editbox.invalidate_cache();
+        }
+        if video_target_is_second(app) {
+            app.transport.invalidate();
+        }
+    }
+
     // 5. Style Manager "Copy style to the other subtitle".
     if let Some((style, to_second)) = app.shell.second_sub_ui.pending_copy_style.take()
         && let Err(e) = app.copy_style_between_subtitles(style, to_second)
@@ -622,6 +646,9 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
     if !app.shell.settings.autosave.enabled {
         return Ok(false);
     }
+    if now_ns < app.autosave_backoff_until_ns {
+        return Ok(false);
+    }
     let on_every_change = app.shell.settings.autosave.on_every_change;
     let interval_ns = app.shell.autosave_interval_ns;
     let elapsed_ns = now_ns.saturating_sub(app.second_sub_last_autosave_ns);
@@ -637,6 +664,10 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         return Ok(false);
     }
     let untitled_seq = app.second_sub_untitled_seq;
+    let locked_stem = app
+        .second_sub_session_lock
+        .as_ref()
+        .map(|l| l.autosave_stem().to_owned());
     let (cid, stem, snap) = {
         let Some(ref sec) = app.second_sub else {
             return Ok(false);
@@ -648,7 +679,8 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         if sec.autosave_enqueued_commit == Some(cid) {
             return Ok(false);
         }
-        let stem = second_sub_autosave_stem(sec.path.as_deref(), untitled_seq);
+        let stem = locked_stem
+            .unwrap_or_else(|| second_sub_autosave_stem(sec.path.as_deref(), untitled_seq));
         let snap = sec.doc.snapshot_script_with_pending_amend();
         (cid, stem, snap)
     };
@@ -676,6 +708,42 @@ pub(crate) fn discover_second_sub_recoveries(
 }
 
 impl EditorApp {
+    pub(crate) fn acquire_second_sub_session_lock(&mut self) {
+        self.second_sub_session_lock = None;
+        let Some(sec_path) = self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let stem = namespaced_second_sub_stem(Some(&sec_path), "second_sub");
+        let (lock, _) = match autosave::SessionLock::acquire(&self.autosave_cfg.autosave_dir, &stem)
+        {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.push_log_line(format!("ERROR second sub session lock: {err}"));
+                return;
+            }
+        };
+        if let Some(other_pid) = lock.other_live_pid() {
+            let fname = sec_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("second_subtitle.ass");
+            let mut msg = String::new();
+            if self.shell.catalog.format_into(
+                "document-open-elsewhere",
+                &[("file", fname), ("pid", &other_pid.to_string())],
+                &mut msg,
+            ) {
+                self.notify_status(msg);
+            }
+        }
+        self.second_sub_session_lock = Some(lock);
+    }
+
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
     fn attach_second_sub_ctrl(&mut self, mut ctrl: SecondSubController) {
         let was_video_second = video_target_is_second(self);
@@ -693,9 +761,13 @@ impl EditorApp {
                 .rollback_color_dialog_on(&mut old_sec.doc);
             let _ = self.shell.editbox.rollback_font_dialog_on(&mut old_sec.doc);
             if let Err(err) = old_sec.doc.flush_amend() {
-                self.notify_error(format!(
-                    "Failed to flush pending second subtitle edit: {err}"
-                ));
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-flush-second-sub-edit",
+                    &[("error", &err_s)],
+                    &format!("Failed to flush pending second subtitle edit: {err_s}"),
+                );
+                self.notify_error(msg);
             }
         }
         self.shell.editbox.set_target_doc_slot(0);
@@ -712,11 +784,13 @@ impl EditorApp {
         ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
+        self.second_sub_last_autosave_ns = 0;
         self.second_sub_close_prompt_open = false;
         self.pending_second_sub_action = None;
         self.shell.style_manager.target_second_sub = false;
         self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
+        self.acquire_second_sub_session_lock();
         update_second_sub_dirty_menu_flags(self);
         if was_video_second || video_target_is_second(self) {
             self.transport.invalidate();
@@ -732,7 +806,13 @@ impl EditorApp {
         let ctrl =
             SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
         self.attach_second_sub_ctrl(ctrl);
-        self.notify_status(format!("Opened second subtitle: {}", path.display()));
+        let path_s = path.display().to_string();
+        let msg = self.fmt_msg(
+            "status-opened-second-sub",
+            &[("path", &path_s)],
+            &format!("Opened second subtitle: {path_s}"),
+        );
+        self.notify_status(msg);
         Ok(())
     }
 
@@ -759,9 +839,13 @@ impl EditorApp {
         let ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
             .map_err(|e| AppError::Mkv(e.to_string()))?;
         self.attach_second_sub_ctrl(ctrl);
-        self.notify_status(format!(
-            "Opened second subtitle from MKV track {track_number}"
-        ));
+        let track_s = track_number.to_string();
+        let msg = self.fmt_msg(
+            "status-opened-second-sub-mkv",
+            &[("track", &track_s)],
+            &format!("Opened second subtitle from MKV track {track_s}"),
+        );
+        self.notify_status(msg);
         Ok(())
     }
 
@@ -785,9 +869,13 @@ impl EditorApp {
                     self.shell.editbox.set_target_doc_slot(0);
                     self.shell.editbox.invalidate_cache();
                 }
+                sec.doc.break_coalescing();
                 if let Err(err) = sec.doc.flush_amend() {
-                    flush_err = Some(format!(
-                        "Failed to flush pending second subtitle edit: {err}"
+                    let err_s = err.to_string();
+                    flush_err = Some(self.shell.format_catalog(
+                        "err-flush-second-sub-edit",
+                        &[("error", &err_s)],
+                        || format!("Failed to flush pending second subtitle edit: {err_s}"),
                     ));
                 }
             }
@@ -796,6 +884,7 @@ impl EditorApp {
             if was_video_second && mode == SecondSubMode::ReferenceOnly {
                 self.transport.invalidate();
             }
+            update_second_sub_dirty_menu_flags(self);
             save_per_file_prefs(self);
         }
         if let Some(err) = flush_err {
@@ -807,70 +896,39 @@ impl EditorApp {
     pub fn set_second_subtitle_edit_target(&mut self, target: EditTarget) {
         let karaoke_on = self.shell.audio.karaoke_mode || self.shell.karaoke.is_some();
         if karaoke_on && target == EditTarget::Second {
-            let mut errs = Vec::new();
-            let was_second = self
-                .second_sub
-                .as_ref()
-                .is_some_and(|s| s.edit_target == EditTarget::Second);
-            if was_second {
-                self.commit_pending_editbox_time_if_needed();
-            }
-            if let Some(ref mut sec) = self.second_sub {
-                let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
-                let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
-                if was_second && let Err(err) = sec.doc.flush_amend() {
-                    errs.push(format!(
-                        "Failed to flush pending second subtitle edit: {err}"
-                    ));
-                }
-                sec.set_edit_target(EditTarget::Main);
-            }
-            self.shell.editbox.set_target_doc_slot(0);
-            if was_second {
-                self.shell.editbox.invalidate_cache();
-            }
-            for err in errs {
-                self.notify_error(err);
-            }
-            self.notify_status("Karaoke mode works only on the main subtitle");
+            self.enforce_karaoke_main_edit_target();
             return;
         }
         let mut errs = Vec::new();
         let prev_target = self.second_sub.as_ref().map(|sec| sec.edit_target);
         let need_flush = prev_target.is_some_and(|prev| prev != target);
         if need_flush {
-            match prev_target {
-                Some(EditTarget::Main) => {
-                    let _ = self
-                        .shell
-                        .editbox
-                        .rollback_color_dialog_on(&mut self.shell.doc);
-                    let _ = self
-                        .shell
-                        .editbox
-                        .rollback_font_dialog_on(&mut self.shell.doc);
-                }
-                Some(EditTarget::Second) => {
-                    if let Some(ref mut sec) = self.second_sub {
-                        let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
-                        let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
-                    }
-                }
-                None => {}
-            }
+            self.rollback_outgoing_edit_target(prev_target);
             // Commit any uncommitted EditBox Frame/Time-mode timing edit to the OUTGOING document
             // before switching `edit_target` and invalidating the EditBox cache (B02).
             self.commit_pending_editbox_time_if_needed();
+            self.shell.doc.break_coalescing();
         }
         if need_flush && let Err(err) = self.shell.doc.flush_amend() {
-            errs.push(format!("Failed to flush pending main edit: {err}"));
+            let err_text = err.to_string();
+            errs.push(self.fmt_msg(
+                "err-flush-main-edit",
+                &[("error", &err_text)],
+                &format!("Failed to flush pending main edit: {err_text}"),
+            ));
         }
         let mut switched_second = false;
         if let Some(ref mut sec) = self.second_sub {
-            if need_flush && let Err(err) = sec.doc.flush_amend() {
-                errs.push(format!(
-                    "Failed to flush pending second subtitle edit: {err}"
-                ));
+            if need_flush {
+                sec.doc.break_coalescing();
+                if let Err(err) = sec.doc.flush_amend() {
+                    let err_text = err.to_string();
+                    errs.push(self.shell.format_catalog(
+                        "err-flush-second-sub-edit",
+                        &[("error", &err_text)],
+                        || format!("Failed to flush pending second subtitle edit: {err_text}"),
+                    ));
+                }
             }
             sec.set_edit_target(target);
             switched_second = sec.edit_target == EditTarget::Second;
@@ -896,6 +954,64 @@ impl EditorApp {
         }
         for err in errs {
             self.notify_error(err);
+        }
+    }
+
+    fn enforce_karaoke_main_edit_target(&mut self) {
+        let mut errs = Vec::new();
+        let was_second = self
+            .second_sub
+            .as_ref()
+            .is_some_and(|s| s.edit_target == EditTarget::Second);
+        if was_second {
+            self.commit_pending_editbox_time_if_needed();
+        }
+        if let Some(ref mut sec) = self.second_sub {
+            let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
+            let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
+            sec.doc.break_coalescing();
+            if was_second && let Err(err) = sec.doc.flush_amend() {
+                let err_text = err.to_string();
+                errs.push(self.shell.format_catalog(
+                    "err-flush-second-sub-edit",
+                    &[("error", &err_text)],
+                    || format!("Failed to flush pending second subtitle edit: {err_text}"),
+                ));
+            }
+            sec.set_edit_target(EditTarget::Main);
+        }
+        self.shell.editbox.set_target_doc_slot(0);
+        if was_second {
+            self.shell.editbox.invalidate_cache();
+        }
+        for err in errs {
+            self.notify_error(err);
+        }
+        self.notify_cat(
+            "status-second-sub-karaoke-main-only",
+            "Karaoke mode works only on the main subtitle",
+        );
+    }
+
+    fn rollback_outgoing_edit_target(&mut self, prev_target: Option<EditTarget>) {
+        match prev_target {
+            Some(EditTarget::Main) => {
+                let _ = self
+                    .shell
+                    .editbox
+                    .rollback_color_dialog_on(&mut self.shell.doc);
+                let _ = self
+                    .shell
+                    .editbox
+                    .rollback_font_dialog_on(&mut self.shell.doc);
+            }
+            Some(EditTarget::Second) => {
+                if let Some(ref mut sec) = self.second_sub {
+                    let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
+                    let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1069,6 +1185,11 @@ impl EditorApp {
             );
             autobackup_err = Some(msg);
         }
+        let path_changed = self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
         let save_res = {
             let Some(ref mut sec) = self.second_sub else {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));
@@ -1081,11 +1202,42 @@ impl EditorApp {
             if let Some(msg) = autobackup_err {
                 self.push_log_line(format!("ERROR {msg}"));
             }
+            let unmappable_enc = match e {
+                SecondSubError::Format(SubtitleFormatError::UnmappableCharacters {
+                    ref encoding,
+                })
+                | SecondSubError::Document(document::DocumentError::SubtitleFormat(
+                    SubtitleFormatError::UnmappableCharacters { ref encoding },
+                )) => Some(encoding.clone()),
+                _ => None,
+            };
+            if let Some(encoding) = unmappable_enc {
+                let snap_text = self.second_sub.as_ref().map_or_else(String::new, |sec| {
+                    let snap = sec.doc.snapshot_script_with_pending_amend();
+                    ass_core::serialize_ass(&snap)
+                });
+                let message = self.open_lossy_encoding_prompt(
+                    dialogs_model::LossyEncodingTarget::Second,
+                    dest,
+                    &encoding,
+                    &snap_text,
+                );
+                return Err(AppError::UnmappableEncoding { encoding, message });
+            }
             return Err(AppError::Document(e.to_string()));
+        }
+        if path_changed || self.second_sub_session_lock.is_none() {
+            self.acquire_second_sub_session_lock();
         }
         save_per_file_prefs(self);
         update_second_sub_dirty_menu_flags(self);
-        self.notify_status(format!("Saved second subtitle: {}", dest.display()));
+        let dest_s = dest.display().to_string();
+        let saved_msg = self.fmt_msg(
+            "status-saved-second-sub",
+            &[("path", &dest_s)],
+            &format!("Saved second subtitle: {dest_s}"),
+        );
+        self.notify_status(saved_msg);
         if let Some(msg) = autobackup_err {
             self.notify_error(msg);
         }
@@ -1148,11 +1300,14 @@ impl EditorApp {
                 .rollback_color_dialog_on(&mut old_sec.doc);
             let _ = self.shell.editbox.rollback_font_dialog_on(&mut old_sec.doc);
         }
+        self.second_sub_session_lock = None;
+        self.second_sub_last_autosave_ns = 0;
         self.second_sub_close_prompt_open = false;
         self.pending_second_sub_action = None;
         self.second_sub_range_sync_key = None;
         self.shell.file_menu.second_sub_dirty = false;
         self.shell.file_menu.second_sub_dirty_label = None;
+        self.shell.file_menu.second_sub_has_path = false;
         self.shell.second_sub_ui.panel_state.cache.clear();
         self.shell.audio.second_sub_range_ms = None;
         self.shell.video.second_sub_switch_visible = false;
@@ -1210,7 +1365,12 @@ impl EditorApp {
             if video_target_is_second(self) {
                 self.transport.invalidate();
             }
-            self.notify_status(format!("Copied style '{style_name}' to second subtitle"));
+            let msg = self.fmt_msg(
+                "status-copied-style-to-second",
+                &[("name", &style_name)],
+                &format!("Copied style '{style_name}' to second subtitle"),
+            );
+            self.notify_status(msg);
         } else {
             let idx = self
                 .shell
@@ -1223,7 +1383,12 @@ impl EditorApp {
                 style: Box::new(style),
             };
             self.commit_and_sync("Copy style from second subtitle", cmd, CommitType::STYLES)?;
-            self.notify_status(format!("Copied style '{style_name}' to main subtitle"));
+            let msg = self.fmt_msg(
+                "status-copied-style-to-main",
+                &[("name", &style_name)],
+                &format!("Copied style '{style_name}' to main subtitle"),
+            );
+            self.notify_status(msg);
         }
         Ok(())
     }
@@ -1356,5 +1521,40 @@ mod tests {
             .collect();
         assert_eq!(evs[0], "First");
         assert!(evs[1].contains("Second"));
+    }
+
+    #[test]
+    fn opus8_opus17_second_sub_session_lock_has_path_and_style_editor_invalidation() {
+        let dir = tempdir().expect("tempdir");
+        let sec_path = dir.path().join("ep01_second.ass");
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Second\n";
+        std::fs::write(&sec_path, raw).expect("write sec");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.set_second_subtitle_mode(SecondSubMode::Editable);
+        app.open_second_subtitle(&sec_path).expect("open sec");
+
+        assert!(app.second_sub_session_lock.is_some());
+        assert!(app.shell.file_menu.second_sub_has_path);
+        let lock_file = app
+            .second_sub_session_lock
+            .as_ref()
+            .expect("lock")
+            .path()
+            .to_path_buf();
+        assert!(lock_file.exists());
+
+        app.set_second_subtitle_edit_target(EditTarget::Second);
+        app.set_second_subtitle_video_target(VideoSubTarget::Second);
+        app.transport.last_commit = Some(999);
+        app.shell.second_sub_ui.second_style_committed = true;
+        process_post_show(&mut app);
+        assert!(!app.shell.second_sub_ui.second_style_committed);
+        assert!(app.transport.last_commit.is_none());
+
+        app.force_close_second_subtitle();
+        assert!(app.second_sub_session_lock.is_none());
+        assert!(!app.shell.file_menu.second_sub_has_path);
     }
 }

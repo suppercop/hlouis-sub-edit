@@ -486,7 +486,6 @@ fn classify_script_core(script: &ScriptFile) -> ClassifiedCore {
     let n = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    let overrides = read_style_class_overrides(script);
 
     let mut classes = Vec::with_capacity(n);
     let mut intrinsics = Vec::with_capacity(n);
@@ -495,18 +494,8 @@ fn classify_script_core(script: &ScriptFile) -> ClassifiedCore {
     let mut style_lookup = StyleLookup::with_capacity(16);
     let mut row_times: Vec<(u32, u32)> = Vec::with_capacity(n);
 
-    for (name, &ov) in &overrides {
-        if let Some(existing_id) = style_lookup.get(name) {
-            let st = &mut styles[existing_id as usize];
-            st.override_mode = ov;
-            st.is_karaoke_style = st.compute_is_karaoke_style();
-        } else {
-            #[allow(clippy::cast_possible_truncation)]
-            let id = styles.len() as u32;
-            style_lookup.insert(name.clone(), id);
-            styles.push(StyleStats::new(name, ov));
-        }
-    }
+    // W18-UI-14: style classification is permanently locked to `StyleClassOverride::Auto`,
+    // ignoring any legacy `[Script Info] HLouis Style Class` entries on open or rebuild.
 
     let mut last_style_id: Option<u32> = None;
     let mut last_style_name: &str = "";
@@ -1093,23 +1082,10 @@ impl LineClassIndex {
         }
     }
 
-    /// Applies a manual style override in memory and updates affected rows and filter lists.
+    /// Sets a style override in memory; permanently locked to [`StyleClassOverride::Auto`]
+    /// (`W18-UI-14`), so non-`Auto` modes are ignored and classification remains automatic.
     pub fn set_style_override(&mut self, style: &str, mode: StyleClassOverride) {
-        let Some(sid) = self.style_lookup.get(style) else {
-            #[allow(clippy::cast_possible_truncation)]
-            let id = self.styles.len() as u32;
-            self.style_lookup.insert(style.to_owned(), id);
-            self.styles.push(StyleStats::new(style, mode));
-            let _ = self.recompute_all_after_structural_change();
-            return;
-        };
-        let st = &mut self.styles[sid as usize];
-        if st.override_mode == mode {
-            return;
-        }
-        st.override_mode = mode;
-        st.is_karaoke_style = st.compute_is_karaoke_style();
-        let _ = self.recompute_all_after_structural_change();
+        let _ = (style, mode);
     }
 
     #[inline]
@@ -1373,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_override_wins_and_survives_save_load() {
+    fn style_classification_locked_to_auto_ignores_script_info_overrides() {
         let mut script = ScriptFile::new_default();
         let sec = script.ensure_events_section_mut();
         sec.push_event(make_ev(
@@ -1390,7 +1366,7 @@ mod tests {
             600,
             "SpecialDialogue",
             "",
-            "Forced karaoke style",
+            "Plain dialogue style",
         ));
 
         set_style_class_override(&mut script, "OP-Romaji", StyleClassOverride::Dialogue);
@@ -1398,8 +1374,13 @@ mod tests {
 
         let serialized = serialize_ass(&script);
         let reloaded = parse_ass(&serialized).value;
-        let classes = classify_script(&reloaded);
-        assert_eq!(classes, vec![LineClass::Dialogue, LineClass::Karaoke]);
+        let idx = LineClassIndex::from_script(&reloaded);
+        assert_eq!(idx.style_override("OP-Romaji"), StyleClassOverride::Auto);
+        assert_eq!(
+            idx.style_override("SpecialDialogue"),
+            StyleClassOverride::Auto
+        );
+        assert_eq!(idx.classes(), &[LineClass::Karaoke, LineClass::Dialogue]);
     }
 
     #[test]
@@ -1592,13 +1573,14 @@ mod tests {
         assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
         assert_equiv(&idx, &script);
 
-        // 4. Override OP-Romaji to Dialogue -> OP-TL must also drop KaraokeTranslation.
+        // 4. Legacy override APIs stay locked to Auto so OP-TL remains KaraokeTranslation.
         set_style_class_override(&mut script, "OP-Romaji", StyleClassOverride::Dialogue);
         idx.set_style_override("OP-Romaji", StyleClassOverride::Dialogue);
-        assert_eq!(idx.class_of(1), Some(LineClass::Dialogue));
+        assert_eq!(idx.style_override("OP-Romaji"), StyleClassOverride::Auto);
+        assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
         assert_equiv(&idx, &script);
 
-        // 5. Restore OP-Romaji to Auto -> OP-TL becomes KaraokeTranslation again.
+        // 5. Restoring Auto keeps identical automatic classification.
         set_style_class_override(&mut script, "OP-Romaji", StyleClassOverride::Auto);
         idx.set_style_override("OP-Romaji", StyleClassOverride::Auto);
         assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
@@ -1629,14 +1611,11 @@ mod tests {
         assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
         assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
 
-        // Toggling override using lowercase matches the existing OP-Romaji bucket.
+        // W18-UI-14: set_style_override is locked to Auto, preserving automatic classification.
         idx.set_style_override("op-romaji", StyleClassOverride::Dialogue);
-        assert_eq!(
-            idx.style_override("OP-ROMAJI"),
-            StyleClassOverride::Dialogue
-        );
-        assert_eq!(idx.class_of(2), Some(LineClass::Dialogue));
-        assert_eq!(idx.class_of(3), Some(LineClass::Dialogue));
+        assert_eq!(idx.style_override("OP-ROMAJI"), StyleClassOverride::Auto);
+        assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
+        assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
 
         // Updating a row with differently cased style keeps classifying cleanly without splitting styles.
         let edited = make_ev(
@@ -1648,7 +1627,6 @@ mod tests {
             r"{\k30}edited",
         );
         idx.update_line(2, &edited);
-        idx.set_style_override("OP-Romaji", StyleClassOverride::Auto);
         assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
         assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
     }

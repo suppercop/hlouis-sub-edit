@@ -1167,6 +1167,152 @@ impl GridModel {
         best
     }
 
+    /// Returns `Some((start, end))` for the outermost collapsed fold starting at `row`.
+    /// Since `self.folds` is sorted by `(start, Reverse(end))`, the first collapsed match is
+    /// guaranteed to enclose any nested collapsed sub-folds (`Opus #33`).
+    #[inline]
+    #[must_use]
+    pub fn collapsed_fold_span_at(&self, row: usize) -> Option<(usize, usize)> {
+        self.folds
+            .iter()
+            .find(|f| f.collapsed && f.start == row && f.start < f.end && f.end < self.row_count())
+            .map(|f| (f.start, f.end))
+    }
+
+    #[inline]
+    fn partition_move_blocks(
+        &self,
+        n: usize,
+        sel_sorted: &[usize],
+    ) -> (Vec<[usize; 3]>, Vec<usize>) {
+        // Entry: `[start, end, selected_flag]` (`1` = selected unit, `0` = unselected or gap).
+        if let Some(vis) = self.visible_slice() {
+            let mut blocks = Vec::with_capacity(vis.len() + 4);
+            let mut unit_slots = Vec::with_capacity(vis.len());
+            let mut cur = 0usize;
+            for &v in vis {
+                if v >= n || v < cur {
+                    continue;
+                }
+                if cur < v {
+                    blocks.push([cur, v - 1, 0]);
+                }
+                let unit_end = self
+                    .collapsed_fold_span_at(v)
+                    .map_or(v, |(_, e)| e)
+                    .min(n - 1);
+                let sel = usize::from(
+                    sel_sorted.partition_point(|&s| s < v)
+                        < sel_sorted.partition_point(|&s| s <= unit_end),
+                );
+                unit_slots.push(blocks.len());
+                blocks.push([v, unit_end, sel]);
+                cur = unit_end + 1;
+            }
+            if cur < n {
+                blocks.push([cur, n - 1, 0]);
+            }
+            (blocks, unit_slots)
+        } else {
+            let blocks = (0..n)
+                .map(|r| [r, r, usize::from(sel_sorted.binary_search(&r).is_ok())])
+                .collect();
+            let unit_slots = (0..n).collect();
+            (blocks, unit_slots)
+        }
+    }
+
+    /// Computes a full-script event permutation `order` (`order[new_idx] = old_idx`) for
+    /// moving `selected` visible rows/blocks up (`move_down == false`) or down (`move_down == true`).
+    ///
+    /// Collapsed folds starting at a visible row move atomically as one indivisible unit
+    /// (`[header, ..body]`) across the adjacent visible unit while keeping filtered-out gaps intact,
+    /// so `ass_core::extradata::remapped_folds_preserving_order` never buries or corrupts `{=id}`
+    /// fold headers (`Opus #33`). Returns `None` when already at the boundary or nothing moves.
+    #[must_use]
+    pub fn move_selection_permutation(
+        &self,
+        move_down: bool,
+        selected: &[usize],
+    ) -> Option<Vec<usize>> {
+        let n = self.row_count();
+        if n <= 1 || selected.is_empty() {
+            return None;
+        }
+        let mut sel_sorted: Vec<usize> = selected.iter().copied().filter(|&r| r < n).collect();
+        if sel_sorted.is_empty() {
+            return None;
+        }
+        sel_sorted.sort_unstable();
+        sel_sorted.dedup();
+
+        let (mut blocks, unit_slots) = self.partition_move_blocks(n, &sel_sorted);
+        if unit_slots.len() <= 1 {
+            return None;
+        }
+        let first_sel_k = unit_slots.iter().position(|&bi| blocks[bi][2] != 0)?;
+        let last_sel_k = unit_slots.iter().rposition(|&bi| blocks[bi][2] != 0)?;
+        if (!move_down && first_sel_k == 0) || (move_down && last_sel_k + 1 >= unit_slots.len()) {
+            return None;
+        }
+
+        let mut moved = false;
+        if move_down {
+            for k in (0..unit_slots.len() - 1).rev() {
+                let (b0, b1) = (unit_slots[k], unit_slots[k + 1]);
+                if blocks[b0][2] != 0 && blocks[b1][2] == 0 {
+                    blocks.swap(b0, b1);
+                    moved = true;
+                }
+            }
+        } else {
+            for k in 1..unit_slots.len() {
+                let (b0, b1) = (unit_slots[k - 1], unit_slots[k]);
+                if blocks[b0][2] == 0 && blocks[b1][2] != 0 {
+                    blocks.swap(b0, b1);
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            return None;
+        }
+
+        let mut order = Vec::with_capacity(n);
+        for [s, e, _] in blocks {
+            order.extend(s..=e);
+        }
+        Some(order)
+    }
+
+    /// Computes a full-script permutation swapping two rows/units (`row_a`, `row_b`), moving any
+    /// collapsed fold anchored at either row atomically so `{=id}` fold headers remain valid
+    /// (`Opus #33`).
+    #[must_use]
+    pub fn swap_lines_permutation(&self, row_a: usize, row_b: usize) -> Option<Vec<usize>> {
+        let n = self.row_count();
+        if row_a == row_b || row_a >= n || row_b >= n {
+            return None;
+        }
+        let (lo, hi) = if row_a < row_b {
+            (row_a, row_b)
+        } else {
+            (row_b, row_a)
+        };
+        let span_lo = self.collapsed_fold_span_at(lo).unwrap_or((lo, lo));
+        let span_hi = self.collapsed_fold_span_at(hi).unwrap_or((hi, hi));
+        if span_lo.1 >= span_hi.0 {
+            return None;
+        }
+        let mut order = Vec::with_capacity(n);
+        order.extend(0..span_lo.0);
+        order.extend(span_hi.0..=span_hi.1);
+        order.extend((span_lo.1 + 1)..span_hi.0);
+        order.extend(span_lo.0..=span_lo.1);
+        order.extend((span_hi.1 + 1)..n);
+        Some(order)
+    }
+
     /// Creates a new collapsed fold spanning the selected rows (`min..=max`).
     pub fn create_fold_from_selection(&mut self) -> bool {
         let sel = self.selected_indices();
@@ -2702,5 +2848,96 @@ mod tests {
         assert!(model.update_filter_mask_row(2, false));
         assert_eq!(model.visible_row_count(), 3);
         assert_eq!(model.logical_row_at_visible(2), Some(3));
+    }
+
+    #[test]
+    fn opus_33_move_and_swap_preserve_collapsed_and_nested_folds() {
+        let mut model = GridModel::new();
+        let rows: Vec<RowTiming> = (0..7)
+            .map(|i| RowTiming {
+                start_cs: i * 100,
+                end_cs: (i + 1) * 100,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&rows);
+        // Collapsed outer fold 1..=4 (containing nested collapsed fold 2..=3).
+        let folds = vec![
+            FoldRange {
+                id: 1,
+                start: 1,
+                end: 4,
+                collapsed: true,
+            },
+            FoldRange {
+                id: 2,
+                start: 2,
+                end: 3,
+                collapsed: true,
+            },
+        ];
+        model.set_folds(folds.clone());
+        assert_eq!(model.collapsed_fold_span_at(1), Some((1, 4)));
+
+        // Move collapsed header row 1 down past row 5 -> entire [1, 2, 3, 4] block shifts to 2..=5.
+        let order_down = model
+            .move_selection_permutation(true, &[1])
+            .expect("collapsed fold moves down atomically");
+        assert_eq!(order_down, vec![0, 5, 1, 2, 3, 4, 6]);
+        let remapped = ass_core::extradata::remapped_folds_preserving_order(&folds, &order_down);
+        assert_eq!(
+            remapped,
+            vec![
+                FoldRange {
+                    id: 1,
+                    start: 2,
+                    end: 5,
+                    collapsed: true,
+                },
+                FoldRange {
+                    id: 2,
+                    start: 3,
+                    end: 4,
+                    collapsed: true,
+                },
+            ]
+        );
+
+        // Moving row 0 up is a no-op; swapping collapsed fold header 1 with row 6 stays atomic.
+        assert_eq!(model.move_selection_permutation(false, &[0]), None);
+        let swap_order = model
+            .swap_lines_permutation(1, 6)
+            .expect("swap collapsed fold with tail row");
+        assert_eq!(swap_order, vec![0, 6, 5, 1, 2, 3, 4]);
+        let swap_remapped =
+            ass_core::extradata::remapped_folds_preserving_order(&folds, &swap_order);
+        assert_eq!(
+            swap_remapped,
+            vec![
+                FoldRange {
+                    id: 1,
+                    start: 3,
+                    end: 6,
+                    collapsed: true,
+                },
+                FoldRange {
+                    id: 2,
+                    start: 4,
+                    end: 5,
+                    collapsed: true,
+                },
+            ]
+        );
+
+        // Filtered gap at row 5 while collapsed fold 1..=4 moves down across row 6: fold stays contiguous.
+        model.set_filter_mask(Some(vec![1, 1, 1, 1, 1, 0, 1]));
+        let filtered_down = model
+            .move_selection_permutation(true, &[1])
+            .expect("filtered move down");
+        assert_eq!(filtered_down, vec![0, 6, 5, 1, 2, 3, 4]);
+        let filtered_remapped =
+            ass_core::extradata::remapped_folds_preserving_order(&folds, &filtered_down);
+        assert_eq!(filtered_remapped[0].start, 3);
+        assert_eq!(filtered_remapped[0].end, 6);
     }
 }

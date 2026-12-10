@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui_theme::{
-    GalleyEpoch, ThemeController, exact_color_edit_button_srgb_localized, resolve_theme_spec,
+    GalleyEpoch, ThemeController, exact_color_edit_button_srgb_localized, resolve_theme_spec, rgba,
+    snap_px, snap_rect_px,
 };
 
 /// Navigation pages matching Aegisub 3.5.1's Preferences tree (minus legacy Automation and
@@ -76,6 +77,8 @@ pub(crate) struct ChromeGalleyCache {
     epoch: GalleyEpoch,
     last_pass: u64,
     generation: u64,
+    modal_settled: bool,
+    sidebar_settled_page: Option<PrefsPage>,
     locale: Option<Locale>,
     font_sizes: (u32, u32, u32),
     sidebar: Option<[Arc<Galley>; 6]>,
@@ -107,6 +110,8 @@ pub(crate) struct ChromeGalleyCache {
     num_galleys: [Option<(u64, Arc<Galley>)>; 15],
     /// Lazily populated galleys for the `Interface` page (`None` until visited).
     pub(crate) interface: Option<pages::InterfaceGalleyCache>,
+    /// Reusable scratch buffer batching cyber cards, wells, and controls into one `painter.extend`.
+    pub(crate) shapes_buf: Vec<egui::Shape>,
 }
 
 impl std::fmt::Debug for ChromeGalleyCache {
@@ -267,20 +272,22 @@ impl ChromeGalleyCache {
         });
         self.num_galleys = Default::default();
         self.interface = None;
+        self.modal_settled = false;
+        self.sidebar_settled_page = None;
         self.generation = epoch_gen;
         self.locale = Some(loc);
         self.font_sizes = sizes;
     }
 
-    /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
-    pub(crate) fn numeric_galley_fmt(
-        &mut self,
+    #[inline]
+    pub(crate) fn numeric_galley_in_slots(
+        num_galleys: &mut [Option<(u64, Arc<Galley>)>; 15],
         ui: &Ui,
         slot: usize,
         value: u64,
         two_digit: bool,
     ) -> Arc<Galley> {
-        if let Some((cached_val, ref g)) = self.num_galleys[slot]
+        if let Some((cached_val, ref g)) = num_galleys[slot]
             && cached_val == value
         {
             return Arc::clone(g);
@@ -294,8 +301,19 @@ impl ChromeGalleyCache {
         let g = ui
             .ctx()
             .fonts_mut(|f| f.layout_no_wrap(text, btn_font, Color32::PLACEHOLDER));
-        self.num_galleys[slot] = Some((value, Arc::clone(&g)));
+        num_galleys[slot] = Some((value, Arc::clone(&g)));
         g
+    }
+
+    /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
+    pub(crate) fn numeric_galley_fmt(
+        &mut self,
+        ui: &Ui,
+        slot: usize,
+        value: u64,
+        two_digit: bool,
+    ) -> Arc<Galley> {
+        Self::numeric_galley_in_slots(&mut self.num_galleys, ui, slot, value, two_digit)
     }
 
     /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
@@ -321,7 +339,11 @@ pub struct PreferencesDialogState {
     pub now_minutes: Option<u16>,
     /// Pending Aegisub `config.json` + `hotkey.json` conflict payload when the conflict modal is open.
     pub pending_aegisub_import: Option<conflict::PendingAegisubImport>,
-    /// Test hook overriding native folder-picker dialogs (`None` opens `rfd::FileDialog`).
+    /// Live Win32 owner `HWND` (`0` if unparented) passed to native file/folder pickers (`Opus #20`).
+    pub owner_hwnd: isize,
+    /// Host-provided parented folder picker callback `(owner_hwnd, title) -> Option<PathBuf>` (`Opus #20`).
+    pub folder_picker_provider: Option<fn(isize, &str) -> Option<PathBuf>>,
+    /// Test hook overriding native folder-picker dialogs (`None` delegates to `folder_picker_provider`).
     #[doc(hidden)]
     pub folder_picker_override: Option<fn(&str) -> Option<PathBuf>>,
     pub(crate) new_autoload_dir: String,
@@ -343,6 +365,8 @@ impl Default for PreferencesDialogState {
             system_is_dark: None,
             now_minutes: None,
             pending_aegisub_import: None,
+            owner_hwnd: 0,
+            folder_picker_provider: None,
             folder_picker_override: None,
             new_autoload_dir: String::new(),
             dict_word_input: String::new(),
@@ -412,7 +436,10 @@ pub(crate) fn pick_folder(state: &PreferencesDialogState, title: &str) -> Option
     if let Some(hook) = state.folder_picker_override {
         return hook(title);
     }
-    rfd::FileDialog::new().set_title(title).pick_folder()
+    if let Some(provider) = state.folder_picker_provider {
+        return provider(state.owner_hwnd, title);
+    }
+    None
 }
 
 /// Resolves the default Aegisub `config.json` path (`%APPDATA%\Aegisub\config.json` on Windows,
@@ -501,6 +528,369 @@ pub enum PrefsDialogAction {
     OpenHelp(PrefsPage),
 }
 
+/// Builds the snapped Tier 2 card background [`egui::Shape::Rect`] (`0` heap allocations).
+#[inline]
+pub(crate) fn cyber_card_bg_shape(
+    outer_rect: egui::Rect,
+    palette: &theme::Palette,
+    ppp: f32,
+) -> egui::Shape {
+    let card_rect = snap_rect_px(outer_rect, ppp);
+    let one_px = 1.0 / ppp.clamp(0.5, 8.0);
+    egui::Shape::Rect(egui::epaint::RectShape::new(
+        card_rect,
+        egui::CornerRadius::same(4),
+        rgba(palette.elevated_card_bg),
+        egui::Stroke::new(one_px, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    ))
+}
+
+/// Paints Tier 2 Cyber-HUD card elevation rims + crisp section header trim inside the
+/// reserved `top_pad` header band of `outer_rect` (`0` heap allocations, `0` context locks).
+#[inline]
+pub(crate) fn paint_cyber_card_header_trim_snapped(
+    painter: &egui::Painter,
+    card_rect: egui::Rect,
+    palette: &theme::Palette,
+    title_galley: Option<&Arc<Galley>>,
+    ppp: f32,
+) {
+    let ppp_safe = ppp.clamp(0.5, 8.0);
+    let one_px = 1.0 / ppp_safe;
+    ui_theme::paint_cyber_elevation_edges_ppp(painter, card_rect, ppp_safe, palette, 2, 4.0);
+
+    let title_h = title_galley.map_or(14.0, |g| g.size().y.clamp(12.0, 32.0));
+    let header_h = (title_h + 4.0).ceil();
+    let header_bot = snap_px(card_rect.min.y + header_h - 1.0, ppp_safe);
+    if header_bot < card_rect.max.y {
+        let div_col = Color32::from_rgba_unmultiplied(
+            palette.border.r,
+            palette.border.g,
+            palette.border.b,
+            115,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(card_rect.min.x + 6.0, header_bot),
+                egui::pos2(card_rect.max.x - 6.0, header_bot + one_px),
+            ),
+            egui::CornerRadius::ZERO,
+            div_col,
+        );
+    }
+
+    let accent = rgba(palette.cyber_header_accent);
+    let bar_x = snap_px(card_rect.min.x + 6.0, ppp_safe);
+    let bar_top = snap_px(card_rect.min.y + 3.0, ppp_safe);
+    let bar_bot = snap_px(
+        (card_rect.min.y + header_h - 3.0).max(bar_top + 4.0),
+        ppp_safe,
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(bar_x, bar_top),
+        egui::pos2(snap_px(bar_x + 2.5, ppp_safe), bar_bot),
+    );
+    painter.rect_filled(bar_rect, egui::CornerRadius::ZERO, accent);
+
+    if let Some(galley) = title_galley
+        && !galley.text().is_empty()
+    {
+        let text_x = snap_px(bar_rect.max.x + 6.0, ppp_safe);
+        let text_y = snap_px(
+            card_rect.min.y + (header_h - 1.0 - galley.size().y) * 0.5,
+            ppp_safe,
+        );
+        let max_w = (card_rect.max.x - text_x - 8.0).max(0.0);
+        if galley.size().x <= max_w {
+            painter.galley(
+                egui::pos2(text_x, text_y),
+                Arc::clone(galley),
+                rgba(palette.text_primary),
+            );
+        } else {
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(text_x, card_rect.min.y),
+                egui::pos2(text_x + max_w, header_bot),
+            );
+            painter
+                .with_clip_rect(painter.clip_rect().intersect(clip))
+                .galley(
+                    egui::Pos2::new(text_x, text_y),
+                    Arc::clone(galley),
+                    rgba(palette.text_primary),
+                );
+        }
+    }
+}
+
+/// Paints Tier 2 Cyber-HUD card elevation rims + crisp section header trim inside the
+/// reserved `top_pad` header band of `outer_rect` (`0` heap allocations).
+#[inline]
+pub(crate) fn paint_cyber_card_header_trim(
+    painter: &egui::Painter,
+    outer_rect: egui::Rect,
+    palette: &theme::Palette,
+    title_galley: Option<&Arc<Galley>>,
+    ppp: f32,
+) {
+    paint_cyber_card_header_trim_snapped(
+        painter,
+        snap_rect_px(outer_rect, ppp),
+        palette,
+        title_galley,
+        ppp,
+    );
+}
+
+/// Convenience helper painting background + Tier 2 elevation + Cyber-HUD header in one call before
+/// painting child cells over `outer_rect`.
+#[inline]
+pub(crate) fn paint_cyber_card_shell_and_title(
+    painter: &egui::Painter,
+    outer_rect: egui::Rect,
+    palette: &theme::Palette,
+    title_galley: Option<&Arc<Galley>>,
+    ppp: f32,
+) {
+    let ppp_safe = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let card_rect = snap_rect_px(outer_rect, ppp_safe);
+    let one_px = 1.0 / ppp_safe;
+    painter.rect(
+        card_rect,
+        egui::CornerRadius::same(4),
+        rgba(palette.elevated_card_bg),
+        egui::Stroke::new(one_px, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    );
+    paint_cyber_card_header_trim_snapped(painter, card_rect, palette, title_galley, ppp_safe);
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn push_snapped_elevation_edges(
+    out: &mut Vec<egui::Shape>,
+    snapped_rect: egui::Rect,
+    one_px: f32,
+    top_col: Color32,
+    bot_col: Color32,
+) {
+    if snapped_rect.width() > 2.0 && snapped_rect.height() > 2.0 {
+        let half = one_px * 0.5;
+        let x_pad = (4.0 * 0.45_f32).max(one_px);
+        let x0 = snapped_rect.min.x + x_pad;
+        let x1 = snapped_rect.max.x - x_pad;
+        if x1 > x0 {
+            let top_y = snapped_rect.min.y + one_px + half;
+            let bot_y = snapped_rect.max.y - one_px * 2.0 + half;
+            if bot_y > top_y {
+                out.push(egui::Shape::line_segment(
+                    [egui::Pos2::new(x0, top_y), egui::Pos2::new(x1, top_y)],
+                    egui::Stroke::new(one_px, top_col),
+                ));
+                out.push(egui::Shape::line_segment(
+                    [egui::Pos2::new(x0, bot_y), egui::Pos2::new(x1, bot_y)],
+                    egui::Stroke::new(one_px, bot_col),
+                ));
+            }
+        }
+    }
+}
+
+/// Appends snapped Tier 2 Cyber-HUD card background + elevation rims + header trim into `out`.
+/// Returns an optional clipped title `(clip_rect, text_pos, galley, text_col)` only when the
+/// header text overflows `card_rect` (caller paints it right after flushing `out`).
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn push_cyber_card_shell_and_title(
+    out: &mut Vec<egui::Shape>,
+    outer_rect: egui::Rect,
+    palette: &theme::Palette,
+    title_galley: Option<&Arc<Galley>>,
+    ppp: f32,
+) -> Option<(egui::Rect, egui::Pos2, Arc<Galley>, Color32)> {
+    let ppp_safe = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let card_rect = snap_rect_px(outer_rect, ppp_safe);
+    let one_px = 1.0 / ppp_safe;
+    out.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+        card_rect,
+        egui::CornerRadius::same(4),
+        rgba(palette.elevated_card_bg),
+        egui::Stroke::new(one_px, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    )));
+    let s = palette.well_inner_shadow;
+    #[allow(clippy::cast_possible_truncation)]
+    let bot_a = ((u16::from(s.a) * 3) / 4).min(255) as u8;
+    push_snapped_elevation_edges(
+        out,
+        card_rect,
+        one_px,
+        rgba(palette.elevated_top_highlight),
+        Color32::from_rgba_unmultiplied(s.r, s.g, s.b, bot_a),
+    );
+
+    let title_h = title_galley.map_or(14.0, |g| g.size().y.clamp(12.0, 32.0));
+    let header_h = (title_h + 4.0).ceil();
+    let header_bot = snap_px(card_rect.min.y + header_h - 1.0, ppp_safe);
+    if header_bot < card_rect.max.y {
+        let div_col = Color32::from_rgba_unmultiplied(
+            palette.border.r,
+            palette.border.g,
+            palette.border.b,
+            115,
+        );
+        out.push(egui::Shape::rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(card_rect.min.x + 6.0, header_bot),
+                egui::pos2(card_rect.max.x - 6.0, header_bot + one_px),
+            ),
+            egui::CornerRadius::ZERO,
+            div_col,
+        ));
+    }
+
+    let accent = rgba(palette.cyber_header_accent);
+    let bar_x = snap_px(card_rect.min.x + 6.0, ppp_safe);
+    let bar_top = snap_px(card_rect.min.y + 3.0, ppp_safe);
+    let bar_bot = snap_px(
+        (card_rect.min.y + header_h - 3.0).max(bar_top + 4.0),
+        ppp_safe,
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(bar_x, bar_top),
+        egui::pos2(snap_px(bar_x + 2.5, ppp_safe), bar_bot),
+    );
+    out.push(egui::Shape::rect_filled(
+        bar_rect,
+        egui::CornerRadius::ZERO,
+        accent,
+    ));
+
+    if let Some(galley) = title_galley
+        && !galley.text().is_empty()
+    {
+        let text_x = snap_px(bar_rect.max.x + 6.0, ppp_safe);
+        let text_y = snap_px(
+            card_rect.min.y + (header_h - 1.0 - galley.size().y) * 0.5,
+            ppp_safe,
+        );
+        let text_col = rgba(palette.text_primary);
+        let max_w = (card_rect.max.x - text_x - 8.0).max(0.0);
+        if galley.size().x <= max_w {
+            out.push(egui::Shape::galley(
+                egui::pos2(text_x, text_y),
+                Arc::clone(galley),
+                text_col,
+            ));
+        } else {
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(text_x, card_rect.min.y),
+                egui::pos2(text_x + max_w, header_bot),
+            );
+            return Some((
+                clip,
+                egui::pos2(text_x, text_y),
+                Arc::clone(galley),
+                text_col,
+            ));
+        }
+    }
+    None
+}
+
+/// Appends a snapped Tier 0 recessed input/combo well box (`grid_bg` + top inner shadow) into `out`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn push_cyber_well_box(
+    out: &mut Vec<egui::Shape>,
+    box_rect: egui::Rect,
+    wv: &egui::style::WidgetVisuals,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
+) {
+    let r = snap_rect_px(box_rect, ppp);
+    let fill = if hovered && enabled {
+        wv.weak_bg_fill
+    } else {
+        rgba(palette.grid_bg)
+    };
+    out.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+        r,
+        wv.corner_radius,
+        fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    )));
+    if !hovered {
+        let one_px = 1.0 / ppp.clamp(0.5, 8.0);
+        let top_y = r.min.y + one_px;
+        let x0 = r.min.x + 2.0;
+        let x1 = r.max.x - 2.0;
+        if x1 > x0 {
+            out.push(egui::Shape::rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
+                egui::CornerRadius::ZERO,
+                rgba(palette.well_inner_shadow),
+            ));
+        }
+    }
+}
+
+/// Paints a snapped Tier 0 recessed input/combo well box (`grid_bg` + top inner shadow when idle).
+#[inline]
+pub(crate) fn paint_cyber_well_box(
+    painter: &egui::Painter,
+    box_rect: egui::Rect,
+    wv: &egui::style::WidgetVisuals,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
+) {
+    let r = snap_rect_px(box_rect, ppp);
+    let fill = if hovered && enabled {
+        wv.weak_bg_fill
+    } else {
+        rgba(palette.grid_bg)
+    };
+    let box_shape = egui::Shape::Rect(egui::epaint::RectShape::new(
+        r,
+        wv.corner_radius,
+        fill,
+        wv.bg_stroke,
+        egui::StrokeKind::Inside,
+    ));
+    if !hovered {
+        let one_px = 1.0 / ppp.clamp(0.5, 8.0);
+        let top_y = r.min.y + one_px;
+        let x0 = r.min.x + 2.0;
+        let x1 = r.max.x - 2.0;
+        if x1 > x0 {
+            painter.extend([
+                box_shape,
+                egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
+                    egui::CornerRadius::ZERO,
+                    rgba(palette.well_inner_shadow),
+                ),
+            ]);
+            return;
+        }
+    }
+    painter.add(box_shape);
+}
+
 /// Renders the 6-item sidebar strip as one widget when AccessKit is off, or individual
 /// selectable buttons when AccessKit is active (keeping full accessibility & focus parity).
 struct SidebarLayout {
@@ -511,14 +901,120 @@ struct SidebarLayout {
     pad_x: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_sidebar_well_and_active_pill(
+    out: &mut Vec<egui::Shape>,
+    ui: &Ui,
+    layout: &SidebarLayout,
+    active_page: PrefsPage,
+    just_opened: bool,
+    settled_page: &mut Option<PrefsPage>,
+    palette: &theme::Palette,
+    ppp: f32,
+) {
+    let one_px = 1.0 / ppp.clamp(0.5, 8.0);
+    let well_rect = snap_rect_px(layout.strip_rect.expand2(Vec2::new(3.0, 3.0)), ppp);
+
+    let active_idx = PrefsPage::ALL
+        .iter()
+        .position(|&p| p == active_page)
+        .unwrap_or(0);
+    #[allow(clippy::cast_precision_loss)]
+    let (pill_y, pill_w, pill_h) = if !just_opened && *settled_page == Some(active_page) {
+        (
+            layout.strip_rect.min.y + layout.y_offsets[active_idx],
+            layout.item_sizes[active_idx].x,
+            layout.item_sizes[active_idx].y,
+        )
+    } else {
+        let anim_pos = ui_theme::eval_tab_transition_spring(ui.ctx(), layout.strip_id, active_idx);
+        if (anim_pos - active_idx as f32).abs() < 0.001 {
+            *settled_page = Some(active_page);
+        } else {
+            *settled_page = None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let lo = (anim_pos.clamp(0.0, 5.0).floor() as usize).min(5);
+        let hi = (lo + 1).min(5);
+        let frac = (anim_pos - lo as f32).clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * frac;
+        (
+            layout.strip_rect.min.y + lerp(layout.y_offsets[lo], layout.y_offsets[hi]),
+            lerp(layout.item_sizes[lo].x, layout.item_sizes[hi].x),
+            lerp(layout.item_sizes[lo].y, layout.item_sizes[hi].y),
+        )
+    };
+    let pill_rect = snap_rect_px(
+        egui::Rect::from_min_size(
+            egui::pos2(layout.strip_rect.min.x, pill_y),
+            Vec2::new(pill_w, pill_h),
+        ),
+        ppp,
+    );
+    let active_sel = &ui.visuals().selection;
+    let bar_rect = snap_rect_px(
+        egui::Rect::from_min_max(
+            egui::pos2(pill_rect.min.x + 1.0, pill_rect.min.y + 3.0),
+            egui::pos2(pill_rect.min.x + 3.5, pill_rect.max.y - 3.0),
+        ),
+        ppp,
+    );
+    out.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+        well_rect,
+        egui::CornerRadius::same(4),
+        rgba(palette.well_bg),
+        egui::Stroke::new(one_px, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    )));
+    let hi = palette.elevated_top_highlight;
+    push_snapped_elevation_edges(
+        out,
+        well_rect,
+        one_px,
+        rgba(palette.well_inner_shadow),
+        Color32::from_rgba_unmultiplied(hi.r, hi.g, hi.b, hi.a / 2),
+    );
+    out.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+        pill_rect,
+        ui.visuals().widgets.inactive.corner_radius,
+        active_sel.bg_fill,
+        active_sel.stroke,
+        egui::StrokeKind::Inside,
+    )));
+    out.push(egui::Shape::rect_filled(
+        bar_rect,
+        egui::CornerRadius::ZERO,
+        rgba(palette.cyber_header_accent),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_sidebar_strip_a11y(
     ui: &mut Ui,
     layout: &SidebarLayout,
     sidebar: &[Arc<Galley>; 6],
     active_page: &mut PrefsPage,
     just_opened: bool,
+    settled_page: &mut Option<PrefsPage>,
+    shapes_buf: &mut Vec<egui::Shape>,
+    palette: &theme::Palette,
+    ppp: f32,
 ) {
     let enabled = ui.is_enabled();
+    if ui.is_rect_visible(layout.strip_rect) {
+        shapes_buf.clear();
+        push_sidebar_well_and_active_pill(
+            shapes_buf,
+            ui,
+            layout,
+            *active_page,
+            just_opened,
+            settled_page,
+            palette,
+            ppp,
+        );
+        ui.painter().extend(shapes_buf.drain(..));
+    }
     for (i, (page, galley)) in PrefsPage::ALL
         .iter()
         .copied()
@@ -550,9 +1046,9 @@ fn show_sidebar_strip_a11y(
         if ui.is_rect_visible(item_rect) {
             let visuals = ui.style().interact_selectable(&resp, selected);
             let painter = ui.painter();
-            if selected || resp.hovered() || resp.has_focus() {
+            if !selected && (resp.hovered() || resp.has_focus()) {
                 painter.rect(
-                    item_rect,
+                    snap_rect_px(item_rect, ppp),
                     visuals.corner_radius,
                     visuals.bg_fill,
                     visuals.bg_stroke,
@@ -560,84 +1056,99 @@ fn show_sidebar_strip_a11y(
                 );
             }
             let pos = egui::pos2(
-                item_rect.min.x + layout.pad_x,
-                item_rect.center().y - galley.size().y * 0.5,
+                snap_px(item_rect.min.x + layout.pad_x, ppp),
+                snap_px(item_rect.center().y - galley.size().y * 0.5, ppp),
             );
-            painter.galley(pos, Arc::clone(galley), visuals.text_color());
+            let text_col = if selected {
+                ui.visuals().selection.stroke.color
+            } else {
+                visuals.text_color()
+            };
+            painter.galley(pos, Arc::clone(galley), text_col);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_sidebar_strip(
     ui: &Ui,
     layout: &SidebarLayout,
     sidebar: &[Arc<Galley>; 6],
     active_page: PrefsPage,
+    just_opened: bool,
+    settled_page: &mut Option<PrefsPage>,
     hovered_idx: Option<usize>,
+    shapes_buf: &mut Vec<egui::Shape>,
+    palette: &theme::Palette,
+    ppp: f32,
 ) {
+    shapes_buf.clear();
+    push_sidebar_well_and_active_pill(
+        shapes_buf,
+        ui,
+        layout,
+        active_page,
+        just_opened,
+        settled_page,
+        palette,
+        ppp,
+    );
+
     let visuals = ui.visuals();
-    let painter = ui.painter();
     let inactive_fg = visuals.widgets.inactive.fg_stroke.color;
     let active_sel = &visuals.selection;
     let hovered_w = &visuals.widgets.hovered;
-    let inactive_cr = visuals.widgets.inactive.corner_radius;
     for (i, (page, galley)) in PrefsPage::ALL
         .iter()
         .copied()
         .zip(sidebar.iter())
         .enumerate()
     {
-        let item_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                layout.strip_rect.min.x,
-                layout.strip_rect.min.y + layout.y_offsets[i],
-            ),
-            layout.item_sizes[i],
-        );
+        let raw_min_x = layout.strip_rect.min.x;
+        let raw_min_y = layout.strip_rect.min.y + layout.y_offsets[i];
+        let raw_sz = layout.item_sizes[i];
         let selected = active_page == page;
         let hovered = hovered_idx == Some(i);
         let text_color = if selected {
-            let (cr, stroke) = if hovered {
-                (hovered_w.corner_radius, hovered_w.bg_stroke)
-            } else {
-                (inactive_cr, active_sel.stroke)
-            };
-            painter.rect(
-                item_rect,
-                cr,
-                active_sel.bg_fill,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
             active_sel.stroke.color
         } else if hovered {
-            painter.rect(
+            let item_rect = snap_rect_px(
+                egui::Rect::from_min_size(egui::pos2(raw_min_x, raw_min_y), raw_sz),
+                ppp,
+            );
+            shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
                 item_rect,
                 hovered_w.corner_radius,
                 hovered_w.weak_bg_fill,
                 hovered_w.bg_stroke,
                 egui::StrokeKind::Inside,
-            );
+            )));
             hovered_w.fg_stroke.color
         } else {
             inactive_fg
         };
         let pos = egui::pos2(
-            item_rect.min.x + layout.pad_x,
-            item_rect.center().y - galley.size().y * 0.5,
+            snap_px(raw_min_x + layout.pad_x, ppp),
+            snap_px(raw_min_y + (raw_sz.y - galley.size().y) * 0.5, ppp),
         );
-        painter.galley(pos, Arc::clone(galley), text_color);
+        shapes_buf.push(egui::Shape::galley(pos, Arc::clone(galley), text_color));
     }
+    ui.painter().extend(shapes_buf.drain(..));
 }
 
 /// Renders the 6-item sidebar strip as one widget when AccessKit is off, or individual
 /// selectable buttons when AccessKit is active (keeping full accessibility & focus parity).
+#[allow(clippy::too_many_arguments)]
 fn show_sidebar_strip(
     ui: &mut Ui,
     sidebar: &[Arc<Galley>; 6],
     active_page: &mut PrefsPage,
     just_opened: bool,
+    settled_page: &mut Option<PrefsPage>,
+    shapes_buf: &mut Vec<egui::Shape>,
     has_accesskit: bool,
+    palette: &theme::Palette,
+    ppp: f32,
 ) {
     let spacing = ui.spacing();
     let pad = spacing.button_padding;
@@ -653,7 +1164,7 @@ fn show_sidebar_strip(
         }
         y_offsets[i] = total_h;
         let sz = Vec2::new(
-            (g.size().x + pad.x * 2.0).max(142.0),
+            (g.size().x + pad.x * 2.0 + 4.0).max(146.0),
             (g.size().y + pad.y * 2.0).max(min_h),
         );
         item_sizes[i] = sz;
@@ -668,11 +1179,21 @@ fn show_sidebar_strip(
         strip_id: strip_resp.id,
         item_sizes,
         y_offsets,
-        pad_x: pad.x,
+        pad_x: pad.x + 2.0,
     };
 
     if has_accesskit {
-        show_sidebar_strip_a11y(ui, &layout, sidebar, active_page, just_opened);
+        show_sidebar_strip_a11y(
+            ui,
+            &layout,
+            sidebar,
+            active_page,
+            just_opened,
+            settled_page,
+            shapes_buf,
+            palette,
+            ppp,
+        );
         return;
     }
 
@@ -700,7 +1221,18 @@ fn show_sidebar_strip(
     }
 
     if ui.is_rect_visible(strip_rect) {
-        paint_sidebar_strip(ui, &layout, sidebar, *active_page, hovered_idx);
+        paint_sidebar_strip(
+            ui,
+            &layout,
+            sidebar,
+            *active_page,
+            just_opened,
+            settled_page,
+            hovered_idx,
+            shapes_buf,
+            palette,
+            ppp,
+        );
     }
 }
 
@@ -711,23 +1243,30 @@ struct FooterButtonsLayout {
     btn_h: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_prefs_footer_buttons(
     ui: &Ui,
     galleys: [&Arc<Galley>; 5],
     layout: &FooterButtonsLayout,
     hovered_idx: Option<usize>,
     down: bool,
+    shapes_buf: &mut Vec<egui::Shape>,
+    palette: &theme::Palette,
+    ppp: f32,
 ) {
     let visuals = ui.visuals();
-    let painter = ui.painter();
     let w_inactive = &visuals.widgets.inactive;
     let w_hovered = &visuals.widgets.hovered;
     let w_active = &visuals.widgets.active;
-    let primary_col = visuals.hyperlink_color;
+    let primary_col = rgba(palette.cyber_header_accent);
+    shapes_buf.clear();
     for (i, galley) in galleys.iter().enumerate() {
-        let btn_rect = egui::Rect::from_min_size(
-            egui::pos2(layout.xs[i], layout.top),
-            Vec2::new(layout.widths[i], layout.btn_h),
+        let btn_rect = snap_rect_px(
+            egui::Rect::from_min_size(
+                egui::pos2(layout.xs[i], layout.top),
+                Vec2::new(layout.widths[i], layout.btn_h),
+            ),
+            ppp,
         );
         let is_hov = hovered_idx == Some(i);
         let is_act = is_hov && down;
@@ -738,27 +1277,32 @@ fn paint_prefs_footer_buttons(
         } else {
             w_inactive
         };
-        painter.rect(
-            btn_rect,
-            wv.corner_radius,
-            wv.weak_bg_fill,
-            wv.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
-        let text_pos = egui::pos2(
-            btn_rect.center().x - galley.size().x * 0.5,
-            btn_rect.center().y - galley.size().y * 0.5,
-        );
-        painter.galley(text_pos, Arc::clone(galley), wv.text_color());
-        if i == 1 && !is_hov && !is_act {
-            painter.rect_stroke(
-                btn_rect,
+        let (corner_radius, stroke) = if i == 1 && !is_hov && !is_act {
+            (
                 egui::CornerRadius::same(3),
                 egui::Stroke::new(1.15, primary_col),
-                egui::StrokeKind::Inside,
-            );
-        }
+            )
+        } else {
+            (wv.corner_radius, wv.bg_stroke)
+        };
+        shapes_buf.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+            btn_rect,
+            corner_radius,
+            wv.weak_bg_fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        )));
+        let text_pos = egui::pos2(
+            snap_px(btn_rect.center().x - galley.size().x * 0.5, ppp),
+            snap_px(btn_rect.center().y - galley.size().y * 0.5, ppp),
+        );
+        shapes_buf.push(egui::Shape::galley(
+            text_pos,
+            Arc::clone(galley),
+            wv.text_color(),
+        ));
     }
+    ui.painter().extend(shapes_buf.drain(..));
 }
 
 /// Renders the footer strip with `[Reset Page]` anchored far-left and `[OK] [Apply] [Cancel] [Help]`
@@ -768,6 +1312,9 @@ fn show_prefs_footer_strip(
     ui: &mut Ui,
     has_accesskit: bool,
     galleys: [&Arc<Galley>; 5],
+    shapes_buf: &mut Vec<egui::Shape>,
+    palette: &theme::Palette,
+    ppp: f32,
 ) -> [bool; 5] {
     ui.add_space(6.0);
     ui.separator();
@@ -843,7 +1390,16 @@ fn show_prefs_footer_strip(
                 top,
                 btn_h,
             };
-            paint_prefs_footer_buttons(ui, galleys, &layout, hovered_idx, down);
+            paint_prefs_footer_buttons(
+                ui,
+                galleys,
+                &layout,
+                hovered_idx,
+                down,
+                shapes_buf,
+                palette,
+                ppp,
+            );
         }
         return clicked;
     }
@@ -872,7 +1428,16 @@ fn show_prefs_footer_strip(
             top,
             btn_h,
         };
-        paint_prefs_footer_buttons(ui, galleys, &layout, hovered_idx, down);
+        paint_prefs_footer_buttons(
+            ui,
+            galleys,
+            &layout,
+            hovered_idx,
+            down,
+            shapes_buf,
+            palette,
+            ppp,
+        );
     }
     clicked
 }
@@ -1162,11 +1727,34 @@ pub fn show_preferences_dialog(
     let mut action = PrefsDialogAction::None;
     state.begin_session(settings, commands);
     let cur_pass = ui.ctx().cumulative_pass_nr();
+    let ppp = ui.ctx().pixels_per_point();
     let just_opened = cur_pass.saturating_sub(state.chrome_cache.last_pass) > 1;
     state.chrome_cache.last_pass = cur_pass;
     state.chrome_cache.sync(ui, catalog);
     let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    let any_popup_open = Popup::is_any_open(ui.ctx());
     let conflict_open = state.pending_aegisub_import.is_some();
+
+    if just_opened {
+        let modal_spring_id = ui.make_persistent_id("hlouis_prefs_modal_open");
+        state.chrome_cache.modal_settled = false;
+        state.chrome_cache.sidebar_settled_page = None;
+        let _ = ui_theme::eval_modal_open_spring(ui.ctx(), modal_spring_id, false);
+    }
+    let modal_accent_alpha: Option<u8> = if state.chrome_cache.modal_settled {
+        None
+    } else {
+        let modal_spring_id = ui.make_persistent_id("hlouis_prefs_modal_open");
+        let open_t = ui_theme::eval_modal_open_spring(ui.ctx(), modal_spring_id, true);
+        if open_t >= 0.999 {
+            state.chrome_cache.modal_settled = true;
+            None
+        } else {
+            let base_a = f32::from(theme_ctl.palette().cyber_header_accent.a);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some((base_a * (0.35 + 0.65 * open_t)).round().clamp(0.0, 255.0) as u8)
+        }
+    };
 
     let mut reset_page_clicked = false;
     let render_body = |ui: &mut Ui,
@@ -1174,18 +1762,34 @@ pub fn show_preferences_dialog(
                        settings: &mut AppSettings,
                        theme_ctl: &mut ThemeController,
                        commands: &mut CommandRegistry,
+                       modal_accent_alpha: Option<u8>,
                        action: &mut PrefsDialogAction,
                        reset_page_clicked: &mut bool| {
+        let pal_override = modal_accent_alpha.map(|a| {
+            let mut pal = theme_ctl.palette().clone();
+            pal.cyber_header_accent.a = a;
+            pal
+        });
         ui.horizontal(|ui| {
-            if let Some(sidebar) = state.chrome_cache.sidebar.take() {
+            let ChromeGalleyCache {
+                ref sidebar,
+                ref mut sidebar_settled_page,
+                ref mut shapes_buf,
+                ..
+            } = state.chrome_cache;
+            if let Some(sidebar) = sidebar.as_ref() {
+                let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
                 show_sidebar_strip(
                     ui,
-                    &sidebar,
+                    sidebar,
                     &mut state.active_page,
                     just_opened,
+                    sidebar_settled_page,
+                    shapes_buf,
                     has_accesskit,
+                    pal,
+                    ppp,
                 );
-                state.chrome_cache.sidebar = Some(sidebar);
             }
 
             ui.separator();
@@ -1194,12 +1798,38 @@ pub fn show_preferences_dialog(
                 ui.set_min_width(480.0);
                 match state.active_page {
                     PrefsPage::General => {
-                        show_general_page(ui, state, settings, commands, catalog, has_accesskit);
+                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                        show_general_page(
+                            ui,
+                            state,
+                            settings,
+                            commands,
+                            pal,
+                            ppp,
+                            catalog,
+                            has_accesskit,
+                            any_popup_open,
+                        );
                     }
-                    PrefsPage::Audio => pages::show_audio_page(ui, settings, catalog),
-                    PrefsPage::Video => pages::show_video_page(ui, settings, catalog),
+                    PrefsPage::Audio => {
+                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                        pages::show_audio_page(ui, settings, pal, catalog);
+                    }
+                    PrefsPage::Video => {
+                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                        pages::show_video_page(ui, settings, pal, catalog);
+                    }
                     PrefsPage::InterfaceColours => {
-                        pages::show_interface_page(ui, state, settings, theme_ctl, catalog);
+                        pages::show_interface_page(
+                            ui,
+                            state,
+                            settings,
+                            theme_ctl,
+                            catalog,
+                            ppp,
+                            has_accesskit,
+                            any_popup_open,
+                        );
                     }
                     PrefsPage::Hotkeys => {
                         hotkeys_editor::show_hotkeys_editor_page(
@@ -1210,23 +1840,38 @@ pub fn show_preferences_dialog(
                             catalog,
                         );
                     }
-                    PrefsPage::Spelling => pages::show_spelling_page(ui, state, settings, catalog),
-                    PrefsPage::Advanced => pages::show_advanced_page(ui, state, settings, catalog),
+                    PrefsPage::Spelling => {
+                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                        pages::show_spelling_page(ui, state, settings, pal, catalog);
+                    }
+                    PrefsPage::Advanced => {
+                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                        pages::show_advanced_page(ui, state, settings, pal, catalog);
+                    }
                 }
             });
         });
 
-        if let (Some(reset_g), Some(ok_g), Some(apply_g), Some(cancel_g), Some(help_g)) = (
-            state.chrome_cache.reset_page_btn.as_ref(),
-            state.chrome_cache.ok_btn.as_ref(),
-            state.chrome_cache.apply_btn.as_ref(),
-            state.chrome_cache.cancel_btn.as_ref(),
-            state.chrome_cache.help_btn.as_ref(),
-        ) {
+        let footer_pal = theme_ctl.palette();
+        let ChromeGalleyCache {
+            ref reset_page_btn,
+            ref ok_btn,
+            ref apply_btn,
+            ref cancel_btn,
+            ref help_btn,
+            ref mut shapes_buf,
+            ..
+        } = state.chrome_cache;
+        if let (Some(reset_g), Some(ok_g), Some(apply_g), Some(cancel_g), Some(help_g)) =
+            (reset_page_btn, ok_btn, apply_btn, cancel_btn, help_btn)
+        {
             let [reset_c, ok_c, apply_c, cancel_c, help_c] = show_prefs_footer_strip(
                 ui,
                 has_accesskit,
                 [reset_g, ok_g, apply_g, cancel_g, help_g],
+                shapes_buf,
+                footer_pal,
+                ppp,
             );
             if reset_c {
                 *reset_page_clicked = true;
@@ -1256,6 +1901,7 @@ pub fn show_preferences_dialog(
                 settings,
                 theme_ctl,
                 commands,
+                modal_accent_alpha,
                 &mut action,
                 &mut reset_page_clicked,
             );
@@ -1267,13 +1913,14 @@ pub fn show_preferences_dialog(
             settings,
             theme_ctl,
             commands,
+            modal_accent_alpha,
             &mut action,
             &mut reset_page_clicked,
         );
     }
 
     if let Some(pending) = state.pending_aegisub_import.take() {
-        match conflict::show_aegisub_conflict_modal(ui, &pending, catalog) {
+        match conflict::show_aegisub_conflict_modal(ui, &pending, theme_ctl.palette(), catalog) {
             Some(conflict::ConflictResolution::KeepHlouis) => {
                 match conflict::apply_pending_aegisub_import(
                     &pending, true, settings, commands, catalog,
@@ -1305,12 +1952,20 @@ pub fn show_preferences_dialog(
         reset_active_page_to_defaults(state.active_page, state, settings, commands, theme_ctl, ui);
     }
     match action {
-        PrefsDialogAction::ApplyAndClose => state.commit_session(),
+        PrefsDialogAction::ApplyAndClose => {
+            state.commit_session();
+            state.chrome_cache.modal_settled = false;
+            let modal_spring_id = ui.make_persistent_id("hlouis_prefs_modal_open");
+            let _ = ui_theme::eval_modal_open_spring(ui.ctx(), modal_spring_id, false);
+        }
         PrefsDialogAction::Apply => state.apply_session(settings, commands),
         PrefsDialogAction::Cancel => {
             if state.cancel_session(settings, commands) {
                 apply_live_theme(state, ui, settings, theme_ctl);
             }
+            state.chrome_cache.modal_settled = false;
+            let modal_spring_id = ui.make_persistent_id("hlouis_prefs_modal_open");
+            let _ = ui_theme::eval_modal_open_spring(ui.ctx(), modal_spring_id, false);
         }
         PrefsDialogAction::OpenHelp(_) | PrefsDialogAction::None => {}
     }
@@ -1614,9 +2269,10 @@ fn linked_mode_idx(mode: LinkedFilesMode) -> usize {
     }
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_gen_check(
-    painter: &egui::Painter,
+pub(crate) fn push_gen_check(
+    out: &mut Vec<egui::Shape>,
     wv: &egui::style::WidgetVisuals,
     cell_min: egui::Pos2,
     row_h: f32,
@@ -1626,7 +2282,6 @@ pub(crate) fn paint_gen_check(
     label: Option<&Arc<Galley>>,
 ) {
     let cy = cell_min.y + row_h * 0.5;
-    // Align checkbox square with the first visual line when multi-line labels wrap (`BUG-S1-7`).
     let (box_cy, text_top) = match label {
         Some(g) => {
             let t_top = cy - g.size().y * 0.5;
@@ -1644,34 +2299,102 @@ pub(crate) fn paint_gen_check(
         egui::pos2(cell_min.x + icon_w * 0.5, box_cy),
         Vec2::splat(icon_w),
     );
-    painter.rect(
+    out.push(egui::Shape::Rect(egui::epaint::RectShape::new(
         box_rect,
         wv.corner_radius,
         wv.bg_fill,
         wv.bg_stroke,
         egui::StrokeKind::Inside,
-    );
+    )));
     if checked {
         let s = box_rect.shrink(3.0);
-        painter.line_segment(
+        out.push(egui::Shape::line_segment(
             [
                 egui::pos2(s.min.x, s.center().y),
                 egui::pos2(s.center().x - 1.0, s.max.y),
             ],
             wv.fg_stroke,
-        );
-        painter.line_segment(
+        ));
+        out.push(egui::Shape::line_segment(
             [
                 egui::pos2(s.center().x - 1.0, s.max.y),
                 egui::pos2(s.max.x, s.min.y),
             ],
             wv.fg_stroke,
-        );
+        ));
     }
     if let Some(g) = label {
         let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, text_top);
-        painter.galley(text_pos, Arc::clone(g), wv.text_color());
+        out.push(egui::Shape::galley(
+            text_pos,
+            Arc::clone(g),
+            wv.text_color(),
+        ));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_gen_check(
+    painter: &egui::Painter,
+    wv: &egui::style::WidgetVisuals,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    icon_w: f32,
+    icon_gap: f32,
+    checked: bool,
+    label: Option<&Arc<Galley>>,
+) {
+    let mut tmp = Vec::with_capacity(4);
+    push_gen_check(
+        &mut tmp, wv, cell_min, row_h, icon_w, icon_gap, checked, label,
+    );
+    painter.extend(tmp);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_gen_drag(
+    out: &mut Vec<egui::Shape>,
+    wv: &egui::style::WidgetVisuals,
+    lbl_col: Color32,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    interact_y: f32,
+    gap_x: f32,
+    box_sz: Vec2,
+    label: Option<&Arc<Galley>>,
+    num_galley: &Arc<Galley>,
+) {
+    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+    if let Some(lbl) = label {
+        let lbl_y = cell_min.y + ((interact_y.max(lbl_sz.y) - lbl_sz.y) * 0.5).floor();
+        out.push(egui::Shape::galley(
+            egui::pos2(cell_min.x, lbl_y),
+            Arc::clone(lbl),
+            lbl_col,
+        ));
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            cell_min.x + lbl_sz.x + gap_x,
+            cell_min.y + (row_h - box_sz.y) * 0.5,
+        ),
+        box_sz,
+    );
+    push_cyber_well_box(out, box_rect, wv, hovered, enabled, palette, ppp);
+    let text_pos = egui::pos2(
+        box_rect.center().x - num_galley.size().x * 0.5,
+        box_rect.center().y - num_galley.size().y * 0.5,
+    );
+    out.push(egui::Shape::galley(
+        text_pos,
+        Arc::clone(num_galley),
+        wv.text_color(),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1679,6 +2402,10 @@ pub(crate) fn paint_gen_drag(
     painter: &egui::Painter,
     wv: &egui::style::WidgetVisuals,
     lbl_col: Color32,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
     cell_min: egui::Pos2,
     row_h: f32,
     interact_y: f32,
@@ -1699,13 +2426,7 @@ pub(crate) fn paint_gen_drag(
         ),
         box_sz,
     );
-    painter.rect(
-        box_rect,
-        wv.corner_radius,
-        wv.weak_bg_fill,
-        wv.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
+    paint_cyber_well_box(painter, box_rect, wv, hovered, enabled, palette, ppp);
     let text_pos = egui::pos2(
         box_rect.center().x - num_galley.size().x * 0.5,
         box_rect.center().y - num_galley.size().y * 0.5,
@@ -1713,11 +2434,70 @@ pub(crate) fn paint_gen_drag(
     painter.galley(text_pos, Arc::clone(num_galley), wv.text_color());
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_gen_combo(
+    out: &mut Vec<egui::Shape>,
+    wv: &egui::style::WidgetVisuals,
+    lbl_col: Color32,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
+    cell_min: egui::Pos2,
+    row_h: f32,
+    gap_x: f32,
+    pad_x: f32,
+    box_sz: Vec2,
+    label: Option<&Arc<Galley>>,
+    selected_galley: Option<&Arc<Galley>>,
+) {
+    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+    if let Some(lbl) = label {
+        let lbl_y = cell_min.y + (row_h - lbl_sz.y) * 0.5;
+        out.push(egui::Shape::galley(
+            egui::pos2(cell_min.x, lbl_y),
+            Arc::clone(lbl),
+            lbl_col,
+        ));
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            cell_min.x + lbl_sz.x + gap_x,
+            cell_min.y + (row_h - box_sz.y) * 0.5,
+        ),
+        box_sz,
+    );
+    push_cyber_well_box(out, box_rect, wv, hovered, enabled, palette, ppp);
+    if let Some(sel) = selected_galley {
+        let pos = egui::pos2(
+            box_rect.left() + pad_x,
+            box_rect.center().y - sel.size().y * 0.5,
+        );
+        out.push(egui::Shape::galley(pos, Arc::clone(sel), wv.text_color()));
+    }
+    let cx = box_rect.right() - 10.0;
+    let cy = box_rect.center().y;
+    let chevron_stroke = egui::Stroke::new(1.25, wv.text_color());
+    out.push(egui::Shape::line_segment(
+        [egui::pos2(cx - 3.5, cy - 1.5), egui::pos2(cx, cy + 2.0)],
+        chevron_stroke,
+    ));
+    out.push(egui::Shape::line_segment(
+        [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
+        chevron_stroke,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_gen_combo(
     painter: &egui::Painter,
     wv: &egui::style::WidgetVisuals,
     lbl_col: Color32,
+    hovered: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    ppp: f32,
     cell_min: egui::Pos2,
     row_h: f32,
     gap_x: f32,
@@ -1738,13 +2518,7 @@ fn paint_gen_combo(
         ),
         box_sz,
     );
-    painter.rect(
-        box_rect,
-        wv.corner_radius,
-        wv.weak_bg_fill,
-        wv.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
+    paint_cyber_well_box(painter, box_rect, wv, hovered, enabled, palette, ppp);
     if let Some(sel) = selected_galley {
         let pos = egui::pos2(
             box_rect.left() + pad_x,
@@ -1768,12 +2542,18 @@ fn paint_gen_combo(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn show_two_col_general_group<const ROWS: usize>(
     ui: &mut Ui,
+    palette: &theme::Palette,
+    ppp: f32,
+    fallback_click_pos: Option<egui::Pos2>,
+    fallback_interact_pos: Option<egui::Pos2>,
     title_galley: Option<&Arc<Galley>>,
     active_drag_slot: &mut Option<usize>,
     pending_focus_slot: &mut Option<usize>,
     has_accesskit: bool,
     focused_id: Option<egui::Id>,
     popup_open: bool,
+    shapes_buf: &mut Vec<egui::Shape>,
+    clipped_out: &mut Option<(egui::Rect, egui::Pos2, Arc<Galley>, Color32)>,
     mut grid: [[GenCell<'_>; 2]; ROWS],
 ) {
     let spacing = ui.spacing();
@@ -1888,23 +2668,12 @@ fn show_two_col_general_group<const ROWS: usize>(
         let (outer_rect, group_resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
         let hover_pos = group_resp.hover_pos();
         let pointer_pos = group_resp.interact_pointer_pos();
-        let act_pos_click = hover_pos
-            .or(pointer_pos)
-            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
-        let fallback_click_pos = if !group_resp.clicked() && !group_resp.dragged() {
-            ui.input(|i| {
-                i.pointer
-                    .primary_clicked()
-                    .then(|| i.pointer.interact_pos())
-                    .flatten()
-            })
-        } else {
-            None
-        };
+        let act_pos_click = hover_pos.or(pointer_pos).or(fallback_interact_pos);
         let clicked = group_resp.clicked()
-            || fallback_click_pos.is_some_and(|pos| {
-                outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-            });
+            || (!group_resp.dragged()
+                && fallback_click_pos.is_some_and(|pos| {
+                    outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                }));
         let dragging = group_resp.dragged() || group_resp.is_pointer_button_down_on();
         let drag_delta = if dragging {
             group_resp.drag_delta()
@@ -2058,7 +2827,8 @@ fn show_two_col_general_group<const ROWS: usize>(
 
         if ui.is_rect_visible(outer_rect) {
             let visuals = ui.visuals();
-            let painter = ui.painter();
+            *clipped_out =
+                push_cyber_card_shell_and_title(shapes_buf, outer_rect, palette, title_galley, ppp);
             let text_enabled = visuals.text_color();
             let w_inactive = &visuals.widgets.inactive;
             let w_hovered = &visuals.widgets.hovered;
@@ -2086,8 +2856,8 @@ fn show_two_col_general_group<const ROWS: usize>(
                             } else {
                                 w_inactive
                             };
-                            paint_gen_check(
-                                painter, wv, origin, rh, icon_w, icon_gap, **checked, *label,
+                            push_gen_check(
+                                shapes_buf, wv, origin, rh, icon_w, icon_gap, **checked, *label,
                             );
                         }
                         GenCell::Drag {
@@ -2104,10 +2874,14 @@ fn show_two_col_general_group<const ROWS: usize>(
                             } else {
                                 w_inactive
                             };
-                            paint_gen_drag(
-                                painter,
+                            push_gen_drag(
+                                shapes_buf,
                                 wv,
                                 if eff_en { text_enabled } else { text_disabled },
+                                is_hov,
+                                eff_en,
+                                palette,
+                                ppp,
                                 origin,
                                 rh,
                                 interact_sz.y,
@@ -2129,14 +2903,18 @@ fn show_two_col_general_group<const ROWS: usize>(
                             } else {
                                 w_inactive
                             };
-                            paint_gen_combo(
-                                painter,
+                            push_gen_combo(
+                                shapes_buf,
                                 wv,
                                 if outer_enabled {
                                     text_enabled
                                 } else {
                                     text_disabled
                                 },
+                                is_hov,
+                                outer_enabled,
+                                palette,
+                                ppp,
                                 origin,
                                 rh,
                                 gap_x,
@@ -2149,15 +2927,19 @@ fn show_two_col_general_group<const ROWS: usize>(
                     }
                 }
             }
-            if let Some(title_g) = title_galley {
-                ui_theme::paint_titled_group_frame(ui, outer_rect, title_g, text_enabled, false);
-            }
         }
         return;
     }
 
-    // AccessKit / interactive handoff path: identical coordinates and painted shapes in steady state.
+    // AccessKit / interactive handoff path: flush any fast-path group shapes first so paint order
+    // stays identical if Group 1 used fast path while Group 2 falls back to AccessKit/popup path.
+    if !shapes_buf.is_empty() {
+        ui.painter().extend(shapes_buf.drain(..));
+    }
     let (_, outer_rect) = ui.allocate_space(outer_size);
+    if ui.is_rect_visible(outer_rect) {
+        paint_cyber_card_shell_and_title(ui.painter(), outer_rect, palette, title_galley, ppp);
+    }
     for (r, row) in grid.iter_mut().enumerate() {
         for (c, cell) in row.iter_mut().enumerate() {
             let origin = cell_origin(outer_rect.min, r, c);
@@ -2320,6 +3102,10 @@ fn show_two_col_general_group<const ROWS: usize>(
                             ui.painter(),
                             wv,
                             lbl_col,
+                            box_resp.hovered(),
+                            eff_en,
+                            palette,
+                            ppp,
                             origin,
                             rh,
                             interact_sz.y,
@@ -2465,6 +3251,10 @@ fn show_two_col_general_group<const ROWS: usize>(
                             ui.painter(),
                             wv,
                             lbl_col,
+                            combo_resp.hovered(),
+                            outer_enabled,
+                            palette,
+                            ppp,
                             origin,
                             rh,
                             gap_x,
@@ -2497,72 +3287,141 @@ fn show_two_col_general_group<const ROWS: usize>(
             }
         }
     }
-    if let Some(title_g) = title_galley {
-        ui_theme::paint_titled_group_frame(
-            ui,
-            outer_rect,
-            title_g,
-            ui.visuals().text_color(),
-            has_accesskit,
+    if has_accesskit
+        && let Some(title_g) = title_galley
+        && !title_g.text().is_empty()
+    {
+        let title_h = title_g.size().y.clamp(12.0, 32.0);
+        let title_a11y_rect = egui::Rect::from_min_size(
+            egui::pos2(outer_rect.left() + 14.0, outer_rect.top() + 2.0),
+            Vec2::new(
+                (title_g.size().x).min((outer_rect.width() - 20.0).max(0.0)),
+                title_h,
+            ),
         );
+        ui.interact(
+            title_a11y_rect,
+            ui.scope_id().with(("cyber_card_title", title_g.text())),
+            Sense::hover(),
+        )
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title_g.text()));
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn show_general_page(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
     commands: &mut CommandRegistry,
+    palette: &theme::Palette,
+    ppp: f32,
     catalog: &Catalog,
     has_accesskit: bool,
+    any_popup_open: bool,
 ) {
-    let focused_id = ui.memory(egui::Memory::focused);
+    let focused_id = if has_accesskit || state.active_drag_slot.is_some() {
+        ui.memory(egui::Memory::focused)
+    } else {
+        None
+    };
     let linked_popup_id = ui.make_persistent_id("prefs_gen_linked_popup");
-    let linked_popup_open = Popup::is_id_open(ui.ctx(), linked_popup_id);
+    let linked_popup_open = any_popup_open && Popup::is_id_open(ui.ctx(), linked_popup_id);
+    let (fallback_click_pos, fallback_interact_pos) =
+        if !has_accesskit && state.active_drag_slot.is_none() {
+            ui.input(|i| {
+                let ip = i.pointer.interact_pos();
+                (i.pointer.primary_clicked().then_some(ip).flatten(), ip)
+            })
+        } else {
+            (None, None)
+        };
 
-    let g_undo = state
-        .chrome_cache
-        .numeric_galley(ui, 0, u64::from(settings.general.undo_levels));
-    let g_mem =
-        state
-            .chrome_cache
-            .numeric_galley(ui, 1, u64::from(settings.general.undo_memory_mb));
-    let g_rec =
-        state
-            .chrome_cache
-            .numeric_galley(ui, 2, u64::from(settings.general.max_recent_files));
-    let g_int = state
-        .chrome_cache
-        .numeric_galley(ui, 3, settings.autosave.interval_seconds);
-    let g_keep = state
-        .chrome_cache
-        .numeric_galley(ui, 4, settings.autosave.keep_count as u64);
-    let g_age = state
-        .chrome_cache
-        .numeric_galley(ui, 5, u64::from(settings.autosave.max_age_days));
+    let ChromeGalleyCache {
+        ref mut num_galleys,
+        ref mut shapes_buf,
+        ref general_heading,
+        ref undo_label,
+        ref undo_memory_label,
+        ref max_recent_label,
+        ref autoload_linked_label,
+        ref linked_galleys,
+        ref update_check,
+        ref save_ui_state,
+        ref autosave_heading,
+        ref autosave_enabled,
+        ref autosave_interval_label,
+        ref autosave_keep_label,
+        ref autosave_max_age_label,
+        ref autosave_on_every_change,
+        ref autosave_backup_enabled,
+        ref import_btn,
+        ..
+    } = state.chrome_cache;
+
+    let g_undo = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        0,
+        u64::from(settings.general.undo_levels),
+        false,
+    );
+    let g_mem = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        1,
+        u64::from(settings.general.undo_memory_mb),
+        false,
+    );
+    let g_rec = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        2,
+        u64::from(settings.general.max_recent_files),
+        false,
+    );
+    let g_int = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        3,
+        settings.autosave.interval_seconds,
+        false,
+    );
+    let g_keep = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        4,
+        settings.autosave.keep_count as u64,
+        false,
+    );
+    let g_age = ChromeGalleyCache::numeric_galley_in_slots(
+        num_galleys,
+        ui,
+        5,
+        u64::from(settings.autosave.max_age_days),
+        false,
+    );
 
     let linked_idx = linked_mode_idx(settings.general.autoload_linked_files);
-    let (linked_sel_g, linked_opts, linked_max_w, linked_opt_h) =
-        state.chrome_cache.linked_galleys.as_ref().map_or(
-            (None, ["Ask", "Always", "Never"], 48.0_f32, 18.0_f32),
-            |gs| {
-                let max_w = gs[0].size().x.max(gs[1].size().x).max(gs[2].size().x);
-                let max_h = gs[0].size().y.max(gs[1].size().y).max(gs[2].size().y);
-                (
-                    Some(&gs[linked_idx]),
-                    [gs[0].text(), gs[1].text(), gs[2].text()],
-                    max_w,
-                    max_h,
-                )
-            },
-        );
+    let (linked_sel_g, linked_opts, linked_max_w, linked_opt_h) = linked_galleys.as_ref().map_or(
+        (None, ["Ask", "Always", "Never"], 48.0_f32, 18.0_f32),
+        |gs| {
+            let max_w = gs[0].size().x.max(gs[1].size().x).max(gs[2].size().x);
+            let max_h = gs[0].size().y.max(gs[1].size().y).max(gs[2].size().y);
+            (
+                Some(&gs[linked_idx]),
+                [gs[0].text(), gs[1].text(), gs[2].text()],
+                max_w,
+                max_h,
+            )
+        },
+    );
 
     let group1 = [
         [
             GenCell::Drag {
                 slot: 0,
-                label: state.chrome_cache.undo_label.as_ref(),
+                label: undo_label.as_ref(),
                 num_galley: g_undo,
                 target: NumericTarget::U32(&mut settings.general.undo_levels),
                 min_f64: 10.0,
@@ -2571,7 +3430,7 @@ fn show_general_page(
             },
             GenCell::Drag {
                 slot: 1,
-                label: state.chrome_cache.undo_memory_label.as_ref(),
+                label: undo_memory_label.as_ref(),
                 num_galley: g_mem,
                 target: NumericTarget::U32(&mut settings.general.undo_memory_mb),
                 min_f64: 16.0,
@@ -2582,7 +3441,7 @@ fn show_general_page(
         [
             GenCell::Drag {
                 slot: 2,
-                label: state.chrome_cache.max_recent_label.as_ref(),
+                label: max_recent_label.as_ref(),
                 num_galley: g_rec,
                 target: NumericTarget::U32(&mut settings.general.max_recent_files),
                 min_f64: f64::from(MIN_RECENT_FILES),
@@ -2590,7 +3449,7 @@ fn show_general_page(
                 enabled: true,
             },
             GenCell::LinkedCombo {
-                label: state.chrome_cache.autoload_linked_label.as_ref(),
+                label: autoload_linked_label.as_ref(),
                 selected_galley: linked_sel_g,
                 options: linked_opts,
                 mode: &mut settings.general.autoload_linked_files,
@@ -2602,27 +3461,36 @@ fn show_general_page(
         [
             GenCell::Check {
                 id_salt: "update_chk",
-                label: state.chrome_cache.update_check.as_ref(),
+                label: update_check.as_ref(),
                 checked: &mut settings.general.check_for_updates,
                 enabled: true,
             },
             GenCell::Check {
                 id_salt: "save_ui_state",
-                label: state.chrome_cache.save_ui_state.as_ref(),
+                label: save_ui_state.as_ref(),
                 checked: &mut settings.general.save_ui_state_in_script,
                 enabled: true,
             },
         ],
     ];
 
+    shapes_buf.clear();
+    let mut clipped1 = None;
+    let mut clipped2 = None;
     show_two_col_general_group(
         ui,
-        state.chrome_cache.general_heading.as_ref(),
+        palette,
+        ppp,
+        fallback_click_pos,
+        fallback_interact_pos,
+        general_heading.as_ref(),
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
         has_accesskit,
         focused_id,
         linked_popup_open,
+        shapes_buf,
+        &mut clipped1,
         group1,
     );
 
@@ -2634,13 +3502,13 @@ fn show_general_page(
         [
             GenCell::Check {
                 id_salt: "autosave_en",
-                label: state.chrome_cache.autosave_enabled.as_ref(),
+                label: autosave_enabled.as_ref(),
                 checked: &mut settings.autosave.enabled,
                 enabled: true,
             },
             GenCell::Drag {
                 slot: 3,
-                label: state.chrome_cache.autosave_interval_label.as_ref(),
+                label: autosave_interval_label.as_ref(),
                 num_galley: g_int,
                 target: NumericTarget::U64(&mut settings.autosave.interval_seconds),
                 min_f64: f64::from(MIN_AUTOSAVE_INTERVAL_SECS),
@@ -2651,7 +3519,7 @@ fn show_general_page(
         [
             GenCell::Drag {
                 slot: 4,
-                label: state.chrome_cache.autosave_keep_label.as_ref(),
+                label: autosave_keep_label.as_ref(),
                 num_galley: g_keep,
                 target: NumericTarget::Usize(&mut settings.autosave.keep_count),
                 min_f64: f64::from(MIN_AUTOSAVE_KEEP),
@@ -2660,7 +3528,7 @@ fn show_general_page(
             },
             GenCell::Drag {
                 slot: 5,
-                label: state.chrome_cache.autosave_max_age_label.as_ref(),
+                label: autosave_max_age_label.as_ref(),
                 num_galley: g_age,
                 target: NumericTarget::U32(&mut settings.autosave.max_age_days),
                 min_f64: 0.0,
@@ -2671,13 +3539,13 @@ fn show_general_page(
         [
             GenCell::Check {
                 id_salt: "autosave_every",
-                label: state.chrome_cache.autosave_on_every_change.as_ref(),
+                label: autosave_on_every_change.as_ref(),
                 checked: &mut settings.autosave.on_every_change,
                 enabled: as_en,
             },
             GenCell::Check {
                 id_salt: "autosave_backup",
-                label: state.chrome_cache.autosave_backup_enabled.as_ref(),
+                label: autosave_backup_enabled.as_ref(),
                 checked: &mut settings.autosave.backup_enabled,
                 enabled: true,
             },
@@ -2686,19 +3554,35 @@ fn show_general_page(
 
     show_two_col_general_group(
         ui,
-        state.chrome_cache.autosave_heading.as_ref(),
+        palette,
+        ppp,
+        fallback_click_pos,
+        fallback_interact_pos,
+        autosave_heading.as_ref(),
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
         has_accesskit,
         focused_id,
         false,
+        shapes_buf,
+        &mut clipped2,
         group2,
     );
+    if !shapes_buf.is_empty() || clipped1.is_some() || clipped2.is_some() {
+        let painter = ui.painter();
+        if !shapes_buf.is_empty() {
+            painter.extend(shapes_buf.drain(..));
+        }
+        let base_clip = painter.clip_rect();
+        for (clip, pos, g, col) in [clipped1, clipped2].into_iter().flatten() {
+            painter
+                .with_clip_rect(base_clip.intersect(clip))
+                .galley(pos, g, col);
+        }
+    }
 
     ui.add_space(6.0);
-    let import_clicked = state
-        .chrome_cache
-        .import_btn
+    let import_clicked = import_btn
         .as_ref()
         .is_some_and(|g| fast_button_a11y(ui, g, has_accesskit));
     if import_clicked {
@@ -3996,6 +4880,7 @@ mod tests {
         let mut a11y_cfg = AppSettings::default();
         let mut a11y_cmds = CommandRegistry::new_default();
 
+        let pal = theme::palette(ThemeSpec::Dark);
         let mut out_fast = ctx_fast.run_ui(raw.clone(), |ui| {
             fast_dlg.chrome_cache.sync(ui, &cat);
             show_general_page(
@@ -4003,14 +4888,27 @@ mod tests {
                 &mut fast_dlg,
                 &mut fast_cfg,
                 &mut fast_cmds,
+                &pal,
+                ui.ctx().pixels_per_point(),
                 &cat,
+                false,
                 false,
             );
         });
         out_fast.textures_delta.clear();
         let mut out_a11y = ctx_a11y.run_ui(raw, |ui| {
             a11y_dlg.chrome_cache.sync(ui, &cat);
-            show_general_page(ui, &mut a11y_dlg, &mut a11y_cfg, &mut a11y_cmds, &cat, true);
+            show_general_page(
+                ui,
+                &mut a11y_dlg,
+                &mut a11y_cfg,
+                &mut a11y_cmds,
+                &pal,
+                ui.ctx().pixels_per_point(),
+                &cat,
+                true,
+                false,
+            );
         });
         out_a11y.textures_delta.clear();
 
@@ -4658,7 +5556,18 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show_general_page(ui, &mut state, &mut settings, &mut cmds, &cat, true);
+                let pal = theme::palette(ThemeSpec::Dark);
+                show_general_page(
+                    ui,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &pal,
+                    ui.ctx().pixels_per_point(),
+                    &cat,
+                    true,
+                    false,
+                );
             },
         );
         out.textures_delta.clear();
@@ -5188,5 +6097,256 @@ mod tests {
         .expect("apply overwrite");
         assert_eq!(s_over.video.default_zoom_idx, 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn opus_15_16_20_54_and_w18_cyber_hud_preferences_regressions() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        fn walk_texts(s: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for c in v {
+                        walk_texts(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        thread_local! {
+            static CAPTURED_PICK: RefCell<Option<(isize, String)>> = const { RefCell::new(None) };
+        }
+
+        #[allow(clippy::unnecessary_wraps)]
+        fn mock_parented_picker(hwnd: isize, title: &str) -> Option<PathBuf> {
+            CAPTURED_PICK.with(|slot| *slot.borrow_mut() = Some((hwnd, title.to_owned())));
+            Some(PathBuf::from("C:/parented/folder"))
+        }
+
+        // Opus #20 static invariant: zero unparented native file-dialog calls inside `ui-preferences` production code.
+        let needle = ["rfd::", "FileDialog::new"].concat();
+        for src in [
+            include_str!("lib.rs"),
+            include_str!("pages.rs"),
+            include_str!("conflict.rs"),
+            include_str!("hotkeys_editor.rs"),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(
+                !prod.contains(&needle),
+                "ui-preferences production code must not construct unparented native file dialogs"
+            );
+        }
+
+        // Opus #15: Preferences -> General must not show a duplicate save-on-close checkbox.
+        for locale in [Locale::En, Locale::Vi] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+            let mut state = PreferencesDialogState::default();
+            let mut settings = AppSettings::default();
+            let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+            let mut cmds = CommandRegistry::new_default();
+            let cat = Catalog::for_locale(locale);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(880.0, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_preferences_dialog(
+                        ui,
+                        &mut state,
+                        &mut settings,
+                        &mut theme_ctl,
+                        &mut cmds,
+                        &cat,
+                    );
+                },
+            );
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                walk_texts(&cs.shape, &mut texts);
+            }
+            out.textures_delta.clear();
+            for t in texts {
+                let low = t.to_lowercase();
+                assert!(
+                    !low.contains("auto-save on close") && !low.contains("tự động lưu khi đóng"),
+                    "duplicate save-on-close label found in Preferences General ({locale:?}): {t:?}"
+                );
+            }
+        }
+
+        // Opus #20 + #54 + #16 + W18-UI-01/02:
+
+        let settings = Rc::new(RefCell::new(AppSettings::default()));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(PreferencesDialogState {
+            active_page: PrefsPage::Spelling,
+            owner_hwnd: 0x001A_2B3C,
+            folder_picker_provider: Some(mock_parented_picker),
+            ..Default::default()
+        }));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(880.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = dlg_ui.borrow_mut();
+                let mut s = s_ui.borrow_mut();
+                let mut t = t_ui.borrow_mut();
+                let mut c = c_ui.borrow_mut();
+                let _ = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+            });
+        harness.run();
+
+        // Opus #20: Spelling Browse... calls folder_picker_provider with owner_hwnd.
+        harness.get_by_label("Browse...").click();
+        harness.run();
+        let (got_hwnd, _) = CAPTURED_PICK
+            .with(|slot| slot.borrow_mut().take())
+            .expect("folder_picker_provider must fire");
+        assert_eq!(got_hwnd, 0x001A_2B3C);
+        assert_eq!(
+            settings.borrow().spellcheck.dict_dir.as_deref(),
+            Some("C:/parented/folder")
+        );
+
+        // Opus #54: NFD "Ho\u{0300}a" normalizes to NFC "Hòa", and adding NFC "Hòa" deduplicates!
+        state.borrow_mut().dict_word_input = "Ho\u{0300}a".to_owned();
+        harness.run();
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(
+            settings.borrow().spellcheck.user_dictionary,
+            vec!["Hòa".to_owned()]
+        );
+        state.borrow_mut().dict_word_input = "Hòa".to_owned();
+        harness.run();
+        harness.get_by_label("Add").click();
+        harness.run();
+        assert_eq!(settings.borrow().spellcheck.user_dictionary.len(), 1);
+        // NFD filter query matches stored NFC entry.
+        state.borrow_mut().dict_word_input = "ho\u{0300}a".to_owned();
+        harness.run();
+        assert!(harness.query_by_label("Hòa").is_some());
+
+        // Opus #16 + W18-UI-01/02: Switch to Advanced via sidebar, check Max log entries + Cyber-HUD tiers.
+        harness.get_by_label("Advanced").click();
+        harness.run();
+        assert_eq!(state.borrow().active_page, PrefsPage::Advanced);
+        assert!(harness.query_by_label("Max log entries:").is_some());
+
+        // Verify Cyber-HUD Tier 2 cards & Tier 0 wells paint cleanly across Dark/Light/AquaSplash,
+        // and verify `eval_modal_open_spring` fades in on Frame 1 then settles cleanly to opaque.
+        for spec in [ThemeSpec::Dark, ThemeSpec::Light, ThemeSpec::AquaSplash] {
+            let pal = theme::palette(spec);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+            let mut st = PreferencesDialogState {
+                active_page: PrefsPage::General,
+                ..Default::default()
+            };
+            let mut cfg = AppSettings::default();
+            let mut tc = ThemeController::new(spec, FontConfig::default());
+            let mut cm = CommandRegistry::new_default();
+            let cat_en = Catalog::for_locale(Locale::En);
+            let mut t_sec = 0.0_f64;
+            let mut final_out = None;
+            for _frame in 0..16 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(t_sec),
+                        predicted_dt: 0.016,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::Vec2::new(880.0, 520.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = show_preferences_dialog(
+                            ui, &mut st, &mut cfg, &mut tc, &mut cm, &cat_en,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                final_out = Some(out);
+                t_sec += 0.016;
+            }
+            let out = final_out.expect("settled frame output");
+            let mut has_card = false;
+            let mut has_well = false;
+            let mut has_accent = false;
+            let card_bg = rgba(pal.elevated_card_bg);
+            let well_bg = rgba(pal.well_bg);
+            let accent = rgba(pal.cyber_header_accent);
+            for cs in &out.shapes {
+                fn scan(
+                    s: &egui::epaint::Shape,
+                    card_bg: Color32,
+                    well_bg: Color32,
+                    accent: Color32,
+                    has_card: &mut bool,
+                    has_well: &mut bool,
+                    has_accent: &mut bool,
+                ) {
+                    match s {
+                        egui::epaint::Shape::Rect(r) => {
+                            if r.fill == card_bg && r.rect.width() > 300.0 {
+                                *has_card = true;
+                            }
+                            if r.fill == well_bg {
+                                *has_well = true;
+                            }
+                            if r.fill == accent {
+                                *has_accent = true;
+                            }
+                        }
+                        egui::epaint::Shape::Vec(v) => {
+                            for c in v {
+                                scan(c, card_bg, well_bg, accent, has_card, has_well, has_accent);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                scan(
+                    &cs.shape,
+                    card_bg,
+                    well_bg,
+                    accent,
+                    &mut has_card,
+                    &mut has_well,
+                    &mut has_accent,
+                );
+            }
+            assert!(has_card, "{spec:?}: Cyber-HUD Tier 2 card bg missing");
+            assert!(has_well, "{spec:?}: Cyber-HUD Tier 0 well bg missing");
+            assert!(has_accent, "{spec:?}: Cyber-HUD header accent bar missing");
+        }
     }
 }

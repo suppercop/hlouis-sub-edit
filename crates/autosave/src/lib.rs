@@ -26,7 +26,8 @@ pub use policy::{
     AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, cleanup_untitled_autosaves,
     cleanup_untitled_autosaves_for_pid, format_autosave_timestamp, is_autosave_filename,
     is_autosave_or_crash_recovery_filename, is_crash_recovery_filename,
-    is_second_sub_autosave_filename, list_autosave_groups, prune_expired_autosaves,
+    is_second_sub_autosave_filename, list_autosave_groups, parse_crash_recovery_parts,
+    prune_expired_autosaves,
 };
 
 /// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.
@@ -261,6 +262,45 @@ pub fn namespaced_second_sub_stem(doc_path: Option<&Path>, fallback_stem: &str) 
             sanitize_stem_with_limit(fallback_stem, MAX_BASE_STEM_BYTES - SECOND_SUFFIX_BYTES);
         format!("{safe}.second")
     }
+}
+
+/// Formats a collision-free emergency panic dump filename, placing any `.second` suffix BEFORE
+/// stem truncation, followed by `.p<pid>-<seq>-<unix_ms>-CRASH-RECOVERY.ass` (`Opus #7`).
+#[must_use]
+pub fn crash_recovery_filename(
+    doc_path: Option<&Path>,
+    fallback_stem: &str,
+    is_second_sub: bool,
+    pid: u32,
+    seq: u64,
+    unix_ms: u128,
+) -> String {
+    let stem = if is_second_sub {
+        namespaced_second_sub_stem(doc_path, fallback_stem)
+    } else {
+        namespaced_doc_stem(doc_path, fallback_stem)
+    };
+    format!("{stem}.p{pid}-{seq}-{unix_ms}-CRASH-RECOVERY.ass")
+}
+
+/// Convenience wrapper over [`crash_recovery_filename`] using the current PID and an atomic
+/// monotonic sequence number so multiple open documents/windows never collide within the same ms.
+#[must_use]
+pub fn next_crash_recovery_filename(
+    doc_path: Option<&Path>,
+    fallback_stem: &str,
+    is_second_sub: bool,
+    unix_ms: u128,
+) -> String {
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    crash_recovery_filename(
+        doc_path,
+        fallback_stem,
+        is_second_sub,
+        std::process::id(),
+        seq,
+        unix_ms,
+    )
 }
 
 /// Metadata recorded in a unified session lock file (`pid`, process `start_time`, timestamp).

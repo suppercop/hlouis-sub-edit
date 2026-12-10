@@ -6,19 +6,47 @@
 use crate::scan_override_block_fast;
 use ass_core::{KaraokeKind, RawOverrideItem, parse_karaoke_tag};
 
-/// A single karaoke syllable (or leading untimed prefix) parsed from an ASS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SyllableExtra {
+    inline_tags: Vec<(usize, String)>,
+    raw_original: Option<String>,
+}
+
+#[cold]
+#[inline(never)]
+// Intentionally returns a boxed cold payload so `KaraokeSyllable` keeps a single 64-byte cache line.
+#[allow(clippy::unnecessary_box_returns)]
+fn clone_syllable_extra(ext: &SyllableExtra) -> Box<SyllableExtra> {
+    Box::new(ext.clone())
+}
+
+/// A single karaoke syllable (or leading untimed prefix) parsed from an ASS line.
+#[derive(Debug, PartialEq, Eq)]
 pub struct KaraokeSyllable {
     /// Karaoke tag kind (`None` for any leading text before the first karaoke tag).
     pub kind: Option<KaraokeKind>,
     /// Syllable duration in centiseconds.
     pub duration_cs: u32,
-    /// Non-karaoke override tags belonging to this syllable (e.g. `{\c&H00FFFF&}`).
+    /// Non-karaoke override tags belonging to the start of this syllable (e.g. `{\c&H00FFFF&}`).
     pub tags: String,
     /// Syllable dialogue text (including escapes like `\N` / `\h`).
     pub text: String,
-    /// Exact original raw slice for lossless round-trip when unmodified.
-    raw_original: Option<String>,
+    /// Mid-syllable overrides and/or exact raw original slice (cold-boxed to keep `KaraokeSyllable`
+    /// in a single 64-byte cache line for fast cloning).
+    extra: Option<Box<SyllableExtra>>,
+}
+
+impl Clone for KaraokeSyllable {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            duration_cs: self.duration_cs,
+            tags: self.tags.clone(),
+            text: self.text.clone(),
+            extra: self.extra.as_deref().map(clone_syllable_extra),
+        }
+    }
 }
 
 impl KaraokeSyllable {
@@ -35,20 +63,38 @@ impl KaraokeSyllable {
             duration_cs,
             tags,
             text,
-            raw_original: None,
+            extra: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_raw_original_slow(&mut self) {
+        if let Some(ref mut ext) = self.extra {
+            if ext.inline_tags.is_empty() {
+                self.extra = None;
+            } else {
+                ext.raw_original = None;
+            }
         }
     }
 
     /// Updates the syllable's duration in centiseconds and invalidates cached raw text.
+    #[inline]
     pub fn set_duration_cs(&mut self, duration_cs: u32) {
         self.duration_cs = duration_cs;
-        self.raw_original = None;
+        if self.extra.is_some() {
+            self.clear_raw_original_slow();
+        }
     }
 
     /// Updates the syllable's text and invalidates cached raw text.
+    #[inline]
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
-        self.raw_original = None;
+        if self.extra.is_some() {
+            self.clear_raw_original_slow();
+        }
     }
 }
 
@@ -151,6 +197,15 @@ impl SpanBuf {
     }
 
     #[inline]
+    fn len(&self) -> usize {
+        if self.is_owned {
+            self.owned.len()
+        } else {
+            self.end.saturating_sub(self.start)
+        }
+    }
+
+    #[inline]
     fn clear(&mut self) {
         self.start = 0;
         self.end = 0;
@@ -223,6 +278,7 @@ struct ParseAccum<'a> {
     cur_dur: u32,
     cur_tags: SpanBuf,
     cur_text: SpanBuf,
+    cur_inline_tags: Vec<(usize, String)>,
     raw_start: usize,
     raw_end: usize,
     has_raw: bool,
@@ -239,6 +295,7 @@ impl<'a> ParseAccum<'a> {
             cur_dur: 0,
             cur_tags: SpanBuf::default(),
             cur_text: SpanBuf::default(),
+            cur_inline_tags: Vec::new(),
             raw_start: 0,
             raw_end: 0,
             has_raw: false,
@@ -267,12 +324,20 @@ impl<'a> ParseAccum<'a> {
         };
         self.has_raw = false;
         self.needs_raw = false;
+        let extra = if self.cur_inline_tags.is_empty() && raw_original.is_none() {
+            None
+        } else {
+            Some(Box::new(SyllableExtra {
+                inline_tags: std::mem::take(&mut self.cur_inline_tags),
+                raw_original,
+            }))
+        };
         let out = KaraokeSyllable {
             kind: self.cur_kind,
             duration_cs: self.cur_dur,
             tags: self.cur_tags.take_string(self.src),
             text: self.cur_text.take_string(self.src),
-            raw_original,
+            extra,
         };
         self.out.push(out);
     }
@@ -315,10 +380,15 @@ impl<'a> ParseAccum<'a> {
         has_karaoke: bool,
     ) {
         if !has_karaoke {
-            if !self.cur_text.is_empty() || !closed {
+            if !closed {
                 self.needs_raw = true;
             }
-            self.cur_tags.push_span(self.src, brace_pos, next);
+            if self.cur_text.is_empty() {
+                self.cur_tags.push_span(self.src, brace_pos, next);
+            } else {
+                self.cur_inline_tags
+                    .push((self.cur_text.len(), self.src[brace_pos..next].to_owned()));
+            }
             self.push_raw_range(brace_pos, next);
             return;
         }
@@ -444,6 +514,22 @@ impl<'a> ParseAccum<'a> {
 }
 
 /// Rebuilds an ASS `Text` string from parsed or edited [`KaraokeSyllable`]s into `out`.
+fn write_text_with_inline_tags(out: &mut String, text: &str, inline_tags: &[(usize, String)]) {
+    let mut prev = 0usize;
+    for (off, tag) in inline_tags {
+        let clamped = (*off).min(text.len());
+        if clamped > prev {
+            out.push_str(&text[prev..clamped]);
+            prev = clamped;
+        }
+        out.push_str(tag);
+    }
+    if prev < text.len() {
+        out.push_str(&text[prev..]);
+    }
+}
+
+/// Rebuilds an ASS `Text` string from parsed or edited [`KaraokeSyllable`]s into `out`.
 pub fn rebuild_karaoke_line_into(syllables: &[KaraokeSyllable], out: &mut String) {
     out.clear();
     out.reserve(syllables.len().saturating_mul(12));
@@ -463,7 +549,9 @@ fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: 
     let mut buf = [0u8; N];
     let mut bpos = 0usize;
     for syl in syllables {
-        if let Some(ref raw) = syl.raw_original {
+        if let Some(ref ext) = syl.extra
+            && let Some(ref raw) = ext.raw_original
+        {
             if bpos > 0 {
                 if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
                     out.push_str(s);
@@ -474,7 +562,7 @@ fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: 
             continue;
         }
         let est_len = 16 + syl.tags.len() + syl.text.len();
-        if est_len <= buf.len() {
+        if est_len <= buf.len() && syl.extra.as_ref().is_none_or(|e| e.inline_tags.is_empty()) {
             if bpos + est_len > buf.len() {
                 if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
                     out.push_str(s);
@@ -507,7 +595,11 @@ fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: 
             if !syl.tags.is_empty() {
                 out.push_str(&syl.tags);
             }
-            if !syl.text.is_empty() {
+            if let Some(ref ext) = syl.extra
+                && !ext.inline_tags.is_empty()
+            {
+                write_text_with_inline_tags(out, &syl.text, &ext.inline_tags);
+            } else if !syl.text.is_empty() {
                 out.push_str(&syl.text);
             }
         }
@@ -670,6 +762,9 @@ pub fn set_syllable_duration(
 #[inline]
 fn visible_text_char_count(text: &str) -> usize {
     let bytes = text.as_bytes();
+    if !bytes.iter().any(|&b| b >= 0x80 || b == b'\\') {
+        return bytes.len();
+    }
     let len = bytes.len();
     let mut count = 0usize;
     let mut i = 0usize;
@@ -686,6 +781,94 @@ fn visible_text_char_count(text: &str) -> usize {
         }
     }
     count
+}
+
+#[cold]
+#[inline(never)]
+fn split_inline_tags_cold(
+    inline: &[(usize, String)],
+    split_at: usize,
+) -> (
+    Option<Box<SyllableExtra>>,
+    String,
+    Option<Box<SyllableExtra>>,
+) {
+    let mut li = Vec::new();
+    let mut rt = String::new();
+    let mut ri = Vec::new();
+    for (off, tag) in inline {
+        if *off < split_at {
+            li.push((*off, tag.clone()));
+        } else if *off == split_at && ri.is_empty() {
+            rt.push_str(tag);
+        } else {
+            ri.push((off - split_at, tag.clone()));
+        }
+    }
+    (
+        (!li.is_empty()).then(|| {
+            Box::new(SyllableExtra {
+                inline_tags: li,
+                raw_original: None,
+            })
+        }),
+        rt,
+        (!ri.is_empty()).then(|| {
+            Box::new(SyllableExtra {
+                inline_tags: ri,
+                raw_original: None,
+            })
+        }),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn merge_kt_duration_cold(
+    syllables: &[KaraokeSyllable],
+    start_idx: usize,
+    end_idx_inclusive: usize,
+    kind: Option<KaraokeKind>,
+) -> u32 {
+    let mut cursor_cs = 0u32;
+    for syl in &syllables[..start_idx] {
+        if syl.kind == Some(KaraokeKind::Kt) {
+            cursor_cs = syl.duration_cs;
+        } else {
+            cursor_cs = cursor_cs.saturating_add(syl.duration_cs);
+        }
+    }
+    let start_cs = cursor_cs;
+    for syl in &syllables[start_idx..=end_idx_inclusive] {
+        if syl.kind == Some(KaraokeKind::Kt) {
+            cursor_cs = syl.duration_cs;
+        } else {
+            cursor_cs = cursor_cs.saturating_add(syl.duration_cs);
+        }
+    }
+    if kind == Some(KaraokeKind::Kt) {
+        cursor_cs
+    } else {
+        cursor_cs.saturating_sub(start_cs)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_merged_inline_tags_cold(
+    dst: &mut Option<Box<SyllableExtra>>,
+    base_off: usize,
+    inline: &[(usize, String)],
+) {
+    let ext = dst.get_or_insert_with(|| {
+        Box::new(SyllableExtra {
+            inline_tags: Vec::with_capacity(inline.len()),
+            raw_original: None,
+        })
+    });
+    for (off, tag) in inline {
+        ext.inline_tags.push((base_off + *off, tag.clone()));
+    }
 }
 
 /// Splits syllable `idx` at UTF-8 byte offset `byte_offset` inside its `text`, dividing
@@ -745,19 +928,26 @@ pub fn split_syllable(
         (left_dur, right_dur, syl.kind.or(Some(KaraokeKind::K)))
     };
 
+    let (left_extra, right_tags, right_extra) = match syl.extra.as_deref() {
+        Some(ext) if !ext.inline_tags.is_empty() => {
+            split_inline_tags_cold(&ext.inline_tags, split_at)
+        }
+        _ => (None, String::new(), None),
+    };
+
     let left_syl = KaraokeSyllable {
         kind: syl.kind,
         duration_cs: left_dur,
         tags: syl.tags.clone(),
         text: left_text,
-        raw_original: None,
+        extra: left_extra,
     };
     let right_syl = KaraokeSyllable {
         kind,
         duration_cs: right_dur,
-        tags: String::new(),
+        tags: right_tags,
         text: right_text,
-        raw_original: None,
+        extra: right_extra,
     };
 
     syllables[idx] = left_syl;
@@ -765,7 +955,8 @@ pub fn split_syllable(
     true
 }
 
-/// Merges syllables `start_idx..=end_idx_inclusive` into one syllable, summing their durations.
+/// Merges syllables `start_idx..=end_idx_inclusive` into one syllable, summing relative durations
+/// (or preserving absolute `\kt` end centiseconds) and preserving mid-word inline override positions.
 /// Returns `false` if the range is invalid or contains fewer than 2 syllables.
 pub fn merge_syllables(
     syllables: &mut Vec<KaraokeSyllable>,
@@ -776,23 +967,47 @@ pub fn merge_syllables(
         return false;
     }
 
+    let slice = &syllables[start_idx..=end_idx_inclusive];
     let mut total_dur = 0u32;
     let mut merged_text = String::new();
     let mut merged_tags = String::new();
-    let kind = syllables[start_idx].kind.or_else(|| {
-        syllables[start_idx + 1..=end_idx_inclusive]
-            .iter()
-            .find_map(|s| s.kind)
-    });
+    let mut merged_extra: Option<Box<SyllableExtra>> = None;
+    let mut kind = slice[0].kind;
+    let mut has_kt = kind == Some(KaraokeKind::Kt);
 
-    for (offset, syl) in syllables[start_idx..=end_idx_inclusive].iter().enumerate() {
+    for (offset, syl) in slice.iter().enumerate() {
+        if kind.is_none() {
+            kind = syl.kind;
+        }
+        if syl.kind == Some(KaraokeKind::Kt) {
+            has_kt = true;
+        }
         total_dur = total_dur.saturating_add(syl.duration_cs);
-        if offset == 0 || merged_text.is_empty() {
-            merged_tags.push_str(&syl.tags);
-        } else {
-            merged_text.push_str(&syl.tags);
+        if offset == 0 || (merged_text.is_empty() && merged_extra.is_none()) {
+            if !syl.tags.is_empty() {
+                merged_tags.push_str(&syl.tags);
+            }
+        } else if !syl.tags.is_empty() {
+            merged_extra
+                .get_or_insert_with(|| {
+                    Box::new(SyllableExtra {
+                        inline_tags: Vec::new(),
+                        raw_original: None,
+                    })
+                })
+                .inline_tags
+                .push((merged_text.len(), syl.tags.clone()));
+        }
+        if let Some(ref ext) = syl.extra
+            && !ext.inline_tags.is_empty()
+        {
+            push_merged_inline_tags_cold(&mut merged_extra, merged_text.len(), &ext.inline_tags);
         }
         merged_text.push_str(&syl.text);
+    }
+
+    if has_kt {
+        total_dur = merge_kt_duration_cold(syllables, start_idx, end_idx_inclusive, kind);
     }
 
     syllables[start_idx] = KaraokeSyllable {
@@ -800,7 +1015,7 @@ pub fn merge_syllables(
         duration_cs: total_dur,
         tags: merged_tags,
         text: merged_text,
-        raw_original: None,
+        extra: merged_extra,
     };
     syllables.drain((start_idx + 1)..=end_idx_inclusive);
     true
@@ -949,5 +1164,36 @@ mod tests {
         assert_eq!(kt_syls[1].kind, Some(KaraokeKind::Kt));
         assert_eq!(kt_syls[1].duration_cs, 120);
         assert_eq!(kt_syls[2].duration_cs, 140);
+    }
+
+    #[test]
+    fn opus31_preserves_mid_word_inline_tags_across_edits_and_merges_kt_end_offset() {
+        // 1) Modifying duration/splitting/merging keeps `{\b1}` between `ab` and `cd` intact.
+        let mut syls = parse_karaoke_syllables(r"{\k80}ab{\b1}cd");
+        assert_eq!(syls.len(), 1);
+        assert!(set_syllable_duration(&mut syls, 0, 90));
+        assert_eq!(rebuild_karaoke_line(&syls), r"{\k90}ab{\b1}cd");
+
+        // Split before inline tag (offset 1 -> "a" | "b{\b1}cd"), then merge back.
+        let mut split1 = parse_karaoke_syllables(r"{\k80}ab{\b1}cd");
+        assert!(split_syllable(&mut split1, 0, 1));
+        assert_eq!(rebuild_karaoke_line(&split1), r"{\k20}a{\k60}b{\b1}cd");
+        assert!(merge_syllables(&mut split1, 0, 1));
+        assert_eq!(rebuild_karaoke_line(&split1), r"{\k80}ab{\b1}cd");
+
+        // Split directly at inline tag boundary (offset 2 -> "ab" | "{\b1}cd"), then merge back.
+        let mut split2 = parse_karaoke_syllables(r"{\k80}ab{\b1}cd");
+        assert!(split_syllable(&mut split2, 0, 2));
+        assert_eq!(rebuild_karaoke_line(&split2), r"{\k40}ab{\k40}{\b1}cd");
+        assert!(merge_syllables(&mut split2, 0, 1));
+        assert_eq!(rebuild_karaoke_line(&split2), r"{\k80}ab{\b1}cd");
+
+        // 2) Merging `\kt` syllables keeps final absolute centisecond offset rather than summing.
+        let mut kt = parse_karaoke_syllables(r"{\kt30}A{\kt80}B");
+        assert!(merge_syllables(&mut kt, 0, 1));
+        assert_eq!(kt.len(), 1);
+        assert_eq!(kt[0].kind, Some(KaraokeKind::Kt));
+        assert_eq!(kt[0].duration_cs, 80);
+        assert_eq!(rebuild_karaoke_line(&kt), r"{\kt80}AB");
     }
 }

@@ -12,6 +12,7 @@ ass-core = { path = "../ass-core" }
 ass-tools = { path = "../ass-tools" }
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
+autosave = { path = "../autosave" }
 commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
@@ -26,7 +27,6 @@ layout = { path = "../layout" }
 log-window = { path = "../log-window" }
 playback = { path = "../playback" }
 recovery = { path = "../recovery" }
-rfd = { workspace = true }
 script-props = { path = "../script-props" }
 second-sub = { path = "../second-sub" }
 settings = { path = "../settings" }
@@ -45,6 +45,7 @@ ui-dialogs-extra = { path = "../ui-dialogs-extra" }
 ui-style-manager = { path = "../ui-style-manager" }
 ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
+video-geometry = { path = "../video-geometry" }
 
 [dev-dependencies]
 criterion.workspace = true

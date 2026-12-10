@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 17"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 18"
     );
 }
 
@@ -1155,7 +1155,7 @@ fn assert_edit_menu_w8_structure(
     assert!(harness.query_by_label("Nothing to redo").is_some());
     assert!(harness.query_by_label("Find / Find Next").is_some());
     assert!(harness.query_by_label("Find and Replace...").is_some());
-    assert!(harness.query_by_label("Spell Check").is_some());
+    assert!(harness.query_by_label("Spell Check").is_none());
     assert!(harness.query_by_label("Normalize tone marks").is_some());
     assert!(harness.query_by_label("Select Lines by Style...").is_some());
     assert!(
@@ -1303,7 +1303,7 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
     // Timing (iconless), Video, Audio, Automation, View, Help (all using shared 25px row helper).
     let checks: &[(&str, &str)] = &[
         ("File", "Save Subtitles"),
-        ("Edit", "Spell Check"),
+        ("Edit", "Auto-Save on Close"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
         ("Video", "Detach Video"),
@@ -1841,7 +1841,6 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
         "Close Audio",
         "Open 2h30 Blank Audio",
         "Open 2h30 Noise Audio",
-        "Save Selected Line Audio...",
         "Audio Equalizer...",
         "Spatial Sound",
         "Playback Speed Up",
@@ -1853,6 +1852,12 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
             "missing Audio `{lbl}`"
         );
     }
+    assert!(
+        harness
+            .query_by_label("Save Selected Line Audio...")
+            .is_none(),
+        "W18-UI-15: Save Selected Line Audio... must be removed from Audio top menu"
+    );
     harness.get_by_label("Playback Speed Up").click();
     harness.run();
     assert!((shell_rc.borrow().settings.playback_speed - 1.25).abs() < 1e-6);
@@ -2263,7 +2268,7 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
         harness.run_steps(2);
         harness.get_by_label("Edit").click();
         harness.run();
-        harness.get_by_label("Spell Check").hover();
+        harness.get_by_label("Auto-Save on Close").hover();
         harness.run();
         assert_eq!(
             harness.output().platform_output.cursor_icon,
@@ -2277,7 +2282,7 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
     let mut widths = [0.0_f32; 5];
     for (idx, (menu_lbl, sample_item)) in [
         ("File", "Save Subtitles"),
-        ("Edit", "Spell Check"),
+        ("Edit", "Auto-Save on Close"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
         ("View", "Preferences"),
@@ -2976,7 +2981,6 @@ fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
         "Audio Track",
         "Open 2h30 Blank Audio",
         "Open 2h30 Noise Audio",
-        "Save Selected Line Audio...",
         "Audio Equalizer...",
         "Spatial Sound",
         "Playback Speed Up",
@@ -2988,20 +2992,15 @@ fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
             "missing expected Audio menu item {present:?}"
         );
     }
+    assert!(
+        harness
+            .query_by_label("Save Selected Line Audio...")
+            .is_none(),
+        "W18-UI-15: Save Selected Line Audio... must be removed from Audio top menu"
+    );
 
-    // Without audio loaded, Close Audio and Save Selected Line Audio... must be disabled.
+    // Without audio loaded, Close Audio must be disabled.
     harness.get_by_label("Close Audio").click();
-    harness.run();
-    assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
-
-    if harness
-        .query_by_label("Save Selected Line Audio...")
-        .is_none()
-    {
-        harness.get_by_label("Audio").click();
-        harness.run();
-    }
-    harness.get_by_label("Save Selected Line Audio...").click();
     harness.run();
     assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
 
@@ -3651,10 +3650,10 @@ fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
     shell.sync_runtime_from_prefs();
     assert!(!shell.theme.spec().is_eye_comfort());
 
-    // Edit -> Spell Check & save_on_close sync bidirectionally.
+    // save_on_close stays configured via settings.general.save_on_close (Edit -> Auto-Save on Close).
     shell.settings.general.save_on_close = false;
     shell.sync_runtime_from_prefs();
-    assert!(!shell.editbox.auto_save);
+    assert!(!shell.settings.general.save_on_close);
     shell.settings.spellcheck.enabled = false;
     shell.sync_spellcheck_enabled();
     assert!(!shell.editbox.spellcheck_enabled);
@@ -4705,12 +4704,12 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         out.textures_delta.clear();
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
-        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05;
+        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05 * 1.05;
         let toolbar_h =
             (s.grid.row_height * 1.35 * 0.98 * 0.97).clamp(31.0 * 0.98 * 0.97, 40.0 * 0.98 * 0.97);
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
-            "menu bar button rect {file_r:?} must fit inside 1.05^3*(2/3)*H = {menu_h}"
+            "menu bar button rect {file_r:?} must fit inside 1.05^4*(2/3)*H = {menu_h}"
         );
 
         let mut galleys = Vec::new();
@@ -5058,10 +5057,10 @@ fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans(
 }
 
 #[test]
-fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
+fn w18_12_main_toolbar_27_icons_7_clusters_and_sparse_menus() {
     use std::collections::HashSet;
 
-    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 25);
+    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 27);
     let div_indices: Vec<usize> = toolbar::TOOLBAR_BUTTONS
         .iter()
         .enumerate()
@@ -5070,14 +5069,14 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
         .collect();
     assert_eq!(
         div_indices,
-        vec![3, 10, 15, 20, 22],
-        "6 clusters (3, 7, 5, 5, 2, 3) require dividers at [3, 10, 15, 20, 22]"
+        vec![3, 10, 15, 17, 22, 24],
+        "7 clusters (3, 7, 5, 2, 5, 2, 3) require dividers at [3, 10, 15, 17, 22, 24]"
     );
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[15].cmd_id, "video/frame/save");
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[16].cmd_id, "video/frame/save/raw");
     for omitted in [
         "video/open",
         "video/detach",
-        "video/frame/save",
-        "video/frame/save/raw",
         "subtitle/attachment",
         "tool/select_lines",
         "tool/kanji_timer",
@@ -5086,14 +5085,14 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
     ] {
         assert!(
             !toolbar::TOOLBAR_BUTTONS.iter().any(|b| b.cmd_id == omitted),
-            "W17-16 Main Toolbar must omit {omitted}"
+            "W18 Main Toolbar must omit {omitted}"
         );
     }
     assert_eq!(
-        toolbar::TOOLBAR_BUTTONS[21].fallback_en,
+        toolbar::TOOLBAR_BUTTONS[23].fallback_en,
         "Apply Karaoke Template"
     );
-    assert_eq!(toolbar::TOOLBAR_BUTTONS[23].cmd_id, "grid/tag_cycle_hiding");
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[25].cmd_id, "grid/tag_cycle_hiding");
 
     for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
         let pal = theme::palette(spec);
@@ -5116,23 +5115,27 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
 
     // W17-14: Help menu retains `Some(MenuIcon::...)`; File..View preserve sparse Wave 15b icons.
     let menus_src = include_str!("menus.rs");
-    let has_sparse_non_help = menus_src.lines().enumerate().any(|(idx, line)| {
-        let line_no = idx + 1;
-        (1222..4586).contains(&line_no)
-            && line.contains("None,")
-            && !line.trim_start().starts_with("//")
-    });
+    let menu_bar_start = menus_src
+        .find("// 1. FILE MENU")
+        .expect("menus.rs must contain // 1. FILE MENU");
+    let help_start = menus_src
+        .find("// 9. HELP MENU")
+        .expect("menus.rs must contain // 9. HELP MENU");
+    let help_end = menus_src[help_start..]
+        .find("if !recent_submenu_open")
+        .map_or(menus_src.len(), |off| help_start + off);
+    let non_help_slice = &menus_src[menu_bar_start..help_start];
     assert!(
-        has_sparse_non_help,
-        "W17-14: File..View menus must preserve Wave 15b sparse menu icons"
+        non_help_slice
+            .lines()
+            .any(|line| line.contains("None,") && !line.trim_start().starts_with("//")),
+        "File..View menus must preserve Wave 15b sparse menu icons"
     );
-    for (idx, line) in menus_src.lines().enumerate() {
-        let line_no = idx + 1;
+    let help_slice = &menus_src[help_start..help_end];
+    for (idx, line) in help_slice.lines().enumerate() {
         assert!(
-            !((4588..4680).contains(&line_no)
-                && line.contains("None,")
-                && !line.trim_start().starts_with("//")),
-            "W17-14: Help menu line menus.rs:{line_no} must retain its icon: {line}"
+            !line.contains("None,") || line.trim_start().starts_with("//"),
+            "Help menu relative line {idx} must retain its icon: {line}"
         );
     }
 }
@@ -6200,6 +6203,7 @@ fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
         has_active_line: true,
         spellcheck_enabled: false,
         hide_overrides_mode: 1,
+        target_second: false,
     };
     let (_, active_mask) = flags.disabled_and_active_masks();
     assert_eq!(active_mask & (1 << ToolbarIcon::CycleTags as u32), 0);
@@ -6221,4 +6225,387 @@ fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
     shell.last_autosave_ns = 100_000_000;
     assert!(!shell.should_autosave(117_000_000));
     assert!(shell.should_autosave(100_000_000 + crate::ON_EVERY_CHANGE_MIN_GAP_NS));
+}
+
+#[test]
+fn w18_status_localized_retranslates_and_preserves_across_locale_switch() {
+    let mut shell = make_w14_test_shell(2);
+    shell.set_locale(Locale::En);
+    shell.execute_command("grid/tags/hide");
+    assert_eq!(shell.status_message, "Override tags: hidden");
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Thẻ override: đang ẩn");
+    shell.execute_command("grid/tags/show");
+    assert_eq!(shell.status_message, "Thẻ override: đang hiện");
+    shell.set_locale(Locale::En);
+    assert_eq!(shell.status_message, "Override tags: shown");
+
+    // Unmatched dynamic status messages are preserved rather than wiped when toggling EN <-> VI.
+    shell.status_message = "Custom status 42".to_owned();
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Custom status 42");
+}
+
+#[test]
+fn w18_prune_selection_preserves_empty_when_filtered_or_folded() {
+    let mut shell = make_w14_test_shell(4);
+    shell.set_line_filter(ui_grid::LineFilter::Dialogue);
+    shell.doc.set_selection(None, &[]);
+    shell.prune_and_sync_selection_to_visible();
+    assert_eq!(shell.doc.active_line(), None);
+    assert_eq!(shell.doc.selection(), [0_usize; 0]);
+}
+
+#[test]
+fn w18_toolbar_undo_redo_mirrors_second_sub_and_screenshot_buttons_exist() {
+    use crate::toolbar::{ToolbarContextFlags, ToolbarIcon};
+
+    let menus_src = include_str!("menus.rs");
+    assert!(!menus_src.contains("menu-edit-spellcheck"));
+    assert!(!menus_src.contains("menu-aud-save-clip"));
+    assert!(menus_src.contains("MenuIcon::LanguageEnglish"));
+    assert!(menus_src.contains("MenuIcon::LanguageVietnamese"));
+
+    let flags = ToolbarContextFlags {
+        can_undo: true,
+        can_redo: false,
+        has_video: false,
+        has_keyframes: false,
+        has_active_line: true,
+        spellcheck_enabled: false,
+        hide_overrides_mode: 1,
+        target_second: true,
+    };
+    let (disabled_mask, _) = flags.disabled_and_active_masks();
+    assert_eq!(disabled_mask & (1 << ToolbarIcon::Undo as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::Redo as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::SaveSnapshot as u32), 0);
+    assert_ne!(disabled_mask & (1 << ToolbarIcon::SaveRawFrame as u32), 0);
+}
+
+#[test]
+fn opus20_ui_crates_have_no_raw_rfd_file_dialog_calls() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest.parent().expect("crates dir");
+    for entry in std::fs::read_dir(crates_dir).expect("read crates dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("ui-") {
+            continue;
+        }
+        let src_dir = entry.path().join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(&src_dir).expect("read ui crate src") {
+            let file = file.expect("src entry");
+            let p = file.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("rs")
+                || p.file_name().and_then(|s| s.to_str()) == Some("tests.rs")
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(&p).expect("read rs file");
+            for (idx, line) in content.lines().enumerate() {
+                assert!(
+                    !line.contains("rfd::FileDialog"),
+                    "{}:{} must use NativeFileDialogHook instead of raw rfd::FileDialog",
+                    p.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w18_polish_grid_menu_width_cmd_palette_focus_and_checkbox_gutter() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn collect_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shapes(s, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    // 1. W18-UI-13: Grid context "Split lines after current frame" + "Ctrl+Shift+D" must fit inside
+    // `file_dropdown_inner_w` without clipping in both EN and VI locales, AND owner wording matches.
+    for loc in [Locale::En, Locale::Vi] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.set_locale(loc);
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let inner_w_cell = Rc::new(std::cell::Cell::new(0.0_f32));
+        let inner_w_out = Rc::clone(&inner_w_cell);
+        let label_sc_w = Rc::new(std::cell::Cell::new(0.0_f32));
+        let label_sc_out = Rc::clone(&label_sc_w);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+                let inner_w = s.file_dropdown_inner_w(ui);
+                inner_w_out.set(inner_w);
+                let font_id = egui::TextStyle::Button.resolve(ui.style());
+                let split_after = s
+                    .catalog
+                    .get("grid-ctx-split-after")
+                    .unwrap_or("Split lines after current frame")
+                    .to_owned();
+                let color = ui.visuals().text_color();
+                let (lw, sw) = ui.fonts_mut(|f| {
+                    let l = f
+                        .layout_no_wrap(split_after, font_id.clone(), color)
+                        .size()
+                        .x;
+                    let s_w = f
+                        .layout_no_wrap("Ctrl+Shift+D".to_owned(), font_id, color)
+                        .size()
+                        .x;
+                    (l, s_w)
+                });
+                label_sc_out.set(35.0 + lw + 12.0 + sw + 8.0);
+            });
+        harness.run_steps(2);
+        assert!(
+            label_sc_w.get() <= inner_w_cell.get() + 0.5,
+            "Grid context split-after + Ctrl+Shift+D ({}) must fit inside file_dropdown_inner_w ({}) for {loc:?}",
+            label_sc_w.get(),
+            inner_w_cell.get()
+        );
+    }
+
+    let en = Catalog::for_locale(Locale::En);
+    assert_eq!(
+        en.get("grid-ctx-insert-smart"),
+        Some("Insert (smart-timing)")
+    );
+    assert_eq!(en.get("grid-ctx-duplicate"), Some("Duplicate Lines"));
+    assert_eq!(
+        en.get("grid-ctx-cont-start"),
+        Some("Make times continuous (change start)")
+    );
+    assert_eq!(
+        en.get("grid-ctx-cont-end"),
+        Some("Make times continuous (change end)")
+    );
+    assert_eq!(en.get("grid-ctx-cut"), Some("Cut Lines"));
+    assert_eq!(en.get("grid-ctx-copy"), Some("Copy Lines"));
+    assert_eq!(en.get("grid-ctx-paste"), Some("Paste Lines"));
+    assert_eq!(en.get("grid-ctx-paste-over"), Some("Paste Lines Over..."));
+
+    // 2. Command Palette auto-focuses its search TextEdit on the opening frame (and on re-open) so
+    // typing filters commands immediately without clicking inside first.
+    {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.command_palette_open = true;
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+            });
+        harness.run();
+        assert!(
+            harness.ctx.memory(|m| m.focused().is_some()),
+            "Command Palette search field must claim keyboard focus on open"
+        );
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("templater".to_owned()));
+        harness.run();
+        assert_eq!(shell_rc.borrow().command_palette_query, "templater");
+
+        // Close and reopen -> must re-focus cleanly.
+        shell_rc.borrow_mut().command_palette_open = false;
+        shell_rc.borrow_mut().command_palette_query.clear();
+        harness.run();
+        shell_rc.borrow_mut().command_palette_open = true;
+        harness.run();
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("doctor".to_owned()));
+        harness.run();
+        assert_eq!(shell_rc.borrow().command_palette_query, "doctor");
+    }
+
+    // 3. Iconless menu checkbox places the 14x14 checkbox inside the left icon gutter and keeps
+    // menu item text left-aligned at `MENU_TEXT_LEFT` with sibling icon rows.
+    {
+        let mut sys_x = None;
+        let mut light_x = None;
+        let mut chk_box_rect = None;
+        let shell_rc = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui({
+                let shell_ui = Rc::clone(&shell_rc);
+                move |ui| {
+                    let mut s = shell_ui.borrow_mut();
+                    if !inited {
+                        s.theme.install_fonts(ui.ctx());
+                        inited = true;
+                    }
+                    s.show(ui, None, None, &ZeroClock);
+                }
+            });
+        harness.run_steps(2);
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Theme").hover();
+        harness.run();
+        let sys_row_y = harness
+            .get_by_label("Follow Windows System theme")
+            .rect()
+            .center()
+            .y;
+        let mut shapes = Vec::new();
+        for cs in &harness.output().shapes {
+            collect_shapes(&cs.shape, &mut shapes);
+        }
+        for sh in &shapes {
+            if let egui::epaint::Shape::Text(t) = sh {
+                let txt = t.galley.text();
+                if txt == "Follow Windows System theme" {
+                    sys_x = Some(t.pos.x);
+                } else if txt == "Light" {
+                    light_x = Some(t.pos.x);
+                }
+            }
+        }
+        let sys_label_x = sys_x.expect("Follow Windows System theme text shape");
+        let light_label_x = light_x.expect("Light text shape");
+        assert!(
+            (sys_label_x - light_label_x).abs() <= 1.0,
+            "iconless checkbox text x ({sys_label_x}) must align vertically with iconed sibling ({light_label_x})"
+        );
+        for sh in &shapes {
+            if let egui::epaint::Shape::Rect(r) = sh
+                && (r.rect.width() - 14.0).abs() <= 1.5
+                && (r.rect.height() - 14.0).abs() <= 1.5
+                && (r.rect.center().y - sys_row_y).abs() <= 2.0
+            {
+                chk_box_rect = Some(r.rect);
+            }
+        }
+        let box_r = chk_box_rect.expect("14x14 checkbox box in left icon gutter");
+        assert!(
+            box_r.right() < sys_label_x - 4.0,
+            "checkbox {box_r:?} must sit in left icon gutter before text x={sys_label_x}"
+        );
+    }
+}
+
+#[test]
+fn w18_ui_20_light_toolbar_glass_keycaps_keep_dark_and_aqua_untouched() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn collect_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shapes(s, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
+    let count_untextured_meshes = |theme_mode: settings::ThemeMode| -> (usize, usize) {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.settings.appearance.theme_mode = theme_mode;
+        shell.sync_runtime_from_prefs();
+        let pal = shell.theme.palette().clone();
+        let expected_fill = egui::Color32::from_rgba_unmultiplied(
+            pal.elevated_top_highlight.r.saturating_sub(1),
+            pal.elevated_top_highlight.g.saturating_sub(1),
+            pal.elevated_top_highlight.b,
+            175,
+        );
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        shell_rc.borrow_mut().fonts_installed = true;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(raw.clone(), |ui| {
+                shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+            });
+            out.textures_delta.clear();
+        }
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_shapes(&cs.shape, &mut shapes);
+        }
+        let mut matching_verts = 0usize;
+        for sh in &shapes {
+            if let egui::epaint::Shape::Mesh(m) = sh
+                && m.texture_id == egui::TextureId::default()
+            {
+                matching_verts += m
+                    .vertices
+                    .iter()
+                    .filter(|v| v.color == expected_fill)
+                    .count();
+            }
+        }
+        let has_cache = shell_rc.borrow().toolbar_strip.light_keycap_mesh.is_some();
+        (matching_verts, usize::from(has_cache))
+    };
+
+    let (light_verts, light_cached) = count_untextured_meshes(settings::ThemeMode::Light);
+    assert!(
+        light_verts >= 20 && light_cached == 1,
+        "W18-UI-20: Light toolbar must emit cached elevated glass keycap mesh (verts={light_verts})"
+    );
+    let (ec_light_verts, ec_cached) = count_untextured_meshes(settings::ThemeMode::EyeComfortLight);
+    assert!(
+        ec_light_verts >= 20 && ec_cached == 1,
+        "W18-UI-20: EyeComfort-Light toolbar must emit elevated glass keycaps"
+    );
+    let (dark_verts, dark_cached) = count_untextured_meshes(settings::ThemeMode::Dark);
+    assert_eq!(
+        (dark_verts, dark_cached),
+        (0, 0),
+        "W18-UI-20: Dark theme toolbar must remain 100% untouched"
+    );
+    let (aqua_verts, aqua_cached) = count_untextured_meshes(settings::ThemeMode::AquaSplash);
+    assert_eq!(
+        (aqua_verts, aqua_cached),
+        (0, 0),
+        "W18-UI-20: AquaSplash toolbar must remain 100% untouched"
+    );
 }

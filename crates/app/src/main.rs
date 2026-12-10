@@ -161,27 +161,6 @@ fn install_tracing_ring_layer(ring_log: &log_window::RingLogBuffer) {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
-fn sanitize_recovery_stem(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
-    for ch in raw.chars() {
-        if out.len() >= 60 {
-            break;
-        }
-        let mapped = match ch {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        };
-        out.push(mapped);
-    }
-    let trimmed = out.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "untitled".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn write_recovery_ass_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -208,21 +187,20 @@ fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
         .map_or(0, |d| d.as_millis());
 
     let main_dirty = app.shell.doc.is_dirty() || app.shell.doc.amended_text_line().is_some();
-    let main_stem = sanitize_recovery_stem(
-        app.current_path
-            .as_deref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .or_else(|| {
-                Path::new(&app.shell.script_name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-            })
-            .unwrap_or("untitled"),
-    );
     if main_dirty {
-        let dest = dir.join(format!("{main_stem}-{unix_ms}-CRASH-RECOVERY.ass"));
-        let serialized = ass_core::serialize_ass(app.shell.doc.script());
+        let fallback_stem = Path::new(&app.shell.script_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled");
+        let name = autosave::next_crash_recovery_filename(
+            app.current_path.as_deref(),
+            fallback_stem,
+            false,
+            unix_ms,
+        );
+        let dest = dir.join(name);
+        let snapshot = app.shell.doc.snapshot_script_with_pending_amend();
+        let serialized = ass_core::serialize_ass(&snapshot);
         if write_recovery_ass_file(&dest, &serialized).is_ok() {
             saved.push(dest);
         }
@@ -231,18 +209,15 @@ fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
     if let Some(ref sec) = app.second_sub
         && (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some())
     {
-        let mut sec_stem = sanitize_recovery_stem(
-            sec.path
-                .as_deref()
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("second_sub"),
+        let name = autosave::next_crash_recovery_filename(
+            sec.path.as_deref(),
+            "second_sub",
+            true,
+            unix_ms,
         );
-        if sec_stem == main_stem {
-            sec_stem.push_str(".second");
-        }
-        let dest = dir.join(format!("{sec_stem}-{unix_ms}-CRASH-RECOVERY.ass"));
-        let serialized = ass_core::serialize_ass(sec.doc.script());
+        let dest = dir.join(name);
+        let snapshot = sec.doc.snapshot_script_with_pending_amend();
+        let serialized = ass_core::serialize_ass(&snapshot);
         if write_recovery_ass_file(&dest, &serialized).is_ok() {
             saved.push(dest);
         }
@@ -310,6 +285,71 @@ struct AudioSyncCache {
     spatial_mode: settings::SpatialSoundMode,
 }
 
+#[cfg(windows)]
+struct CaptionTitleCache {
+    text: String,
+    fg: egui::Color32,
+    accent: egui::Color32,
+    font_bits: u32,
+    epoch: u64,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+fn work_area_to_logical_layout_rect(work: win32_window::WorkArea) -> layout::Rect {
+    let scale = if work.scale.is_finite() && work.scale > 0.0 {
+        work.scale
+    } else {
+        1.0
+    };
+    layout::Rect {
+        x: work.x / scale,
+        y: work.y / scale,
+        w: work.width / scale,
+        h: work.height / scale,
+    }
+}
+
+fn clamp_detached_video_to_monitors(
+    app: &mut EditorApp,
+    monitors: &[win32_window::WorkArea],
+    primary: win32_window::WorkArea,
+) -> bool {
+    let dv = app.shell.layout_state.detached_video;
+    if !dv.detached {
+        return false;
+    }
+    let list = if monitors.is_empty() {
+        std::slice::from_ref(&primary)
+    } else {
+        monitors
+    };
+    let is_visible_on_any = list.iter().any(|&m| {
+        let r = work_area_to_logical_layout_rect(m);
+        let cx = dv.x + dv.w * 0.5;
+        let cy = dv.y + dv.h * 0.5;
+        cx >= r.x
+            && cx <= r.x + r.w
+            && cy >= r.y
+            && cy <= r.y + r.h
+            && dv.y >= r.y - 12.0
+            && dv.y <= r.y + r.h - 24.0
+    });
+    if is_visible_on_any {
+        return false;
+    }
+    let primary_r = work_area_to_logical_layout_rect(primary);
+    app.shell.layout_state.clamp_detached_to_monitor(primary_r);
+    let clamped = app.shell.layout_state.detached_video;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        app.shell.settings.video.detached_video_x = clamped.x.round() as i32;
+        app.shell.settings.video.detached_video_y = clamped.y.round() as i32;
+        app.shell.settings.video.detached_video_w = clamped.w.round().max(240.0) as u32;
+        app.shell.settings.video.detached_video_h = clamped.h.round().max(180.0) as u32;
+    }
+    clamped != dv
+}
+
 struct EditorShell {
     app: EditorApp,
     audio_ctrl: NativeAudioControl,
@@ -321,6 +361,7 @@ struct EditorShell {
     last_title: String,
     audio_sync: AudioSyncCache,
     last_autosave_prefs: (bool, u64, usize, u32),
+    last_autosave_err: Option<String>,
     win32_hwnd: isize,
     initial_placement_applied: bool,
     crashed: bool,
@@ -336,13 +377,7 @@ struct EditorShell {
     #[cfg(windows)]
     caption_galley_epoch: ui_theme::GalleyEpoch,
     #[cfg(windows)]
-    caption_title_cache: Option<(
-        String,
-        egui::Color32,
-        u32,
-        u64,
-        std::sync::Arc<egui::Galley>,
-    )>,
+    caption_title_cache: Option<CaptionTitleCache>,
     #[cfg(windows)]
     caption_logo_tex: Option<egui::TextureHandle>,
 }
@@ -356,9 +391,11 @@ impl EditorShell {
             cfg.gpu,
             cfg.gpu_error_flag,
         );
+        app_native::install_native_file_dialog_hook();
         app.set_clipboard_reader(hlouis_sub_edit::ffi::read_clipboard_text);
         app.set_clipboard_image_writer(hlouis_sub_edit::ffi::write_clipboard_rgba_dib);
         app.set_known_folder_resolver(hlouis_sub_edit::ffi::resolve_known_screenshot_folder);
+        app.shell.prefs_dialog.folder_picker_provider = Some(app_native::pick_folder_with_owner);
         app.shell.fonts_check.defer_start_check_to_host = true;
         if !app.shell.ring_log.is_empty() {
             for rec in app
@@ -386,6 +423,9 @@ impl EditorShell {
         if first_run {
             app.check_first_run_aegisub_import(None);
         }
+        let monitors = win32_window::all_monitor_work_areas();
+        let primary_mon = win32_window::primary_work_area();
+        let _ = clamp_detached_video_to_monitors(&mut app, &monitors, primary_mon);
         app.sync_ui_from_doc();
         for p in problems {
             app.notify_error(p);
@@ -424,6 +464,7 @@ impl EditorShell {
                 spatial_mode,
             },
             last_autosave_prefs,
+            last_autosave_err: None,
             win32_hwnd: 0,
             initial_placement_applied: false,
             crashed: false,
@@ -455,6 +496,7 @@ impl EditorShell {
         }
         self.win32_hwnd = hwnd;
         app_native::set_file_dialog_owner_hwnd(hwnd);
+        self.app.shell.prefs_dialog.owner_hwnd = hwnd;
         win32_window::install_caption_subclass(hwnd);
         if !self.initial_placement_applied {
             self.initial_placement_applied = true;
@@ -620,6 +662,11 @@ impl EditorShell {
     fn sync_video_modes_and_hdr(&mut self, ctx: &egui::Context) {
         if win32_window::take_display_changed() {
             self.app.video.notify_display_change();
+            let monitors = win32_window::all_monitor_work_areas();
+            let primary = win32_window::primary_work_area();
+            if clamp_detached_video_to_monitors(&mut self.app, &monitors, primary) {
+                self.app.shell.reset_detached_video_position();
+            }
         }
         let hdr_mode = self.app.shell.settings.video.hdr_mode;
         let deint_mode = self.app.shell.settings.video.deinterlace_mode;
@@ -843,17 +890,31 @@ impl EditorShell {
             self.app.shell.sync_autosave_interval_from_settings();
         }
         let now = playback::Clock::now_ns(&self.clock);
-        if let Err(e) = self.app.poll_autosave(now) {
-            let err_s = e.to_string();
-            let mut msg = String::new();
-            if !self.app.shell.catalog.format_into(
-                "err-autosave-failed",
-                &[("error", err_s.as_str())],
-                &mut msg,
-            ) {
-                msg = format!("Autosave failed: {err_s}");
+        if !self.app.shell.settings.autosave.enabled {
+            self.last_autosave_err = None;
+        }
+        match self.app.poll_autosave(now) {
+            Ok(Some(_)) => {
+                self.last_autosave_err = None;
             }
-            self.app.notify_error(msg);
+            Ok(None) => {}
+            Err(e) => {
+                let err_s = e.to_string();
+                let mut msg = String::new();
+                if !self.app.shell.catalog.format_into(
+                    "err-autosave-failed",
+                    &[("error", err_s.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Autosave failed: {err_s}");
+                }
+                if self.last_autosave_err.as_deref() == Some(err_s.as_str()) {
+                    self.app.notify_log_only(msg);
+                } else {
+                    self.last_autosave_err = Some(err_s);
+                    self.app.notify_error(msg);
+                }
+            }
         }
         if let Some(delay) = self.app.next_autosave_repaint_delay(now) {
             ctx.request_repaint_after(delay);
@@ -1048,6 +1109,7 @@ impl EditorShell {
             self.app.shutdown_autosave_worker();
             self.app.mark_clean_shutdown();
         }
+        self.app.shell.prefs_dialog.owner_hwnd = 0;
         app_native::set_file_dialog_owner_hwnd(0);
         if self.win32_hwnd != 0 {
             let _ = win32_window::sync_global_hotkeys(self.win32_hwnd, false);
@@ -1173,13 +1235,7 @@ fn render_windows_caption_bar(
     app: &EditorApp,
     title_text: &str,
     caption_galley_epoch: &mut ui_theme::GalleyEpoch,
-    caption_title_cache: &mut Option<(
-        String,
-        egui::Color32,
-        u32,
-        u64,
-        std::sync::Arc<egui::Galley>,
-    )>,
+    caption_title_cache: &mut Option<CaptionTitleCache>,
     caption_logo_tex: &mut Option<egui::TextureHandle>,
     win32_hwnd: isize,
     normal_rect: win32_window::NormalWindowRect,
@@ -1190,10 +1246,10 @@ fn render_windows_caption_bar(
     let ctx = ui.ctx().clone();
     let pal = app.shell.theme.palette();
     let bg = egui::Color32::from_rgba_unmultiplied(
-        pal.menu_bg.r,
-        pal.menu_bg.g,
-        pal.menu_bg.b,
-        pal.menu_bg.a,
+        pal.elevated_card_bg.r,
+        pal.elevated_card_bg.g,
+        pal.elevated_card_bg.b,
+        pal.elevated_card_bg.a,
     );
     let border_col = egui::Color32::from_rgba_unmultiplied(
         pal.border.r,
@@ -1212,6 +1268,12 @@ fn render_windows_caption_bar(
         pal.text_disabled.g,
         pal.text_disabled.b,
         pal.text_disabled.a,
+    );
+    let accent_raw = egui::Color32::from_rgba_unmultiplied(
+        pal.cyber_header_accent.r,
+        pal.cyber_header_accent.g,
+        pal.cyber_header_accent.b,
+        pal.cyber_header_accent.a,
     );
     let is_maximized = if win32_hwnd != 0 {
         win32_window::is_window_maximized(win32_hwnd)
@@ -1260,7 +1322,8 @@ fn render_windows_caption_bar(
             let btn_h = caption_h;
             let buttons_left = (bar_rect.right() - 3.0 * btn_w).max(bar_rect.left());
 
-            // Paint a crisp 1-physical-pixel bottom hairline separating caption from menu bar.
+            // Tier-2 elevated edges + crisp bottom hairline separating Caption Bar from Menu Bar well.
+            ui_theme::paint_cyber_elevation_edges(ui.painter(), bar_rect, pal, 2, 0.0);
             let line_y = snap_half(bar_rect.bottom() - 1.0 / ppp);
             ui.painter().line_segment(
                 [
@@ -1270,7 +1333,7 @@ fn render_windows_caption_bar(
                 egui::Stroke::new(1.0 / ppp, border_col),
             );
 
-            // Left app emblem + window title flush to the left edge (`W17b-01`).
+            // Left app emblem + prominent high-contrast title flush to left edge (`W18-UI-05`).
             let emblem_size = (caption_h - 6.0).clamp(11.0, 15.0);
             let emblem_rect = egui::Rect::from_center_size(
                 egui::Pos2::new(
@@ -1303,56 +1366,79 @@ fn render_windows_caption_bar(
             } else {
                 text_primary
             };
+            let accent_col = if modal_open {
+                text_disabled
+            } else {
+                accent_raw
+            };
             let mut title_font = egui::TextStyle::Body.resolve(ui.style());
-            title_font.size = title_font.size.min((caption_h - 4.0).max(10.0));
+            title_font.size = (title_font.size + 0.5).min((caption_h - 4.0).max(10.0));
             let title_font_bits = title_font.size.to_bits();
             let epoch = caption_galley_epoch.sync(ui.ctx());
             let title_galley = match caption_title_cache {
-                Some((cached_text, cached_fg, cached_fsize, cached_epoch, cached_galley))
-                    if cached_text == title_text
-                        && *cached_fg == title_fg
-                        && *cached_fsize == title_font_bits
-                        && *cached_epoch == epoch =>
+                Some(c)
+                    if c.text == title_text
+                        && c.fg == title_fg
+                        && c.accent == accent_col
+                        && c.font_bits == title_font_bits
+                        && c.epoch == epoch =>
                 {
-                    std::sync::Arc::clone(cached_galley)
+                    std::sync::Arc::clone(&c.galley)
                 }
                 slot => {
-                    let g = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(title_text.to_owned(), title_font, title_fg)
-                    });
-                    if let Some((
-                        cached_text,
-                        cached_fg,
-                        cached_fsize,
-                        cached_epoch,
-                        cached_galley,
-                    )) = slot
-                    {
-                        cached_text.clear();
-                        cached_text.push_str(title_text);
-                        *cached_fg = title_fg;
-                        *cached_fsize = title_font_bits;
-                        *cached_epoch = epoch;
-                        *cached_galley = std::sync::Arc::clone(&g);
+                    let mut job = egui::text::LayoutJob::default();
+                    if let Some((doc_part, brand_part)) = title_text.rsplit_once(" - ") {
+                        job.append(
+                            doc_part,
+                            0.0,
+                            egui::TextFormat::simple(title_font.clone(), title_fg),
+                        );
+                        job.append(
+                            " - ",
+                            0.0,
+                            egui::TextFormat::simple(title_font.clone(), accent_col),
+                        );
+                        job.append(
+                            brand_part,
+                            0.0,
+                            egui::TextFormat::simple(title_font, title_fg),
+                        );
                     } else {
-                        *slot = Some((
-                            title_text.to_owned(),
-                            title_fg,
-                            title_font_bits,
+                        job.append(
+                            title_text,
+                            0.0,
+                            egui::TextFormat::simple(title_font, title_fg),
+                        );
+                    }
+                    let g = ui.fonts_mut(|f| f.layout_job(job));
+                    if let Some(c) = slot {
+                        c.text.clear();
+                        c.text.push_str(title_text);
+                        c.fg = title_fg;
+                        c.accent = accent_col;
+                        c.font_bits = title_font_bits;
+                        c.epoch = epoch;
+                        c.galley = std::sync::Arc::clone(&g);
+                    } else {
+                        *slot = Some(CaptionTitleCache {
+                            text: title_text.to_owned(),
+                            fg: title_fg,
+                            accent: accent_col,
+                            font_bits: title_font_bits,
                             epoch,
-                            std::sync::Arc::clone(&g),
-                        ));
+                            galley: std::sync::Arc::clone(&g),
+                        });
                     }
                     g
                 }
             };
-            let title_left = emblem_rect.right() + 5.0;
+            let title_left = snap(emblem_rect.right() + 5.0);
             let title_right = (buttons_left - 8.0).max(title_left);
             let title_clip = egui::Rect::from_min_max(
                 egui::Pos2::new(title_left, bar_rect.top()),
                 egui::Pos2::new(title_right, bar_rect.bottom()),
             );
-            let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+            let text_y = snap(bar_rect.center().y - title_galley.size().y * 0.5);
             ui.painter().with_clip_rect(title_clip).galley(
                 egui::Pos2::new(title_left, text_y),
                 title_galley,
@@ -1574,6 +1660,16 @@ fn is_media(p: &Path) -> bool {
     app_core::transport::is_video_path(p) || app_core::transport::is_audio_path(p)
 }
 
+fn cli_path_sort_rank(p: &Path) -> u8 {
+    if is_media(p) {
+        0
+    } else if app_core::classify_aux_subtitle_path(p).is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 enum CliAction {
     Run(Vec<PathBuf>),
     ExitOk,
@@ -1592,7 +1688,7 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
                 win32_window::attach_parent_console_if_present();
                 println!(
                     "Usage: hlouis-sub-edit [OPTIONS] [FILES...]\n\n\
-                     Opens any combination of video, audio, and subtitle (.ass/.ssa/.srt) files.\n\n\
+                     Opens any combination of video, audio, subtitle (.ass/.ssa/.srt), and timing (.keyframes/.timecodes) files.\n\n\
                      Options:\n  \
                        -h, --help     Print this help message\n  \
                        -V, --version  Print version information"
@@ -1611,8 +1707,8 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
         }
         files.push(PathBuf::from(raw));
     }
-    // Media first, subtitles last so the video is already opening when the script loads.
-    files.sort_by_key(|p| u8::from(!is_media(p)));
+    // Media first, subtitles second, auxiliary keyframes/timecodes last (`Opus #3`).
+    files.sort_by_key(|p| cli_path_sort_rank(p));
     Ok(CliAction::Run(files))
 }
 
@@ -1948,13 +2044,7 @@ mod tests {
             height: 700.0,
         };
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
-        let mut caption_cache: Option<(
-            String,
-            egui::Color32,
-            u32,
-            u64,
-            std::sync::Arc<egui::Galley>,
-        )> = None;
+        let mut caption_cache: Option<CaptionTitleCache> = None;
         let mut caption_logo = None;
 
         for _ in 0..2 {
@@ -1981,7 +2071,7 @@ mod tests {
             );
             out.textures_delta.clear();
         }
-        let g1 = std::sync::Arc::clone(&caption_cache.as_ref().expect("populated cache").4);
+        let g1 = std::sync::Arc::clone(&caption_cache.as_ref().expect("populated cache").galley);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2004,7 +2094,7 @@ mod tests {
             },
         );
         out.textures_delta.clear();
-        let g2 = &caption_cache.as_ref().expect("populated cache").4;
+        let g2 = &caption_cache.as_ref().expect("populated cache").galley;
         assert!(
             std::sync::Arc::ptr_eq(&g1, g2),
             "steady caption frame must reuse cached title Galley Arc"
@@ -2036,9 +2126,9 @@ mod tests {
             height: 700.0,
         };
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
-        let mut caption_cache = None;
+        let mut caption_cache: Option<CaptionTitleCache> = None;
         let mut caption_logo = None;
-        let title = "Untitled.ass - HLouisSub Beta 17";
+        let title = "Untitled.ass - HLouisSub Beta 18";
         let mut rendered_h = 0.0_f32;
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -2465,5 +2555,111 @@ mod tests {
         assert!(shell.last_fast_play_target.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus07_crash_recovery_preserves_pending_amend_and_namespaces_second_sub() {
+        let dir = std::env::temp_dir().join(format!("hlouis-opus07-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (mut shell, _) = make_test_shell(Vec::new());
+        shell.app.autosave_cfg.autosave_dir = dir.clone();
+        shell.app.shell.script_name = "ep01_vi.ass".to_owned();
+        shell
+            .app
+            .shell
+            .doc
+            .amend_text(0, "typing", "Unflushed panic line")
+            .expect("amend");
+
+        let mut sec_script = ScriptFile::new_default();
+        sec_script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(200),
+                "Second initial",
+            ));
+        shell.app.open_second_subtitle_script(
+            sec_script,
+            Some(dir.join("completely_different_name.ass")),
+            second_sub::SecondSubFormat::Ass,
+        );
+        shell
+            .app
+            .set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        if let Some(ref mut sec) = shell.app.second_sub {
+            sec.doc
+                .amend_text(0, "typing", "Unflushed second line")
+                .expect("amend second");
+        }
+
+        let ctx = egui::Context::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> ! {
+            panic!("boom");
+        }));
+        let err = caught.expect_err("must unwind");
+        let saved = shell.handle_ui_panic(&ctx, &*err, false);
+        assert_eq!(saved.len(), 2);
+
+        let main_name = saved[0].file_name().unwrap().to_str().unwrap();
+        let sec_name = saved[1].file_name().unwrap().to_str().unwrap();
+        assert!(!autosave::is_second_sub_autosave_filename(main_name));
+        assert!(autosave::is_second_sub_autosave_filename(sec_name));
+
+        let main_raw = std::fs::read_to_string(&saved[0]).expect("read main");
+        let sec_raw = std::fs::read_to_string(&saved[1]).expect("read second");
+        assert!(main_raw.contains("Unflushed panic line"));
+        assert!(sec_raw.contains("Unflushed second line"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus03_cli_path_sort_rank_places_media_first_subs_second_and_aux_last() {
+        let dir = std::env::temp_dir().join(format!("hlouis-opus03-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let kf = dir.join("ep01_kf.txt");
+        let tc = dir.join("ep01_tc.txt");
+        let sub_txt = dir.join("transcript.txt");
+        std::fs::write(&kf, "# keyframe format v1\nfps 23.976\n0\n").unwrap();
+        std::fs::write(&tc, "# timestamp format v2\n0\n42\n").unwrap();
+        std::fs::write(&sub_txt, "Actor: Hello\n").unwrap();
+
+        let mkv = dir.join("ep01.mkv");
+        let ass = dir.join("ep01.ass");
+        assert_eq!(cli_path_sort_rank(&mkv), 0);
+        assert_eq!(cli_path_sort_rank(&ass), 1);
+        assert_eq!(cli_path_sort_rank(&sub_txt), 1);
+        assert_eq!(cli_path_sort_rank(&kf), 2);
+        assert_eq!(cli_path_sort_rank(&tc), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus36_clamp_detached_video_to_monitors_rescues_offscreen_window() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.layout_state.detached_video = layout::DetachedVideoState {
+            detached: true,
+            x: 5000.0,
+            y: 3000.0,
+            w: 800.0,
+            h: 450.0,
+        };
+        let mon = win32_window::WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+            scale: 1.0,
+        };
+        assert!(clamp_detached_video_to_monitors(&mut app, &[mon], mon));
+        let dv = app.shell.layout_state.detached_video;
+        assert!(dv.x >= 0.0 && dv.x + dv.w <= 1920.0);
+        assert!(dv.y >= 0.0 && dv.y + dv.h <= 1040.0);
+        assert!(!clamp_detached_video_to_monitors(&mut app, &[mon], mon));
     }
 }

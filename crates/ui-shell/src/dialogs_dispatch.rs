@@ -13,8 +13,10 @@ use std::collections::BTreeSet;
 use template_doctor::{fix_all_safe, lint_script};
 use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::{
-    AttachmentsAction, ChooseEncodingAction, FontsCheckAction, PasteOverAction, SortDialogAction,
-    build_attach_command, build_delete_attachment_command,
+    AttachmentKind, AttachmentsAction, ChooseEncodingAction, FONT_EXTENSIONS, FontsCheckAction,
+    GRAPHIC_EXTENSIONS, PasteOverAction, SortDialogAction, build_attach_command,
+    build_attach_many_command, build_delete_attachment_occurrence_command,
+    extract_attachment_bytes_occurrence, native_file_dialog_hook,
 };
 use ui_style_manager::{StyleEditorAction, StyleEditorState, StyleManagerUiAction};
 
@@ -75,7 +77,7 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn format_catalog(
+    pub fn format_catalog(
         &self,
         key: &str,
         args: &[(&str, &str)],
@@ -235,86 +237,30 @@ impl AppShell {
         }
     }
 
-    fn handle_attachments_action(&mut self, att: AttachmentsAction) {
+    fn handle_attachments_action(&mut self, att: &AttachmentsAction) {
         match att {
             AttachmentsAction::None => {}
             AttachmentsAction::AttachFile {
                 kind,
                 filename,
                 bytes,
-            } => {
-                let cmd = build_attach_command(self.doc.script(), kind, &filename, &bytes);
-                if let Err(err) = self.doc.commit(
-                    format!("attach {filename}"),
-                    cmd,
-                    document::CommitType::ATTACHMENTS,
-                ) {
-                    let err_str = err.to_string();
-                    let mut msg = String::new();
-                    if !self.catalog.format_into(
-                        "err-attach-failed",
-                        &[("error", &err_str)],
-                        &mut msg,
-                    ) {
-                        msg = format!("Attach failed: {err_str}");
-                    }
-                    self.record_dialog_error(msg);
-                } else {
-                    self.pending_error = None;
-                    let mut msg = String::new();
-                    if !self.catalog.format_into(
-                        "status-attached-file",
-                        &[("name", &filename)],
-                        &mut msg,
-                    ) {
-                        msg = format!("Attached '{filename}'");
-                    }
-                    self.status_message = msg;
-                }
+            } => self.handle_attach_single(*kind, filename, bytes),
+            AttachmentsAction::AttachFiles { kind, items } => {
+                self.handle_attach_many(*kind, items);
             }
-            AttachmentsAction::Delete { kind, filename } => {
-                if let Some(cmd) =
-                    build_delete_attachment_command(self.doc.script(), kind, &filename)
-                {
-                    if let Err(err) = self.doc.commit(
-                        format!("delete attachment {filename}"),
-                        cmd,
-                        document::CommitType::ATTACHMENTS,
-                    ) {
-                        let err_str = err.to_string();
-                        let mut msg = String::new();
-                        if !self.catalog.format_into(
-                            "err-delete-attachment-failed",
-                            &[("error", &err_str)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Delete attachment failed: {err_str}");
-                        }
-                        self.record_dialog_error(msg);
-                    } else {
-                        self.pending_error = None;
-                        let mut msg = String::new();
-                        if !self.catalog.format_into(
-                            "status-deleted-attachment",
-                            &[("name", &filename)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Deleted attachment '{filename}'");
-                        }
-                        self.status_message = msg;
-                    }
-                } else {
-                    let mut msg = String::new();
-                    if !self.catalog.format_into(
-                        "err-attachment-not-found",
-                        &[("name", &filename)],
-                        &mut msg,
-                    ) {
-                        msg = format!("Attachment '{filename}' not found in script.");
-                    }
-                    self.record_dialog_error(msg);
-                }
+            AttachmentsAction::RequestAttachFiles { kind } => {
+                self.handle_request_attach_files(*kind);
             }
+            AttachmentsAction::RequestExtract {
+                kind,
+                filename,
+                occurrence,
+            } => self.handle_request_extract_attachment(*kind, filename, *occurrence),
+            AttachmentsAction::Delete {
+                kind,
+                filename,
+                occurrence,
+            } => self.handle_delete_attachment(*kind, filename, *occurrence),
             AttachmentsAction::Help => {
                 self.dialogs.open_help = Some(HelpTopic::Attachments);
             }
@@ -322,9 +268,201 @@ impl AppShell {
         }
     }
 
+    fn handle_attach_single(&mut self, kind: AttachmentKind, filename: &str, bytes: &[u8]) {
+        let cmd = build_attach_command(self.doc.script(), kind, filename, bytes);
+        if let Err(err) = self.doc.commit(
+            format!("attach {filename}"),
+            cmd,
+            document::CommitType::ATTACHMENTS,
+        ) {
+            let err_str = err.to_string();
+            let msg = self.format_catalog("err-attach-failed", &[("error", &err_str)], || {
+                format!("Attach failed: {err_str}")
+            });
+            self.record_dialog_error(msg);
+        } else {
+            self.pending_error = None;
+            self.status_message =
+                self.format_catalog("status-attached-file", &[("name", filename)], || {
+                    format!("Attached '{filename}'")
+                });
+        }
+    }
+
+    fn handle_attach_many(&mut self, kind: AttachmentKind, items: &[(String, Vec<u8>)]) {
+        let cmd = build_attach_many_command(self.doc.script(), kind, items);
+        let count = items.len();
+        let desc = if count == 1 {
+            format!("attach {}", items[0].0)
+        } else {
+            format!("attach {count} files")
+        };
+        if let Err(err) = self
+            .doc
+            .commit(desc, cmd, document::CommitType::ATTACHMENTS)
+        {
+            let err_str = err.to_string();
+            let msg = self.format_catalog("err-attach-failed", &[("error", &err_str)], || {
+                format!("Attach failed: {err_str}")
+            });
+            self.record_dialog_error(msg);
+        } else {
+            self.pending_error = None;
+            if count == 1 {
+                self.status_message =
+                    self.format_catalog("status-attached-file", &[("name", &items[0].0)], || {
+                        format!("Attached '{}'", items[0].0)
+                    });
+            } else {
+                let cnt_s = count.to_string();
+                self.status_message =
+                    self.format_catalog("status-attached-files", &[("count", &cnt_s)], || {
+                        format!("Attached {count} file(s)")
+                    });
+            }
+        }
+    }
+
+    fn handle_request_attach_files(&mut self, kind: AttachmentKind) {
+        if self.headless_no_rfd {
+            return;
+        }
+        let Some(hook) = native_file_dialog_hook() else {
+            return;
+        };
+        let (title_key, title_fb, filter_key, filter_fb, exts) = match kind {
+            AttachmentKind::Font => (
+                "dlg-pick-attach-font",
+                "Attach Font",
+                "dlg-filter-fonts",
+                "Fonts",
+                FONT_EXTENSIONS,
+            ),
+            AttachmentKind::Graphic => (
+                "dlg-pick-attach-graphic",
+                "Attach Graphic",
+                "dlg-filter-graphics",
+                "Images",
+                GRAPHIC_EXTENSIONS,
+            ),
+        };
+        let title = self.catalog.get(title_key).unwrap_or(title_fb);
+        let filter_lbl = self.catalog.get(filter_key).unwrap_or(filter_fb);
+        let paths = hook.pick_files(title, &[(filter_lbl, exts)]);
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            match std::fs::read(&path) {
+                Ok(bytes) => items.push((name, bytes)),
+                Err(err) => {
+                    let err_s = err.to_string();
+                    let msg =
+                        self.format_catalog("err-attach-failed", &[("error", &err_s)], || {
+                            format!("Attach failed: {err_s}")
+                        });
+                    self.record_dialog_error(msg);
+                    return;
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.handle_attach_many(kind, &items);
+        }
+    }
+
+    fn handle_request_extract_attachment(
+        &mut self,
+        kind: AttachmentKind,
+        filename: &str,
+        occurrence: usize,
+    ) {
+        match extract_attachment_bytes_occurrence(self.doc.script(), kind, filename, occurrence) {
+            Ok(bytes) => {
+                if !self.headless_no_rfd
+                    && let Some(hook) = native_file_dialog_hook()
+                {
+                    let title = self
+                        .catalog
+                        .get("dlg-pick-extract-attachment")
+                        .unwrap_or("Extract Attachment");
+                    if let Some(dest) = hook.save_file(title, Some(filename), &[]) {
+                        if let Err(err) =
+                            autosave::write_atomic_with_durability(&dest, &bytes, true)
+                        {
+                            let err_s = err.to_string();
+                            let msg = self.format_catalog(
+                                "err-extract-attachment-failed",
+                                &[("error", &err_s)],
+                                || format!("Extract failed: {err_s}"),
+                            );
+                            self.record_dialog_error(msg);
+                        } else {
+                            self.pending_error = None;
+                            self.status_message = self.format_catalog(
+                                "status-extracted-attachment",
+                                &[("name", filename)],
+                                || format!("Extracted '{filename}'"),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err_s) => {
+                let msg = self.format_catalog(
+                    "err-extract-attachment-failed",
+                    &[("error", &err_s)],
+                    || format!("Extract failed: {err_s}"),
+                );
+                self.record_dialog_error(msg);
+            }
+        }
+    }
+
+    fn handle_delete_attachment(
+        &mut self,
+        kind: AttachmentKind,
+        filename: &str,
+        occurrence: usize,
+    ) {
+        if let Some(cmd) = build_delete_attachment_occurrence_command(
+            self.doc.script(),
+            kind,
+            filename,
+            occurrence,
+        ) {
+            if let Err(err) = self.doc.commit(
+                format!("delete attachment {filename}"),
+                cmd,
+                document::CommitType::ATTACHMENTS,
+            ) {
+                let err_str = err.to_string();
+                let msg = self.format_catalog(
+                    "err-delete-attachment-failed",
+                    &[("error", &err_str)],
+                    || format!("Delete attachment failed: {err_str}"),
+                );
+                self.record_dialog_error(msg);
+            } else {
+                self.pending_error = None;
+                self.status_message =
+                    self.format_catalog("status-deleted-attachment", &[("name", filename)], || {
+                        format!("Deleted attachment '{filename}'")
+                    });
+            }
+        } else {
+            let msg =
+                self.format_catalog("err-attachment-not-found", &[("name", filename)], || {
+                    format!("Attachment '{filename}' not found in script.")
+                });
+            self.record_dialog_error(msg);
+        }
+    }
+
     pub(crate) fn handle_extra_dialog_actions(
         &mut self,
-        att: AttachmentsAction,
+        att: &AttachmentsAction,
         fonts: &FontsCheckAction,
         enc: ChooseEncodingAction,
         paste_over: PasteOverAction,
@@ -927,6 +1065,12 @@ impl AppShell {
                 }
                 self.status_message = msg;
             }
+            DialogAction::LossySaveAsUtf8 => {
+                self.forward_dialog_command("dialog/lossy_encoding/save_utf8", true);
+            }
+            DialogAction::LossyCancel => {
+                self.forward_dialog_command("dialog/lossy_encoding/cancel", true);
+            }
         }
     }
 
@@ -1231,13 +1375,15 @@ impl AppShell {
         if self.headless_no_rfd {
             return;
         }
-        let svg_filter = self
+        let svg_title = self
             .catalog
             .get("dlg-svg-vector-filter")
             .unwrap_or("SVG Vector");
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(svg_filter, &["svg"])
-            .pick_file()
+        if let Some(hook) = native_file_dialog_hook()
+            && let Some(path) = hook
+                .pick_files(svg_title, &[(svg_title, &["svg"])])
+                .into_iter()
+                .next()
         {
             match std::fs::read_to_string(&path) {
                 Ok(xml) => {

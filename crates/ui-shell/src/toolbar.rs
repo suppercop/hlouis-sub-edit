@@ -1,4 +1,4 @@
-//! Cached 25-icon multi-color Cyber-HUD main toolbar atlas (6 clusters, 5 dividers),
+//! Cached 27-icon multi-color Cyber-HUD main toolbar atlas (7 clusters, 6 dividers),
 //! `LINEAR` UV-inset rendering, iOS spring physics, and dynamic hotkey tooltips (`0` steady-frame
 //! heap allocations and `0` idle repaints).
 
@@ -13,14 +13,14 @@ use ui_theme::{
     spring_icon_rect, step_spring_button,
 };
 
-/// Exact number of main toolbar buttons (6 clusters, 5 vertical dividers).
-pub(crate) const TOOLBAR_ICON_COUNT: usize = 25;
-/// Total icon slots in the toolbar texture atlas (`25` base buttons + `2` extra state variants
-/// for `CycleTags`: `TagsShow` in slot 23, `TagsSimplify` in slot 25, `TagsHide` in slot 26).
+/// Exact number of main toolbar buttons (7 clusters, 6 vertical dividers).
+pub(crate) const TOOLBAR_ICON_COUNT: usize = 27;
+/// Total icon slots in the toolbar texture atlas (`27` base buttons + `2` extra state variants
+/// for `CycleTags`: `TagsShow` in slot 25, `TagsSimplify` in slot 27, `TagsHide` in slot 28).
 pub(crate) const TOOLBAR_ATLAS_SLOTS: usize = TOOLBAR_ICON_COUNT + 2;
 const TOOLBAR_TAG_SIMPLIFY_SLOT: usize = TOOLBAR_ICON_COUNT;
 const TOOLBAR_TAG_HIDE_SLOT: usize = TOOLBAR_ICON_COUNT + 1;
-const CLUSTER_DIVIDER_COUNT: usize = 5;
+const CLUSTER_DIVIDER_COUNT: usize = 6;
 const TOOLBAR_ICON_PAD_PX: usize = 2;
 const BTN_GAP: f32 = 2.0;
 /// `6 px` horizontal margin left + `1 px` rule + `6 px` horizontal margin right.
@@ -49,12 +49,17 @@ pub(crate) struct ToolbarContextFlags {
     pub(crate) has_active_line: bool,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) hide_overrides_mode: u8,
+    pub(crate) target_second: bool,
 }
 
 impl ToolbarContextFlags {
     #[inline]
     pub(crate) const fn disabled_and_active_masks(self) -> (u32, u32) {
         let mut disabled = 0u32;
+        if !self.has_video {
+            disabled |=
+                (1 << ToolbarIcon::SaveSnapshot as u32) | (1 << ToolbarIcon::SaveRawFrame as u32);
+        }
         if !self.has_video || !self.has_active_line {
             disabled |= (1 << ToolbarIcon::JumpStart as u32)
                 | (1 << ToolbarIcon::JumpEnd as u32)
@@ -101,19 +106,22 @@ pub(crate) enum ToolbarIcon {
     Undo = 12,
     Redo = 13,
     FindReplace = 14,
-    // Cluster 4 — Styles, Properties, Fonts, Spell & Resample (5)
-    StylesManager = 15,
-    Properties = 16,
-    FontsCollector = 17,
-    SpellChecker = 18,
-    ResampleResolution = 19,
-    // Cluster 5 — Automation & Karaoke Templater (2)
-    AutomationManager = 20,
-    KaraokeTemplates = 21,
-    // Cluster 6 — Sign Tracker, Tag Hiding Cycle & Preferences (3)
-    SignMotionTracker = 22,
-    CycleTags = 23,
-    Preferences = 24,
+    // Cluster 4 — Video Frame Snapshots (2, `W18-UI-12`)
+    SaveSnapshot = 15,
+    SaveRawFrame = 16,
+    // Cluster 5 — Styles, Properties, Fonts, Spell & Resample (5)
+    StylesManager = 17,
+    Properties = 18,
+    FontsCollector = 19,
+    SpellChecker = 20,
+    ResampleResolution = 21,
+    // Cluster 6 — Automation & Karaoke Templater (2)
+    AutomationManager = 22,
+    KaraokeTemplates = 23,
+    // Cluster 7 — Sign Tracker, Tag Hiding Cycle & Preferences (3)
+    SignMotionTracker = 24,
+    CycleTags = 25,
+    Preferences = 26,
 }
 
 pub(crate) struct ToolbarButtonDef {
@@ -234,7 +242,22 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
         fallback_en: "Find & Replace",
         sep_before: false,
     },
-    // Cluster 4 — Styles, Properties, Fonts, Spell & Resample (5)
+    // Cluster 4 — Video Frame Snapshots (2, `W18-UI-12`)
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SaveSnapshot,
+        cmd_id: "video/frame/save",
+        ftl_key: "tb-main-save-frame",
+        fallback_en: "Save Video Screenshot (with Subtitles)",
+        sep_before: true,
+    },
+    ToolbarButtonDef {
+        icon: ToolbarIcon::SaveRawFrame,
+        cmd_id: "video/frame/save/raw",
+        ftl_key: "tb-main-save-frame-raw",
+        fallback_en: "Save Raw Video Frame (without Subtitles)",
+        sep_before: false,
+    },
+    // Cluster 5 — Styles, Properties, Fonts, Spell & Resample (5)
     ToolbarButtonDef {
         icon: ToolbarIcon::StylesManager,
         cmd_id: "tool/styles_manager",
@@ -348,14 +371,31 @@ fn toolbar_atlas_dims_for_ppp(ppp: f32) -> (usize, usize) {
     (inner_px, inner_px + TOOLBAR_ICON_PAD_PX * 2)
 }
 
+#[inline]
+fn opt_str_sig(s: Option<&str>) -> u64 {
+    let Some(s) = s else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ ((s.len() as u64).rotate_left(32)) | 1
+}
+
+type KeycapMeshKey = (u32, u32, u32, u32, u32, u32, u32);
+
 pub(crate) struct ToolbarStripCache {
-    tooltip_key: Option<(Locale, u64, u8)>,
+    tooltip_key: Option<(Locale, u64, u8, bool, u64, u64)>,
     tooltips: [String; TOOLBAR_ICON_COUNT],
     atlas: Option<egui::TextureHandle>,
     atlas_key: Option<(usize, bool, [u32; 9])>,
     atlas_cell_px: usize,
     mesh: Option<Arc<Mesh>>,
     mesh_key: Option<(u32, u32, u32, u32, u32, u8, TextureId)>,
+    pub(crate) light_keycap_mesh: Option<Arc<Mesh>>,
+    light_keycap_key: Option<KeycapMeshKey>,
     anim_mesh: Mesh,
     any_spring_active: bool,
     pub(crate) hover_t: [f32; TOOLBAR_ICON_COUNT],
@@ -371,6 +411,8 @@ impl Default for ToolbarStripCache {
             atlas_cell_px: 28,
             mesh: None,
             mesh_key: None,
+            light_keycap_mesh: None,
+            light_keycap_key: None,
             anim_mesh: Mesh::default(),
             any_spring_active: false,
             hover_t: [0.0; TOOLBAR_ICON_COUNT],
@@ -384,18 +426,26 @@ impl ToolbarStripCache {
         catalog: &Catalog,
         commands: &CommandRegistry,
         hide_overrides_mode: u8,
+        target_second: bool,
+        undo_desc: Option<&str>,
+        redo_desc: Option<&str>,
     ) {
         let key = (
             catalog.locale(),
             commands.custom_bindings_hash(),
             hide_overrides_mode,
+            target_second,
+            opt_str_sig(undo_desc),
+            opt_str_sig(redo_desc),
         );
         if self.tooltip_key == Some(key) {
             return;
         }
         let is_vi = catalog.locale() == Locale::Vi;
         for (i, def) in TOOLBAR_BUTTONS.iter().enumerate() {
-            let base = if def.icon == ToolbarIcon::CycleTags {
+            let slot = &mut self.tooltips[i];
+            slot.clear();
+            if def.icon == ToolbarIcon::CycleTags {
                 let (state_key, state_fallback) = match hide_overrides_mode {
                     0 => (
                         "tb-main-cycle-tags-show",
@@ -410,13 +460,48 @@ impl ToolbarStripCache {
                         "Cycle Tag Hiding Mode: Simplify Tags",
                     ),
                 };
-                catalog.get(state_key).unwrap_or(state_fallback)
+                slot.push_str(catalog.get(state_key).unwrap_or(state_fallback));
+            } else if def.icon == ToolbarIcon::Undo && (target_second || undo_desc.is_some()) {
+                if let Some(desc) = undo_desc {
+                    if !catalog.format_into("menu-edit-undo-named", &[("action", desc)], slot) {
+                        slot.push_str("Undo ");
+                        slot.push_str(desc);
+                    }
+                } else {
+                    slot.push_str(catalog.get(def.ftl_key).unwrap_or(def.fallback_en));
+                }
+                if target_second {
+                    let suffix = catalog
+                        .get("tb-main-second-sub-suffix")
+                        .unwrap_or("[Second Subtitles]")
+                        .trim_start();
+                    if !slot.is_empty() && !slot.ends_with(' ') {
+                        slot.push(' ');
+                    }
+                    slot.push_str(suffix);
+                }
+            } else if def.icon == ToolbarIcon::Redo && (target_second || redo_desc.is_some()) {
+                if let Some(desc) = redo_desc {
+                    if !catalog.format_into("menu-edit-redo-named", &[("action", desc)], slot) {
+                        slot.push_str("Redo ");
+                        slot.push_str(desc);
+                    }
+                } else {
+                    slot.push_str(catalog.get(def.ftl_key).unwrap_or(def.fallback_en));
+                }
+                if target_second {
+                    let suffix = catalog
+                        .get("tb-main-second-sub-suffix")
+                        .unwrap_or("[Second Subtitles]")
+                        .trim_start();
+                    if !slot.is_empty() && !slot.ends_with(' ') {
+                        slot.push(' ');
+                    }
+                    slot.push_str(suffix);
+                }
             } else {
-                catalog.get(def.ftl_key).unwrap_or(def.fallback_en)
-            };
-            let slot = &mut self.tooltips[i];
-            slot.clear();
-            slot.push_str(base);
+                slot.push_str(catalog.get(def.ftl_key).unwrap_or(def.fallback_en));
+            }
             if let Some(hk) = commands.primary_shortcut_label(def.cmd_id, is_vi) {
                 slot.push_str(" (");
                 slot.push_str(&hk);
@@ -473,6 +558,142 @@ impl ToolbarStripCache {
             }
         }
         (clicked_cmd, hovered_btn_idx, any_pointer_down)
+    }
+
+    #[inline]
+    fn push_light_keycap_quad(mesh: &mut Mesh, r: Rect, col: Color32) {
+        let base = u32::try_from(mesh.vertices.len()).unwrap_or(u32::MAX);
+        mesh.colored_vertex(Pos2::new(r.min.x, r.min.y), col);
+        mesh.colored_vertex(Pos2::new(r.max.x, r.min.y), col);
+        mesh.colored_vertex(Pos2::new(r.max.x, r.max.y), col);
+        mesh.colored_vertex(Pos2::new(r.min.x, r.max.y), col);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_light_keycap_btn(
+        mesh: &mut Mesh,
+        r: Rect,
+        one_px: f32,
+        safe_ppp: f32,
+        fill_col: Color32,
+        stroke_col: Color32,
+        sheen_col: Color32,
+    ) {
+        let (x0, y0, x1, y1) = (r.min.x, r.min.y, r.max.x, r.max.y);
+        // Subtle 1 px chamfered glass fill + 4 crisp 1 px border strips + 1 px top specular sheen.
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y0 + one_px),
+                Pos2::new(x1 - one_px, y1 - one_px),
+            ),
+            fill_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y0),
+                Pos2::new(x1 - one_px, y0 + one_px),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0 + one_px, y1 - one_px),
+                Pos2::new(x1 - one_px, y1),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x0, y0 + one_px),
+                Pos2::new(x0 + one_px, y1 - one_px),
+            ),
+            stroke_col,
+        );
+        Self::push_light_keycap_quad(
+            mesh,
+            Rect::from_min_max(
+                Pos2::new(x1 - one_px, y0 + one_px),
+                Pos2::new(x1, y1 - one_px),
+            ),
+            stroke_col,
+        );
+        let sheen_y = snap_px(y0 + one_px, safe_ppp);
+        if x1 - x0 > 8.0 {
+            Self::push_light_keycap_quad(
+                mesh,
+                Rect::from_min_max(
+                    Pos2::new(x0 + 4.0, sheen_y),
+                    Pos2::new(x1 - 4.0, sheen_y + one_px),
+                ),
+                sheen_col,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_light_keycap_mesh_if_needed(
+        &mut self,
+        strip_rect: Rect,
+        btn_top: f32,
+        btn_side: f32,
+        ppp: f32,
+        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        disabled_mask: u32,
+        pal: &Palette,
+    ) {
+        let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+            ppp.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let border_c = pal.border;
+        let hi_c = pal.elevated_top_highlight;
+        let key: KeycapMeshKey = (
+            strip_rect.left().to_bits(),
+            btn_top.to_bits(),
+            btn_side.to_bits(),
+            safe_ppp.to_bits(),
+            disabled_mask,
+            pack_rgba(border_c),
+            pack_rgba(hi_c),
+        );
+        if self.light_keycap_key == Some(key) && self.light_keycap_mesh.is_some() {
+            return;
+        }
+        let fill_col = Color32::from_rgba_unmultiplied(
+            hi_c.r.saturating_sub(1),
+            hi_c.g.saturating_sub(1),
+            hi_c.b,
+            175,
+        );
+        let stroke_col = Color32::from_rgba_unmultiplied(border_c.r, border_c.g, border_c.b, 115);
+        let sheen_col = Color32::from_rgba_unmultiplied(hi_c.r, hi_c.g, hi_c.b, hi_c.a);
+        let one_px = 1.0 / safe_ppp;
+        let enabled_count =
+            TOOLBAR_ICON_COUNT - (disabled_mask.count_ones() as usize).min(TOOLBAR_ICON_COUNT);
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(enabled_count * 24);
+        mesh.indices.reserve(enabled_count * 36);
+        for (i, &bx) in btn_xs.iter().enumerate() {
+            if (disabled_mask & (1 << i)) != 0 {
+                continue;
+            }
+            let r = Rect::from_min_size(
+                Pos2::new(strip_rect.left() + bx, btn_top),
+                Vec2::splat(btn_side),
+            );
+            Self::push_light_keycap_btn(
+                &mut mesh, r, one_px, safe_ppp, fill_col, stroke_col, sheen_col,
+            );
+        }
+        self.light_keycap_mesh = Some(Arc::new(mesh));
+        self.light_keycap_key = Some(key);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -532,7 +753,7 @@ impl ToolbarStripCache {
         self.mesh_key = Some(mesh_key);
     }
 
-    /// Renders all 25 toolbar icons across 6 clusters (+ 5 dividers) centered inside `strip_h`.
+    /// Renders all 27 toolbar icons across 7 clusters (+ 6 dividers) centered inside `strip_h`.
     /// Returns `(clicked_command_id, allocated_strip_rect)`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
@@ -543,10 +764,20 @@ impl ToolbarStripCache {
         pal: &Palette,
         ppp: f32,
         is_light: bool,
+        paint_light_keycaps: bool,
         strip_h: f32,
         flags: ToolbarContextFlags,
+        undo_desc: Option<&str>,
+        redo_desc: Option<&str>,
     ) -> (Option<&'static str>, Rect) {
-        self.sync_tooltips(catalog, commands, flags.hide_overrides_mode);
+        self.sync_tooltips(
+            catalog,
+            commands,
+            flags.hide_overrides_mode,
+            flags.target_second,
+            undo_desc,
+            redo_desc,
+        );
         let (atlas_id, cell_px) = ensure_toolbar_icon_atlas(
             ui.ctx(),
             &mut self.atlas,
@@ -605,7 +836,7 @@ impl ToolbarStripCache {
         let hovered_idx = a11y_hovered.or(strip_hovered_idx);
         let pointer_down = resp.is_pointer_button_down_on() || a11y_pointer_down;
 
-        // Paint 5 subtle 1 px cluster dividers with 6 px horizontal margin.
+        // Paint 6 subtle 1 px cluster dividers with 6 px horizontal margin.
         {
             let p = ui.painter();
             let sep_col = rgba(pal.border);
@@ -618,6 +849,21 @@ impl ToolbarStripCache {
                     0.0,
                     sep_col,
                 );
+            }
+        }
+
+        if paint_light_keycaps {
+            self.rebuild_light_keycap_mesh_if_needed(
+                strip_rect,
+                btn_top,
+                btn_side,
+                ppp,
+                &btn_xs,
+                disabled_mask,
+                pal,
+            );
+            if let Some(ref km) = self.light_keycap_mesh {
+                ui.painter().add(Shape::Mesh(Arc::clone(km)));
             }
         }
 
@@ -805,6 +1051,8 @@ pub(crate) fn build_toolbar_icon_atlas(inner_px: usize, pal: &Palette) -> egui::
             ToolbarIcon::Undo => draw_menu_icon(&mut s, MenuIcon::Undo, pal),
             ToolbarIcon::Redo => draw_menu_icon(&mut s, MenuIcon::Redo, pal),
             ToolbarIcon::FindReplace => draw_menu_icon(&mut s, MenuIcon::FindReplace, pal),
+            ToolbarIcon::SaveSnapshot => draw_menu_icon(&mut s, MenuIcon::SaveSnapshot, pal),
+            ToolbarIcon::SaveRawFrame => draw_menu_icon(&mut s, MenuIcon::SaveRawFrame, pal),
             ToolbarIcon::StylesManager => draw_menu_icon(&mut s, MenuIcon::StylesManager, pal),
             ToolbarIcon::Properties => draw_menu_icon(&mut s, MenuIcon::Properties, pal),
             ToolbarIcon::FontsCollector => draw_menu_icon(&mut s, MenuIcon::FontsCollector, pal),

@@ -286,7 +286,10 @@ impl StyleDraft {
         target.set_secondary_colour(self.secondary_color.to_ass_string());
         target.set_outline_colour(self.outline_color.to_ass_string());
         target.set_back_colour(self.back_color.to_ass_string());
-        target.set_bold(if self.bold { -1 } else { 0 });
+        let cur_bold = target.bold() < 0 || target.bold() == 1 || target.bold() >= 700;
+        if self.bold != cur_bold {
+            target.set_bold(if self.bold { -1 } else { 0 });
+        }
         target.set_italic(if self.italic { -1 } else { 0 });
         target.set_underline(if self.underline { -1 } else { 0 });
         target.set_strike_out(if self.strike_out { -1 } else { 0 });
@@ -607,5 +610,29 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\rnd5\\t(\\clip(0,0,10,10)\\
             script.events().next().expect("ev").text(),
             r"{\rnd5\t(\clip(0,0,10,10)\rSign)}Hi"
         );
+    }
+
+    #[test]
+    fn opus_58_style_draft_preserves_numeric_opentype_bold_weights_when_unchanged() {
+        for raw_weight in [300_i32, 600, 700, 900] {
+            let mut st = AssStyle::default();
+            st.set_name("OpenType".to_owned());
+            st.set_bold(raw_weight);
+            let mut draft = StyleDraft::from_style(&st);
+            assert_eq!(draft.bold, raw_weight >= 700);
+
+            // Editing an unrelated property must not clobber numeric Bold weight.
+            draft.margin_v = 25;
+            let mut updated = st.clone();
+            draft.write_into(&mut updated);
+            assert_eq!(updated.bold(), raw_weight);
+            assert_eq!(updated.margin_v(), 25);
+
+            // Explicitly toggling Bold in the editor overrides with -1 / 0.
+            draft.bold = !draft.bold;
+            let mut toggled = st.clone();
+            draft.write_into(&mut toggled);
+            assert_eq!(toggled.bold(), if draft.bold { -1 } else { 0 });
+        }
     }
 }

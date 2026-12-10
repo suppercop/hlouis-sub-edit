@@ -80,6 +80,11 @@ pub enum PlayerCmd {
     SetLoop(bool),
     SetHdrMode(settings::HdrDisplayMode),
     SetDeinterlaceMode(settings::DeinterlaceMode),
+    SetDisplayRotationOverride(Option<i32>),
+    SnapshotCleanSwRgba {
+        frame: usize,
+        reply: mpsc::SyncSender<Option<(u32, u32, Vec<u8>)>>,
+    },
     DisableHardware,
     SetFrameCacheBudgetMb(u64),
     PrefetchFrame(usize),
@@ -656,6 +661,21 @@ impl VideoPlayerHandle {
         self.send(PlayerCmd::DisableHardware)
     }
 
+    /// Applies or clears a manual clockwise display rotation override (`0/90/180/270` degrees).
+    pub fn set_display_rotation_override(&self, rotation_deg: Option<i32>) -> Result<(), String> {
+        self.send(PlayerCmd::SetDisplayRotationOverride(rotation_deg))
+    }
+
+    /// Returns an un-subtitled, tone-mapped, and software-deinterlaced RGBA8 frame from the
+    /// worker's clean paused cache or an off-UI-thread software decode (`Opus #49`).
+    #[must_use]
+    pub fn snapshot_clean_sw_rgba(&self, frame: usize) -> Option<(u32, u32, Vec<u8>)> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(PlayerCmd::SnapshotCleanSwRgba { frame, reply: tx })
+            .ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
     /// Hints the worker to lazily warm `target` into `clean_paused_cache` while idle (`#174`).
     pub fn prefetch_frame(&self, target: usize) -> Result<(), String> {
         self.send(PlayerCmd::PrefetchFrame(target))
@@ -709,6 +729,8 @@ const MAX_HARDWARE_LOOKAHEAD: usize = 4;
 // BestSource keeps 100 MiB of decoded frames by default. With room for the
 // displayed frame too, pausing after prefetch can reuse its readback.
 const HARDWARE_READBACK_WINDOW_BYTES: u64 = 100 * 1024 * 1024;
+// Bound software BWDIF planar history strictly within <= 18 MiB (3x 1080p RGB8 = 18,662,400 B).
+const SW_TEMPORAL_RING_MAX_BYTES: usize = 18 * 1024 * 1024;
 
 fn clamp_frame_cache_bytes(max_mb: u64) -> usize {
     let mb = max_mb.clamp(32, 4096);
@@ -802,6 +824,12 @@ struct SwRgbFrame {
     channels: [Vec<u8>; 3],
 }
 
+impl SwRgbFrame {
+    fn byte_len(&self) -> usize {
+        self.channels.iter().map(Vec::len).sum()
+    }
+}
+
 struct DecodedSwMeta {
     pts_ms: i64,
     source_pts: Option<i64>,
@@ -845,6 +873,7 @@ struct WorkerState {
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
     display_rotation_deg: i32,
+    manual_rotation_override: Option<i32>,
     sar: (u32, u32),
     hw_prior_plane: Option<CachedHwPlanes>,
     hw_prev_plane: Option<CachedHwPlanes>,
@@ -1073,6 +1102,7 @@ impl WorkerState {
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
             display_rotation_deg: 0,
+            manual_rotation_override: None,
             sar: (1, 1),
             hw_prior_plane: None,
             hw_prev_plane: None,
@@ -1359,9 +1389,16 @@ impl WorkerState {
         Ok(self.ass_script.has_events_at(pts_ms))
     }
 
+    const fn effective_rotation_deg(&self) -> i32 {
+        match self.manual_rotation_override {
+            Some(deg) => deg.rem_euclid(360),
+            None => self.display_rotation_deg.rem_euclid(360),
+        }
+    }
+
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut AssSubRenderer, String> {
         let sar = self.sar;
-        let rot_deg = self.display_rotation_deg;
+        let rot_deg = self.effective_rotation_deg();
         if self.renderer.is_none() {
             let mut r = if let Some(rx) = self.pending_renderer_rx.take()
                 && let Ok(res) = rx.recv()
@@ -1745,7 +1782,7 @@ impl WorkerState {
         let start = Instant::now();
         let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
         self.attach_temporal_hw_planes(&mut frame);
-        let rot_deg = self.display_rotation_deg;
+        let rot_deg = self.effective_rotation_deg();
         if let Some(yuv) = &mut frame.yuv {
             let (disp_w, disp_h) =
                 render::display_dimensions_for_rotation(frame.width, frame.height, rot_deg);
@@ -1808,7 +1845,7 @@ impl WorkerState {
     ) -> Result<Option<ReadyFrame>, String> {
         let mut pre_overlay = None;
         let mut pre_overlay_meta: Option<(u32, u32, i64)> = None;
-        let rot_deg = self.display_rotation_deg;
+        let rot_deg = self.effective_rotation_deg();
         let sar = self.sar;
         let decoded = if !playback
             && self.hardware
@@ -2059,7 +2096,7 @@ impl WorkerState {
         );
 
         let t_render = Instant::now();
-        let rot_deg = self.display_rotation_deg;
+        let rot_deg = self.effective_rotation_deg();
         let (disp_w, disp_h) = render::display_dimensions_for_rotation(width, height, rot_deg);
         let render_res = match self.should_render_subtitles(pts_ms) {
             Ok(true) => match self.ensure_renderer(disp_w, disp_h) {
@@ -2416,37 +2453,53 @@ fn serialize_preview_script(
     text
 }
 
-fn deinterlace_software_rgba(
+fn snapshot_clean_sw_rgba_from_state(
+    state: &mut WorkerState,
+    frame_index: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(clean) = state
+        .clean_paused_cache
+        .iter()
+        .find(|c| c.frame_index == frame_index && c.yuv.is_none() && !c.rgba.is_empty())
+    {
+        return Some((clean.width, clean.height, clean.rgba.clone()));
+    }
+    state.video.as_ref()?;
+    let mut rgba = state.buffer_pool.pop().unwrap_or_default();
+    rgba.clear();
+    if let Ok(meta) = state.decode_software_uncached(frame_index, !state.playing, &mut rgba, None) {
+        Some((meta.width, meta.height, rgba))
+    } else {
+        state.buffer_pool.push(rgba);
+        None
+    }
+}
+
+fn sw_ring_total_bytes(ring: &VecDeque<SwRgbFrame>) -> usize {
+    ring.iter().map(SwRgbFrame::byte_len).sum()
+}
+
+fn take_recyclable_sw_frame(
     ring: &mut VecDeque<SwRgbFrame>,
-    scratch: &mut [Vec<u8>; 3],
     frame_index: usize,
     width: u32,
     height: u32,
-    rgba: &mut [u8],
-    field: DeinterlaceField,
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let Some(plane_len) = w.checked_mul(h) else {
-        return;
-    };
-    let Some(rgba_len) = plane_len.checked_mul(4) else {
-        return;
-    };
-    if w == 0 || h == 0 || rgba.len() < rgba_len {
-        return;
-    }
-
-    if ring
-        .back()
-        .is_some_and(|back| back.width != width || back.height != height)
-    {
-        ring.clear();
-    }
-
-    let mut curr_frame = if ring.len() >= 3
-        && let Some(mut recycled) = ring.pop_front()
-    {
+    plane_len: usize,
+    frame_bytes: usize,
+) -> SwRgbFrame {
+    let dup_pos = ring.iter().position(|f| f.frame_index == frame_index);
+    let victim_pos = dup_pos.or_else(|| {
+        let need_evict = ring.len() >= 3
+            || sw_ring_total_bytes(ring).saturating_add(frame_bytes) > SW_TEMPORAL_RING_MAX_BYTES;
+        if !need_evict {
+            return None;
+        }
+        ring.iter().position(|f| {
+            f.frame_index.checked_add(1) != Some(frame_index)
+                && Some(f.frame_index) != frame_index.checked_add(1)
+        })
+    });
+    if let Some(mut recycled) = victim_pos.and_then(|pos| ring.remove(pos)) {
         recycled.frame_index = frame_index;
         recycled.width = width;
         recycled.height = height;
@@ -2465,7 +2518,79 @@ fn deinterlace_software_rgba(
                 vec![0u8; plane_len],
             ],
         }
+    }
+}
+
+fn deinterlace_sw_spatial_in_place(
+    scratch: &mut Vec<u8>,
+    w: usize,
+    h: usize,
+    plane_len: usize,
+    rgba_len: usize,
+    rgba: &mut [u8],
+    field: DeinterlaceField,
+) {
+    let mut ch_in = vec![0u8; plane_len];
+    scratch.resize(plane_len, 0);
+    for c in 0..3 {
+        for (px_idx, px) in rgba[..rgba_len].as_chunks::<4>().0.iter().enumerate() {
+            ch_in[px_idx] = px[c];
+        }
+        render::deinterlace::deinterlace_plane_u8_into(
+            &ch_in, &ch_in, &ch_in, w, h, w, field, scratch,
+        );
+        for (px_idx, px) in rgba[..rgba_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            px[c] = scratch[px_idx];
+        }
+    }
+}
+
+fn deinterlace_software_rgba(
+    ring: &mut VecDeque<SwRgbFrame>,
+    scratch: &mut [Vec<u8>; 3],
+    frame_index: usize,
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    field: DeinterlaceField,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let Some(plane_len) = w.checked_mul(h) else {
+        return;
     };
+    let Some(rgba_len) = plane_len.checked_mul(4) else {
+        return;
+    };
+    let Some(frame_bytes) = plane_len.checked_mul(3) else {
+        return;
+    };
+    if w == 0 || h == 0 || rgba.len() < rgba_len {
+        return;
+    }
+
+    if ring
+        .back()
+        .is_some_and(|back| back.width != width || back.height != height)
+    {
+        ring.clear();
+    }
+
+    // Frames whose planar RGB exceeds the bounded ring budget run spatial ESTDIF channel-by-channel
+    // and keep `ring` at zero retained bytes so 4K/8K software frames stay strictly <= 18 MiB.
+    if frame_bytes > SW_TEMPORAL_RING_MAX_BYTES {
+        ring.clear();
+        deinterlace_sw_spatial_in_place(&mut scratch[0], w, h, plane_len, rgba_len, rgba, field);
+        return;
+    }
+
+    let mut curr_frame =
+        take_recyclable_sw_frame(ring, frame_index, width, height, plane_len, frame_bytes);
 
     for (px_idx, px) in rgba[..rgba_len].as_chunks::<4>().0.iter().enumerate() {
         curr_frame.channels[0][px_idx] = px[0];
@@ -2473,13 +2598,30 @@ fn deinterlace_software_rgba(
         curr_frame.channels[2][px_idx] = px[2];
     }
 
+    // Require BOTH distinct `(frame_index - 1)` AND `(frame_index + 1)` neighbors in `ring` for
+    // temporal BWDIF; pass `(curr, curr, curr)` when either neighbor is absent (spatial ESTDIF).
+    let prev_pos = frame_index
+        .checked_sub(1)
+        .and_then(|p| ring.iter().position(|f| f.frame_index == p));
+    let next_pos = frame_index
+        .checked_add(1)
+        .and_then(|n| ring.iter().position(|f| f.frame_index == n));
+    let temporal_pair = prev_pos.zip(next_pos).filter(|(p, n)| p != n);
+
     for c in 0..3 {
         scratch[c].resize(plane_len, 0);
         let curr_plane = curr_frame.channels[c].as_slice();
+        let (prev_plane, next_plane) = match temporal_pair {
+            Some((pi, ni)) => (
+                ring[pi].channels[c].as_slice(),
+                ring[ni].channels[c].as_slice(),
+            ),
+            None => (curr_plane, curr_plane),
+        };
         render::deinterlace::deinterlace_plane_u8_into(
+            prev_plane,
             curr_plane,
-            curr_plane,
-            curr_plane,
+            next_plane,
             w,
             h,
             w,
@@ -2499,6 +2641,13 @@ fn deinterlace_software_rgba(
         px[2] = scratch[2][px_idx];
     }
 
+    while ring.len() >= 3
+        || sw_ring_total_bytes(ring).saturating_add(frame_bytes) > SW_TEMPORAL_RING_MAX_BYTES
+    {
+        if ring.pop_front().is_none() {
+            break;
+        }
+    }
     ring.push_back(curr_frame);
 }
 
@@ -3007,7 +3156,7 @@ fn finish_first_frame(
             decode_ms,
         } => {
             let t_render = Instant::now();
-            let rot_deg = state.display_rotation_deg;
+            let rot_deg = state.effective_rotation_deg();
             let (disp_w, disp_h) = render::display_dimensions_for_rotation(width, height, rot_deg);
             let render_res = match state.should_render_subtitles(pts_ms) {
                 Ok(true) => match state.ensure_renderer(disp_w, disp_h) {
@@ -3092,6 +3241,7 @@ fn handle_open_video(
     state.clear_clean_paused();
     state.pending_prefetch = None;
     state.display_rotation_deg = 0;
+    state.manual_rotation_override = None;
     state.sar = (1, 1);
     state.hw_prior_plane = None;
     state.hw_prev_plane = None;
@@ -3582,6 +3732,7 @@ fn handle_command_inner(
             | PlayerCmd::PrevKeyframe
             | PlayerCmd::SetHdrMode(_)
             | PlayerCmd::SetDeinterlaceMode(_)
+            | PlayerCmd::SetDisplayRotationOverride(_)
     ) {
         state.discard_lookahead();
         state.pending_prefetch = None;
@@ -3620,6 +3771,20 @@ fn handle_command_inner(
                     emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
                 }
             }
+        }
+        PlayerCmd::SetDisplayRotationOverride(rot_deg) => {
+            let normalized = rot_deg.map(|d| d.rem_euclid(360));
+            if state.manual_rotation_override != normalized {
+                state.manual_rotation_override = normalized;
+                state.subtitle_redraw_pending = true;
+                if state.video.is_some() && !state.playing {
+                    state.generation = state.generation.wrapping_add(1);
+                    emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
+                }
+            }
+        }
+        PlayerCmd::SnapshotCleanSwRgba { frame, reply } => {
+            let _ = reply.send(snapshot_clean_sw_rgba_from_state(state, frame));
         }
         PlayerCmd::DisableHardware => {
             state.hardware = false;
@@ -5817,5 +5982,203 @@ mod tests {
         assert!(std::ptr::eq(y.as_ptr(), strided.as_ptr()));
         assert_eq!(y.len(), 256 * 2);
         assert_eq!(uv.len(), 256 * 2);
+    }
+
+    #[test]
+    fn opus49_deinterlace_software_rgba_uses_temporal_neighbors_and_bounds_ring_memory() {
+        let mut ring = VecDeque::new();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let (w, h) = (16u32, 8u32);
+        let rgba_len = (w as usize) * (h as usize) * 4;
+        let mk_combed = |field_even: u8, field_odd: u8| -> Vec<u8> {
+            let mut buf = vec![255u8; rgba_len];
+            for y in 0..h as usize {
+                let v = if y % 2 == 0 { field_even } else { field_odd };
+                for x in 0..w as usize {
+                    let off = (y * w as usize + x) * 4;
+                    buf[off] = v;
+                    buf[off + 1] = v;
+                    buf[off + 2] = v;
+                }
+            }
+            buf
+        };
+
+        // Prime ring with neighbors (prev = 9, next = 11) where field 1 carries motion delta +10
+        // and temporal sample 220; frame 10 has flat even/odd=20 so spatial ESTDIF alone keeps 20,
+        // while temporal BWDIF reading `ring` pulls upward from `prev`/`next` (`> 20`).
+        let mut f9 = mk_combed(20, 220);
+        deinterlace_software_rgba(
+            &mut ring,
+            &mut scratch,
+            9,
+            w,
+            h,
+            &mut f9,
+            DeinterlaceField::TopFieldFirst,
+        );
+        let mut f11 = mk_combed(30, 220);
+        deinterlace_software_rgba(
+            &mut ring,
+            &mut scratch,
+            11,
+            w,
+            h,
+            &mut f11,
+            DeinterlaceField::TopFieldFirst,
+        );
+
+        let mut f10_temporal = mk_combed(20, 20);
+        deinterlace_software_rgba(
+            &mut ring,
+            &mut scratch,
+            10,
+            w,
+            h,
+            &mut f10_temporal,
+            DeinterlaceField::TopFieldFirst,
+        );
+
+        // Compare against isolated spatial-only frame 10 (no neighbors).
+        let mut spatial_ring = VecDeque::new();
+        let mut f10_spatial = mk_combed(20, 20);
+        deinterlace_software_rgba(
+            &mut spatial_ring,
+            &mut scratch,
+            10,
+            w,
+            h,
+            &mut f10_spatial,
+            DeinterlaceField::TopFieldFirst,
+        );
+
+        let odd_sample_temporal = f10_temporal[(3 * w as usize + 8) * 4];
+        let odd_sample_spatial = f10_spatial[(3 * w as usize + 8) * 4];
+        assert!(
+            odd_sample_temporal > odd_sample_spatial + 3,
+            "temporal BWDIF must read neighbors from sw_temporal_ring (temporal={odd_sample_temporal}, spatial={odd_sample_spatial})"
+        );
+        assert!(
+            sw_ring_total_bytes(&ring) <= SW_TEMPORAL_RING_MAX_BYTES,
+            "ring memory must remain within bound"
+        );
+
+        // Verify 1080p stays strictly <= 18 MiB across repeated frames.
+        let (w1080, h1080) = (1920u32, 1080u32);
+        let mut ring_1080 = VecDeque::new();
+        let mut rgba_1080 = vec![128u8; (w1080 as usize) * (h1080 as usize) * 4];
+        for idx in 0..5 {
+            deinterlace_software_rgba(
+                &mut ring_1080,
+                &mut scratch,
+                idx,
+                w1080,
+                h1080,
+                &mut rgba_1080,
+                DeinterlaceField::TopFieldFirst,
+            );
+            assert!(sw_ring_total_bytes(&ring_1080) <= SW_TEMPORAL_RING_MAX_BYTES);
+            assert!(ring_1080.len() <= 3);
+        }
+
+        // Verify 4K (1 frame = 23.7 MiB > 18 MiB) leaves zero frames retained in ring.
+        let (w4k, h4k) = (3840u32, 2160u32);
+        let mut rgba_4k = vec![128u8; (w4k as usize) * (h4k as usize) * 4];
+        deinterlace_software_rgba(
+            &mut ring_1080,
+            &mut scratch,
+            0,
+            w4k,
+            h4k,
+            &mut rgba_4k,
+            DeinterlaceField::TopFieldFirst,
+        );
+        assert_eq!(ring_1080.len(), 0);
+        assert_eq!(sw_ring_total_bytes(&ring_1080), 0);
+    }
+
+    #[test]
+    fn opus27_manual_rotation_override_overrides_stream_matrix_and_renders_upright() {
+        let mut state = test_state();
+        state.ass_script = AssContent::Memory(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 32\nPlayResY: 64\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Line\n"
+                .to_owned(),
+        );
+        state.display_rotation_deg = 180;
+        assert_eq!(state.effective_rotation_deg(), 180);
+
+        let (tx, _rx) = mpsc::channel();
+        let id = AtomicU64::new(0);
+        let queued = AtomicUsize::new(0);
+        let ctx = egui::Context::default();
+        handle_command(
+            PlayerCmd::SetDisplayRotationOverride(Some(90)),
+            &mut state,
+            &tx,
+            &id,
+            &queued,
+            &ctx,
+        );
+        assert_eq!(state.effective_rotation_deg(), 90);
+
+        // Decoding a frame whose VideoFrameProps carries stream matrix 180 must NOT clobber
+        // `manual_rotation_override` (effective rotation remains 90).
+        let frame = state.build_hardware_ready_frame(
+            0,
+            None,
+            64,
+            32,
+            1_000,
+            8,
+            render::yuv::Color {
+                coefficients: [104_597, 132_201, 25_675, 53_279],
+                full_range: false,
+                primaries: 1,
+                transfer: 1,
+            },
+            media::VideoFrameProps {
+                rotation_deg: 180,
+                ..media::VideoFrameProps::default()
+            },
+            16 * 1024 * 1024,
+            None,
+            Some(Arc::new(vec![16; 64 * 32 * 3 / 2])),
+            0.0,
+        );
+        assert_eq!(state.display_rotation_deg, 180);
+        assert_eq!(state.effective_rotation_deg(), 90);
+        let _ = state.render_hardware(frame).expect("render with override");
+        let ren = state.renderer.as_ref().expect("renderer configured");
+        assert_eq!(ren.storage_size(), (32, 64));
+
+        handle_command(
+            PlayerCmd::SetDisplayRotationOverride(None),
+            &mut state,
+            &tx,
+            &id,
+            &queued,
+            &ctx,
+        );
+        assert_eq!(state.effective_rotation_deg(), 180);
+    }
+
+    #[test]
+    fn opus49_snapshot_clean_sw_rgba_from_state_uses_clean_cache_before_decode() {
+        let mut state = test_state();
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 7,
+            source_pts: None,
+            pts_ms: 280,
+            width: 2,
+            height: 2,
+            rgba: vec![9, 8, 7, 255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255],
+            yuv: None,
+        });
+        let snap = snapshot_clean_sw_rgba_from_state(&mut state, 7).expect("cached SW snapshot");
+        assert_eq!(snap.0, 2);
+        assert_eq!(snap.1, 2);
+        assert_eq!(&snap.2[..4], &[9, 8, 7, 255]);
     }
 }

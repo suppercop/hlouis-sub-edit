@@ -1374,6 +1374,25 @@ mod tests {
                 super::bs_partial_index_strictly_increasing(std::ptr::null()),
                 0
             );
+            assert_eq!(
+                super::bs_stream_audio_seek(std::ptr::null_mut(), 0, err.as_mut_ptr(), err.len(),),
+                super::BS_ERR
+            );
+            assert_eq!(
+                super::bs_quick_get_frame_rgba_opt(
+                    std::ptr::null_mut(),
+                    0,
+                    px.as_mut_ptr(),
+                    4,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                super::BS_ERR
+            );
             super::bs_partial_index_free(std::ptr::null_mut());
         }
     }

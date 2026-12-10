@@ -18,8 +18,10 @@ use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::icon_atlas::slot_uv_inset;
-use ui_theme::{paint_spring_pill, rgba, snap_px, spring_icon_rect, step_spring_button};
-use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
+use ui_theme::{
+    paint_spring_pill, rgba, snap_px, snap_rect_px, spring_icon_rect, step_spring_button,
+};
+use video_geometry::{Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{
     VectorClipMode, VectorVertex, VectorVertexKind, visit_bspline_spans,
 };
@@ -105,37 +107,54 @@ impl ClipToScreenAffine {
     }
 }
 
-/// Builds a [`VideoDisplayState`] whose rendered `video_rect` matches `video_rect` exactly so
-/// [`VideoDisplayState::video_to_screen`] and [`VideoDisplayState::screen_to_video`] map
-/// video coordinates into `video_rect` with full rotation and horizontal/vertical flip support.
+/// Returns upright video pixel `(width, height)`, swapping coded dimensions under `Deg90`/`Deg270`.
 #[inline]
-fn display_aligned_to_rect(display: &VideoDisplayState, video_rect: Rect) -> VideoDisplayState {
+fn upright_video_dims(display: &VideoDisplayState) -> (f64, f64) {
     let vw = if display.video_w.is_finite() && display.video_w > 0.0 {
-        display.video_w
+        display.video_w.max(1.0)
     } else {
         1.0
     };
     let vh = if display.video_h.is_finite() && display.video_h > 0.0 {
-        display.video_h
+        display.video_h.max(1.0)
     } else {
         1.0
     };
-    let rw = f64::from(video_rect.width().max(1.0));
-    let rh = f64::from(video_rect.height().max(1.0));
+    match display.rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (vw, vh),
+        Rotation::Deg90 | Rotation::Deg270 => (vh, vw),
+    }
+}
 
-    let (aspect, zoom) = match display.rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (rw / rh, rh / vh),
-        Rotation::Deg90 | Rotation::Deg270 => (rh / rw, rw / vh),
-    };
+/// Projects an upright video-space `[vx, vy]` tracker corner directly into `video_rect` screen
+/// coordinates (`0` extra rotation because frames & coordinates are already upright; only mirrors axes).
+#[inline]
+fn tracker_quad_to_screen(display: &VideoDisplayState, video_rect: Rect, pt: [f64; 2]) -> Pos2 {
+    let (uw, uh) = upright_video_dims(display);
+    let u = pt[0] / uw;
+    let v = pt[1] / uh;
+    let u = if display.flip_h { 1.0 - u } else { u };
+    let v = if display.flip_v { 1.0 - v } else { v };
+    Pos2::new(
+        video_rect.left() + u as f32 * video_rect.width(),
+        video_rect.top() + v as f32 * video_rect.height(),
+    )
+}
 
-    let mut aligned = VideoDisplayState::new(vw, vh, rw, rh);
-    aligned.aspect_mode = AspectRatioMode::Custom(aspect);
-    aligned.zoom = zoom;
-    aligned.pan = V2::new(f64::from(video_rect.left()), f64::from(video_rect.top()));
-    aligned.rotation = display.rotation;
-    aligned.flip_h = display.flip_h;
-    aligned.flip_v = display.flip_v;
-    aligned
+/// Maps screen `pos` inside `video_rect` back into upright video pixel coordinates `[vx, vy]`
+/// (inverting only `flip_h`/`flip_v` without clamping).
+#[inline]
+fn screen_to_tracker_quad_unclamped(
+    display: &VideoDisplayState,
+    video_rect: Rect,
+    pos: Pos2,
+) -> [f64; 2] {
+    let (uw, uh) = upright_video_dims(display);
+    let u = f64::from((pos.x - video_rect.left()) / video_rect.width().max(1.0));
+    let v = f64::from((pos.y - video_rect.top()) / video_rect.height().max(1.0));
+    let u = if display.flip_h { 1.0 - u } else { u };
+    let v = if display.flip_v { 1.0 - v } else { v };
+    [u * uw, v * uh]
 }
 
 /// Which endpoint(s) of a `\move` tag are dragged.
@@ -1779,6 +1798,20 @@ pub(crate) fn show_tool_sub_toolbar(
     catalog: &Catalog,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
+    if matches!(
+        state.active_tool,
+        ActiveVisualTool::Drag | ActiveVisualTool::RectClip | ActiveVisualTool::VectorClip
+    ) {
+        let ppp = ui.ctx().pixels_per_point();
+        let sub_rect = snap_rect_px(
+            Rect::from_min_size(
+                ui.cursor().min,
+                Vec2::new(ui.available_width().max(80.0), 21.0),
+            ),
+            ppp,
+        );
+        crate::paint_cyber_tier2_bar(ui.painter(), sub_rect, ppp, 1.0 / ppp.max(0.5), pal);
+    }
     match state.active_tool {
         ActiveVisualTool::Drag => {
             ui.horizontal(|ui| {
@@ -3228,17 +3261,13 @@ fn handle_tracker_quad_interaction(
     state: &mut VideoPanelState,
 ) -> Option<VideoPanelAction> {
     let mut ov = state.tracker_overlay?;
-    let aligned = display_aligned_to_rect(&state.display, video_rect);
-    let vw = state.display.video_w.max(1.0);
-    let vh = state.display.video_h.max(1.0);
+    let (uw, uh) = upright_video_dims(&state.display);
     let mut action = None;
 
     if drag_started && let Some(cur) = resp.interact_pointer_pos() {
         let pos = press_origin.unwrap_or(cur);
-        let qs: [Pos2; 4] = std::array::from_fn(|i| {
-            let sp = aligned.video_to_screen(V2::new(ov.quad[i][0], ov.quad[i][1]));
-            Pos2::new(sp.x as f32, sp.y as f32)
-        });
+        let qs: [Pos2; 4] =
+            std::array::from_fn(|i| tracker_quad_to_screen(&state.display, video_rect, ov.quad[i]));
         let mut hit = None;
         for (i, &c) in qs.iter().enumerate() {
             if pos.distance(c) <= 12.0 {
@@ -3251,25 +3280,25 @@ fn handle_tracker_quad_interaction(
         }
         state.tracker_drag_idx = hit;
         state.overlay.tracker_drag_start_quad = hit.map(|_| ov.quad);
-        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
-        state.tracker_drag_last_video = Some([vp.x, vp.y]);
+        let vp = screen_to_tracker_quad_unclamped(&state.display, video_rect, pos);
+        state.tracker_drag_last_video = Some([vp[0].clamp(0.0, uw), vp[1].clamp(0.0, uh)]);
     }
 
     if dragged
         && let Some(drag_idx) = state.tracker_drag_idx
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
-        let vx = vp.x.clamp(0.0, vw);
-        let vy = vp.y.clamp(0.0, vh);
+        let vp = screen_to_tracker_quad_unclamped(&state.display, video_rect, pos);
+        let vx = vp[0].clamp(0.0, uw);
+        let vy = vp[1].clamp(0.0, uh);
         if drag_idx < 4 {
             ov.quad[drag_idx] = [vx, vy];
         } else if let Some([lx, ly]) = state.tracker_drag_last_video {
             let dx = vx - lx;
             let dy = vy - ly;
             for pt in &mut ov.quad {
-                pt[0] = (pt[0] + dx).clamp(0.0, vw);
-                pt[1] = (pt[1] + dy).clamp(0.0, vh);
+                pt[0] = (pt[0] + dx).clamp(0.0, uw);
+                pt[1] = (pt[1] + dy).clamp(0.0, uh);
             }
         }
         state.tracker_drag_last_video = Some([vx, vy]);
@@ -3296,11 +3325,8 @@ fn paint_tracker_quad_overlay(
     let Some(ov) = state.tracker_overlay else {
         return;
     };
-    let aligned = display_aligned_to_rect(&state.display, video_rect);
-    let qs: [Pos2; 4] = std::array::from_fn(|i| {
-        let sp = aligned.video_to_screen(V2::new(ov.quad[i][0], ov.quad[i][1]));
-        Pos2::new(sp.x as f32, sp.y as f32)
-    });
+    let qs: [Pos2; 4] =
+        std::array::from_fn(|i| tracker_quad_to_screen(&state.display, video_rect, ov.quad[i]));
     let col = match ov.confidence_tier {
         Some(0) => rgba(palette.grid_cps_ok),
         Some(1) => rgba(palette.warning),

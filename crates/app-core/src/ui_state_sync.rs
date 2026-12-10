@@ -537,7 +537,7 @@ impl EditorApp {
         h = hash_f32(h, aud.snap_distance_px);
         h = hash_u64(h, u64::from(aud.auto_scroll));
         h = hash_u64(h, u64::from(aud.auto_next));
-        h = hash_u64(h, u64::from(self.shell.editbox.auto_save));
+        h = hash_u64(h, u64::from(self.shell.settings.general.save_on_close));
 
         let lay = &self.shell.layout_state;
         h = hash_f32(h, lay.top_height_ratio);
@@ -760,23 +760,27 @@ impl EditorApp {
         let show_video_pref = self.shell.settings.interface.show_video;
         let show_audio_pref = self.shell.settings.interface.show_audio;
         let u = &self.shell.settings.ui_state;
-        let ms_per_px = u.audio_h_zoom_ms_per_px.clamp(0.5, 120.0);
+        let ms_per_px = u.audio_h_zoom_ms_per_px.clamp(
+            ui_audio::AEGISUB_MIN_MS_PER_PX,
+            ui_audio::AEGISUB_MAX_MS_PER_PX,
+        );
         self.shell.audio.viewport.ms_per_px = ms_per_px;
         self.shell.audio.h_zoom = u.audio_h_zoom.map_or_else(
-            || {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    (12.0 / ms_per_px).clamp(0.1, 24.0) as f32
-                }
-            },
+            || ui_audio::ms_per_px_to_h_zoom(ms_per_px),
             |hz| hz.clamp(0.1, 24.0),
         );
         self.shell.audio.v_zoom = u.audio_v_zoom.clamp(0.1, 8.0);
         self.shell.audio.volume = u.audio_volume.clamp(0.0, 2.0);
         self.shell.audio.link_zoom_volume = u.audio_link_zoom_volume;
         self.shell.audio.spectrum_mode = u.audio_spectrum_mode;
+        self.shell
+            .audio
+            .set_spectrum_quality(self.shell.settings.audio.spectrum_quality);
+        if let Some(auto_next) = self.shell.settings.unknown_bool("audio_auto_next") {
+            self.shell.audio.auto_next = auto_next;
+            self.shell.dialogue_timing.config.go_to_next_on_commit = auto_next;
+        }
         self.shell.show_main_toolbar = self.shell.settings.interface.show_toolbar;
-        self.shell.editbox.auto_save = self.shell.settings.general.save_on_close;
 
         self.shell.layout_state.top_height_ratio = u.top_height_ratio.clamp(0.15, 0.88);
         self.shell.layout_state.video_width_ratio = u.video_width_ratio.clamp(0.15, 0.88);
@@ -951,6 +955,12 @@ impl EditorApp {
     pub fn snapshot_ui_state_into_settings(&mut self) {
         self.shell.sync_layout_presets_to_settings();
         let dialogs_val = self.shell.dialogs.models.save_json().ok();
+        if self.shell.settings.unknown_bool("audio_auto_next") != Some(self.shell.audio.auto_next) {
+            self.shell
+                .settings
+                .set_unknown_bool("audio_auto_next", self.shell.audio.auto_next);
+        }
+        self.shell.settings.playback_speed = self.shell.video.playback_speed;
         let default_col_widths = ui_grid::SubtitleGridState::default().column_widths;
         let u = &mut self.shell.settings.ui_state;
         u.audio_h_zoom_ms_per_px = self.shell.audio.viewport.ms_per_px.clamp(0.5, 120.0);
@@ -970,8 +980,7 @@ impl EditorApp {
             self.shell.settings.audio.snap_distance_px =
                 self.shell.audio.snap_distance_px.round().max(0.0) as u32;
         }
-        self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
-        self.shell.settings.playback_speed = self.shell.video.playback_speed;
+        let u = &mut self.shell.settings.ui_state;
 
         u.top_height_ratio = self.shell.layout_state.top_height_ratio;
         u.video_width_ratio = self.shell.layout_state.video_width_ratio;

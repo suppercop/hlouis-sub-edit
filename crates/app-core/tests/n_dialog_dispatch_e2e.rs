@@ -85,6 +85,11 @@ fn click_dialog_button(app: &Rc<RefCell<EditorApp>>, button_label: &str) {
         .click();
     harness.step();
     harness.step();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.borrow().is_kara_templater_running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
 }
 
 #[test]

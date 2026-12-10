@@ -689,9 +689,15 @@ impl ResCheckPolicy {
 }
 
 /// Returns `true` when `script` counts as blank for [`ResCheckPolicy::AutoBlankAskOtherwise`]:
-/// zero events or at most one empty-text default untitled event.
+/// no non-`Default` custom styles, zero events or at most one empty-text default untitled event.
 #[must_use]
 pub fn is_script_blank_for_res_check(script: &ScriptFile) -> bool {
+    if script
+        .styles()
+        .any(|s| !s.name().eq_ignore_ascii_case("Default"))
+    {
+        return false;
+    }
     let mut count = 0usize;
     for ev in script.events() {
         count += 1;
@@ -737,8 +743,8 @@ pub fn check_resolution_mismatch(
     if props.play_res_x == video_w && props.play_res_y == video_h {
         return ResMismatchDecision::NoAction;
     }
-    // Unset PlayRes (0x0) or empty new script: silently adopt video resolution as Aegisub does.
-    if (props.play_res_x == 0 && props.play_res_y == 0) || !script_has_events {
+    // Unset PlayRes (0x0): silently adopt video resolution as Aegisub does.
+    if props.play_res_x == 0 && props.play_res_y == 0 {
         return ResMismatchDecision::SetToVideo { video_w, video_h };
     }
     match policy {
@@ -1150,6 +1156,45 @@ mod tests {
                 1920,
                 1080,
                 policy
+            ),
+            ResMismatchDecision::PromptUser { .. }
+        ));
+
+        // Opus #10: PlayRes != 0 with 0 events still honors Ask and ResampleToVideo policies,
+        // and scripts with custom non-Default styles are not blank for AutoBlankAskOtherwise.
+        let template_ass = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Title720p,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,\n";
+        let template_script = ass_core::parse_ass(template_ass).value;
+        let template_props = ScriptProperties::from_script(&template_script);
+        assert!(!is_script_blank_for_res_check(&template_script));
+        assert_eq!(
+            check_resolution_mismatch(&template_props, 1920, 1080, false, ResCheckPolicy::Ask),
+            ResMismatchDecision::PromptUser {
+                script_w: 1280,
+                script_h: 720,
+                video_w: 1920,
+                video_h: 1080,
+            }
+        );
+        assert_eq!(
+            check_resolution_mismatch(
+                &template_props,
+                1920,
+                1080,
+                false,
+                ResCheckPolicy::ResampleToVideo
+            ),
+            ResMismatchDecision::ResampleToVideo {
+                video_w: 1920,
+                video_h: 1080,
+            }
+        );
+        assert!(matches!(
+            check_script_resolution_mismatch(
+                &template_script,
+                &template_props,
+                1920,
+                1080,
+                ResCheckPolicy::AutoBlankAskOtherwise
             ),
             ResMismatchDecision::PromptUser { .. }
         ));

@@ -5,10 +5,11 @@
 
 use crate::{
     ColorLut, RealtimeSpectrumRenderer, SPECTRUM_MAX_DBFS, SPECTRUM_MIN_DBFS, SPECTRUM_MIN_HZ,
-    SpectrumFreqScale, compute_speech_likelihood, map_freq_scale_norm, speech_band_adjustment,
+    SpectrumFreqScale, SpectrumQuality, compute_speech_likelihood, map_freq_scale_norm,
+    speech_band_adjustment,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use theme::Rgba8;
@@ -384,7 +385,7 @@ where
         key,
         revision,
         cols: GPU_TILE_COLS,
-        bins: renderer.bins.min(GPU_TILE_BINS),
+        bins: renderer.bins,
         rg8: Vec::new(),
     })
 }
@@ -401,7 +402,7 @@ where
     F: FnMut(usize, usize, &mut Vec<i16>),
 {
     let cols = GPU_TILE_COLS;
-    let bins = renderer.bins.min(GPU_TILE_BINS);
+    let bins = renderer.bins;
     let n = renderer.fft_size;
     let hop = hop_samples_for_bucket(key.zoom_bucket);
     let base_col = (key.tile_idx as usize).saturating_mul(cols);
@@ -835,6 +836,7 @@ struct WorkerState {
 /// (whole-file background precompute) queues plus epoch-based cancellation.
 pub struct AsyncSpectrumTileWorker {
     epoch: Arc<AtomicU64>,
+    quality: Arc<AtomicU8>,
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     hi_in_flight: HashSet<GpuTileKey>,
     hi_target_seq: HashMap<GpuTileKey, u64>,
@@ -851,11 +853,20 @@ impl Default for AsyncSpectrumTileWorker {
 }
 
 impl AsyncSpectrumTileWorker {
-    /// Creates a lazy background FFT tile worker (spawns its thread on first request).
+    /// Creates a lazy background FFT tile worker with default `Better` (`512`-pt) quality
+    /// (spawns its thread on first request).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_quality(SpectrumQuality::Better)
+    }
+
+    /// Creates a lazy background FFT tile worker configured for `quality`
+    /// (`256 / 512 / 1024 / 2048`-pt FFT).
+    #[must_use]
+    pub fn with_quality(quality: SpectrumQuality) -> Self {
         Self {
             epoch: Arc::new(AtomicU64::new(1)),
+            quality: Arc::new(AtomicU8::new(quality.as_u8())),
             shared: Arc::new((
                 Mutex::new(WorkerState {
                     next_seq: 1,
@@ -878,6 +889,24 @@ impl AsyncSpectrumTileWorker {
         }
     }
 
+    /// Current FFT quality preset for newly computed GPU spectrogram tiles.
+    #[must_use]
+    pub fn quality(&self) -> SpectrumQuality {
+        SpectrumQuality::from_u8(self.quality.load(Ordering::Acquire))
+    }
+
+    /// Updates [`SpectrumQuality`] (`256 / 512 / 1024 / 2048`-pt FFT) on this worker. Returns `true`
+    /// and cancels queued jobs when quality changed (callers should clear their LRU cache).
+    pub fn set_quality(&mut self, quality: SpectrumQuality) -> bool {
+        let raw = quality.as_u8();
+        if self.quality.swap(raw, Ordering::AcqRel) == raw {
+            false
+        } else {
+            self.cancel_pending();
+            true
+        }
+    }
+
     fn ensure_started(&mut self) -> bool {
         if self.handle.is_some() {
             return true;
@@ -886,11 +915,14 @@ impl AsyncSpectrumTileWorker {
             return false;
         }
         let worker_epoch = Arc::clone(&self.epoch);
+        let worker_quality = Arc::clone(&self.quality);
         let shared = Arc::clone(&self.shared);
         if let Ok(h) = thread::Builder::new()
             .name("hlouis-spectrum-tile-worker".to_owned())
             .spawn(move || {
-                let mut renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
+                let mut current_quality =
+                    SpectrumQuality::from_u8(worker_quality.load(Ordering::Acquire));
+                let mut renderer = RealtimeSpectrumRenderer::new(current_quality.fft_size());
                 let (lock, cvar) = &*shared;
                 loop {
                     let job = {
@@ -926,6 +958,12 @@ impl AsyncSpectrumTileWorker {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
+                    let desired_quality =
+                        SpectrumQuality::from_u8(worker_quality.load(Ordering::Acquire));
+                    if desired_quality != current_quality {
+                        current_quality = desired_quality;
+                        renderer = RealtimeSpectrumRenderer::new(current_quality.fft_size());
+                    }
                     let tile_opt = if job.epoch == worker_epoch.load(Ordering::Relaxed) {
                         compute_gpu_tile_inner(
                             &mut renderer,
@@ -1951,5 +1989,46 @@ mod tests {
         worker.spawn_failed = true;
         assert!(worker.has_spawn_failed());
         assert!(!worker.ensure_started());
+    }
+
+    #[test]
+    fn opus12_gpu_tiles_respect_all_four_spectrum_quality_fft_resolutions() {
+        let sr = 48_000u32;
+        let pcm = sine_pcm(sr, 2);
+        let reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            buf.clear();
+            let s1 = (s0 + count).min(pcm.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm[s0..s1]);
+            }
+        });
+        let key = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        };
+        let mut worker = AsyncSpectrumTileWorker::with_quality(SpectrumQuality::Regular);
+        let mut lru = TiledSpectrumLru::new(8);
+
+        for (q, expected_bins) in [
+            (SpectrumQuality::Regular, 128usize),
+            (SpectrumQuality::Better, 256usize),
+            (SpectrumQuality::High, 512usize),
+            (SpectrumQuality::Insane, 1024usize),
+        ] {
+            if worker.quality() != q {
+                assert!(worker.set_quality(q));
+                lru.clear();
+            }
+            worker.request_tile(key, sr, Arc::clone(&reader));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while worker.pending_count() > 0 && Instant::now() < deadline {
+                worker.poll_ready(&mut lru);
+                thread::sleep(Duration::from_millis(5));
+            }
+            worker.poll_ready(&mut lru);
+            let tile = lru.get(key).expect("tile ready");
+            assert_eq!(tile.bins, expected_bins);
+            assert_eq!(tile.rg8.len(), GPU_TILE_COLS * expected_bins * 2);
+        }
     }
 }

@@ -1470,7 +1470,13 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportDialogAction {
     None,
-    Exported { path_display: String, lines: usize },
+    Exported {
+        path_display: String,
+        lines: usize,
+    },
+    /// Emitted when no [`crate::NativeFileDialogHook`] is installed so the host opens an
+    /// owner-parented save dialog and then calls [`complete_export_to_path`].
+    RequestSavePath,
     Help,
     Close,
 }
@@ -1882,6 +1888,61 @@ pub fn confirm_pending_microdvd_export(
     )
 }
 
+/// Completes exporting `script` to `dest` (or opens the `MicroDVD` FPS submodal when `dest`
+/// targets `.sub`), updating `state` and returning the resulting [`ExportDialogAction`].
+pub fn complete_export_to_path(
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+    dest: PathBuf,
+) -> ExportDialogAction {
+    let fmt = format_from_path(&dest, state.options.format);
+    state.options.format = fmt;
+    state.sync_pipeline_order();
+    match apply_export_filters_ordered_inner(
+        script,
+        &state.filters,
+        &state.automation_filters,
+        Some(&state.pipeline_order),
+        &state.options,
+        timecodes,
+        Some(catalog),
+        runners,
+    ) {
+        Ok((transformed, summary)) => {
+            if fmt == ExportFormat::MicroDvd {
+                let default_fps_idx = if timecodes.is_some() { 0 } else { 2 };
+                state.pending_microdvd = Some(PendingMicroDvdExport {
+                    dest,
+                    transformed,
+                    summary,
+                    encoding_label: state.text_encoding.clone(),
+                    fps_index: default_fps_idx,
+                });
+                return ExportDialogAction::None;
+            }
+            write_exported_bytes(
+                &mut state.status_message,
+                &transformed,
+                summary.output_events,
+                ExportWriteTarget {
+                    fmt,
+                    fps: state.options.framerate.output_fps,
+                    encoding_label: &state.text_encoding,
+                    dest: &dest,
+                },
+                catalog,
+            )
+        }
+        Err(err) => {
+            state.status_message = Some(err);
+            ExportDialogAction::None
+        }
+    }
+}
+
 fn trigger_native_export(
     state: &mut ExportDialogState,
     script: &ScriptFile,
@@ -1892,15 +1953,18 @@ fn trigger_native_export(
     if state.headless_no_rfd {
         return ExportDialogAction::None;
     }
-    let mut dlg = rfd::FileDialog::new().set_title(
-        catalog
-            .get("dlg-pick-export-subtitles")
-            .unwrap_or("Export Subtitles"),
-    );
-    dlg = dlg.add_filter(
-        catalog
-            .get("dlg-pick-all-supported-formats")
-            .unwrap_or("All Supported Formats"),
+    let Some(hook) = crate::native_file_dialog_hook() else {
+        return ExportDialogAction::RequestSavePath;
+    };
+    let title = catalog
+        .get("dlg-pick-export-subtitles")
+        .unwrap_or("Export Subtitles");
+    let all_label = catalog
+        .get("dlg-pick-all-supported-formats")
+        .unwrap_or("All Supported Formats");
+    let mut filters: Vec<(&str, &[&str])> = Vec::with_capacity(ExportFormat::ALL.len() + 1);
+    filters.push((
+        all_label,
         &[
             "ass",
             "stl",
@@ -1913,51 +1977,36 @@ fn trigger_native_export(
             "vtt",
             "transtation.txt",
         ],
-    );
-    for fmt in ExportFormat::ALL {
-        dlg = dlg.add_filter(fmt.localized_filter_name(catalog), &[fmt.extension()]);
+    ));
+    let fmt_exts: [(&str, [&str; 1]); 10] = [
+        (ExportFormat::Ass.localized_filter_name(catalog), ["ass"]),
+        (ExportFormat::Ssa.localized_filter_name(catalog), ["ssa"]),
+        (ExportFormat::Srt.localized_filter_name(catalog), ["srt"]),
+        (
+            ExportFormat::MicroDvd.localized_filter_name(catalog),
+            ["sub"],
+        ),
+        (
+            ExportFormat::PlainText.localized_filter_name(catalog),
+            ["txt"],
+        ),
+        (ExportFormat::Ttxt.localized_filter_name(catalog), ["ttxt"]),
+        (ExportFormat::WebVtt.localized_filter_name(catalog), ["vtt"]),
+        (ExportFormat::EbuStl.localized_filter_name(catalog), ["stl"]),
+        (
+            ExportFormat::Encore.localized_filter_name(catalog),
+            ["encore.txt"],
+        ),
+        (
+            ExportFormat::TranStation.localized_filter_name(catalog),
+            ["transtation.txt"],
+        ),
+    ];
+    for (lbl, exts) in &fmt_exts {
+        filters.push((lbl, exts.as_slice()));
     }
-    if let Some(dest) = dlg.save_file() {
-        let fmt = format_from_path(&dest, state.options.format);
-        state.options.format = fmt;
-        state.sync_pipeline_order();
-        match apply_export_filters_ordered_inner(
-            script,
-            &state.filters,
-            &state.automation_filters,
-            Some(&state.pipeline_order),
-            &state.options,
-            timecodes,
-            Some(catalog),
-            runners,
-        ) {
-            Ok((transformed, summary)) => {
-                if fmt == ExportFormat::MicroDvd {
-                    let default_fps_idx = if timecodes.is_some() { 0 } else { 2 };
-                    state.pending_microdvd = Some(PendingMicroDvdExport {
-                        dest,
-                        transformed,
-                        summary,
-                        encoding_label: state.text_encoding.clone(),
-                        fps_index: default_fps_idx,
-                    });
-                    return ExportDialogAction::None;
-                }
-                return write_exported_bytes(
-                    &mut state.status_message,
-                    &transformed,
-                    summary.output_events,
-                    ExportWriteTarget {
-                        fmt,
-                        fps: state.options.framerate.output_fps,
-                        encoding_label: &state.text_encoding,
-                        dest: &dest,
-                    },
-                    catalog,
-                );
-            }
-            Err(err) => state.status_message = Some(err),
-        }
+    if let Some(dest) = hook.save_file(title, None, &filters) {
+        return complete_export_to_path(state, script, timecodes, catalog, runners, dest);
     }
     ExportDialogAction::None
 }
@@ -2497,9 +2546,9 @@ fn show_export_filters_box(
     st: &StaticExportGalleys,
     auto_galleys: &[(String, Arc<Galley>)],
     just_opened: bool,
+    hud_colors: &crate::hud::VisualsHudColors,
 ) {
     let avail_w = ui.available_width();
-    let sunken_bg = ui.visuals().extreme_bg_color;
     let sunken_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     let total_len = state.filters.len() + state.automation_filters.len();
     if total_len <= 5 {
@@ -2516,19 +2565,24 @@ fn show_export_filters_box(
         } else {
             ui.add_space(4.0);
         }
-        let rect = egui::Rect::from_min_max(top, egui::pos2(top.x + avail_w, ui.cursor().min.y));
+        let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+        let rect = ui_theme::snap_rect_px(
+            egui::Rect::from_min_max(top, egui::pos2(top.x + avail_w, ui.cursor().min.y)),
+            ppp,
+        );
         ui.painter().set(
             bg_slot,
             Shape::Rect(RectShape::new(
                 rect,
-                CornerRadius::same(2),
-                sunken_bg,
+                CornerRadius::same(3),
+                hud_colors.well_bg,
                 sunken_stroke,
                 egui::StrokeKind::Inside,
             )),
         );
+        crate::hud::paint_visuals_elevation_edges(ui.painter(), rect, hud_colors, 0, 3.0);
     } else {
-        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        crate::hud::cyber_well_visuals(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("hlouis_export_filters_list")
                 .min_scrolled_height(104.0)
@@ -2587,6 +2641,7 @@ fn show_export_desc_box(
     st: &StaticExportGalleys,
     cached_auto_desc: Option<&Arc<Galley>>,
     text_color: Color32,
+    hud_colors: &crate::hud::VisualsHudColors,
 ) {
     let selected_slot = state.pipeline_order.get(state.selected_filter);
     let desc_galley = match selected_slot {
@@ -2601,26 +2656,29 @@ fn show_export_desc_box(
     if let Some(g) = desc_galley
         && g.size().y <= 68.0
     {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 76.0), Sense::hover());
+        let (raw_rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 76.0), Sense::hover());
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, g.text()));
-        if ui.is_rect_visible(rect) {
+        if ui.is_rect_visible(raw_rect) {
+            let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+            let rect = ui_theme::snap_rect_px(raw_rect, ppp);
             let visuals = ui.visuals();
             let painter = ui.painter();
             painter.rect(
                 rect,
-                CornerRadius::same(2),
-                visuals.extreme_bg_color,
+                CornerRadius::same(3),
+                hud_colors.well_bg,
                 visuals.widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             );
+            crate::hud::paint_visuals_elevation_edges(painter, rect, hud_colors, 0, 3.0);
             painter.galley(
-                egui::pos2(rect.min.x + 4.0, rect.min.y + 4.0),
+                egui::pos2(rect.min.x + 5.0, rect.min.y + 4.0),
                 Arc::clone(g),
                 text_color,
             );
         }
     } else {
-        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        crate::hud::cyber_well_visuals(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("hlouis_export_filter_desc")
                 .min_scrolled_height(68.0)
@@ -2640,76 +2698,88 @@ fn show_export_framerate_panel(
     state: &mut ExportDialogState,
     timecodes: Option<&Timecodes>,
     st: &StaticExportGalleys,
-    strong_color: Color32,
     text_color: Color32,
+    hud_colors: &crate::hud::VisualsHudColors,
 ) {
     ui.add_space(8.0);
     ui.vertical(|ui| {
         ui.set_width(280.0);
-        ui.group(|ui| {
-            let _ = paint_galley_label_id(ui, &st.transform_heading, strong_color);
-            ui.add_space(4.0);
+        let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        let bg_slot = ui.painter().add(Shape::Noop);
+        let card_top = ui.cursor().min;
+        ui.add_space(4.0);
+        let _ = crate::hud::fast_paint_visuals_section_header(
+            ui,
+            &st.transform_heading,
+            hud_colors,
+            a11y,
+        );
+        ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                let in_id = paint_galley_label_id(ui, &st.input_fps_lbl, text_color);
-                let in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
-                ui.add_enabled(
-                    !in_vfr,
-                    egui::DragValue::new(&mut state.options.framerate.input_fps)
-                        .speed(0.01)
-                        .range(1.0..=240.0)
-                        .max_decimals(3),
-                )
-                .labelled_by(in_id);
-                if fast_btn(ui, timecodes.is_some() && !in_vfr, &st.from_video_btn)
-                    && let Some(tc) = timecodes
-                {
-                    state.options.framerate.input_fps = estimate_video_fps(tc);
-                }
-            });
-            let mut in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
-            if timecodes.is_some() {
-                let prev_in_vfr = in_vfr;
-                fast_checkbox(ui, &mut in_vfr, &st.input_vfr_chk);
-                if in_vfr != prev_in_vfr {
-                    state.options.framerate.mode = if in_vfr {
-                        FramerateTransformMode::VfrToCfr
-                    } else {
-                        FramerateTransformMode::CfrToCfr
-                    };
-                }
+        ui.horizontal(|ui| {
+            let in_id = paint_galley_label_id(ui, &st.input_fps_lbl, text_color);
+            let in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
+            ui.add_enabled(
+                !in_vfr,
+                egui::DragValue::new(&mut state.options.framerate.input_fps)
+                    .speed(0.01)
+                    .range(1.0..=240.0)
+                    .max_decimals(3),
+            )
+            .labelled_by(in_id);
+            if fast_btn(ui, timecodes.is_some() && !in_vfr, &st.from_video_btn)
+                && let Some(tc) = timecodes
+            {
+                state.options.framerate.input_fps = estimate_video_fps(tc);
             }
+        });
+        let mut in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
+        if timecodes.is_some() {
+            let prev_in_vfr = in_vfr;
+            fast_checkbox(ui, &mut in_vfr, &st.input_vfr_chk);
+            if in_vfr != prev_in_vfr {
+                state.options.framerate.mode = if in_vfr {
+                    FramerateTransformMode::VfrToCfr
+                } else {
+                    FramerateTransformMode::CfrToCfr
+                };
+            }
+        }
 
-            ui.add_space(4.0);
-            ui.horizontal_top(|ui| {
-                let _ = paint_galley_label_id(ui, &st.output_lbl, text_color);
-                ui.vertical(|ui| {
-                    let is_var = state.options.framerate.mode == FramerateTransformMode::CfrToVfr;
-                    if fast_radio(ui, is_var, timecodes.is_some(), &st.var_radio) {
-                        state.options.framerate.mode = FramerateTransformMode::CfrToVfr;
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            let _ = paint_galley_label_id(ui, &st.output_lbl, text_color);
+            ui.vertical(|ui| {
+                let is_var = state.options.framerate.mode == FramerateTransformMode::CfrToVfr;
+                if fast_radio(ui, is_var, timecodes.is_some(), &st.var_radio) {
+                    state.options.framerate.mode = FramerateTransformMode::CfrToVfr;
+                }
+                ui.horizontal(|ui| {
+                    let is_const = state.options.framerate.mode != FramerateTransformMode::CfrToVfr;
+                    if fast_radio(ui, is_const, true, &st.const_radio)
+                        && state.options.framerate.mode == FramerateTransformMode::CfrToVfr
+                    {
+                        state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
                     }
-                    ui.horizontal(|ui| {
-                        let is_const =
-                            state.options.framerate.mode != FramerateTransformMode::CfrToVfr;
-                        if fast_radio(ui, is_const, true, &st.const_radio)
-                            && state.options.framerate.mode == FramerateTransformMode::CfrToVfr
-                        {
-                            state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
-                        }
-                        ui.add_enabled(
-                            is_const,
-                            egui::DragValue::new(&mut state.options.framerate.output_fps)
-                                .speed(0.01)
-                                .range(1.0..=240.0)
-                                .max_decimals(3),
-                        );
-                    });
+                    ui.add_enabled(
+                        is_const,
+                        egui::DragValue::new(&mut state.options.framerate.output_fps)
+                            .speed(0.01)
+                            .range(1.0..=240.0)
+                            .max_decimals(3),
+                    );
                 });
             });
-
-            ui.add_space(4.0);
-            fast_checkbox(ui, &mut state.options.framerate.reverse, &st.reverse_chk);
         });
+
+        ui.add_space(4.0);
+        fast_checkbox(ui, &mut state.options.framerate.reverse, &st.reverse_chk);
+        ui.add_space(4.0);
+        let card_rect = egui::Rect::from_min_max(
+            card_top - egui::Vec2::new(4.0, 0.0),
+            egui::pos2(card_top.x + 280.0, ui.cursor().min.y),
+        );
+        crate::hud::finish_no_alloc_card_slot(ui, bg_slot, card_rect, hud_colors, 4.0);
     });
 }
 
@@ -2724,7 +2794,7 @@ fn show_microdvd_fps_list(
     confirm: &mut bool,
 ) -> bool {
     let mut list_row_focused = false;
-    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+    crate::hud::cyber_well_visuals(ui, |ui| {
         ScrollArea::vertical()
             .id_salt("hlouis_export_microdvd_fps_list")
             .min_scrolled_height(175.0)
@@ -2947,7 +3017,7 @@ pub fn show_export_dialog_with_runners(
         let cur_pass = ui.ctx().cumulative_pass_nr();
         let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
         cache.last_pass = cur_pass;
-        let strong_color = ui.visuals().strong_text_color();
+        let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
         let text_color = ui.visuals().text_color();
         let auto_desc_str = match state.pipeline_order.get(state.selected_filter) {
             Some(ExportPipelineSlot::Automation(id)) => state
@@ -2966,24 +3036,46 @@ pub fn show_export_dialog_with_runners(
         let auto_galleys = &cache.auto_filter_galleys;
 
         ui.add_enabled_ui(!has_submodal, |ui| {
+            let a11y =
+                cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(365.0);
 
-                    ui.group(|ui| {
-                        let _ = paint_galley_label_id(ui, &st.filters_heading, strong_color);
-                        show_export_filters_box(
-                            ui,
-                            state,
-                            st,
-                            auto_galleys,
-                            just_opened && !has_submodal,
-                        );
-                        ui.add_space(4.0);
-                        show_export_filter_buttons(ui, state, st);
-                        ui.add_space(4.0);
-                        show_export_desc_box(ui, state, st, cached_auto_desc.as_ref(), text_color);
-                    });
+                    let bg_slot = ui.painter().add(Shape::Noop);
+                    let card_top = ui.cursor().min;
+                    ui.add_space(4.0);
+                    let _ = crate::hud::fast_paint_visuals_section_header(
+                        ui,
+                        &st.filters_heading,
+                        &hud_colors,
+                        a11y,
+                    );
+                    show_export_filters_box(
+                        ui,
+                        state,
+                        st,
+                        auto_galleys,
+                        just_opened && !has_submodal,
+                        &hud_colors,
+                    );
+                    ui.add_space(4.0);
+                    show_export_filter_buttons(ui, state, st);
+                    ui.add_space(4.0);
+                    show_export_desc_box(
+                        ui,
+                        state,
+                        st,
+                        cached_auto_desc.as_ref(),
+                        text_color,
+                        &hud_colors,
+                    );
+                    ui.add_space(4.0);
+                    let card_rect = egui::Rect::from_min_max(
+                        card_top - egui::Vec2::new(4.0, 0.0),
+                        egui::pos2(card_top.x + 365.0, ui.cursor().min.y),
+                    );
+                    crate::hud::finish_no_alloc_card_slot(ui, bg_slot, card_rect, &hud_colors, 4.0);
 
                     ui.add_space(4.0);
                     fast_checkbox(
@@ -3046,7 +3138,7 @@ pub fn show_export_dialog_with_runners(
                 });
 
                 if show_fps {
-                    show_export_framerate_panel(ui, state, timecodes, st, strong_color, text_color);
+                    show_export_framerate_panel(ui, state, timecodes, st, text_color, &hud_colors);
                 }
             });
         });

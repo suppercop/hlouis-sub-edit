@@ -1,16 +1,17 @@
 //! Part 3 modal dialogs (`Select`, `Transform Framerate`, `Frame Accuracy Check`,
 //! and async opt-in `Check for Updates`).
 
+use crate::hud::{cyber_card, cyber_well};
 use crate::properties_help::HelpTopic;
 use crate::{
     ActiveDialog, DialogAction, DialogHostState, focus_first_on_open, labeled_drag_info,
     reserved_status_slot,
 };
 use dialogs_model::{DialogFieldKind, SelectActionKind, SelectMatchKind, ValidationError};
-use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui, Vec2};
+use egui::{ComboBox, DragValue, Margin, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use i18n_catalog::Catalog;
 use theme::Palette;
-use ui_theme::rgba;
+use ui_theme::{paint_cyber_elevation_edges, rgba, snap_rect_px};
 use version_check::{SemVer, SemVerWithPre, UpdateDialogState, UpdateStatus};
 
 const FPS_PRESETS: [(&str, f64); 8] = [
@@ -141,7 +142,7 @@ impl Default for UpdateCheckerUiState {
             },
             is_prerelease: false,
         });
-        let current_str = current.to_string();
+        let current_str = "HLouisSub Beta 18".to_owned();
         Self {
             current,
             dialog: UpdateDialogState::default(),
@@ -152,8 +153,8 @@ impl Default for UpdateCheckerUiState {
     }
 }
 
-/// Renders the remade Aegisub-style `Select` dialog (`~360x495`, 5 stacked `titled_group_box`
-/// sections, 4 equal footer buttons `[OK][Cancel][Apply][Help]`).
+/// Renders the remade Aegisub-style `Select` dialog (`~360x495`, 5 compact Tier 2 Cyber-HUD
+/// cards, 4 equal footer buttons `[OK][Cancel][Apply][Help]`).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn show_select_lines_dialog(
     ui: &mut Ui,
@@ -164,11 +165,30 @@ pub(crate) fn show_select_lines_dialog(
     let mut out = None;
     let d = &mut host.models.select_lines;
     let prev_space_y = ui.spacing().item_spacing.y;
-    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().item_spacing.y = 2.5;
+
+    let compact_card = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+        let mut frame = ui_theme::cyber_card_frame(palette);
+        frame.inner_margin = Margin::symmetric(8, 4);
+        let resp = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui_theme::paint_cyber_section_header(ui, palette, title);
+            ui.add_space(2.0);
+            body(ui);
+        });
+        let ppp = ui.ctx().pixels_per_point();
+        paint_cyber_elevation_edges(
+            ui.painter(),
+            snap_rect_px(resp.response.rect, ppp),
+            palette,
+            2,
+            4.0,
+        );
+    };
 
     // 1. Match
     let match_hdr = catalog.get("dlg-select-group-match").unwrap_or("Match");
-    ui_theme::titled_group_box(ui, match_hdr, |ui| {
+    compact_card(ui, match_hdr, &mut |ui| {
         ui.horizontal(|ui| {
             let match_lbl = catalog.get("dlg-select-match").unwrap_or("Matches");
             let not_match_lbl = catalog
@@ -185,7 +205,7 @@ pub(crate) fn show_select_lines_dialog(
 
     // 2. Mode
     let mode_hdr = catalog.get("dlg-select-group-mode").unwrap_or("Mode");
-    ui_theme::titled_group_box(ui, mode_hdr, |ui| {
+    compact_card(ui, mode_hdr, &mut |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.radio_value(
             &mut d.mode,
@@ -212,7 +232,7 @@ pub(crate) fn show_select_lines_dialog(
 
     // 3. In Field (one horizontal row)
     let field_hdr = catalog.get("dlg-select-group-field").unwrap_or("In Field");
-    ui_theme::titled_group_box(ui, field_hdr, |ui| {
+    compact_card(ui, field_hdr, &mut |ui| {
         ui.horizontal(|ui| {
             ui.radio_value(
                 &mut d.field,
@@ -241,7 +261,7 @@ pub(crate) fn show_select_lines_dialog(
     let kinds_hdr = catalog
         .get("dlg-select-group-kinds")
         .unwrap_or("Match dialogues/comments");
-    ui_theme::titled_group_box(ui, kinds_hdr, |ui| {
+    compact_card(ui, kinds_hdr, &mut |ui| {
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut d.match_dialogue,
@@ -256,7 +276,7 @@ pub(crate) fn show_select_lines_dialog(
 
     // 5. Action
     let action_hdr = catalog.get("dlg-select-group-action").unwrap_or("Action");
-    ui_theme::titled_group_box(ui, action_hdr, |ui| {
+    compact_card(ui, action_hdr, &mut |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.radio_value(
             &mut d.action,
@@ -428,6 +448,7 @@ fn fps_row(ui: &mut Ui, tf: &mut TransformFramerateDialogState, is_input: bool, 
 pub(crate) fn show_transform_framerate_dialog(
     ui: &mut Ui,
     host: &mut DialogHostState,
+    palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let mut out = None;
@@ -437,26 +458,42 @@ pub(crate) fn show_transform_framerate_dialog(
         tf.use_video_vfr_output = false;
     }
 
-    fps_row(ui, tf, true, catalog);
-    ui.add_space(4.0);
-    fps_row(ui, tf, false, catalog);
-    ui.add_space(6.0);
-    if ui
-        .button(
-            catalog
-                .get("dlg-tfps-reverse")
-                .unwrap_or("Reverse (swap Input/Output)"),
-        )
-        .clicked()
-    {
-        std::mem::swap(&mut tf.input_fps, &mut tf.output_fps);
-        std::mem::swap(&mut tf.use_video_vfr_input, &mut tf.use_video_vfr_output);
-    }
-    ui.add_space(4.0);
-    ui.small(
-        catalog.get("dlg-tfps-summary").unwrap_or(
-            r"Scales event Start/End timestamps and \t(...) / \move(...) / \fad(...) time tags atomically.",
-        ),
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-tfps-title")
+            .unwrap_or("Transform Framerate"),
+        |ui| {
+            fps_row(ui, tf, true, catalog);
+            ui.add_space(4.0);
+            fps_row(ui, tf, false, catalog);
+            ui.add_space(6.0);
+            if ui
+                .button(
+                    catalog
+                        .get("dlg-tfps-reverse")
+                        .unwrap_or("Reverse (swap Input/Output)"),
+                )
+                .clicked()
+            {
+                std::mem::swap(&mut tf.input_fps, &mut tf.output_fps);
+                std::mem::swap(&mut tf.use_video_vfr_input, &mut tf.use_video_vfr_output);
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        catalog.get("dlg-tfps-summary").unwrap_or(
+                            r"Scales event Start/End timestamps and \t(...) / \move(...) / \fad(...) time tags atomically.",
+                        ),
+                    )
+                    .small()
+                    .color(rgba(palette.text_secondary)),
+                )
+                .wrap(),
+            );
+        },
     );
     ui.add_space(6.0);
 
@@ -548,33 +585,42 @@ pub(crate) fn show_frame_check_dialog(
     let mut out = None;
     let fc = &mut host.frame_check;
 
-    if !fc.video_loaded {
-        ui.label(catalog.get("dlg-frame-check-no-video").unwrap_or(
-            "Open a video first to check frame accuracy against timecodes and subtitles.",
-        ));
-    } else if fc.checking {
-        ui.label(
-            catalog
-                .get("dlg-frame-check-checking")
-                .unwrap_or("Checking frames..."),
-        );
-    } else if let Some(err) = &fc.error {
-        ui.colored_label(rgba(palette.error), err);
-    } else if !fc.has_run {
-        ui.label(
-            catalog
-                .get("dlg-frame-check-not-run")
-                .unwrap_or("Click 'Run Check' to verify subtitle boundary frames against the active video timecodes."),
-        );
-    } else {
-        sync_frame_check_cache(fc, catalog);
-        let col = if fc.mismatches.is_empty() {
-            rgba(palette.grid_cps_ok)
-        } else {
-            rgba(palette.warning)
-        };
-        ui.colored_label(col, fc.summary_buf.as_str());
-    }
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-frame-check-title")
+            .unwrap_or("Frame Accuracy Check"),
+        |ui| {
+            if !fc.video_loaded {
+                ui.label(catalog.get("dlg-frame-check-no-video").unwrap_or(
+                    "Open a video first to check frame accuracy against timecodes and subtitles.",
+                ));
+            } else if fc.checking {
+                ui.label(
+                    catalog
+                        .get("dlg-frame-check-checking")
+                        .unwrap_or("Checking frames..."),
+                );
+            } else if let Some(err) = &fc.error {
+                ui.colored_label(rgba(palette.error), err);
+            } else if !fc.has_run {
+                ui.label(
+                    catalog
+                        .get("dlg-frame-check-not-run")
+                        .unwrap_or("Click 'Run Check' to verify subtitle boundary frames against the active video timecodes."),
+                );
+            } else {
+                sync_frame_check_cache(fc, catalog);
+                let col = if fc.mismatches.is_empty() {
+                    rgba(palette.grid_cps_ok)
+                } else {
+                    rgba(palette.warning)
+                };
+                ui.colored_label(col, fc.summary_buf.as_str());
+            }
+        },
+    );
 
     ui.add_space(6.0);
     if !fc.mismatches.is_empty() {
@@ -587,29 +633,31 @@ pub(crate) fn show_frame_check_dialog(
         let col_verdict = catalog
             .get("dlg-frame-check-col-verdict")
             .unwrap_or("Verdict");
-        ScrollArea::vertical()
-            .id_salt("frame_check_mismatches_scroll")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                egui::Grid::new("frame_check_mismatches_grid")
-                    .striped(true)
-                    .num_columns(4)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(col_line).strong());
-                        ui.label(RichText::new(col_bound).strong());
-                        ui.label(RichText::new(col_frame).strong());
-                        ui.label(RichText::new(col_verdict).strong());
-                        ui.end_row();
-                        for (idx, row) in fc.mismatches.iter().enumerate() {
-                            ui.label(fc.row_line_bufs.get(idx).map_or("", String::as_str));
-                            ui.label(&row.boundary);
-                            ui.label(fc.row_frame_bufs.get(idx).map_or("", String::as_str));
-                            ui.label(&row.verdict);
+        cyber_well(ui, palette, |ui| {
+            ScrollArea::vertical()
+                .id_salt("frame_check_mismatches_scroll")
+                .max_height(210.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("frame_check_mismatches_grid")
+                        .striped(true)
+                        .num_columns(4)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(col_line).strong());
+                            ui.label(RichText::new(col_bound).strong());
+                            ui.label(RichText::new(col_frame).strong());
+                            ui.label(RichText::new(col_verdict).strong());
                             ui.end_row();
-                        }
-                    });
-            });
+                            for (idx, row) in fc.mismatches.iter().enumerate() {
+                                ui.label(fc.row_line_bufs.get(idx).map_or("", String::as_str));
+                                ui.label(&row.boundary);
+                                ui.label(fc.row_frame_bufs.get(idx).map_or("", String::as_str));
+                                ui.label(&row.verdict);
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
     }
 
     ui.add_space(6.0);
@@ -697,12 +745,14 @@ fn show_update_status_body(
                     &latest.html_url,
                 );
             }
-            ScrollArea::vertical()
-                .id_salt("update_notes_scroll")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    ui.label(&latest.body);
-                });
+            cyber_well(ui, palette, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("update_notes_scroll")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        ui.label(&latest.body);
+                    });
+            });
         }
     }
 }
@@ -719,38 +769,45 @@ pub(crate) fn show_update_checker_dialog(
     let mut out = None;
     let uc = &mut host.update_checker;
 
-    ui.checkbox(
-        &mut uc.dialog.opt_in,
-        catalog
-            .get("update-opt-in")
-            .unwrap_or("Enable optional update checks (GitHub Releases)"),
+    cyber_card(
+        ui,
+        palette,
+        catalog.get("update-title").unwrap_or("Check for Updates"),
+        |ui| {
+            ui.checkbox(
+                &mut uc.dialog.opt_in,
+                catalog
+                    .get("update-opt-in")
+                    .unwrap_or("Enable optional update checks (GitHub Releases)"),
+            );
+            ui.add_space(4.0);
+
+            let buf = &mut uc.status_buf;
+            let cur_str = uc.current_str.as_str();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        uc.dialog.opt_in && !uc.checking,
+                        egui::Button::new(catalog.get("update-check-now").unwrap_or("Check Now")),
+                    )
+                    .clicked()
+                {
+                    out = Some(DialogAction::CheckUpdatesNow);
+                }
+                buf.clear();
+                if catalog.format_into("update-current-version", &[("version", cur_str)], buf) {
+                    ui.label(buf.as_str());
+                } else {
+                    buf.clear();
+                    let _ = write!(buf, "Current version: {cur_str}");
+                    ui.label(buf.as_str());
+                }
+            });
+
+            ui.add_space(4.0);
+            show_update_status_body(ui, uc, palette, catalog);
+        },
     );
-    ui.add_space(4.0);
-
-    let buf = &mut uc.status_buf;
-    let cur_str = uc.current_str.as_str();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                uc.dialog.opt_in && !uc.checking,
-                egui::Button::new(catalog.get("update-check-now").unwrap_or("Check Now")),
-            )
-            .clicked()
-        {
-            out = Some(DialogAction::CheckUpdatesNow);
-        }
-        buf.clear();
-        if catalog.format_into("update-current-version", &[("version", cur_str)], buf) {
-            ui.label(buf.as_str());
-        } else {
-            buf.clear();
-            let _ = write!(buf, "Current version: {cur_str}");
-            ui.label(buf.as_str());
-        }
-    });
-
-    ui.separator();
-    show_update_status_body(ui, uc, palette, catalog);
 
     ui.add_space(6.0);
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
@@ -872,5 +929,43 @@ mod tests {
         assert!(h.query_by_label("Invalid regular expression.").is_some());
         assert!(h.get_by_label("OK").accesskit_node().is_disabled());
         assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn update_checker_displays_beta18_brand_version() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cmds = commands::CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(crate::ActiveDialog::UpdateChecker);
+        let mut settings = settings::AppSettings::default();
+        let mut inited = false;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(crate::ActiveDialog::UpdateChecker.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ = crate::show_active_dialog(
+                    ui,
+                    &mut host,
+                    &mut settings,
+                    &cmds,
+                    None,
+                    &pal,
+                    &cat,
+                );
+            });
+        h.run();
+        assert!(
+            h.query_by_label("Current version: HLouisSub Beta 18")
+                .is_some(),
+            "Check for Updates must display HLouisSub Beta 18 instead of 0.1.0"
+        );
     }
 }

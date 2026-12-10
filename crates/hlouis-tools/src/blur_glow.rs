@@ -189,14 +189,21 @@ fn push_blur_glow_row(
         return Some(0);
     }
 
-    let cleaned = strip_matching_tags(before, |t| {
+    let cleaned_full = strip_matching_tags(before, |t| {
         matches!(
             t,
             "blur" | "bord" | "xbord" | "ybord" | "shad" | "xshad" | "yshad"
         ) || ((cfg.split_border || cfg.add_glow) && t == "1a")
     });
+    let cleaned_pfx = if cleaned_full.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(&cleaned_full)
+    } else {
+        0
+    };
+    let cleaned_no_prefix = &cleaned_full[cleaned_pfx..];
 
     let mut stacked: Vec<AssEvent> = Vec::with_capacity(4);
+    let mut take_cleaned = Some(cleaned_full.as_str());
     let glow_layer = orig_layer.saturating_sub(1);
     if cfg.add_glow {
         if cfg.double_glow {
@@ -207,7 +214,8 @@ fn push_blur_glow_row(
                 cfg.glow_spread * 1.75,
                 cfg.glow_blur * 1.6,
             );
-            stacked.push(make_layer_event(ev, &cleaned, &outer_tags, glow_layer));
+            let src = take_cleaned.take().unwrap_or(cleaned_no_prefix);
+            stacked.push(make_layer_event(ev, src, &outer_tags, glow_layer));
         }
         let glow_tags = build_glow_tags(
             cfg.glow_color_rgb,
@@ -215,12 +223,14 @@ fn push_blur_glow_row(
             cfg.glow_spread,
             cfg.glow_blur,
         );
-        stacked.push(make_layer_event(ev, &cleaned, &glow_tags, glow_layer));
+        let src = take_cleaned.take().unwrap_or(cleaned_no_prefix);
+        stacked.push(make_layer_event(ev, src, &glow_tags, glow_layer));
     }
 
     if cfg.split_border {
         let border_tags = build_border_tags(cfg);
-        stacked.push(make_layer_event(ev, &cleaned, &border_tags, orig_layer));
+        let src = take_cleaned.take().unwrap_or(cleaned_no_prefix);
+        stacked.push(make_layer_event(ev, src, &border_tags, orig_layer));
     }
 
     let core_cleaned = strip_matching_tags(before, |t| {
@@ -228,10 +238,20 @@ fn push_blur_glow_row(
             || (cfg.split_border
                 && matches!(t, "bord" | "xbord" | "ybord" | "shad" | "xshad" | "yshad"))
     });
+    let core_pfx = if core_cleaned.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(&core_cleaned)
+    } else {
+        0
+    };
+    let core_src = if take_cleaned.take().is_some() {
+        core_cleaned.as_str()
+    } else {
+        &core_cleaned[core_pfx..]
+    };
     let core_tags = build_core_tags(cfg);
     stacked.push(make_layer_event(
         ev,
-        &core_cleaned,
+        core_src,
         &core_tags,
         orig_layer.saturating_add(1),
     ));
@@ -400,5 +420,33 @@ mod tests {
         cmd.apply(&mut s).expect("apply");
         let sec = s.events_section().expect("sec");
         assert_eq!(sec.get_event(0).expect("glow").layer(), -6);
+    }
+
+    #[test]
+    fn opus_45_blur_glow_keeps_extradata_prefix_only_on_bottom_row() {
+        let mut s = ScriptFile::new_default();
+        let ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{=7}{\bord2\blur1}Sign",
+        );
+        s.ensure_events_section_mut().push_event(ev);
+
+        let cfg = BlurGlowConfig::default();
+        let (cmd, rep) = apply_blur_and_glow(&s, &[0], &cfg)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(rep.inserted_layers, 2);
+        cmd.apply(&mut s).expect("apply");
+        let texts: Vec<&str> = s.events().map(AssEvent::text).collect();
+        assert_eq!(texts.len(), 3);
+        assert!(
+            texts[0].starts_with("{=7}"),
+            "bottom row keeps extradata: {texts:?}"
+        );
+        assert!(
+            !texts[1].contains("{=7}") && !texts[2].contains("{=7}"),
+            "upper layers must not duplicate extradata prefix: {texts:?}"
+        );
     }
 }

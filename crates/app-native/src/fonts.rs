@@ -444,6 +444,27 @@ impl LibassRenderer {
         }
         Ok(Vec::new())
     }
+
+    /// Renders `script` at `time_ms` into coded `frame_rgba` (`width * height * 4`) using the
+    /// configured SAR and rotation transform, returning any error instead of discarding it.
+    pub fn try_render_over_frame(
+        &self,
+        script: &ScriptFile,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+        frame_rgba: &mut [u8],
+    ) -> Result<Vec<SubtitleBBox>, String> {
+        self.render_over_frame_transformed(
+            script,
+            time_ms,
+            width,
+            height,
+            self.sar.get(),
+            self.rotation_deg.get(),
+            frame_rgba,
+        )
+    }
 }
 
 impl SubtitleRenderer for LibassRenderer {
@@ -455,21 +476,24 @@ impl SubtitleRenderer for LibassRenderer {
         height: u32,
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox> {
-        match self.render_over_frame_transformed(
-            script,
-            time_ms,
-            width,
-            height,
-            self.sar.get(),
-            self.rotation_deg.get(),
-            frame_rgba,
-        ) {
+        match self.try_render_over_frame(script, time_ms, width, height, frame_rgba) {
             Ok(boxes) => boxes,
             Err(err) => {
                 eprintln!("libass render_over_frame error: {err}");
                 Vec::new()
             }
         }
+    }
+
+    fn try_render_over_frame(
+        &self,
+        script: &ScriptFile,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+        frame_rgba: &mut [u8],
+    ) -> Result<Vec<SubtitleBBox>, String> {
+        Self::try_render_over_frame(self, script, time_ms, width, height, frame_rgba)
     }
 }
 
@@ -616,6 +640,24 @@ mod tests {
         assert_eq!(
             unrotated_tl, 0,
             "unrotated top-left must stay untouched when rotated 90deg"
+        );
+    }
+
+    #[test]
+    fn opus21_libass_renderer_try_render_over_frame_propagates_errors() {
+        let script = ScriptFile::new_default();
+        let renderer = LibassRenderer::default();
+        let mut bad_buf = vec![0u8; 16];
+        let err = renderer
+            .try_render_over_frame(&script, 100, 64, 64, &mut bad_buf)
+            .expect_err("undersized frame buffer must surface an explicit render error");
+        assert_ne!(err, "");
+
+        let mut ok_buf = vec![0u8; 64 * 64 * 4];
+        assert!(
+            renderer
+                .try_render_over_frame(&script, 100, 64, 64, &mut ok_buf)
+                .is_ok()
         );
     }
 }

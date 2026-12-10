@@ -1,7 +1,7 @@
 //! Reusable Windows 11 / Aegisub-style modal dialog window frame, sunken list container,
 //! and right-aligned footer action buttons (`[OK] [Cancel] [Help]`).
 
-use crate::rgba;
+use crate::{rgba, snap_px, snap_rect_px};
 use egui::{
     Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect, Response, Role,
     Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
@@ -89,9 +89,11 @@ pub fn show_modal_dialog_window_with_min<R>(
         resizable,
         pal.dialog_bg.r > 128,
         rgba(pal.dialog_bg),
-        rgba(pal.panel_bg),
+        rgba(pal.elevated_card_bg),
         rgba(pal.border),
         rgba(pal.text_primary),
+        rgba(pal.elevated_top_highlight),
+        rgba(pal.cyber_header_accent),
         add_contents,
     )
 }
@@ -109,6 +111,12 @@ pub fn show_submodal_dialog_window<R>(
 ) -> (Option<R>, bool) {
     let visuals = ui.visuals();
     let is_light = visuals.window_fill.r() > 128;
+    let top_highlight = Color32::from_rgba_unmultiplied(
+        visuals.strong_text_color().r(),
+        visuals.strong_text_color().g(),
+        visuals.strong_text_color().b(),
+        if is_light { 24 } else { 36 },
+    );
     show_modal_with_colors(
         ui.ctx(),
         id,
@@ -122,6 +130,8 @@ pub fn show_submodal_dialog_window<R>(
         visuals.faint_bg_color,
         visuals.widgets.noninteractive.bg_stroke.color,
         visuals.strong_text_color(),
+        top_highlight,
+        visuals.hyperlink_color,
         add_contents,
     )
 }
@@ -140,6 +150,52 @@ pub fn clamped_modal_max_size(screen: Rect) -> Vec2 {
     }
 }
 
+fn paint_modal_close_button(
+    painter: &egui::Painter,
+    close_rect: Rect,
+    text_primary: Color32,
+    x_hovered: bool,
+    x_pressed: bool,
+) {
+    let x_color = if x_pressed || x_hovered {
+        let fill = if x_pressed {
+            Color32::from_rgb(177, 35, 22)
+        } else {
+            Color32::from_rgb(196, 43, 28)
+        };
+        painter.rect_filled(
+            close_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            fill,
+        );
+        Color32::WHITE
+    } else {
+        text_primary
+    };
+    let cx = close_rect.center();
+    let half = 5.0;
+    let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
+    painter.line_segment(
+        [
+            Pos2::new(cx.x - half, cx.y - half),
+            Pos2::new(cx.x + half, cx.y + half),
+        ],
+        x_stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(cx.x + half, cx.y - half),
+            Pos2::new(cx.x - half, cx.y + half),
+        ],
+        x_stroke,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_modal_title_bar(
     ui: &mut Ui,
@@ -149,20 +205,28 @@ fn paint_modal_title_bar(
     def_width: f32,
     min_bar_width: f32,
     clamp_to_def: bool,
-    panel_bg: Color32,
+    header_bg: Color32,
     border_col: Color32,
     text_primary: Color32,
+    top_highlight: Color32,
+    header_accent: Color32,
 ) -> (bool, Vec2) {
+    let ppp = ui.ctx().pixels_per_point();
+    let one_px = 1.0 / ppp.clamp(0.5, 16.0);
     let bar_w = if ui.is_sizing_pass() || clamp_to_def {
         def_width
     } else {
         ui.available_width().max(min_bar_width)
     };
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
+    let (raw_bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
+    let bar_rect = snap_rect_px(raw_bar_rect, ppp);
 
-    let close_rect = Rect::from_min_size(
-        Pos2::new(bar_rect.max.x - 46.0, bar_rect.min.y),
-        Vec2::new(46.0, 30.0),
+    let close_rect = snap_rect_px(
+        Rect::from_min_size(
+            Pos2::new(bar_rect.max.x - 46.0, bar_rect.min.y),
+            Vec2::new(46.0, 30.0),
+        ),
+        ppp,
     );
     let close_resp = ui.interact(close_rect, id.with("close_x"), Sense::click());
     close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_label));
@@ -184,62 +248,46 @@ fn paint_modal_title_bar(
                 sw: 0,
                 se: 0,
             },
-            panel_bg,
+            header_bg,
         );
+        // Tier 3 top glass highlight + Accel World chamfered header accent trim.
+        let hi_y = snap_px(bar_rect.min.y + one_px * 1.5, ppp);
         painter.line_segment(
             [
-                Pos2::new(bar_rect.min.x, bar_rect.max.y),
-                Pos2::new(bar_rect.max.x, bar_rect.max.y),
+                Pos2::new(bar_rect.min.x + 5.0, hi_y),
+                Pos2::new((close_rect.min.x - 2.0).max(bar_rect.min.x + 5.0), hi_y),
             ],
-            Stroke::new(1.0, border_col),
+            Stroke::new(one_px, top_highlight),
+        );
+        let accent_bar_x = snap_px(bar_rect.min.x + 4.0, ppp);
+        let accent_rect = Rect::from_min_max(
+            Pos2::new(accent_bar_x, snap_px(bar_rect.min.y + 7.0, ppp)),
+            Pos2::new(
+                snap_px(accent_bar_x + 2.5, ppp),
+                snap_px(bar_rect.max.y - 7.0, ppp),
+            ),
+        );
+        painter.rect_filled(accent_rect, CornerRadius::same(1), header_accent);
+
+        let sep_y = snap_px(bar_rect.max.y, ppp);
+        painter.line_segment(
+            [
+                Pos2::new(bar_rect.min.x, sep_y),
+                Pos2::new(bar_rect.max.x, sep_y),
+            ],
+            Stroke::new(one_px, border_col),
         );
 
-        let x_color = if x_pressed || x_hovered {
-            let fill = if x_pressed {
-                Color32::from_rgb(177, 35, 22)
-            } else {
-                Color32::from_rgb(196, 43, 28)
-            };
-            painter.rect_filled(
-                close_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 6,
-                    sw: 0,
-                    se: 0,
-                },
-                fill,
-            );
-            Color32::WHITE
-        } else {
-            text_primary
-        };
-        let cx = close_rect.center();
-        let half = 5.0;
-        let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
-        painter.line_segment(
-            [
-                Pos2::new(cx.x - half, cx.y - half),
-                Pos2::new(cx.x + half, cx.y + half),
-            ],
-            x_stroke,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(cx.x + half, cx.y - half),
-                Pos2::new(cx.x - half, cx.y + half),
-            ],
-            x_stroke,
-        );
+        paint_modal_close_button(painter, close_rect, text_primary, x_hovered, x_pressed);
 
         let title_clip = Rect::from_min_max(
-            Pos2::new(bar_rect.min.x + 12.0, bar_rect.min.y),
+            Pos2::new(snap_px(bar_rect.min.x + 12.0, ppp), bar_rect.min.y),
             Pos2::new(
-                (close_rect.min.x - 8.0).max(bar_rect.min.x + 12.0),
+                snap_px((close_rect.min.x - 8.0).max(bar_rect.min.x + 12.0), ppp),
                 bar_rect.max.y,
             ),
         );
-        let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+        let text_y = snap_px(bar_rect.center().y - title_galley.size().y * 0.5, ppp);
         painter.with_clip_rect(title_clip).galley(
             Pos2::new(title_clip.min.x, text_y),
             title_galley,
@@ -276,16 +324,21 @@ fn paint_modal_backdrop(ctx: &egui::Context, id: Id, screen: egui::Rect, is_ligh
         });
 }
 
-fn build_modal_window_frame(ctx: &egui::Context, dialog_bg: Color32, border_col: Color32) -> Frame {
+fn build_modal_window_frame(
+    ctx: &egui::Context,
+    is_light: bool,
+    dialog_bg: Color32,
+    border_col: Color32,
+) -> Frame {
     Frame::window(ctx.global_style().as_ref())
         .fill(dialog_bg)
         .stroke(Stroke::new(1.0, border_col))
         .corner_radius(CornerRadius::same(6))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 12,
+            offset: [0, 6],
+            blur: 16,
             spread: 0,
-            color: Color32::from_black_alpha(32),
+            color: Color32::from_black_alpha(if is_light { 36 } else { 80 }),
         })
         .inner_margin(Margin::ZERO)
 }
@@ -348,9 +401,11 @@ fn show_modal_with_colors<R>(
     resizable: bool,
     is_light: bool,
     dialog_bg: Color32,
-    panel_bg: Color32,
+    header_bg: Color32,
     border_col: Color32,
     text_primary: Color32,
+    top_highlight: Color32,
+    header_accent: Color32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (Option<R>, bool) {
     let screen = ctx.content_rect();
@@ -360,15 +415,17 @@ fn show_modal_with_colors<R>(
         paint_modal_backdrop(ctx, id, screen, is_light);
     }
 
+    let ppp = ctx.pixels_per_point();
     let (max_win, eff_min, init_size, clamped_default) =
         compute_modal_layout(screen, has_screen, def_size, min_size);
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
     let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
     let clamp_size = pos_state.size.max(eff_min).min(max_win);
-    let win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
+    let raw_win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
+    let win_pos = Pos2::new(snap_px(raw_win_pos.x, ppp), snap_px(raw_win_pos.y, ppp));
 
-    let frame = build_modal_window_frame(ctx, dialog_bg, border_col);
+    let frame = build_modal_window_frame(ctx, is_light, dialog_bg, border_col);
 
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
@@ -403,9 +460,11 @@ fn show_modal_with_colors<R>(
             init_size.x,
             min_bar_width,
             clamp_initial_width,
-            panel_bg,
+            header_bg,
             border_col,
             text_primary,
+            top_highlight,
+            header_accent,
         );
         closed_x = x_hit;
         drag_delta = bar_drag;

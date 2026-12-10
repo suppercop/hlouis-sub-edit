@@ -53,6 +53,7 @@ pub struct NativeVideo {
     gpu: Option<GpuPreview>,
     hdr_surface: Option<HdrSurface>,
     display_rotation_deg: i32,
+    manual_rotation_override: Option<i32>,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
     sar: (u32, u32),
@@ -246,6 +247,7 @@ impl NativeVideo {
             gpu,
             hdr_surface,
             display_rotation_deg: 0,
+            manual_rotation_override: None,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
             sar: (1, 1),
@@ -278,6 +280,33 @@ impl NativeVideo {
     #[must_use]
     pub const fn hw_accel_d3d11va(&self) -> bool {
         self.hw_accel_d3d11va
+    }
+
+    /// Sets or clears a manual clockwise display rotation override (`0/90/180/270` degrees),
+    /// synchronizing both snapshots and the background subtitle compositor (`Opus #27`).
+    pub fn set_manual_rotation_override(&mut self, rotation_deg: Option<i32>) {
+        let normalized = rotation_deg.map(|d| d.rem_euclid(360));
+        if self.manual_rotation_override != normalized {
+            self.manual_rotation_override = normalized;
+            let _ = self.handle.set_display_rotation_override(normalized);
+        }
+    }
+
+    /// Effective clockwise display rotation in degrees (`0`, `90`, `180`, `270`), preferring any
+    /// manual rotation override over the stream Display Matrix angle (`Opus #27`).
+    #[must_use]
+    pub const fn effective_rotation_deg(&self) -> i32 {
+        match self.manual_rotation_override {
+            Some(deg) => deg.rem_euclid(360),
+            None => self.display_rotation_deg.rem_euclid(360),
+        }
+    }
+
+    /// Clockwise rotation in degrees already baked into images returned by
+    /// [`VideoProvider::capture_snapshot_rgba`] (`Opus #27`).
+    #[must_use]
+    pub const fn snapshot_applied_rotation_deg(&self) -> i32 {
+        self.effective_rotation_deg()
     }
 
     /// Invalidates the cached static header state so the next playback subtitle update performs a
@@ -2203,6 +2232,7 @@ impl VideoProvider for NativeVideo {
         if !self.presented_frame_exact(frame) {
             self.wait_exact_frame_for_snapshot(frame);
         }
+        let rot_deg = self.effective_rotation_deg();
         if let Some(ref f) = self.latest
             && f.frame_index == frame as usize
         {
@@ -2210,12 +2240,11 @@ impl VideoProvider for NativeVideo {
                 let w = usize::try_from(f.width).ok()?;
                 let h = usize::try_from(f.height).ok()?;
                 let rgba = render_ready_yuv_full_rgba(f, yuv, w, h, !raw)?;
-                let (rw, rh, rot) =
-                    rotate_rgba_cw(f.width, f.height, rgba, self.display_rotation_deg);
+                let (rw, rh, rot) = rotate_rgba_cw(f.width, f.height, rgba, rot_deg);
                 return Some(if raw {
                     (rw, rh, rot)
                 } else {
-                    apply_anamorphic_sar_snapshot(rw, rh, rot, self.sar, self.display_rotation_deg)
+                    apply_anamorphic_sar_snapshot(rw, rh, rot, self.sar, rot_deg)
                 });
             }
             let expected = usize::try_from(self.width)
@@ -2232,19 +2261,17 @@ impl VideoProvider for NativeVideo {
                 && expected.is_some_and(|exp| exp > 0 && f.software_rgba().len() == exp)
             {
                 let rgba = f.software_rgba().to_vec();
-                let (rw, rh, rot) =
-                    rotate_rgba_cw(self.width, self.height, rgba, self.display_rotation_deg);
+                let (rw, rh, rot) = rotate_rgba_cw(self.width, self.height, rgba, rot_deg);
                 return Some(apply_anamorphic_sar_snapshot(
-                    rw,
-                    rh,
-                    rot,
-                    self.sar,
-                    self.display_rotation_deg,
+                    rw, rh, rot, self.sar, rot_deg,
                 ));
             }
         }
         if !raw {
             return None;
+        }
+        if let Some((sw_w, sw_h, rgba)) = self.handle.snapshot_clean_sw_rgba(frame as usize) {
+            return Some(rotate_rgba_cw(sw_w, sw_h, rgba, rot_deg));
         }
         let expected = usize::try_from(self.width)
             .ok()
@@ -2257,12 +2284,7 @@ impl VideoProvider for NativeVideo {
         let mut src = self.raw_frame_source()?;
         let mut buf = Vec::new();
         if src.read_raw_rgba_frame(frame, &mut buf) && buf.len() == expected {
-            return Some(rotate_rgba_cw(
-                self.width,
-                self.height,
-                buf,
-                self.display_rotation_deg,
-            ));
+            return Some(rotate_rgba_cw(self.width, self.height, buf, rot_deg));
         }
         None
     }
@@ -2395,7 +2417,13 @@ impl VideoProvider for NativeVideo {
         )
     }
     fn display_rotation_deg(&self) -> i32 {
-        self.display_rotation_deg
+        self.effective_rotation_deg()
+    }
+    fn set_manual_rotation_override(&mut self, rotation_deg: Option<i32>) {
+        Self::set_manual_rotation_override(self, rotation_deg);
+    }
+    fn snapshot_applied_rotation_deg(&self) -> i32 {
+        Self::snapshot_applied_rotation_deg(self)
     }
     fn set_hdr_display_mode(&mut self, mode: settings::HdrDisplayMode) {
         if self.hdr_mode != mode {
@@ -3723,6 +3751,7 @@ mod tests {
             gpu: None,
             hdr_surface: None,
             display_rotation_deg: 0,
+            manual_rotation_override: None,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Off,
             sar: (1, 1),
@@ -3850,5 +3879,71 @@ mod tests {
         )
         .unwrap();
         assert!(patch.iter().all(|&px| px == [255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn opus27_capture_snapshot_180_and_square_90_rotations_apply_once_with_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing_rot.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+
+        // 180-degree rotation preserves dims (W x H == coded W x H) and rotates pixels once.
+        let (w, h) = (6u32, 4u32);
+        let mut sw = vec![0u8; (w * h * 4) as usize];
+        sw[0..4].copy_from_slice(&[250, 10, 20, 255]); // Top-left coded marker
+        provider.width = w;
+        provider.height = h;
+        provider.frame_count = 1;
+        provider.display_rotation_deg = 180;
+        provider.latest = Some(ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: w,
+            height: h,
+            rgba: sw,
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        });
+        assert_eq!(provider.effective_rotation_deg(), 180);
+        assert_eq!(provider.snapshot_applied_rotation_deg(), 180);
+        let (rw, rh, snap180) = provider.capture_snapshot_rgba(0, false).unwrap();
+        assert_eq!((rw, rh), (w, h));
+        // Top-left (0, 0) rotated 180 CW lands at bottom-right (w-1, h-1).
+        let br_off = ((h as usize - 1) * w as usize + (w as usize - 1)) * 4;
+        assert_eq!(&snap180[br_off..br_off + 4], &[250, 10, 20, 255]);
+        assert_eq!(&snap180[0..4], &[0, 0, 0, 0]);
+
+        // Square video (4x4) with manual rotation override 90 CW overrides stream 180 and rotates once.
+        let sq = 4u32;
+        let mut sq_rgba = vec![0u8; (sq * sq * 4) as usize];
+        sq_rgba[0..4].copy_from_slice(&[11, 22, 33, 255]); // Top-left coded marker
+        provider.width = sq;
+        provider.height = sq;
+        provider.latest.as_mut().unwrap().width = sq;
+        provider.latest.as_mut().unwrap().height = sq;
+        provider.latest.as_mut().unwrap().rgba = sq_rgba;
+        provider.set_manual_rotation_override(Some(90));
+        assert_eq!(provider.display_rotation_deg(), 90);
+        assert_eq!(provider.snapshot_applied_rotation_deg(), 90);
+        let (w90, h90, snap90) = provider.capture_snapshot_rgba(0, false).unwrap();
+        assert_eq!((w90, h90), (sq, sq));
+        // Top-left (0, 0) rotated 90 CW lands at top-right (sq-1, 0).
+        let tr_off = (sq as usize - 1) * 4;
+        assert_eq!(&snap90[tr_off..tr_off + 4], &[11, 22, 33, 255]);
+        assert_eq!(&snap90[0..4], &[0, 0, 0, 0]);
+
+        provider.set_manual_rotation_override(None);
+        assert_eq!(provider.effective_rotation_deg(), 180);
     }
 }

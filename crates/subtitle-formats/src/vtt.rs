@@ -462,6 +462,51 @@ fn has_vtt_special_bytes(bytes: &[u8]) -> bool {
         .any(|&b| matches!(b, b'{' | b'\\' | b'&' | b'<' | b'>' | b'\n' | b'\r'))
 }
 
+fn apply_vtt_override_block(
+    body: &str,
+    block_start: usize,
+    w: &mut VttCueWriter,
+    drawing_level: &mut u32,
+    out: &mut String,
+) -> usize {
+    let (next_i, _) = scan_override_block(body, block_start, |item| {
+        let RawOverrideItem::Tag { name, raw_args } = item else {
+            return;
+        };
+        let raw_arg = raw_args.trim();
+        match name {
+            "b" => {
+                let on =
+                    raw_arg == "1" || raw_arg.parse::<i32>().is_ok_and(|v| !(0..600).contains(&v));
+                w.set_want(VttTag::Bold, on);
+            }
+            "i" => {
+                w.set_want(VttTag::Italic, raw_arg.parse::<i32>().is_ok_and(|v| v != 0));
+            }
+            "u" => {
+                w.set_want(
+                    VttTag::Underline,
+                    raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
+                );
+            }
+            "p" => {
+                if raw_arg.is_empty() {
+                    *drawing_level = 0;
+                } else if let Ok(v) = raw_arg.parse::<i32>() {
+                    *drawing_level = v.max(0).cast_unsigned();
+                }
+            }
+            "r" => {
+                *drawing_level = 0;
+                w.close_all(out);
+            }
+            _ => {}
+        }
+    });
+    w.close_unwanted(out);
+    next_i
+}
+
 /// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
 /// converts `\b`/`\i`/`\u` into `<b>`/`<i>`/`<u>`, `\h` into `' '`, `\N`/`\n` into `\n`,
 /// drops `{=id}` extradata prefixes, unsupported ASS tags, and `\p>0` drawings, escapes `-->`
@@ -490,42 +535,16 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
 
     while i < len {
         if bytes[i] == b'{' {
-            let (next_i, _) = scan_override_block(body, i + 1, |item| {
-                let RawOverrideItem::Tag { name, raw_args } = item else {
-                    return;
-                };
-                let raw_arg = raw_args.trim();
-                match name {
-                    "b" => {
-                        let on = raw_arg == "1"
-                            || raw_arg.parse::<i32>().is_ok_and(|v| !(0..600).contains(&v));
-                        w.set_want(VttTag::Bold, on);
-                    }
-                    "i" => {
-                        w.set_want(VttTag::Italic, raw_arg.parse::<i32>().is_ok_and(|v| v != 0));
-                    }
-                    "u" => {
-                        w.set_want(
-                            VttTag::Underline,
-                            raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
-                        );
-                    }
-                    "p" => {
-                        if raw_arg.is_empty() {
-                            drawing_level = 0;
-                        } else if let Ok(v) = raw_arg.parse::<i32>() {
-                            drawing_level = v.max(0).cast_unsigned();
-                        }
-                    }
-                    "r" => {
-                        drawing_level = 0;
-                        w.close_all(out);
-                    }
-                    _ => {}
+            if !bytes[i + 1..].contains(&b'}') {
+                // Unclosed `{`: ASS/libass renders literal text (unless inside drawing mode).
+                if drawing_level > 0 {
+                    break;
                 }
-            });
-            w.close_unwanted(out);
-            i = next_i;
+                w.push_single_line_text("{", out);
+                i += 1;
+                continue;
+            }
+            i = apply_vtt_override_block(body, i + 1, &mut w, &mut drawing_level, out);
             continue;
         }
         if drawing_level > 0 {
@@ -776,5 +795,19 @@ mod tests {
                 .any(|w| w.contains("U+FFFD") || w.contains("invalid")),
             "expected invalid UTF-8 warning, got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn opus_46_vtt_export_preserves_unclosed_brace_as_literal() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                r"Note: set {x\Nnext",
+            ));
+        let vtt = write_vtt(&script);
+        assert!(vtt.contains("Note: set {x\nnext"), "got: {vtt:?}");
     }
 }

@@ -20,9 +20,11 @@ pub use icon_atlas::{
     IconAtlasBuilder, IconColors, IconSlot, slot_uv, slot_uv_grid_inset, slot_uv_inset,
 };
 pub use spring::{
-    SPRING_DAMPING, SPRING_DISABLED_OPACITY, SPRING_HOVER_SCALE, SPRING_PRESS_SCALE,
-    SPRING_PRESS_SINK_PX, SPRING_STIFFNESS, SpringVisuals, paint_spring_pill,
-    paint_spring_pill_shapes, show_spring_atlas_button, spring_icon_rect, step_spring_button,
+    CRIT_SPRING_DAMPING_RATIO, CRIT_SPRING_OMEGA_N, SPRING_DAMPING, SPRING_DISABLED_OPACITY,
+    SPRING_HOVER_SCALE, SPRING_PRESS_SCALE, SPRING_PRESS_SINK_PX, SPRING_STIFFNESS, SpringVisuals,
+    eval_modal_open_spring, eval_popup_open_spring, eval_tab_transition_spring, eval_toggle_spring,
+    paint_spring_pill, paint_spring_pill_shapes, show_spring_atlas_button, spring_icon_rect,
+    step_spring_button,
 };
 
 pub use color_picker::{
@@ -37,9 +39,10 @@ pub use fonts::{
     BUNDLED_MONO_FONT_BYTES, BUNDLED_MONO_FONT_NAME, BUNDLED_UI_DARK_FONT_BYTES,
     BUNDLED_UI_DARK_FONT_NAME, BUNDLED_UI_FONT_BYTES, BUNDLED_UI_FONT_NAME,
     BUNDLED_UI_LIGHT_FONT_BYTES, BUNDLED_UI_LIGHT_FONT_NAME, DEFAULT_UI_FONT_NAME,
-    EDIT_BOX_FONT_FAMILY_NAME, FontConfig, GRID_FONT_FAMILY_NAME, active_font_definitions,
-    apply_background_font_definitions, apply_polarity_to_font_definitions,
-    build_fast_font_definitions, build_fast_font_definitions_for_polarity, build_font_definitions,
+    EDIT_BOX_FONT_FAMILY_NAME, FontConfig, GRID_FONT_FAMILY_NAME, MAX_PREVIEW_FONT_FAMILIES,
+    PreviewFontState, active_font_definitions, apply_background_font_definitions,
+    apply_polarity_to_font_definitions, build_fast_font_definitions,
+    build_fast_font_definitions_for_polarity, build_font_definitions,
     build_font_definitions_for_polarity, bundled_ui_font_key, default_cjk_vi_fallback_candidates,
     default_windows_mono_font_candidates, default_windows_ui_font_candidates,
     ensure_preview_font_family, install_font_definitions, installed_system_font_families,
@@ -72,13 +75,15 @@ use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 pub const MAX_ANIMATION_SECS: f32 = 0.12;
 
 /// Converts [`theme::Rgba8`] into [`egui::Color32`] with zero allocations.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[must_use]
 pub fn rgba(c: Rgba8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn sanitize_ppp(pixels_per_point: f32) -> f32 {
     if pixels_per_point.is_finite() {
         pixels_per_point.clamp(0.5, 16.0)
@@ -88,14 +93,469 @@ fn sanitize_ppp(pixels_per_point: f32) -> f32 {
 }
 
 /// Snaps a logical coordinate to the nearest physical pixel center for crisp 1-px lines at any DPI.
-#[inline]
+#[allow(clippy::inline_always, clippy::float_cmp)]
+#[inline(always)]
 #[must_use]
 pub fn snap_px(coord: f32, pixels_per_point: f32) -> f32 {
     if !coord.is_finite() {
         return 0.0;
     }
     let ppp = sanitize_ppp(pixels_per_point);
-    (coord * ppp).round() / ppp
+    if ppp == 1.0 {
+        coord.round()
+    } else if ppp == 2.0 {
+        (coord * 2.0).round() * 0.5
+    } else {
+        (coord * ppp).round() / ppp
+    }
+}
+
+/// Snaps all four edges of `rect` to integer physical pixels at `ppp` (`pixels_per_point`)
+/// so borders, text baselines, and Cyber-HUD hairlines never blur at 100%–200% DPI.
+#[allow(clippy::inline_always, clippy::float_cmp)]
+#[inline(always)]
+#[must_use]
+pub fn snap_rect_px(rect: egui::Rect, ppp: f32) -> egui::Rect {
+    if !rect.is_finite() {
+        return rect;
+    }
+    let scale = sanitize_ppp(ppp);
+    if scale == 1.0 {
+        let min_x = rect.min.x.round();
+        let min_y = rect.min.y.round();
+        let max_x = rect.max.x.round().max(min_x);
+        let max_y = rect.max.y.round().max(min_y);
+        return egui::Rect::from_min_max(
+            egui::Pos2::new(min_x, min_y),
+            egui::Pos2::new(max_x, max_y),
+        );
+    }
+    if scale == 2.0 {
+        let min_x = (rect.min.x * 2.0).round() * 0.5;
+        let min_y = (rect.min.y * 2.0).round() * 0.5;
+        let max_x = ((rect.max.x * 2.0).round() * 0.5).max(min_x);
+        let max_y = ((rect.max.y * 2.0).round() * 0.5).max(min_y);
+        return egui::Rect::from_min_max(
+            egui::Pos2::new(min_x, min_y),
+            egui::Pos2::new(max_x, max_y),
+        );
+    }
+    let min_x = (rect.min.x * scale).round() / scale;
+    let min_y = (rect.min.y * scale).round() / scale;
+    let max_x = ((rect.max.x * scale).round() / scale).max(min_x);
+    let max_y = ((rect.max.y * scale).round() / scale).max(min_y);
+    egui::Rect::from_min_max(egui::Pos2::new(min_x, min_y), egui::Pos2::new(max_x, max_y))
+}
+
+#[inline]
+const fn palette_is_dark(pal: &Palette) -> bool {
+    (pal.panel_bg.r as u16 + pal.panel_bg.g as u16 + pal.panel_bg.b as u16) < 384
+}
+
+/// Tier 3 Cyber-HUD modal / floating dialog outer frame with crisp border & subtle elevation shadow.
+pub fn cyber_dialog_frame(palette: &Palette) -> egui::Frame {
+    let shadow_alpha = if palette_is_dark(palette) { 80 } else { 36 };
+    egui::Frame::NONE
+        .fill(rgba(palette.dialog_bg))
+        .stroke(Stroke::new(1.0, rgba(palette.border)))
+        .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        })
+        .inner_margin(Margin::ZERO)
+}
+
+/// Tier 2 Cyber-HUD grouped card / raised toolbar section frame.
+pub fn cyber_card_frame(palette: &Palette) -> egui::Frame {
+    let shadow_alpha = if palette_is_dark(palette) { 40 } else { 16 };
+    egui::Frame::NONE
+        .fill(rgba(palette.elevated_card_bg))
+        .stroke(Stroke::new(1.0, rgba(palette.border)))
+        .corner_radius(CornerRadius::same(4))
+        .shadow(egui::Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        })
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
+/// Tier 0 Cyber-HUD recessed list / preview / input well frame.
+pub fn cyber_well_frame(palette: &Palette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(rgba(palette.grid_bg))
+        .stroke(Stroke::new(1.0, rgba(palette.border)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::same(6))
+}
+
+#[inline]
+fn scale_rgba_alpha(c: Rgba8, num: u16, den: u16) -> Color32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let a = ((u16::from(c.a) * num) / den).min(255) as u8;
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, a)
+}
+
+/// Appends snapped Tier 0..3 top/bottom axis-aligned elevation edges into `out` (`0` painter locks).
+#[inline]
+pub fn push_cyber_elevation_edges_ppp(
+    out: &mut Vec<egui::Shape>,
+    rect: egui::Rect,
+    ppp: f32,
+    palette: &Palette,
+    tier: u8,
+    rounding: f32,
+) {
+    if !rect.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let ppp = sanitize_ppp(ppp);
+    let r = snap_rect_px(rect, ppp);
+    let one_px = 1.0 / ppp;
+    let half = one_px * 0.5;
+    let safe_round = if rounding.is_finite() {
+        rounding.clamp(0.0, 12.0)
+    } else {
+        0.0
+    };
+    let x_pad = (safe_round * 0.45).max(one_px);
+    let x0 = r.min.x + x_pad;
+    let x1 = r.max.x - x_pad;
+    if x1 <= x0 {
+        return;
+    }
+    let top_y = snap_px(r.min.y + one_px, ppp) + half;
+    let bot_y = snap_px(r.max.y - one_px * 2.0, ppp) + half;
+    if bot_y <= top_y {
+        return;
+    }
+
+    let (top_col, bot_col) = match tier {
+        0 => (
+            rgba(palette.well_inner_shadow),
+            scale_rgba_alpha(palette.elevated_top_highlight, 1, 2),
+        ),
+        1 => (
+            scale_rgba_alpha(palette.elevated_top_highlight, 1, 3),
+            scale_rgba_alpha(palette.well_inner_shadow, 1, 3),
+        ),
+        2 => (
+            rgba(palette.elevated_top_highlight),
+            scale_rgba_alpha(palette.well_inner_shadow, 3, 4),
+        ),
+        _ => (
+            rgba(palette.elevated_top_highlight),
+            rgba(palette.well_inner_shadow),
+        ),
+    };
+    out.push(egui::Shape::line_segment(
+        [egui::Pos2::new(x0, top_y), egui::Pos2::new(x1, top_y)],
+        Stroke::new(one_px, top_col),
+    ));
+    out.push(egui::Shape::line_segment(
+        [egui::Pos2::new(x0, bot_y), egui::Pos2::new(x1, bot_y)],
+        Stroke::new(one_px, bot_col),
+    ));
+}
+
+/// Paints snapped Tier 0..3 top/bottom axis-aligned elevation edges directly onto `painter`
+/// using caller-supplied `ppp` (`0` context locks, `0` stack `Shape` copies).
+#[inline]
+pub fn paint_cyber_elevation_edges_ppp(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    ppp: f32,
+    palette: &Palette,
+    tier: u8,
+    rounding: f32,
+) {
+    if !rect.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let ppp = sanitize_ppp(ppp);
+    let r = snap_rect_px(rect, ppp);
+    let one_px = 1.0 / ppp;
+    let half = one_px * 0.5;
+    let safe_round = if rounding.is_finite() {
+        rounding.clamp(0.0, 12.0)
+    } else {
+        0.0
+    };
+    let x_pad = (safe_round * 0.45).max(one_px);
+    let x0 = r.min.x + x_pad;
+    let x1 = r.max.x - x_pad;
+    if x1 <= x0 {
+        return;
+    }
+    let top_y = snap_px(r.min.y + one_px, ppp) + half;
+    let bot_y = snap_px(r.max.y - one_px * 2.0, ppp) + half;
+    if bot_y <= top_y {
+        return;
+    }
+
+    let (top_col, bot_col) = match tier {
+        0 => (
+            rgba(palette.well_inner_shadow),
+            scale_rgba_alpha(palette.elevated_top_highlight, 1, 2),
+        ),
+        1 => (
+            scale_rgba_alpha(palette.elevated_top_highlight, 1, 3),
+            scale_rgba_alpha(palette.well_inner_shadow, 1, 3),
+        ),
+        2 => (
+            rgba(palette.elevated_top_highlight),
+            scale_rgba_alpha(palette.well_inner_shadow, 3, 4),
+        ),
+        _ => (
+            rgba(palette.elevated_top_highlight),
+            rgba(palette.well_inner_shadow),
+        ),
+    };
+    painter.extend([
+        egui::Shape::line_segment(
+            [egui::Pos2::new(x0, top_y), egui::Pos2::new(x1, top_y)],
+            Stroke::new(one_px, top_col),
+        ),
+        egui::Shape::line_segment(
+            [egui::Pos2::new(x0, bot_y), egui::Pos2::new(x1, bot_y)],
+            Stroke::new(one_px, bot_col),
+        ),
+    ]);
+}
+
+/// Appends a pre-cached Cyber-HUD section header directly into `out` when `galley` fits within
+/// `raw_rect` without clipping (`0` painter locks, `0` allocs). Returns `false` if text needs
+/// clipping (caller should call [`fast_paint_cyber_section_header_in_rect`]).
+#[allow(clippy::too_many_arguments)]
+pub fn push_cyber_section_header_in_rect(
+    out: &mut Vec<egui::Shape>,
+    ui: &mut egui::Ui,
+    raw_rect: egui::Rect,
+    ppp: f32,
+    palette: &Palette,
+    galley: &Arc<egui::Galley>,
+    a11y: bool,
+) -> bool {
+    if !ui.is_rect_visible(raw_rect) {
+        return true;
+    }
+    let ppp = sanitize_ppp(ppp);
+    let one_px = 1.0 / ppp;
+    let rect = snap_rect_px(raw_rect, ppp);
+    let bar_top = snap_px(rect.min.y + 3.0, ppp);
+    let bar_bot = snap_px(rect.max.y - 3.0, ppp);
+    let bar_x = snap_px(rect.min.x + 1.0, ppp);
+    let bar_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(bar_x, bar_top),
+        egui::Pos2::new(snap_px(bar_x + 3.0, ppp), bar_bot),
+    );
+    let text_x = snap_px(bar_rect.max.x + 6.0, ppp);
+    let max_text_w = (rect.max.x - text_x - 4.0).max(0.0);
+    if galley.size().x > max_text_w {
+        return false;
+    }
+    let text_y = snap_px(rect.center().y - galley.size().y * 0.5, ppp);
+    if a11y {
+        let title = galley.text();
+        let label_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(text_x, text_y),
+            Vec2::new(galley.size().x, galley.size().y),
+        );
+        ui.interact(
+            label_rect,
+            ui.scope_id().with(("cyber_section_header", title)),
+            egui::Sense::hover(),
+        )
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    }
+    let accent_col = rgba(palette.cyber_header_accent);
+    out.push(egui::Shape::rect_filled(
+        bar_rect,
+        CornerRadius::ZERO,
+        accent_col,
+    ));
+    out.push(egui::Shape::galley(
+        egui::Pos2::new(text_x, text_y),
+        Arc::clone(galley),
+        rgba(palette.text_primary),
+    ));
+    let rule_x0 = snap_px(text_x + galley.size().x + 8.0, ppp);
+    let rule_x1 = rect.max.x - 1.0;
+    if rule_x1 > rule_x0 + 4.0 {
+        let rule_y = snap_px(rect.center().y - one_px * 0.5, ppp);
+        let lead_x = (rule_x0 + 14.0).min(rule_x1);
+        out.push(egui::Shape::rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(rule_x0, rule_y),
+                egui::Pos2::new(lead_x, rule_y + one_px * 1.25),
+            ),
+            CornerRadius::ZERO,
+            accent_col,
+        ));
+        if rule_x1 > lead_x {
+            out.push(egui::Shape::rect_filled(
+                egui::Rect::from_min_max(
+                    egui::Pos2::new(lead_x, rule_y),
+                    egui::Pos2::new(rule_x1, rule_y + one_px),
+                ),
+                CornerRadius::ZERO,
+                rgba(palette.border),
+            ));
+        }
+    }
+    true
+}
+
+/// Paints crisp `1 px` physical-pixel elevation rim highlights/shadows inside `rect` for
+/// elevation `tier` (`0`: recessed well top inner shadow + bottom catch-light; `1`: subtle
+/// neutral edge; `2`: raised card/toolbar top glass highlight + bottom shadow; `3+`: Tier 3
+/// modal/HUD top glass edge + bottom shadow).
+pub fn paint_cyber_elevation_edges(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    palette: &Palette,
+    tier: u8,
+    rounding: f32,
+) {
+    let ppp = painter.ctx().pixels_per_point();
+    paint_cyber_elevation_edges_ppp(painter, rect, ppp, palette, tier, rounding);
+}
+
+/// Paints a pre-cached Cyber-HUD section header directly inside `raw_rect` (`0` child `Ui`,
+/// `0` stack `[Shape; N]` array clones, `0` context locks).
+#[allow(clippy::too_many_arguments)]
+pub fn fast_paint_cyber_section_header_in_rect(
+    ui: &mut egui::Ui,
+    raw_rect: egui::Rect,
+    ppp: f32,
+    palette: &Palette,
+    galley: &Arc<egui::Galley>,
+    a11y: bool,
+) {
+    if !ui.is_rect_visible(raw_rect) {
+        return;
+    }
+    let ppp = sanitize_ppp(ppp);
+    let one_px = 1.0 / ppp;
+    let rect = snap_rect_px(raw_rect, ppp);
+    let painter = ui.painter();
+
+    let accent_col = rgba(palette.cyber_header_accent);
+    let bar_top = snap_px(rect.min.y + 3.0, ppp);
+    let bar_bot = snap_px(rect.max.y - 3.0, ppp);
+    let bar_x = snap_px(rect.min.x + 1.0, ppp);
+    let bar_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(bar_x, bar_top),
+        egui::Pos2::new(snap_px(bar_x + 3.0, ppp), bar_bot),
+    );
+
+    let text_x = snap_px(bar_rect.max.x + 6.0, ppp);
+    let text_y = snap_px(rect.center().y - galley.size().y * 0.5, ppp);
+    let max_text_w = (rect.max.x - text_x - 4.0).max(0.0);
+
+    if a11y {
+        let title = galley.text();
+        let label_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(text_x, text_y),
+            Vec2::new(galley.size().x.min(max_text_w), galley.size().y),
+        );
+        ui.interact(
+            label_rect,
+            ui.scope_id().with(("cyber_section_header", title)),
+            egui::Sense::hover(),
+        )
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    }
+
+    painter.rect_filled(bar_rect, CornerRadius::ZERO, accent_col);
+    if galley.size().x <= max_text_w {
+        painter.galley(
+            egui::Pos2::new(text_x, text_y),
+            Arc::clone(galley),
+            rgba(palette.text_primary),
+        );
+    } else {
+        let text_clip = egui::Rect::from_min_max(
+            egui::Pos2::new(text_x, rect.min.y),
+            egui::Pos2::new(text_x + max_text_w, rect.max.y),
+        );
+        painter
+            .with_clip_rect(painter.clip_rect().intersect(text_clip))
+            .galley(
+                egui::Pos2::new(text_x, text_y),
+                Arc::clone(galley),
+                rgba(palette.text_primary),
+            );
+    }
+
+    let rule_x0 = snap_px(text_x + galley.size().x + 8.0, ppp);
+    let rule_x1 = rect.max.x - 1.0;
+    if rule_x1 > rule_x0 + 4.0 {
+        let rule_y = snap_px(rect.center().y - one_px * 0.5, ppp);
+        let lead_x = (rule_x0 + 14.0).min(rule_x1);
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(rule_x0, rule_y),
+                egui::Pos2::new(lead_x, rule_y + one_px * 1.25),
+            ),
+            CornerRadius::ZERO,
+            accent_col,
+        );
+        if rule_x1 > lead_x {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::Pos2::new(lead_x, rule_y),
+                    egui::Pos2::new(rule_x1, rule_y + one_px),
+                ),
+                CornerRadius::ZERO,
+                rgba(palette.border),
+            );
+        }
+    }
+}
+
+fn paint_cyber_section_header_galley(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    galley: &Arc<egui::Galley>,
+    a11y: bool,
+) {
+    let ppp = ui.ctx().pixels_per_point();
+    let text_h = galley.size().y.clamp(12.0, 28.0);
+    let row_h = (text_h + 6.0).ceil();
+    let min_w = (galley.size().x + 24.0).max(80.0);
+    let avail_w = if ui.available_width().is_finite() {
+        ui.available_width().max(min_w)
+    } else {
+        min_w
+    };
+    let (_, raw_rect) = ui.allocate_space(Vec2::new(avail_w, row_h));
+    fast_paint_cyber_section_header_in_rect(ui, raw_rect, ppp, palette, galley, a11y);
+}
+
+/// Paints a compact Accel World Cyber-HUD section heading with chamfered accent bar and trailing
+/// cyber rule, snapped to physical pixels (`W18-UI-01`).
+pub fn paint_cyber_section_header(ui: &mut egui::Ui, palette: &Palette, title: &str) {
+    let font = TextStyle::Body.resolve(ui.style());
+    let text_col = rgba(palette.text_primary);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(title.to_owned(), font, text_col));
+    let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    paint_cyber_section_header_galley(ui, palette, &galley, a11y);
+}
+
+/// Zero-shaping variant of [`paint_cyber_section_header`] using a pre-cached `Arc<egui::Galley>`.
+#[inline]
+pub fn fast_paint_cyber_section_header(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title_galley: &Arc<egui::Galley>,
+    a11y: bool,
+) {
+    paint_cyber_section_header_galley(ui, palette, title_galley, a11y);
 }
 
 /// Returns a crisp 1-physical-pixel [`Stroke`] at `pixels_per_point`.
@@ -330,6 +790,10 @@ fn init_base_style(dark: bool) -> Style {
     style.spacing.indent = 12.0;
     style.spacing.interact_size = Vec2::new(24.0, 17.0);
     style.spacing.scroll.bar_width = 10.0;
+
+    // W18-UI-07: Instant 0 ms tooltips on toolbar/panel hover without requiring stationary wait.
+    style.interaction.tooltip_delay = 0.0;
+    style.interaction.show_tooltips_only_when_still = false;
 
     for (text_style, font_id) in &mut style.text_styles {
         match text_style {
@@ -1411,6 +1875,137 @@ mod tests {
                 "slider rail {rail:?} must clearly stand out against window_fill {win:?} in {spec:?} (sum diff={diff})"
             );
         }
+    }
+
+    #[test]
+    fn w18_instant_tooltips_and_cyber_elevation_helpers_render_cleanly() {
+        for (spec, dark) in [
+            (ThemeSpec::Light, false),
+            (ThemeSpec::Dark, true),
+            (ThemeSpec::AquaSplash, false),
+            (
+                ThemeSpec::EyeComfort {
+                    base: BaseTheme::Dark,
+                    strength: 65,
+                },
+                true,
+            ),
+        ] {
+            let pal = theme::palette(spec);
+            let style = build_style(&pal, dark, &FontConfig::default());
+            assert_eq!(style.interaction.tooltip_delay, 0.0);
+            assert!(!style.interaction.show_tooltips_only_when_still);
+            assert_eq!(style.visuals.extreme_bg_color, rgba(pal.grid_bg));
+
+            // Snap rect checks across 100%, 150%, 200% DPI.
+            for ppp in [1.0_f32, 1.5, 2.0] {
+                let raw = egui::Rect::from_min_max(
+                    egui::Pos2::new(10.33, 20.67),
+                    egui::Pos2::new(100.41, 80.19),
+                );
+                let snapped = snap_rect_px(raw, ppp);
+                assert!((snapped.min.x - snap_px(raw.min.x, ppp)).abs() < 1e-5);
+                assert!((snapped.min.y - snap_px(raw.min.y, ppp)).abs() < 1e-5);
+                assert!((snapped.max.x - snap_px(raw.max.x, ppp)).abs() < 1e-5);
+                assert!((snapped.max.y - snap_px(raw.max.y, ppp)).abs() < 1e-5);
+            }
+
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(400.0, 260.0))
+                .with_pixels_per_point(2.0)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    cyber_dialog_frame(&pal).show(ui, |ui| {
+                        paint_cyber_section_header(ui, &pal, "Cyber HUD Section");
+                        let card = cyber_card_frame(&pal).show(ui, |ui| {
+                            ui.label("Tier 2 Card");
+                            let well = cyber_well_frame(&pal).show(ui, |ui| {
+                                ui.label("Tier 0 Well");
+                            });
+                            paint_cyber_elevation_edges(
+                                ui.painter(),
+                                well.response.rect,
+                                &pal,
+                                0,
+                                3.0,
+                            );
+                        });
+                        paint_cyber_elevation_edges(ui.painter(), card.response.rect, &pal, 2, 4.0);
+                    });
+                });
+            harness.run();
+        }
+    }
+
+    #[test]
+    fn w18_polish_tier3_no_blue_dash_and_section_header_no_corner_hook() {
+        fn collect_all(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_all(s, out);
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions(&FontConfig::default()));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(400.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paint_cyber_section_header(ui, &pal, "Section");
+                    let rect = egui::Rect::from_min_size(
+                        egui::Pos2::new(16.0, 60.0),
+                        egui::Vec2::new(240.0, 80.0),
+                    );
+                    paint_cyber_elevation_edges(ui.painter(), rect, &pal, 3, 4.0);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            collect_all(&cs.shape, &mut shapes);
+        }
+
+        // Neither diagonal 2x2 corner hook nor 22dp top-left Tier-3 blue dash should exist.
+        let diag_hooks = shapes
+            .iter()
+            .filter(|s| matches!(
+                s,
+                egui::epaint::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() > 0.5 && (points[0].y - points[1].y).abs() > 0.5
+            ))
+            .count();
+        assert_eq!(diag_hooks, 0, "section header must not emit corner hook");
+
+        let accent = rgba(pal.cyber_header_accent);
+        let top_left_dashes = shapes
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    egui::epaint::Shape::LineSegment { points, stroke }
+                        if stroke.color == accent
+                            && (points[0].y - points[1].y).abs() < 0.1
+                            && ((points[1].x - points[0].x).abs() - 22.0).abs() <= 1.0
+                )
+            })
+            .count();
+        assert_eq!(
+            top_left_dashes, 0,
+            "Tier-3 elevation edges must not emit stray 22dp accent dash"
+        );
     }
 }
 

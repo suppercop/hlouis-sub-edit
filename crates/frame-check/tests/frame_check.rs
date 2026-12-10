@@ -313,3 +313,28 @@ fn w14_boundary_shifted_event_reports_mismatch_not_no_bitmap() {
         report.results[0].verdict
     );
 }
+
+#[test]
+fn opus_39_faded_and_moved_lines_do_not_report_false_missing_on_first_or_last() {
+    let pts = cfr_pts(100);
+    let tc = timecodes_from_pts(&pts).unwrap();
+    let raw = format!(
+        "{HEADER}Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,{{\\fad(200,200)}}Hello\n\
+         Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,{{\\alpha&HFF&}}Hidden\n"
+    );
+    let script = parse_ass(&raw).value;
+    let report = check_script(&script, &pts, &tc, 64, 48).expect("check");
+    assert_eq!(report.results.len(), 2);
+    assert_eq!(
+        report.results[0].verdict,
+        Verdict::Ok,
+        "fade starting at 0:00:00.00 must verify boundaries cleanly: {:?}",
+        report.results[0]
+    );
+    assert_eq!(
+        report.results[1].verdict,
+        Verdict::NoBitmap,
+        "fully transparent line must still report NoBitmap: {:?}",
+        report.results[1]
+    );
+}

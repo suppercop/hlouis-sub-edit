@@ -60,7 +60,7 @@ struct ActiveLinePlayback {
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransportState {
-    last_commit: Option<u64>,
+    pub(crate) last_commit: Option<u64>,
     last_marker_rev: Option<u64>,
     subtitle_epoch: u64,
     last_snippet_frame_cs: Option<u32>,
@@ -351,18 +351,30 @@ pub fn timecodes_for(frame_pts_ms: &[i64], fps_num: u64, fps_den: u64) -> Option
 }
 
 impl EditorApp {
-    fn push_log_entry(&mut self, entry: String) {
-        self.shell.dialogs.log_lines.push(entry);
-        let max_entries = self
-            .shell
-            .settings
-            .advanced
-            .log_max_entries
-            .clamp(100, 500_000);
-        if self.shell.dialogs.log_lines.len() > max_entries {
-            let excess = self.shell.dialogs.log_lines.len() - max_entries / 2;
+    pub(crate) fn push_log_entry_level(
+        &mut self,
+        level: log_window::LogLevel,
+        raw_msg: &str,
+        prefixed: String,
+    ) {
+        self.shell.dialogs.log_lines.push(prefixed);
+        let cap = self.shell.settings.advanced.log_max_entries.min(500_000);
+        if cap > 0 && self.shell.dialogs.log_lines.len() > cap {
+            let excess = self.shell.dialogs.log_lines.len() - cap;
             self.shell.dialogs.log_lines.drain(..excess);
         }
+        let timestamp_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(u64::MAX);
+        self.shell.ring_log.push(log_window::LogRecord {
+            timestamp_ms,
+            level,
+            target: "app".to_owned(),
+            message: raw_msg.to_owned(),
+        });
     }
 
     /// Records a visible, user-facing notice (status bar, event log and a dismissable dialog).
@@ -370,7 +382,7 @@ impl EditorApp {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.pending_error = Some(msg.clone());
-        self.push_log_entry(format!("ERROR {msg}"));
+        self.push_log_entry_level(log_window::LogLevel::Error, &msg, format!("ERROR {msg}"));
         self.notice = Some(msg);
     }
 
@@ -380,7 +392,7 @@ impl EditorApp {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.pending_error = Some(msg.clone());
-        self.push_log_entry(format!("ERROR {msg}"));
+        self.push_log_entry_level(log_window::LogLevel::Error, &msg, format!("ERROR {msg}"));
     }
 
     /// Records an informational status line (status bar + event log).
@@ -393,7 +405,7 @@ impl EditorApp {
     /// Records an informational log line to the event log without overwriting the status bar.
     pub fn notify_log_only(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        self.push_log_entry(format!("INFO  {msg}"));
+        self.push_log_entry_level(log_window::LogLevel::Info, &msg, format!("INFO  {msg}"));
     }
 
     /// Opens `path` as a video through the native media factory (asynchronous; the first frame
@@ -437,7 +449,9 @@ impl EditorApp {
         self.transport.pending_track_restore = None;
         self.transport.pending_video_audio_track_prompt = false;
         self.shell.active_video_track = None;
+        self.commit_pending_editbox_time_if_needed();
         self.shell.detach_video();
+        self.shell.editbox.invalidate_cache();
         self.transport.invalidate();
         self.ensure_default_untitled_line();
         self.sync_or_defer_video_tracks(path);
@@ -447,11 +461,68 @@ impl EditorApp {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_log_only(format!("Opening video {name} ..."));
         }
-        // Audio of the same container (silently skipped by the provider when there is none).
-        if self.shell.settings.video.auto_open_audio && self.audio_path.as_deref() != Some(path) {
-            self.close_audio();
-            let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
-            match self.factory.as_mut().map(|f| {
+        self.attach_video_audio_tracks(path, ctx);
+        Ok(())
+    }
+
+    fn attach_video_audio_tracks(&mut self, path: &Path, ctx: &egui::Context) {
+        // Audio of the same container: probe tracks synchronously via header-only probe (< 2 ms).
+        // When 2+ audio tracks exist, open `ChooseAudioTrack` immediately WITHOUT spawning
+        // heavy audio decode/indexing/WASAPI until the user confirms (`W18-UI-03`).
+        if !self.shell.settings.video.auto_open_audio || self.audio_path.as_deref() == Some(path) {
+            return;
+        }
+        self.close_audio();
+        let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
+        let header_tracks = self
+            .factory
+            .as_ref()
+            .filter(|f| f.supports_fast_header_audio_probe() || !f.populates_audio_tracks_async())
+            .map(|f| f.list_audio_tracks(path))
+            .transpose();
+        match header_tracks {
+            Ok(Some(entries)) if entries.len() >= 2 => {
+                let default_idx = entries
+                    .iter()
+                    .find(|entry| entry.is_default)
+                    .or_else(|| entries.first())
+                    .map(|entry| entry.stream_index);
+                self.shell.audio_tracks = entries
+                    .iter()
+                    .map(|entry| (entry.stream_index, entry.label.clone()))
+                    .collect();
+                self.shell.active_audio_track = default_idx;
+                self.transport.pending_video_audio_track_prompt = false;
+                self.open_choose_audio_track_modal(&entries, default_idx);
+            }
+            Ok(Some(entries)) if entries.len() == 1 => {
+                let stream_idx = entries[0].stream_index;
+                let track_label = entries[0].label.clone();
+                self.transport.pending_video_audio_track_prompt = false;
+                match self.factory.as_mut().map(|f| {
+                    f.set_audio_cache_ram_mb(aud_ram_mb);
+                    f.open_audio_track(path, stream_idx, ctx)
+                }) {
+                    Some(Ok(audio)) => {
+                        self.audio = Some(audio);
+                        self.audio_path = Some(path.to_path_buf());
+                        self.transport.vad_scan_rx = None;
+                        self.transport.vad_scan_pending_key = None;
+                        self.vad_cache.clear();
+                        self.detach_audio_preserving_view_prefs();
+                        let resolved = self
+                            .audio
+                            .as_deref()
+                            .map_or(-1, crate::media::AudioProvider::resolved_source_track);
+                        let effective_idx = if resolved >= 0 { resolved } else { stream_idx };
+                        self.shell.audio_tracks = vec![(effective_idx, track_label)];
+                        self.shell.active_audio_track = Some(effective_idx);
+                    }
+                    Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
+                    None => {}
+                }
+            }
+            _ => match self.factory.as_mut().map(|f| {
                 f.set_audio_cache_ram_mb(aud_ram_mb);
                 f.open_audio(path, ctx)
             }) {
@@ -467,9 +538,8 @@ impl EditorApp {
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
                 None => {}
-            }
+            },
         }
-        Ok(())
     }
 
     /// Opens `path` as an audio-only source (waveform, spectrum and playback).
@@ -667,6 +737,9 @@ impl EditorApp {
     pub fn set_manual_video_rotation(&mut self, rotation: Rotation) {
         self.transport.manual_rotation_override = true;
         self.shell.video.display.rotation = rotation;
+        let deg = self.effective_display_rotation_deg();
+        self.video.set_manual_rotation_override(Some(deg));
+        self.transport.invalidate();
     }
 
     /// Returns the effective display rotation angle in clockwise degrees (`0`, `90`, `180`, `270`).
@@ -705,10 +778,11 @@ impl EditorApp {
             .map_or(0, playback::PlaybackController::current_frame);
         let epoch = self.video.last_subtitle_epoch();
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let preview_rev = if using_second {
-            0
-        } else {
+        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
+        let preview_rev = if allow_preview {
             self.visual_drag.multi_preview_rev()
+        } else {
+            0
         };
         let key = (frame, epoch, using_second, preview_rev);
         if self.transport.last_composited_key == Some(key) {
@@ -719,7 +793,7 @@ impl EditorApp {
         } else {
             &self.shell.doc
         };
-        let has_preview = !using_second && self.visual_drag.is_active() && preview_rev > 0;
+        let has_preview = allow_preview && self.visual_drag.is_active() && preview_rev > 0;
         let has_amend = doc.amended_text_line().is_some_and(|(idx, effective)| {
             doc.script()
                 .events_section()
@@ -772,6 +846,14 @@ impl EditorApp {
             tracks,
             selected_idx,
         };
+        self.shell.dialogs.choose_audio_track_meta = entries
+            .iter()
+            .map(|e| ui_dialogs::ChooseAudioTrackMeta {
+                channels: e.channels,
+                sample_rate: e.sample_rate,
+                is_default: e.is_default,
+            })
+            .collect();
         self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::ChooseAudioTrack);
     }
 
@@ -847,13 +929,22 @@ impl EditorApp {
         let tracks = std::mem::take(&mut self.shell.audio_tracks);
         self.detach_audio_preserving_view_prefs();
         self.shell.audio_tracks = tracks;
-        self.shell.active_audio_track = Some(stream_index);
+        let resolved = self
+            .audio
+            .as_deref()
+            .map_or(-1, crate::media::AudioProvider::resolved_source_track);
+        let effective_idx = if resolved >= 0 {
+            resolved
+        } else {
+            stream_index
+        };
+        self.shell.active_audio_track = Some(effective_idx);
         let label = self
             .shell
             .audio_tracks
             .iter()
-            .find(|(idx, _)| *idx == stream_index)
-            .map_or_else(|| format!("#{stream_index}"), |(_, lbl)| lbl.clone());
+            .find(|(idx, _)| *idx == effective_idx)
+            .map_or_else(|| format!("#{effective_idx}"), |(_, lbl)| lbl.clone());
         let mut msg = String::new();
         if !self.shell.catalog.format_into(
             "status-audio-track-switched",
@@ -866,16 +957,61 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Opens any supported media or subtitle file by extension (drag and drop / command line).
+    pub(crate) fn load_aux_keyframes_file(&mut self, path: &Path) -> Result<(), AppError> {
+        let n = self
+            .shell
+            .open_keyframes_from_path(path)
+            .map_err(AppError::Media)?;
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        self.refresh_markers(&kfs, &tc);
+        let n_s = n.to_string();
+        let path_s = path.display().to_string();
+        let msg = self.fmt_msg(
+            "status-keyframes-loaded",
+            &[("count", &n_s), ("path", &path_s)],
+            &format!("Loaded {n_s} keyframe(s) from {path_s}"),
+        );
+        self.notify_status(msg);
+        Ok(())
+    }
+
+    pub(crate) fn load_aux_timecodes_file(&mut self, path: &Path) -> Result<(), AppError> {
+        self.commit_pending_editbox_time_if_needed();
+        self.shell
+            .open_timecodes_from_path(path)
+            .map_err(AppError::Media)?;
+        self.shell.editbox.invalidate_cache();
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        self.refresh_markers(&kfs, &tc);
+        let path_s = path.display().to_string();
+        let msg = self.fmt_msg(
+            "status-timecodes-loaded",
+            &[("path", &path_s)],
+            &format!("Loaded timecodes from {path_s}"),
+        );
+        self.notify_status(msg);
+        Ok(())
+    }
+
+    /// Opens any supported media, auxiliary timing (`.keyframes.txt` / timecodes), or subtitle
+    /// file by extension/header (drag and drop / command line).
     pub fn open_any(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
         if is_video_path(path) {
             self.open_video(path, ctx)
         } else if is_audio_path(path) {
             self.open_audio(path, ctx)
         } else {
-            self.open_file(path)?;
-            self.transport.invalidate();
-            Ok(())
+            match crate::classify_aux_subtitle_path(path) {
+                Some(crate::AuxFileKind::Keyframes) => self.load_aux_keyframes_file(path),
+                Some(crate::AuxFileKind::Timecodes) => self.load_aux_timecodes_file(path),
+                None => {
+                    self.open_file(path)?;
+                    self.transport.invalidate();
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -896,10 +1032,11 @@ impl EditorApp {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
-        if !using_second && self.visual_drag.is_active() && self.visual_drag.multi_preview_rev() > 0
+        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
+        if allow_preview && self.visual_drag.is_active() && self.visual_drag.multi_preview_rev() > 0
         {
             return serialize_ass_with_override(script, |idx, base| {
-                event_text_override(doc, &self.visual_drag, false, idx, base)
+                event_text_override(doc, &self.visual_drag, using_second, idx, base)
             });
         }
         if let Some((amended_idx, effective)) = doc.amended_text_line()
@@ -1056,96 +1193,127 @@ impl EditorApp {
     }
 
     fn apply_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>, refined: bool) {
-        if refined && let Some(pb) = self.shell.playback.as_mut() {
-            let (pts_ms, frame) =
-                position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
-            if self.shell.timecodes_path.is_none() {
-                self.shell.loaded_timecodes = Some(meta.timecodes.clone());
-            }
-            if self.shell.keyframes_path.is_none() {
-                self.shell.loaded_keyframes.clone_from(&meta.keyframes);
-            }
-            pb.replace_timeline(
-                meta.timecodes.clone(),
-                meta.frame_count,
-                self.shell.loaded_keyframes.clone(),
-                pts_ms,
-                frame,
-            );
-            let cur_frame = pb.current_frame();
-            let cur_ms = pb.current_time_ms();
-            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
-            self.shell.set_video_marker_for_current_frame(cur_ms);
-            let kfs = self.shell.loaded_keyframes.clone();
-            let tc = self.active_video_timecodes();
-            self.refresh_markers(&kfs, &tc);
-            crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-            if !self.video.presented_frame_exact(cur_frame) {
-                self.transport.requested_frame = None;
-            }
-            self.transport.last_snippet_frame_cs = None;
-            self.transport.renderer_has_full_script = false;
-        } else {
-            self.shell.attach_video(
-                meta.timecodes.clone(),
-                meta.frame_count,
-                meta.keyframes.clone(),
-                meta.width,
-                meta.height,
-            );
+        self.commit_pending_editbox_time_if_needed();
+        if refined && self.shell.playback.is_some() {
+            self.apply_refined_meta(meta, position);
             self.apply_auto_display_rotation(self.video.display_rotation_deg());
-            self.transport.invalidate();
-            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
-            let restored_track = self.transport.pending_track_restore.take();
-            if let Some(restore) = restored_track {
-                self.shell.video.zoom_mode = restore.zoom_mode;
-                self.shell.video.zoom_tenths = restore.zoom_tenths;
-                self.shell.video.display.aspect_mode = restore.aspect_mode;
-                self.shell.video.display.flip_h = restore.flip_h;
-                self.shell.video.display.flip_v = restore.flip_v;
-                self.shell.video.display.pan.x = restore.pan_x;
-                self.shell.video.display.pan.y = restore.pan_y;
-                if restore.frame > 0
+        } else {
+            self.apply_initial_meta(meta, refined);
+        }
+    }
+
+    fn apply_refined_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>) {
+        let Some(pb) = self.shell.playback.as_mut() else {
+            return;
+        };
+        let (pts_ms, frame) =
+            position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
+        let effective_tc = if self.shell.timecodes_path.is_some() {
+            self.shell
+                .loaded_timecodes
+                .clone()
+                .unwrap_or_else(|| meta.timecodes.clone())
+        } else {
+            self.shell.loaded_timecodes = Some(meta.timecodes.clone());
+            meta.timecodes.clone()
+        };
+        if self.shell.keyframes_path.is_none() {
+            self.shell.loaded_keyframes.clone_from(&meta.keyframes);
+        }
+        pb.replace_timeline(
+            effective_tc,
+            meta.frame_count,
+            self.shell.loaded_keyframes.clone(),
+            pts_ms,
+            frame,
+        );
+        self.shell.editbox.invalidate_cache();
+        let cur_frame = pb.current_frame();
+        let cur_ms = pb.current_time_ms();
+        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
+        self.shell.set_video_marker_for_current_frame(cur_ms);
+        let kfs = self.shell.loaded_keyframes.clone();
+        let tc = self.active_video_timecodes();
+        self.refresh_markers(&kfs, &tc);
+        crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+        if !self.video.presented_frame_exact(cur_frame) {
+            self.transport.requested_frame = None;
+        }
+        self.transport.last_snippet_frame_cs = None;
+        self.transport.renderer_has_full_script = false;
+    }
+
+    fn apply_initial_meta(&mut self, meta: &VideoMeta, refined: bool) {
+        let effective_tc = if self.shell.timecodes_path.is_some() {
+            self.shell
+                .loaded_timecodes
+                .clone()
+                .unwrap_or_else(|| meta.timecodes.clone())
+        } else {
+            meta.timecodes.clone()
+        };
+        let effective_kf = if self.shell.keyframes_path.is_some() {
+            self.shell.loaded_keyframes.clone()
+        } else {
+            meta.keyframes.clone()
+        };
+        self.shell.attach_video(
+            effective_tc.clone(),
+            meta.frame_count,
+            effective_kf.clone(),
+            meta.width,
+            meta.height,
+        );
+        self.shell.editbox.invalidate_cache();
+        self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        self.transport.invalidate();
+        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
+        let restored_track = self.transport.pending_track_restore.take();
+        if let Some(restore) = restored_track {
+            self.shell.video.zoom_mode = restore.zoom_mode;
+            self.shell.video.zoom_tenths = restore.zoom_tenths;
+            self.shell.video.display.aspect_mode = restore.aspect_mode;
+            self.shell.video.display.flip_h = restore.flip_h;
+            self.shell.video.display.flip_v = restore.flip_v;
+            self.shell.video.display.pan.x = restore.pan_x;
+            self.shell.video.display.pan.y = restore.pan_y;
+            if restore.frame > 0
+                && let Some(pb) = self.shell.playback.as_mut()
+            {
+                pb.seek_frame(restore.frame.min(meta.frame_count.saturating_sub(1)));
+                let ms = pb.current_time_ms();
+                self.shell.set_video_marker_for_current_frame(ms);
+            }
+        }
+        self.refresh_markers(&effective_kf, &effective_tc);
+        crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+        if !refined && restored_track.is_none() {
+            crate::file_menu::on_video_attached(self);
+            if self.shell.settings.general.save_ui_state_in_script {
+                if let Some(frame) = self.transport.pending_project_video_pos.take()
                     && let Some(pb) = self.shell.playback.as_mut()
                 {
-                    pb.seek_frame(restore.frame.min(meta.frame_count.saturating_sub(1)));
+                    pb.seek_frame(frame.min(meta.frame_count.saturating_sub(1)));
                     let ms = pb.current_time_ms();
                     self.shell.set_video_marker_for_current_frame(ms);
                 }
-            }
-            self.refresh_markers(&meta.keyframes, &meta.timecodes);
-            crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-            if !refined && restored_track.is_none() {
-                crate::file_menu::on_video_attached(self);
-                if self.shell.settings.general.save_ui_state_in_script {
-                    if let Some(frame) = self.transport.pending_project_video_pos.take()
-                        && let Some(pb) = self.shell.playback.as_mut()
-                    {
-                        pb.seek_frame(frame.min(meta.frame_count.saturating_sub(1)));
-                        let ms = pb.current_time_ms();
-                        self.shell.set_video_marker_for_current_frame(ms);
-                    }
-                    if let Some(pct) = self.transport.pending_project_video_zoom.take()
-                        && pct.is_finite()
-                        && pct > 0.0
-                    {
-                        let raw_tenths = (pct * 1000.0).round();
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let tenths = (raw_tenths as u16).clamp(
-                            video_geometry::MIN_ZOOM_TENTHS,
-                            video_geometry::MAX_ZOOM_TENTHS,
-                        );
-                        self.shell.video.zoom_mode = ZoomMode::Fixed;
-                        self.shell.video.zoom_tenths = tenths;
-                    }
+                if let Some(pct) = self.transport.pending_project_video_zoom.take()
+                    && pct.is_finite()
+                    && pct > 0.0
+                {
+                    let raw_tenths = (pct * 1000.0).round();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let tenths = (raw_tenths as u16).clamp(
+                        video_geometry::MIN_ZOOM_TENTHS,
+                        video_geometry::MAX_ZOOM_TENTHS,
+                    );
+                    self.shell.video.zoom_mode = ZoomMode::Fixed;
+                    self.shell.video.zoom_tenths = tenths;
                 }
             }
-            if self.shell.settings.video.scene_detection {
-                self.maybe_start_scene_detection();
-            }
         }
-        if refined {
-            self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        if self.shell.settings.video.scene_detection {
+            self.maybe_start_scene_detection();
         }
     }
 
@@ -1585,6 +1753,9 @@ impl EditorApp {
         crate::file_menu::poll_fonts_collector(self);
         crate::mkv_host::poll_mkv_jobs(self);
         if let Err(err) = crate::automation_bridge::poll_running_macro(self) {
+            self.notify_error(err.to_string());
+        }
+        if let Err(err) = self.poll_kara_templater_job() {
             self.notify_error(err.to_string());
         }
         self.poll_new_window_launchers();
@@ -2176,8 +2347,14 @@ impl EditorApp {
                         .events_section()
                         .and_then(|s| s.get_event(idx))
                 {
-                    self.shell.karaoke =
-                        Some(ui_audio::KaraokeTimingController::from_event(idx, ev));
+                    let eff_txt = self
+                        .shell
+                        .doc
+                        .effective_event_text(idx)
+                        .unwrap_or_else(|| ev.text());
+                    self.shell.karaoke = Some(
+                        ui_audio::KaraokeTimingController::from_event_with_text(idx, ev, eff_txt),
+                    );
                 }
             }
             AudioPanelAction::KaraokeCommit => {
@@ -2216,7 +2393,9 @@ impl EditorApp {
         for cmd in cmds {
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
-                if matches!(
+                if matches!(e, AppError::UnmappableEncoding { .. }) {
+                    // `LossyEncodingPrompt` is already active; never cover it with `self.notice`.
+                } else if matches!(
                     cmd.as_str(),
                     "subtitle/open"
                         | "subtitle/open/charset"
@@ -2241,12 +2420,14 @@ impl EditorApp {
 
     /// Detaches any loaded video/dummy provider and resets display rotation/tracking state.
     pub fn close_video(&mut self) {
+        self.commit_pending_editbox_time_if_needed();
         self.stop_playback();
         self.scene_detect.cancel();
         self.shell.scene_detect_status = ui_shell::SceneDetectUiStatus::Hidden;
         self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
         crate::sign_tracker_host::reset_for_video_change(self);
         self.shell.detach_video();
+        self.shell.editbox.invalidate_cache();
         self.shell.video_details = ui_dialogs_extra::VideoDetailsInfo::default();
         self.shell.video_indexing_progress = None;
         self.shell.video_indexing_ratio = None;
@@ -2353,7 +2534,7 @@ impl EditorApp {
             "dialog/choose_audio/confirm" => {
                 self.transport.pending_video_audio_track_prompt = false;
                 if let Some(track_idx) = self.shell.pending_audio_track_select.take()
-                    && Some(track_idx) != self.shell.active_audio_track
+                    && (self.audio.is_none() || Some(track_idx) != self.shell.active_audio_track)
                 {
                     self.select_audio_track(track_idx, ctx)?;
                 }
@@ -2653,15 +2834,12 @@ impl EditorApp {
             "audio/view/zoom/in" | "audio/view/zoom/out" => {
                 let zoom_in = cmd == "audio/view/zoom/in";
                 let vp = &mut self.shell.audio.viewport;
-                let center_ms = vp.scroll_ms + f64::from(vp.width_px) * vp.ms_per_px * 0.5;
-                let next = if zoom_in {
-                    (vp.ms_per_px * 0.8).clamp(0.05, 500.0)
-                } else {
-                    (vp.ms_per_px / 0.8).clamp(0.05, 500.0)
-                };
-                vp.ms_per_px = next;
-                vp.scroll_ms = (center_ms - f64::from(vp.width_px) * next * 0.5).max(0.0);
-                vp.target_scroll_ms = vp.scroll_ms;
+                vp.clamp_zoom();
+                let anchor_x = (vp.width_px * 0.5).max(0.0);
+                let factor = if zoom_in { 0.8 } else { 1.0 / 0.8 };
+                vp.zoom_anchored_by_factor(factor, anchor_x);
+                vp.clamp_zoom();
+                self.shell.audio.h_zoom = ui_audio::ms_per_px_to_h_zoom(vp.ms_per_px);
                 self.ui_state_persist.mark_dirty_for_persist();
                 if zoom_in {
                     self.notify_cat("status-audio-zoom-in", "Zoomed audio view in");
@@ -2680,8 +2858,15 @@ impl EditorApp {
                             .events_section()
                             .and_then(|s| s.get_event(idx))
                     {
+                        let eff_txt = self
+                            .shell
+                            .doc
+                            .effective_event_text(idx)
+                            .unwrap_or_else(|| ev.text());
                         self.shell.karaoke =
-                            Some(ui_audio::KaraokeTimingController::from_event(idx, ev));
+                            Some(ui_audio::KaraokeTimingController::from_event_with_text(
+                                idx, ev, eff_txt,
+                            ));
                     }
                     self.notify_cat("status-audio-karaoke-enabled", "Karaoke mode enabled");
                 } else {
@@ -2719,20 +2904,8 @@ impl EditorApp {
                 }
             }
             "audio/opt/next_line_commit" => {
-                self.shell.settings.audio.smart_timing = !self.shell.settings.audio.smart_timing;
-                self.shell.grid.smart_timing_enabled = self.shell.settings.audio.smart_timing;
+                self.shell.execute_command("audio/opt/next_line_commit");
                 self.ui_state_persist.mark_dirty_for_persist();
-                if self.shell.settings.audio.smart_timing {
-                    self.notify_cat(
-                        "status-audio-next-line-enabled",
-                        "Next line on commit enabled",
-                    );
-                } else {
-                    self.notify_cat(
-                        "status-audio-next-line-disabled",
-                        "Next line on commit disabled",
-                    );
-                }
             }
             "audio/opt/spectrum" => {
                 self.shell.audio.spectrum_mode = !self.shell.audio.spectrum_mode;
@@ -2916,11 +3089,23 @@ impl EditorApp {
                                         self.notify_status(msg);
                                     }
                                     Err(err) => {
-                                        self.notify_error(format!("Copy frame failed: {err}"));
+                                        let err_s = err.clone();
+                                        let msg = self.fmt_msg(
+                                            "err-copy-frame-failed",
+                                            &[("error", &err_s)],
+                                            &format!("Copy frame failed: {err_s}"),
+                                        );
+                                        self.notify_error(msg);
                                     }
                                 }
                             } else {
-                                self.notify_error("Clipboard image writer unavailable");
+                                self.notify_error(
+                                    self.shell
+                                        .catalog
+                                        .get("err-clipboard-image-unavailable")
+                                        .unwrap_or("Clipboard image writer unavailable")
+                                        .to_owned(),
+                                );
                             }
                         }
                         Err(err) => {
@@ -2951,16 +3136,8 @@ impl EditorApp {
                 if let Some(p) = self.file_dialogs.as_mut().and_then(|d| {
                     d.pick_file_with_filters(PickKind::Subtitles, &title, &[(&tc_filter, &["txt"])])
                 }) {
-                    match self.shell.open_timecodes_from_path(&p) {
-                        Ok(()) => {
-                            let tc = self.active_video_timecodes();
-                            let kfs = self.active_video_keyframes();
-                            self.refresh_markers(&kfs, &tc);
-                            self.notify_status(format!("Loaded timecodes from {}", p.display()));
-                        }
-                        Err(err) => {
-                            self.notify_error(err.clone());
-                        }
+                    if let Err(err) = self.load_aux_timecodes_file(&p) {
+                        self.notify_error(err.to_string());
                     }
                 } else {
                     self.notify_cat(
@@ -2986,7 +3163,15 @@ impl EditorApp {
                     d.pick_save_filtered(&title, "timecodes.txt", &[(&tc2_filter, &["txt"])])
                 }) {
                     match self.shell.save_timecodes_to_path(&p) {
-                        Ok(n) => self.notify_status(format!("Saved {n} frame timecodes.")),
+                        Ok(n) => {
+                            let n_s = n.to_string();
+                            let msg = self.fmt_msg(
+                                "status-saved-timecodes",
+                                &[("count", &n_s)],
+                                &format!("Saved {n_s} frame timecodes."),
+                            );
+                            self.notify_status(msg);
+                        }
                         Err(err) => self.notify_error(err),
                     }
                 } else {
@@ -2997,11 +3182,24 @@ impl EditorApp {
                 }
             }
             "timecode/close" | "video/timecodes/close" => {
+                self.commit_pending_editbox_time_if_needed();
                 self.shell.close_timecodes();
+                if self.shell.playback.is_some() {
+                    let fallback_tc = self.video.timecodes().clone();
+                    self.shell.loaded_timecodes = Some(fallback_tc.clone());
+                    let kfs = self.active_video_keyframes();
+                    let frames = self.video.frame_count().max(1);
+                    if let Some(pb) = self.shell.playback.as_mut() {
+                        let pts = pb.current_time_ms();
+                        let f = fallback_tc.time_ms_to_frame(pts, TimeType::Exact);
+                        pb.replace_timeline(fallback_tc, frames, kfs, pts, f);
+                    }
+                }
+                self.shell.editbox.invalidate_cache();
                 let tc = self.active_video_timecodes();
                 let kfs = self.active_video_keyframes();
                 self.refresh_markers(&kfs, &tc);
-                self.notify_status("Closed timecodes.");
+                self.notify_cat("status-timecodes-closed", "Closed timecodes.");
             }
             "keyframe/open" | "video/keyframes/open" => {
                 let title = self
@@ -3023,17 +3221,8 @@ impl EditorApp {
                         &[(&kf_filter, &["txt", "log", "stats"])],
                     )
                 }) {
-                    match self.shell.open_keyframes_from_path(&p) {
-                        Ok(n) => {
-                            let tc = self.active_video_timecodes();
-                            let kfs = self.active_video_keyframes();
-                            self.refresh_markers(&kfs, &tc);
-                            self.notify_status(format!(
-                                "Loaded {n} keyframe(s) from {}",
-                                p.display()
-                            ));
-                        }
-                        Err(err) => self.notify_error(err),
+                    if let Err(err) = self.load_aux_keyframes_file(&p) {
+                        self.notify_error(err.to_string());
                     }
                 } else {
                     self.notify_cat(
@@ -3059,7 +3248,15 @@ impl EditorApp {
                     d.pick_save_filtered(&title, "keyframes.txt", &[(&kf_filter, &["txt"])])
                 }) {
                     match self.shell.save_keyframes_to_path(&p) {
-                        Ok(n) => self.notify_status(format!("Saved {n} keyframe(s).")),
+                        Ok(n) => {
+                            let n_s = n.to_string();
+                            let msg = self.fmt_msg(
+                                "status-saved-keyframes",
+                                &[("count", &n_s)],
+                                &format!("Saved {n_s} keyframe(s)."),
+                            );
+                            self.notify_status(msg);
+                        }
                         Err(err) => self.notify_error(err),
                     }
                 } else {
@@ -3074,7 +3271,7 @@ impl EditorApp {
                 let tc = self.active_video_timecodes();
                 let kfs = self.active_video_keyframes();
                 self.refresh_markers(&kfs, &tc);
-                self.notify_status("Closed keyframes.");
+                self.notify_cat("status-keyframes-closed", "Closed keyframes.");
             }
             "video/focus_seek" => {
                 self.shell.video.request_seek_focus = true;
@@ -3327,7 +3524,7 @@ impl EditorApp {
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.note_verify_activity(ctx, clock);
         let editbox_time_edited = self.record_editbox_time_edit();
-        if !self.shell.doc.can_redo() {
+        if !self.shell.doc.has_redo_entries() {
             self.stage1_tracker.clear_redo();
         }
         self.dispatch_shell_pending_actions(ctx, clock);
@@ -3735,10 +3932,11 @@ impl EditorApp {
         let marker_rev = video_doc.non_text_revision();
         let commit = video_doc.commit_id();
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let preview_rev = if using_second {
-            0
-        } else {
+        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
+        let preview_rev = if allow_preview {
             self.visual_drag.multi_preview_rev()
+        } else {
+            0
         };
         let frame_cs = self
             .shell
@@ -3757,7 +3955,7 @@ impl EditorApp {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
                 let has_multi_preview =
-                    !using_second && self.visual_drag.is_active() && preview_rev > 0;
+                    allow_preview && self.visual_drag.is_active() && preview_rev > 0;
                 let mut pushed = false;
                 if !using_second && self.transport.renderer_static_rev == Some(cur_static_rev) {
                     let events_raw = self.build_full_events_section_raw();
@@ -4328,7 +4526,7 @@ fn event_text_override<'a>(
     ev_idx: usize,
     base_text: &'a str,
 ) -> Option<&'a str> {
-    if !using_second
+    if (!using_second || visual_drag.is_dragging_second())
         && let Some(preview) = visual_drag.preview_text_for(ev_idx)
         && preview != base_text
     {
@@ -5196,6 +5394,7 @@ mod debounce_tests {
 
         app.shell.audio.spectrum_mode = false;
         app.shell.audio.h_zoom = 5.5;
+        app.shell.audio.viewport.ms_per_px = ui_audio::h_zoom_to_ms_per_px(5.5);
         app.shell.pending_audio_track_select = Some(2);
         let clock = ManualClock(AtomicU64::new(0));
         let raw = egui::RawInput {
@@ -6347,5 +6546,71 @@ mod w14_6b_transport_tests {
         }
         app.sync_active_line_play_end(&clk);
         assert!(!end_spy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn opus9_opus22_opus51_zoom_bounds_auto_next_and_pending_amend_redo() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        assert!(!app.shell.audio.auto_next);
+        let initial_smart = app.shell.settings.audio.smart_timing;
+        app.execute_command("audio/opt/next_line_commit")
+            .expect("toggle next_line_commit");
+        assert!(app.shell.audio.auto_next);
+        assert_eq!(
+            app.shell.settings.audio.smart_timing, initial_smart,
+            "Opus #22: audio/opt/next_line_commit must not touch smart_timing"
+        );
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_auto_next"),
+            Some(true)
+        );
+        app.shell.settings.audio.smart_timing = false;
+        app.execute_command("audio/opt/next_line_commit")
+            .expect("toggle off next_line_commit");
+        assert!(!app.shell.audio.auto_next);
+        assert!(!app.shell.settings.audio.smart_timing);
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_auto_next"),
+            Some(false)
+        );
+
+        for _ in 0..25 {
+            app.execute_command("audio/view/zoom/in").expect("zoom in");
+        }
+        assert!(
+            (app.shell.audio.viewport.ms_per_px - ui_audio::AEGISUB_MIN_MS_PER_PX).abs() < 1e-6,
+            "Opus #51: ms_per_px must clamp to AEGISUB_MIN_MS_PER_PX (0.5)"
+        );
+        assert!(
+            (app.shell.audio.h_zoom
+                - ui_audio::ms_per_px_to_h_zoom(ui_audio::AEGISUB_MIN_MS_PER_PX))
+            .abs()
+                < 1e-5
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tc_path = dir.path().join("vfr.txt");
+        std::fs::write(&tc_path, "# timestamp format v2\n0\n50\n100\n").expect("write tc");
+        app.load_aux_timecodes_file(&tc_path).expect("load vfr");
+        assert!(app.shell.loaded_timecodes.is_some());
+        assert!(app.shell.timecodes_path.is_some());
+        let refined_meta = VideoMeta {
+            width: 320,
+            height: 180,
+            frame_count: 3,
+            timecodes: Timecodes::from_cfr(24_000, 1_001).expect("cfr"),
+            keyframes: vec![0],
+            sar: (1, 1),
+        };
+        app.apply_meta(&refined_meta, None, true);
+        assert_eq!(
+            app.shell
+                .loaded_timecodes
+                .as_ref()
+                .expect("tc kept")
+                .frame_to_time_ms(1, TimeType::Exact),
+            50,
+            "Opus #35: VideoRefined must preserve loaded external timecodes"
+        );
     }
 }

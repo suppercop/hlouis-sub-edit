@@ -619,7 +619,12 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     (
         HotkeyContext::SubtitleGrid,
         KeyChord::from_code(KeyChord::CTRL, b'D' as u16),
-        "edit/line/duplicate",
+        "edit/line/split/before",
+    ),
+    (
+        HotkeyContext::SubtitleGrid,
+        KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'D' as u16),
+        "edit/line/split/after",
     ),
     (
         HotkeyContext::Audio,
@@ -2144,6 +2149,18 @@ mod tests {
                 for combo in &entry.combos {
                     let chord = KeyChord::from_aegisub(&combo.modifiers, &combo.key)
                         .unwrap_or_else(|| panic!("invalid combo {combo:?}"));
+                    // W18-UI-13: Subtitle Grid Ctrl+D intentionally binds `edit/line/split/before`
+                    // (matching owner workflow) instead of stock Aegisub's `edit/line/duplicate`.
+                    if ctx == HotkeyContext::SubtitleGrid
+                        && entry.aegisub_name == "edit/line/duplicate"
+                        && chord == KeyChord::from_code(KeyChord::CTRL, u16::from(b'D'))
+                    {
+                        assert_eq!(
+                            reg.lookup_in_context(ctx, chord),
+                            Some("edit/line/split/before")
+                        );
+                        continue;
+                    }
                     assert_eq!(
                         reg.lookup_in_context(ctx, chord),
                         Some(entry.aegisub_name.as_str()),
@@ -2488,14 +2505,21 @@ mod tests {
             Some("Chèn dòng (Smart timing)")
         );
 
-        // Stock Aegisub fixture has zero false-positive conflicts against matching defaults.
+        // Stock Aegisub fixture has only the intentional W18-UI-13 `Ctrl+D` difference on
+        // Subtitle Grid (`edit/line/split/before` vs stock `edit/line/duplicate`).
         let stock = include_str!("../../aegisub-config/tests/fixtures/hotkey.json");
         let stock_conflicts = reg
             .scan_aegisub_hotkey_conflicts(stock)
             .expect("scan stock fixture");
-        assert!(
-            stock_conflicts.is_empty(),
-            "stock fixture should not report false conflicts: {stock_conflicts:?}"
+        assert_eq!(
+            stock_conflicts,
+            vec![(
+                "Subtitle Grid".to_owned(),
+                "Ctrl+D".to_owned(),
+                "edit/line/duplicate".to_owned(),
+                "edit/line/split/before".to_owned(),
+            )],
+            "unexpected conflict in stock fixture: {stock_conflicts:?}"
         );
 
         // Conflicting Aegisub hotkeys vs HLouis-exclusive & overlapping contexts + 1 clean binding.
@@ -2633,6 +2657,39 @@ mod tests {
         assert_eq!(
             custom.lookup(HotkeyContext::Always, chord),
             Some("grid/tag_cycle_hiding")
+        );
+    }
+
+    #[test]
+    fn w18_ui_13_grid_ctrl_d_and_ctrl_shift_d_bind_split_leaving_duplicate_unbound() {
+        let reg = CommandRegistry::new_default();
+        let ctrl_d = KeyChord::from_parts(KeyChord::CTRL, "D").expect("Ctrl+D");
+        let ctrl_shift_d =
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::SHIFT, "D").expect("Ctrl+Shift+D");
+        let ctrl_shift_v =
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::SHIFT, "V").expect("Ctrl+Shift+V");
+        let ctrl_del = KeyChord::from_parts(KeyChord::CTRL, "Delete").expect("Ctrl+Delete");
+
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_d),
+            Some("edit/line/split/before")
+        );
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_shift_d),
+            Some("edit/line/split/after")
+        );
+        assert_eq!(
+            reg.all_default_chords_for_command("edit/line/duplicate"),
+            [],
+            "edit/line/duplicate must have no default shortcut"
+        );
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_shift_v),
+            Some("edit/line/paste/over")
+        );
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_del),
+            Some("edit/line/delete")
         );
     }
 }

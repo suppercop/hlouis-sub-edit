@@ -16,6 +16,11 @@ use thiserror::Error;
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/suppercop/hlouis-sub-edit/releases/latest";
 
+/// Paginated GitHub Releases list endpoint used to skip non-semver/helper release tags
+/// (e.g. `native-deps-v2`) when checking for application updates.
+pub const RELEASES_LIST_API_URL: &str =
+    "https://api.github.com/repos/suppercop/hlouis-sub-edit/releases?per_page=20";
+
 const ALLOWED_RELEASE_URL_PREFIX: &[u8] = b"https://github.com/suppercop/hlouis-sub-edit/";
 
 #[inline(always)]
@@ -929,6 +934,72 @@ pub fn check_for_updates_semver(
     })
 }
 
+/// Checks for updates by querying [`RELEASES_LIST_API_URL`] and scanning all non-draft,
+/// non-prerelease releases with valid `SemVer` tags, cleanly ignoring non-app/helper tags such as
+/// `native-deps-v2`. Also accepts a single release object payload for mock compatibility.
+///
+/// # Errors
+/// Returns [`UpdateError::OptInDisabled`] when `opt_in_enabled == false`, or transport/JSON errors.
+pub fn check_for_updates_from_releases(
+    current: SemVerWithPre,
+    opt_in_enabled: bool,
+    timeout: Duration,
+    transport: &dyn ReleaseTransport,
+) -> Result<UpdateStatus, UpdateError> {
+    if !opt_in_enabled {
+        return Err(UpdateError::OptInDisabled);
+    }
+    let raw = transport.fetch_latest_json(RELEASES_LIST_API_URL, timeout)?;
+    let dtos: Vec<GitHubReleaseDto> = if raw.trim_start().starts_with('[') {
+        serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?
+    } else {
+        let single: GitHubReleaseDto =
+            serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
+        vec![single]
+    };
+
+    let mut best: Option<(SemVerWithPre, GitHubReleaseDto)> = None;
+    for dto in dtos {
+        if dto.draft || dto.prerelease {
+            continue;
+        }
+        let Some(ver) = SemVerWithPre::parse(&dto.tag_name) else {
+            // Non-app / helper release tags such as `native-deps-v2` are skipped cleanly.
+            continue;
+        };
+        if ver.is_prerelease || ver <= current {
+            continue;
+        }
+        let is_newer = best.as_ref().is_none_or(|(cur_best, _)| ver > *cur_best);
+        if is_newer {
+            best = Some((ver, dto));
+        }
+    }
+
+    if let Some((latest_ver, dto)) = best {
+        let name = dto.name.unwrap_or_default();
+        let html_url = dto
+            .html_url
+            .filter(|url| is_valid_release_html_url(url))
+            .unwrap_or_default();
+        Ok(UpdateStatus::UpdateAvailable {
+            current: current.core,
+            latest: ReleaseInfo {
+                version: latest_ver.core,
+                tag_name: dto.tag_name,
+                name,
+                html_url,
+                body: dto.body.unwrap_or_default(),
+                published_at: dto.published_at.unwrap_or_default(),
+            },
+        })
+    } else {
+        Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        })
+    }
+}
+
 /// Non-blocking variant of [`show_update_dialog`]: renders the dialog without performing HTTP I/O
 /// on the UI thread, returning `true` when the user clicked "Check Now".
 pub fn show_update_dialog_nonblocking(
@@ -1419,5 +1490,69 @@ mod tests {
             check_for_updates_full(cur, true, true, DEFAULT_TIMEOUT, &alpha0_rel).expect("ok"),
             UpdateStatus::UpToDate { .. }
         ));
+    }
+
+    #[test]
+    fn releases_list_checker_skips_non_semver_helper_tags_such_as_native_deps() {
+        struct ListMock(&'static str);
+        impl ReleaseTransport for ListMock {
+            fn fetch_latest_json(
+                &self,
+                url: &str,
+                _timeout: Duration,
+            ) -> Result<String, UpdateError> {
+                assert_eq!(url, RELEASES_LIST_API_URL);
+                Ok(self.0.to_owned())
+            }
+        }
+
+        let payload = r#"[
+            {"tag_name":"native-deps-v2","name":"Native Deps","draft":false,"prerelease":false},
+            {"tag_name":"draft-tag","name":"Draft","draft":true,"prerelease":false},
+            {"tag_name":"v0.2.0","name":"Beta 18","html_url":"https://github.com/suppercop/hlouis-sub-edit/releases/tag/v0.2.0","body":"Release notes","published_at":"2026-12-10T00:00:00Z","draft":false,"prerelease":false}
+        ]"#;
+        let cur_same = SemVerWithPre::stable(SemVer {
+            major: 0,
+            minor: 2,
+            patch: 0,
+        });
+        assert_eq!(
+            check_for_updates_from_releases(cur_same, true, DEFAULT_TIMEOUT, &ListMock(payload))
+                .expect("native-deps-v2 skipped cleanly"),
+            UpdateStatus::UpToDate {
+                current: cur_same.core
+            }
+        );
+
+        let cur_older = SemVerWithPre::stable(SemVer {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        });
+        match check_for_updates_from_releases(cur_older, true, DEFAULT_TIMEOUT, &ListMock(payload))
+            .expect("finds newer valid semver after helper release")
+        {
+            UpdateStatus::UpdateAvailable { latest, .. } => {
+                assert_eq!(latest.tag_name, "v0.2.0");
+            }
+            other @ UpdateStatus::UpToDate { .. } => {
+                panic!("expected UpdateAvailable(v0.2.0), got {other:?}");
+            }
+        }
+
+        // Even if ONLY non-semver tags exist, returns UpToDate cleanly instead of an error.
+        let only_helper = r#"[{"tag_name":"native-deps-v2","draft":false,"prerelease":false}]"#;
+        assert_eq!(
+            check_for_updates_from_releases(
+                cur_older,
+                true,
+                DEFAULT_TIMEOUT,
+                &ListMock(only_helper),
+            )
+            .expect("helper-only feed must not error"),
+            UpdateStatus::UpToDate {
+                current: cur_older.core
+            }
+        );
     }
 }

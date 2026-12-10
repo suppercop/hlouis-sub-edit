@@ -67,6 +67,7 @@ pub(super) struct RulerLabelKey {
     pub width_bits: u32,
     pub ppp_bits: u32,
     pub generation: u64,
+    pub tick_col: Color32,
 }
 
 const REPEAT_NEAREST: TextureOptions = TextureOptions {
@@ -257,6 +258,7 @@ pub(super) fn paint_time_ruler(
         width_bits: canvas_w.to_bits(),
         ppp_bits: safe_ppp.to_bits(),
         generation,
+        tick_col,
     };
     if state.ruler_key != Some(rkey) {
         state.ruler_ticks.clear();
@@ -492,6 +494,53 @@ mod tests {
         assert_ne!(
             warm_state.ruler_pixel_buf, light_state.ruler_pixel_buf,
             "EyeComfort vs Light palettes must yield distinct ruler pixels"
+        );
+    }
+
+    #[test]
+    fn opus_53_ruler_label_key_invalidates_and_recolors_galleys_on_tick_col_change() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut state = AudioPanelState::new(60_000);
+        state.viewport.width_px = 600.0;
+        state.viewport.ms_per_px = 10.0;
+        state.viewport.scroll_ms = 0.0;
+        let mut pal = theme::palette(theme::ThemeSpec::Dark);
+        let ruler_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 16.8));
+
+        let run_ruler = |st: &mut AudioPanelState, palette: &Palette| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 40.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint_time_ruler(
+                        ui, st, ruler_rect, 600.0, 0, 6_000, 6_000, 1.0, 1, palette, 1,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        run_ruler(&mut state, &pal);
+        let tick_before = state.ruler_key.expect("ruler key populated").tick_col;
+        let galley_before = Arc::clone(&state.ruler_ticks.first().expect("tick galley").1);
+        assert_eq!(tick_before, rgba(pal.audio_play_cursor));
+
+        // Same viewport + same palette_rev = 1, only audio_play_cursor changes:
+        pal.audio_play_cursor = theme::Rgba8::rgb(120, 210, 255);
+        run_ruler(&mut state, &pal);
+        let tick_after = state.ruler_key.expect("ruler key refreshed").tick_col;
+        let galley_after = Arc::clone(&state.ruler_ticks.first().expect("tick galley").1);
+        assert_eq!(tick_after, rgba(pal.audio_play_cursor));
+        assert_ne!(tick_before, tick_after);
+        assert_eq!(state.ruler_sec_key.0, tick_after);
+        assert!(
+            !Arc::ptr_eq(&galley_before, &galley_after),
+            "changing ruler tick_col at identical palette_rev must rebuild cached label galleys"
         );
     }
 }

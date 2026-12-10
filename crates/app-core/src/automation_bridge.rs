@@ -265,7 +265,12 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
                 let _ = std::fs::create_dir_all(&dir);
                 let dir_str = dir.to_string_lossy().into_owned();
                 crate::file_menu::open_folder_in_explorer(&dir_str);
-                app.notify_status(format!("Opened autoload folder: {dir_str}"));
+                let msg = app.fmt_msg(
+                    "status-auto-opened-folder",
+                    &[("dir", &dir_str)],
+                    &format!("Opened autoload folder: {dir_str}"),
+                );
+                app.notify_status(msg);
             }
             Ok(true)
         }
@@ -390,7 +395,8 @@ pub fn ensure_wakeup(app: &mut EditorApp, ctx: &egui::Context) {
     }
 }
 
-/// Requests cooperative cancellation of any currently running background Automation 4 macro.
+/// Requests cooperative cancellation of any currently running background Automation 4 macro or
+/// background Karaoke Templater job (`Opus #47`).
 pub fn request_cancel_running_macro(app: &mut EditorApp) {
     if let Some(ref runner) = app.automation.active_runner {
         runner.request_cancel();
@@ -398,19 +404,16 @@ pub fn request_cancel_running_macro(app: &mut EditorApp) {
     if let Some(ref flag) = app.automation.active_macro_cancel {
         flag.store(true, Ordering::Relaxed);
     }
+    app.cancel_kara_templater_job();
     if let Some(ref mut prog) = app.shell.auto_running_macro {
         prog.cancel_requested = true;
     }
 }
 
-/// Cancels and detaches any running background macro when loading a new subtitle document.
+/// Cancels and detaches any running background macro (including any stalled Lua dialog, Opus #26).
 pub fn cancel_running_macro(app: &mut EditorApp) {
     request_cancel_running_macro(app);
-    app.automation.active_runner = None;
-    app.automation.active_macro_cancel = None;
-    app.automation.active_doc_instance_id = None;
-    app.automation.active_macro_title.clear();
-    app.shell.auto_running_macro = None;
+    clear_running_macro_state(app);
 }
 
 fn restore_progress_overlay(app: &mut EditorApp) {
@@ -437,7 +440,11 @@ pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppE
     let _ = poll_running_macro(app);
     if app.automation.active_runner.is_some() {
         return Err(AppError::Edit(
-            "Another Automation macro is already running".to_owned(),
+            app.shell
+                .catalog
+                .get("err-auto-already-running")
+                .unwrap_or("Another Automation macro is already running")
+                .to_owned(),
         ));
     }
     if app.automation.wakeup.is_none()
@@ -647,24 +654,30 @@ fn apply_macro_outcome(
             .script()
             .events_section()
             .map_or(0, EventsSection::event_count);
+        let explicit_empty = matches!(outcome.selected_events, Some(ref v) if v.is_empty())
+            && outcome.active_event.is_none();
         let sel: Vec<usize> = outcome
             .selected_events
             .unwrap_or_else(|| app.shell.doc.selection().to_vec())
             .into_iter()
             .filter(|&idx| idx < count)
             .collect();
-        let active = outcome
-            .active_event
-            .filter(|&idx| idx < count)
-            .or_else(|| sel.first().copied());
-        app.shell.doc.set_selection(active, &sel);
-        app.shell.grid.model.set_selection(active, &sel);
-        if did_full_sync {
-            app.shell.editbox.invalidate_cache();
-            app.sync_audio_selection_from_active_line();
+        let active = if explicit_empty {
+            None
         } else {
+            outcome
+                .active_event
+                .filter(|&idx| idx < count)
+                .or_else(|| sel.first().copied())
+        };
+        app.shell.doc.set_selection(active, &sel);
+        if !did_full_sync {
             app.sync_ui_from_doc();
+            app.shell.doc.set_selection(active, &sel);
         }
+        app.shell.prune_and_sync_selection_to_visible();
+        app.shell.editbox.invalidate_cache();
+        app.sync_audio_selection_from_active_line();
         app.shell.grid.scroll_to_active();
     }
 
@@ -951,7 +964,13 @@ fn persist_automation_prefs(app: &mut EditorApp) {
     if let Some(path) = app.settings_path.clone()
         && let Err(err) = app.save_settings(&path)
     {
-        app.notify_error(format!("Settings save error: {err}"));
+        let err_s = err.to_string();
+        let msg = app.fmt_msg(
+            "err-settings-save",
+            &[("error", &err_s)],
+            &format!("Settings save error: {err_s}"),
+        );
+        app.notify_error(msg);
     }
 }
 
@@ -1121,5 +1140,42 @@ mod w14_6b_unit_tests {
                 "built-in exe autoload dir must be preserved when extra dirs are configured"
             );
         }
+    }
+
+    #[test]
+    fn opus26_opus42_cancel_clears_lua_dialog_and_empty_selection_stays_empty_under_filter() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,alpha one\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,alpha two\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+
+        // Opus #26: cancel_running_macro clears AutomationLuaDialog + active_start_commit_id.
+        app.automation.active_start_commit_id = Some(42);
+        app.automation.active_doc_instance_id = Some(app.shell.doc.instance_id());
+        app.shell.dialogs.open = Some(ActiveDialog::AutomationLuaDialog);
+        cancel_running_macro(&mut app);
+        assert_eq!(app.shell.dialogs.open, None);
+        assert_eq!(app.automation.active_start_commit_id, None);
+        assert!(app.automation.active_doc_instance_id.is_none());
+
+        // Opus #42: return {} clears selection cleanly even with Quick Filter active.
+        app.shell.grid.filter.open = true;
+        app.shell.grid.filter.text = "alpha".to_owned();
+        app.sync_ui_from_doc();
+        let script_copy = app.shell.doc.script().clone();
+        let outcome = MacroOutcome {
+            macro_id: "clear_sel".to_owned(),
+            macro_name: "Clear Sel".to_owned(),
+            script: script_copy,
+            logs: Vec::new(),
+            selected_events: Some(Vec::new()),
+            active_event: None,
+            progress_title: None,
+            progress_task: None,
+            summary: String::new(),
+        };
+        apply_macro_outcome(&mut app, outcome, None).expect("apply empty sel");
+        assert_eq!(app.shell.doc.active_line(), None);
+        assert_eq!(app.shell.doc.selection(), [0_usize; 0]);
+        assert_eq!(app.shell.grid.model.active_row(), None);
+        assert_eq!(app.shell.grid.model.selected_indices(), Vec::<usize>::new());
     }
 }

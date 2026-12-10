@@ -1389,7 +1389,7 @@ fn b38_fast_sync_times_and_text_commits_keep_doc_and_grid_aligned_under_filters(
 }
 
 #[test]
-fn version_label_is_beta_17() {
-    assert_eq!(AppShell::APP_VERSION_LABEL, "Beta 17");
-    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 17");
+fn version_label_is_beta_18() {
+    assert_eq!(AppShell::APP_VERSION_LABEL, "Beta 18");
+    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 18");
 }

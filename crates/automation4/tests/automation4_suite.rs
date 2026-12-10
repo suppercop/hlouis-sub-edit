@@ -2663,3 +2663,134 @@ end)
     };
     assert_eq!(out2.selected_events, Some(vec![0]));
 }
+
+fn setup_opus_26_and_41_host() -> (TempDir, AutomationHost) {
+    let tmp = TempDir::new().expect("tempdir");
+    let lua_path = tmp.path().join("w18_auto4.lua");
+    fs::write(
+        &lua_path,
+        r#"
+script_name = "W18 Regression"
+aegisub.register_macro("Test/InsertBeforeOffset", "", function(subs)
+    local base = {
+        class = "dialogue",
+        comment = false,
+        layer = 0,
+        start_time = 0,
+        end_time = 1000,
+        style = "Default",
+        actor = "",
+        margin_l = 0,
+        margin_r = 0,
+        margin_t = 0,
+        margin_b = 0,
+        effect = "",
+        text = "A",
+    }
+    local b = table.copy(base); b.text = "B"
+    local c = table.copy(base); c.text = "C"
+    subs.insert(1, base, b, c)
+end)
+aegisub.register_macro("Test/BusyWait", "", function()
+    local s = 0
+    for i = 1, 100000000 do
+        s = s + i
+    end
+end)
+"#,
+    )
+    .expect("write lua");
+
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.set_isolated_dirs(Vec::new(), Vec::new(), vec![lua_path]);
+    host.reload_all().expect("reload");
+    (tmp, host)
+}
+
+#[test]
+fn opus_41_subs_insert_preserves_order_even_below_event_offset() {
+    let (_tmp, host) = setup_opus_26_and_41_host();
+    let insert_id = host.macros()[0].macro_id.clone();
+    let script = sample_script();
+    let (_, step) = host
+        .start_macro(
+            &insert_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start insert")
+        .step_initial()
+        .expect("run insert");
+    let automation4::MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    let texts: Vec<&str> = out.script.events().map(AssEvent::text).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "A",
+            "B",
+            "C",
+            r"{\pos(100,200)}Hello world",
+            "Second line",
+            "Comment line"
+        ]
+    );
+}
+
+#[test]
+fn opus_26_bg_runner_reaps_worker_handle_and_drops_cleanly() {
+    let (_tmp, host) = setup_opus_26_and_41_host();
+    let insert_id = host.macros()[0].macro_id.clone();
+    let busy_id = host.macros()[1].macro_id.clone();
+    let script = sample_script();
+    let insert_runner = host
+        .start_macro_background(
+            &insert_id,
+            &script,
+            &[0],
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("bg insert");
+    for _ in 0..200 {
+        match insert_runner.try_recv() {
+            Ok(automation4::BackgroundMacroEvent::Finished(_))
+            | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    for _ in 0..50 {
+        if insert_runner.is_worker_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(insert_runner.is_worker_finished());
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let busy_runner = host
+        .start_macro_background(
+            &busy_id,
+            &script,
+            &[0],
+            Some(0),
+            None,
+            None,
+            Some(Arc::clone(&cancel_flag)),
+            None,
+            None,
+        )
+        .expect("bg busy");
+    drop(busy_runner);
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+}

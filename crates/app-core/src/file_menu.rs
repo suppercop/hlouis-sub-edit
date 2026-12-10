@@ -509,7 +509,7 @@ fn apply_opened_subtitle_script(
     for w in &warnings {
         let trimmed = w.trim();
         if !trimmed.is_empty() {
-            app.shell.dialogs.log_lines.push(format!("WARN  {trimmed}"));
+            app.push_log_line(format!("WARN  {trimmed}"));
         }
     }
     if !warnings.is_empty() {
@@ -554,6 +554,13 @@ fn apply_opened_subtitle_script(
     app.pending_reconcile = None;
     app.pending_post_open = None;
 
+    let event_count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+
     if is_ass {
         app.current_path = Some(path.to_path_buf());
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -574,6 +581,7 @@ fn apply_opened_subtitle_script(
         app.shell.record_recent_file(path.to_path_buf());
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
     }
+    crate::dialogs_extra_bridge::restore_ui_state_links_on_open(app, event_count);
     let mut opened_msg = String::new();
     if !app.shell.catalog.format_into(
         "status-opened-with-encoding",
@@ -598,20 +606,26 @@ pub fn save_subtitle_any_format(
     save_subtitle_any_format_for(app, dest, encoding, false, None)
 }
 
-fn map_write_subtitle_error(catalog: &Catalog, err: &SubtitleFormatError) -> AppError {
+fn map_write_subtitle_error(
+    app: &mut EditorApp,
+    target: dialogs_model::LossyEncodingTarget,
+    dest: &Path,
+    err: &SubtitleFormatError,
+) -> AppError {
     match err {
         SubtitleFormatError::UnmappableCharacters { encoding } => {
-            let mut msg = String::new();
-            if !catalog.format_into(
-                "err-subtitle-unmappable-encoding",
-                &[("encoding", encoding.as_str())],
-                &mut msg,
-            ) {
-                msg = format!(
-                    "Cannot save in {encoding}: some characters cannot be represented in this encoding. Please save using UTF-8 instead."
-                );
+            let preview_text = if target == dialogs_model::LossyEncodingTarget::Second {
+                app.second_sub
+                    .as_ref()
+                    .map_or_else(String::new, |sec| ass_core::serialize_ass(sec.doc.script()))
+            } else {
+                ass_core::serialize_ass(app.shell.doc.script())
+            };
+            let message = app.open_lossy_encoding_prompt(target, dest, encoding, &preview_text);
+            AppError::UnmappableEncoding {
+                encoding: encoding.clone(),
+                message,
             }
-            AppError::Document(msg)
         }
         other => AppError::Document(other.to_string()),
     }
@@ -629,6 +643,9 @@ pub fn save_subtitle_any_format_for(
     microdvd_fps: Option<f64>,
 ) -> Result<(), AppError> {
     app.commit_pending_editbox_time_if_needed();
+    if !is_second {
+        let _ = app.commit_pending_karaoke_if_dirty();
+    }
     let norm_enc = crate::dialogs_extra_bridge::normalize_encoding_label(encoding);
     let fmt = SubtitleFormat::from_path(dest).unwrap_or(SubtitleFormat::Ass);
     if is_second
@@ -695,36 +712,41 @@ pub fn save_subtitle_any_format_for(
         app.cancel_pending_autosaves();
     }
     let (bytes, has_bom) = if is_second {
-        let sec = app.second_sub.as_mut().ok_or_else(|| {
-            AppError::Document(
-                app.shell
-                    .catalog
-                    .get("err-no-second-subtitle")
-                    .unwrap_or("no second subtitle is open")
-                    .to_owned(),
-            )
-        })?;
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
-        let bom = sec.doc.has_bom();
-        let written =
+        let write_res = {
+            let sec = app.second_sub.as_mut().ok_or_else(|| {
+                AppError::Document(
+                    app.shell
+                        .catalog
+                        .get("err-no-second-subtitle")
+                        .unwrap_or("no second subtitle is open")
+                        .to_owned(),
+                )
+            })?;
+            sec.doc
+                .flush_amend()
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            let bom = sec.doc.has_bom();
             subtitle_formats::write_subtitle_bytes_with_bom(sec.doc.script(), fmt, &opts, bom)
-                .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?;
-        (written, bom)
+                .map(|written| (written, bom))
+        };
+        write_res.map_err(|e| {
+            map_write_subtitle_error(app, dialogs_model::LossyEncodingTarget::Second, dest, &e)
+        })?
     } else {
         app.shell
             .doc
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let bom = app.shell.doc.has_bom();
-        let written = subtitle_formats::write_subtitle_bytes_with_bom(
+        let write_res = subtitle_formats::write_subtitle_bytes_with_bom(
             app.shell.doc.script(),
             fmt,
             &opts,
             bom,
-        )
-        .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?;
+        );
+        let written = write_res.map_err(|e| {
+            map_write_subtitle_error(app, dialogs_model::LossyEncodingTarget::Main, dest, &e)
+        })?;
         (written, bom)
     };
     if let Err(e) = autosave::write_atomic(dest, &bytes) {
@@ -914,6 +936,23 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
 
     let use_first_video_res = app.shell.settings.video.use_first_video_res;
     if untouched_blank_untitled {
+        if (props.play_res_x != 0 || props.play_res_y != 0)
+            && policy == ResCheckPolicy::ResampleToVideo
+            && vw > 0
+            && vh > 0
+            && (props.play_res_x != vw || props.play_res_y != vh)
+        {
+            apply_video_mismatch_decision(
+                app,
+                &mut props,
+                video_mat,
+                ResMismatchDecision::ResampleToVideo {
+                    video_w: vw,
+                    video_h: vh,
+                },
+            );
+            return;
+        }
         let mut changed = false;
         if let YCbCrMismatchDecision::SetHeader(m) = check_ycbcr_mismatch(&props, video_mat) {
             props.ycbcr_matrix = Some(m);
@@ -1581,20 +1620,39 @@ pub(crate) fn run_file_menu_host_command(
         }
         "file/unsaved/save_and_continue" => {
             app.commit_pending_editbox_time_if_needed();
-            if app.shell.doc.is_dirty() && !app.save_or_save_as()? {
-                app.shell.file_menu.pending_unsaved_action = None;
-                return Ok(());
+            let _ = app.commit_pending_karaoke_if_dirty()?;
+            let pending_action = app.shell.file_menu.pending_unsaved_action.take();
+            if app.shell.doc.is_dirty() {
+                match app.save_or_save_as() {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(e @ AppError::UnmappableEncoding { .. }) => {
+                        app.shell.file_menu.pending_unsaved_action = pending_action;
+                        app.pending_lossy_continuation =
+                            Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if app
                 .second_sub
                 .as_ref()
                 .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
-                && !app.save_second_subtitle_or_save_as()?
             {
-                app.shell.file_menu.pending_unsaved_action = None;
-                return Ok(());
+                match app.save_second_subtitle_or_save_as() {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(e @ AppError::UnmappableEncoding { .. }) => {
+                        app.shell.file_menu.pending_unsaved_action = pending_action;
+                        app.pending_lossy_continuation =
+                            Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            if let Some(next) = app.shell.file_menu.pending_unsaved_action.take() {
+            if let Some(next) = pending_action {
                 match next {
                     UnsavedPendingAction::NewSubtitles => {
                         app.execute_command("subtitle/new")?;

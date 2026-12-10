@@ -1064,6 +1064,12 @@ impl RtSpatialRenderer {
             out,
         )
     }
+
+    pub(crate) fn reset(&mut self) {
+        self.state.core.reset_filters();
+        self.state.expected_next_frame = 0;
+        self.state.applied_reset_gen = self.reset_gen.load(Ordering::Acquire);
+    }
 }
 
 fn build_spatial_dsp_state(source: &Arc<dyn PcmSource>, extra_trim: f32) -> SpatialDspState {

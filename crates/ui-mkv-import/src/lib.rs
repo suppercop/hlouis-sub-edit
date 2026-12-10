@@ -8,7 +8,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use egui::{ProgressBar, ScrollArea, Ui};
+use egui::{
+    Color32, CornerRadius, Margin, ProgressBar, Rect, ScrollArea, Shape, Stroke, Ui, Vec2,
+    epaint::RectShape,
+};
 use i18n_catalog::{Catalog, Locale};
 pub use mkv_import::MultiTrackMode;
 use mkv_import::{ImportError, ImportOutput, TrackPickerModel, TrackPickerRow};
@@ -388,6 +391,143 @@ pub fn row_matches_filter(row: &TrackPickerRow, filter_lower: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MkvHudColors {
+    card_bg: Color32,
+    well_bg: Color32,
+    border: Color32,
+    top_highlight: Color32,
+    inner_shadow: Color32,
+    accent: Color32,
+    is_dark: bool,
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn blend_color(a: Color32, b: Color32, num: u16, den: u16) -> Color32 {
+    let inv = den - num;
+    Color32::from_rgb(
+        ((u16::from(a.r()) * inv + u16::from(b.r()) * num) / den) as u8,
+        ((u16::from(a.g()) * inv + u16::from(b.g()) * num) / den) as u8,
+        ((u16::from(a.b()) * inv + u16::from(b.b()) * num) / den) as u8,
+    )
+}
+
+#[inline]
+fn mkv_hud_colors(v: &egui::Visuals) -> MkvHudColors {
+    let panel = v.panel_fill;
+    let is_dark = (u16::from(panel.r()) + u16::from(panel.g()) + u16::from(panel.b())) < 384;
+    let dialog_bg = v.window_fill;
+    let card_bg = if is_dark {
+        blend_color(dialog_bg, Color32::WHITE, 1, 18)
+    } else {
+        blend_color(dialog_bg, Color32::WHITE, 1, 2)
+    };
+    let top_highlight =
+        Color32::from_rgba_unmultiplied(255, 255, 255, if is_dark { 24 } else { 195 });
+    let inner_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, if is_dark { 105 } else { 26 });
+    MkvHudColors {
+        card_bg,
+        well_bg: v.extreme_bg_color,
+        border: v.widgets.noninteractive.bg_stroke.color,
+        top_highlight,
+        inner_shadow,
+        accent: v.hyperlink_color,
+        is_dark,
+    }
+}
+
+fn paint_mkv_elevation_edges_ppp(
+    painter: &egui::Painter,
+    rect: Rect,
+    colors: &MkvHudColors,
+    tier: u8,
+    rounding: f32,
+    ppp: f32,
+) {
+    if !rect.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let r = ui_theme::snap_rect_px(rect, ppp);
+    let one_px = 1.0 / ppp;
+    let x_pad = (rounding.clamp(0.0, 12.0) * 0.45).max(one_px);
+    let x0 = r.min.x + x_pad;
+    let x1 = r.max.x - x_pad;
+    if x1 <= x0 {
+        return;
+    }
+    let top_y = ui_theme::snap_px(r.min.y + one_px * 1.5, ppp);
+    let bot_y = ui_theme::snap_px(r.max.y - one_px * 1.5, ppp);
+    if bot_y <= top_y {
+        return;
+    }
+    if tier == 0 {
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
+            CornerRadius::ZERO,
+            colors.inner_shadow,
+        );
+        let catch = Color32::from_rgba_unmultiplied(
+            colors.top_highlight.r(),
+            colors.top_highlight.g(),
+            colors.top_highlight.b(),
+            colors.top_highlight.a() >> 1,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
+            CornerRadius::ZERO,
+            catch,
+        );
+    } else {
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, top_y + one_px)),
+            CornerRadius::ZERO,
+            colors.top_highlight,
+        );
+        if tier >= 3 {
+            let accent_end = (x0 + 24.0).min(x1);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x0, top_y),
+                    egui::pos2(accent_end, top_y + one_px * 1.5),
+                ),
+                CornerRadius::ZERO,
+                colors.accent,
+            );
+        }
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
+            CornerRadius::ZERO,
+            colors.inner_shadow,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_no_alloc_panel_slot(
+    ui: &Ui,
+    slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    fill: Color32,
+    colors: &MkvHudColors,
+    tier: u8,
+    ppp: f32,
+) {
+    let r = ui_theme::snap_rect_px(rect, ppp);
+    let painter = ui.painter();
+    painter.set(
+        slot,
+        Shape::Rect(RectShape::new(
+            r,
+            CornerRadius::ZERO,
+            fill,
+            Stroke::new(1.0 / ppp, colors.border),
+            egui::StrokeKind::Inside,
+        )),
+    );
+    paint_mkv_elevation_edges_ppp(painter, r, colors, tier, 0.0, ppp);
+}
+
 /// Renders the egui "Open subtitles from video (MKV)" dialog inside an [`egui::Window`] that
 /// closes cleanly via the window X button, the Cancel button, or the `Esc` key.
 pub fn show_mkv_import_window(
@@ -396,21 +536,70 @@ pub fn show_mkv_import_window(
     state: &mut MkvImportDialogState,
     catalog: &Catalog,
 ) -> MkvImportAction {
+    let win_id = egui::Id::unique("hlouis_mkv_import_window");
+    let open_t = ui_theme::eval_modal_open_spring(ctx, win_id, *open);
     if !*open {
         return MkvImportAction::None;
     }
     let title = catalog
         .get("mkv-import-title")
         .unwrap_or("Open Subtitles from Video (MKV)");
+    let global_style = ctx.global_style();
+    let colors = mkv_hud_colors(&global_style.visuals);
+    let shadow_alpha = if colors.is_dark { 80 } else { 36 };
+    let win_frame = egui::Frame::NONE
+        .fill(global_style.visuals.window_fill)
+        .stroke(Stroke::new(1.0, colors.border))
+        .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        })
+        .inner_margin(Margin::same(10));
+
+    let screen = ctx.content_rect();
+    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
+    let def_size = Vec2::new(780.0, 500.0);
+    let ppp = ctx.pixels_per_point();
+    let raw_pos = if has_screen {
+        ui_theme::clamp_window_pos(screen, screen.center() - def_size * 0.5, def_size)
+    } else {
+        egui::pos2(60.0, 60.0)
+    };
+    let snap_pos = egui::pos2(
+        ui_theme::snap_px(raw_pos.x, ppp),
+        ui_theme::snap_px(raw_pos.y, ppp),
+    );
+
     let mut action = MkvImportAction::None;
     let mut still_open = *open;
-    egui::Window::new(title)
+    let resp = egui::Window::new(title)
+        .id(win_id)
         .open(&mut still_open)
         .collapsible(false)
         .resizable(true)
+        .fade_in(false)
+        .default_pos(snap_pos)
+        .default_width(def_size.x)
+        .frame(win_frame)
         .show(ctx, |ui| {
+            if open_t < 0.999 {
+                ui.multiply_opacity(0.65 + 0.35 * open_t);
+            }
             action = show_mkv_import_dialog(ui, state, catalog);
         });
+    if let Some(inner) = resp {
+        paint_mkv_elevation_edges_ppp(
+            &ctx.layer_painter(inner.response.layer_id),
+            inner.response.rect,
+            &colors,
+            3,
+            6.0,
+            ppp.clamp(0.5, 16.0),
+        );
+    }
     if !still_open {
         *open = false;
         if state.in_progress {
@@ -436,18 +625,39 @@ pub fn show_mkv_import_dialog(
     catalog: &Catalog,
 ) -> MkvImportAction {
     let mut action = MkvImportAction::None;
+    let colors = mkv_hud_colors(ui.visuals());
+    let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
 
-    ui.heading(
-        catalog
-            .get("mkv-import-title")
-            .unwrap_or("Open Subtitles from Video (MKV)"),
-    );
+    // Top Cyber-HUD Tier 2 header + filter bar card (zero child Ui scopes / heap allocs).
+    let total_avail_w = ui.available_width().max(680.0);
+    let hdr_bg = ui.painter().add(Shape::Noop);
+    let hdr_top = ui.cursor().min;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        let tick_y = ui.cursor().top() + 3.0;
+        let (_, tick_r) = ui.allocate_space(Vec2::new(4.0, 18.0));
+        if ui.is_rect_visible(tick_r) {
+            let bar = ui_theme::snap_rect_px(
+                Rect::from_min_size(egui::pos2(tick_r.min.x, tick_y), Vec2::new(3.0, 16.0)),
+                ppp,
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::ZERO, colors.accent);
+        }
+        ui.heading(
+            catalog
+                .get("mkv-import-title")
+                .unwrap_or("Open Subtitles from Video (MKV)"),
+        );
+    });
 
     // Filter bar
     let filter_label = catalog
         .get("mkv-import-filter")
         .unwrap_or("Filter by language or title...");
     ui.horizontal(|ui| {
+        ui.add_space(6.0);
         let label_resp = ui.label(filter_label);
         let edit_resp = ui.text_edit_singleline(&mut state.filter_text);
         ui.ctx().accesskit_node_builder(edit_resp.id, |builder| {
@@ -459,8 +669,10 @@ pub fn show_mkv_import_dialog(
 
     // Progress + Cancel bar when reading
     if state.in_progress {
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
-            let bar_w = (ui.available_width() - 96.0).max(160.0);
+            ui.add_space(6.0);
+            let bar_w = (total_avail_w - 112.0).max(160.0);
             let pb_resp = ui.add(
                 ProgressBar::new(state.progress.clamp(0.0, 1.0))
                     .desired_width(bar_w)
@@ -482,8 +694,14 @@ pub fn show_mkv_import_dialog(
             }
         });
     }
+    ui.add_space(4.0);
+    let hdr_rect = Rect::from_min_max(
+        hdr_top,
+        egui::pos2(hdr_top.x + total_avail_w, ui.cursor().min.y),
+    );
+    finish_no_alloc_panel_slot(ui, hdr_bg, hdr_rect, colors.card_bg, &colors, 2, ppp);
 
-    ui.separator();
+    ui.add_space(6.0);
 
     state.sync_row_label_cache(catalog);
     state.sync_filter_cache();
@@ -508,93 +726,119 @@ pub fn show_mkv_import_dialog(
         .unwrap_or("Bitmap track unsupported");
     let select_prefix = catalog.get("mkv-import-select-prefix").unwrap_or("Select");
 
-    ui.horizontal(|ui| {
-        // Left: virtualized complete track list (no 32-track cap).
-        // Keep small track lists (<= 8 tracks) unclipped without extra scrolling overhead on 68-track lists.
-        ui.vertical(|ui| {
-            ui.set_min_width(420.0);
-            let mut track_scroll = ScrollArea::vertical()
-                .id_salt("mkv_track_list")
-                .max_height(260.0);
-            if visible_count <= 8 {
-                let row_spacing = ui.spacing().item_spacing.y;
-                #[allow(clippy::cast_precision_loss)]
-                let desired_list_height =
-                    ((visible_count.max(1) as f32) * (row_height + row_spacing)).min(260.0);
-                ui.set_min_height(desired_list_height);
-                track_scroll = track_scroll.min_scrolled_height(desired_list_height);
-            }
-            track_scroll.show_rows(ui, row_height, visible_count, |ui, range| {
-                let rows = state.picker.rows();
-                for vis_idx in range {
-                    let row_idx = if filter_active {
-                        state.cached_filter_indices[vis_idx]
-                    } else {
-                        vis_idx
-                    };
-                    let row = &rows[row_idx];
-                    let label = &state.cached_row_labels[row_idx];
-                    ui.horizontal(|ui| {
-                        let mut checked = row.selected;
-                        let cb =
-                            ui.add_enabled(row.selectable, egui::Checkbox::new(&mut checked, ""));
-                        if cb.changed() {
-                            toggle_track = Some(row.track_number);
-                        }
-                        let is_focused = state.focused_track == Some(row.track_number);
-                        let resp = ui.selectable_label(is_focused, label);
-                        if resp.clicked() {
-                            focus_track = Some(row.track_number);
-                        }
-                        if resp.double_clicked() && row.selectable && !state.in_progress {
-                            double_click_import = Some(row.track_number);
-                        }
-                        let disabled_reason = if row.selectable {
-                            None
+    let list_col_w = (total_avail_w - 270.0 - 8.0).clamp(400.0, 520.0);
+    let prev_col_w = (total_avail_w - list_col_w - 8.0).clamp(240.0, 360.0);
+    let small_list_h = if visible_count <= 8 {
+        let row_spacing = ui.spacing().item_spacing.y;
+        #[allow(clippy::cast_precision_loss)]
+        Some(((visible_count.max(1) as f32) * (row_height + row_spacing)).clamp(96.0, 260.0))
+    } else {
+        None
+    };
+
+    let list_bg = ui.painter().add(Shape::Noop);
+    let prev_bg = ui.painter().add(Shape::Noop);
+    let (mut list_outer_rect, mut prev_outer_rect) = (Rect::NOTHING, Rect::NOTHING);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_avail_w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            // Left: virtualized complete track list in a Tier 0 recessed well (no 32-track cap).
+            let list_start = ui.cursor().min;
+            let inner_w = (list_col_w - 8.0).max(360.0);
+            let list_resp = ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.add_space(4.0);
+                let mut track_scroll = ScrollArea::vertical()
+                    .id_salt("mkv_track_list")
+                    .max_height(260.0);
+                if let Some(desired_h) = small_list_h {
+                    ui.set_min_height(desired_h);
+                    track_scroll = track_scroll.min_scrolled_height(desired_h);
+                }
+                track_scroll.show_rows(ui, row_height, visible_count, |ui, range| {
+                    let rows = state.picker.rows();
+                    for vis_idx in range {
+                        let row_idx = if filter_active {
+                            state.cached_filter_indices[vis_idx]
                         } else {
-                            let reason = row
-                                .unselectable_reason
-                                .as_deref()
-                                .unwrap_or(bitmap_fallback);
-                            ui.weak("—");
-                            ui.weak(reason);
-                            Some(reason)
+                            vis_idx
                         };
-                        // Zero-cost when AccessKit is disabled: closure only runs when enabled.
-                        ui.ctx().accesskit_node_builder(cb.id, |builder| {
-                            builder.set_label(format!("{select_prefix} {label}"));
+                        let row = &rows[row_idx];
+                        let label = &state.cached_row_labels[row_idx];
+                        ui.horizontal(|ui| {
+                            let mut checked = row.selected;
+                            let cb = ui
+                                .add_enabled(row.selectable, egui::Checkbox::new(&mut checked, ""));
+                            if cb.changed() {
+                                toggle_track = Some(row.track_number);
+                            }
+                            let is_focused = state.focused_track == Some(row.track_number);
+                            let resp = ui.selectable_label(is_focused, label);
+                            if resp.clicked() {
+                                focus_track = Some(row.track_number);
+                            }
+                            if resp.double_clicked() && row.selectable && !state.in_progress {
+                                double_click_import = Some(row.track_number);
+                            }
+                            let disabled_reason = if row.selectable {
+                                None
+                            } else {
+                                let reason = row
+                                    .unselectable_reason
+                                    .as_deref()
+                                    .unwrap_or(bitmap_fallback);
+                                ui.weak("—");
+                                ui.weak(reason);
+                                Some(reason)
+                            };
+                            // Zero-cost when AccessKit is disabled: closure only runs when enabled.
+                            ui.ctx().accesskit_node_builder(cb.id, |builder| {
+                                builder.set_label(format!("{select_prefix} {label}"));
+                                if let Some(reason) = disabled_reason {
+                                    builder.set_description(reason);
+                                }
+                            });
                             if let Some(reason) = disabled_reason {
-                                builder.set_description(reason);
+                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                    builder.set_description(reason);
+                                });
                             }
                         });
-                        if let Some(reason) = disabled_reason {
-                            ui.ctx().accesskit_node_builder(resp.id, |builder| {
-                                builder.set_description(reason);
-                            });
-                        }
-                    });
-                }
+                    }
+                });
+                ui.add_space(4.0);
             });
-        });
-
-        ui.separator();
-
-        // Right: 5-line preview for focused track (plus any non-fatal preview warnings)
-        ui.vertical(|ui| {
-            ui.set_min_width(260.0);
-            ui.set_max_width(360.0);
-            ui.strong(
-                catalog
-                    .get("mkv-import-preview-heading")
-                    .unwrap_or("Preview (first 5 lines)"),
+            list_outer_rect = Rect::from_min_max(
+                list_start,
+                egui::pos2(list_start.x + inner_w, list_resp.response.rect.max.y),
             );
-            egui::ScrollArea::both()
-                .id_salt("mkv_track_preview")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    if let Some(tn) = state.focused_track {
-                        if let Some(row) = state.picker.rows().iter().find(|r| r.track_number == tn)
-                        {
+
+            ui.add_space(6.0);
+
+            // Right: 5-line preview in a Tier 0 recessed well (skip ScrollArea overhead when idle).
+            let prev_start = ui.cursor().min;
+            let prev_inner_w = (prev_col_w - 8.0).max(220.0);
+            let prev_resp = ui.vertical(|ui| {
+                ui.set_min_width(prev_inner_w);
+                ui.set_max_width(prev_inner_w);
+                ui.add_space(4.0);
+                ui.strong(
+                    catalog
+                        .get("mkv-import-preview-heading")
+                        .unwrap_or("Preview (first 5 lines)"),
+                );
+                ui.add_space(2.0);
+                let focused_row = state
+                    .focused_track
+                    .and_then(|tn| state.picker.rows().iter().find(|r| r.track_number == tn));
+                if let Some(row) = focused_row {
+                    egui::ScrollArea::both()
+                        .id_salt("mkv_track_preview")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
                             if row.preview_lines.is_empty() {
                                 ui.weak(
                                     catalog
@@ -606,27 +850,47 @@ pub fn show_mkv_import_dialog(
                                     ui.monospace(line);
                                 }
                             }
-                            let warnings = state.picker.preview_warnings(tn);
+                            let warnings = state.picker.preview_warnings(row.track_number);
                             for warn in warnings {
                                 ui.colored_label(ui.visuals().warn_fg_color, warn);
                             }
-                        } else {
-                            ui.weak(
-                                catalog
-                                    .get("mkv-import-preview-select")
-                                    .unwrap_or("Select a track to preview."),
-                            );
-                        }
-                    } else {
-                        ui.weak(
-                            catalog
-                                .get("mkv-import-preview-select")
-                                .unwrap_or("Select a track to preview."),
-                        );
-                    }
-                });
-        });
-    });
+                        });
+                } else {
+                    ui.weak(
+                        catalog
+                            .get("mkv-import-preview-select")
+                            .unwrap_or("Select a track to preview."),
+                    );
+                }
+                ui.add_space(4.0);
+            });
+            prev_outer_rect = Rect::from_min_max(
+                prev_start,
+                egui::pos2(prev_start.x + prev_inner_w, prev_resp.response.rect.max.y),
+            );
+        },
+    );
+    let shared_h = list_outer_rect.height().max(prev_outer_rect.height());
+    list_outer_rect.max.y = list_outer_rect.min.y + shared_h;
+    prev_outer_rect.max.y = prev_outer_rect.min.y + shared_h;
+    finish_no_alloc_panel_slot(
+        ui,
+        list_bg,
+        list_outer_rect,
+        colors.well_bg,
+        &colors,
+        0,
+        ppp,
+    );
+    finish_no_alloc_panel_slot(
+        ui,
+        prev_bg,
+        prev_outer_rect,
+        colors.well_bg,
+        &colors,
+        0,
+        ppp,
+    );
 
     if let Some(tn) = toggle_track {
         state.picker.toggle_select(tn);
@@ -646,10 +910,14 @@ pub fn show_mkv_import_dialog(
         }
     }
 
-    ui.separator();
+    ui.add_space(6.0);
 
-    // Multi-track mode selection
+    // Multi-track mode selection inside Tier 2 Cyber-HUD card (zero child Ui overhead)
+    let mode_bg = ui.painter().add(Shape::Noop);
+    let mode_top = ui.cursor().min;
+    ui.add_space(3.0);
     ui.horizontal(|ui| {
+        ui.add_space(6.0);
         ui.radio_value(
             &mut state.multi_mode,
             MultiTrackMode::MergeSeparateStyles,
@@ -665,6 +933,12 @@ pub fn show_mkv_import_dialog(
                 .unwrap_or("Open each selected track as a separate document"),
         );
     });
+    ui.add_space(3.0);
+    let mode_rect = Rect::from_min_max(
+        mode_top,
+        egui::pos2(mode_top.x + total_avail_w, ui.cursor().min.y),
+    );
+    finish_no_alloc_panel_slot(ui, mode_bg, mode_rect, colors.card_bg, &colors, 2, ppp);
 
     let selected_count = state
         .picker
@@ -863,6 +1137,7 @@ mod tests {
         let themes = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 60,
@@ -1395,6 +1670,48 @@ mod tests {
             assert!(
                 harness.query_by_label_contains(hint_needle).is_some(),
                 "{loc_name}: Separate-mode hint must warn about Secondary Subtitle replacement"
+            );
+        }
+    }
+
+    #[test]
+    fn w18_mkv_import_window_snaps_origin_and_settles_open_spring_across_dpi() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_fast_font_definitions();
+        let tc = ThemeController::new(ThemeSpec::AquaSplash, FontConfig::default());
+
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts.clone());
+            tc.apply_style(&ctx);
+            ctx.set_pixels_per_point(ppp);
+
+            let mut open = true;
+            let mut st = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+            let mut needs_repaint = false;
+            for step in 0..24 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1024.0, 640.0),
+                    )),
+                    time: Some(f64::from(step) * 0.016),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let _ = show_mkv_import_window(ui.ctx(), &mut open, &mut st, &cat);
+                });
+                out.textures_delta.clear();
+                if step >= 18 {
+                    needs_repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                        == std::time::Duration::ZERO;
+                }
+            }
+            assert!(
+                !needs_repaint,
+                "MKV Import modal spring must settle with 0 idle repaints at ppp={ppp}"
             );
         }
     }

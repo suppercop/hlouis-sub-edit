@@ -10,10 +10,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE,
     DWRITE_FONT_PROPERTY, DWRITE_FONT_PROPERTY_ID_FULL_NAME,
     DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
-    DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE, DWRITE_FONT_WEIGHT, DWRITE_UNICODE_RANGE,
-    DWriteCreateFactory, IDWriteFactory6, IDWriteFont, IDWriteFontCollection, IDWriteFontFace,
-    IDWriteFontFace1, IDWriteFontFamily, IDWriteFontFile, IDWriteFontSet, IDWriteFontSetBuilder2,
-    IDWriteLocalFontFileLoader,
+    DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE, DWRITE_FONT_WEIGHT,
+    DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_UNICODE_RANGE, DWriteCreateFactory,
+    IDWriteFactory6, IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteFontFace1,
+    IDWriteFontFamily, IDWriteFontFile, IDWriteFontSet, IDWriteFontSetBuilder2,
+    IDWriteLocalFontFileLoader, IDWriteLocalizedStrings,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Result};
 
@@ -157,52 +158,50 @@ impl Collection {
         unsafe { self.fonts.GetFontFamilyCount() }
     }
 
-    /// Enumerates all WWS family names in this collection (preferring `en-us`, else index 0).
+    /// Enumerates all localized WWS family names and Win32 GDI family names in this collection.
     pub fn family_names(&self) -> Vec<String> {
         let count = self.family_count();
-        let mut out = Vec::with_capacity(count as usize);
-        let en_us = HSTRING::from("en-us");
+        let mut out = Vec::with_capacity(count as usize * 2);
         let mut buf: Vec<u16> = Vec::new();
         for i in 0..count {
             // SAFETY: `self.fonts` is live and `i < count`.
             let Ok(family) = (unsafe { self.fonts.GetFontFamily(i) }) else {
                 continue;
             };
-            if let Some(name) = family_display_name(&family, &en_us, &mut buf) {
-                out.push(name);
+            collect_family_all_names(&family, &mut buf, &mut out);
+            // SAFETY: `family` is a live `IDWriteFontFamily` (`IDWriteFontList`).
+            let font_count = unsafe { family.GetFontCount() };
+            for j in 0..font_count {
+                // SAFETY: `family` is live and `j < font_count`.
+                if let Ok(font) = unsafe { family.GetFont(j) } {
+                    collect_win32_family_names(&font, &mut buf, &mut out);
+                }
             }
         }
         out
     }
 
-    /// Enumerates WWS family names whose backing font face resolves to an existing local file on
-    /// disk right now, skipping `@`-prefixed vertical GDI aliases, deduplicating and sorting
-    /// case-insensitively.
+    /// Enumerates WWS, localized, and Win32 GDI family names whose backing font face resolves to an
+    /// existing local file on disk right now, skipping `@`-prefixed vertical GDI aliases,
+    /// deduplicating and sorting case-insensitively.
     pub fn installed_family_names_on_disk(&self) -> Vec<String> {
         self.installed_family_names_on_disk_with(|path_str| Path::new(path_str).is_file())
     }
 
-    /// Enumerates WWS family names verified through `file_exists`, skipping `@`-prefixed vertical
-    /// GDI aliases, deduplicating and sorting case-insensitively.
+    /// Enumerates WWS, localized, and Win32 GDI family names verified through `file_exists`, skipping
+    /// `@`-prefixed vertical GDI aliases, deduplicating and sorting case-insensitively.
     pub fn installed_family_names_on_disk_with(
         &self,
         mut file_exists: impl FnMut(&str) -> bool,
     ) -> Vec<String> {
         let count = self.family_count();
-        let mut names = Vec::with_capacity(count as usize);
-        let en_us = HSTRING::from("en-us");
+        let mut names = Vec::with_capacity(count as usize * 2);
         let mut buf: Vec<u16> = Vec::new();
         for i in 0..count {
             // SAFETY: `self.fonts` is live and `i < count`.
             let Ok(family) = (unsafe { self.fonts.GetFontFamily(i) }) else {
                 continue;
             };
-            let Some(name) = family_display_name(&family, &en_us, &mut buf) else {
-                continue;
-            };
-            if name.starts_with('@') || name.trim().is_empty() {
-                continue;
-            }
             // SAFETY: `family` is a live `IDWriteFontFamily` (`IDWriteFontList`).
             let font_count = unsafe { family.GetFontCount() };
             let mut has_live_file = false;
@@ -219,15 +218,18 @@ impl Collection {
                     && file_exists(&path_str)
                 {
                     has_live_file = true;
-                    break;
+                    collect_win32_family_names(&font, &mut buf, &mut names);
                 }
             }
             if has_live_file {
-                names.push(name);
+                collect_family_all_names(&family, &mut buf, &mut names);
             }
         }
-        let mut keyed: Vec<(String, String)> =
-            names.into_iter().map(|s| (s.to_lowercase(), s)).collect();
+        let mut keyed: Vec<(String, String)> = names
+            .into_iter()
+            .filter(|s| !s.starts_with('@') && !s.trim().is_empty())
+            .map(|s| (s.to_lowercase(), s))
+            .collect();
         keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         keyed.dedup_by(|a, b| a.0 == b.0);
         keyed.into_iter().map(|(_, s)| s).collect()
@@ -313,29 +315,54 @@ impl Collection {
     }
 }
 
-fn family_display_name(
-    family: &IDWriteFontFamily,
-    en_us: &HSTRING,
+fn collect_localized_strings(
+    strings: &IDWriteLocalizedStrings,
     buf: &mut Vec<u16>,
-) -> Option<String> {
-    // SAFETY: `family` is a live interface.
-    let names = unsafe { family.GetFamilyNames() }.ok()?;
-    let mut idx = 0u32;
-    let mut exists = BOOL(0);
-    // SAFETY: `names` is live; `en_us` outlives the call; out-pointers are valid locals.
-    let idx = if unsafe { names.FindLocaleName(en_us, &raw mut idx, &raw mut exists) }.is_ok()
-        && exists.as_bool()
-    {
-        idx
-    } else {
-        0
+    out: &mut Vec<String>,
+) {
+    // SAFETY: `strings` is a live `IDWriteLocalizedStrings` interface.
+    let count = unsafe { strings.GetCount() };
+    for idx in 0..count {
+        // SAFETY: `strings` is live and `idx < count`.
+        let Ok(len) = (unsafe { strings.GetStringLength(idx) }) else {
+            continue;
+        };
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: `strings` is live and `buf` has room for `len + 1` UTF-16 code units.
+        if unsafe { strings.GetString(idx, buf) }.is_ok() {
+            let s = String::from_utf16_lossy(&buf[..len as usize]);
+            if !s.starts_with('@') && !s.trim().is_empty() {
+                out.push(s);
+            }
+        }
+    }
+}
+
+fn collect_family_all_names(family: &IDWriteFontFamily, buf: &mut Vec<u16>, out: &mut Vec<String>) {
+    // SAFETY: `family` is a live `IDWriteFontFamily` interface.
+    let Ok(names) = (unsafe { family.GetFamilyNames() }) else {
+        return;
     };
-    // SAFETY: `names` is live.
-    let len = unsafe { names.GetStringLength(idx) }.ok()?;
-    buf.resize(len as usize + 1, 0);
-    // SAFETY: `names` is live and `buf` has room for `len + 1` UTF-16 code units.
-    unsafe { names.GetString(idx, buf) }.ok()?;
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    collect_localized_strings(&names, buf, out);
+}
+
+fn collect_win32_family_names(font: &IDWriteFont, buf: &mut Vec<u16>, out: &mut Vec<String>) {
+    let mut strings: Option<IDWriteLocalizedStrings> = None;
+    let mut exists = BOOL(0);
+    // SAFETY: `font` is a live `IDWriteFont` interface and out-pointers point to valid locals.
+    if unsafe {
+        font.GetInformationalStrings(
+            DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
+            &raw mut strings,
+            &raw mut exists,
+        )
+    }
+    .is_ok()
+        && exists.as_bool()
+        && let Some(strings) = strings
+    {
+        collect_localized_strings(&strings, buf, out);
+    }
 }
 
 fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {

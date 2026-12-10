@@ -7,11 +7,17 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use app_core::media::{ConfiguredDummyVideoProvider, MediaEvent, MediaFactory, VideoProvider};
-use app_native::{NativeFactory, NativeFileDialogs, native_editor};
+use app_core::media::{
+    AudioProvider as _, ConfiguredDummyVideoProvider, MediaEvent, MediaFactory, VideoProvider,
+};
+use app_native::{
+    NativeAudio, NativeFactory, NativeFileDialogs, native_editor, probe_audio_tracks,
+};
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use ui_dialogs_extra::DummyVideoConfig;
@@ -350,5 +356,282 @@ fn b06_software_predecode_first_frame_deinterlaces_interlaced_tff() {
     assert!(
         row3_r > 140,
         "B-06: predecode_first_frame did not deinterlace SW frame 0 (odd row3_r={row3_r})"
+    );
+}
+
+#[test]
+fn w18_ui_03_probe_audio_tracks_header_only_and_handles_no_audio_mkv() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let multi_path = dir.path().join("multi_audio.mkv");
+    let ok_multi = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=32x32:r=24:d=0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=0.3",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libopenh264",
+            "-c:a",
+            "pcm_s16le",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+        ])
+        .arg(&multi_path)
+        .status()
+        .expect("ffmpeg multi-audio mkv")
+        .success();
+    assert!(ok_multi);
+
+    // Warm once so OS page cache is fair, then confirm fast header-only probe works on multi-track MKV.
+    let tracks = probe_audio_tracks(&multi_path).expect("probe multi-audio mkv");
+    assert_eq!(tracks.len(), 2);
+    assert!(!tracks[0].is_default, "track 0 must have FlagDefault=0");
+    assert!(tracks[1].is_default, "track 1 must have FlagDefault=1");
+
+    let video_only = dir.path().join("video_only.mkv");
+    let ok_vo = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=32x32:r=24:d=0.3",
+            "-c:v",
+            "libopenh264",
+            "-an",
+        ])
+        .arg(&video_only)
+        .status()
+        .expect("ffmpeg video-only mkv")
+        .success();
+    assert!(ok_vo);
+
+    let no_tracks = probe_audio_tracks(&video_only).expect("probe video-only mkv");
+    assert_eq!(no_tracks, Vec::new());
+}
+
+#[test]
+fn opus30_prepare_clip_reader_honors_mkv_flag_default_track_2_and_cancel() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("flag_default_track2.mkv");
+    let ok = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=0.4",
+            "-map",
+            "0:a",
+            "-map",
+            "1:a",
+            "-c:a",
+            "pcm_s16le",
+            "-disposition:a:0",
+            "0",
+            "-disposition:a:1",
+            "default",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg two-track default-2 mkv")
+        .success();
+    assert!(ok);
+
+    let ctx = egui::Context::default();
+    let mut audio = NativeAudio::open(&path, &ctx, None).expect("open default audio");
+    let start = Instant::now();
+    let mut evts = Vec::new();
+    let mut ready = false;
+    while start.elapsed() < Duration::from_secs(20) {
+        evts.clear();
+        audio.poll(&mut evts);
+        if evts.iter().any(|e| {
+            matches!(
+                e,
+                MediaEvent::AudioReady { .. } | MediaEvent::AudioTracks { .. }
+            )
+        }) && audio.resolved_source_track() >= 0
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        ready,
+        "timed out waiting for NativeAudio FlagDefault track resolution"
+    );
+    let tracks = probe_audio_tracks(&path).expect("probe tracks");
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(audio.resolved_source_track(), tracks[1].stream_index);
+
+    // Pre-cancelled job_cancel flag must abort prepare_clip_reader_with_cancel cleanly.
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let cancel_factory = audio
+        .prepare_clip_reader_with_cancel(cancelled)
+        .expect("clip factory");
+    assert!(
+        cancel_factory().is_err(),
+        "pre-set job_cancel must abort opening clip reader"
+    );
+
+    // Uncancelled job exports Track #2 (880 Hz), NOT Track #1 (440 Hz).
+    let active_cancel = Arc::new(AtomicBool::new(false));
+    let factory = audio
+        .prepare_clip_reader_with_cancel(active_cancel)
+        .expect("clip factory");
+    let mut reader = factory().expect("open resolved clip reader");
+    reader.seek(0).expect("seek clip start");
+    let mut raw = Vec::new();
+    let got = reader.read_frames(9_600, &mut raw).expect("read PCM");
+    assert!(got >= 4_800, "expected >= 100 ms of PCM, got {got} frames");
+    let ch = usize::from(reader.spec().channels.max(1));
+    let samples: Vec<i16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .step_by(ch)
+        .take(got)
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let rising_crossings = samples.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    let est_hz = (rising_crossings as f64) * 48_000.0 / (samples.len() as f64);
+    assert!(
+        (est_hz - 880.0).abs() < 60.0,
+        "exported clip must be Track #2 (~880 Hz), measured {est_hz:.1} Hz"
+    );
+}
+
+#[test]
+fn opus49_sw_raw_snapshot_applies_deinterlace_and_hdr_tonemap() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1) Interlaced TFF software raw snapshot must be deinterlaced off UI thread.
+    let int_path = dir.path().join("interlaced_raw_snap.mkv");
+    let ok_int = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x32:r=24:d=0.4",
+            "-vf",
+            "format=yuv420p,geq=lum='if(eq(mod(Y\\,2)\\,0)\\,220\\,16)':cb=128:cr=128,setparams=field_mode=tff",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&int_path)
+        .status()
+        .expect("ffmpeg interlaced")
+        .success();
+    assert!(ok_int);
+
+    let mut factory = NativeFactory::new();
+    let ctx = egui::Context::default();
+    let mut vid = factory
+        .open_video(&int_path, &ctx, String::new())
+        .expect("open sw interlaced");
+    let start = Instant::now();
+    let mut evts = Vec::new();
+    while vid.frame_rgba(0).is_none() {
+        evts.clear();
+        vid.poll(&mut evts);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let (rw, rh, raw_deint) = vid.capture_snapshot_rgba(0, true).expect("SW raw snapshot");
+    assert_eq!((rw, rh), (64, 32));
+    let row3_r = raw_deint[(3 * 64 + 32) * 4];
+    assert!(
+        row3_r > 140,
+        "Opus #49: SW raw snapshot must preserve BWDIF deinterlacing (row3_r={row3_r})"
+    );
+
+    // 2) HDR10 PQ software raw snapshot must match tone-mapped SW output (not un-tonemapped PQ).
+    let hdr_path = dir.path().join("hdr10_sw_raw_snap.mkv");
+    let ok_hdr = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#C04010:s=64x32:r=24:d=0.4",
+            "-vf",
+            "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&hdr_path)
+        .status()
+        .expect("ffmpeg hdr10")
+        .success();
+    assert!(ok_hdr);
+
+    let mut hdr_vid = factory
+        .open_video(&hdr_path, &ctx, String::new())
+        .expect("open sw hdr10");
+    let start_hdr = Instant::now();
+    while hdr_vid.frame_rgba(0).is_none() {
+        evts.clear();
+        hdr_vid.poll(&mut evts);
+        assert!(start_hdr.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let display_hdr_rgba = hdr_vid.frame_rgba(0).expect("HDR SW frame 0").to_vec();
+    let (hw, hh, raw_hdr_rgba) = hdr_vid
+        .capture_snapshot_rgba(0, true)
+        .expect("HDR SW raw snapshot");
+    assert_eq!((hw, hh), (64, 32));
+    assert_eq!(
+        raw_hdr_rgba, display_hdr_rgba,
+        "Opus #49: SW raw snapshot must apply identical HDR tone-mapping as SW preview"
+    );
+    let mut raw_src = hdr_vid.raw_frame_source().expect("raw_frame_source");
+    let mut untonemapped_rgba = Vec::new();
+    assert!(raw_src.read_raw_rgba_frame(0, &mut untonemapped_rgba));
+    assert_ne!(
+        raw_hdr_rgba, untonemapped_rgba,
+        "Opus #49: SW raw snapshot must NOT return un-tonemapped PQ bytes"
     );
 }

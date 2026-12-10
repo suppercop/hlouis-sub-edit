@@ -53,11 +53,11 @@ impl IconColors {
             + u16::from(palette.menu_bg.g)
             + u16::from(palette.menu_bg.b)
             < 384;
-        let adapt = |c: Rgba8, light_mix_num: u16| -> Rgba8 {
+        let adapt = |c: Rgba8| -> Rgba8 {
             if is_dark_surface {
                 mix_rgba_u8(c, palette.text_primary, 1, 6)
             } else {
-                mix_rgba_u8(c, palette.text_primary, light_mix_num, 10)
+                mix_rgba_u8(c, palette.text_primary, 1, 10)
             }
         };
         let to_c32 = |c: Rgba8, alpha: u8| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha);
@@ -67,28 +67,28 @@ impl IconColors {
             mix_rgba_u8(base_cyan, palette.text_primary, 1, 5)
         } else {
             mix_rgba_u8(
-                palette.focus_ring,
-                mix_rgba_u8(base_cyan, palette.text_primary, 2, 5),
+                mix_rgba_u8(palette.focus_ring, base_cyan, 1, 2),
+                palette.text_primary,
                 1,
-                2,
+                10,
             )
         };
-        let blue_rgba = adapt(palette.focus_ring, 3);
-        let emerald_rgba = adapt(palette.grid_cps_ok, 4);
-        let violet_rgba = adapt(palette.syntax_karaoke, 3);
-        let warn_rgba = adapt(palette.warning, 3);
-        let err_rgba = adapt(palette.error, 2);
+        let blue_rgba = adapt(palette.focus_ring);
+        let emerald_rgba = adapt(palette.grid_cps_ok);
+        let violet_rgba = adapt(palette.syntax_karaoke);
+        let warn_rgba = adapt(palette.warning);
+        let err_rgba = adapt(palette.error);
         let fg_rgba = if is_dark_surface {
             mix_rgba_u8(palette.text_primary, palette.focus_ring, 1, 10)
         } else {
-            palette.text_primary
+            mix_rgba_u8(palette.text_primary, Rgba8::rgb(18, 24, 34), 4, 10)
         };
-        let fill_a = if is_dark_surface { 58 } else { 44 };
+        let fill_a = if is_dark_surface { 58 } else { 78 };
 
         Self {
             fg: to_c32(fg_rgba, 255),
             muted: to_c32(palette.text_secondary, 255),
-            panel_fill: to_c32(palette.text_primary, if is_dark_surface { 26 } else { 18 }),
+            panel_fill: to_c32(palette.text_primary, if is_dark_surface { 26 } else { 34 }),
             cyber: to_c32(cyber_rgba, 255),
             cyber_fill: to_c32(cyber_rgba, fill_a),
             blue: to_c32(blue_rgba, 255),
@@ -98,9 +98,9 @@ impl IconColors {
             violet: to_c32(violet_rgba, 255),
             violet_fill: to_c32(violet_rgba, fill_a),
             warn: to_c32(warn_rgba, 255),
-            warn_fill: to_c32(warn_rgba, 56),
+            warn_fill: to_c32(warn_rgba, if is_dark_surface { 56 } else { 82 }),
             err: to_c32(err_rgba, 255),
-            err_fill: to_c32(err_rgba, 54),
+            err_fill: to_c32(err_rgba, if is_dark_surface { 54 } else { 78 }),
         }
     }
 }
@@ -620,6 +620,60 @@ impl IconSlot<'_> {
     ) {
         self.arc(cx, cy, rx, ry, 0.0, TAU, width, color);
     }
+
+    /// Paints a seamless, exact-SDF regular 5-pointed star pointing straight up in `0..16` icon
+    /// coordinates.
+    pub fn fill_star(&mut self, cx: f32, cy: f32, outer_r: f32, inner_r: f32, color: Color32) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !outer_r.is_finite()
+            || !inner_r.is_finite()
+            || outer_r <= 0.0
+            || inner_r <= 0.0
+        {
+            return;
+        }
+        let r_max = outer_r.max(inner_r);
+        let sector = TAU / 5.0;
+        let half_sector = sector * 0.5;
+        let (sin36, cos36) = half_sector.sin_cos();
+        let bx = inner_r * cos36;
+        let by = inner_r * sin36;
+        let ex = bx - outer_r;
+        let ey = by;
+        let inv_len_sq = 1.0 / (ex * ex + ey * ey).max(1e-6);
+        let inv_len = inv_len_sq.sqrt();
+
+        self.shade_sdf_bbox(
+            color,
+            cx - r_max,
+            cy - r_max,
+            cx + r_max,
+            cy + r_max,
+            |x, y| {
+                let px = x - cx;
+                let py = y - cy;
+                let len = px.hypot(py);
+                if len <= 1e-6 {
+                    return -(outer_r * by) * inv_len;
+                }
+                let theta = px.atan2(-py);
+                let folded = ((theta + half_sector).rem_euclid(sector) - half_sector).abs();
+                let (sf, cf) = folded.sin_cos();
+                let u = len * cf;
+                let v = len * sf;
+
+                let dx = u - outer_r;
+                let dy = v;
+                let t = ((dx * ex + dy * ey) * inv_len_sq).clamp(0.0, 1.0);
+                let rx = dx - ex * t;
+                let ry = dy - ey * t;
+                let dist = (rx * rx + ry * ry).sqrt();
+                let cross = ex * dy - ey * dx;
+                if cross > 0.0 { -dist } else { dist }
+            },
+        );
+    }
 }
 
 /// Computes the UV rectangle for `slot` out of `slot_count` in a horizontal sprite atlas.
@@ -820,5 +874,46 @@ mod tests {
         assert!((uv.max.x - (23.5 / 48.0)).abs() < 1e-6);
         assert!((uv.min.y - (48.5 / 72.0)).abs() < 1e-6);
         assert!((uv.max.y - (71.5 / 72.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_star_renders_symmetric_seamless_five_point_star() {
+        let mut atlas = IconAtlasBuilder::new(1, 32);
+        let gold = Color32::from_rgb(242, 196, 68);
+        atlas
+            .slot(0)
+            .fill_star(8.0, 8.0, 4.0, 4.0 * 0.381_966, gold);
+        let img = atlas.into_color_image();
+        // Center must be solidly filled.
+        assert_eq!(img.pixels[16 * 32 + 16], gold);
+        // Upper vertical star arm (row 12 = y ~ 6.25, ~2 px wide) must be solidly filled, while
+        // far corners (0, 0) remain transparent.
+        assert_eq!(img.pixels[0], Color32::TRANSPARENT);
+        assert!(img.pixels[12 * 32 + 15].a() > 200);
+        assert!(img.pixels[12 * 32 + 16].a() > 200);
+        // Horizontal mirror symmetry around x=16 (col 15 vs col 16 at sample row 14).
+        let left_a = img.pixels[14 * 32 + 10].a();
+        let right_a = img.pixels[14 * 32 + 21].a();
+        assert!(left_a.abs_diff(right_a) <= 2);
+    }
+
+    #[test]
+    fn w18_ui_20_light_icon_colors_boost_saturation_while_keeping_dark_untouched() {
+        let light = theme::palette(theme::ThemeSpec::Light);
+        let dark = theme::palette(theme::ThemeSpec::Dark);
+        let lc = IconColors::from_palette(&light);
+        let dc = IconColors::from_palette(&dark);
+
+        assert_eq!(lc.cyber_fill.a(), 78);
+        assert_eq!(lc.panel_fill.a(), 34);
+        assert_eq!(lc.warn_fill.a(), 82);
+        assert_eq!(lc.err_fill.a(), 78);
+        assert!(lc.fg.r() <= light.text_primary.r);
+
+        // Dark icon fills stay 100% untouched at original W18 alphas.
+        assert_eq!(dc.cyber_fill.a(), 58);
+        assert_eq!(dc.panel_fill.a(), 26);
+        assert_eq!(dc.warn_fill.a(), 56);
+        assert_eq!(dc.err_fill.a(), 54);
     }
 }

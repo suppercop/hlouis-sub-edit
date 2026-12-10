@@ -11,7 +11,9 @@ use i18n_catalog::Catalog;
 use std::f32::consts::TAU;
 use theme::{Palette, Rgba8};
 use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
-use ui_theme::{paint_spring_pill_shapes, rgba, spring_icon_rect, step_spring_button};
+use ui_theme::{
+    paint_spring_pill_shapes, rgba, snap_rect_px, spring_icon_rect, step_spring_button,
+};
 
 type AudioAtlasKey = (u32, Rgba8, Rgba8, Rgba8, Rgba8);
 
@@ -67,6 +69,7 @@ pub(super) struct SliderColors {
     pub active_thumb_bd: Color32,
     pub muted_thumb_fill: Color32,
     pub muted_thumb_bd: Color32,
+    pub hover_tint: Color32,
 }
 
 impl SliderColors {
@@ -82,11 +85,7 @@ impl SliderColors {
             shade_color(blend_color(border, rgba(pal.text_secondary), 0.35), -8)
         };
         Self {
-            track_bg: if is_light {
-                shade_color(panel_bg, -20)
-            } else {
-                shade_color(rgba(pal.grid_bg), -6)
-            },
+            track_bg: rgba(pal.well_bg),
             track_bd: if is_light {
                 shade_color(border, -28)
             } else {
@@ -104,6 +103,7 @@ impl SliderColors {
             } else {
                 shade_color(muted_fill, -26)
             },
+            hover_tint: blend_color(focus, rgba(pal.audio_play_cursor), 0.35),
         }
     }
 }
@@ -117,6 +117,7 @@ pub(super) fn vertical_blue_slider_in_rect(
     shapes: &mut Vec<Shape>,
     rect: Rect,
     id: Id,
+    ppp: f32,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     cols: &SliderColors,
@@ -150,28 +151,41 @@ pub(super) fn vertical_blue_slider_in_rect(
 
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
     let track_h = (height - 4.0).max(12.0);
-    let track = Rect::from_center_size(rect.center(), Vec2::new(5.0, track_h));
+    let track = snap_rect_px(
+        Rect::from_center_size(rect.center(), Vec2::new(5.0, track_h)),
+        ppp,
+    );
     shapes.push(Shape::rect_filled(track, CornerRadius::ZERO, cols.track_bg));
     shapes.push(Shape::rect_stroke(
         track,
         CornerRadius::ZERO,
-        Stroke::new(1.0, cols.track_bd),
+        Stroke::new(1.0 / ppp.max(0.5), cols.track_bd),
         egui::StrokeKind::Inside,
     ));
 
     let thumb_y = rect.bottom() - 5.0 - frac * (height - 10.0).max(1.0);
-    let thumb = Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(18.0, 10.0));
+    let thumb = snap_rect_px(
+        Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(18.0, 10.0)),
+        ppp,
+    );
+    let hovered = enabled && (resp.hovered() || resp.dragged());
+    let active_t = step_spring_button(ui, id.with("slider_hover"), enabled, hovered, false).hover_t;
     let show_muted = linked_muted_at_rest && !resp.hovered() && !resp.dragged();
-    let (thumb_fill, thumb_bd) = if show_muted {
+    let (base_fill, thumb_bd) = if show_muted {
         (cols.muted_thumb_fill, cols.muted_thumb_bd)
     } else {
         (cols.active_thumb_fill, cols.active_thumb_bd)
+    };
+    let thumb_fill = if active_t > 0.0 {
+        blend_color(base_fill, cols.hover_tint, active_t * 0.45)
+    } else {
+        base_fill
     };
     shapes.push(Shape::rect_filled(thumb, CornerRadius::ZERO, thumb_fill));
     shapes.push(Shape::rect_stroke(
         thumb,
         CornerRadius::ZERO,
-        Stroke::new(1.0, thumb_bd),
+        Stroke::new(1.0 / ppp.max(0.5), thumb_bd),
         egui::StrokeKind::Inside,
     ));
     if resp.hovered() {
@@ -478,7 +492,7 @@ pub(super) fn audio_tool_button_in_rect(
     } else {
         resp.clicked()
     };
-    if hovered {
+    if resp.hovered() {
         let tooltip = catalog.get(tip_key).unwrap_or(fallback_tip);
         let _ = resp.on_hover_text(tooltip);
     }

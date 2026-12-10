@@ -5,7 +5,7 @@
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile, parse_ass, serialize_ass};
 use i18n_catalog::Locale;
 use std::path::Path;
-use ui_grid::{LineClass, LineFilter, StyleClassOverride};
+use ui_grid::{LineClass, LineFilter};
 use ui_shell::AppShell;
 
 fn ev(
@@ -195,19 +195,14 @@ fn user_workflow_filter_status_bar_overrides_incremental_edit_and_visible_select
         vec![0, 1, 2, 3, 4, 8, 9]
     );
 
-    // Manual override via grid context menu ("This style is: Karaoke") on row 10 ("CreditsBanner").
-    shell.set_style_class_override_for_row(10, StyleClassOverride::Karaoke);
-    assert_eq!(shell.grid.model.line_class_of(10), Some(LineClass::Karaoke));
-    assert_eq!(shell.grid.model.visible_row_count(), 8);
-
-    // Save + reload round-trip preserves the manual override in [Script Info].
+    // W18-UI-14: Classification is permanently locked to Auto (even if legacy `[Script Info]`
+    // `HLouis Line Class:` keys exist); row 10 ("CreditsBanner") stays Dialogue.
     let saved = serialize_ass(shell.doc.script());
-    assert!(saved.contains("HLouis Line Class:"));
     let reloaded = parse_ass(&saved).value;
     let shell2 = AppShell::new(reloaded);
     assert_eq!(
         shell2.grid.model.line_class_of(10),
-        Some(LineClass::Karaoke)
+        Some(LineClass::Dialogue)
     );
 
     // Incremental edit on row 6 ("Signs") adding \k reclassifies row 6 to Karaoke immediately.
@@ -221,7 +216,7 @@ fn user_workflow_filter_status_bar_overrides_incremental_edit_and_visible_select
     );
     shell.grid.sync_row(6, &edited_sign);
     assert_eq!(shell.grid.model.line_class_of(6), Some(LineClass::Karaoke));
-    assert_eq!(shell.grid.model.visible_row_count(), 9);
+    assert_eq!(shell.grid.model.visible_row_count(), 8);
 
     // Per-file filter persistence in settings.
     let fake_path = Path::new("episode_01.ass");

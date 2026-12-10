@@ -61,6 +61,8 @@ impl SpectrumGpuCallback {
 
 struct CachedGpuTile {
     revision: u64,
+    cols: usize,
+    bins: usize,
     last_used_frame: u64,
     last_used_seq: u64,
     _texture: wgpu::Texture,
@@ -72,6 +74,8 @@ struct DrawUniformSlot {
     bind_group: Option<wgpu::BindGroup>,
     tile_key: GpuTileKey,
     tile_rev: u64,
+    tile_cols: usize,
+    tile_bins: usize,
     lut_rev: u64,
 }
 
@@ -288,10 +292,10 @@ impl SpectrumGpuResources {
             return None;
         }
         let current_frame = self.frame_counter;
-        let cached_rev = self.tile_textures.get(&tile.key).map(|c| c.revision);
-        if !tile_needs_upload(cached_rev, tile.revision)
-            && self.tile_textures.contains_key(&tile.key)
-        {
+        let cached = self.tile_textures.get(&tile.key);
+        let cached_rev = cached.map(|c| c.revision);
+        let dims_match = cached.is_some_and(|c| tile_dims_match((c.cols, c.bins), tile));
+        if !tile_needs_upload(cached_rev, tile.revision) && dims_match {
             let seq = self.next_access_seq();
             if let Some(cached) = self.tile_textures.get_mut(&tile.key) {
                 cached.last_used_frame = current_frame;
@@ -346,6 +350,8 @@ impl SpectrumGpuResources {
             tile.key,
             CachedGpuTile {
                 revision: tile.revision,
+                cols: tile.cols,
+                bins: tile.bins,
                 last_used_frame: current_frame,
                 last_used_seq: seq,
                 _texture: tex,
@@ -357,6 +363,7 @@ impl SpectrumGpuResources {
 
     /// Binds and updates the per-draw uniform buffer slot `slot_idx` so draws sharing a fallback
     /// `GpuTileKey` never overwrite each other's uniforms within the same frame.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_draw_slot(
         &mut self,
         device: &wgpu::Device,
@@ -364,6 +371,8 @@ impl SpectrumGpuResources {
         slot_idx: usize,
         tile_key: GpuTileKey,
         tile_rev: u64,
+        tile_cols: usize,
+        tile_bins: usize,
         uniform_bytes: &[u8; 48],
     ) -> bool {
         while self.draw_slots.len() <= slot_idx {
@@ -378,6 +387,8 @@ impl SpectrumGpuResources {
                 bind_group: None,
                 tile_key,
                 tile_rev: u64::MAX,
+                tile_cols: 0,
+                tile_bins: 0,
                 lut_rev: u64::MAX,
             });
         }
@@ -387,7 +398,8 @@ impl SpectrumGpuResources {
             .bind_group
             .as_ref()
             .map(|_| (slot.tile_key, slot.tile_rev, slot.lut_rev));
-        if draw_slot_needs_rebind(bound, tile_key, tile_rev, lut_rev) {
+        let dims_changed = slot.tile_cols != tile_cols || slot.tile_bins != tile_bins;
+        if dims_changed || draw_slot_needs_rebind(bound, tile_key, tile_rev, lut_rev) {
             let Some(cached) = self.tile_textures.get(&tile_key) else {
                 return false;
             };
@@ -401,6 +413,8 @@ impl SpectrumGpuResources {
             ));
             slot.tile_key = tile_key;
             slot.tile_rev = tile_rev;
+            slot.tile_cols = tile_cols;
+            slot.tile_bins = tile_bins;
             slot.lut_rev = lut_rev;
         }
         queue.write_buffer(&slot.uniform_buf, 0, uniform_bytes);
@@ -464,6 +478,11 @@ fn trim_tile_map_lru<V>(
 #[inline]
 pub(crate) fn tile_needs_upload(cached_revision: Option<u64>, new_revision: u64) -> bool {
     cached_revision != Some(new_revision)
+}
+
+#[inline]
+pub(crate) fn tile_dims_match(cached_dims: (usize, usize), tile: &GpuSpectrumTile) -> bool {
+    cached_dims == (tile.cols, tile.bins)
 }
 
 #[inline]
@@ -547,6 +566,8 @@ impl CallbackTrait for SpectrumGpuCallback {
                 slot_idx,
                 d.tile.key,
                 tile_rev,
+                d.tile.cols,
+                d.tile.bins,
                 &uniform_bytes,
             ) {
                 continue;
@@ -678,6 +699,19 @@ mod tests {
         assert!(!draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 1));
         assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 2, 1));
         assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 2));
+
+        let tile_high = GpuSpectrumTile {
+            key,
+            revision: first_tile.revision,
+            cols: 4,
+            bins: 16,
+            rg8: vec![3; 128],
+        };
+        assert!(tile_dims_match((4, 4), &first_tile));
+        assert!(
+            !tile_dims_match((4, 4), &tile_high),
+            "Opus #12: GPU tile bin/col dimension change must invalidate texture even at identical revision"
+        );
     }
 
     #[test]

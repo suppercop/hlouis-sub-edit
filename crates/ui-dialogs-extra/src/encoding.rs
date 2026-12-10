@@ -325,11 +325,11 @@ fn show_encoding_list_and_preview(
     just_opened: bool,
 ) -> bool {
     let mut double_clicked = false;
-    ui.label(
-        catalog
-            .get("dlg-encoding-label")
-            .unwrap_or("Character encoding:"),
-    );
+    let enc_hdr = catalog
+        .get("dlg-encoding-label")
+        .unwrap_or("Character encoding:");
+    let colors = crate::hud::hud_colors_from_visuals(ui.visuals());
+    crate::hud::paint_visuals_section_header(ui, &colors, enc_hdr);
 
     let count = ENCODING_CHOICES.len();
     let cur_idx = ENCODING_CHOICES
@@ -345,7 +345,7 @@ fn show_encoding_list_and_preview(
         changed = true;
     }
 
-    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+    crate::hud::cyber_well_visuals(ui, |ui| {
         ScrollArea::vertical()
             .id_salt("hlouis_choose_encoding_list")
             .animated(false)
@@ -388,8 +388,12 @@ fn show_encoding_list_and_preview(
     }
 
     ui.add_space(4.0);
-    ui.label(RichText::new(catalog.get("dlg-encoding-preview").unwrap_or("Preview")).strong());
-    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+    crate::hud::paint_visuals_section_header(
+        ui,
+        &colors,
+        catalog.get("dlg-encoding-preview").unwrap_or("Preview"),
+    );
+    crate::hud::cyber_well_visuals(ui, |ui| {
         ScrollArea::both()
             .id_salt("hlouis_choose_encoding_preview")
             .min_scrolled_height(72.0)
@@ -452,17 +456,19 @@ pub fn show_choose_encoding(
     ) {
         header = format!("Uncertain character encoding for '{file_name}'.");
     }
-    ui.label(RichText::new(header).strong());
-    let mut guess = String::new();
-    if !catalog.format_into(
-        "dlg-encoding-guess",
-        &[("encoding", &state.detected_name)],
-        &mut guess,
-    ) {
-        guess = format!("Auto-detected guess: {}", state.detected_name);
-    }
-    ui.small(guess);
-    ui.separator();
+    crate::hud::cyber_card_visuals(ui, "", |ui| {
+        ui.label(RichText::new(header).strong());
+        let mut guess = String::new();
+        if !catalog.format_into(
+            "dlg-encoding-guess",
+            &[("encoding", &state.detected_name)],
+            &mut guess,
+        ) {
+            guess = format!("Auto-detected guess: {}", state.detected_name);
+        }
+        ui.small(guess);
+    });
+    ui.add_space(4.0);
 
     let lossy_id = ui.make_persistent_id("hlouis_choose_encoding_lossy_confirm");
     if just_opened {

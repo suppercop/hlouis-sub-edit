@@ -17,15 +17,15 @@ pub mod panel_cache;
 pub mod vtt;
 
 use ass_core::{
-    AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ScriptFile, parse_ass_bytes,
-    serialize_ass_bytes,
+    AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ParseWarning, ScriptFile,
+    parse_ass_bytes,
 };
-use autosave::write_atomic;
+use autosave::write_atomic_fast;
 use document::{CommitType, DiskStamp, DocumentController, DocumentError};
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks_with_warnings};
 use mkv_subs::MkvError;
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs::File;
+use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -139,6 +139,17 @@ pub struct LoadedSecondSub {
     pub warnings: Vec<String>,
 }
 
+/// Extended open result carrying charset encoding, BOM flag, disk stamp, and ASS warnings
+/// for `SecondSubController::open_path` (`Opus #1`) without altering [`LoadedSecondSub`] layout.
+#[derive(Debug, Clone)]
+pub struct LoadedSecondSubWithMeta {
+    pub loaded: LoadedSecondSub,
+    pub encoding: String,
+    pub has_bom: bool,
+    pub disk_stamp: Option<DiskStamp>,
+    pub parse_warnings: Vec<ParseWarning>,
+}
+
 /// Detects [`SecondSubFormat`] from a file extension.
 #[must_use]
 pub fn detect_format(path: &Path) -> Option<SecondSubFormat> {
@@ -152,24 +163,33 @@ pub fn detect_format(path: &Path) -> Option<SecondSubFormat> {
     }
 }
 
-/// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file on disk.
-///
-/// ASS/SSA files retain their own `[V4+ Styles]` and `PlayResX`/`PlayResY`.
-/// SRT and `WebVTT` files use default ASS styles.
-/// Never fails silently on 0-event files.
-pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
+/// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file on disk, returning full
+/// detected charset/BOM/`DiskStamp` metadata (`Opus #1`).
+pub fn open_from_path_with_metadata(
+    path: &Path,
+) -> Result<LoadedSecondSubWithMeta, SecondSubError> {
     let format = detect_format(path)
         .ok_or_else(|| SecondSubError::UnsupportedFormat(path.display().to_string()))?;
-    let bytes = fs::read(path)?;
-    let (script, warnings) = match format {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let disk_stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
+
+    let (script, warnings, encoding, has_bom, parse_warnings) = match format {
         SecondSubFormat::Ass => {
-            let (outcome, _enc) = parse_ass_bytes(&bytes);
+            let (outcome, enc) = parse_ass_bytes(&bytes);
             let warns = outcome
                 .warnings
-                .into_iter()
+                .iter()
                 .map(|w| format!("line {}: {}", w.line, w.message))
                 .collect();
-            (outcome.value, warns)
+            (
+                outcome.value,
+                warns,
+                enc.name.to_owned(),
+                enc.has_bom,
+                outcome.warnings,
+            )
         }
         SecondSubFormat::Ssa => {
             let opened = subtitle_formats::open_subtitle_bytes(
@@ -177,7 +197,14 @@ pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
                 "ssa",
                 &subtitle_formats::OpenOptions::default(),
             )?;
-            (opened.script, opened.warnings)
+            let bom = opened.script.has_bom;
+            (
+                opened.script,
+                opened.warnings,
+                opened.detected_encoding,
+                bom,
+                Vec::new(),
+            )
         }
         SecondSubFormat::Srt => {
             let opened = subtitle_formats::open_subtitle_bytes(
@@ -185,9 +212,20 @@ pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
                 "srt",
                 &subtitle_formats::OpenOptions::default(),
             )?;
-            (opened.script, opened.warnings)
+            let bom = opened.script.has_bom;
+            (
+                opened.script,
+                opened.warnings,
+                opened.detected_encoding,
+                bom,
+                Vec::new(),
+            )
         }
-        SecondSubFormat::WebVtt => parse_vtt_bytes(&bytes),
+        SecondSubFormat::WebVtt => {
+            let (script, warns) = parse_vtt_bytes(&bytes);
+            let bom = script.has_bom;
+            (script, warns, "UTF-8".to_owned(), bom, Vec::new())
+        }
         SecondSubFormat::MkvTrack { .. } => {
             return Err(SecondSubError::UnsupportedFormat(
                 path.display().to_string(),
@@ -199,12 +237,27 @@ pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
         return Err(SecondSubError::ZeroEvents(path.display().to_string()));
     }
 
-    Ok(LoadedSecondSub {
-        script,
-        path: Some(path.to_path_buf()),
-        format,
-        warnings,
+    Ok(LoadedSecondSubWithMeta {
+        loaded: LoadedSecondSub {
+            script,
+            path: Some(path.to_path_buf()),
+            format,
+            warnings,
+        },
+        encoding,
+        has_bom,
+        disk_stamp,
+        parse_warnings,
     })
+}
+
+/// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file on disk.
+///
+/// ASS/SSA files retain their own `[V4+ Styles]` and `PlayResX`/`PlayResY`.
+/// SRT and `WebVTT` files use default ASS styles.
+/// Never fails silently on 0-event files.
+pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
+    open_from_path_with_metadata(path).map(|m| m.loaded)
 }
 
 /// Opens a single subtitle track from a Matroska (`.mkv`/`.mks`) file by reusing `mkv-import`.
@@ -254,24 +307,65 @@ pub fn open_from_mkv_track(
     })
 }
 
+fn encode_script_for_dest(
+    script: &ScriptFile,
+    format: SecondSubFormat,
+    encoding: &str,
+    has_bom: bool,
+) -> Result<(Vec<u8>, &'static str, bool), SecondSubError> {
+    match format {
+        SecondSubFormat::WebVtt => {
+            let text = write_vtt(script);
+            let bytes = subtitle_formats::encode_text_strict(&text, "UTF-8", has_bom)?;
+            Ok((bytes, "UTF-8", has_bom))
+        }
+        SecondSubFormat::Srt => {
+            let opts = subtitle_formats::WriteOptions {
+                encoding: encoding.to_owned(),
+                ..subtitle_formats::WriteOptions::default()
+            };
+            let bytes = subtitle_formats::write_subtitle_bytes_with_bom(
+                script,
+                subtitle_formats::SubtitleFormat::Srt,
+                &opts,
+                has_bom,
+            )?;
+            Ok((bytes, "", has_bom))
+        }
+        SecondSubFormat::Ssa => {
+            let opts = subtitle_formats::WriteOptions {
+                encoding: encoding.to_owned(),
+                ..subtitle_formats::WriteOptions::default()
+            };
+            let bytes = subtitle_formats::write_subtitle_bytes_with_bom(
+                script,
+                subtitle_formats::SubtitleFormat::Ssa,
+                &opts,
+                has_bom,
+            )?;
+            Ok((bytes, "", has_bom))
+        }
+        SecondSubFormat::Ass | SecondSubFormat::MkvTrack { .. } => {
+            let opts = subtitle_formats::WriteOptions {
+                encoding: encoding.to_owned(),
+                ..subtitle_formats::WriteOptions::default()
+            };
+            let bytes = subtitle_formats::write_subtitle_bytes_with_bom(
+                script,
+                subtitle_formats::SubtitleFormat::Ass,
+                &opts,
+                has_bom,
+            )?;
+            Ok((bytes, "", has_bom))
+        }
+    }
+}
+
 /// Writes `script` atomically to `dest`, using the format inferred from `dest` (defaulting to ASS).
 pub fn save_script_to_path(script: &ScriptFile, dest: &Path) -> Result<(), SecondSubError> {
     let format = detect_format(dest).unwrap_or(SecondSubFormat::Ass);
-    let bytes = match format {
-        SecondSubFormat::Srt => subtitle_formats::write_subtitle_bytes(
-            script,
-            subtitle_formats::SubtitleFormat::Srt,
-            &subtitle_formats::WriteOptions::default(),
-        )?,
-        SecondSubFormat::WebVtt => write_vtt(script).into_bytes(),
-        SecondSubFormat::Ssa => subtitle_formats::write_subtitle_bytes(
-            script,
-            subtitle_formats::SubtitleFormat::Ssa,
-            &subtitle_formats::WriteOptions::default(),
-        )?,
-        SecondSubFormat::Ass | SecondSubFormat::MkvTrack { .. } => serialize_ass_bytes(script),
-    };
-    write_atomic(dest, &bytes)?;
+    let (bytes, _, _) = encode_script_for_dest(script, format, "UTF-8", script.has_bom)?;
+    let _meta = write_atomic_fast(dest, &bytes)?;
     Ok(())
 }
 
@@ -412,10 +506,22 @@ impl SecondSubController {
     }
 
     /// Opens a second subtitle from a file path (`.ass`, `.ssa`, `.srt`, `.vtt`) with full
-    /// `line-class` classification (including the file's own per-style overrides).
+    /// `line-class` classification and charset/BOM/`DiskStamp` metadata tracking (`Opus #1`).
     pub fn open_path(path: &Path) -> Result<Self, SecondSubError> {
-        let loaded = open_from_path(path)?;
-        Ok(Self::from_loaded_classified(loaded))
+        let meta = open_from_path_with_metadata(path)?;
+        let mut ctrl = Self::from_loaded_classified(meta.loaded);
+        if let Some(stamp) = meta.disk_stamp {
+            ctrl.doc.associate_open_file_with_metadata(
+                path,
+                stamp,
+                &meta.encoding,
+                meta.has_bom,
+                meta.parse_warnings,
+            );
+        } else {
+            ctrl.doc.set_encoding_metadata(&meta.encoding, meta.has_bom);
+        }
+        Ok(ctrl)
     }
 
     /// Opens a second subtitle track from an MKV container with full `line-class` classification.
@@ -429,10 +535,7 @@ impl SecondSubController {
     /// Enables `line-class` classification on an existing controller (no-op if already enabled).
     pub fn enable_line_classification(&mut self) {
         if self.second_class.is_none() {
-            let mut cls = LineClassIndex::from_script(self.doc.script());
-            for (style, mode) in &self.second_style_overrides {
-                cls.set_style_override(style, *mode);
-            }
+            let cls = LineClassIndex::from_script(self.doc.script());
             self.index
                 .rebuild_from_script_classified(self.doc.script(), cls.classes());
             self.second_class = Some(cls);
@@ -447,29 +550,12 @@ impl SecondSubController {
         self.second_class.as_ref()
     }
 
-    /// Sets a per-style [`StyleClassOverride`] on the second subtitle and updates the matcher
-    /// groups in-place.
+    /// Locked to [`StyleClassOverride::Auto`] per `W18-UI-14`: keeps classification automatic and
+    /// ignores manual overrides while preserving the public method signature for downstream stages.
     pub fn set_second_style_override(&mut self, style: &str, mode: StyleClassOverride) {
-        if let Some(pos) = self
-            .second_style_overrides
-            .iter()
-            .position(|(s, _)| s == style)
-        {
-            if mode == StyleClassOverride::Auto {
-                self.second_style_overrides.swap_remove(pos);
-            } else {
-                self.second_style_overrides[pos].1 = mode;
-            }
-        } else if mode != StyleClassOverride::Auto {
-            self.second_style_overrides.push((style.to_owned(), mode));
-        }
-
+        let _ = (style, mode);
+        self.second_style_overrides.clear();
         self.enable_line_classification();
-        if let Some(ref mut sec_cls) = self.second_class {
-            sec_cls.set_style_override(style, mode);
-            self.index
-                .apply_classifications(sec_cls.classes(), self.doc.script());
-        }
     }
 
     /// Syncs main-script [`LineClass`] values from `main_class` (reusing buffer capacity;
@@ -693,9 +779,6 @@ impl SecondSubController {
                 && let Some(ev) = script_get_event(self.doc.script(), amend_idx)
             {
                 sec_cls.update_line_fields(amend_idx, ev.style(), ev.effect(), amend_txt);
-            }
-            for (style, mode) in &self.second_style_overrides {
-                sec_cls.set_style_override(style, *mode);
             }
             self.index
                 .rebuild_from_script_classified(self.doc.script(), sec_cls.classes());
@@ -931,7 +1014,51 @@ impl SecondSubController {
         Ok(redone)
     }
 
-    /// Saves the second subtitle to its current path (Mode B only).
+    /// Active output character encoding label for the second subtitle.
+    #[inline]
+    #[must_use]
+    pub fn encoding(&self) -> &str {
+        self.doc.encoding()
+    }
+
+    /// Originally detected or last persisted encoding label on disk.
+    #[inline]
+    #[must_use]
+    pub fn detected_encoding(&self) -> &str {
+        self.doc.detected_encoding()
+    }
+
+    /// Whether the second subtitle uses a BOM.
+    #[inline]
+    #[must_use]
+    pub fn has_bom(&self) -> bool {
+        self.doc.has_bom()
+    }
+
+    /// Last observed file metadata stamp on disk, if opened or saved on disk.
+    #[inline]
+    #[must_use]
+    pub const fn disk_stamp(&self) -> Option<DiskStamp> {
+        self.doc.disk_stamp()
+    }
+
+    /// Updates character encoding and BOM metadata on the underlying second subtitle document.
+    pub fn set_encoding_metadata(&mut self, encoding: &str, has_bom: bool) {
+        self.doc.set_encoding_metadata(encoding, has_bom);
+    }
+
+    /// Non-destructive pre-save representability check against `target_encoding` (defaults to
+    /// `self.encoding()`), including any pending un-flushed amend text (`Opus #1`).
+    pub fn check_save_encoding_lossless(
+        &self,
+        target_encoding: Option<&str>,
+    ) -> Result<(), SecondSubError> {
+        self.doc.check_save_encoding_lossless(target_encoding)?;
+        Ok(())
+    }
+
+    /// Saves the second subtitle to its current path (Mode B only), preserving its tracked
+    /// encoding and BOM without silent lossy substitution.
     pub fn save(&mut self) -> Result<PathBuf, SecondSubError> {
         if self.mode != SecondSubMode::Editable {
             return Err(SecondSubError::ReadOnly);
@@ -941,22 +1068,48 @@ impl SecondSubController {
         Ok(dest)
     }
 
-    /// Saves the second subtitle to `dest` (Mode B only).
-    pub fn save_as(&mut self, dest: &Path) -> Result<(), SecondSubError> {
+    /// Saves the second subtitle atomically to `dest` under explicit `encoding` and `has_bom` ONLY
+    /// when every character is strictly representable (`Opus #1`).
+    pub fn save_as_strict(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+    ) -> Result<(), SecondSubError> {
         if self.mode != SecondSubMode::Editable {
             return Err(SecondSubError::ReadOnly);
         }
-        self.doc.flush_amend()?;
         let format = detect_format(dest).unwrap_or(SecondSubFormat::Ass);
         if format == SecondSubFormat::Ass {
-            self.doc.save_as(dest)?;
+            self.doc.save_as_strict(dest, encoding, has_bom, false)?;
         } else {
-            save_script_to_path(self.doc.script(), dest)?;
-            self.doc.mark_saved_at(dest, "UTF-8", None);
+            let snap = self.doc.snapshot_script_with_pending_amend();
+            let (bytes, fixed_enc, saved_bom) =
+                encode_script_for_dest(&snap, format, encoding, has_bom)?;
+            let meta = write_atomic_fast(dest, &bytes)?;
+            self.doc.flush_amend()?;
+            let eff_enc = if fixed_enc.is_empty() {
+                encoding
+            } else {
+                fixed_enc
+            };
+            self.doc.mark_saved_at_with_bom(
+                dest,
+                eff_enc,
+                saved_bom,
+                Some(DiskStamp::from_metadata(&meta)),
+            );
         }
         self.path = Some(dest.to_path_buf());
         self.format = format;
         Ok(())
+    }
+
+    /// Saves the second subtitle to `dest` (Mode B only), preserving its active encoding & BOM.
+    pub fn save_as(&mut self, dest: &Path) -> Result<(), SecondSubError> {
+        let enc = self.doc.encoding().to_owned();
+        let bom = self.doc.has_bom();
+        self.save_as_strict(dest, &enc, bom)
     }
 
     /// Records an external save (such as encoded non-UTF-8 `save_as_utf8`) so `path`, `format`,
@@ -969,6 +1122,21 @@ impl SecondSubController {
         stamp: Option<DiskStamp>,
     ) {
         self.doc.mark_saved_at(dest, encoding, stamp);
+        self.path = Some(dest.to_path_buf());
+        self.format = format;
+    }
+
+    /// Records an external save including explicit BOM status (`Opus #1`).
+    pub fn mark_saved_at_path_with_bom(
+        &mut self,
+        dest: &Path,
+        format: SecondSubFormat,
+        encoding: &str,
+        has_bom: bool,
+        stamp: Option<DiskStamp>,
+    ) {
+        self.doc
+            .mark_saved_at_with_bom(dest, encoding, has_bom, stamp);
         self.path = Some(dest.to_path_buf());
         self.format = format;
     }
@@ -1025,6 +1193,7 @@ fn cmd_touches_events_or_meta(cmd: &EditCommand) -> bool {
 mod tests {
     use super::*;
     use ass_core::{AssTime, parse_ass};
+    use std::fs;
 
     fn sample_script(lines: &[(u32, u32, &str)]) -> ScriptFile {
         let mut s = ScriptFile::new_default();
@@ -1275,14 +1444,18 @@ mod tests {
     }
 
     #[test]
-    fn style_override_survives_undo_and_sync_index() {
-        let second = sample_script(&[(100, 300, "Plain line")]);
+    fn style_override_locked_to_auto_survives_undo_and_sync_index() {
+        let second = sample_script(&[(100, 300, "Plain line"), (400, 600, r"{\k30}Kara")]);
         let mut ctrl =
             SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
         ctrl.set_mode(SecondSubMode::Editable);
         ctrl.set_second_style_override("Default", StyleClassOverride::Karaoke);
         assert_eq!(
             ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Dialogue)
+        );
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(1)),
             Some(LineClass::Karaoke)
         );
 
@@ -1290,6 +1463,10 @@ mod tests {
         ctrl.undo().expect("undo");
         assert_eq!(
             ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Dialogue)
+        );
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(1)),
             Some(LineClass::Karaoke)
         );
     }
@@ -1509,5 +1686,47 @@ mod tests {
             saved.contains("First\nSecond") || saved.contains("First\r\nSecond"),
             "got: {saved}"
         );
+    }
+
+    #[test]
+    fn opus_01_open_path_preserves_encoding_bom_disk_stamp_and_blocks_lossy_ass_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sjis_second.ass");
+        let ass_utf8 = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,日本語\n";
+        let sjis_bytes = subtitle_formats::encode_text_strict(ass_utf8, "Shift_JIS", false)
+            .expect("encode sjis");
+        std::fs::write(&path, &sjis_bytes).expect("write sjis");
+
+        let mut ctrl = SecondSubController::open_path(&path).expect("open_path");
+        ctrl.set_mode(SecondSubMode::Editable);
+        assert!(ctrl.encoding().eq_ignore_ascii_case("Shift_JIS"));
+        assert!(!ctrl.has_bom());
+        assert!(ctrl.disk_stamp().is_some());
+
+        // Saving representable Shift_JIS edit must preserve Shift_JIS bytes on disk.
+        ctrl.doc
+            .amend_text(0, "edit", "日本語テスト")
+            .expect("amend");
+        ctrl.save().expect("save sjis");
+        let on_disk_1 = std::fs::read(&path).expect("read sjis 1");
+        let (_, enc_after) = parse_ass_bytes(&on_disk_1);
+        assert!(enc_after.name.eq_ignore_ascii_case("Shift_JIS"));
+
+        // Adding unrepresentable Vietnamese text fails strictly WITHOUT overwriting Shift_JIS on disk or clearing dirty.
+        ctrl.doc
+            .amend_text(0, "edit", "Xin chào ♪")
+            .expect("amend vi");
+        assert!(ctrl.check_save_encoding_lossless(None).is_err());
+        assert!(ctrl.save().is_err());
+        assert!(ctrl.has_unsaved_changes());
+        assert_eq!(std::fs::read(&path).expect("unchanged on disk"), on_disk_1);
+
+        // Switching metadata to UTF-8 (with optional BOM) saves cleanly.
+        ctrl.set_encoding_metadata("UTF-8", true);
+        ctrl.save().expect("save utf8 bom");
+        let saved_utf8 = std::fs::read(&path).expect("read utf8");
+        assert!(saved_utf8.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(ctrl.has_bom());
+        assert!(!ctrl.has_unsaved_changes());
     }
 }

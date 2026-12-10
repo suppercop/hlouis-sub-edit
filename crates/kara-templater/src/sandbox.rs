@@ -483,30 +483,6 @@ fn format_lua_log_args(lua: &Lua, args: Variadic<Value>) -> String {
     }
 }
 
-fn cfr_ms_from_frame(frame: i64, fps_num: u32, fps_den: u32) -> i64 {
-    let num = i64::from(fps_num);
-    let den = i64::from(fps_den);
-    (frame
-        .saturating_mul(den)
-        .saturating_mul(1000)
-        .saturating_add(num / 2))
-        / num
-}
-
-fn cfr_frame_from_ms(ms: i64, fps_num: u32, fps_den: u32) -> i64 {
-    let num = i64::from(fps_num);
-    let den = i64::from(fps_den);
-    if ms < 0 {
-        return 0;
-    }
-    (ms.saturating_add(1)
-        .saturating_mul(num)
-        .saturating_sub(1)
-        .saturating_sub(num / 2))
-    .div_euclid(den.saturating_mul(1000))
-    .max(0)
-}
-
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 #[inline]
 fn lua_val_to_f64(v: &Value) -> Option<f64> {
@@ -735,55 +711,13 @@ fn ensure_aegisub(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
     let v_for_ms = video_ctx.clone();
     let ae_ms_from_frame =
         lua.create_function(move |_, frame: i64| -> Result<Option<i64>, mlua::Error> {
-            let Some(ref v) = v_for_ms else {
-                return Ok(None);
-            };
-            if frame < 0 {
-                return Ok(None);
-            }
-            let f_idx = usize::try_from(frame).unwrap_or(usize::MAX);
-            if !v.frame_times_ms.is_empty() {
-                if let Some(&t) = v.frame_times_ms.get(f_idx) {
-                    return Ok(Some(t));
-                }
-                if v.fps_num > 0 && v.fps_den > 0 {
-                    let last_idx = v.frame_times_ms.len() - 1;
-                    let last_t = v.frame_times_ms[last_idx];
-                    #[allow(clippy::cast_possible_wrap)]
-                    let delta_frames = frame - (last_idx as i64);
-                    let ms = last_t.saturating_add(cfr_ms_from_frame(
-                        delta_frames,
-                        v.fps_num,
-                        v.fps_den,
-                    ));
-                    return Ok(Some(ms));
-                }
-                return Ok(None);
-            }
-            if v.fps_num > 0 && v.fps_den > 0 {
-                return Ok(Some(cfr_ms_from_frame(frame, v.fps_num, v.fps_den)));
-            }
-            Ok(None)
+            Ok(v_for_ms.as_ref().and_then(|v| v.ms_from_frame(frame)))
         })?;
 
     let v_for_frame = video_ctx.clone();
     let ae_frame_from_ms =
         lua.create_function(move |_, ms: i64| -> Result<Option<i64>, mlua::Error> {
-            let Some(ref v) = v_for_frame else {
-                return Ok(None);
-            };
-            if !v.frame_times_ms.is_empty() {
-                let f = v
-                    .frame_times_ms
-                    .partition_point(|&t| t <= ms)
-                    .saturating_sub(1);
-                #[allow(clippy::cast_possible_wrap)]
-                return Ok(Some(f as i64));
-            }
-            if v.fps_num > 0 && v.fps_den > 0 {
-                return Ok(Some(cfr_frame_from_ms(ms, v.fps_num, v.fps_den)));
-            }
-            Ok(None)
+            Ok(v_for_frame.as_ref().and_then(|v| v.frame_from_ms(ms)))
         })?;
 
     let ae_keyframes = lua.create_function(move |lua, ()| {

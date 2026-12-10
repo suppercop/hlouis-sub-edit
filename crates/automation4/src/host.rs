@@ -821,7 +821,7 @@ pub struct BackgroundMacroRunner {
     progress: Arc<Mutex<MacroProgressSnapshot>>,
     event_rx: std::sync::mpsc::Receiver<BackgroundMacroEvent>,
     cmd_tx: std::sync::mpsc::Sender<BackgroundMacroCmd>,
-    join_handle: Option<std::thread::JoinHandle<()>>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for BackgroundMacroRunner {
@@ -857,12 +857,53 @@ impl BackgroundMacroRunner {
             .clone()
     }
 
-    /// Polls for the next [`BackgroundMacroEvent`] without blocking the UI thread.
+    /// Returns `true` if the background worker handle has been reaped or the thread has exited.
+    #[must_use]
+    pub fn is_worker_finished(&self) -> bool {
+        self.join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    fn reap_finished_handle(&self) {
+        let finished_handle = {
+            let mut guard = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = finished_handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Polls for the next [`BackgroundMacroEvent`] without blocking the UI thread, reaping
+    /// the background worker [`std::thread::JoinHandle`] once the worker completes.
     ///
     /// # Errors
     /// Returns [`std::sync::mpsc::TryRecvError`] when no event is currently queued.
     pub fn try_recv(&self) -> Result<BackgroundMacroEvent, std::sync::mpsc::TryRecvError> {
-        self.event_rx.try_recv()
+        let res = self.event_rx.try_recv();
+        if matches!(
+            &res,
+            Ok(BackgroundMacroEvent::Finished(_)
+                | BackgroundMacroEvent::Cancelled { .. }
+                | BackgroundMacroEvent::Error(_))
+                | Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ) {
+            self.reap_finished_handle();
+        }
+        res
     }
 
     /// Sends a user dialog response (`None` = Esc/`[X]`/Cancel button) to resume the coroutine.
@@ -883,8 +924,13 @@ impl BackgroundMacroRunner {
     }
 
     /// Waits for the worker thread to exit (intended for cleanup/tests outside the UI thread).
-    pub fn join(mut self) {
-        if let Some(handle) = self.join_handle.take() {
+    pub fn join(self) {
+        let handle = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -893,6 +939,20 @@ impl BackgroundMacroRunner {
 impl Drop for BackgroundMacroRunner {
     fn drop(&mut self) {
         self.request_cancel();
+        let handle = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -1702,7 +1762,7 @@ impl AutomationHost {
             progress,
             event_rx,
             cmd_tx,
-            join_handle: Some(handle),
+            join_handle: Mutex::new(Some(handle)),
         })
     }
 

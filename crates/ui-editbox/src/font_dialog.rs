@@ -536,30 +536,34 @@ impl FontDialogState {
         let border_col = rgba(palette.border);
         let dark_mode = !is_light_palette(palette);
         let input_bg = rgba(palette.grid_bg);
-        let dlg_bg = rgba(palette.dialog_bg);
         let text_col = rgba(palette.text_primary);
 
         let dlg_id = egui::Id::unique(("editbox_font_dlg", self.doc_slot, self.open_gen));
+        let open_t = ui_theme::eval_modal_open_spring(ctx, dlg_id, true);
+        let ppp = ctx.pixels_per_point();
+        let slide_y = ui_theme::snap_px((1.0 - open_t) * 6.0, ppp);
+        let anim_pos = Pos2::new(
+            ui_theme::snap_px(win_pos.x, ppp),
+            ui_theme::snap_px((win_pos.y + slide_y).clamp(viewport.top(), max_y), ppp),
+        );
         let win = egui::Window::new(title)
             .id(dlg_id)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .movable(false)
-            .current_pos(win_pos)
+            .current_pos(anim_pos)
             .default_size(FONT_DIALOG_SIZE)
             .min_size(FONT_DIALOG_SIZE)
             .max_size(FONT_DIALOG_SIZE)
             .constrain_to(viewport)
-            .frame(
-                egui::Frame::window(&ctx.style_of(ctx.theme()))
-                    .fill(dlg_bg)
-                    .stroke(Stroke::new(1.0, border_col))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(egui::Margin::ZERO),
-            );
+            .frame(ui_theme::cyber_dialog_frame(palette));
 
         let win_resp = win.show(ctx, |ui| {
+            if open_t < 0.999 {
+                ui.set_opacity(0.65 + 0.35 * open_t);
+            }
+            ui.visuals_mut().extreme_bg_color = input_bg;
             let inner_w = ui.available_width().max(FONT_DIALOG_SIZE.x - 4.0);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -618,10 +622,7 @@ impl FontDialogState {
                                 self.rebuild_filtered_cache();
                             }
 
-                            egui::Frame::new()
-                                .fill(input_bg)
-                                .stroke(Stroke::new(1.0, border_col))
-                                .corner_radius(CornerRadius::same(2))
+                            let font_list_resp = ui_theme::cyber_well_frame(palette)
                                 .inner_margin(egui::Margin::same(3))
                                 .show(ui, |ui| {
                                     ui.set_width(col_font_w - 6.0);
@@ -664,6 +665,13 @@ impl FontDialogState {
                                             }
                                         });
                                 });
+                            ui_theme::paint_cyber_elevation_edges(
+                                ui.painter(),
+                                ui_theme::snap_rect_px(font_list_resp.response.rect, ppp),
+                                palette,
+                                0,
+                                3.0,
+                            );
                         });
 
                         // ── Column 2: Font style (Regular, Italic, Bold, Bold Italic) ──
@@ -686,10 +694,7 @@ impl FontDialogState {
                                     ui.set_min_height(16.0);
                                     ui.label(RichText::new(active_style_lbl).color(text_col));
                                 });
-                            egui::Frame::new()
-                                .fill(input_bg)
-                                .stroke(Stroke::new(1.0, border_col))
-                                .corner_radius(CornerRadius::same(2))
+                            let style_list_resp = ui_theme::cyber_well_frame(palette)
                                 .inner_margin(egui::Margin::same(3))
                                 .show(ui, |ui| {
                                     ui.set_width(col_style_w - 6.0);
@@ -728,6 +733,13 @@ impl FontDialogState {
                                             }
                                         });
                                 });
+                            ui_theme::paint_cyber_elevation_edges(
+                                ui.painter(),
+                                ui_theme::snap_rect_px(style_list_resp.response.rect, ppp),
+                                palette,
+                                0,
+                                3.0,
+                            );
                         });
 
                         // ── Column 3: Size (numeric TextEdit + presets 8..72) ──
@@ -763,10 +775,7 @@ impl FontDialogState {
                             if size_resp.lost_focus() {
                                 format_font_size_into(self.font_size, &mut self.size_buf);
                             }
-                            egui::Frame::new()
-                                .fill(input_bg)
-                                .stroke(Stroke::new(1.0, border_col))
-                                .corner_radius(CornerRadius::same(2))
+                            let size_list_resp = ui_theme::cyber_well_frame(palette)
                                 .inner_margin(egui::Margin::same(3))
                                 .show(ui, |ui| {
                                     ui.set_width(col_size_w - 6.0);
@@ -802,6 +811,13 @@ impl FontDialogState {
                                             }
                                         });
                                 });
+                            ui_theme::paint_cyber_elevation_edges(
+                                ui.painter(),
+                                ui_theme::snap_rect_px(size_list_resp.response.rect, ppp),
+                                palette,
+                                0,
+                                3.0,
+                            );
                         });
                     });
 
@@ -811,16 +827,18 @@ impl FontDialogState {
                         let right_w = content_w - left_w - 8.0;
 
                         // Effects group
-                        ui_theme::titled_group_box(
+                        crate::cyber_group_card(
                             ui,
+                            palette,
                             catalog
                                 .get("editbox-font-effects-group")
                                 .unwrap_or("Effects"),
+                            left_w - 18.0,
                             |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(left_w - 18.0);
                                     ui.set_max_width(left_w - 18.0);
-                                    ui.set_min_height(82.0);
+                                    ui.set_min_height(72.0);
                                     ui.checkbox(
                                         &mut self.strikeout,
                                         catalog
@@ -841,9 +859,11 @@ impl FontDialogState {
                         ui.vertical(|ui| {
                             ui.set_width(right_w);
                             ui.set_max_width(right_w);
-                            ui_theme::titled_group_box(
+                            crate::cyber_group_card(
                                 ui,
+                                palette,
                                 catalog.get("editbox-font-sample-group").unwrap_or("Sample"),
+                                right_w - 18.0,
                                 |ui| {
                                     ui.set_width(right_w - 18.0);
                                     ui.set_max_width(right_w - 18.0);
@@ -851,9 +871,17 @@ impl FontDialogState {
                                         Vec2::new(right_w - 20.0, 52.0),
                                         egui::Sense::hover(),
                                     );
-                                    ui.painter().rect_filled(sample_rect, 2.0, input_bg);
+                                    let snapped_sample = ui_theme::snap_rect_px(sample_rect, ppp);
+                                    ui.painter().rect_filled(snapped_sample, 2.0, input_bg);
+                                    ui_theme::paint_cyber_elevation_edges(
+                                        ui.painter(),
+                                        snapped_sample,
+                                        palette,
+                                        0,
+                                        2.0,
+                                    );
                                     ui.painter().rect_stroke(
-                                        sample_rect,
+                                        snapped_sample,
                                         2.0,
                                         Stroke::new(1.0, border_col),
                                         egui::StrokeKind::Inside,

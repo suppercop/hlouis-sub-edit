@@ -14,10 +14,14 @@ pub mod reaper;
 mod video;
 pub mod video_player;
 
+pub use app_core::media::AudioTrackEntry;
 pub use audio::NativeAudio;
 pub use audio_control::{NativeAudioControl, spatial_mode_to_audio_out};
 pub use audio_out::SpatialMode;
-pub use factory::{NativeFactory, NativeFileDialogs, set_file_dialog_owner_hwnd};
+pub use factory::{
+    NativeFactory, NativeFileDialogs, install_native_file_dialog_hook, pick_folder_with_owner,
+    probe_audio_tracks, set_file_dialog_owner_hwnd,
+};
 pub use fonts::{LibassRenderer, NativeFontProvider};
 pub use reaper::shutdown_and_drain;
 pub use video::{AudioGate, GateState, NativeVideo};

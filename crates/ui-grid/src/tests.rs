@@ -544,21 +544,57 @@ fn classic_light_has_no_left_bars_and_uses_clean_inframe_tint() {
     );
 }
 
+fn count_tex_meshes(shape: &Shape, tex: egui::TextureId, out: &mut usize) {
+    match shape {
+        Shape::Mesh(m) if m.texture_id == tex => *out += 1,
+        Shape::Vec(v) => {
+            for s in v {
+                count_tex_meshes(s, tex, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn max_menu_rect_width(shape: &Shape, x_min: f32, out_w: &mut f32) {
+    match shape {
+        Shape::Rect(r) if r.rect.left() >= x_min && r.rect.height() > 200.0 => {
+            *out_w = out_w.max(r.rect.width());
+        }
+        Shape::Vec(v) => {
+            for s in v {
+                max_menu_rect_width(s, x_min, out_w);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
-fn context_menu_jump_next_speech_and_continuous_guard() {
+fn w18_ui_13_14_context_menu_seven_clusters_icons_width_and_gating() {
     let script = sample_script(5);
-    let mut state = SubtitleGridState::default();
-    state.sync_from_script(&script);
-    state.model.click(0); // sel_count == 1
-
     let pal = theme::palette(ThemeSpec::Light);
     let cat = Catalog::for_locale(Locale::En);
     let ctx = egui::Context::default();
     ctx.set_fonts(ui_theme::build_font_definitions(
         &ui_theme::FontConfig::default(),
     ));
-    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+    let atlas_tex = egui::TextureId::Managed(77);
+
+    let mut state = SubtitleGridState {
+        smart_timing_enabled: false,
+        context_menu_inner_w: 288.0,
+        menu_icon_atlas: Some(atlas_tex),
+        has_video: false,
+        has_audio: false,
+        is_second_sub: false,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.click(0); // sel_count == 1
+
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 760.0));
     let click_events = |pos: Pos2, button: egui::PointerButton| {
         vec![
             egui::Event::PointerMoved(pos),
@@ -591,48 +627,140 @@ fn context_menu_jump_next_speech_and_continuous_guard() {
     );
     let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
 
-    let mut snap_y = None;
-    let mut jump_rect = None;
-    let mut cont_rect = None;
-    let expected_jump = cat
-        .get("grid-ctx-jump-next-speech")
-        .unwrap_or("Jump to next speech");
+    let mut texts = Vec::new();
+    let mut icon_quads = 0usize;
     for cs in &out.shapes {
-        if let egui::Shape::Text(t) = &cs.shape {
-            if t.galley.job.text == "Snap to Scene" {
-                snap_y = Some(t.pos.y);
-            } else if t.galley.job.text == expected_jump {
-                jump_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
-            } else if t.galley.job.text == "Make Times Continuous (Change Start)" {
-                cont_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
-            }
+        flatten_grid_texts(&cs.shape, &mut texts);
+        count_tex_meshes(&cs.shape, atlas_tex, &mut icon_quads);
+    }
+
+    assert_eq!(
+        icon_quads, 9,
+        "all 9 MenuIcon entries in root 7-cluster menu must render left-gutter icons"
+    );
+
+    let find_text = |needle: &str| -> Option<Rect> {
+        texts
+            .iter()
+            .find(|(_, _, t)| t == needle)
+            .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+    };
+
+    // Legacy items from W18-UI-13 / W18-UI-14 must NOT exist.
+    for removed in [
+        "Snap to Scene",
+        "Jump to next speech",
+        "HLouis",
+        "This style is",
+    ] {
+        assert!(
+            find_text(removed).is_none(),
+            "removed context menu item {removed:?} must not render"
+        );
+    }
+
+    // Verify all 7 clusters appear in exact top-to-bottom order (even with smart_timing_enabled=false).
+    let expected_order = [
+        cat.get("grid-ctx-insert-before")
+            .unwrap_or("Insert (before)"),
+        cat.get("grid-ctx-insert-after").unwrap_or("Insert (after)"),
+        cat.get("grid-ctx-insert-smart")
+            .unwrap_or("Insert (smart-timing)"),
+        cat.get("grid-ctx-duplicate").unwrap_or("Duplicate Lines"),
+        cat.get("grid-ctx-split-before")
+            .unwrap_or("Split lines before current frame"),
+        cat.get("grid-ctx-split-after")
+            .unwrap_or("Split lines after current frame"),
+        cat.get("grid-ctx-swap").unwrap_or("Swap Lines"),
+        cat.get("grid-ctx-join-concat")
+            .unwrap_or("Join (concatenate)"),
+        cat.get("grid-ctx-join-first")
+            .unwrap_or("Join (keep first)"),
+        cat.get("grid-ctx-join-kara").unwrap_or("Join (as Karaoke)"),
+        cat.get("grid-ctx-cont-start")
+            .unwrap_or("Make times continuous (change start)"),
+        cat.get("grid-ctx-cont-end")
+            .unwrap_or("Make times continuous (change end)"),
+        cat.get("grid-ctx-recombine").unwrap_or("Recombine Lines"),
+        cat.get("grid-ctx-folding").unwrap_or("Folding"),
+        cat.get("grid-ctx-quick-filter")
+            .unwrap_or("Quick Filter..."),
+        cat.get("grid-ctx-create-audio-clip")
+            .unwrap_or("Create audio clip"),
+        cat.get("grid-ctx-cut").unwrap_or("Cut Lines"),
+        cat.get("grid-ctx-copy").unwrap_or("Copy Lines"),
+        cat.get("grid-ctx-paste").unwrap_or("Paste Lines"),
+        cat.get("grid-ctx-paste-over")
+            .unwrap_or("Paste Lines Over..."),
+        cat.get("grid-ctx-delete").unwrap_or("Delete Lines"),
+    ];
+    let dup_key_lbl = cat.get("grid-ctx-duplicate").unwrap_or("Duplicate Lines");
+    let cont_key_lbl = cat
+        .get("grid-ctx-cont-start")
+        .unwrap_or("Make times continuous (change start)");
+    let split_key_lbl = cat
+        .get("grid-ctx-split-before")
+        .unwrap_or("Split lines before current frame");
+    let fold_key_lbl = cat.get("grid-ctx-folding").unwrap_or("Folding");
+    let clip_key_lbl = cat
+        .get("grid-ctx-create-audio-clip")
+        .unwrap_or("Create audio clip");
+
+    let mut prev_y = -1.0_f32;
+    let mut cont_rect = None;
+    let mut split_rect = None;
+    let mut fold_rect = None;
+    let mut clip_rect = None;
+    for label in expected_order {
+        let r = find_text(label)
+            .unwrap_or_else(|| panic!("missing 7-cluster context menu label {label:?}"));
+        assert!(
+            r.top() > prev_y,
+            "context menu item {label:?} (y={}) must appear below previous item (y={prev_y})",
+            r.top()
+        );
+        prev_y = r.top();
+        if label == cont_key_lbl {
+            cont_rect = Some(r);
+        } else if label == split_key_lbl {
+            split_rect = Some(r);
+        } else if label == fold_key_lbl {
+            fold_rect = Some(r);
+        } else if label == clip_key_lbl {
+            clip_rect = Some(r);
         }
     }
-    let snap_y = snap_y.expect("Snap to Scene item should be visible in context menu");
-    let jump_rect = jump_rect.expect("Jump to next speech item should be visible in context menu");
-    let cont_rect = cont_rect.expect("Make Times Continuous item should be visible");
+
+    // Verify fixed context menu width matches state.context_menu_inner_w (288 px + frame border <= ~302).
+    let mut max_menu_rect_w = 0.0_f32;
+    for cs in &out.shapes {
+        max_menu_rect_width(&cs.shape, 50.0, &mut max_menu_rect_w);
+    }
     assert!(
-        jump_rect.top() > snap_y,
-        "Jump to next speech must appear right after Snap to Scene"
+        (288.0..=306.0).contains(&max_menu_rect_w),
+        "context menu width must honor context_menu_inner_w=288, got {max_menu_rect_w}"
     );
 
-    // Click "Jump to next speech" -> emits Command("timing/jump_to_next_speech") and closes menu.
-    let (_, emitted) = run_grid_frame(
-        &ctx,
-        screen,
-        click_events(jump_rect.center(), egui::PointerButton::Primary),
-        &script,
-        &mut state,
-        None,
-        &pal,
-        &cat,
-    );
-    assert_eq!(
-        emitted,
-        Some(GridAction::Command("timing/jump_to_next_speech"))
-    );
+    // Disabled items (sel_count==1, has_video=false, has_audio=false) must emit None on click.
+    for disabled in [
+        cont_rect.expect("cont_rect"),
+        split_rect.expect("split_rect"),
+        clip_rect.expect("clip_rect"),
+    ] {
+        let (_, emitted) = run_grid_frame(
+            &ctx,
+            screen,
+            click_events(disabled.center(), egui::PointerButton::Primary),
+            &script,
+            &mut state,
+            None,
+            &pal,
+            &cat,
+        );
+        assert_eq!(emitted, None, "disabled context menu row must not fire");
+    }
 
-    // Re-open menu with sel_count == 1 and verify disabled "Make Times Continuous" emits None.
+    // Re-open menu and hover/click "Folding" submenu -> open and click "Toggle Fold".
     let _ = run_grid_frame(
         &ctx,
         screen,
@@ -643,18 +771,153 @@ fn context_menu_jump_next_speech_and_continuous_guard() {
         &pal,
         &cat,
     );
-    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
-    let (_, cont_emitted) = run_grid_frame(
+    let fold_r = fold_rect.expect("fold_rect");
+    let _ = run_grid_frame(
         &ctx,
         screen,
-        click_events(cont_rect.center(), egui::PointerButton::Primary),
+        vec![egui::Event::PointerMoved(fold_r.center())],
         &script,
         &mut state,
         None,
         &pal,
         &cat,
     );
-    assert_eq!(cont_emitted, None);
+    let (sub_out, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerMoved(fold_r.center())],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let mut sub_texts = Vec::new();
+    for cs in &sub_out.shapes {
+        flatten_grid_texts(&cs.shape, &mut sub_texts);
+    }
+    let toggle_fold_rect = sub_texts
+        .iter()
+        .find(|(_, _, t)| t == "Toggle Fold")
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+        .expect("Folding submenu must reveal Toggle Fold");
+    let (_, fold_act) = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(toggle_fold_rect.center(), egui::PointerButton::Primary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(fold_act, Some(GridAction::Command("grid/fold/toggle")));
+    // Let egui process the popup-dismissal frame before the next right-click.
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // With has_audio=true & is_second_sub=false, Create audio clip works and closes the menu.
+    state.has_audio = true;
+    state.has_video = true;
+    state.is_second_sub = false;
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(Pos2::new(100.0, 35.0), egui::PointerButton::Secondary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let (out_audio, _) =
+        run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let mut audio_texts = Vec::new();
+    for cs in &out_audio.shapes {
+        flatten_grid_texts(&cs.shape, &mut audio_texts);
+    }
+    let clip_pos = audio_texts
+        .iter()
+        .find(|(_, _, t)| t == clip_key_lbl)
+        .map_or_else(
+            || {
+                panic!(
+                    "context menu missing {clip_key_lbl:?} after reopen; context_menu_row={:?}, texts={:?}",
+                    state.context_menu_row,
+                    audio_texts.iter().map(|(_, _, t)| t.as_str()).collect::<Vec<_>>()
+                )
+            },
+            |(p, sz, _)| Rect::from_min_size(*p, *sz).center(),
+        );
+    let (_, audio_clip_act) = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(clip_pos, egui::PointerButton::Primary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(
+        audio_clip_act,
+        Some(GridAction::Command("audio/save/clip")),
+        "Create audio clip must fire when has_audio && sel_count>=1 && !is_second_sub"
+    );
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // With is_second_sub=true, Create audio clip is disabled (emits None), while Duplicate Lines still works.
+    state.is_second_sub = true;
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(Pos2::new(100.0, 35.0), egui::PointerButton::Secondary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let (out_sec, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let mut sec_texts = Vec::new();
+    for cs in &out_sec.shapes {
+        flatten_grid_texts(&cs.shape, &mut sec_texts);
+    }
+    let clip_pos_sec = sec_texts
+        .iter()
+        .find(|(_, _, t)| t == clip_key_lbl)
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz).center())
+        .expect("Create audio clip label present while disabled in SecondSub");
+    let dup_pos_sec = sec_texts
+        .iter()
+        .find(|(_, _, t)| t == dup_key_lbl)
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz).center())
+        .expect("Duplicate Lines label present");
+    let (_, second_clip_act) = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(clip_pos_sec, egui::PointerButton::Primary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(
+        second_clip_act, None,
+        "Create audio clip disabled in SecondSub"
+    );
+
+    let (_, dup_act) = run_grid_frame(
+        &ctx,
+        screen,
+        click_events(dup_pos_sec, egui::PointerButton::Primary),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(dup_act, Some(GridAction::Command("edit/line/duplicate")));
 }
 
 #[test]
@@ -2970,7 +3233,7 @@ fn w16_grid_smart_insert_context_menu_action() {
     let (out_menu, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
     let smart_lbl = cat
         .get("grid-ctx-insert-smart")
-        .unwrap_or("Insert (smart timing)");
+        .unwrap_or("Insert (smart-timing)");
     let find_menu_btn = |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<Pos2> {
         fn walk(shape: &Shape, label: &str) -> Option<Pos2> {
             match shape {
@@ -2984,7 +3247,7 @@ fn w16_grid_smart_insert_context_menu_action() {
         shapes.iter().find_map(|cs| walk(&cs.shape, label))
     };
     let smart_btn = find_menu_btn(&out_menu.shapes, smart_lbl)
-        .expect("Insert (smart timing) item must render in row context menu");
+        .expect("Insert (smart-timing) item must render in row context menu");
 
     let (_, act) = run_grid_frame(
         &ctx,
@@ -3666,4 +3929,315 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,DisjointLine
         "W17b-04: overlapping comment row must not turn collision red, got {comm_col:?}"
     );
     assert_eq!(disjoint_text_col, Some(Color32::from_rgb(16, 16, 16)));
+}
+
+#[test]
+fn opus_59_strips_fold_extradata_prefix_in_all_tag_modes() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "{=42}PlainFold"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{=1=23}{\b1}StyledFold",
+        ),
+    );
+    sec.insert_event(
+        2,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(300), "{=99}"),
+    );
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 260.0));
+
+    for mode in [
+        TagDisplayMode::Show,
+        TagDisplayMode::Simplify,
+        TagDisplayMode::Hide,
+    ] {
+        let mut state = SubtitleGridState::default();
+        state.display_cfg.mode = mode;
+        state.tag_marker = HiddenTagMarker::AegisubCircle;
+        state.sync_from_script(&script);
+
+        assert_eq!(
+            state.cached_row(0).map(|r| r.display_text.as_str()),
+            Some("PlainFold")
+        );
+        assert!(
+            state
+                .cached_row(0)
+                .is_some_and(|r| r.marker_offsets.is_empty()),
+            "{mode:?}: fold extradata prefix must not leave phantom tag marker"
+        );
+        assert_eq!(
+            state.cached_row(2).map(|r| r.display_text.as_str()),
+            Some("")
+        );
+        assert!(
+            state
+                .cached_row(2)
+                .is_some_and(|r| r.marker_offsets.is_empty())
+        );
+
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            flatten_grid_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|(_, _, t)| t.contains("{=42}")
+                || t.contains("{=1=23}")
+                || t.contains("{=99}")),
+            "{mode:?}: grid Text column must never leak fold extradata prefix, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(_, _, t)| t == "PlainFold"),
+            "{mode:?}: PlainFold must remain visible"
+        );
+        if mode == TagDisplayMode::Show {
+            assert!(
+                texts.iter().any(|(_, _, t)| t == r"{\b1}StyledFold"),
+                "Show mode must keep ASS tags while stripping {{=1=23}}, got {texts:?}"
+            );
+        } else {
+            assert!(
+                texts.iter().any(|(_, _, t)| t == "StyledFold"),
+                "{mode:?}: StyledFold must render cleanly"
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct FoldShapeProbe {
+    found_collapsed_row: bool,
+    found_left_accent_bar: bool,
+    badge_pill_rect: Option<Rect>,
+    glyph_pieces: Vec<(f32, Pos2, String)>,
+    fold_frame_segments: usize,
+    fold_gutter_rails: usize,
+}
+
+fn collect_fold_shapes(
+    shape: &Shape,
+    collapsed_bg: Color32,
+    fold_border: Color32,
+    probe: &mut FoldShapeProbe,
+) {
+    match shape {
+        Shape::Rect(r) => {
+            if r.fill == collapsed_bg && r.rect.width() > 300.0 {
+                probe.found_collapsed_row = true;
+            }
+            if r.fill == fold_border
+                && (r.rect.width() - 3.0).abs() < 0.6
+                && r.rect.height() >= 20.0
+            {
+                probe.found_left_accent_bar = true;
+            }
+            if r.fill != Color32::TRANSPARENT
+                && r.stroke.color == fold_border
+                && (18.0..=60.0).contains(&r.rect.width())
+                && r.rect.height() <= 20.0
+            {
+                probe.badge_pill_rect = Some(r.rect);
+            }
+        }
+        Shape::LineSegment { points, stroke }
+            if (stroke.width - 1.5).abs() < 0.05 && stroke.color == fold_border =>
+        {
+            let dx = (points[1].x - points[0].x).abs();
+            let dy = (points[1].y - points[0].y).abs();
+            if dy <= 0.1 && dx > 400.0 {
+                probe.fold_frame_segments += 1;
+            } else if dx <= 0.1 && dy >= 16.0 {
+                if points[0].x > 700.0 || points[0].x <= 13.0 {
+                    probe.fold_frame_segments += 1;
+                } else if points[0].x > 13.0 && points[0].x <= 40.0 {
+                    probe.fold_gutter_rails += 1;
+                }
+            } else if dy <= 0.1 && (3.0..=8.0).contains(&dx) {
+                probe.fold_gutter_rails += 1;
+            }
+        }
+        Shape::Text(ts) => {
+            probe.glyph_pieces.push((
+                ts.pos.x,
+                Rect::from_min_size(ts.pos, ts.galley.size()).center(),
+                ts.galley.text().to_owned(),
+            ));
+        }
+        Shape::Vec(v) => {
+            for s in v {
+                collect_fold_shapes(s, collapsed_bg, fold_border, probe);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn w18_ui_17_folding_collapsed_and_expanded_visuals() {
+    let script = sample_script(10);
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.set_folds(vec![
+        grid_model::FoldRange {
+            id: 1,
+            start: 1,
+            end: 3,
+            collapsed: true,
+        },
+        grid_model::FoldRange {
+            id: 2,
+            start: 5,
+            end: 8,
+            collapsed: false,
+        },
+        grid_model::FoldRange {
+            id: 3,
+            start: 6,
+            end: 7,
+            collapsed: false,
+        },
+    ]);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 320.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let collapsed_bg = rgba(pal.grid_fold_collapsed_bg);
+    let fold_border = rgba(pal.grid_fold_frame_border);
+    let mut probe = FoldShapeProbe::default();
+    for cs in &out.shapes {
+        collect_fold_shapes(&cs.shape, collapsed_bg, fold_border, &mut probe);
+    }
+
+    assert!(probe.found_collapsed_row, "collapsed fold row fill missing");
+    assert!(
+        probe.found_left_accent_bar,
+        "collapsed fold 3px left accent bar missing"
+    );
+    let pill_r = probe
+        .badge_pill_rect
+        .expect("collapsed fold [+N] pill background missing");
+    let mut badge_chars: Vec<(f32, String)> = probe
+        .glyph_pieces
+        .iter()
+        .filter(|(_, center, _)| pill_r.contains(*center))
+        .map(|(x, _, s)| (*x, s.clone()))
+        .collect();
+    badge_chars.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let badge_str: String = badge_chars.into_iter().map(|(_, s)| s).collect();
+    assert_eq!(badge_str, "[+2]", "collapsed fold badge must spell [+2]");
+    assert!(
+        probe.fold_frame_segments >= 8,
+        "expanded outer + nested folds must paint 1.5px bounding frames (got {})",
+        probe.fold_frame_segments
+    );
+    assert!(
+        probe.fold_gutter_rails >= 4,
+        "expanded outer + nested folds must paint # gutter rails and end hooks (got {})",
+        probe.fold_gutter_rails
+    );
+
+    // Verify partial scroll clipping: scroll partway down expanded outer fold 5..=8 so top cap at row 5 scrolls offscreen,
+    // bottom cap at row 8 remains visible, and frame still renders cleanly.
+    state.model.scroll_y = 22.0 * 4.0;
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out_scrolled, _) =
+        run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let mut scrolled_probe = FoldShapeProbe::default();
+    for cs in &out_scrolled.shapes {
+        collect_fold_shapes(&cs.shape, collapsed_bg, fold_border, &mut scrolled_probe);
+    }
+    assert!(
+        scrolled_probe.fold_frame_segments >= 3,
+        "partially scrolled expanded fold must keep clipped rails and visible bottom cap, got {}",
+        scrolled_probe.fold_frame_segments
+    );
+}
+
+#[test]
+fn w18_ui_21_context_menu_centers_vertically_around_cursor() {
+    let script = sample_script(45);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // Right-click in the lower half of a 1440x900 window (y = 650). Menu must open vertically
+    // centered around y = 650 (not flipped upward with `Delete Lines` sitting under the cursor).
+    let click_pos = Pos2::new(220.0, 650.0);
+    let rclick = vec![
+        egui::Event::PointerMoved(click_pos),
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = run_grid_frame(&ctx, screen, rclick, &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        flatten_grid_texts(&cs.shape, &mut texts);
+    }
+    let first_r = texts
+        .iter()
+        .find(|(_, _, t)| t == "Insert (before)")
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+        .expect("Insert (before) label in context menu");
+    let del_r = texts
+        .iter()
+        .find(|(_, _, t)| t == "Delete Lines")
+        .map(|(p, sz, _)| Rect::from_min_size(*p, *sz))
+        .expect("Delete Lines label in context menu");
+    let popup_rect = Rect::from_min_max(
+        Pos2::new(first_r.left() - 36.0, first_r.top() - 8.0),
+        Pos2::new(del_r.right() + 36.0, del_r.bottom() + 8.0),
+    );
+    assert!(
+        popup_rect.top() < 650.0 && popup_rect.bottom() > 750.0,
+        "W18-UI-21: context menu must center vertically around cursor y=650 (popup={popup_rect:?}, delete={del_r:?})"
+    );
+    assert!(
+        del_r.top() > 690.0,
+        "Delete Lines must sit far below the right-click cursor y=650, got {del_r:?}"
+    );
 }
