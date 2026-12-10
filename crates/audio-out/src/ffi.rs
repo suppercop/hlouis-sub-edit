@@ -862,8 +862,10 @@ pub(crate) struct SpatialAudioStream {
 }
 
 pub(crate) struct SpatialStreamInfo {
+    pub device_name: String,
     pub device_rate: u32,
     pub device_channels: u16,
+    pub spatial_audio: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1549,6 +1551,134 @@ enum SpatialFallbackStream {
     Cpal(cpal::Stream),
 }
 
+enum ActiveSpatialBackend {
+    Primary(Box<ActivatedSpatialStream>),
+    Fallback {
+        #[allow(dead_code)]
+        stream: SpatialFallbackStream,
+        err_flag: Arc<AtomicBool>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpatialFallbackPollAction {
+    Stopped,
+    PromoteToPrimary,
+    ReopenFallback,
+    Continue,
+}
+
+const SPATIAL_FALLBACK_POLL: Duration = Duration::from_millis(25);
+
+fn step_spatial_fallback_poll(
+    stop: &AtomicBool,
+    fallback_err: &AtomicBool,
+    spatial_reprobe: &AtomicBool,
+    default_changed: &AtomicBool,
+    mut is_primary_available: impl FnMut() -> bool,
+) -> SpatialFallbackPollAction {
+    if stop.load(Ordering::Acquire) {
+        return SpatialFallbackPollAction::Stopped;
+    }
+    let err_fired = fallback_err.swap(false, Ordering::AcqRel);
+    let reprobe = spatial_reprobe.swap(false, Ordering::AcqRel);
+    let dev_changed = default_changed.swap(false, Ordering::AcqRel);
+    if (err_fired || reprobe || dev_changed) && is_primary_available() {
+        return SpatialFallbackPollAction::PromoteToPrimary;
+    }
+    if err_fired || dev_changed {
+        return SpatialFallbackPollAction::ReopenFallback;
+    }
+    SpatialFallbackPollAction::Continue
+}
+
+fn open_spatial_fallback_stream(
+    raw_source: &Arc<dyn PcmSource>,
+    options: crate::OutputOptions,
+    shared: &Arc<Shared>,
+    err_flag: Arc<AtomicBool>,
+) -> Result<(SpatialFallbackStream, SpatialStreamInfo), crate::AudioOutError> {
+    let src_rate = raw_source.sample_rate().max(1);
+    if let Some((low_lat, linfo)) = WasapiLowLatencyStream::try_open_with_error_flag(
+        Arc::clone(raw_source),
+        options,
+        Arc::clone(shared),
+        Arc::clone(&err_flag),
+    ) {
+        let info = SpatialStreamInfo {
+            device_name: "Windows WASAPI Low-Latency".to_owned(),
+            device_rate: linfo.device_rate,
+            device_channels: linfo.device_channels,
+            spatial_audio: linfo.hlouis_spatial,
+        };
+        shared.set_live_output_info(crate::OutputInfo {
+            device_name: info.device_name.clone(),
+            device_rate: info.device_rate,
+            device_channels: info.device_channels,
+            sample_format: "f32".to_owned(),
+            source_rate: src_rate,
+            resampling: src_rate != info.device_rate,
+            spatial_audio: info.spatial_audio,
+        });
+        shared.set_offline(false);
+        return Ok((SpatialFallbackStream::LowLatency(low_lat), info));
+    }
+    let (fallback_source, hlouis_spatial) = crate::select_wasapi_fallback_source_with_kind(
+        Arc::clone(raw_source),
+        options,
+        is_spatial_audio_enabled,
+    );
+    let (stream, cpal_info) = crate::open_default_cpal_with_error_flag(
+        fallback_source,
+        hlouis_spatial,
+        shared,
+        err_flag,
+    )?;
+    let info = SpatialStreamInfo {
+        device_name: cpal_info.device_name,
+        device_rate: cpal_info.device_rate,
+        device_channels: cpal_info.device_channels,
+        spatial_audio: cpal_info.spatial_audio,
+    };
+    shared.set_offline(false);
+    Ok((SpatialFallbackStream::Cpal(stream), info))
+}
+
+fn publish_primary_spatial_info(
+    shared: &Shared,
+    event_raw: &Mutex<usize>,
+    act: &ActivatedSpatialStream,
+    src_rate: u32,
+    interleaved: &mut Vec<f32>,
+) -> SpatialStreamInfo {
+    interleaved.resize(
+        (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
+        0.0,
+    );
+    let info = SpatialStreamInfo {
+        device_name: "Windows Spatial Audio".to_owned(),
+        device_rate: act.dev_rate,
+        device_channels: act.bed_layout.channels(),
+        spatial_audio: true,
+    };
+    shared.set_live_output_info(crate::OutputInfo {
+        device_name: info.device_name.clone(),
+        device_rate: info.device_rate,
+        device_channels: info.device_channels,
+        sample_format: "f32".to_owned(),
+        source_rate: src_rate,
+        resampling: src_rate != info.device_rate,
+        spatial_audio: true,
+    });
+    shared.set_wake_event(act.wake_event as usize);
+    shared.set_offline(false);
+    {
+        let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = act.event as usize;
+    }
+    info
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recover_spatial_stream(
     source: &Arc<dyn PcmSource>,
@@ -1559,9 +1689,8 @@ fn recover_spatial_stream(
     stop: &AtomicBool,
     spatial_reprobe: &AtomicBool,
     event_raw: &Mutex<usize>,
-    act: &mut ActivatedSpatialStream,
     interleaved: &mut Vec<f32>,
-) -> bool {
+) -> Option<ActivatedSpatialStream> {
     shared.set_offline(true);
     spatial_reprobe.store(false, Ordering::Release);
     let src_rate = raw_source.sample_rate().max(1);
@@ -1572,58 +1701,17 @@ fn recover_spatial_stream(
         || spatial_reprobe.swap(false, Ordering::AcqRel),
         || is_spatial_primary_available(src_layout),
         |err_flag| {
-            if let Some((low_lat, linfo)) = WasapiLowLatencyStream::try_open_with_error_flag(
-                Arc::clone(raw_source),
-                options,
-                Arc::clone(shared),
-                Arc::clone(&err_flag),
-            ) {
-                shared.set_live_output_info(crate::OutputInfo {
-                    device_name: "Windows WASAPI Low-Latency".to_owned(),
-                    device_rate: linfo.device_rate,
-                    device_channels: linfo.device_channels,
-                    sample_format: "f32".to_owned(),
-                    source_rate: src_rate,
-                    resampling: src_rate != linfo.device_rate,
-                    spatial_audio: linfo.hlouis_spatial,
-                });
-                shared.set_offline(false);
-                return Ok(SpatialFallbackStream::LowLatency(low_lat));
-            }
-            let fallback_source = crate::select_wasapi_fallback_source(
-                Arc::clone(raw_source),
-                options,
-                is_spatial_audio_enabled,
-            );
-            let stream =
-                crate::open_default_cpal_with_error_flag(fallback_source, shared, err_flag)?;
-            shared.set_offline(false);
-            Ok(SpatialFallbackStream::Cpal(stream))
+            open_spatial_fallback_stream(raw_source, options, shared, err_flag)
+                .map(|(stream, _info)| stream)
         },
         sleep_interruptible,
     ) {
         RecoveryOutcome::Primary(reopened) => {
-            *act = reopened;
-            interleaved.resize(
-                (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
-                0.0,
-            );
-            shared.set_live_output_info(crate::OutputInfo {
-                device_name: "Windows Spatial Audio".to_owned(),
-                device_rate: act.dev_rate,
-                device_channels: act.bed_layout.channels(),
-                sample_format: "f32".to_owned(),
-                source_rate: src_rate,
-                resampling: src_rate != act.dev_rate,
-                spatial_audio: true,
-            });
-            shared.set_wake_event(act.wake_event as usize);
-            shared.set_offline(false);
-            let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = act.event as usize;
-            true
+            let _ =
+                publish_primary_spatial_info(shared, event_raw, &reopened, src_rate, interleaved);
+            Some(reopened)
         }
-        RecoveryOutcome::Stopped => false,
+        RecoveryOutcome::Stopped => None,
     }
 }
 
@@ -1682,6 +1770,142 @@ fn classify_spatial_wait(wait_res: u32, consecutive_timeouts: &mut u32) -> Spati
     }
 }
 
+struct SpatialLoopEnv<'a> {
+    source: &'a Arc<dyn PcmSource>,
+    raw_source: &'a Arc<dyn PcmSource>,
+    options: crate::OutputOptions,
+    shared: &'a Arc<Shared>,
+    bed_gain: f32,
+    stop: &'a AtomicBool,
+    spatial_reprobe: &'a AtomicBool,
+    default_changed: &'a AtomicBool,
+    event_raw: &'a Mutex<usize>,
+    src_rate: u32,
+    src_layout: ChannelLayout,
+    active_objects: &'a mut [*mut ISpatialAudioObject; MAX_MIX_CHANNELS],
+    interleaved: &'a mut Vec<f32>,
+    consecutive_timeouts: &'a mut u32,
+}
+
+impl SpatialLoopEnv<'_> {
+    fn recover_primary(&mut self) -> Option<Box<ActivatedSpatialStream>> {
+        recover_spatial_stream(
+            self.source,
+            self.raw_source,
+            self.options,
+            self.shared,
+            self.bed_gain,
+            self.stop,
+            self.spatial_reprobe,
+            self.event_raw,
+            self.interleaved,
+        )
+        .map(Box::new)
+    }
+
+    fn step_primary(&mut self, act: &mut ActivatedSpatialStream) -> bool {
+        let handles = [act.event, act.wake_event];
+        // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit / release.
+        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        // Treat consecutive WAIT_TIMEOUTs (~500 ms silent stall) or a default-endpoint change as
+        // stream loss so disconnected / hung Spatial endpoints immediately fall back / recover.
+        let invalidated = if self.default_changed.swap(false, Ordering::AcqRel) {
+            true
+        } else {
+            match classify_spatial_wait(wait_res, self.consecutive_timeouts) {
+                SpatialWaitAction::Pump => {
+                    pump_spatial_pass(act, self.active_objects, self.interleaved, self.shared)
+                }
+                SpatialWaitAction::Wake => return true,
+                SpatialWaitAction::Timeout { lost } => lost,
+            }
+        };
+        if !invalidated || self.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        // SAFETY: owns all COM/Win32 resources released here before offline recovery.
+        unsafe {
+            release_spatial_resources(act, self.active_objects, self.event_raw, self.shared);
+        }
+        if let Some(reopened) = self.recover_primary() {
+            *act = *reopened;
+            *self.consecutive_timeouts = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn step_fallback(
+        &mut self,
+        backend: &mut Option<ActiveSpatialBackend>,
+        err_flag: &AtomicBool,
+    ) -> bool {
+        if !sleep_interruptible(self.stop, SPATIAL_FALLBACK_POLL) {
+            return false;
+        }
+        let action = step_spatial_fallback_poll(
+            self.stop,
+            err_flag,
+            self.spatial_reprobe,
+            self.default_changed,
+            || is_spatial_primary_available(self.src_layout),
+        );
+        match action {
+            SpatialFallbackPollAction::Stopped => false,
+            SpatialFallbackPollAction::Continue => true,
+            SpatialFallbackPollAction::PromoteToPrimary => {
+                // Drop the fallback stream strictly BEFORE activating `ISpatialAudioClient`
+                // so no two output streams ever contend on the same endpoint.
+                drop(backend.take());
+                if let Some(reopened) = try_activate_spatial_client(self.source, self.bed_gain) {
+                    let _ = publish_primary_spatial_info(
+                        self.shared,
+                        self.event_raw,
+                        &reopened,
+                        self.src_rate,
+                        self.interleaved,
+                    );
+                    *self.consecutive_timeouts = 0;
+                    *backend = Some(ActiveSpatialBackend::Primary(Box::new(reopened)));
+                    true
+                } else if let Some(reopened) = self.recover_primary() {
+                    *self.consecutive_timeouts = 0;
+                    *backend = Some(ActiveSpatialBackend::Primary(reopened));
+                    true
+                } else {
+                    false
+                }
+            }
+            SpatialFallbackPollAction::ReopenFallback => {
+                drop(backend.take());
+                let next_err = Arc::new(AtomicBool::new(false));
+                if let Ok((new_stream, _)) = open_spatial_fallback_stream(
+                    self.raw_source,
+                    self.options,
+                    self.shared,
+                    Arc::clone(&next_err),
+                ) {
+                    *backend = Some(ActiveSpatialBackend::Fallback {
+                        stream: new_stream,
+                        err_flag: next_err,
+                    });
+                    true
+                } else if let Some(reopened) = self.recover_primary() {
+                    *self.consecutive_timeouts = 0;
+                    *backend = Some(ActiveSpatialBackend::Primary(reopened));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
 // Thread entry point: it owns its Arcs / sender for the whole render loop, so by-value is intended.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn run_spatial_thread(
@@ -1704,98 +1928,85 @@ fn run_spatial_thread(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 
-    let Some(mut act) = try_activate_spatial_client(&source, bed_gain) else {
-        let _ = init_tx.send(None);
-        return;
-    };
-
     let spatial_reprobe = Arc::new(AtomicBool::new(false));
     let default_changed = Arc::new(AtomicBool::new(false));
     let _notify_guard =
         EndpointNotifyGuard::register(Arc::clone(&spatial_reprobe), Arc::clone(&default_changed));
 
-    shared.set_wake_event(act.wake_event as usize);
-    {
-        let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = act.event as usize;
-    }
-
-    let info = SpatialStreamInfo {
-        device_rate: act.dev_rate,
-        device_channels: act.bed_layout.channels(),
+    let src_rate = raw_source.sample_rate().max(1);
+    let src_layout = source.channel_layout();
+    let mut interleaved = Vec::new();
+    let (mut backend, info) = if let Some(act) = try_activate_spatial_client(&source, bed_gain) {
+        let info =
+            publish_primary_spatial_info(&shared, &event_raw, &act, src_rate, &mut interleaved);
+        (ActiveSpatialBackend::Primary(Box::new(act)), info)
+    } else {
+        // Spatial Sound is currently OFF or unsupported: keep a supervisory fallback stream open
+        // so turning Spatial Sound ON later hot-upgrades to `ISpatialAudioClient` without restart.
+        let err_flag = Arc::new(AtomicBool::new(false));
+        let Ok((stream, info)) =
+            open_spatial_fallback_stream(&raw_source, options, &shared, Arc::clone(&err_flag))
+        else {
+            let _ = init_tx.send(None);
+            return;
+        };
+        (ActiveSpatialBackend::Fallback { stream, err_flag }, info)
     };
-    if init_tx.send(Some(info)).is_err() {
-        let mut active_objects = [null_mut(); MAX_MIX_CHANNELS];
-        // SAFETY: caller dropped before receiving; stop and release cleanly.
-        unsafe {
-            release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared);
-        }
-        return;
-    }
 
-    let mut interleaved = vec![
-        0.0f32;
-        (act.max_frames as usize)
-            .saturating_mul(usize::from(act.bed_layout.channels()))
-    ];
     // Keep static `ISpatialAudioObject` COM instances alive across passes so the spatializer does
     // not tear down and re-ramp objects every 10 ms.
     let mut active_objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
         [null_mut(); MAX_MIX_CHANNELS];
+    if init_tx.send(Some(info)).is_err() {
+        // SAFETY: caller dropped before receiving; release active primary or fallback stream cleanly.
+        if let ActiveSpatialBackend::Primary(ref mut act) = backend {
+            unsafe {
+                release_spatial_resources(act, &mut active_objects, &event_raw, &shared);
+            }
+        }
+        return;
+    }
+
+    let mut backend: Option<ActiveSpatialBackend> = Some(backend);
     let mut consecutive_timeouts = 0u32;
+    let mut env = SpatialLoopEnv {
+        source: &source,
+        raw_source: &raw_source,
+        options,
+        shared: &shared,
+        bed_gain,
+        stop: &stop,
+        spatial_reprobe: &spatial_reprobe,
+        default_changed: &default_changed,
+        event_raw: &event_raw,
+        src_rate,
+        src_layout,
+        active_objects: &mut active_objects,
+        interleaved: &mut interleaved,
+        consecutive_timeouts: &mut consecutive_timeouts,
+    };
 
     while !stop.load(Ordering::Acquire) {
-        let handles = [act.event, act.wake_event];
-        // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit / release.
-        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        // Treat consecutive WAIT_TIMEOUTs (~500 ms silent stall) or a default-endpoint change as
-        // stream loss so disconnected / hung Spatial endpoints immediately fall back / recover.
-        let invalidated = if default_changed.swap(false, Ordering::AcqRel) {
-            true
-        } else {
-            match classify_spatial_wait(wait_res, &mut consecutive_timeouts) {
-                SpatialWaitAction::Pump => {
-                    pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
-                }
-                SpatialWaitAction::Wake => continue,
-                SpatialWaitAction::Timeout { lost } => {
-                    if !lost {
-                        continue;
-                    }
-                    true
+        match backend.as_mut() {
+            Some(ActiveSpatialBackend::Primary(act)) => {
+                if !env.step_primary(act) {
+                    break;
                 }
             }
-        };
-
-        if invalidated && !stop.load(Ordering::Acquire) {
-            // SAFETY: owns all COM/Win32 resources released here before offline recovery.
-            unsafe {
-                release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared);
+            Some(ActiveSpatialBackend::Fallback { err_flag, .. }) => {
+                let flag = Arc::clone(err_flag);
+                if !env.step_fallback(&mut backend, &flag) {
+                    break;
+                }
             }
-            if recover_spatial_stream(
-                &source,
-                &raw_source,
-                options,
-                &shared,
-                bed_gain,
-                &stop,
-                &spatial_reprobe,
-                &event_raw,
-                &mut act,
-                &mut interleaved,
-            ) {
-                consecutive_timeouts = 0;
-                continue;
-            }
-            return;
+            None => break,
         }
     }
 
-    // SAFETY: stopping and releasing all COM/Win32 resources on the thread that created them.
-    unsafe { release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared) };
+    if let Some(ActiveSpatialBackend::Primary(mut act)) = backend.take() {
+        // SAFETY: stopping and releasing all COM/Win32 resources on the thread that created them.
+        unsafe { release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared) };
+    }
 }
 
 fn query_supported_f32_object_formats(client: *mut ISpatialAudioClient) -> Vec<ObjectFormat> {
@@ -2376,9 +2587,14 @@ fn recover_low_latency_stream(
         || endpoint_changed.swap(false, Ordering::AcqRel),
         || probe_default_endpoint_format_and_availability().is_some(),
         |err_flag| {
-            let fallback_source = select_low_latency_source(raw_source, options);
-            let stream =
-                crate::open_default_cpal_with_error_flag(fallback_source, shared, err_flag)?;
+            let (fallback_source, hlouis_spatial) =
+                select_low_latency_source_with_kind(raw_source, options);
+            let (stream, _) = crate::open_default_cpal_with_error_flag(
+                fallback_source,
+                hlouis_spatial,
+                shared,
+                err_flag,
+            )?;
             shared.set_offline(false);
             Ok(stream)
         },
@@ -3275,6 +3491,96 @@ mod tests {
                 "primary_start",
             ],
             "fallback must stay open and uninterrupted across unavailable property probes"
+        );
+    }
+
+    #[test]
+    fn opus29_spatial_fallback_supervisor_promotes_on_off_to_on_transition() {
+        let stop = AtomicBool::new(false);
+        let fallback_err = AtomicBool::new(false);
+        let spatial_reprobe = AtomicBool::new(false);
+        let default_changed = AtomicBool::new(false);
+        let mut spatial_on = false;
+        let mut probe_calls = 0usize;
+
+        // 1) Idle fallback ticks do not probe COM or churn the fallback stream.
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &stop,
+                &fallback_err,
+                &spatial_reprobe,
+                &default_changed,
+                || {
+                    probe_calls += 1;
+                    spatial_on
+                },
+            ),
+            SpatialFallbackPollAction::Continue
+        );
+        assert_eq!(probe_calls, 0);
+
+        // 2) Unrelated property notification while Spatial is still OFF stays in fallback.
+        spatial_reprobe.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &stop,
+                &fallback_err,
+                &spatial_reprobe,
+                &default_changed,
+                || {
+                    probe_calls += 1;
+                    spatial_on
+                },
+            ),
+            SpatialFallbackPollAction::Continue
+        );
+        assert_eq!(probe_calls, 1);
+
+        // 3) Default device change while Spatial is OFF reopens fallback cleanly.
+        default_changed.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &stop,
+                &fallback_err,
+                &spatial_reprobe,
+                &default_changed,
+                || {
+                    probe_calls += 1;
+                    spatial_on
+                },
+            ),
+            SpatialFallbackPollAction::ReopenFallback
+        );
+
+        // 4) Windows Spatial Sound transitions OFF -> ON (`reprobe` or inner `fallback_err`
+        //    from `WasapiLowLatencyStream`): supervisor promotes live to `ISpatialAudioClient`.
+        spatial_on = true;
+        fallback_err.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &stop,
+                &fallback_err,
+                &spatial_reprobe,
+                &default_changed,
+                || {
+                    probe_calls += 1;
+                    spatial_on
+                },
+            ),
+            SpatialFallbackPollAction::PromoteToPrimary
+        );
+
+        // 5) Stop always takes priority cleanly.
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &stop,
+                &fallback_err,
+                &spatial_reprobe,
+                &default_changed,
+                || true,
+            ),
+            SpatialFallbackPollAction::Stopped
         );
     }
 }

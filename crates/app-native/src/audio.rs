@@ -3,7 +3,9 @@
 
 use crate::audio_control::{FastPlayTarget, FastTrigger, NativeAudioControl, frames_for_ms_u64};
 use crate::video::{AudioGate, GateState};
-use app_core::media::{AudioProvider, ClipFrameReader, ClipSourceSpec, MediaEvent};
+use app_core::media::{
+    AudioProvider, ClipFrameReader, ClipReaderFactory, ClipSourceSpec, MediaEvent,
+};
 use audio_cache::{
     AudioCache, AudioCacheConfig, BlockState, PlayStartDecision, PlayStartWaitPolicy,
     PriorityCoalescer, PriorityRequest,
@@ -21,7 +23,7 @@ use playback::DEFAULT_PLAYBACK_SPEED;
 use spectrum::{ColorLut, SpectrumCache, SpectrumColorScheme, SpectrumQuality};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -228,6 +230,7 @@ struct SpectrumChunk {
     start_frame: u64,
     end_frame: u64,
     revision: u64,
+    quality: SpectrumQuality,
     cache: SpectrumCache,
 }
 
@@ -435,6 +438,7 @@ fn run_spectrum_worker(
             start_frame: req.start_frame,
             end_frame: capped_end,
             revision,
+            quality: req.quality,
             cache: built,
         };
         if tx.send(chunk).is_err() {
@@ -583,15 +587,12 @@ fn blit_spectrum_chunk(
     }
 }
 
+#[inline]
 const fn decode_spectrum_quality(q: u8) -> SpectrumQuality {
-    match q {
-        0 => SpectrumQuality::Regular,
-        1 => SpectrumQuality::Better,
-        2 => SpectrumQuality::High,
-        _ => SpectrumQuality::Insane,
-    }
+    SpectrumQuality::from_u8(q)
 }
 
+#[derive(Default)]
 struct Scratch {
     chunk: Option<SpectrumChunk>,
     spectrum_rx: Option<Receiver<SpectrumChunk>>,
@@ -607,6 +608,7 @@ struct Scratch {
 pub struct NativeAudio {
     source_path: PathBuf,
     source_track: i32,
+    resolved_track: Arc<AtomicI32>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
@@ -619,6 +621,7 @@ pub struct NativeAudio {
     loaded: Option<Loaded>,
     out: Option<AudioOutput>,
     channels: u16,
+    spectrum_quality: SpectrumQuality,
     scratch: RefCell<Scratch>,
     volume: f32,
     control: NativeAudioControl,
@@ -1002,6 +1005,7 @@ enum StreamingDecodeAttempt {
 fn decode_streaming_or_fallback(
     path: &Path,
     track: i32,
+    resolved_track_slot: Option<&AtomicI32>,
     priority: Option<&Arc<PriorityDecode>>,
     cache_ram_bytes: usize,
     decode: &DecodeProgress<'_>,
@@ -1012,8 +1016,18 @@ fn decode_streaming_or_fallback(
         None
     };
     let effective_track = resolve_requested_track(track, early_active_track);
+    if let Some(slot) = resolved_track_slot
+        && effective_track >= 0
+    {
+        slot.store(effective_track, Ordering::Release);
+    }
     match StreamingAudio::open_track(path, effective_track) {
         Ok(audio) => {
+            if let Some(slot) = resolved_track_slot
+                && audio.info().track >= 0
+            {
+                slot.store(audio.info().track, Ordering::Release);
+            }
             decode_stream(
                 path,
                 effective_track,
@@ -1047,6 +1061,7 @@ fn decode_streaming_or_fallback(
 fn decode_thread(
     path: &Path,
     track: i32,
+    resolved_track_slot: Option<&AtomicI32>,
     gate: Option<&AudioGate>,
     stream: bool,
     priority: Option<&Arc<PriorityDecode>>,
@@ -1056,7 +1071,14 @@ fn decode_thread(
 ) -> Result<(), String> {
     let mut probed_early = None;
     if stream {
-        match decode_streaming_or_fallback(path, track, priority, cache_ram_bytes, decode)? {
+        match decode_streaming_or_fallback(
+            path,
+            track,
+            resolved_track_slot,
+            priority,
+            cache_ram_bytes,
+            decode,
+        )? {
             StreamingDecodeAttempt::Done => return Ok(()),
             StreamingDecodeAttempt::Fallback(early) => probed_early = early,
         }
@@ -1064,6 +1086,11 @@ fn decode_thread(
         probed_early = probe_audio_tracks_early(path, decode);
     }
     let effective_track = resolve_requested_track(track, probed_early);
+    if let Some(slot) = resolved_track_slot
+        && effective_track >= 0
+    {
+        slot.store(effective_track, Ordering::Release);
+    }
 
     let store = IndexStore::default_location();
     let threads = if worker_threads > 0 {
@@ -1127,6 +1154,11 @@ fn decode_thread(
     };
 
     let info = audio.audio_info().clone();
+    if let Some(slot) = resolved_track_slot
+        && info.track >= 0
+    {
+        slot.store(info.track, Ordering::Release);
+    }
     let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
     let needs_probe = track < 0 && probed_early != Some(info.track);
     fill_with_track_probe(
@@ -1781,6 +1813,8 @@ impl NativeAudio {
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let resolved_track = Arc::new(AtomicI32::new(track));
+        let resolved_track_bg = Arc::clone(&resolved_track);
         let output_gen = Arc::new(AtomicU64::new(0));
         let priority_handle = stream.then(|| Arc::new(PriorityDecode::new(Arc::clone(&cancel))));
         let p: PathBuf = path.to_path_buf();
@@ -1805,6 +1839,7 @@ impl NativeAudio {
                 if let Err(e) = decode_thread(
                     &p,
                     track,
+                    Some(&resolved_track_bg),
                     gate.as_deref(),
                     stream,
                     priority_thread.as_ref(),
@@ -1822,6 +1857,7 @@ impl NativeAudio {
         Ok(Self {
             source_path: path.to_path_buf(),
             source_track: track,
+            resolved_track,
             tx,
             rx,
             cancel,
@@ -1833,11 +1869,12 @@ impl NativeAudio {
             loaded: None,
             out: None,
             channels: 2,
+            spectrum_quality: SpectrumQuality::Better,
             scratch: RefCell::new(Scratch {
                 chunk: None,
                 spectrum_rx: None,
                 last_spectrum_req: None,
-                spectrum_quality: None,
+                spectrum_quality: Some(SpectrumQuality::Better),
                 cached_lut: None,
                 rgba: Vec::new(),
                 pcm: Vec::new(),
@@ -2485,6 +2522,65 @@ fn read_mono_samples(
     }
 }
 
+impl NativeAudio {
+    /// Active STFT spectrum quality preset (`0..=3` -> `256/512/1024/2048`-pt FFT).
+    #[must_use]
+    pub const fn spectrum_quality(&self) -> SpectrumQuality {
+        self.spectrum_quality
+    }
+
+    /// Effective container audio stream index (`>= 0` once resolved via MKV `FlagDefault`).
+    #[must_use]
+    pub fn resolved_source_track(&self) -> i32 {
+        let rt = self.resolved_track.load(Ordering::Acquire);
+        if rt >= 0 { rt } else { self.source_track }
+    }
+
+    /// Opens a streaming native-format clip reader bound to an external cancellation flag (such
+    /// as `WavExportJob::cancel`) in addition to the provider's own drop cancellation signal.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the container/track cannot be opened or `job_cancel` is set.
+    pub fn open_clip_reader_with_cancel(
+        &self,
+        job_cancel: &AtomicBool,
+    ) -> Result<Box<dyn ClipFrameReader>, String> {
+        open_native_clip_reader_with_cancel(
+            &self.source_path,
+            self.resolved_source_track(),
+            &self.cancel,
+            Some(job_cancel),
+        )
+    }
+
+    /// Prepares a worker-thread [`ClipReaderFactory`] wired to `job_cancel` (e.g.
+    /// `WavExportJob::cancel`), honoring resolved MKV `FlagDefault` tracks (`Opus #30`).
+    #[must_use]
+    pub fn prepare_clip_reader_with_cancel(
+        &self,
+        job_cancel: Arc<AtomicBool>,
+    ) -> Option<ClipReaderFactory> {
+        let source_path = self.source_path.clone();
+        let source_track = self.source_track;
+        let resolved_track = Arc::clone(&self.resolved_track);
+        let provider_cancel = Arc::clone(&self.cancel);
+        Some(Box::new(move || {
+            let effective = resolved_track.load(Ordering::Acquire);
+            let track = if effective >= 0 {
+                effective
+            } else {
+                source_track
+            };
+            open_native_clip_reader_with_cancel(
+                &source_path,
+                track,
+                &provider_cancel,
+                Some(job_cancel.as_ref()),
+            )
+        }))
+    }
+}
+
 impl AudioProvider for NativeAudio {
     fn sample_rate(&self) -> u32 {
         self.loaded.as_ref().map_or(48_000, |l| l.sample_rate)
@@ -2521,11 +2617,15 @@ impl AudioProvider for NativeAudio {
     }
     fn set_spectrum_quality(&mut self, quality: u8) {
         let q = decode_spectrum_quality(quality);
+        let changed = self.spectrum_quality != q;
+        self.spectrum_quality = q;
         let mut sc = self.scratch.borrow_mut();
-        if sc.spectrum_quality != Some(q) {
+        if sc.spectrum_quality != Some(q) || changed {
             sc.spectrum_quality = Some(q);
             sc.chunk = None;
             sc.last_spectrum_req = None;
+            drop(sc);
+            self.ctx.request_repaint();
         }
     }
     fn tile_pcm_reader(&self) -> Option<spectrum::TilePcmReader> {
@@ -2587,10 +2687,19 @@ impl AudioProvider for NativeAudio {
                 Msg::AudioTracks {
                     entries,
                     active_stream_index,
-                } => out.push(MediaEvent::AudioTracks {
-                    entries,
-                    active_stream_index,
-                }),
+                } => {
+                    if self.source_track < 0
+                        && let Some(active) = active_stream_index
+                        && active >= 0
+                    {
+                        self.source_track = active;
+                        self.resolved_track.store(active, Ordering::Release);
+                    }
+                    out.push(MediaEvent::AudioTracks {
+                        entries,
+                        active_stream_index,
+                    });
+                }
                 Msg::Progress(s) => out.push(MediaEvent::Status(s)),
                 Msg::DataChanged(frames) => self.on_data_changed(&frames, out),
                 Msg::Done(frames) => self.on_done(frames, out),
@@ -2769,7 +2878,7 @@ impl AudioProvider for NativeAudio {
             .scratch
             .borrow()
             .spectrum_quality
-            .unwrap_or(SpectrumQuality::Better);
+            .unwrap_or(self.spectrum_quality);
         let hop = quality.base_hop() as u64;
         let want_s = self.frames_for_ms(start_ms.max(0)).min(l.total_frames);
         if want_s >= l.total_frames {
@@ -2794,7 +2903,8 @@ impl AudioProvider for NativeAudio {
         }
 
         let covered = sc.chunk.as_ref().is_some_and(|c| {
-            c.start_frame <= want_s
+            c.quality == quality
+                && c.start_frame <= want_s
                 && c.end_frame >= want_e
                 && l.cache
                     .range_revision(c.start_frame, c.end_frame)
@@ -2885,15 +2995,18 @@ impl AudioProvider for NativeAudio {
     ) -> Option<Box<dyn FnOnce() -> Result<Box<dyn ClipFrameReader>, String> + Send>> {
         let source_path = self.source_path.clone();
         let source_track = self.source_track;
+        let resolved_track = Arc::clone(&self.resolved_track);
         let cancel = Arc::clone(&self.cancel);
         Some(Box::new(move || {
-            open_native_clip_reader(&source_path, source_track, &cancel)
+            let rt = resolved_track.load(Ordering::Acquire);
+            let track = if rt >= 0 { rt } else { source_track };
+            open_native_clip_reader(&source_path, track, &cancel)
         }))
     }
     fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
         Some(open_native_clip_reader(
             &self.source_path,
-            self.source_track,
+            self.resolved_source_track(),
             &self.cancel,
         ))
     }
@@ -2904,11 +3017,32 @@ fn open_native_clip_reader(
     source_track: i32,
     cancel: &AtomicBool,
 ) -> Result<Box<dyn ClipFrameReader>, String> {
-    if cancel.load(Ordering::Acquire) {
+    open_native_clip_reader_with_cancel(source_path, source_track, cancel, None)
+}
+
+fn open_native_clip_reader_with_cancel(
+    source_path: &std::path::Path,
+    source_track: i32,
+    provider_cancel: &AtomicBool,
+    job_cancel: Option<&AtomicBool>,
+) -> Result<Box<dyn ClipFrameReader>, String> {
+    let is_canceled = || {
+        provider_cancel.load(Ordering::Acquire)
+            || job_cancel.is_some_and(|j| j.load(Ordering::Acquire))
+    };
+    if is_canceled() {
         return Err("audio clip reader canceled".to_owned());
     }
+    let effective_track = if source_track < 0 {
+        media::list_audio_tracks(source_path)
+            .ok()
+            .and_then(|tracks| select_default_audio_stream_index(&tracks))
+            .unwrap_or(source_track)
+    } else {
+        source_track
+    };
     let mut opts = BestSourceOptions {
-        track: source_track,
+        track: effective_track,
         threads: 2,
         ..BestSourceOptions::default()
     };
@@ -2920,7 +3054,13 @@ fn open_native_clip_reader(
     if let Ok(bs) = BestSourceAudio::open_cached_only(source_path, &opts) {
         return Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 }));
     }
-    match StreamingAudio::open_track(source_path, source_track) {
+    let combined_cancel = AtomicBool::new(false);
+    let sync_cancel = || {
+        if is_canceled() {
+            combined_cancel.store(true, Ordering::Release);
+        }
+    };
+    match StreamingAudio::open_track(source_path, effective_track) {
         Ok(stream) => {
             let info = stream.info();
             // `bs_shim.cpp` now populates `bits_per_sample` from `bits_per_raw_sample`; prefer
@@ -2929,19 +3069,32 @@ fn open_native_clip_reader(
                 && info.bytes_per_sample == 4
                 && !info.is_float
                 && is_lossless_depth_container(source_path)
-                && let Ok(bs) =
-                    BestSourceAudio::open_with_progress(source_path, &opts, cancel, |_, _| {})
+                && let Ok(bs) = BestSourceAudio::open_with_progress(
+                    source_path,
+                    &opts,
+                    &combined_cancel,
+                    |_, _| sync_cancel(),
+                )
             {
                 return Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 }));
+            }
+            if is_canceled() {
+                return Err("audio clip reader canceled".to_owned());
             }
             Ok(Box::new(StreamingClipReader(stream)))
         }
         Err(stream_err) => {
-            BestSourceAudio::open_with_progress(source_path, &opts, cancel, |_, _| {})
-                .map(|bs| {
-                    Box::new(BestSourceClipReader { audio: bs, pos: 0 }) as Box<dyn ClipFrameReader>
-                })
-                .map_err(|bs_err| format!("{stream_err}; {bs_err}"))
+            sync_cancel();
+            if combined_cancel.load(Ordering::Acquire) {
+                return Err("audio clip reader canceled".to_owned());
+            }
+            BestSourceAudio::open_with_progress(source_path, &opts, &combined_cancel, |_, _| {
+                sync_cancel();
+            })
+            .map(|bs| {
+                Box::new(BestSourceClipReader { audio: bs, pos: 0 }) as Box<dyn ClipFrameReader>
+            })
+            .map_err(|bs_err| format!("{stream_err}; {bs_err}"))
         }
     }
 }
@@ -3312,6 +3465,8 @@ mod tests {
             fast_play_owner: 0,
             output_init_done: false,
             pending_error: None,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         }
     }
 
@@ -3619,6 +3774,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         };
         let blocks = TOTAL.div_ceil(65_536);
         // Only the first block is decoded; the view (4.0 - 5.0 s) is still undecoded.
@@ -3768,6 +3925,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         };
 
         assert_eq!(audio.frames_for_ms(-10), 0);
@@ -3839,6 +3998,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         };
 
         audio.play(100, 400);
@@ -4131,6 +4292,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         };
 
         // At frontier == 0 and frontier < INITIAL_WAVEFORM_BLOCKS, initial waveform preview does
@@ -4328,6 +4491,8 @@ mod tests {
                 fast_play_owner: owner_id,
                 output_init_done: false,
                 pending_error: None,
+                resolved_track: Arc::new(AtomicI32::new(-1)),
+                spectrum_quality: SpectrumQuality::Better,
             };
             audio.sync_fast_play_target();
 
@@ -4551,6 +4716,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         }
     }
 
@@ -4671,16 +4838,7 @@ mod tests {
             loaded: None,
             out: None,
             channels: 1,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: None,
-                last_spectrum_req: None,
-                spectrum_quality: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
+            scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
@@ -4697,6 +4855,8 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         };
 
         tx.send(Msg::Loaded {
@@ -4799,16 +4959,8 @@ mod tests {
             loaded: None,
             out: None,
             channels: 1,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: None,
-                last_spectrum_req: None,
-                spectrum_quality: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
+            spectrum_quality: SpectrumQuality::Better,
+            scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
@@ -4825,6 +4977,7 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
         };
 
         // Give `fill_priority` time to park inside `Condvar::wait`, then drop `NativeAudio`.
@@ -4911,6 +5064,8 @@ mod tests {
             fast_play_owner: ctrl.alloc_fast_play_owner(),
             output_init_done: true,
             pending_error: None,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
+            spectrum_quality: SpectrumQuality::Better,
         }
     }
 
@@ -5275,6 +5430,7 @@ mod tests {
         NativeAudio {
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
             tx,
             rx,
             cancel,
@@ -5286,16 +5442,8 @@ mod tests {
             loaded: None,
             out: None,
             channels: 1,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: None,
-                last_spectrum_req: None,
-                spectrum_quality: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
+            spectrum_quality: SpectrumQuality::Better,
+            scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
@@ -5546,6 +5694,7 @@ mod tests {
         let mut audio = NativeAudio {
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
             tx,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -5573,16 +5722,8 @@ mod tests {
             }),
             out: None,
             channels: 2,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: None,
-                last_spectrum_req: None,
-                spectrum_quality: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
+            spectrum_quality: SpectrumQuality::Better,
+            scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
@@ -5671,6 +5812,7 @@ mod tests {
             &clip,
             -1,
             None,
+            None,
             true,
             Some(&priority),
             CACHE_RAM_BYTES,
@@ -5744,16 +5886,8 @@ mod tests {
             loaded: None,
             out: None,
             channels: 1,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: None,
-                last_spectrum_req: None,
-                spectrum_quality: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
+            spectrum_quality: SpectrumQuality::Better,
+            scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
@@ -5770,6 +5904,7 @@ mod tests {
             pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
+            resolved_track: Arc::new(AtomicI32::new(-1)),
         };
 
         let drop_start = Instant::now();
@@ -6036,5 +6171,43 @@ mod tests {
         let res = open_native_clip_reader(Path::new("nonexistent.mkv"), -1, &canceled);
         let err = res.err().expect("canceled clip reader must return Err");
         assert!(err.contains("canceled"), "unexpected error: {err}");
+
+        let job_cancel = AtomicBool::new(true);
+        let res_job = open_native_clip_reader_with_cancel(
+            Path::new("nonexistent.mkv"),
+            -1,
+            &AtomicBool::new(false),
+            Some(&job_cancel),
+        );
+        let err_job = res_job.err().expect("job_cancel must cancel clip reader");
+        assert!(err_job.contains("canceled"), "unexpected error: {err_job}");
+    }
+
+    #[test]
+    fn opus12_native_audio_set_spectrum_quality_tracks_all_presets() {
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 48_000, 1 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let ctrl = NativeAudioControl::new();
+        let mut audio = make_test_loaded_audio(
+            cache,
+            48_000,
+            1,
+            ChannelLayout::Mono,
+            DownmixLevels::default(),
+            48_000,
+            None,
+            &ctrl,
+        );
+        for (raw, expected) in [
+            (0u8, SpectrumQuality::Regular),
+            (1u8, SpectrumQuality::Better),
+            (2u8, SpectrumQuality::High),
+            (3u8, SpectrumQuality::Insane),
+        ] {
+            audio.set_spectrum_quality(raw);
+            assert_eq!(audio.spectrum_quality(), expected);
+            assert_eq!(audio.scratch.borrow().spectrum_quality, Some(expected));
+        }
     }
 }

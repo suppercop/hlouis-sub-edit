@@ -68,6 +68,28 @@ impl SpectrumQuality {
         self.fft_size() / 2
     }
 
+    /// Maps Aegisub/preferences integer preset (`0..=3`) to [`SpectrumQuality`].
+    #[must_use]
+    pub const fn from_u8(quality: u8) -> Self {
+        match quality {
+            0 => Self::Regular,
+            1 => Self::Better,
+            2 => Self::High,
+            _ => Self::Insane,
+        }
+    }
+
+    /// Converts [`SpectrumQuality`] back to integer preset (`0..=3`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Regular => 0,
+            Self::Better => 1,
+            Self::High => 2,
+            Self::Insane => 3,
+        }
+    }
+
     /// Default sample hop between adjacent FFT columns at zoom level 0.
     #[must_use]
     pub const fn base_hop(self) -> usize {
@@ -1919,5 +1941,22 @@ mod tests {
         );
         assert!(res.is_none());
         assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn opus12_spectrum_quality_from_u8_maps_distinct_fft_sizes() {
+        let cases = [
+            (0u8, SpectrumQuality::Regular, 256usize, 128usize, 1024usize),
+            (1u8, SpectrumQuality::Better, 512usize, 256usize, 512usize),
+            (2u8, SpectrumQuality::High, 1024usize, 512usize, 256usize),
+            (3u8, SpectrumQuality::Insane, 2048usize, 1024usize, 128usize),
+        ];
+        for (raw, q, fft, bins, hop) in cases {
+            assert_eq!(SpectrumQuality::from_u8(raw), q);
+            assert_eq!(q.as_u8(), raw);
+            assert_eq!(q.fft_size(), fft);
+            assert_eq!(q.freq_bins(), bins);
+            assert_eq!(q.base_hop(), hop);
+        }
     }
 }

@@ -177,6 +177,33 @@ pub const AEGISUB_MIN_MS_PER_PX: f64 = 0.5;
 /// Maximum Aegisub horizontal zoom level (`120.0 ms/px`, widest timeline span).
 pub const AEGISUB_MAX_MS_PER_PX: f64 = 120.0;
 
+/// Converts `ms_per_px` (`0.5..=120.0`) to UI horizontal zoom (`24.0..=0.1`, default `10.0 -> 1.2`).
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn ms_per_px_to_h_zoom(ms_per_px: f64) -> f32 {
+    if !ms_per_px.is_finite() || ms_per_px <= 0.0 {
+        return 1.2;
+    }
+    (12.0 / ms_per_px.clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX)) as f32
+}
+
+/// Converts UI horizontal zoom (`0.1..=24.0`) back to `ms_per_px` (`120.0..=0.5`).
+#[inline]
+#[must_use]
+pub fn h_zoom_to_ms_per_px(h_zoom: f32) -> f64 {
+    if !h_zoom.is_finite() || h_zoom <= 0.0 {
+        return 10.0;
+    }
+    if h_zoom <= 0.1 {
+        return AEGISUB_MAX_MS_PER_PX;
+    }
+    if h_zoom >= 24.0 {
+        return AEGISUB_MIN_MS_PER_PX;
+    }
+    (12.0 / f64::from(h_zoom)).clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX)
+}
+
 /// Aegisub-like horizontal zoom levels (`ms_per_pixel`, from zoomed-in to zoomed-out).
 pub const AEGISUB_ZOOM_LEVELS_MS_PER_PX: &[f64] = &[
     0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0, 120.0,
@@ -331,6 +358,36 @@ impl AudioViewport {
     pub fn set_zoom_level(&mut self, level_idx: usize, anchor_x: f32) {
         let idx = level_idx.min(AEGISUB_ZOOM_LEVELS_MS_PER_PX.len() - 1);
         self.set_ms_per_px_anchored(AEGISUB_ZOOM_LEVELS_MS_PER_PX[idx], anchor_x);
+    }
+
+    /// Multiplies `ms_per_px` by `factor` (e.g. `0.8` to zoom in, `1.25` to zoom out) within
+    /// `0.5..=120.0 ms/px`, keeping `anchor_x` anchored to the same timestamp.
+    pub fn zoom_anchored_by_factor(&mut self, factor: f64, anchor_x: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = self.safe_ms_per_px() * factor;
+        self.set_ms_per_px_anchored(next, anchor_x);
+    }
+
+    /// Sets `ms_per_px` from a UI horizontal zoom slider value (`0.1..=24.0`), keeping `anchor_x`
+    /// fixed and enforcing `0.5..=120.0 ms/px`.
+    pub fn set_h_zoom_anchored(&mut self, h_zoom: f32, anchor_x: f32) {
+        self.set_ms_per_px_anchored(h_zoom_to_ms_per_px(h_zoom), anchor_x);
+    }
+
+    /// Clamps `ms_per_px` and scroll offsets into valid `0.5..=120.0 ms/px` timeline bounds.
+    pub fn clamp_zoom(&mut self) {
+        self.ms_per_px = self
+            .safe_ms_per_px()
+            .clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX);
+        let max_scroll = self.max_scroll_ms();
+        self.scroll_ms = self.safe_scroll_ms().clamp(0.0, max_scroll);
+        self.target_scroll_ms = if self.target_scroll_ms.is_finite() {
+            self.target_scroll_ms.clamp(0.0, max_scroll)
+        } else {
+            self.scroll_ms
+        };
     }
 
     /// Sets smooth scroll target (clamped to valid audio range).
@@ -1442,5 +1499,30 @@ mod tests {
         assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
         vp.set_ms_per_px_anchored(500.0, anchor_x);
         assert!((vp.ms_per_px - AEGISUB_MAX_MS_PER_PX).abs() < 1e-9);
+    }
+
+    #[test]
+    fn opus51_all_zoom_methods_enforce_aegisub_bounds_and_h_zoom_sync() {
+        let mut vp = AudioViewport::new(1000.0, 200.0, 60_000);
+        for _ in 0..32 {
+            vp.zoom_anchored_by_factor(0.8, 500.0);
+        }
+        assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
+        assert!((ms_per_px_to_h_zoom(vp.ms_per_px) - 24.0).abs() < 1e-5);
+
+        for _ in 0..48 {
+            vp.zoom_anchored_by_factor(1.25, 500.0);
+        }
+        assert!((vp.ms_per_px - AEGISUB_MAX_MS_PER_PX).abs() < 1e-9);
+        assert!((ms_per_px_to_h_zoom(vp.ms_per_px) - 0.1).abs() < 1e-5);
+
+        vp.set_h_zoom_anchored(100.0, 250.0);
+        assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
+        vp.set_h_zoom_anchored(0.01, 250.0);
+        assert!((vp.ms_per_px - AEGISUB_MAX_MS_PER_PX).abs() < 1e-9);
+
+        vp.ms_per_px = 0.05;
+        vp.clamp_zoom();
+        assert!((vp.ms_per_px - AEGISUB_MIN_MS_PER_PX).abs() < 1e-9);
     }
 }

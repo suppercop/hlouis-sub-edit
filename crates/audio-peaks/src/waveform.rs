@@ -146,12 +146,6 @@ impl PagedLevel {
         page[idx & PAGE_MASK] = val;
     }
 
-    #[inline]
-    fn push(&mut self, val: PeakBucket) {
-        let idx = self.len;
-        self.set(idx, val);
-    }
-
     fn write_with_pages(
         &mut self,
         start: usize,
@@ -1057,6 +1051,8 @@ impl WaveformPyramid {
         if frame_count == 0 {
             return;
         }
+        let mut l0_write_idx =
+            usize::try_from(self.total_frames / (BASE_BUCKET_FRAMES as u64)).unwrap_or(usize::MAX);
         self.revision = self.revision.wrapping_add(1);
         self.total_frames = self.total_frames.saturating_add(frame_count as u64);
         let mut frame_idx = 0usize;
@@ -1068,7 +1064,8 @@ impl WaveformPyramid {
             self.accumulate_partial_i16(&samples[..take * ch]);
             frame_idx += take;
             if self.partial_count == BASE_BUCKET_FRAMES {
-                self.flush_partial_bucket();
+                self.flush_partial_bucket_at(l0_write_idx);
+                l0_write_idx += 1;
             }
         }
 
@@ -1078,7 +1075,7 @@ impl WaveformPyramid {
         if full_buckets > 0 {
             let base_slice =
                 &samples[frame_idx * ch..(frame_idx + full_buckets * BASE_BUCKET_FRAMES) * ch];
-            let start_len = self.levels[0].len();
+            let start_len = l0_write_idx;
             self.levels[0].ensure_sparse_len(start_len + full_buckets);
 
             #[cfg(feature = "rayon")]
@@ -1275,6 +1272,8 @@ impl WaveformPyramid {
         }
         if ch > 1024 {
             // Large channel counts exceed the 1024-sample stack buffer: mix each frame directly.
+            let mut l0_write_idx = usize::try_from(self.total_frames / (BASE_BUCKET_FRAMES as u64))
+                .unwrap_or(usize::MAX);
             self.revision = self.revision.wrapping_add(1);
             self.total_frames = self.total_frames.saturating_add(frame_count as u64);
             let inv_ch = 1.0 / (ch as f32);
@@ -1296,7 +1295,8 @@ impl WaveformPyramid {
                 self.partial_sum_sq += (s * s).cast_unsigned();
                 self.partial_count += 1;
                 if self.partial_count == BASE_BUCKET_FRAMES {
-                    self.flush_partial_bucket();
+                    self.flush_partial_bucket_at(l0_write_idx);
+                    l0_write_idx += 1;
                 }
             }
             self.fold_higher_levels();
@@ -1319,7 +1319,11 @@ impl WaveformPyramid {
         let mut tail_frames = BASE_BUCKET_FRAMES as u64;
         if self.partial_count > 0 {
             tail_frames = self.partial_count as u64;
-            self.flush_partial_bucket();
+            let write_idx = usize::try_from(
+                self.total_frames.saturating_sub(tail_frames) / (BASE_BUCKET_FRAMES as u64),
+            )
+            .unwrap_or(self.levels[0].len());
+            self.flush_partial_bucket_at(write_idx);
             mutated = true;
         }
         self.fold_higher_levels();
@@ -1339,7 +1343,8 @@ impl WaveformPyramid {
                     child_full_frames,
                     child_last_frames,
                 );
-                self.levels[lvl].push(merged);
+                let dst_idx = done / MIP_RATIO;
+                self.levels[lvl].set(dst_idx, merged);
                 self.folded_counts[lvl - 1] = src_len;
                 mutated = true;
                 let tail_len = (src_len - done) as u64;
@@ -1543,14 +1548,17 @@ impl WaveformPyramid {
         }
     }
 
-    fn flush_partial_bucket(&mut self) {
+    fn flush_partial_bucket_at(&mut self, write_idx: usize) {
         let n = self.partial_count.max(1) as u64;
         let rms = integer_sqrt_u64(self.partial_sum_sq / n);
-        self.levels[0].push(PeakBucket {
-            min: self.partial_min,
-            max: self.partial_max,
-            rms,
-        });
+        self.levels[0].set(
+            write_idx,
+            PeakBucket {
+                min: self.partial_min,
+                max: self.partial_max,
+                rms,
+            },
+        );
         self.partial_min = i16::MAX;
         self.partial_max = i16::MIN;
         self.partial_sum_sq = 0;
@@ -1558,14 +1566,23 @@ impl WaveformPyramid {
     }
 
     fn fold_higher_levels(&mut self) {
+        let mut child_stride = BASE_BUCKET_FRAMES as u64;
         for lvl in 1..NUM_MIP_LEVELS {
             let done = self.folded_counts[lvl - 1];
             let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
             let src = &prev_levels[lvl - 1];
-            let pending = src.len().saturating_sub(done) / MIP_RATIO;
+            let populated = if lvl == 1 && self.partial_count == 0 {
+                self.total_frames.div_ceil(child_stride)
+            } else {
+                self.total_frames / child_stride
+            };
+            let valid_src = usize::try_from(populated)
+                .unwrap_or(src.len())
+                .min(src.len());
+            let pending = valid_src.saturating_sub(done) / MIP_RATIO;
             if pending > 0 {
-                let start_dst = cur_levels[0].len();
-                if done.is_multiple_of(MIP_RATIO) && start_dst == done / MIP_RATIO {
+                let start_dst = done / MIP_RATIO;
+                if done.is_multiple_of(MIP_RATIO) {
                     cur_levels[0].fold_aligned_4_range(src, start_dst, pending);
                 } else {
                     let mut cursor = PageCursor::new(src, done);
@@ -1583,6 +1600,7 @@ impl WaveformPyramid {
                 }
                 self.folded_counts[lvl - 1] = done + pending * MIP_RATIO;
             }
+            child_stride = child_stride.saturating_mul(MIP_RATIO as u64);
         }
     }
 }
@@ -1679,6 +1697,9 @@ impl MultiChannelWaveformPyramid {
         if frame_count == 0 {
             return;
         }
+        let mut base_idx_start =
+            usize::try_from(self.channels[0].total_frames / (BASE_BUCKET_FRAMES as u64))
+                .unwrap_or(usize::MAX);
         for pyr in &mut self.channels {
             pyr.revision = pyr.revision.wrapping_add(1);
             pyr.total_frames = pyr.total_frames.saturating_add(frame_count as u64);
@@ -1701,8 +1722,9 @@ impl MultiChannelWaveformPyramid {
             frame_idx += take;
             if self.channels[0].partial_count == BASE_BUCKET_FRAMES {
                 for pyr in &mut self.channels {
-                    pyr.flush_partial_bucket();
+                    pyr.flush_partial_bucket_at(base_idx_start);
                 }
+                base_idx_start += 1;
             }
         }
 
@@ -1711,9 +1733,8 @@ impl MultiChannelWaveformPyramid {
         if full_buckets > 0 {
             let base_slice =
                 &samples[frame_idx * ch..(frame_idx + full_buckets * BASE_BUCKET_FRAMES) * ch];
-            let base_idx_start = self.channels[0].levels[0].len();
             for pyr in &mut self.channels {
-                pyr.levels[0].resize_dense(base_idx_start + full_buckets);
+                pyr.levels[0].ensure_sparse_len(base_idx_start + full_buckets);
             }
             fill_multichannel_l0_buckets(&mut self.channels, base_slice, ch, base_idx_start);
             frame_idx += full_buckets * BASE_BUCKET_FRAMES;
@@ -2750,5 +2771,53 @@ mod tests {
 
         pyr.write_quarter_block_i16(1, &block);
         assert!(pyr.revision() > r1);
+    }
+
+    #[test]
+    fn opus38_resize_for_frames_writes_from_total_frames_cursor_without_leading_zeros() {
+        let frames = 256_000usize;
+        let pcm: Vec<i16> = (0..frames)
+            .map(|i| if (i / 128) % 2 == 0 { 12_000 } else { -12_000 })
+            .collect();
+
+        let mut expected = WaveformPyramid::new(48_000, 1).expect("expected");
+        expected.push_interleaved_i16(&pcm);
+        expected.finish();
+
+        let mut resized = WaveformPyramid::new(48_000, 1).expect("resized");
+        resized.resize_for_frames(frames as u64);
+        assert_eq!(resized.levels[0].len(), 1_000);
+        // Push incrementally across misaligned partial bucket boundaries to cover all write cursors.
+        resized.push_interleaved_i16(&pcm[..100]);
+        resized.push_interleaved_i16(&pcm[100..64_000]);
+        resized.push_interleaved_i16(&pcm[64_000..]);
+        resized.finish();
+
+        assert_eq!(resized.levels[0].len(), 1_000);
+        assert_ne!(resized.levels[0].get(0), PeakBucket::default());
+        assert_eq!(resized.levels, expected.levels);
+
+        // Also cover MultiChannelWaveformPyramid::resize_for_frames + push_interleaved_i16.
+        let mut stereo_pcm = Vec::with_capacity(2048 * 2);
+        for i in 0..2048 {
+            stereo_pcm.push(if i % 2 == 0 { 9_000 } else { -9_000 });
+            stereo_pcm.push(if i % 2 == 0 { -6_000 } else { 6_000 });
+        }
+        let mut multi_exp = MultiChannelWaveformPyramid::new(48_000, 2).expect("multi exp");
+        multi_exp.push_interleaved_i16(&stereo_pcm);
+        multi_exp.finish();
+
+        let mut multi_res = MultiChannelWaveformPyramid::new(48_000, 2).expect("multi res");
+        multi_res.resize_for_frames(2048);
+        multi_res.push_interleaved_i16(&stereo_pcm[..200]);
+        multi_res.push_interleaved_i16(&stereo_pcm[200..]);
+        multi_res.finish();
+
+        for ch_idx in 0..2 {
+            assert_eq!(
+                multi_res.channel(ch_idx).unwrap().levels,
+                multi_exp.channel(ch_idx).unwrap().levels
+            );
+        }
     }
 }

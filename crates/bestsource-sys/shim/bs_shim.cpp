@@ -3239,6 +3239,22 @@ static void CopyCStringSafe(char (&dst)[N], const char *src) noexcept {
     dst[i] = '\0';
 }
 
+static bool IsSelfDescribingHeaderFormat(const AVFormatContext *fmt) noexcept {
+    if (!fmt || !fmt->iformat || !fmt->iformat->name)
+        return false;
+    const char *name = fmt->iformat->name;
+    return !strcmp(name, "matroska,webm") ||
+           !strcmp(name, "mov,mp4,m4a,3gp,3g2,mj2") ||
+           !strcmp(name, "ogg") ||
+           !strcmp(name, "flac") ||
+           !strcmp(name, "wav") ||
+           !strcmp(name, "avi") ||
+           !strcmp(name, "asf") ||
+           !strcmp(name, "flv") ||
+           !strcmp(name, "caf") ||
+           !strcmp(name, "aiff");
+}
+
 extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *out, int cap, char *err, size_t err_len) {
     if (!path_utf8 || (cap > 0 && !out)) {
         SetErr(err, err_len, "null argument");
@@ -3246,7 +3262,10 @@ extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *o
     }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *raw = nullptr;
-        if (OpenInputWithMpegtsResync(&raw, path_utf8) < 0 || !raw)
+        const int open_rc = bs_shim_hooks::HasMpegtsExtension(path_utf8)
+                                ? OpenInputWithMpegtsResync(&raw, path_utf8)
+                                : bs_shim_hooks::OpenInput(&raw, path_utf8, nullptr);
+        if (open_rc < 0 || !raw)
             throw BestSourceException("cannot open file to inspect audio tracks");
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
@@ -3264,7 +3283,7 @@ extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *o
                 }
             }
         }
-        if (!has_audio)
+        if (!has_audio && (raw->nb_streams == 0 || !IsSelfDescribingHeaderFormat(raw)))
             needs_probe = true;
         if (needs_probe)
             bs_shim_hooks::ProbeAudioStreamInfo(raw, -1);
@@ -4476,7 +4495,8 @@ extern "C" void bs_stream_audio_close(bs_stream_audio *audio) {
 }
 
 extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len) {
-    if (!audio) {
+    if (!audio || !audio->decoder || audio->sample_rate <= 0 ||
+        audio->time_base.num <= 0 || audio->time_base.den <= 0) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
@@ -5270,7 +5290,7 @@ extern "C" void bs_quick_get_frame_props(const bs_quick *q, bs_frame_props *o) {
 
 extern "C" int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                                            int height, int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len) {
-    if (!q || !dst) {
+    if (!q || !q->Dec || !dst) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
@@ -6049,6 +6069,13 @@ extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *
             bs_audio_get_props(&ha, &ap);
             if (bs_audio_get_packed(&ha, px, 0, 1, err, sizeof(err)) != BS_ERR)
                 return -405;
+
+            bs_stream_audio hsa{};
+            if (bs_stream_audio_seek(&hsa, 0, err, sizeof(err)) != BS_ERR)
+                return -407;
+            bs_quick hq{};
+            if (bs_quick_get_frame_rgba_opt(&hq, 0, px, 4, 1, 1, 0, nullptr, err, sizeof(err)) != BS_ERR)
+                return -408;
 
             bs_partial_index empty_pi{};
             if (bs_partial_index_len(&empty_pi) != 0 ||

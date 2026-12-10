@@ -104,7 +104,11 @@ fn fast_log2_clamped(p: f32) -> f32 {
 
 #[inline]
 fn sanitize_f32(s: f32) -> f32 {
-    if s.is_finite() { s } else { 0.0 }
+    if s.is_finite() {
+        s.clamp(-64.0, 64.0)
+    } else {
+        0.0
+    }
 }
 
 /// Incremental Hann-windowed STFT spectrogram builder producing `u8`-quantized spectrum columns.
@@ -675,6 +679,9 @@ impl SpectrumBuilder {
 
 #[inline]
 fn quantize_power(power: f32, min_log2: f32, log2_scale: f32) -> u8 {
+    if !power.is_finite() {
+        return 255;
+    }
     let norm = ((fast_log2_clamped(power) - min_log2) * log2_scale).clamp(0.0, 255.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
@@ -1231,5 +1238,40 @@ mod tests {
             SpectrumBuilder::new(SpectrumConfig::new(384_001, 2)),
             Err(AudioPeaksError::InvalidSampleRate(384_001))
         ));
+    }
+
+    #[test]
+    fn opus38_extreme_finite_f32_samples_do_not_corrupt_adjacent_stft_columns() {
+        let sr = 48_000u32;
+        let cfg = SpectrumConfig::new(sr, 1);
+        let hop = cfg.hop_size;
+        let bins = cfg.fft_size / 2 + 1;
+        let bin_1500 = (1_500usize * (bins - 1) + 12_000) / (48_000usize / 2);
+        let frames = 2_048;
+        let mut pcm = Vec::with_capacity(frames);
+        for i in 0..frames {
+            pcm.push((TAU * 1_500.0 * (i as f32) / (sr as f32)).sin() * 0.6);
+        }
+        // Inject 1e20 & f32::MAX strictly inside column 0 (prior to hop) while column 1 remains
+        // a clean 1500 Hz sine across its paired complex FFT slot.
+        pcm[16.min(hop - 1)] = 1e20_f32;
+        pcm[17.min(hop - 1)] = f32::MAX;
+
+        let mut sb = SpectrumBuilder::new(cfg).expect("spectrum");
+        sb.push_interleaved_f32(&pcm);
+        assert!(sb.num_columns() >= 2);
+        let col1 = sb.column(1).expect("col 1");
+        let peak_1500 = col1[bin_1500.saturating_sub(1)..=(bin_1500 + 1).min(col1.len() - 1)]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak_1500 > 200,
+            "1e20 sample in col 0 poisoned adjacent clean col 1 (peak_1500={peak_1500})"
+        );
+        // Verify quantize_power maps non-finite overflow directly to ceiling 255 rather than 0.
+        assert_eq!(quantize_power(f32::NAN, -20.0, 10.0), 255);
+        assert_eq!(quantize_power(f32::INFINITY, -20.0, 10.0), 255);
     }
 }

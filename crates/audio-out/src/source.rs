@@ -290,6 +290,16 @@ struct HintState {
     done_seq: u64,
 }
 
+const PREFETCH_CHUNK_FRAMES: usize = 2048;
+
+struct PrimingGuard<'a>(&'a AtomicBool);
+
+impl Drop for PrimingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct PrefetchState {
     inner: Arc<dyn PcmSource>,
     ch: usize,
@@ -298,6 +308,7 @@ struct PrefetchState {
     // Odd while worker is resetting/seeking ring bounds; even when consumer reads are permitted.
     active_gen: AtomicU64,
     in_read: AtomicBool,
+    priming: AtomicBool,
     stream_read_pos: AtomicU64,
     stream_write_pos: AtomicU64,
     rt_seek_frame: AtomicU64,
@@ -331,6 +342,37 @@ impl PrefetchState {
         }
     }
 
+    fn min_ready_frames(&self, start_frame: u64, total: u64) -> u64 {
+        let rem = total.saturating_sub(start_frame);
+        if rem == 0 {
+            return 0;
+        }
+        let target = PREFETCH_CHUNK_FRAMES.saturating_mul(2).min(self.cap_frames);
+        rem.min(target as u64).max(1)
+    }
+
+    fn advance_read_pos_to(&self, target_frame: u64) {
+        let cur = self.active_gen.load(Ordering::Relaxed);
+        let odd = (cur + 1) | 1;
+        self.active_gen.store(odd, Ordering::Release);
+        fence(Ordering::SeqCst);
+        while self.in_read.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        self.stream_read_pos.store(target_frame, Ordering::Release);
+        self.active_gen.store(odd + 1, Ordering::Release);
+    }
+
+    fn clear_stale_hint(&self) {
+        if let Ok(mut h) = self.hint_state.lock()
+            && h.frame.is_some()
+        {
+            h.frame = None;
+            h.done_seq = h.done_seq.max(h.seq);
+            self.hint_cv.notify_all();
+        }
+    }
+
     fn reset_ring_to(&self, target_frame: u64) {
         let cur = self.active_gen.load(Ordering::Relaxed);
         let odd = (cur + 1) | 1;
@@ -352,21 +394,24 @@ impl PrefetchState {
         if rt_gen != self.rt_ack_gen.load(Ordering::Relaxed) {
             self.rt_ack_gen.store(rt_gen, Ordering::Release);
         }
-        if let Ok(mut h) = self.hint_state.lock()
-            && h.frame == Some(start_frame)
-        {
-            h.frame = None;
-            h.done_seq = h.done_seq.max(h.seq);
-            self.hint_cv.notify_all();
-        }
+        self.clear_stale_hint();
+        let total = self.inner.total_frames();
+        let min_ready = self.min_ready_frames(start_frame, total);
         let r = self.stream_read_pos.load(Ordering::Acquire);
         let w = self.stream_write_pos.load(Ordering::Acquire);
         if start_frame < r || start_frame >= w {
             self.reset_ring_to(start_frame);
+        } else if start_frame > r {
+            self.advance_read_pos_to(start_frame);
         }
-        let chunk_frames = 2048.min(self.cap_frames);
+        let target_w = start_frame.saturating_add(min_ready);
+        let chunk_frames = PREFETCH_CHUNK_FRAMES.min(self.cap_frames);
         let mut scratch = vec![0.0f32; chunk_frames * self.ch];
-        let _ = self.fill_ahead(&mut scratch);
+        while self.stream_write_pos.load(Ordering::Acquire) < target_w {
+            if !self.fill_ahead(&mut scratch) {
+                break;
+            }
+        }
         true
     }
 
@@ -458,6 +503,7 @@ impl PrefetchingPcmSource {
             ring: ring.into_boxed_slice(),
             active_gen: AtomicU64::new(0),
             in_read: AtomicBool::new(false),
+            priming: AtomicBool::new(false),
             stream_read_pos: AtomicU64::new(0),
             stream_write_pos: AtomicU64::new(0),
             rt_seek_frame: AtomicU64::new(0),
@@ -507,6 +553,8 @@ impl PrefetchingPcmSource {
                             let w = st.stream_write_pos.load(Ordering::Acquire);
                             if target < r || target >= w {
                                 st.reset_ring_to(target);
+                            } else if target > r {
+                                st.advance_read_pos_to(target);
                             }
                             processed_hint_seq = Some(seq);
                         } else if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
@@ -559,6 +607,10 @@ impl PrefetchingPcmSource {
     }
 
     fn has_buffered_frame(&self, start_frame: u64) -> bool {
+        let total = self.state.inner.total_frames();
+        if start_frame >= total {
+            return false;
+        }
         if (self.state.active_gen.load(Ordering::Acquire) & 1) != 0 {
             return false;
         }
@@ -569,7 +621,8 @@ impl PrefetchingPcmSource {
         }
         let r = self.state.stream_read_pos.load(Ordering::Acquire);
         let w = self.state.stream_write_pos.load(Ordering::Acquire);
-        start_frame >= r && start_frame < w
+        let min_ready = self.state.min_ready_frames(start_frame, total);
+        start_frame >= r && w >= start_frame.saturating_add(min_ready)
     }
 
     /// Waits up to `timeout` (non-RT helper for startup/tests) until at least `min_frames`
@@ -631,9 +684,13 @@ impl PcmSource for PrefetchingPcmSource {
         }
 
         // Wait-free RT entry guard: worker spins briefly before resetting ring if `in_read` is set.
-        self.state.in_read.store(true, Ordering::SeqCst);
+        // Full SeqCst fence ensures Dekker mutual exclusion against worker `active_gen`/`priming`
+        // stores even on weakly-ordered architectures (ARM64).
+        self.state.in_read.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
         let g1 = self.state.active_gen.load(Ordering::Acquire);
-        if (g1 & 1) != 0
+        if self.state.priming.load(Ordering::Acquire)
+            || (g1 & 1) != 0
             || self.state.rt_seek_gen.load(Ordering::Acquire)
                 != self.state.rt_ack_gen.load(Ordering::Acquire)
         {
@@ -673,11 +730,13 @@ impl PcmSource for PrefetchingPcmSource {
 
         // Ring miss / un-primed seek: request worker reset off-RT without locking or I/O.
         self.state.in_read.store(false, Ordering::Release);
-        self.state
-            .rt_seek_frame
-            .store(start_frame, Ordering::Release);
-        self.state.rt_seek_gen.fetch_add(1, Ordering::Release);
-        self.state.unpark_worker();
+        if !self.state.priming.load(Ordering::Acquire) {
+            self.state
+                .rt_seek_frame
+                .store(start_frame, Ordering::Release);
+            self.state.rt_seek_gen.fetch_add(1, Ordering::Release);
+            self.state.unpark_worker();
+        }
         0
     }
 
@@ -698,6 +757,13 @@ impl PcmSource for PrefetchingPcmSource {
     }
 
     fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
+        self.state.priming.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let _priming_guard = PrimingGuard(&self.state.priming);
+        while self.state.in_read.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        self.state.clear_stale_hint();
         let total = self.state.inner.total_frames();
         if start_frame >= total || self.has_buffered_frame(start_frame) {
             return true;
@@ -719,6 +785,7 @@ impl PcmSource for PrefetchingPcmSource {
         };
         self.state.unpark_worker_blocking();
         if max_wait.is_zero() {
+            self.state.clear_stale_hint();
             return self.has_buffered_frame(start_frame);
         }
         let deadline = Instant::now() + max_wait;
@@ -737,6 +804,7 @@ impl PcmSource for PrefetchingPcmSource {
             }
         }
         drop(guard);
+        self.state.clear_stale_hint();
         if !self.has_buffered_frame(start_frame) && self.state.try_prime_chunk_sync(start_frame) {
             self.state.unpark_worker_blocking();
         }
@@ -982,5 +1050,136 @@ mod tests {
             0,
             "when write_pos >= total (EOF), read_f32 must not unpark worker"
         );
+    }
+
+    #[test]
+    fn opus5_near_tail_prime_for_play_buffers_full_callback_and_clears_stale_hint() {
+        struct RampSource {
+            total: u64,
+        }
+        impl PcmSource for RampSource {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn total_frames(&self) -> u64 {
+                self.total
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                let req = out.len() / 2;
+                let avail = usize::try_from(self.total.saturating_sub(start_frame))
+                    .unwrap_or(req)
+                    .min(req);
+                for i in 0..avail {
+                    let v = 0.25_f32 + ((start_frame + i as u64) % 100) as f32 * 0.002;
+                    out[i * 2] = v;
+                    out[i * 2 + 1] = -v;
+                }
+                avail
+            }
+        }
+
+        let src: Arc<dyn PcmSource> = Arc::new(RampSource { total: 400_000 });
+        let pf = PrefetchingPcmSource::new(src);
+
+        // Put ring at [200_000 .. 200_000 + 48): previously `has_buffered_frame(200_000)` returned
+        // `true` with only 48 frames buffered, starving the first 480-1024 frame audio callback!
+        let seek_target_usize = 200_000usize;
+        let seek_target = seek_target_usize as u64;
+        {
+            let _ring_guard = pf.state.writer_lock.lock().expect("writer lock");
+            pf.state.reset_ring_to(seek_target);
+            let mut partial = [0.0f32; 48 * 2];
+            let got = pf.state.inner.read_f32(seek_target, &mut partial);
+            assert_eq!(got, 48);
+            let cap_f = pf.state.cap_frames;
+            for f in 0..48usize {
+                let idx = ((seek_target_usize + f) % cap_f) * 2;
+                pf.state.ring[idx].store(partial[f * 2].to_bits(), Ordering::Relaxed);
+                pf.state.ring[idx + 1].store(partial[f * 2 + 1].to_bits(), Ordering::Relaxed);
+            }
+            pf.state
+                .stream_write_pos
+                .store(seek_target + 48, Ordering::Release);
+            pf.state.advance_read_pos_to(seek_target);
+            // Plant a stale async hint for a completely different offset to prove `prime_for_play`
+            // discards stale hints before and after priming.
+            if let Ok(mut guard) = pf.state.hint_state.lock() {
+                guard.frame = Some(10_000);
+                guard.seq = guard.seq.wrapping_add(1);
+            }
+        }
+
+        assert!(pf.prime_for_play(seek_target, Duration::from_millis(200)));
+        {
+            let guard = pf.state.hint_state.lock().expect("hint lock");
+            assert!(
+                guard.frame != Some(10_000),
+                "stale hint frame must not linger after prime_for_play"
+            );
+        }
+
+        let mut buf = vec![0.0f32; 1024 * 2];
+        let got = pf.read_f32(seek_target, &mut buf);
+        assert_eq!(
+            got, 1024,
+            "prime_for_play near ring tail must supply full 1024-frame callback without starvation"
+        );
+        assert!((buf[0] - 0.25).abs() < 1e-5);
+        assert!((buf[1023 * 2] - (0.25 + (1023 % 100) as f32 * 0.002)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn opus5_concurrent_read_f32_and_prime_for_play_never_tears_frames() {
+        struct FrameIdSource;
+        impl PcmSource for FrameIdSource {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn total_frames(&self) -> u64 {
+                500_000
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = (start_frame + i as u64) as f32;
+                }
+                out.len()
+            }
+        }
+
+        let pf = Arc::new(PrefetchingPcmSource::new(Arc::new(FrameIdSource)));
+        assert!(pf.prime_and_wait(0, 4_096, Duration::from_secs(2)));
+        let done = Arc::new(AtomicBool::new(false));
+        let pf_reader = Arc::clone(&pf);
+        let done_reader = Arc::clone(&done);
+
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 480];
+            let mut pos = 0u64;
+            while !done_reader.load(Ordering::Acquire) {
+                let got = pf_reader.read_f32(pos, &mut buf);
+                for (i, &v) in buf[..got].iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        (pos + i as u64) as f32,
+                        "concurrent prime_for_play tore read_f32 sample at {}",
+                        pos + i as u64
+                    );
+                }
+                pos = (pos + 480) % 200_000;
+            }
+        });
+
+        for iter in 0..80u64 {
+            let target = ((iter * 41_111) % 300_000) + 50_000;
+            let _ = pf.prime_for_play(target, Duration::from_millis(5));
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("reader join");
     }
 }

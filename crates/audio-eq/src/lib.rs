@@ -338,7 +338,11 @@ fn clamp_gain_db(gain_db: f32) -> f32 {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn sanitize_sample(x: f32) -> f32 {
-    if x.is_finite() { x } else { 0.0 }
+    if x.is_finite() {
+        x.clamp(-1e6, 1e6)
+    } else {
+        0.0
+    }
 }
 
 /// Sanitizes a biquad delay state: replaces non-finite values and flushes subnormal/near-zero
@@ -477,6 +481,7 @@ impl GraphicEq {
         }
         if sr != self.sample_rate {
             self.sample_rate = sr;
+            self.reset_states();
             self.recompute_immediate();
         }
     }
@@ -968,6 +973,7 @@ impl GraphicEq {
 
         if sample_rate != self.sample_rate {
             self.sample_rate = sample_rate;
+            self.reset_states();
             self.recompute_immediate();
             if matches!(self.mode, BypassMode::Bypass) {
                 return;
@@ -1367,5 +1373,48 @@ mod tests {
         assert!(bad.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         eq.process(&mut [], 2, sr);
         eq.process(&mut bad, 0, sr);
+    }
+
+    #[test]
+    fn opus38_sample_rate_switch_resets_biquad_states_and_clamps_extreme_float32() {
+        // 1) Switching sample rate after hot signal must reset DF2T delay lines so zero buffer
+        // does not emit a high-amplitude pop.
+        let mut eq = GraphicEq::new(96_000, 2);
+        eq.set_enabled(true);
+        eq.set_band_gain_db(0, 12.0);
+        eq.snap_smoothing();
+        let mut loud = vec![0.9_f32; 512 * 2];
+        eq.process(&mut loud, 2, 96_000);
+
+        let mut silence = vec![0.0_f32; 128 * 2];
+        eq.process(&mut silence, 2, 44_100);
+        assert!(
+            silence.iter().all(|&s| s == 0.0),
+            "expected zero pop after sample rate switch, max abs = {}",
+            silence.iter().map(|s| s.abs()).fold(0.0_f32, f32::max)
+        );
+
+        // Repeat test through prepare() before process().
+        let mut eq2 = GraphicEq::new(96_000, 2);
+        eq2.set_enabled(true);
+        eq2.set_band_gain_db(0, 12.0);
+        eq2.snap_smoothing();
+        let mut loud2 = vec![0.9_f32; 512 * 2];
+        eq2.process(&mut loud2, 2, 96_000);
+        eq2.prepare(44_100, 2);
+        let mut silence2 = vec![0.0_f32; 128 * 2];
+        eq2.process(&mut silence2, 2, 44_100);
+        assert!(silence2.iter().all(|&s| s == 0.0));
+
+        // 2) Extreme finite float32 samples (1e20 / f32::MAX) must NOT poison biquad states to NaN.
+        let mut extreme = vec![1e20_f32, -f32::MAX, 0.25, -0.25];
+        eq2.process(&mut extreme, 2, 44_100);
+        assert!(extreme.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let mut follow_up = vec![0.25_f32; 64 * 2];
+        eq2.process(&mut follow_up, 2, 44_100);
+        assert!(
+            follow_up.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+            "extreme float32 must not latch biquad delay lines into NaN"
+        );
     }
 }

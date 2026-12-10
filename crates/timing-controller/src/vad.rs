@@ -108,6 +108,15 @@ trait PcmSample: Copy {
     );
 }
 
+#[inline]
+fn sanitize_vad_f32(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(-64.0, 64.0)
+    } else {
+        0.0
+    }
+}
+
 impl PcmSample for f32 {
     #[inline]
     fn window_scale() -> f32 {
@@ -119,10 +128,10 @@ impl PcmSample for f32 {
     fn analyze_frame(frame: &[Self], inv_fft_len: f32, inv_zcr_denom: f32) -> (f32, f32) {
         let mut sum_sq = 0.0f32;
         let mut crossings = 0u32;
-        let first = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let first = sanitize_vad_f32(frame[0]);
         let mut prev_pos = first >= 0.0;
         for &raw in frame {
-            let x = if raw.is_finite() { raw } else { 0.0 };
+            let x = sanitize_vad_f32(raw);
             sum_sq += x * x;
             let pos = x >= 0.0;
             crossings += u32::from(pos != prev_pos);
@@ -149,8 +158,8 @@ impl PcmSample for f32 {
             .zip(win_odd)
             .zip(re.iter_mut().zip(im.iter_mut()))
         {
-            let x0 = if pair[0].is_finite() { pair[0] } else { 0.0 };
-            let x1 = if pair[1].is_finite() { pair[1] } else { 0.0 };
+            let x0 = sanitize_vad_f32(pair[0]);
+            let x1 = sanitize_vad_f32(pair[1]);
             *r = x0 * we;
             *im_slot = x1 * wo;
         }
@@ -416,10 +425,13 @@ impl RealFftPlan {
         }
         let inv_count = 1.0 / count as f32;
         let arith = sum * inv_count;
-        if arith <= 1e-18 {
+        if !arith.is_finite() || arith <= 1e-18 {
             return 1.0;
         }
         let geom = (log2_sum * inv_count).exp2();
+        if !geom.is_finite() {
+            return 1.0;
+        }
         (geom / arith).clamp(0.0, 1.0)
     }
 }
@@ -1082,5 +1094,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("expected async i16 VAD result for k2");
+    }
+
+    #[test]
+    fn opus38_vad_handles_extreme_finite_f32_samples_without_nan_flatness() {
+        let mut samples = synth_speech_signal(1_600, 16_000, &[(300, 1_100)], 0.005);
+        // Inject huge finite floats (1e20 / f32::MAX) outside speech and inside a transient frame.
+        samples[10] = 1e20_f32;
+        samples[11] = -f32::MAX;
+        samples[8_000] = 1e20_f32;
+        let segs = detect_speech_segments(&samples, 16_000, VadConfig::default());
+        assert!(
+            !segs.is_empty(),
+            "extreme finite f32 samples must not poison VAD flatness with NaN"
+        );
     }
 }

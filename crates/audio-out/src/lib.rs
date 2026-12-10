@@ -226,6 +226,9 @@ const PLAY_PRIME_TIMEOUT: Duration = Duration::from_millis(10);
 impl PlaybackTrigger {
     /// Starts playback of source frames `[start, end)` immediately.
     pub fn play(&self, start: u64, end: u64) {
+        if self.shared.play_requested() {
+            self.shared.stop();
+        }
         let _ = self.source.prime_for_play(start, PLAY_PRIME_TIMEOUT);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
@@ -711,6 +714,7 @@ pub(crate) fn wrap_calibrated_surround_downmix(
     CalibratedSurroundDownmixSource::wrap(source, trim)
 }
 
+#[cfg(test)]
 pub(crate) fn select_wasapi_fallback_source(
     source: Arc<dyn PcmSource>,
     options: OutputOptions,
@@ -782,13 +786,13 @@ impl AudioOutput {
                 bed_gain,
             ) {
                 let info = OutputInfo {
-                    device_name: "Windows Spatial Audio".to_owned(),
+                    device_name: sinfo.device_name,
                     device_rate: sinfo.device_rate,
                     device_channels: sinfo.device_channels,
                     sample_format: "f32".to_owned(),
                     source_rate: src_rate,
                     resampling: src_rate != sinfo.device_rate,
-                    spatial_audio: true,
+                    spatial_audio: sinfo.spatial_audio,
                 };
                 shared.set_live_output_info(info.clone());
                 return Ok(Self {
@@ -912,6 +916,9 @@ impl AudioOutput {
     /// Plays source frames `[start, end)` (clamped to the source length), replacing any
     /// current playback.
     pub fn play(&self, start: u64, end: u64) {
+        if self.shared.play_requested() {
+            self.shared.stop();
+        }
         let _ = self.source.prime_for_play(start, PLAY_PRIME_TIMEOUT);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
@@ -1270,24 +1277,26 @@ fn open_cpal_stream_with_shared_err(
 
 pub(crate) fn open_default_cpal_with_error_flag(
     source: Arc<dyn PcmSource>,
+    hlouis_spatial: bool,
     shared: &Arc<Shared>,
     error_flag: Arc<AtomicBool>,
-) -> Result<cpal::Stream, AudioOutError> {
+) -> Result<(cpal::Stream, OutputInfo), AudioOutError> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or(AudioOutError::NoDevice)?;
     let dev_mask = ffi::default_device_channel_mask();
     let source = StereoDownmixSource::wrap_if_multichannel(source);
-    let (stream, info) = open_cpal_stream_with_shared_err(
+    let (stream, mut info) = open_cpal_stream_with_shared_err(
         &device,
         source,
         dev_mask,
         Arc::clone(shared),
         Some(error_flag),
     )?;
-    shared.set_live_output_info(info);
-    Ok(stream)
+    info.spatial_audio = hlouis_spatial;
+    shared.set_live_output_info(info.clone());
+    Ok((stream, info))
 }
 
 fn on_error(err: &cpal::Error) {

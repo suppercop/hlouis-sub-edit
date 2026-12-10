@@ -99,6 +99,18 @@ impl NativeFactory {
     }
 }
 
+/// Probes container audio track headers without decoding PCM samples, initializing WASAPI,
+/// or building a frame index (`< 2 ms` on self-describing containers such as MKV/MP4/WAV/FLAC).
+///
+/// Reuses [`AudioTrackEntry`] consumed by `ChooseAudioTrack`.
+///
+/// # Errors
+/// Returns a human-readable error if the container cannot be opened or inspected.
+pub fn probe_audio_tracks(path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
+    let tracks = media::list_audio_tracks(path).map_err(|e| e.to_string())?;
+    Ok(to_audio_track_entries(tracks))
+}
+
 pub(crate) fn to_audio_track_entries(tracks: Vec<media::AudioTrackDesc>) -> Vec<AudioTrackEntry> {
     tracks
         .into_iter()
@@ -224,8 +236,7 @@ impl MediaFactory for NativeFactory {
     }
 
     fn list_audio_tracks(&self, path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
-        let tracks = media::list_audio_tracks(path).map_err(|e| e.to_string())?;
-        Ok(to_audio_track_entries(tracks))
+        probe_audio_tracks(path)
     }
 
     fn populates_audio_tracks_async(&self) -> bool {
@@ -483,5 +494,43 @@ mod tests {
         .expect("open video with prefs");
         assert_eq!(video.worker_threads(), 6);
         assert!(!video.hw_accel_d3d11va());
+    }
+
+    #[test]
+    fn w18_ui_03_probe_audio_tracks_reads_header_without_indexing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("header_probe.wav");
+        // Write a valid 48 kHz stereo PCM WAV header + 16 frames cleanly in pure Rust.
+        let sample_rate: u32 = 48_000;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let num_frames: u32 = 16;
+        let data_bytes: u32 = num_frames * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let riff_size: u32 = 36 + data_bytes;
+        let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align: u16 = channels * (bits_per_sample / 8);
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        let tracks = probe_audio_tracks(&wav_path).expect("probe_audio_tracks on wav");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].sample_rate, 48_000);
+        assert_eq!(tracks[0].channels, 2);
+
+        let missing = probe_audio_tracks(&dir.path().join("does_not_exist.mkv"));
+        assert!(missing.is_err());
     }
 }
