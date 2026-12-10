@@ -624,10 +624,13 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
     }
     let on_every_change = app.shell.settings.autosave.on_every_change;
     let interval_ns = app.shell.autosave_interval_ns;
-    if !on_every_change
-        && (interval_ns == 0
-            || now_ns.saturating_sub(app.second_sub_last_autosave_ns) < interval_ns)
-    {
+    let elapsed_ns = now_ns.saturating_sub(app.second_sub_last_autosave_ns);
+    let due = if on_every_change {
+        app.second_sub_last_autosave_ns == 0 || elapsed_ns >= ui_shell::ON_EVERY_CHANGE_MIN_GAP_NS
+    } else {
+        interval_ns > 0 && elapsed_ns >= interval_ns
+    };
+    if !due {
         return Ok(false);
     }
     if app.autosave_queue.iter().any(|&(is_sec, _)| is_sec) {

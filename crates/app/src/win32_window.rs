@@ -2594,7 +2594,7 @@ mod tests {
             classify_caption_hit(1100 - 139, 118, 100, 100, 1100, 800, 1.0, false, false),
             Some(HTCAPTION)
         );
-        // W17-17 (`+5%`): `CAPTION_HEIGHT_LOGICAL = 31.5` -> `32 px` at 100% DPI (`rel_y = 31` hits, `32` delegates).
+        // W17b-01 (`+3%`): `CAPTION_HEIGHT_LOGICAL = 31.5 * 1.03 = 32.445` -> `32 px` at 100% DPI (`rel_y = 31` hits, `32` delegates).
         assert_eq!(
             classify_caption_hit(1080, 131, 100, 100, 1100, 800, 1.0, false, false),
             Some(HTCLIENT)
@@ -2609,17 +2609,17 @@ mod tests {
         );
 
         // Maximized at 150% DPI (`scale = 1.5`): top-right corner pixel hits HTCLIENT (Fitts's Law).
-        // `buttons_w_px = 3 * round(46 * 1.5) = 3 * 69 = 207`, `caption_h_px = round(31.5 * 1.5) = 47`.
+        // `buttons_w_px = 3 * round(46 * 1.5) = 3 * 69 = 207`, `caption_h_px = round(32.445 * 1.5) = 49`.
         assert_eq!(
             classify_caption_hit(1919, 0, 0, 0, 1920, 1032, 1.5, true, false),
             Some(HTCLIENT)
         );
         assert_eq!(
-            classify_caption_hit(1920 - 207, 46, 0, 0, 1920, 1032, 1.5, true, false),
+            classify_caption_hit(1920 - 207, 48, 0, 0, 1920, 1032, 1.5, true, false),
             Some(HTCLIENT)
         );
         assert_eq!(
-            classify_caption_hit(1920 - 207, 47, 0, 0, 1920, 1032, 1.5, true, false),
+            classify_caption_hit(1920 - 207, 49, 0, 0, 1920, 1032, 1.5, true, false),
             None
         );
         assert_eq!(
@@ -3051,7 +3051,7 @@ mod tests {
 
     #[test]
     fn w17_win32_modal_borders_syscommands_aero_snap_and_vi_title_match() {
-        assert!((CAPTION_HEIGHT_LOGICAL - 31.5).abs() < 1e-5);
+        assert!((CAPTION_HEIGHT_LOGICAL - 31.5 * 1.03).abs() < 1e-4);
 
         // H05-06: resize borders & Alt+Space / SC_MOVE / SC_SIZE are all blocked while modal open.
         for hit in [

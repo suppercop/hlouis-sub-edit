@@ -2067,23 +2067,54 @@ fn draw_view_mode_subs_only(s: &mut IconSlot<'_>, c: &IconColors) {
 }
 
 fn draw_tags_show(s: &mut IconSlot<'_>, c: &IconColors) {
-    s.line(5.2, 3.6, 3.2, 8.0, 1.3, c.cyber);
-    s.line(3.2, 8.0, 5.2, 12.4, 1.3, c.cyber);
-    s.line(10.8, 3.6, 12.8, 8.0, 1.3, c.cyber);
-    s.line(12.8, 8.0, 10.8, 12.4, 1.3, c.cyber);
-    s.fill_circle(8.0, 8.0, 1.6, c.warn);
+    // Crisp `{ \ }` curly braces with full tag backslash (`Show Tags`).
+    s.fill_rect(1.8, 2.6, 14.2, 13.4, 2.0, c.cyber_fill);
+    s.stroke_rect(1.8, 2.6, 14.2, 13.4, 2.0, 0.9, c.cyber);
+    // Left brace `{`
+    s.line(5.8, 4.4, 4.5, 5.1, 1.35, c.fg);
+    s.line(4.5, 5.1, 4.5, 7.1, 1.35, c.fg);
+    s.line(4.5, 7.1, 3.4, 8.0, 1.35, c.fg);
+    s.line(3.4, 8.0, 4.5, 8.9, 1.35, c.fg);
+    s.line(4.5, 8.9, 4.5, 10.9, 1.35, c.fg);
+    s.line(4.5, 10.9, 5.8, 11.6, 1.35, c.fg);
+    // Inner ASS tag backslash `\`
+    s.line(6.7, 5.0, 9.3, 11.0, 1.45, c.cyber);
+    // Right brace `}`
+    s.line(10.2, 4.4, 11.5, 5.1, 1.35, c.fg);
+    s.line(11.5, 5.1, 11.5, 7.1, 1.35, c.fg);
+    s.line(11.5, 7.1, 12.6, 8.0, 1.35, c.fg);
+    s.line(12.6, 8.0, 11.5, 8.9, 1.35, c.fg);
+    s.line(11.5, 8.9, 11.5, 10.9, 1.35, c.fg);
+    s.line(11.5, 10.9, 10.2, 11.6, 1.35, c.fg);
 }
 
 fn draw_tags_simplify(s: &mut IconSlot<'_>, c: &IconColors) {
-    s.fill_circle(8.0, 8.0, 3.6, c.warn_fill);
-    s.stroke_circle(8.0, 8.0, 3.6, 1.25, c.warn);
-    s.line(3.2, 8.0, 4.4, 8.0, 1.2, c.cyber);
-    s.line(11.6, 8.0, 12.8, 8.0, 1.2, c.cyber);
+    // Simplified override tag badge: bold Aegisub-style marker `○` + inner star/dot.
+    s.fill_circle(8.0, 8.0, 4.4, c.warn_fill);
+    s.stroke_circle(8.0, 8.0, 4.4, 1.4, c.warn);
+    s.fill_circle(8.0, 8.0, 1.45, c.warn);
+    s.line(1.8, 8.0, 3.2, 8.0, 1.25, c.cyber);
+    s.line(12.8, 8.0, 14.2, 8.0, 1.25, c.cyber);
 }
 
 fn draw_tags_hide(s: &mut IconSlot<'_>, c: &IconColors) {
-    s.line(3.4, 8.0, 12.6, 8.0, 1.35, c.fg);
-    s.line(4.0, 12.4, 12.0, 3.6, 1.35, c.err);
+    // Hidden tags: dimmed `{ }` braces crossed by a bold red diagonal slash.
+    // Left brace `{`
+    s.line(5.8, 4.4, 4.5, 5.1, 1.2, c.muted);
+    s.line(4.5, 5.1, 4.5, 7.1, 1.2, c.muted);
+    s.line(4.5, 7.1, 3.4, 8.0, 1.2, c.muted);
+    s.line(3.4, 8.0, 4.5, 8.9, 1.2, c.muted);
+    s.line(4.5, 8.9, 4.5, 10.9, 1.2, c.muted);
+    s.line(4.5, 10.9, 5.8, 11.6, 1.2, c.muted);
+    // Right brace `}`
+    s.line(10.2, 4.4, 11.5, 5.1, 1.2, c.muted);
+    s.line(11.5, 5.1, 11.5, 7.1, 1.2, c.muted);
+    s.line(11.5, 7.1, 12.6, 8.0, 1.2, c.muted);
+    s.line(12.6, 8.0, 11.5, 8.9, 1.2, c.muted);
+    s.line(11.5, 8.9, 11.5, 10.9, 1.2, c.muted);
+    s.line(11.5, 10.9, 10.2, 11.6, 1.2, c.muted);
+    // Bold red hide slash
+    s.line(2.8, 13.0, 13.2, 3.0, 1.65, c.err);
 }
 
 fn draw_show_main_toolbar(s: &mut IconSlot<'_>, c: &IconColors) {

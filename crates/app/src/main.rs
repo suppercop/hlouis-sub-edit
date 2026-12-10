@@ -767,6 +767,9 @@ impl EditorShell {
                         self.app.notify_error(msg);
                     }
                 }
+                if self.app.video_path.is_some() {
+                    self.app.pending_remembered_video = None;
+                }
                 self.startup_phase = if self.app.current_path.is_some() {
                     let unclean = self.app.begin_session_sentinel();
                     if unclean {
@@ -1267,11 +1270,11 @@ fn render_windows_caption_bar(
                 egui::Stroke::new(1.0 / ppp, border_col),
             );
 
-            // Left app emblem + window title (dimmed when modal is open).
+            // Left app emblem + window title flush to the left edge (`W17b-01`).
             let emblem_size = (caption_h - 6.0).clamp(11.0, 15.0);
             let emblem_rect = egui::Rect::from_center_size(
                 egui::Pos2::new(
-                    snap(bar_rect.left() + 10.0 + emblem_size * 0.5),
+                    snap(bar_rect.left() + 4.0 + emblem_size * 0.5),
                     snap(bar_rect.center().y),
                 ),
                 egui::Vec2::splat(emblem_size),
@@ -1343,7 +1346,7 @@ fn render_windows_caption_bar(
                     g
                 }
             };
-            let title_left = emblem_rect.right() + 8.0;
+            let title_left = emblem_rect.right() + 5.0;
             let title_right = (buttons_left - 8.0).max(title_left);
             let title_clip = egui::Rect::from_min_max(
                 egui::Pos2::new(title_left, bar_rect.top()),

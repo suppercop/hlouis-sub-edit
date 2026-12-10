@@ -879,6 +879,86 @@ impl DocumentController {
         Ok(self.commit_id)
     }
 
+    /// Closes any open typing-coalescing burst on the undo stack (e.g. when a field loses focus).
+    #[inline]
+    pub fn break_coalescing(&mut self) {
+        self.undo.break_coalescing();
+    }
+
+    /// Commits a coalescable [`EditCommand`] (such as continuous typing in `Actor` or `Effect`),
+    /// merging consecutive edits that share `description` and target indices into a single undo
+    /// step (`BUG-S2-3`).
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::Ass`] if the command fails to apply.
+    pub fn commit_coalesced(
+        &mut self,
+        description: impl AsRef<str>,
+        cmd: EditCommand,
+        commit_type: CommitType,
+    ) -> Result<u64, DocumentError> {
+        self.flush_amend()?;
+        if matches!(
+            &cmd,
+            EditCommand::Batch(cmds) if cmds.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::ModifyEventTimes(changes) if changes.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::InsertEvents(items) | EditCommand::DeleteEvents(items) if items.is_empty()
+        ) {
+            return Ok(self.commit_id);
+        }
+        let desc_str = description.as_ref();
+        let same_desc = self.desc_cursor > 0
+            && self
+                .descs
+                .get(self.desc_cursor - 1)
+                .is_some_and(|e| e.desc == desc_str);
+        if !same_desc {
+            self.undo.break_coalescing();
+        }
+        let prev_len = self.undo.undo_len();
+        let coalesced = self.undo.execute_coalescable(&mut self.script, cmd)?;
+        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+            self.saved_undo_depth = None;
+        }
+        let new_len = self.undo.undo_len();
+        if coalesced {
+            if new_len < prev_len {
+                self.trim_after_eviction(prev_len, new_len);
+            }
+            self.dirty = true;
+        } else {
+            if self.desc_cursor < self.descs.len() {
+                self.descs.truncate(self.desc_cursor);
+            }
+            self.descs.push_back(DescEntry {
+                desc: UndoDescription::from_str_slice(desc_str),
+                commit_type,
+            });
+            self.desc_cursor = self.descs.len();
+            if new_len <= prev_len {
+                self.trim_after_eviction(prev_len, new_len);
+                self.dirty = self.saved_undo_depth != Some(new_len);
+            } else {
+                self.dirty = true;
+            }
+        }
+        if commit_type.contains(CommitType::ORDER) {
+            self.clamp_selection();
+        }
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
+        self.autosave_dirty = true;
+        self.notify(commit_type, false);
+        Ok(self.commit_id)
+    }
+
     /// Amends the text of event `index` in place while typing.
     ///
     /// Consecutive calls targeting the same `index` and `description` perform **zero heap
@@ -2142,5 +2222,96 @@ mod tests {
         assert!(!doc.has_bom());
         assert!(!doc.script().has_bom);
         assert_eq!(doc.detected_encoding(), "UTF-8");
+    }
+
+    #[test]
+    fn bug_s2_3_commit_coalesced_merges_typing_burst_into_single_undo_step() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                "Line",
+            ));
+        let mut doc = DocumentController::new(script);
+
+        // Typing "karaoke" one character at a time into Effect must coalesce into 1 undo step.
+        for typed in ["k", "ka", "kar", "kara", "karao", "karaok", "karaoke"] {
+            let before = doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0")
+                .clone();
+            let mut after = before.clone();
+            after.set_effect(typed.to_owned());
+            let _ = doc
+                .commit_coalesced(
+                    "change effect",
+                    EditCommand::ModifyEvent {
+                        index: 0,
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
+                    CommitType::TEXT,
+                )
+                .expect("commit_coalesced");
+        }
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(doc.undo_description(), Some("change effect"));
+
+        // Switching description ("change actor") starts a distinct 2nd undo step.
+        let before = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .clone();
+        let mut after = before.clone();
+        after.set_name("Alice".to_owned());
+        let _ = doc
+            .commit_coalesced(
+                "change actor",
+                EditCommand::ModifyEvent {
+                    index: 0,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+                CommitType::TEXT,
+            )
+            .expect("commit_coalesced actor");
+        assert_eq!(doc.undo_len(), 2);
+
+        // First undo clears Actor; second undo clears all of "karaoke" in one step.
+        assert!(doc.undo().expect("undo actor").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .name(),
+            ""
+        );
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .effect(),
+            "karaoke"
+        );
+        assert!(doc.undo().expect("undo effect").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .effect(),
+            ""
+        );
     }
 }

@@ -4101,3 +4101,62 @@ fn h06_05_and_h01_03_slot_isolation_and_editbox_font_size() {
     // Localized call tips (H06-11)
     assert!(lookup_ass_call_tip_localized(r"{\blur2}", 5, &cat).is_some());
 }
+
+#[test]
+fn bug_s1_2_s2_2_ab_colour_buttons_paint_contrast_pads_in_light_and_dark_themes() {
+    // Cyan swatch (`&H00FFFF00`, lum=178) on Light theme must receive a dark contrast pad;
+    // Black swatch (`&H00000000`, lum=0) on Dark theme must receive a light contrast pad.
+    let ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Cyan & Black
+";
+    let script = ass_core::parse_ass(ass).value;
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = default_fallback_timecodes();
+
+    let run_shapes = |spec: ThemeSpec, doc: &mut DocumentController| -> Vec<egui::Shape> {
+        let pal = theme::palette(spec);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut st = EditBoxState::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 260.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_edit_box(ui, doc, &mut st, Some(&tc), &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|cs| cs.shape).collect()
+    };
+
+    let light_shapes = run_shapes(ThemeSpec::Light, &mut doc);
+    assert!(
+        light_shapes
+            .iter()
+            .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(24, 28, 34))),
+        "BUG-S2-2: bright cyan AB swatch in Light theme must paint dark contrast pad"
+    );
+
+    let dark_shapes = run_shapes(ThemeSpec::Dark, &mut doc);
+    assert!(
+        dark_shapes.iter().any(
+            |s| matches!(s, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(236, 238, 242))
+        ),
+        "BUG-S1-2: black AB swatch in Dark theme must paint light contrast pad"
+    );
+}

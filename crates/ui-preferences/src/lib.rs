@@ -1626,8 +1626,22 @@ pub(crate) fn paint_gen_check(
     label: Option<&Arc<Galley>>,
 ) {
     let cy = cell_min.y + row_h * 0.5;
+    // Align checkbox square with the first visual line when multi-line labels wrap (`BUG-S1-7`).
+    let (box_cy, text_top) = match label {
+        Some(g) => {
+            let t_top = cy - g.size().y * 0.5;
+            let b_cy = if g.rows.len() > 1 {
+                let first_h = g.rows[0].rect().height();
+                t_top + (first_h * 0.5).max(icon_w * 0.5)
+            } else {
+                cy
+            };
+            (b_cy, t_top)
+        }
+        None => (cy, cy),
+    };
     let box_rect = egui::Rect::from_center_size(
-        egui::pos2(cell_min.x + icon_w * 0.5, cy),
+        egui::pos2(cell_min.x + icon_w * 0.5, box_cy),
         Vec2::splat(icon_w),
     );
     painter.rect(
@@ -1655,7 +1669,7 @@ pub(crate) fn paint_gen_check(
         );
     }
     if let Some(g) = label {
-        let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, cy - g.size().y * 0.5);
+        let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, text_top);
         painter.galley(text_pos, Arc::clone(g), wv.text_color());
     }
 }

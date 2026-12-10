@@ -256,13 +256,15 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.text_cursor.stroke = Stroke::new(1.5, focus_col);
     v.text_cursor.preview = false;
     v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
+    v.slider_trailing_fill = true;
 
     let inactive_fill = mix_rgb_color_shift(pal.grid_bg, pal.panel_bg, 1, 1);
+    let rail_fill = mix_rgb_color_shift(pal.panel_bg, pal.border, 1, 1);
     let hovered_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 1, 2);
     let active_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 3, 3);
 
     let inactive_ctrl = WidgetVisuals {
-        bg_fill: inactive_fill,
+        bg_fill: rail_fill,
         weak_bg_fill: inactive_fill,
         bg_stroke: border_stroke,
         corner_radius: CTRL_ROUNDING,
@@ -1377,6 +1379,38 @@ mod tests {
             r1.width() > r0.width() + 50.0,
             "resizable modal failed to resize on drag: before={r0:?}, after={r1:?}"
         );
+    }
+
+    #[test]
+    fn bug_s1_4_s3_1_s5_3_slider_rail_fill_contrasts_against_window_and_menu_bg_all_themes() {
+        for (spec, is_dark) in [
+            (ThemeSpec::Light, false),
+            (ThemeSpec::Dark, true),
+            (ThemeSpec::AquaSplash, false),
+            (
+                ThemeSpec::EyeComfort {
+                    base: theme::BaseTheme::Light,
+                    strength: 60,
+                },
+                false,
+            ),
+        ] {
+            let pal = theme::palette(spec);
+            let style = build_style(&pal, is_dark, &FontConfig::default());
+            assert!(
+                style.visuals.slider_trailing_fill,
+                "slider_trailing_fill must be enabled for {spec:?}"
+            );
+            let rail = style.visuals.widgets.inactive.bg_fill;
+            let win = style.visuals.window_fill;
+            let diff = i16::from(rail.r()).abs_diff(i16::from(win.r()))
+                + i16::from(rail.g()).abs_diff(i16::from(win.g()))
+                + i16::from(rail.b()).abs_diff(i16::from(win.b()));
+            assert!(
+                diff >= 40,
+                "slider rail {rail:?} must clearly stand out against window_fill {win:?} in {spec:?} (sum diff={diff})"
+            );
+        }
     }
 }
 

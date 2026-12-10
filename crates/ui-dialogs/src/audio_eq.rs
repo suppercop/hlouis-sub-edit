@@ -275,6 +275,7 @@ fn bands_equal(a: &[f32; 10], b: &[f32; 10]) -> bool {
         .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_response_curve(
     ui: &mut Ui,
     eq: &AudioEqDialog,
@@ -309,9 +310,12 @@ fn draw_response_curve(
         egui::StrokeKind::Inside,
     );
 
-    let grid_col = rgba(palette.border);
-    let zero_col = rgba(palette.text_secondary);
-    let label_col = rgba(palette.text_secondary);
+    // Graph background is always dark (`audio_bg`): derive grid & labels from bright acoustic ink
+    // (`audio_play_cursor`) and keep top/bottom labels strictly inside `rect` (`BUG-S3-2`).
+    let ink = palette.audio_play_cursor;
+    let grid_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 42);
+    let zero_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 108);
+    let label_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 208);
     let small_font = FontId::proportional(10.0);
 
     // Horizontal dB gridlines: +12, +6, 0, -6, -12 dB
@@ -332,9 +336,14 @@ fn draw_response_curve(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
             stroke,
         );
+        let (y_lbl, align) = if db > 9.0 {
+            ((y + 2.0).max(rect.top() + 2.0), Align2::LEFT_TOP)
+        } else {
+            ((y - 2.0).min(rect.bottom() - 2.0), Align2::LEFT_BOTTOM)
+        };
         painter.text(
-            Pos2::new(rect.left() + 4.0, y - 2.0),
-            Align2::LEFT_BOTTOM,
+            Pos2::new(rect.left() + 4.0, y_lbl),
+            align,
             lbl,
             small_font.clone(),
             label_col,
@@ -353,7 +362,7 @@ fn draw_response_curve(
             Stroke::new(0.5, grid_col),
         );
         painter.text(
-            Pos2::new(x + 2.0, rect.bottom() - 2.0),
+            Pos2::new(x + 3.0, rect.bottom() - 3.0),
             Align2::LEFT_BOTTOM,
             lbl,
             small_font.clone(),

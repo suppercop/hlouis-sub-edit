@@ -4705,11 +4705,12 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         out.textures_delta.clear();
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
-        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05;
-        let toolbar_h = (s.grid.row_height * 1.35 * 0.98).clamp(31.0 * 0.98, 40.0 * 0.98);
+        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05;
+        let toolbar_h =
+            (s.grid.row_height * 1.35 * 0.98 * 0.97).clamp(31.0 * 0.98 * 0.97, 40.0 * 0.98 * 0.97);
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
-            "menu bar button rect {file_r:?} must fit inside 1.05*1.05*(2/3)*H = {menu_h}"
+            "menu bar button rect {file_r:?} must fit inside 1.05^3*(2/3)*H = {menu_h}"
         );
 
         let mut galleys = Vec::new();
@@ -5097,9 +5098,10 @@ fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
     for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
         let pal = theme::palette(spec);
         let atlas = toolbar::build_toolbar_icon_atlas(28, &pal);
-        assert_eq!(atlas.size, [32 * 25, 32]);
-        let mut seen: HashSet<Vec<egui::Color32>> = HashSet::with_capacity(25);
-        for slot in 0..25 {
+        assert_eq!(atlas.size, [32 * toolbar::TOOLBAR_ATLAS_SLOTS, 32]);
+        let mut seen: HashSet<Vec<egui::Color32>> =
+            HashSet::with_capacity(toolbar::TOOLBAR_ATLAS_SLOTS);
+        for slot in 0..toolbar::TOOLBAR_ATLAS_SLOTS {
             let mut px = Vec::with_capacity(32 * 32);
             let x0 = slot * 32;
             for y in 0..32 {
@@ -5682,8 +5684,8 @@ fn w17_15_opus13_statusbar_perf_overlay() {
 
 #[test]
 fn w17_16_w17_17_h05_20_cycle_tags_spellcheck_caption_height_and_audio_next_line() {
-    assert!((CAPTION_BAR_HEIGHT - 31.5).abs() < f32::EPSILON);
-    assert!((caption_bar_height(24.0) - (24.0 * 1.05 * 1.05)).abs() < 1e-4);
+    assert!((CAPTION_BAR_HEIGHT - 31.5 * 1.03).abs() < 1e-5);
+    assert!((caption_bar_height(24.0) - (24.0 * 1.05 * 1.05 * 1.03)).abs() < 1e-4);
     assert_eq!(
         commands::canonicalize_command_id("grid/tags/cycle"),
         "grid/tag_cycle_hiding"
@@ -6172,4 +6174,51 @@ fn w17_h07_h08_03_h05_16_h09_09_eye_comfort_video_modal_errors_and_tone_marks() 
             s.status_message
         );
     }
+}
+
+#[test]
+fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
+    use crate::toolbar::{ToolbarContextFlags, ToolbarIcon, toolbar_atlas_slot};
+
+    // W17b-07: CycleTags uses 3 distinct atlas slots for Show / Simplify / Hide and is not
+    // stuck highlighted in default Simplify mode.
+    let s_show = toolbar_atlas_slot(ToolbarIcon::CycleTags, 0);
+    let s_simp = toolbar_atlas_slot(ToolbarIcon::CycleTags, 1);
+    let s_hide = toolbar_atlas_slot(ToolbarIcon::CycleTags, 2);
+    assert_ne!(s_show, s_simp);
+    assert_ne!(s_simp, s_hide);
+    assert_ne!(s_show, s_hide);
+
+    let mut shell = make_w14_test_shell(2);
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
+    // Ensure ToolbarContextFlags does not force an active highlight on CycleTags in Simplify mode.
+    let flags = ToolbarContextFlags {
+        can_undo: false,
+        can_redo: false,
+        has_video: false,
+        has_keyframes: false,
+        has_active_line: true,
+        spellcheck_enabled: false,
+        hide_overrides_mode: 1,
+    };
+    let (_, active_mask) = flags.disabled_and_active_masks();
+    assert_eq!(active_mask & (1 << ToolbarIcon::CycleTags as u32), 0);
+
+    // BUG-S1-6: switching locale live re-localizes Spell Checker status message.
+    shell.set_locale(Locale::En);
+    shell.status_message = "Spell Checker: ON".to_owned();
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Kiểm tra chính tả: BẬT");
+    shell.set_locale(Locale::En);
+    assert_eq!(shell.status_message, "Spell Checker: ON");
+
+    // BUG-S6-1: on_every_change saves immediately when last_autosave_ns==0, then enforces 1.5s cooldown.
+    shell.settings.autosave.enabled = true;
+    shell.settings.autosave.on_every_change = true;
+    let _ = shell.doc.amend_text(0, "typing", "changed");
+    shell.last_autosave_ns = 0;
+    assert!(shell.should_autosave(100_000_000));
+    shell.last_autosave_ns = 100_000_000;
+    assert!(!shell.should_autosave(117_000_000));
+    assert!(shell.should_autosave(100_000_000 + crate::ON_EVERY_CHANGE_MIN_GAP_NS));
 }

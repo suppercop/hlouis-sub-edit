@@ -1272,13 +1272,17 @@ fn show_kanji_pairing_workspace(
             ui.label(RichText::new(tr(catalog, "dlg-kanji-preview-label", "Preview:")).strong());
             let preview = state.preview_output_text();
             egui::Frame::new()
-                .fill(rgba(palette.audio_bg))
+                .fill(rgba(palette.grid_bg))
                 .stroke(Stroke::new(1.0, rgba(palette.border)))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(preview).monospace());
+                    ui.label(
+                        RichText::new(preview)
+                            .monospace()
+                            .color(rgba(palette.text_primary)),
+                    );
                 });
         });
 }

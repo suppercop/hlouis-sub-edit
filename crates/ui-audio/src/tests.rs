@@ -4918,7 +4918,8 @@ fn w16_audio_7_clusters_21_sdf_icons_3_slider_geometry_and_idle_repaints() {
             .rect();
         assert!((r_hz.top() - r_vz.top()).abs() <= 0.5);
         assert!((r_vz.top() - r_vol.top()).abs() <= 0.5);
-        assert!((r_hz.bottom() - r_link.bottom()).abs() <= 0.6);
+        // W17b-06: Link bottom sits flush with the audio frame bottom (`+8.0 pt` below H-Zoom bottom).
+        assert!((r_link.bottom() - (r_hz.bottom() + 8.0)).abs() <= 0.6);
         assert!(r_link.top() - r_vz.bottom() >= 7.0);
         assert!(r_link.left() > r_hz.right());
 
@@ -5709,4 +5710,99 @@ fn h09_12_karaoke_hover_cache_does_not_collide_on_prefix_syllables() {
         &cat,
     );
     assert_eq!(state.last_kara_hover_badge, "Hel \u{00B7} 50 cs (500 ms)");
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn w17b_05_06_08_selection_fill_unmultiplied_link_flush_and_toolbar_margin() {
+    // W17b-05: SelectionFill must not be double-premultiplied to near-black `#070F0C`.
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark, ThemeSpec::AquaSplash] {
+        let pal = theme::palette(spec);
+        let sel = role_color(ColorRole::SelectionFill, &pal);
+        assert!(sel.a() >= 96, "alpha must be >= 96 for {spec:?}");
+        assert!(
+            sel.g() >= 55 && sel.b() >= 55,
+            "W17b-05: premultiplied SelectionFill must stay clearly luminous over black canvas (not #070F0C), got {sel:?} for {spec:?}"
+        );
+    }
+
+    // W17b-06 & W17b-08: Verify Link button bottom aligns flush with audio frame bottom and
+    // first bottom toolbar button starts inset by +6.0 pt matching EditBox `Comment` margin.
+    let mut state = AudioPanelState::new(10_000);
+    state.spectrum_mode = true;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut panel_left = 0.0_f32;
+    let mut link_rect: Option<Rect> = None;
+    let mut prev_line_rect: Option<Rect> = None;
+    let mut hzoom_rect: Option<Rect> = None;
+    let mut vzoom_rect: Option<Rect> = None;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 260.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            panel_left = ui.max_rect().left();
+            let _ = show_audio_panel(
+                ui,
+                &mut state,
+                &SineProvider,
+                &markers,
+                None,
+                None,
+                &pal,
+                1,
+                &cat,
+            );
+        },
+    );
+    out.textures_delta.clear();
+    if let Some(a11y) = out.platform_output.accesskit_update {
+        for (_, node) in &a11y.nodes {
+            let Some(b) = node.bounds() else { continue };
+            let r = Rect::from_min_max(
+                Pos2::new(b.x0 as f32, b.y0 as f32),
+                Pos2::new(b.x1 as f32, b.y1 as f32),
+            );
+            match node.label() {
+                Some("Link vertical zoom and volume") => link_rect = Some(r),
+                Some("Horizontal zoom") => hzoom_rect = Some(r),
+                Some("Vertical zoom") => vzoom_rect = Some(r),
+                Some(l) if l.starts_with("Previous line") => prev_line_rect = Some(r),
+                _ => {}
+            }
+        }
+    }
+    let lr = link_rect.expect("Link button AccessKit node must be emitted");
+    let hr = hzoom_rect.expect("Horizontal zoom AccessKit node must be emitted");
+    let vr = vzoom_rect.expect("Vertical zoom AccessKit node must be emitted");
+    assert!(
+        lr.bottom() > hr.bottom() + 6.0,
+        "W17b-06: Link bottom ({}) must sit 8pt lower than H-Zoom bottom ({}) to flush with audio frame",
+        lr.bottom(),
+        hr.bottom()
+    );
+    assert!(
+        (lr.top() - vr.bottom() - 8.0).abs() < 1.5,
+        "W17b-06: V-Zoom must stretch down to 8pt gap above lowered Link button"
+    );
+    let pr = prev_line_rect.expect("Previous line AccessKit node must be emitted");
+    assert!(
+        (pr.left() - (panel_left + 6.0)).abs() < 1.5,
+        "W17b-08: PrevLine audio toolbar button left ({}) must match panel_left + 6.0 ({})",
+        pr.left(),
+        panel_left + 6.0
+    );
 }

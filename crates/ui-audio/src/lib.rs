@@ -1651,14 +1651,25 @@ fn brighten_color(c: Color32, amount: u8) -> Color32 {
 fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
     match role {
         // Waveform/spectrum background is always a dark acoustic canvas in both Light & Dark themes.
+        // Construct directly from unmultiplied `Rgba8` channels (never re-multiply premultiplied
+        // `Color32` channels, which crushed selection fill to `#070F0C` — `W17b-05`).
         ColorRole::SelectionFill => {
-            let c = rgba(pal.audio_selection);
-            with_alpha(c, c.a().max(96))
+            let s = pal.audio_selection;
+            #[allow(clippy::cast_possible_truncation)]
+            let r = ((u16::from(s.r) * 3 + 168 * 2) / 5) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let g = ((u16::from(s.g) * 3 + 224 * 2) / 5) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let b = ((u16::from(s.b) * 3 + 245 * 2) / 5) as u8;
+            Color32::from_rgba_unmultiplied(r, g, b, s.a.max(96))
         }
-        ColorRole::VideoFrameArea => rgba(pal.audio_selection),
+        ColorRole::VideoFrameArea => {
+            let s = pal.audio_selection;
+            Color32::from_rgba_unmultiplied(s.r, s.g, s.b, s.a.max(56))
+        }
         ColorRole::InactiveFill => {
-            let c = rgba(pal.audio_inactive);
-            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 64)
+            let c = pal.audio_inactive;
+            Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a.max(44))
         }
         ColorRole::InactiveBoundary => rgba(pal.audio_inactive),
         ColorRole::SelectionStartMarker => {
@@ -2717,14 +2728,38 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
+            let timing_dirty = timing
+                .as_deref()
+                .is_some_and(DialogueTimingController::is_dirty);
             for span in &state.frame_layout.spans {
                 let sr = Rect::from_min_max(
                     Pos2::new(rect.left() + span.rect.x0, rect.top() + span.rect.y0),
                     Pos2::new(rect.left() + span.rect.x1, rect.top() + span.rect.y1),
                 );
-                state
-                    .shapes_buf
-                    .push(Shape::rect_filled(sr, 0.0, role_color(span.role, palette)));
+                let fill = if span.role == ColorRole::SelectionFill && timing_dirty {
+                    Color32::from_rgba_unmultiplied(245, 96, 112, 98)
+                } else {
+                    role_color(span.role, palette)
+                };
+                state.shapes_buf.push(Shape::rect_filled(sr, 0.0, fill));
+                if span.role == ColorRole::SelectionFill && sr.width() >= 2.0 {
+                    let rail_col = if timing_dirty {
+                        Color32::from_rgba_unmultiplied(255, 130, 142, 210)
+                    } else {
+                        Color32::from_rgba_unmultiplied(150, 224, 232, 185)
+                    };
+                    let rail_stroke = Stroke::new((1.5 / ppp.max(0.5)).max(1.0), rail_col);
+                    let top_y = snap_px(sr.top() + 0.75, ppp);
+                    let bot_y = snap_px(sr.bottom() - 0.75, ppp);
+                    state.shapes_buf.push(Shape::line_segment(
+                        [Pos2::new(sr.left(), top_y), Pos2::new(sr.right(), top_y)],
+                        rail_stroke,
+                    ));
+                    state.shapes_buf.push(Shape::line_segment(
+                        [Pos2::new(sr.left(), bot_y), Pos2::new(sr.right(), bot_y)],
+                        rail_stroke,
+                    ));
+                }
             }
 
             // Pass 1: subtle line boundaries and video cursor.
@@ -4323,7 +4358,9 @@ pub fn show_audio_panel_with_snap(
             let slider_col_w = 22.0_f32;
             let slider_col_gap = 3.0_f32;
             let h_full = (total_canvas_h - pad_top - pad_bot).max(44.0);
-            let h_short = (h_full - link_btn_h - link_gap).max(36.0);
+            let link_btn_y = (strip_rect.top() + total_canvas_h - link_btn_h)
+                .max(strip_rect.top() + pad_top + 38.0);
+            let h_short = (link_btn_y - link_gap - (strip_rect.top() + pad_top)).max(36.0);
             let scols = SliderColors::from_palette(palette);
 
             if !state.v_zoom.is_finite() {
@@ -4421,12 +4458,10 @@ pub fn show_audio_panel_with_snap(
             }
 
             // `[ U ]` Link toggle strictly centered underneath Columns 2 & 3 (`47 × 22 px`),
-            // flush at the bottom with Column 1 (`H-Zoom`).
+            // bottom flush with the audio canvas + scrollbar frame (`W17b-06`), with V-Zoom and
+            // Volume stretched downward to follow while Column 1 (`H-Zoom`) stays untouched.
             let link_w = slider_col_w * 2.0 + slider_col_gap;
-            let lr = Rect::from_min_size(
-                Pos2::new(x1, y0 + h_short + link_gap),
-                Vec2::new(link_w, link_btn_h),
-            );
+            let lr = Rect::from_min_size(Pos2::new(x1, link_btn_y), Vec2::new(link_w, link_btn_h));
             let lresp = ui.interact(lr, strip_id.with(3u8), Sense::click());
             lresp.widget_info(|| {
                 let link_tip = catalog
@@ -4520,7 +4555,8 @@ pub fn show_audio_panel_with_snap(
         let item_gap = 2.0_f32;
         let btn_top = tb_rect.center().y - side * 0.5;
         let sep_stroke = one_px_stroke(palette.border, ppp);
-        let mut cursor_x = tb_rect.left();
+        // Align first audio toolbar button with `EditBox` `Comment` checkbox (`Margin::left = 6`, `W17b-08`).
+        let mut cursor_x = tb_rect.left() + 6.0;
         let next_btn_rect = |cx: &mut f32, w: f32| -> Rect {
             let r = Rect::from_min_size(Pos2::new(*cx, btn_top), Vec2::new(w, side));
             *cx += w + item_gap;

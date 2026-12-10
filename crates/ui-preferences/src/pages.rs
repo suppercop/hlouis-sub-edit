@@ -150,7 +150,8 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
                 .map_or(schemes[0].1, |(_, l)| *l);
             egui::ComboBox::from_id_salt("prefs_audio_spectrum_scheme")
                 .selected_text(sel_lbl)
-                .width(140.0)
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .width(180.0)
                 .show_ui(ui, |ui| {
                     for (val, text) in schemes {
                         ui.selectable_value(&mut settings.audio.spectrum_scheme, val, text);
@@ -193,6 +194,7 @@ pub(crate) fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: 
                 .map_or(qualities[1].1, |(_, l)| *l);
             egui::ComboBox::from_id_salt("prefs_audio_spectrum_quality")
                 .selected_text(sel_lbl)
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .width(140.0)
                 .show_ui(ui, |ui| {
                     for (val, text) in qualities {

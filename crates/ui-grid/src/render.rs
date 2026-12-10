@@ -1361,6 +1361,36 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut body_left = 0.0_f32;
         let mut digit_buf = [0u8; 16];
         let active_row = state.model.active_row();
+        // Precompute selected non-comment timing ranges for Aegisub-style time-collision
+        // highlighting (`W17b-04`): 0 heap allocations in the common single-row case.
+        let mut single_sel_range: Option<(u32, u32)> = None;
+        let mut multi_sel_ranges: Vec<(u32, u32)> = Vec::new();
+        let sel_count_for_collide = state.model.selected_count();
+        if sel_count_for_collide <= 1 {
+            if let Some(ar) = active_row {
+                let t = state.model.row_timing(ar);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    single_sel_range = Some((t.start_cs, t.end_cs));
+                }
+            }
+        } else {
+            let sel_rows = state.model.selected_indices();
+            multi_sel_ranges.reserve(sel_rows.len());
+            for sr in sel_rows {
+                let t = state.model.row_timing(sr);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+                }
+            }
+            if let Some(ar) = active_row
+                && !state.model.is_selected(ar)
+            {
+                let t = state.model.row_timing(ar);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+                }
+            }
+        }
         let batch_body_resp = if !a11y_enabled && !vis_rows.is_empty() {
             #[allow(clippy::cast_precision_loss)]
             let total_h = (vis_rows.len() as f32) * row_height;
@@ -1382,6 +1412,15 @@ pub fn show_subtitle_grid_with_second_sub(
             let is_comment = row.is_comment;
             let is_selected = state.model.is_selected(row_idx);
             let is_active = active_row == Some(row_idx);
+            let collides_with_sel = !(is_active || is_selected || is_comment)
+                && row.start_cs < row.end_cs
+                && if let Some((s0, e0)) = single_sel_range {
+                    row.start_cs < e0 && s0 < row.end_cs
+                } else {
+                    multi_sel_ranges
+                        .iter()
+                        .any(|&(s0, e0)| row.start_cs < e0 && s0 < row.end_cs)
+                };
             let is_vis_frame = state.highlight_visible_subtitles
                 && video_time_cs
                     .is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
@@ -1440,7 +1479,7 @@ pub fn show_subtitle_grid_with_second_sub(
                     }
                 } else if is_comment {
                     Color32::from_rgb(216, 222, 245)
-                } else if is_vis_frame {
+                } else if is_vis_frame || collides_with_sel {
                     Color32::from_rgb(255, 253, 234)
                 } else {
                     Color32::WHITE
@@ -1453,7 +1492,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 rgba(palette.grid_selected_bg)
             } else if is_comment {
                 rgba(palette.grid_comment_bg)
-            } else if is_vis_frame {
+            } else if is_vis_frame || collides_with_sel {
                 inframe_tint_bg(palette, row_idx % 2 == 1)
             } else if row_idx % 2 == 1 {
                 rgba(palette.grid_zebra_bg)
@@ -1464,7 +1503,9 @@ pub fn show_subtitle_grid_with_second_sub(
             shapes.push(Shape::rect_filled(row_fill_rect, 0.0, bg));
 
             let text_col = if use_classic_light {
-                if is_comment {
+                if collides_with_sel {
+                    Color32::from_rgb(235, 0, 0)
+                } else if is_comment {
                     Color32::from_rgb(56, 70, 110)
                 } else {
                     Color32::from_rgb(16, 16, 16)
@@ -1479,6 +1520,12 @@ pub fn show_subtitle_grid_with_second_sub(
                     } else {
                         sel_fg
                     }
+                }
+            } else if collides_with_sel {
+                if is_light_color32(bg) {
+                    Color32::from_rgb(220, 12, 18)
+                } else {
+                    Color32::from_rgb(255, 96, 96)
                 }
             } else if is_comment {
                 dark_comment_text_color(palette)
@@ -1557,7 +1604,16 @@ pub fn show_subtitle_grid_with_second_sub(
                             } else {
                                 num_base
                             };
-                            cell_text_col = crate::contrast_ink_for_fill(num_bg, palette);
+                            cell_text_col = if collides_with_sel {
+                                if is_light_color32(num_bg) {
+                                    // Vivid Aegisub crimson meeting WCAG AA (>= 4.5:1) on light green gutters.
+                                    Color32::from_rgb(192, 0, 0)
+                                } else {
+                                    Color32::from_rgb(255, 102, 102)
+                                }
+                            } else {
+                                crate::contrast_ink_for_fill(num_bg, palette)
+                            };
                             shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                         } else if use_classic_light {
                             let num_bg = if is_active || is_selected {
@@ -2228,6 +2284,11 @@ pub fn show_subtitle_grid_with_second_sub(
             .gap(0.0)
             .open_memory(open_cmd)
             .show(|ui| {
+                // Clean borderless menu rows matching top-bar menus (`BUG-S2-1`).
+                ui.set_min_width(185.0);
+                ui.visuals_mut().button_frame = false;
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                 if ui
                     .button(
                         catalog
@@ -2271,6 +2332,9 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
                 ui.separator();
                 ui.menu_button(catalog.get("grid-ctx-folding").unwrap_or("Folding"), |ui| {
+                    ui.visuals_mut().button_frame = false;
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                     if ui
                         .add_enabled(
                             sel_count >= 2,
@@ -2340,6 +2404,9 @@ pub fn show_subtitle_grid_with_second_sub(
                         .get("grid-ctx-style-class")
                         .unwrap_or("This style is");
                     ui.menu_button(style_cls_lbl, |ui| {
+                        ui.visuals_mut().button_frame = false;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                         let auto_lbl = catalog.get("grid-ctx-style-class-auto").unwrap_or("Auto");
                         if ui
                             .selectable_label(cur_override == StyleClassOverride::Auto, auto_lbl)

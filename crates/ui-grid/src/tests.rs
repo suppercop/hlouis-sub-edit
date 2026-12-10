@@ -2035,7 +2035,10 @@ fn selected_row_has_zero_gap_below_header_and_fills_edge_to_edge() {
             .rect;
         let row1 = rects
             .iter()
-            .find(|r| r.fill == Color32::WHITE)
+            .find(|r| {
+                r.rect.width() > 300.0
+                    && (r.fill == Color32::from_rgb(255, 253, 234) || r.fill == Color32::WHITE)
+            })
             .expect("row 1 bg")
             .rect;
         let num_sel = rects
@@ -3569,4 +3572,98 @@ fn h07_06_trailing_marker_overflow_moves_row_into_clipped_text_batch() {
         has_clipped_plain,
         "row with trailing tag marker extending past Text col_w must use text_clip"
     );
+}
+
+#[test]
+fn w17b_04_colliding_unselected_rows_render_red_text_and_cream_bg_even_without_video() {
+    let ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:03.71,0:00:07.30,Default,,0,0,0,,SelectedLine
+Dialogue: 0,0:00:07.20,0:00:08.30,Default,,0,0,0,,CollidingLine
+Comment: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,CommentOverlap
+Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,DisjointLine
+";
+    let script = ass_core::parse_ass(ass).value;
+
+    let mut state = SubtitleGridState {
+        classic_light_colors: true,
+        line_num_bg_override: Some(Color32::from_rgb(196, 236, 201)),
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.set_selection(Some(0), &[0]);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut found_cream_bg = false;
+    let mut selected_text_col = None;
+    let mut colliding_text_col = None;
+    let mut colliding_num_col = None;
+    let mut comment_text_col = None;
+    let mut disjoint_text_col = None;
+
+    for cs in &out.shapes {
+        match &cs.shape {
+            egui::Shape::Rect(r)
+                if r.fill == Color32::from_rgb(255, 253, 234) && r.rect.width() > 300.0 =>
+            {
+                found_cream_bg = true;
+            }
+            egui::Shape::Text(ts) => {
+                let txt = ts.galley.text();
+                let col = ts.override_text_color.unwrap_or(ts.fallback_color);
+                if txt == "SelectedLine" {
+                    selected_text_col = Some(col);
+                } else if txt == "CollidingLine" {
+                    colliding_text_col = Some(col);
+                } else if txt == "2" {
+                    colliding_num_col = Some(col);
+                } else if txt == "CommentOverlap" {
+                    comment_text_col = Some(col);
+                } else if txt == "DisjointLine" {
+                    disjoint_text_col = Some(col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        found_cream_bg,
+        "W17b-04: colliding row must paint Aegisub cream #FFFDEA bg even with video_time_cs=None"
+    );
+    assert_eq!(
+        selected_text_col,
+        Some(Color32::from_rgb(16, 16, 16)),
+        "W17b-04: selected row must keep normal dark text color"
+    );
+    let red = colliding_text_col.expect("CollidingLine text painted");
+    assert!(
+        red.r() >= 220 && red.g() <= 30 && red.b() <= 30,
+        "W17b-04: colliding unselected row must turn red, got {red:?}"
+    );
+    if let Some(num_red) = colliding_num_col {
+        assert!(
+            num_red.r() >= 190 && num_red.g() <= 30 && num_red.b() <= 30,
+            "W17b-04: colliding row `#` line number must also turn red over line_num_bg_override, got {num_red:?}"
+        );
+    }
+    let comm_col = comment_text_col.expect("CommentOverlap painted");
+    assert!(
+        comm_col.r() < 150,
+        "W17b-04: overlapping comment row must not turn collision red, got {comm_col:?}"
+    );
+    assert_eq!(disjoint_text_col, Some(Color32::from_rgb(16, 16, 16)));
 }

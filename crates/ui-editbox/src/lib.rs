@@ -3076,12 +3076,18 @@ fn paint_ab_colour_button(
         Stroke::new(1.0, rgba(pal.border)),
         egui::StrokeKind::Inside,
     );
-    let lum = (u32::from(fg_color.r()) * 299
+    let fg_lum = (u32::from(fg_color.r()) * 299
         + u32::from(fg_color.g()) * 587
         + u32::from(fg_color.b()) * 114)
         / 1000;
-    if lum > 200 {
-        p.rect_filled(rect.shrink(2.0), 1.5, rgba(pal.audio_bg));
+    let bg_lum =
+        (u32::from(bg.r()) * 299 + u32::from(bg.g()) * 587 + u32::from(bg.b()) * 114) / 1000;
+    if bg_lum > 128 && fg_lum > 140 {
+        // Bright swatches (white, yellow, cyan, lime) need a dark contrast pad on light themes (`BUG-S2-2`).
+        p.rect_filled(rect.shrink(2.0), 1.5, Color32::from_rgb(24, 28, 34));
+    } else if bg_lum <= 128 && fg_lum < 130 {
+        // Dark swatches (black, navy, deep red) need a light contrast pad on dark themes (`BUG-S1-2`).
+        p.rect_filled(rect.shrink(2.0), 1.5, Color32::from_rgb(236, 238, 242));
     }
     let gsize = galley.size();
     p.galley(
@@ -3438,6 +3444,7 @@ impl ComboSuggestionCache {
 
 /// Renders an editable combo (`TextEdit` + compact dropdown arrow whose suggestions are cached
 /// by `non_text_revision`, avoiding 200k-line script scans & `to_lowercase()` allocations per frame).
+/// Returns `(changed, break_coalescing)` so typing bursts coalesce cleanly into one undo step.
 #[allow(clippy::too_many_arguments)]
 fn editable_combo(
     ui: &mut Ui,
@@ -3452,8 +3459,9 @@ fn editable_combo(
     is_actor: bool,
     cache: &mut ComboSuggestionCache,
     a11y_enabled: bool,
-) -> bool {
+) -> (bool, bool) {
     let mut changed = false;
+    let mut break_coalescing = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let resp = ui.add_sized(
@@ -3471,6 +3479,9 @@ fn editable_combo(
         if resp.changed() {
             changed = true;
         }
+        if resp.lost_focus() {
+            break_coalescing = true;
+        }
         egui::ComboBox::from_id_salt((id_salt, "dd"))
             .width(14.0)
             .selected_text("")
@@ -3483,12 +3494,13 @@ fn editable_combo(
                         if ui.selectable_label(buf == s, s).clicked() {
                             buf.clone_from(s);
                             changed = true;
+                            break_coalescing = true;
                         }
                     }
                 }
             });
     });
-    changed
+    (changed, break_coalescing)
 }
 
 /// Commits a field mutation across all currently selected events (or `fallback_line` if
@@ -3497,6 +3509,16 @@ fn commit_field_for_selection(
     doc: &mut DocumentController,
     fallback_line: usize,
     desc: &str,
+    mutate: impl FnMut(&mut AssEvent),
+) {
+    commit_field_for_selection_impl(doc, fallback_line, desc, false, mutate);
+}
+
+fn commit_field_for_selection_impl(
+    doc: &mut DocumentController,
+    fallback_line: usize,
+    desc: &str,
+    coalesce: bool,
     mut mutate: impl FnMut(&mut AssEvent),
 ) {
     let mut indices: Vec<usize> = doc.selection().to_vec();
@@ -3529,7 +3551,11 @@ fn commit_field_for_selection(
     } else {
         EditCommand::Batch(cmds)
     };
-    let _ = doc.commit(desc, cmd, CommitType::TEXT);
+    if coalesce {
+        let _ = doc.commit_coalesced(desc, cmd, CommitType::TEXT);
+    } else {
+        let _ = doc.commit(desc, cmd, CommitType::TEXT);
+    }
 }
 
 fn commit_field_and_refresh_state(
@@ -3540,6 +3566,27 @@ fn commit_field_and_refresh_state(
     mutate: impl FnMut(&mut AssEvent),
 ) {
     commit_field_for_selection(doc, line_idx, desc, mutate);
+    if state.active_line == Some(line_idx) {
+        state.cached_event = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(line_idx))
+            .cloned();
+        if state.cached_event.is_some() {
+            state.cached_event_key = Some((doc.non_text_revision(), line_idx));
+            state.cached_doc_rev = Some(doc.revision());
+        }
+    }
+}
+
+fn commit_field_coalesced_and_refresh_state(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    line_idx: usize,
+    desc: &str,
+    mutate: impl FnMut(&mut AssEvent),
+) {
+    commit_field_for_selection_impl(doc, line_idx, desc, true, mutate);
     if state.active_line == Some(line_idx) {
         state.cached_event = doc
             .script()
@@ -3956,7 +4003,7 @@ pub fn show_edit_box(
 
                     let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
                     let non_text_rev = doc.non_text_revision();
-                    if editable_combo(
+                    let (actor_changed, actor_done) = editable_combo(
                         ui,
                         ("edit_actor", state.target_doc_slot),
                         &mut state.actor_buf,
@@ -3969,9 +4016,10 @@ pub fn show_edit_box(
                         true,
                         &mut state.actor_suggestions,
                         a11y_enabled,
-                    ) {
+                    );
+                    if actor_changed {
                         let new_actor = state.actor_buf.clone();
-                        commit_field_and_refresh_state(
+                        commit_field_coalesced_and_refresh_state(
                             doc,
                             state,
                             line_idx,
@@ -3982,8 +4030,11 @@ pub fn show_edit_box(
                         );
                         non_text_or_multi_changed = true;
                     }
+                    if actor_done {
+                        doc.break_coalescing();
+                    }
 
-                    if editable_combo(
+                    let (effect_changed, effect_done) = editable_combo(
                         ui,
                         ("edit_effect", state.target_doc_slot),
                         &mut state.effect_buf,
@@ -3996,9 +4047,10 @@ pub fn show_edit_box(
                         false,
                         &mut state.effect_suggestions,
                         a11y_enabled,
-                    ) {
+                    );
+                    if effect_changed {
                         let new_effect = state.effect_buf.clone();
-                        commit_field_and_refresh_state(
+                        commit_field_coalesced_and_refresh_state(
                             doc,
                             state,
                             line_idx,
@@ -4008,6 +4060,9 @@ pub fn show_edit_box(
                             },
                         );
                         non_text_or_multi_changed = true;
+                    }
+                    if effect_done {
+                        doc.break_coalescing();
                     }
 
                     // Max line length square readout with full 4-side border & theme warning/error tint.
@@ -5732,8 +5787,21 @@ fn tag_toggle_button(
 ) -> bool {
     let mut btn = egui::Button::new(label);
     if active {
+        let is_dark =
+            (u16::from(pal.panel_bg.r) + u16::from(pal.panel_bg.g) + u16::from(pal.panel_bg.b))
+                < 384;
+        let active_bg = if !is_dark
+            && (u16::from(pal.selection_bg.r)
+                + u16::from(pal.selection_bg.g)
+                + u16::from(pal.selection_bg.b))
+                < 480
+        {
+            pal.grid_selected_bg
+        } else {
+            pal.selection_bg
+        };
         btn = btn
-            .fill(rgba(pal.selection_bg))
+            .fill(rgba(active_bg))
             .stroke(Stroke::new(1.2, rgba(pal.focus_ring)));
     }
     let resp = ui

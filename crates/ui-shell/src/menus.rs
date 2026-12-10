@@ -1236,9 +1236,11 @@ impl AppShell {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 // Match Aegisub 3.5.1 menu bar spacing inside exact `(2/3)*H` height.
+                // Slight leading inset (`W17b-02`) aligns "File" start with Toolbar Icon 1 below.
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
                 ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
                 ui.spacing_mut().interact_size.y = menu_h;
+                ui.add_space(3.0);
                 egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut sort_second_clicked = false;
@@ -4418,20 +4420,37 @@ impl AppShell {
                                 .catalog
                                 .get("menu-view-tags-hide")
                                 .unwrap_or("Hide Tags");
-                            let sub_w = tight_submenu_inner_w(ui, &[s_lbl, simp_lbl, hide_lbl], true);
+                            let sub_w =
+                                tight_submenu_inner_w(ui, &[s_lbl, simp_lbl, hide_lbl], true)
+                                    + 22.0;
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd) in [
-                                (TagDisplayMode::Show, s_lbl, "grid/tags/show"),
-                                (TagDisplayMode::Simplify, simp_lbl, "grid/tags/simplify"),
-                                (TagDisplayMode::Hide, hide_lbl, "grid/tags/hide"),
+                            for (mode, icon, lbl, cmd) in [
+                                (
+                                    TagDisplayMode::Show,
+                                    MenuIcon::TagsShow,
+                                    s_lbl,
+                                    "grid/tags/show",
+                                ),
+                                (
+                                    TagDisplayMode::Simplify,
+                                    MenuIcon::TagsSimplify,
+                                    simp_lbl,
+                                    "grid/tags/simplify",
+                                ),
+                                (
+                                    TagDisplayMode::Hide,
+                                    MenuIcon::TagsHide,
+                                    hide_lbl,
+                                    "grid/tags/hide",
+                                ),
                             ] {
                                 let mut chk = self.grid.display_cfg.mode == mode;
                                 if styled_menu_checkbox_w(
                                     ui,
                                     tex_id,
-                                    None,
+                                    Some(icon),
                                     &mut chk,
                                     lbl,
                                     true,

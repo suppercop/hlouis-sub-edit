@@ -20,13 +20,17 @@ mod tone_marks;
 mod toolbar;
 pub use tone_marks::SCRIPT_INFO_TONE_STYLE_KEY;
 
-/// Default Win32 custom caption bar logical height (`30.0 * 1.05`, `W17-17`) shared with `app`.
-pub const CAPTION_BAR_HEIGHT: f32 = 31.5;
+/// Default Win32 custom caption bar logical height (`30.0 * 1.05 * 1.03`, `W17b-01`) shared with `app`.
+pub const CAPTION_BAR_HEIGHT: f32 = 31.5 * 1.03;
 
-/// Dynamic logical caption bar height (`+5%` vs Wave 16) matching `app::render_windows_caption_bar`.
+/// Minimum cooldown between consecutive `on_every_change` autosave writes (`1.5 s`, `BUG-S6-1`)
+/// so rapid typing bursts coalesce instead of wiping the 10-version recovery ring buffer.
+pub const ON_EVERY_CHANGE_MIN_GAP_NS: u64 = 1_500_000_000;
+
+/// Dynamic logical caption bar height (`+3%` vs Wave 17) matching `app::render_windows_caption_bar`.
 #[must_use]
 pub fn caption_bar_height(grid_row_height: f32) -> f32 {
-    (grid_row_height.max(12.0) * 1.05 * 1.05).clamp(16.0 * 1.05, 42.0 * 1.05)
+    (grid_row_height.max(12.0) * 1.05 * 1.05 * 1.03).clamp(16.0 * 1.05 * 1.03, 42.0 * 1.05 * 1.03)
 }
 
 use ass_core::{AssTime, EventKind, ScriptFile};
@@ -1837,7 +1841,33 @@ impl AppShell {
             Locale::En => "en_US".to_owned(),
         };
         if self.catalog.locale() != locale {
-            self.catalog = Catalog::for_locale(locale);
+            let new_catalog = Catalog::for_locale(locale);
+            if !self.status_message.is_empty() {
+                const KNOWN_STATUS_KEYS: &[(&str, &str)] = &[
+                    ("status-spellcheck-on", "Spell Checker: ON"),
+                    ("status-spellcheck-off", "Spell Checker: OFF"),
+                    ("status-override-tags-shown", "Override tags: shown"),
+                    (
+                        "status-override-tags-simplified",
+                        "Override tags: simplified",
+                    ),
+                    ("status-override-tags-hidden", "Override tags: hidden"),
+                ];
+                let mut relocalized = None;
+                for &(key, fallback_en) in KNOWN_STATUS_KEYS {
+                    let old_txt = self.catalog.get(key).unwrap_or(fallback_en);
+                    if self.status_message == old_txt || self.status_message == fallback_en {
+                        relocalized = Some(new_catalog.get(key).unwrap_or(fallback_en).to_owned());
+                        break;
+                    }
+                }
+                if let Some(next_msg) = relocalized {
+                    self.status_message = next_msg;
+                } else {
+                    self.status_message.clear();
+                }
+            }
+            self.catalog = new_catalog;
             self.cached_menu_labels.sync(&self.catalog);
             self.toolbar_strip.sync_tooltips(
                 &self.catalog,
@@ -1869,11 +1899,15 @@ impl AppShell {
     #[inline]
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
-        self.settings.autosave.enabled
-            && self.doc.is_autosave_dirty()
-            && (self.settings.autosave.on_every_change
-                || (self.autosave_interval_ns > 0
-                    && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns))
+        if !self.settings.autosave.enabled || !self.doc.is_autosave_dirty() {
+            return false;
+        }
+        if self.settings.autosave.on_every_change {
+            return self.last_autosave_ns == 0
+                || now_ns.saturating_sub(self.last_autosave_ns) >= ON_EVERY_CHANGE_MIN_GAP_NS;
+        }
+        self.autosave_interval_ns > 0
+            && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns
     }
 
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
@@ -3504,8 +3538,9 @@ impl AppShell {
         self.audio.toolbar_height = (grid_row_h * 1.48 * 0.98).clamp(32.0 * 0.98, 40.0 * 0.98);
         self.video.left_toolbar_width = self.grid.row_height;
         self.video.indexing_progress = self.video_indexing_ratio;
-        let menu_h = (grid_row_h * (2.0 / 3.0) * 1.05 * 1.05).max(12.0);
-        let toolbar_h = (grid_row_h * 1.35 * 0.98).clamp(31.0 * 0.98, 40.0 * 0.98);
+        let menu_h = (grid_row_h * (2.0 / 3.0) * 1.05 * 1.05 * 1.05).max(12.0);
+        let toolbar_h =
+            (grid_row_h * 1.35 * 0.98 * 0.97).clamp(31.0 * 0.98 * 0.97, 40.0 * 0.98 * 0.97);
         let top_h = if self.show_main_toolbar {
             menu_h + toolbar_h + 2.0
         } else {
@@ -6658,11 +6693,14 @@ fn paint_panel_perimeter_frames(
         let left_x = ui_theme::snap_px(r.left() + half, safe_ppp);
         let right_x = ui_theme::snap_px(r.right() - half, safe_ppp);
 
-        // Top edge inside the workspace panel.
-        painter.line_segment(
-            [Pos2::new(r.left(), top_y), Pos2::new(r.right(), top_y)],
-            frame_stroke,
-        );
+        // Top edge inside the workspace panel; skip when flush with `ws.top()` because
+        // `hlouis_top_chrome` already strokes the separator directly above (`BUG-S1-5`).
+        if (r.top() - ws.top()).abs() > eps {
+            painter.line_segment(
+                [Pos2::new(r.left(), top_y), Pos2::new(r.right(), top_y)],
+                frame_stroke,
+            );
+        }
         // Never stroke outer left/right/bottom app edges touching `workspace` (`W17-08`),
         // and never stroke `rects.grid`'s bottom edge (`W17-09`).
         if !is_grid && (r.bottom() - ws.bottom()).abs() > eps {

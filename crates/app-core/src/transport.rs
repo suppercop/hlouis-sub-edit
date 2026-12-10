@@ -424,6 +424,7 @@ impl EditorApp {
         self.video
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
+        self.pending_remembered_video = None;
         self.shell.file_menu.video_path_loaded = true;
         self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);

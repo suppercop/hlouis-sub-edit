@@ -7,7 +7,7 @@ use egui::{Color32, Mesh, Pos2, Rect, Role, Sense, Shape, TextureId, Ui, Vec2, W
 use i18n_catalog::{Catalog, Locale};
 use std::sync::Arc;
 use theme::Palette;
-use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
+use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv_inset};
 use ui_theme::{
     MenuIcon, SPRING_DISABLED_OPACITY, draw_menu_icon, paint_spring_pill, rgba, snap_px,
     spring_icon_rect, step_spring_button,
@@ -15,11 +15,28 @@ use ui_theme::{
 
 /// Exact number of main toolbar buttons (6 clusters, 5 vertical dividers).
 pub(crate) const TOOLBAR_ICON_COUNT: usize = 25;
+/// Total icon slots in the toolbar texture atlas (`25` base buttons + `2` extra state variants
+/// for `CycleTags`: `TagsShow` in slot 23, `TagsSimplify` in slot 25, `TagsHide` in slot 26).
+pub(crate) const TOOLBAR_ATLAS_SLOTS: usize = TOOLBAR_ICON_COUNT + 2;
+const TOOLBAR_TAG_SIMPLIFY_SLOT: usize = TOOLBAR_ICON_COUNT;
+const TOOLBAR_TAG_HIDE_SLOT: usize = TOOLBAR_ICON_COUNT + 1;
 const CLUSTER_DIVIDER_COUNT: usize = 5;
 const TOOLBAR_ICON_PAD_PX: usize = 2;
 const BTN_GAP: f32 = 2.0;
 /// `6 px` horizontal margin left + `1 px` rule + `6 px` horizontal margin right.
 const DIVIDER_SLOT_W: f32 = 13.0;
+
+#[inline]
+pub(crate) const fn toolbar_atlas_slot(icon: ToolbarIcon, hide_overrides_mode: u8) -> usize {
+    match icon {
+        ToolbarIcon::CycleTags => match hide_overrides_mode {
+            0 => ToolbarIcon::CycleTags as usize,
+            2 => TOOLBAR_TAG_HIDE_SLOT,
+            _ => TOOLBAR_TAG_SIMPLIFY_SLOT,
+        },
+        _ => icon as usize,
+    }
+}
 
 /// Live contextual enabled & toggle flags for main toolbar buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +53,7 @@ pub(crate) struct ToolbarContextFlags {
 
 impl ToolbarContextFlags {
     #[inline]
-    const fn disabled_and_active_masks(self) -> (u32, u32) {
+    pub(crate) const fn disabled_and_active_masks(self) -> (u32, u32) {
         let mut disabled = 0u32;
         if !self.has_video || !self.has_active_line {
             disabled |= (1 << ToolbarIcon::JumpStart as u32)
@@ -58,9 +75,6 @@ impl ToolbarContextFlags {
         let mut active = 0u32;
         if self.spellcheck_enabled {
             active |= 1 << ToolbarIcon::SpellChecker as u32;
-        }
-        if self.hide_overrides_mode != 0 {
-            active |= 1 << ToolbarIcon::CycleTags as u32;
         }
         (disabled, active)
     }
@@ -341,7 +355,7 @@ pub(crate) struct ToolbarStripCache {
     atlas_key: Option<(usize, bool, [u32; 9])>,
     atlas_cell_px: usize,
     mesh: Option<Arc<Mesh>>,
-    mesh_key: Option<(u32, u32, u32, u32, u32, TextureId)>,
+    mesh_key: Option<(u32, u32, u32, u32, u32, u8, TextureId)>,
     anim_mesh: Mesh,
     any_spring_active: bool,
     pub(crate) hover_t: [f32; TOOLBAR_ICON_COUNT],
@@ -472,6 +486,7 @@ impl ToolbarStripCache {
         atlas_id: TextureId,
         btn_xs: &[f32; TOOLBAR_ICON_COUNT],
         disabled_mask: u32,
+        hide_overrides_mode: u8,
     ) {
         let mesh_key = (
             strip_rect.left().to_bits(),
@@ -479,6 +494,7 @@ impl ToolbarStripCache {
             btn_side.to_bits(),
             ppp.to_bits(),
             disabled_mask,
+            hide_overrides_mode,
             atlas_id,
         );
         if self.mesh_key == Some(mesh_key) && self.mesh.is_some() {
@@ -505,8 +521,8 @@ impl ToolbarStripCache {
             mesh.add_rect_with_uv(
                 icon_rect,
                 slot_uv_inset(
-                    TOOLBAR_BUTTONS[i].icon as usize,
-                    TOOLBAR_ICON_COUNT,
+                    toolbar_atlas_slot(TOOLBAR_BUTTONS[i].icon, hide_overrides_mode),
+                    TOOLBAR_ATLAS_SLOTS,
                     self.atlas_cell_px,
                 ),
                 tint,
@@ -541,8 +557,8 @@ impl ToolbarStripCache {
         );
         self.atlas_cell_px = cell_px;
 
-        let btn_side = (strip_h - 7.0).clamp(23.5, 26.0);
-        let icon_side = (btn_side - 6.0).clamp(17.5, 20.0);
+        let btn_side = (strip_h - 7.0).clamp(22.0, 26.0);
+        let icon_side = (btn_side - 6.0).clamp(16.5, 20.0);
         let (btn_xs, sep_xs, total_w) = compute_strip_positions(btn_side);
         let eff_h = strip_h.max(btn_side + 2.0);
         let (strip_rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, eff_h), Sense::click());
@@ -644,8 +660,8 @@ impl ToolbarStripCache {
                 self.anim_mesh.add_rect_with_uv(
                     draw_rect,
                     slot_uv_inset(
-                        TOOLBAR_BUTTONS[i].icon as usize,
-                        TOOLBAR_ICON_COUNT,
+                        toolbar_atlas_slot(TOOLBAR_BUTTONS[i].icon, flags.hide_overrides_mode),
+                        TOOLBAR_ATLAS_SLOTS,
                         cell_px,
                     ),
                     tint,
@@ -684,6 +700,7 @@ impl ToolbarStripCache {
                 atlas_id,
                 &btn_xs,
                 disabled_mask,
+                flags.hide_overrides_mode,
             );
             if let Some(ref mesh) = self.mesh {
                 ui.painter().add(Shape::Mesh(Arc::clone(mesh)));
@@ -763,8 +780,8 @@ fn ensure_toolbar_icon_atlas(
 }
 
 pub(crate) fn build_toolbar_icon_atlas(inner_px: usize, pal: &Palette) -> egui::ColorImage {
-    let mut atlas = IconAtlasBuilder::new_padded(TOOLBAR_ICON_COUNT, inner_px, TOOLBAR_ICON_PAD_PX);
-    let c = IconColors::from_palette(pal);
+    let mut atlas =
+        IconAtlasBuilder::new_padded(TOOLBAR_ATLAS_SLOTS, inner_px, TOOLBAR_ICON_PAD_PX);
 
     for def in TOOLBAR_BUTTONS {
         let mut s = atlas.slot(def.icon as usize);
@@ -802,30 +819,17 @@ pub(crate) fn build_toolbar_icon_atlas(inner_px: usize, pal: &Palette) -> egui::
                 draw_menu_icon(&mut s, MenuIcon::KaraokeTemplater, pal);
             }
             ToolbarIcon::SignMotionTracker => draw_menu_icon(&mut s, MenuIcon::MotionTracker, pal),
-            ToolbarIcon::CycleTags => {
-                // Multi-color Cyber-HUD `{...}` tag cycle badge + arrow accents
-                s.fill_rect(1.6, 2.4, 14.4, 13.6, 2.0, c.cyber_fill);
-                s.stroke_rect(1.6, 2.4, 14.4, 13.6, 2.0, 1.0, c.cyber);
-                // Left curly brace `{`
-                s.line(6.2, 4.4, 4.7, 5.2, 1.35, c.fg);
-                s.line(4.7, 5.2, 4.7, 7.2, 1.35, c.fg);
-                s.line(4.7, 7.2, 3.6, 8.0, 1.35, c.fg);
-                s.line(3.6, 8.0, 4.7, 8.8, 1.35, c.fg);
-                s.line(4.7, 8.8, 4.7, 10.8, 1.35, c.fg);
-                s.line(4.7, 10.8, 6.2, 11.6, 1.35, c.fg);
-                // Right curly brace `}`
-                s.line(9.8, 4.4, 11.3, 5.2, 1.35, c.fg);
-                s.line(11.3, 5.2, 11.3, 7.2, 1.35, c.fg);
-                s.line(11.3, 7.2, 12.4, 8.0, 1.35, c.fg);
-                s.line(12.4, 8.0, 11.3, 8.8, 1.35, c.fg);
-                s.line(11.3, 8.8, 11.3, 10.8, 1.35, c.fg);
-                s.line(11.3, 10.8, 9.8, 11.6, 1.35, c.fg);
-                // Cycle status dots (show/simplify/hide accents)
-                s.fill_circle(8.0, 6.3, 1.0, c.warn);
-                s.fill_circle(8.0, 9.8, 1.05, c.emerald);
-            }
+            ToolbarIcon::CycleTags => draw_menu_icon(&mut s, MenuIcon::TagsShow, pal),
             ToolbarIcon::Preferences => draw_menu_icon(&mut s, MenuIcon::Preferences, pal),
         }
+    }
+    {
+        let mut s = atlas.slot(TOOLBAR_TAG_SIMPLIFY_SLOT);
+        draw_menu_icon(&mut s, MenuIcon::TagsSimplify, pal);
+    }
+    {
+        let mut s = atlas.slot(TOOLBAR_TAG_HIDE_SLOT);
+        draw_menu_icon(&mut s, MenuIcon::TagsHide, pal);
     }
 
     atlas.into_color_image()

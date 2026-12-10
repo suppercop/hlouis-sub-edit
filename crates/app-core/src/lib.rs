@@ -1116,7 +1116,12 @@ impl EditorApp {
         let interval_ns = self.shell.autosave_interval_ns;
         let main_rem = self.shell.doc.is_autosave_dirty().then(|| {
             if self.shell.settings.autosave.on_every_change {
-                0
+                if self.shell.last_autosave_ns == 0 {
+                    0
+                } else {
+                    ui_shell::ON_EVERY_CHANGE_MIN_GAP_NS
+                        .saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
+                }
             } else {
                 interval_ns.saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
             }
@@ -1130,7 +1135,12 @@ impl EditorApp {
             })
             .map(|_| {
                 if self.shell.settings.autosave.on_every_change {
-                    0
+                    if self.second_sub_last_autosave_ns == 0 {
+                        0
+                    } else {
+                        ui_shell::ON_EVERY_CHANGE_MIN_GAP_NS
+                            .saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
+                    }
                 } else {
                     interval_ns
                         .saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
@@ -9420,6 +9430,24 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("open wav smart off");
         assert!(split_app.transport.vad_scan_rx.is_none());
         assert!(split_app.transport.vad_scan_pending_key.is_none());
+
+        // BUG-S6-1: on_every_change wakeup honors 1.5s cooldown after first autosave.
+        split_app.shell.settings.autosave.enabled = true;
+        split_app.shell.settings.autosave.on_every_change = true;
+        let _ = split_app.shell.doc.amend_text(0, "typing", "burst");
+        split_app.shell.last_autosave_ns = 0;
+        let d0 = split_app
+            .next_autosave_repaint_delay(1_000_000_000)
+            .expect("immediate first wakeup");
+        assert!(d0 <= std::time::Duration::from_millis(10));
+        split_app.shell.last_autosave_ns = 1_000_000_000;
+        let d1 = split_app
+            .next_autosave_repaint_delay(1_020_000_000)
+            .expect("debounced cooldown wakeup");
+        assert!(
+            d1 >= std::time::Duration::from_millis(1_400),
+            "expected >=1.4s cooldown wakeup, got {d1:?}"
+        );
     }
 }
 
