@@ -7,12 +7,12 @@ use crate::file_icons::{
     FileMenuIcon, IconColors, draw_chamfer_sheet, draw_hud_brackets, draw_modern_toolbar_file_icon,
 };
 use crate::icon_atlas::{IconAtlasBuilder, IconSlot, slot_uv, slot_uv_grid_inset};
-use egui::{ColorImage, Rect};
+use egui::{Color32, ColorImage, Rect};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 171;
+pub const MENU_ICON_COUNT: usize = 182;
 
 /// Number of columns used by [`build_menu_icon_atlas_padded`] to stay well below GPU `2048 px` max texture size.
 pub const MENU_ATLAS_COLS: usize = 16;
@@ -20,7 +20,9 @@ pub const MENU_ATLAS_COLS: usize = 16;
 /// Number of rows used by [`build_menu_icon_atlas_padded`].
 pub const MENU_ATLAS_ROWS: usize = MENU_ICON_COUNT.div_ceil(MENU_ATLAS_COLS);
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), `Automation` (81..92), and `View` (93..102).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44),
+/// `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), `Automation` (81..92),
+/// `View` (93..102), extended submenus (102..171), and Wave 18 toolbar/grid actions (171..=181).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -205,6 +207,18 @@ pub enum MenuIcon {
     EventLog = 168,
     CheckUpdates = 169,
     About = 170,
+    // Wave 18 Screenshot toolbar & Subtitle Grid context menu icons (11) -> total 182
+    SaveSnapshot = 171,
+    SaveRawFrame = 172,
+    InsertSmartTiming = 173,
+    DuplicateLines = 174,
+    SwapLines = 175,
+    Folding = 176,
+    QuickFilter = 177,
+    CutLines = 178,
+    CopyLines = 179,
+    PasteLines = 180,
+    DeleteLines = 181,
 }
 
 impl MenuIcon {
@@ -212,7 +226,7 @@ impl MenuIcon {
     #[allow(non_upper_case_globals)]
     pub const TagsMode: Self = Self::TagsDisplayMode;
 
-    /// All 171 menu icons in atlas slot order.
+    /// All 182 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -385,6 +399,17 @@ impl MenuIcon {
         Self::EventLog,
         Self::CheckUpdates,
         Self::About,
+        Self::SaveSnapshot,
+        Self::SaveRawFrame,
+        Self::InsertSmartTiming,
+        Self::DuplicateLines,
+        Self::SwapLines,
+        Self::Folding,
+        Self::QuickFilter,
+        Self::CutLines,
+        Self::CopyLines,
+        Self::PasteLines,
+        Self::DeleteLines,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -430,7 +455,7 @@ impl MenuIcon {
     }
 }
 
-/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 171 [`MenuIcon`] glyphs
+/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 182 [`MenuIcon`] glyphs
 /// at `slot_px × slot_px` resolution themed strictly from `palette`.
 #[must_use]
 pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
@@ -442,8 +467,8 @@ pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
     atlas.into_color_image()
 }
 
-/// Builds a `LINEAR`-filtering-safe 2D grid sprite atlas (`16 × 11` cells, `<= 2048 px` per
-/// side even at 300% DPI) containing all 171 [`MenuIcon`] glyphs with `inner_px` artwork
+/// Builds a `LINEAR`-filtering-safe 2D grid sprite atlas (`16 × 12` cells, `<= 2048 px` per
+/// side even at 300% DPI) containing all 182 [`MenuIcon`] glyphs with `inner_px` artwork
 /// resolution + `pad_px` (`>= 2 px`) transparent cell borders.
 #[must_use]
 pub fn build_menu_icon_atlas_padded(
@@ -604,8 +629,8 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::ThemeDark => draw_theme_dark(slot, &c),
         MenuIcon::ThemeAqua => draw_theme_aqua(slot, &c),
         MenuIcon::EyeComfort => draw_eye_comfort(slot, &c),
-        MenuIcon::LanguageEnglish => draw_language_english(slot, &c),
-        MenuIcon::LanguageVietnamese => draw_language_vietnamese(slot, &c),
+        MenuIcon::LanguageEnglish => draw_language_english(slot, &c, palette),
+        MenuIcon::LanguageVietnamese => draw_language_vietnamese(slot, &c, palette),
         MenuIcon::LayoutClassic => draw_layout_classic(slot, &c),
         MenuIcon::LayoutTiming => draw_layout_timing(slot, &c),
         MenuIcon::LayoutTypesetting => draw_layout_typesetting(slot, &c),
@@ -626,6 +651,17 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::EventLog => draw_event_log(slot, &c),
         MenuIcon::CheckUpdates => draw_check_updates(slot, &c),
         MenuIcon::About => draw_about_icon(slot, &c),
+        MenuIcon::SaveSnapshot => draw_save_snapshot(slot, &c),
+        MenuIcon::SaveRawFrame => draw_save_raw_frame(slot, &c),
+        MenuIcon::InsertSmartTiming => draw_insert_smart_timing(slot, &c),
+        MenuIcon::DuplicateLines => draw_duplicate_lines(slot, &c),
+        MenuIcon::SwapLines => draw_swap_lines(slot, &c),
+        MenuIcon::Folding => draw_folding_icon(slot, &c),
+        MenuIcon::QuickFilter => draw_quick_filter(slot, &c),
+        MenuIcon::CutLines => draw_cut_lines(slot, &c),
+        MenuIcon::CopyLines => draw_copy_lines(slot, &c),
+        MenuIcon::PasteLines => draw_paste_lines(slot, &c),
+        MenuIcon::DeleteLines => draw_delete_lines(slot, &c),
         _ => {}
     }
 }
@@ -1991,24 +2027,85 @@ fn draw_eye_comfort(s: &mut IconSlot<'_>, c: &IconColors) {
     s.fill_circle(8.0, 8.0, 0.85, c.fg);
 }
 
-fn draw_language_english(s: &mut IconSlot<'_>, c: &IconColors) {
-    s.fill_rect(2.0, 3.2, 14.0, 12.8, 1.0, c.blue_fill);
-    s.stroke_rect(2.0, 3.2, 14.0, 12.8, 1.0, 1.1, c.blue);
-    s.line(4.4, 5.2, 4.4, 10.8, 1.25, c.fg);
-    s.line(4.4, 5.2, 7.6, 5.2, 1.15, c.fg);
-    s.line(4.4, 8.0, 7.0, 8.0, 1.15, c.cyber);
-    s.line(4.4, 10.8, 7.6, 10.8, 1.15, c.fg);
-    s.line(9.4, 10.8, 9.4, 5.2, 1.2, c.fg);
-    s.line(9.4, 5.2, 12.2, 10.8, 1.2, c.warn);
-    s.line(12.2, 10.8, 12.2, 5.2, 1.2, c.fg);
+#[inline]
+fn flag_royal_blue(palette: &Palette) -> Color32 {
+    let src = palette.syntax_tag_name;
+    let is_dark =
+        u16::from(palette.menu_bg.r) + u16::from(palette.menu_bg.g) + u16::from(palette.menu_bg.b)
+            < 384;
+    if is_dark {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Color32::from_rgb(
+            (f32::from(src.r) * 0.28).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.g) * 0.44).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.b) * 0.72).round().clamp(0.0, 255.0) as u8,
+        )
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Color32::from_rgb(
+            (f32::from(src.r) * 0.85).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.g) * 0.72).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.b) * 0.96).round().clamp(0.0, 255.0) as u8,
+        )
+    }
 }
 
-fn draw_language_vietnamese(s: &mut IconSlot<'_>, c: &IconColors) {
-    s.fill_rect(2.0, 3.2, 14.0, 12.8, 1.0, c.err_fill);
-    s.stroke_rect(2.0, 3.2, 14.0, 12.8, 1.0, 1.1, c.err);
-    s.line(4.0, 5.4, 6.2, 10.8, 1.3, c.fg);
-    s.line(6.2, 10.8, 8.4, 5.4, 1.3, c.fg);
-    s.line(11.0, 5.4, 11.0, 10.8, 1.35, c.warn);
+#[inline]
+fn flag_crimson_red(palette: &Palette) -> Color32 {
+    let src = palette.error;
+    if src.g > 72 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Color32::from_rgb(
+            (f32::from(src.r) * 0.86).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.g) * 0.28).round().clamp(0.0, 255.0) as u8,
+            (f32::from(src.b) * 0.30).round().clamp(0.0, 255.0) as u8,
+        )
+    } else {
+        Color32::from_rgb(src.r, src.g, src.b)
+    }
+}
+
+#[inline]
+fn flag_warm_white(palette: &Palette) -> Color32 {
+    let w = palette.audio_play_cursor;
+    Color32::from_rgb(w.r, w.g, w.b)
+}
+
+#[inline]
+fn flag_golden_star(palette: &Palette) -> Color32 {
+    let g = palette.audio_video_marker;
+    Color32::from_rgb(g.r, g.g, g.b)
+}
+
+fn draw_language_english(s: &mut IconSlot<'_>, c: &IconColors, palette: &Palette) {
+    let royal_blue = flag_royal_blue(palette);
+    let crimson = flag_crimson_red(palette);
+    let white = flag_warm_white(palette);
+
+    // Royal-blue Cyber-HUD Union-Jack flag card.
+    s.fill_rect(1.4, 3.0, 14.6, 13.0, 1.2, royal_blue);
+    // White & crimson St Andrew / St Patrick diagonal saltires kept inside rounded card bounds.
+    s.line(2.6, 4.1, 13.4, 11.9, 1.8, white);
+    s.line(2.6, 11.9, 13.4, 4.1, 1.8, white);
+    s.line(2.6, 4.1, 13.4, 11.9, 0.8, crimson);
+    s.line(2.6, 11.9, 13.4, 4.1, 0.8, crimson);
+    // White & crimson St George's cross.
+    s.fill_rect(1.7, 6.45, 14.3, 9.55, 0.0, white);
+    s.fill_rect(6.45, 3.2, 9.55, 12.8, 0.0, white);
+    s.fill_rect(1.7, 7.15, 14.3, 8.85, 0.0, crimson);
+    s.fill_rect(7.15, 3.2, 8.85, 12.8, 0.0, crimson);
+    // Crisp outer Cyber-HUD frame border.
+    s.stroke_rect(1.4, 3.0, 14.6, 13.0, 1.2, 1.0, c.fg);
+}
+
+fn draw_language_vietnamese(s: &mut IconSlot<'_>, c: &IconColors, palette: &Palette) {
+    let crimson = flag_crimson_red(palette);
+    let gold = flag_golden_star(palette);
+
+    // Vivid crimson-red Cyber-HUD flag card with seamless centered 5-point golden star.
+    s.fill_rect(1.4, 3.0, 14.6, 13.0, 1.2, crimson);
+    s.fill_star(8.0, 8.0, 3.65, 3.65 * 0.381_966, gold);
+    s.stroke_rect(1.4, 3.0, 14.6, 13.0, 1.2, 1.0, c.fg);
 }
 
 fn draw_layout_classic(s: &mut IconSlot<'_>, c: &IconColors) {
@@ -2185,6 +2282,135 @@ fn draw_about_icon(s: &mut IconSlot<'_>, c: &IconColors) {
     s.line(8.0, 7.2, 8.0, 11.8, 1.55, c.fg);
 }
 
+fn draw_save_snapshot(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Camera frame with top shutter prism + subtitle bar along lower frame (W18-UI-12).
+    s.fill_rect(5.4, 1.8, 10.6, 3.6, 0.5, c.cyber_fill);
+    s.stroke_rect(5.4, 1.8, 10.6, 3.6, 0.5, 1.0, c.cyber);
+    s.fill_rect(1.8, 3.4, 14.2, 13.0, 1.0, c.panel_fill);
+    s.stroke_rect(1.8, 3.4, 14.2, 13.0, 1.0, 1.15, c.fg);
+    s.fill_circle(8.0, 7.3, 2.25, c.cyber_fill);
+    s.stroke_circle(8.0, 7.3, 2.25, 1.1, c.cyber);
+    s.fill_circle(8.0, 7.3, 0.85, c.fg);
+    // Bright subtitle bar at bottom of captured frame.
+    s.fill_rect(3.4, 10.7, 12.6, 12.1, 0.4, c.warn);
+}
+
+fn draw_save_raw_frame(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Clean raw video viewfinder frame without subtitle bar (W18-UI-12).
+    s.fill_rect(1.8, 2.8, 14.2, 13.2, 0.9, c.panel_fill);
+    s.stroke_rect(1.8, 2.8, 14.2, 13.2, 0.9, 1.15, c.fg);
+    draw_hud_brackets(s, [3.4, 4.4, 12.6, 11.6], 2.0, 1.05, c.cyber);
+    s.stroke_circle(8.0, 8.0, 2.15, 1.15, c.emerald);
+    s.fill_circle(8.0, 8.0, 0.85, c.emerald);
+}
+
+fn draw_insert_smart_timing(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Waveform/VAD bars + timing spark + insert arrow (W18-UI-13).
+    s.line(2.6, 6.8, 2.6, 9.2, 1.15, c.muted);
+    s.line(5.0, 4.4, 5.0, 10.4, 1.25, c.cyber);
+    s.line(7.4, 2.8, 7.4, 10.8, 1.35, c.emerald);
+    s.line(9.8, 5.2, 9.8, 9.4, 1.2, c.cyber);
+    s.fill_circle(12.4, 4.6, 1.35, c.warn);
+    s.line(7.8, 12.6, 12.6, 12.6, 1.35, c.emerald);
+    s.fill_tri([11.0, 10.4], [14.4, 12.6], [11.0, 14.8], c.emerald);
+}
+
+fn draw_duplicate_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Layered twin subtitle sheets with emerald '+' badge (W18-UI-13).
+    s.fill_rect(2.0, 2.0, 10.2, 10.8, 0.8, c.panel_fill);
+    s.stroke_rect(2.0, 2.0, 10.2, 10.8, 0.8, 1.0, c.muted);
+    s.line(3.6, 4.8, 8.4, 4.8, 1.0, c.muted);
+    s.fill_rect(4.6, 4.6, 13.0, 13.4, 0.8, c.cyber_fill);
+    s.stroke_rect(4.6, 4.6, 13.0, 13.4, 0.8, 1.1, c.fg);
+    s.line(6.2, 7.4, 11.2, 7.4, 1.15, c.cyber);
+    s.fill_circle(12.2, 12.2, 2.7, c.emerald_fill);
+    s.stroke_circle(12.2, 12.2, 2.6, 1.0, c.emerald);
+    s.line(12.2, 10.6, 12.2, 13.8, 1.15, c.emerald);
+    s.line(10.6, 12.2, 13.8, 12.2, 1.15, c.emerald);
+}
+
+fn draw_swap_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Crisp opposing up/down Cyber-HUD arrows (W18-UI-13).
+    s.line(5.0, 13.0, 5.0, 5.2, 1.45, c.cyber);
+    s.fill_tri([5.0, 2.4], [2.4, 6.2], [7.6, 6.2], c.cyber);
+    s.fill_circle(5.0, 13.4, 0.9, c.fg);
+    s.line(11.0, 3.0, 11.0, 10.8, 1.45, c.warn);
+    s.fill_tri([11.0, 13.6], [8.4, 9.8], [13.6, 9.8], c.warn);
+    s.fill_circle(11.0, 2.6, 0.9, c.fg);
+}
+
+fn draw_folding_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Bracketed fold group card with chevron (W18-UI-13).
+    s.line(3.0, 2.6, 3.0, 13.4, 1.3, c.cyber);
+    s.line(3.0, 2.6, 5.2, 2.6, 1.15, c.cyber);
+    s.line(3.0, 13.4, 5.2, 13.4, 1.15, c.cyber);
+    s.fill_rect(6.0, 2.8, 13.8, 6.2, 0.6, c.cyber_fill);
+    s.stroke_rect(6.0, 2.8, 13.8, 6.2, 0.6, 1.0, c.cyber);
+    s.fill_tri([7.9, 3.9], [11.9, 3.9], [9.9, 5.5], c.warn);
+    s.line(6.4, 9.0, 13.4, 9.0, 1.25, c.fg);
+    s.line(6.4, 12.2, 11.8, 12.2, 1.25, c.muted);
+}
+
+fn draw_quick_filter(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cyber-HUD funnel + search spark (W18-UI-13).
+    s.fill_tri([2.2, 3.0], [13.8, 3.0], [8.0, 9.4], c.cyber_fill);
+    s.line(2.2, 3.0, 13.8, 3.0, 1.2, c.fg);
+    s.line(2.2, 3.0, 6.8, 8.4, 1.15, c.fg);
+    s.line(13.8, 3.0, 9.2, 8.4, 1.15, c.fg);
+    s.fill_rect(6.8, 8.4, 9.2, 13.4, 0.3, c.cyber_fill);
+    s.line(6.8, 8.4, 6.8, 13.4, 1.15, c.cyber);
+    s.line(9.2, 8.4, 9.2, 12.0, 1.15, c.cyber);
+    s.line(6.8, 13.4, 9.2, 12.0, 1.15, c.cyber);
+    s.fill_circle(12.2, 11.4, 1.3, c.warn);
+    s.line(12.2, 9.3, 12.2, 13.5, 0.9, c.warn);
+    s.line(10.1, 11.4, 14.3, 11.4, 0.9, c.warn);
+}
+
+fn draw_cut_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Precision cyber scissors (W18-UI-13).
+    s.stroke_circle(4.6, 11.8, 2.15, 1.2, c.cyber);
+    s.stroke_circle(11.4, 11.8, 2.15, 1.2, c.cyber);
+    s.line(6.0, 10.0, 12.2, 2.4, 1.35, c.fg);
+    s.line(10.0, 10.0, 3.8, 2.4, 1.35, c.fg);
+    s.fill_circle(8.0, 7.6, 1.2, c.warn);
+}
+
+fn draw_copy_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Overlapping twin subtitle sheets (W18-UI-13).
+    s.fill_rect(2.2, 2.0, 10.6, 11.2, 0.8, c.panel_fill);
+    s.stroke_rect(2.2, 2.0, 10.6, 11.2, 0.8, 1.05, c.muted);
+    draw_chamfer_sheet(
+        s,
+        [5.4, 4.8, 13.8, 14.0],
+        2.4,
+        c.cyber_fill,
+        c.fg,
+        c.cyber_fill,
+    );
+    s.line(7.2, 8.2, 12.0, 8.2, 1.15, c.cyber);
+    s.line(7.2, 10.8, 11.2, 10.8, 1.15, c.fg);
+}
+
+fn draw_paste_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Clipboard with downward insert arrow (W18-UI-13).
+    s.fill_rect(2.6, 3.2, 13.4, 14.2, 1.0, c.panel_fill);
+    s.stroke_rect(2.6, 3.2, 13.4, 14.2, 1.0, 1.15, c.fg);
+    s.fill_rect(5.6, 1.8, 10.4, 4.0, 0.5, c.warn_fill);
+    s.stroke_rect(5.6, 1.8, 10.4, 4.0, 0.5, 1.0, c.warn);
+    s.line(8.0, 5.6, 8.0, 10.6, 1.4, c.cyber);
+    s.fill_tri([5.4, 9.2], [10.6, 9.2], [8.0, 12.4], c.cyber);
+}
+
+fn draw_delete_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered cyber trash/remove icon in danger accent (W18-UI-13).
+    s.stroke_rect(5.6, 2.0, 10.4, 3.6, 0.4, 1.0, c.err);
+    s.line(2.8, 4.2, 13.2, 4.2, 1.4, c.err);
+    s.fill_rect(3.8, 4.8, 12.2, 13.8, 0.9, c.err_fill);
+    s.stroke_rect(3.8, 4.8, 12.2, 13.8, 0.9, 1.15, c.err);
+    s.line(6.4, 6.8, 6.4, 11.8, 1.2, c.fg);
+    s.line(9.6, 6.8, 9.6, 11.8, 1.2, c.fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2251,8 +2477,11 @@ mod tests {
         assert!(img.size[0] <= 2048 && img.size[1] <= 2048);
         assert_eq!(img.size, [MENU_ATLAS_COLS * 40, MENU_ATLAS_ROWS * 40]);
         let uv0 = MenuIcon::NewSubtitles.uv_inset(40);
-        let uv1 = MenuIcon::About.uv_inset(40);
+        let uv1 = MenuIcon::DeleteLines.uv_inset(40);
         assert!(uv0.max.x < uv1.min.x || uv0.max.y < uv1.min.y);
         assert!(uv1.max.x <= 1.0 && uv1.max.y <= 1.0);
+        assert_eq!(MenuIcon::About.slot_index(), 170);
+        assert_eq!(MenuIcon::SaveSnapshot.slot_index(), 171);
+        assert_eq!(MenuIcon::DeleteLines.slot_index(), 181);
     }
 }

@@ -72,8 +72,8 @@ fn srgb_f64_to_linear(v: f64) -> f64 {
     }
 }
 
-struct SrgbLuts {
-    to_linear: [f64; 256],
+pub(crate) struct SrgbLuts {
+    pub(crate) to_linear: [f64; 256],
     /// Midpoint linear thresholds: `v < thresholds[i]` maps to `<= i`.
     thresholds: [f64; 256],
     /// Coarse lower-bound table indexed by `(c * 1023.0) as usize`.
@@ -113,13 +113,13 @@ static SRGB_LUTS: LazyLock<SrgbLuts> = LazyLock::new(|| {
 
 impl SrgbLuts {
     #[inline]
-    fn u8_to_linear(&self, c: u8) -> f64 {
+    pub(crate) fn u8_to_linear(&self, c: u8) -> f64 {
         self.to_linear[usize::from(c)]
     }
 
     #[inline]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn linear_to_u8(&self, v: f64) -> u8 {
+    pub(crate) fn linear_to_u8(&self, v: f64) -> u8 {
         if v <= 0.0 || v.is_nan() {
             return 0;
         }
@@ -142,8 +142,16 @@ pub fn srgb_u8_to_linear(c: u8) -> f64 {
 }
 
 #[inline]
-pub(crate) fn srgb_to_linear_table() -> &'static [f64; 256] {
-    &SRGB_LUTS.to_linear
+pub(crate) fn srgb_luts() -> &'static SrgbLuts {
+    &SRGB_LUTS
+}
+
+#[inline]
+pub(crate) fn cap_chroma_with_lut(color: Rgba8, max_chroma: f64, luts: &SrgbLuts) -> Rgba8 {
+    if !max_chroma.is_finite() {
+        return color;
+    }
+    cap_chroma_with_lab(color, max_chroma, luts).0
 }
 
 #[inline]
@@ -153,7 +161,7 @@ pub fn linear_to_srgb_u8(v: f64) -> u8 {
 }
 
 #[inline]
-fn relative_luminance_with_lut(c: Rgba8, luts: &SrgbLuts) -> f64 {
+pub(crate) fn relative_luminance_with_lut(c: Rgba8, luts: &SrgbLuts) -> f64 {
     0.2126 * luts.u8_to_linear(c.r)
         + 0.7152 * luts.u8_to_linear(c.g)
         + 0.0722 * luts.u8_to_linear(c.b)
@@ -167,7 +175,7 @@ pub fn relative_luminance(c: Rgba8) -> f64 {
 }
 
 #[inline]
-fn contrast_from_luminance(la: f64, lb: f64) -> f64 {
+pub(crate) fn contrast_from_luminance(la: f64, lb: f64) -> f64 {
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -195,19 +203,36 @@ const XYZ_TO_RGB: [[f64; 3]; 3] = [
     [0.055_643_4, -0.204_025_9, 1.057_225_2],
 ];
 
-/// Linear sRGB to CIE XYZ (D65).
-#[inline]
-fn linear_rgb_to_xyz(r: f64, g: f64, b: f64) -> [f64; 3] {
-    mul_mat3(&RGB_TO_XYZ, [r, g, b])
-}
-
-/// CIE XYZ (D65) to Linear sRGB.
-#[inline]
-fn xyz_to_linear_rgb(xyz: [f64; 3]) -> [f64; 3] {
-    mul_mat3(&XYZ_TO_RGB, xyz)
-}
-
 const D65_XYZ: [f64; 3] = [0.950_47, 1.000_00, 1.088_83];
+
+// RGB_TO_XYZ with each row pre-divided by `D65_XYZ` so `rgba_to_lab_with_lut` avoids two
+// runtime f64 divisions per Lab conversion.
+const RGB_TO_XYZ_DIV_D65: [[f64; 3]; 3] = [
+    [
+        0.412_456_4 / 0.950_47,
+        0.357_576_1 / 0.950_47,
+        0.180_437_5 / 0.950_47,
+    ],
+    [0.212_672_9, 0.715_152_2, 0.072_175_0],
+    [
+        0.019_333_9 / 1.088_83,
+        0.119_192_0 / 1.088_83,
+        0.950_304_1 / 1.088_83,
+    ],
+];
+
+// XYZ_TO_RGB with columns pre-multiplied by `D65_XYZ` so `lab_to_rgba_with_lut` avoids three
+// runtime multiplications per Lab conversion.
+const XYZ_TO_RGB_MUL_D65: [[f64; 3]; 3] = [
+    [
+        3.240_454_2 * 0.950_47,
+        -1.537_138_5,
+        -0.498_531_4 * 1.088_83,
+    ],
+    [-0.969_266_0 * 0.950_47, 1.876_010_8, 0.041_556_0 * 1.088_83],
+    [0.055_643_4 * 0.950_47, -0.204_025_9, 1.057_225_2 * 1.088_83],
+];
+
 const LAB_EPSILON: f64 = 216.0 / 24_389.0;
 const LAB_KAPPA: f64 = 24_389.0 / 27.0;
 const LAB_KAPPA_DIV_116: f64 = 841.0 / 108.0;
@@ -222,11 +247,14 @@ fn lum_to_lab_l(lum: f64) -> f64 {
 }
 
 #[inline]
-fn rgba_to_lab_with_lut(c: Rgba8, luts: &SrgbLuts) -> Lab {
-    let xyz = linear_rgb_to_xyz(
-        luts.u8_to_linear(c.r),
-        luts.u8_to_linear(c.g),
-        luts.u8_to_linear(c.b),
+pub(crate) fn rgba_to_lab_with_lut(c: Rgba8, luts: &SrgbLuts) -> Lab {
+    let xyz_norm = mul_mat3(
+        &RGB_TO_XYZ_DIV_D65,
+        [
+            luts.u8_to_linear(c.r),
+            luts.u8_to_linear(c.g),
+            luts.u8_to_linear(c.b),
+        ],
     );
     let f = |t: f64| {
         if t > LAB_EPSILON {
@@ -235,9 +263,9 @@ fn rgba_to_lab_with_lut(c: Rgba8, luts: &SrgbLuts) -> Lab {
             LAB_KAPPA_DIV_116 * t + 16.0 / 116.0
         }
     };
-    let fx = f(xyz[0] / D65_XYZ[0]);
-    let fy = f(xyz[1] / D65_XYZ[1]);
-    let fz = f(xyz[2] / D65_XYZ[2]);
+    let fx = f(xyz_norm[0]);
+    let fy = f(xyz_norm[1]);
+    let fz = f(xyz_norm[2]);
     Lab {
         l: 116.0 * fy - 16.0,
         a: 500.0 * (fx - fy),
@@ -252,10 +280,10 @@ pub fn rgba_to_lab(c: Rgba8) -> Lab {
 }
 
 #[inline]
-fn lab_to_rgba_with_lut(lab: Lab, alpha: u8, luts: &SrgbLuts) -> Rgba8 {
+pub(crate) fn lab_to_rgba_with_lut(lab: Lab, alpha: u8, luts: &SrgbLuts) -> Rgba8 {
     let fy = (lab.l + 16.0) / 116.0;
-    let fx = lab.a / 500.0 + fy;
-    let fz = fy - lab.b / 200.0;
+    let fx = lab.a * 0.002 + fy;
+    let fz = fy - lab.b * 0.005;
     let inv = |t: f64| {
         let t3 = t * t * t;
         if t3 > LAB_EPSILON {
@@ -264,12 +292,7 @@ fn lab_to_rgba_with_lut(lab: Lab, alpha: u8, luts: &SrgbLuts) -> Rgba8 {
             (t - 16.0 / 116.0) / LAB_KAPPA_DIV_116
         }
     };
-    let xyz = [
-        D65_XYZ[0] * inv(fx),
-        D65_XYZ[1] * inv(fy),
-        D65_XYZ[2] * inv(fz),
-    ];
-    let rgb = xyz_to_linear_rgb(xyz);
+    let rgb = mul_mat3(&XYZ_TO_RGB_MUL_D65, [inv(fx), inv(fy), inv(fz)]);
     Rgba8::rgba(
         luts.linear_to_u8(rgb[0]),
         luts.linear_to_u8(rgb[1]),
@@ -492,10 +515,14 @@ impl WarmTransform {
 
     #[inline]
     pub(crate) fn apply(&self, color: Rgba8) -> Rgba8 {
+        self.apply_with_lut(color, &SRGB_LUTS)
+    }
+
+    #[inline]
+    pub(crate) fn apply_with_lut(&self, color: Rgba8, luts: &SrgbLuts) -> Rgba8 {
         if self.identity {
             return color;
         }
-        let luts = &*SRGB_LUTS;
         let mut rgb = mul_mat3(
             &self.mat,
             [
@@ -532,40 +559,59 @@ pub fn warm(color: Rgba8, strength: u8) -> Rgba8 {
     WarmTransform::new(strength).apply(color)
 }
 
+#[inline]
+pub(crate) fn cap_chroma_with_lab(color: Rgba8, max_chroma: f64, luts: &SrgbLuts) -> (Rgba8, Lab) {
+    let mut lab = rgba_to_lab_with_lut(color, luts);
+    let cap = max_chroma.max(0.0);
+    let c = lab.chroma();
+    if c > cap && c > 1e-6 {
+        let scale = cap / c;
+        lab.a *= scale;
+        lab.b *= scale;
+        return (lab_to_rgba_with_lut(lab, color.a, luts), lab);
+    }
+    (color, lab)
+}
+
 /// Caps CIELAB chroma `C*` of `color` to `max_chroma` while preserving `L*` and hue.
 #[must_use]
 pub fn cap_chroma(color: Rgba8, max_chroma: f64) -> Rgba8 {
     if !max_chroma.is_finite() {
         return color;
     }
-    let cap = max_chroma.max(0.0);
-    let luts = &*SRGB_LUTS;
-    let mut lab = rgba_to_lab_with_lut(color, luts);
-    let c = lab.chroma();
-    if c > cap && c > 1e-6 {
-        let scale = cap / c;
-        lab.a *= scale;
-        lab.b *= scale;
-        return lab_to_rgba_with_lut(lab, color.a, luts);
-    }
-    color
+    cap_chroma_with_lab(color, max_chroma, &SRGB_LUTS).0
 }
 
-/// Nudges `fg`'s CIELAB `L*` (preserving hue/chroma) so `contrast(fg, bg)` lands inside
-/// `[min_ratio, max_ratio]`.
-#[must_use]
-pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> Rgba8 {
+#[inline]
+pub(crate) fn nudge_contrast_with_bg_lum(
+    fg: Rgba8,
+    bg_lum: f64,
+    min_ratio: f64,
+    max_ratio: f64,
+    luts: &SrgbLuts,
+) -> Rgba8 {
     let (min_r, max_r) = if min_ratio <= max_ratio {
         (min_ratio, max_ratio)
     } else {
         (max_ratio, min_ratio)
     };
-    let luts = &*SRGB_LUTS;
-    let bg_lum = relative_luminance_with_lut(bg, luts);
     let cur = contrast_from_luminance(relative_luminance_with_lut(fg, luts), bg_lum);
     if cur >= min_r && cur <= max_r {
         return fg;
     }
+    nudge_contrast_slow(fg, bg_lum, cur, min_r, max_r, luts)
+}
+
+#[cold]
+#[inline(never)]
+fn nudge_contrast_slow(
+    fg: Rgba8,
+    bg_lum: f64,
+    cur: f64,
+    min_r: f64,
+    max_r: f64,
+    luts: &SrgbLuts,
+) -> Rgba8 {
     let bg_l = lum_to_lab_l(bg_lum);
     let fg_lab = rgba_to_lab_with_lut(fg, luts);
 
@@ -652,4 +698,13 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
         }
     }
     best
+}
+
+/// Nudges `fg`'s CIELAB `L*` (preserving hue/chroma) so `contrast(fg, bg)` lands inside
+/// `[min_ratio, max_ratio]`.
+#[must_use]
+pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> Rgba8 {
+    let luts = &*SRGB_LUTS;
+    let bg_lum = relative_luminance_with_lut(bg, luts);
+    nudge_contrast_with_bg_lum(fg, bg_lum, min_ratio, max_ratio, luts)
 }

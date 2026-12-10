@@ -10,11 +10,15 @@
 
 pub mod color;
 
-use color::WarmTransform;
 pub use color::{
     CvdKind, Lab, OkLab, Rgba8, cap_chroma, cct_kelvin_for_strength, contrast, delta_e_lab,
     lab_to_rgba, nudge_contrast, oklab_to_rgba, relative_luminance, rgba_to_lab, rgba_to_oklab,
     simulate_cvd, srgb_u8_to_linear, warm,
+};
+use color::{
+    SrgbLuts, WarmTransform, cap_chroma_with_lab, cap_chroma_with_lut, contrast_from_luminance,
+    lab_to_rgba_with_lut, nudge_contrast_with_bg_lum, relative_luminance_with_lut,
+    rgba_to_lab_with_lut, srgb_luts,
 };
 
 /// Base theme polarity / variant.
@@ -145,6 +149,12 @@ pub struct Palette {
     pub border: Rgba8,
     pub hover: Rgba8,
     pub focus_ring: Rgba8,
+    // 4-tier Cyber-HUD elevation tokens (W18-UI-01)
+    pub well_bg: Rgba8,
+    pub well_inner_shadow: Rgba8,
+    pub elevated_card_bg: Rgba8,
+    pub elevated_top_highlight: Rgba8,
+    pub cyber_header_accent: Rgba8,
 
     // Text
     pub text_primary: Rgba8,
@@ -164,6 +174,9 @@ pub struct Palette {
     pub grid_selected_bg: Rgba8,
     pub grid_selected_comment_bg: Rgba8,
     pub grid_active_bg: Rgba8,
+    pub grid_fold_collapsed_bg: Rgba8,
+    pub grid_fold_expanded_tint: Rgba8,
+    pub grid_fold_frame_border: Rgba8,
     pub grid_overlap: Rgba8,
     pub grid_cps_ok: Rgba8,
     pub grid_cps_warn: Rgba8,
@@ -186,6 +199,7 @@ pub struct Palette {
     pub audio_waveform_selected: Rgba8,
     pub audio_selection: Rgba8,
     pub audio_inactive: Rgba8,
+    pub audio_inactive_border: Rgba8,
     pub audio_keyframe: Rgba8,
     pub audio_line_boundary: Rgba8,
     pub audio_play_cursor: Rgba8,
@@ -205,8 +219,22 @@ pub struct Palette {
     pub error: Rgba8,
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn acc_f64_8(lut: &[f64; 256], s: &mut [f64; 8], b: [u8; 8]) {
+    s[0] += lut[usize::from(b[0])];
+    s[1] += lut[usize::from(b[1])];
+    s[2] += lut[usize::from(b[2])];
+    s[3] += lut[usize::from(b[3])];
+    s[4] += lut[usize::from(b[4])];
+    s[5] += lut[usize::from(b[5])];
+    s[6] += lut[usize::from(b[6])];
+    s[7] += lut[usize::from(b[7])];
+}
+
 impl Palette {
-    const fn token_blue_channels(&self) -> [u8; 49] {
+    #[cfg(test)]
+    const fn token_blue_channels(&self) -> [u8; 58] {
         [
             self.window_bg.b,
             self.panel_bg.b,
@@ -216,6 +244,11 @@ impl Palette {
             self.border.b,
             self.hover.b,
             self.focus_ring.b,
+            self.well_bg.b,
+            self.well_inner_shadow.b,
+            self.elevated_card_bg.b,
+            self.elevated_top_highlight.b,
+            self.cyber_header_accent.b,
             self.text_primary.b,
             self.text_secondary.b,
             self.text_disabled.b,
@@ -229,6 +262,9 @@ impl Palette {
             self.grid_selected_bg.b,
             self.grid_selected_comment_bg.b,
             self.grid_active_bg.b,
+            self.grid_fold_collapsed_bg.b,
+            self.grid_fold_expanded_tint.b,
+            self.grid_fold_frame_border.b,
             self.grid_overlap.b,
             self.grid_cps_ok.b,
             self.grid_cps_warn.b,
@@ -247,6 +283,7 @@ impl Palette {
             self.audio_waveform_selected.b,
             self.audio_selection.b,
             self.audio_inactive.b,
+            self.audio_inactive_border.b,
             self.audio_keyframe.b,
             self.audio_line_boundary.b,
             self.audio_play_cursor.b,
@@ -273,6 +310,11 @@ impl Palette {
             ("border", self.border),
             ("hover", self.hover),
             ("focus_ring", self.focus_ring),
+            ("well_bg", self.well_bg),
+            ("well_inner_shadow", self.well_inner_shadow),
+            ("elevated_card_bg", self.elevated_card_bg),
+            ("elevated_top_highlight", self.elevated_top_highlight),
+            ("cyber_header_accent", self.cyber_header_accent),
             ("text_primary", self.text_primary),
             ("text_secondary", self.text_secondary),
             ("text_disabled", self.text_disabled),
@@ -286,6 +328,9 @@ impl Palette {
             ("grid_selected_bg", self.grid_selected_bg),
             ("grid_selected_comment_bg", self.grid_selected_comment_bg),
             ("grid_active_bg", self.grid_active_bg),
+            ("grid_fold_collapsed_bg", self.grid_fold_collapsed_bg),
+            ("grid_fold_expanded_tint", self.grid_fold_expanded_tint),
+            ("grid_fold_frame_border", self.grid_fold_frame_border),
             ("grid_overlap", self.grid_overlap),
             ("grid_cps_ok", self.grid_cps_ok),
             ("grid_cps_warn", self.grid_cps_warn),
@@ -304,6 +349,7 @@ impl Palette {
             ("audio_waveform_selected", self.audio_waveform_selected),
             ("audio_selection", self.audio_selection),
             ("audio_inactive", self.audio_inactive),
+            ("audio_inactive_border", self.audio_inactive_border),
             ("audio_keyframe", self.audio_keyframe),
             ("audio_line_boundary", self.audio_line_boundary),
             ("audio_play_cursor", self.audio_play_cursor),
@@ -317,37 +363,139 @@ impl Palette {
         ]
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn sum_ui_blue(&self, lut: &[f64; 256], s: &mut [f64; 8]) {
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.window_bg.b,
+                self.panel_bg.b,
+                self.menu_bg.b,
+                self.toolbar_bg.b,
+                self.dialog_bg.b,
+                self.border.b,
+                self.hover.b,
+                self.focus_ring.b,
+            ],
+        );
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.well_bg.b,
+                self.well_inner_shadow.b,
+                self.elevated_card_bg.b,
+                self.elevated_top_highlight.b,
+                self.cyber_header_accent.b,
+                self.text_primary.b,
+                self.text_secondary.b,
+                self.text_disabled.b,
+            ],
+        );
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.text_inverse.b,
+                self.selection_bg.b,
+                self.selection_text.b,
+                self.active_line_bg.b,
+                self.grid_bg.b,
+                self.grid_zebra_bg.b,
+                self.grid_comment_bg.b,
+                self.grid_selected_bg.b,
+            ],
+        );
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.grid_selected_comment_bg.b,
+                self.grid_active_bg.b,
+                self.grid_fold_collapsed_bg.b,
+                self.grid_fold_expanded_tint.b,
+                self.grid_fold_frame_border.b,
+                self.grid_overlap.b,
+                self.grid_cps_ok.b,
+                self.grid_cps_warn.b,
+            ],
+        );
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn sum_editor_blue(&self, lut: &[f64; 256], s: &mut [f64; 8]) {
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.grid_cps_error.b,
+                self.syntax_plain.b,
+                self.syntax_brace.b,
+                self.syntax_tag_name.b,
+                self.syntax_tag_value.b,
+                self.syntax_karaoke.b,
+                self.syntax_escape.b,
+                self.syntax_comment.b,
+            ],
+        );
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.syntax_drawing.b,
+                self.syntax_error.b,
+                self.audio_bg.b,
+                self.audio_waveform.b,
+                self.audio_waveform_selected.b,
+                self.audio_selection.b,
+                self.audio_inactive.b,
+                self.audio_inactive_border.b,
+            ],
+        );
+        acc_f64_8(
+            lut,
+            s,
+            [
+                self.audio_keyframe.b,
+                self.audio_line_boundary.b,
+                self.audio_play_cursor.b,
+                self.audio_video_marker.b,
+                self.audio_karaoke_label.b,
+                self.overlay_handle.b,
+                self.overlay_cross.b,
+                self.overlay_clip_outline.b,
+            ],
+        );
+        s[0] += lut[usize::from(self.warning.b)];
+        s[1] += lut[usize::from(self.error.b)];
+    }
+
     /// Computes mean linear-light blue channel across all palette tokens (zero heap allocations).
     #[inline]
     #[must_use]
     pub fn mean_linear_blue(&self) -> f64 {
-        let lut = color::srgb_to_linear_table();
-        let blues = self.token_blue_channels();
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let (chunks, rem) = blues.as_chunks::<4>();
-        for &[b0, b1, b2, b3] in chunks {
-            s0 += lut[usize::from(b0)];
-            s1 += lut[usize::from(b1)];
-            s2 += lut[usize::from(b2)];
-            s3 += lut[usize::from(b3)];
-        }
-        for &b in rem {
-            s0 += lut[usize::from(b)];
-        }
-        ((s0 + s1) + (s2 + s3)) / (blues.len() as f64)
+        let lut = &srgb_luts().to_linear;
+        let mut s = [0.0_f64; 8];
+        // All 58 scalar tokens matching `token_blue_channels()`.
+        self.sum_ui_blue(lut, &mut s);
+        self.sum_editor_blue(lut, &mut s);
+        (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))) * (1.0 / 58.0)
     }
 }
 
 /// Builds the complete validated [`Palette`] for `theme`.
 #[must_use]
 pub fn palette(theme: ThemeSpec) -> Palette {
+    let luts = srgb_luts();
     match theme {
-        ThemeSpec::Light => enforce_rules(base_light(), BaseTheme::Light, false, 0),
-        ThemeSpec::Dark => enforce_rules(base_dark(), BaseTheme::Dark, false, 0),
-        ThemeSpec::AquaSplash => enforce_rules(base_aqua_splash(), BaseTheme::AquaSplash, false, 0),
+        ThemeSpec::Light => enforce_rules(base_light(), BaseTheme::Light, false, 0, luts),
+        ThemeSpec::Dark => enforce_rules(base_dark(), BaseTheme::Dark, false, 0, luts),
+        ThemeSpec::AquaSplash => {
+            enforce_rules(base_aqua_splash(), BaseTheme::AquaSplash, false, 0, luts)
+        }
         ThemeSpec::EyeComfort { base, strength } => {
             let s = strength.min(100);
             let mut p = match base {
@@ -356,9 +504,9 @@ pub fn palette(theme: ThemeSpec) -> Palette {
                 BaseTheme::AquaSplash => base_aqua_splash(),
             };
             if s > 0 {
-                apply_warm_to_palette(&mut p, s);
+                apply_warm_to_palette(&mut p, s, luts);
             }
-            enforce_rules(p, base, true, s)
+            enforce_rules(p, base, true, s, luts)
         }
     }
 }
@@ -374,6 +522,11 @@ const fn base_light() -> Palette {
         border: Rgba8::rgb(198, 196, 190),
         hover: Rgba8::rgb(226, 232, 238),
         focus_ring: Rgba8::rgb(30, 102, 178),
+        well_bg: Rgba8::rgb(206, 204, 199),
+        well_inner_shadow: Rgba8::rgba(28, 32, 42, 42),
+        elevated_card_bg: Rgba8::rgb(250, 249, 246),
+        elevated_top_highlight: Rgba8::rgba(254, 253, 249, 190),
+        cyber_header_accent: Rgba8::rgb(18, 96, 158),
 
         text_primary: Rgba8::rgb(42, 44, 48),
         text_secondary: Rgba8::rgb(90, 93, 99),
@@ -390,6 +543,9 @@ const fn base_light() -> Palette {
         grid_selected_bg: Rgba8::rgb(204, 232, 218),
         grid_selected_comment_bg: Rgba8::rgb(204, 222, 242),
         grid_active_bg: Rgba8::rgb(222, 236, 246),
+        grid_fold_collapsed_bg: Rgba8::rgb(240, 228, 200),
+        grid_fold_expanded_tint: Rgba8::rgba(46, 118, 196, 24),
+        grid_fold_frame_border: Rgba8::rgb(24, 96, 166),
 
         // Distinct L* steps for deuteranopia/protanopia ΔE >= 20
         grid_cps_ok: Rgba8::rgb(16, 118, 92),    // L* ~44
@@ -411,7 +567,8 @@ const fn base_light() -> Palette {
         audio_waveform: Rgba8::rgb(78, 186, 128),
         audio_waveform_selected: Rgba8::rgb(236, 178, 72),
         audio_selection: Rgba8::rgba(72, 148, 118, 72),
-        audio_inactive: Rgba8::rgba(128, 134, 144, 52),
+        audio_inactive: Rgba8::rgba(98, 116, 168, 106),
+        audio_inactive_border: Rgba8::rgba(142, 166, 224, 210),
         audio_keyframe: Rgba8::rgb(228, 96, 198),
         audio_line_boundary: Rgba8::rgb(118, 152, 214),
         audio_play_cursor: Rgba8::rgb(242, 238, 224),
@@ -446,6 +603,11 @@ const fn base_dark() -> Palette {
         border: Rgba8::rgb(64, 68, 76),
         hover: Rgba8::rgb(48, 52, 60),
         focus_ring: Rgba8::rgb(106, 174, 238),
+        well_bg: Rgba8::rgb(20, 22, 26),
+        well_inner_shadow: Rgba8::rgba(8, 10, 14, 150),
+        elevated_card_bg: Rgba8::rgb(41, 44, 51),
+        elevated_top_highlight: Rgba8::rgba(196, 212, 234, 44),
+        cyber_header_accent: Rgba8::rgb(88, 174, 244),
 
         text_primary: Rgba8::rgb(212, 214, 218),
         text_secondary: Rgba8::rgb(168, 172, 180),
@@ -462,6 +624,9 @@ const fn base_dark() -> Palette {
         grid_selected_bg: Rgba8::rgb(34, 60, 52),
         grid_selected_comment_bg: Rgba8::rgb(30, 48, 68),
         grid_active_bg: Rgba8::rgb(36, 46, 60),
+        grid_fold_collapsed_bg: Rgba8::rgb(58, 48, 36),
+        grid_fold_expanded_tint: Rgba8::rgba(98, 168, 240, 26),
+        grid_fold_frame_border: Rgba8::rgb(98, 168, 240),
 
         grid_cps_ok: Rgba8::rgb(108, 214, 168),
         grid_cps_warn: Rgba8::rgb(238, 186, 86),
@@ -482,7 +647,8 @@ const fn base_dark() -> Palette {
         audio_waveform: Rgba8::rgb(86, 194, 138),
         audio_waveform_selected: Rgba8::rgb(242, 188, 86),
         audio_selection: Rgba8::rgba(82, 162, 128, 72),
-        audio_inactive: Rgba8::rgba(136, 142, 152, 52),
+        audio_inactive: Rgba8::rgba(104, 122, 176, 108),
+        audio_inactive_border: Rgba8::rgba(148, 174, 232, 212),
         audio_keyframe: Rgba8::rgb(232, 112, 204),
         audio_line_boundary: Rgba8::rgb(128, 162, 224),
         audio_play_cursor: Rgba8::rgb(238, 234, 220),
@@ -517,6 +683,11 @@ const fn base_aqua_splash() -> Palette {
         border: Rgba8::rgb(184, 210, 209),
         hover: Rgba8::rgb(218, 239, 239),
         focus_ring: Rgba8::rgb(22, 118, 124),
+        well_bg: Rgba8::rgb(204, 217, 216),
+        well_inner_shadow: Rgba8::rgba(20, 56, 60, 40),
+        elevated_card_bg: Rgba8::rgb(249, 254, 252),
+        elevated_top_highlight: Rgba8::rgba(254, 254, 251, 210),
+        cyber_header_accent: Rgba8::rgb(20, 134, 142),
 
         text_primary: Rgba8::rgb(22, 44, 45),
         text_secondary: Rgba8::rgb(64, 96, 98),
@@ -533,6 +704,9 @@ const fn base_aqua_splash() -> Palette {
         grid_selected_bg: Rgba8::rgb(206, 236, 238),
         grid_selected_comment_bg: Rgba8::rgb(210, 227, 246),
         grid_active_bg: Rgba8::rgb(218, 242, 243),
+        grid_fold_collapsed_bg: Rgba8::rgb(244, 232, 204),
+        grid_fold_expanded_tint: Rgba8::rgba(24, 126, 134, 24),
+        grid_fold_frame_border: Rgba8::rgb(24, 126, 134),
 
         // Tuned via CVD-safe Lab coordinates inside `enforce_rules`.
         grid_cps_ok: Rgba8::rgb(86, 108, 22),
@@ -554,7 +728,8 @@ const fn base_aqua_splash() -> Palette {
         audio_waveform: Rgba8::rgb(64, 186, 148),
         audio_waveform_selected: Rgba8::rgb(236, 178, 72),
         audio_selection: Rgba8::rgba(48, 156, 154, 72),
-        audio_inactive: Rgba8::rgba(118, 138, 140, 52),
+        audio_inactive: Rgba8::rgba(88, 124, 166, 104),
+        audio_inactive_border: Rgba8::rgba(130, 178, 222, 210),
         audio_keyframe: Rgba8::rgb(228, 96, 198),
         audio_line_boundary: Rgba8::rgb(98, 156, 206),
         audio_play_cursor: Rgba8::rgb(245, 240, 224),
@@ -578,9 +753,13 @@ const fn base_aqua_splash() -> Palette {
     }
 }
 
-fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
+fn apply_warm_to_palette(p: &mut Palette, strength: u8, luts: &SrgbLuts) {
     let tf = WarmTransform::new(strength);
-    let w = |c: Rgba8| tf.apply(c);
+    let w = |c: Rgba8| tf.apply_with_lut(c, luts);
+    let orig_panel = p.panel_bg;
+    let orig_toolbar = p.toolbar_bg;
+    let orig_sel = p.selection_bg;
+    let orig_text_inv = p.text_inverse;
     p.window_bg = w(p.window_bg);
     p.panel_bg = w(p.panel_bg);
     p.menu_bg = w(p.menu_bg);
@@ -589,19 +768,41 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     p.border = w(p.border);
     p.hover = w(p.hover);
     p.focus_ring = w(p.focus_ring);
+    p.well_bg = w(p.well_bg);
+    p.well_inner_shadow = w(p.well_inner_shadow);
+    p.elevated_card_bg = w(p.elevated_card_bg);
+    p.elevated_top_highlight = w(p.elevated_top_highlight);
+    p.cyber_header_accent = w(p.cyber_header_accent);
     p.text_primary = w(p.text_primary);
     p.text_secondary = w(p.text_secondary);
     p.text_disabled = w(p.text_disabled);
     p.text_inverse = w(p.text_inverse);
     p.selection_bg = w(p.selection_bg);
-    p.selection_text = w(p.selection_text);
+    p.selection_text = if p.selection_text == orig_text_inv {
+        p.text_inverse
+    } else {
+        w(p.selection_text)
+    };
     p.active_line_bg = w(p.active_line_bg);
-    p.grid_bg = w(p.grid_bg);
+    p.grid_bg = if p.grid_bg == orig_panel {
+        p.panel_bg
+    } else if p.grid_bg == orig_toolbar {
+        p.toolbar_bg
+    } else {
+        w(p.grid_bg)
+    };
     p.grid_zebra_bg = w(p.grid_zebra_bg);
     p.grid_comment_bg = w(p.grid_comment_bg);
-    p.grid_selected_bg = w(p.grid_selected_bg);
+    p.grid_selected_bg = if p.grid_selected_bg == orig_sel {
+        p.selection_bg
+    } else {
+        w(p.grid_selected_bg)
+    };
     p.grid_selected_comment_bg = w(p.grid_selected_comment_bg);
     p.grid_active_bg = w(p.grid_active_bg);
+    p.grid_fold_collapsed_bg = w(p.grid_fold_collapsed_bg);
+    p.grid_fold_expanded_tint = w(p.grid_fold_expanded_tint);
+    p.grid_fold_frame_border = w(p.grid_fold_frame_border);
     // Note: `grid_overlap` and `grid_cps_*` are synthesized with CVD-safe Lab coordinates in
     // `enforce_rules`, so we skip redundant warming here.
     p.syntax_brace = w(p.syntax_brace);
@@ -617,6 +818,7 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     p.audio_waveform_selected = w(p.audio_waveform_selected);
     p.audio_selection = w(p.audio_selection);
     p.audio_inactive = w(p.audio_inactive);
+    p.audio_inactive_border = w(p.audio_inactive_border);
     p.audio_keyframe = w(p.audio_keyframe);
     p.audio_line_boundary = w(p.audio_line_boundary);
     p.audio_play_cursor = w(p.audio_play_cursor);
@@ -634,82 +836,179 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
 
 /// Enforces every readability, chroma, zebra, and CVD-separation invariant via CIELAB nudging.
 #[allow(clippy::too_many_lines)]
-fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u8) -> Palette {
+fn enforce_rules(
+    mut p: Palette,
+    base: BaseTheme,
+    eye_comfort: bool,
+    strength: u8,
+    luts: &SrgbLuts,
+) -> Palette {
+    // Precomputed sRGB outputs for fixed CVD-safe Lab coordinates (step 5) avoid 4 Lab->sRGB
+    // conversions per `palette()` call while keeping >= 20 ΔE across normal/deutan/protan.
+    const BASE_STATUS_LIGHT: [Rgba8; 4] = [
+        Rgba8::rgb(0, 126, 140),  // Lab(48, -24, -16)
+        Rgba8::rgb(162, 116, 20), // Lab(52, 10, 54)
+        Rgba8::rgb(115, 16, 33),  // Lab(24, 42, 18)
+        Rgba8::rgb(45, 30, 83),   // Lab(16, 22, -30)
+    ];
+    const BASE_STATUS_DARK: [Rgba8; 4] = [
+        Rgba8::rgb(98, 209, 221),  // Lab(78, -28, -16)
+        Rgba8::rgb(247, 196, 105), // Lab(82, 8, 52)
+        Rgba8::rgb(208, 92, 94),   // Lab(54, 46, 22)
+        Rgba8::rgb(119, 97, 166),  // Lab(46, 24, -34)
+    ];
+
     // 1. Cap large surfaces chroma <= 11.5 (strictly <= 12.0) and avoid pure white/black.
+    // Reuse `capped_win` / `capped_grid` when surfaces match pre-cap `window_bg` or `grid_bg`
+    // (clipped Light/Aqua EyeComfort whites, Aqua `panel_bg`, Dark `toolbar_bg`).
+    let pre_cap_win = p.window_bg;
+    let pre_cap_grid = p.grid_bg;
+    let (capped_win, win_lab) = cap_chroma_with_lab(pre_cap_win, 11.2, luts);
+    let (capped_grid, g_lab) = if pre_cap_grid == pre_cap_win {
+        (capped_win, win_lab)
+    } else {
+        cap_chroma_with_lab(pre_cap_grid, 11.2, luts)
+    };
+    p.window_bg = capped_win;
+    p.grid_bg = capped_grid;
     for surf in [
-        &mut p.window_bg,
         &mut p.panel_bg,
         &mut p.menu_bg,
         &mut p.toolbar_bg,
         &mut p.dialog_bg,
-        &mut p.grid_bg,
-        &mut p.grid_zebra_bg,
-        &mut p.audio_bg,
+        &mut p.elevated_card_bg,
     ] {
-        *surf = cap_chroma(*surf, 11.2);
+        if *surf == pre_cap_win {
+            *surf = capped_win;
+        } else if *surf == pre_cap_grid {
+            *surf = capped_grid;
+        } else {
+            *surf = cap_chroma_with_lut(*surf, 11.2, luts);
+        }
     }
+    p.audio_bg = cap_chroma_with_lut(p.audio_bg, 11.2, luts);
 
     // 2. Enforce grid zebra ΔL* in [2.3, 3.7] (strictly inside 2..=4).
-    let g_lab = rgba_to_lab(p.grid_bg);
     let target_zebra_l = match base {
         BaseTheme::Light | BaseTheme::AquaSplash => (g_lab.l - 3.0).max(60.0),
         BaseTheme::Dark => (g_lab.l + 3.0).min(40.0),
     };
-    let z_lab = rgba_to_lab(p.grid_zebra_bg);
-    p.grid_zebra_bg = cap_chroma(
-        lab_to_rgba(
-            Lab {
-                l: target_zebra_l,
-                a: z_lab.a,
-                b: z_lab.b,
-            },
-            255,
-        ),
-        11.2,
+    let mut z_lab = rgba_to_lab_with_lut(p.grid_zebra_bg, luts);
+    let z_c = z_lab.chroma();
+    if z_c > 11.2 {
+        let s = 11.2 / z_c;
+        z_lab.a *= s;
+        z_lab.b *= s;
+    }
+    p.grid_zebra_bg = lab_to_rgba_with_lut(
+        Lab {
+            l: target_zebra_l,
+            a: z_lab.a,
+            b: z_lab.b,
+        },
+        255,
+        luts,
     );
+
+    let win_lum = relative_luminance_with_lut(p.window_bg, luts);
+    let grid_lum = if p.grid_bg == p.window_bg {
+        win_lum
+    } else {
+        relative_luminance_with_lut(p.grid_bg, luts)
+    };
+
+    // 2b. Cap `well_bg` chroma & preserve Tier 0 recessed separation under EyeComfort compression.
+    let mut well_lum = None;
+    if eye_comfort {
+        let pre_well_lum = relative_luminance_with_lut(p.well_bg, luts);
+        if base != BaseTheme::Dark && pre_well_lum > win_lum * 0.92 {
+            let mut well_lab = rgba_to_lab_with_lut(p.well_bg, luts);
+            let target_l = well_lab.l.min((win_lab.l - 4.0).max(8.0));
+            let w_c = well_lab.chroma();
+            if w_c > 11.2 {
+                let s = 11.2 / w_c;
+                well_lab.a *= s;
+                well_lab.b *= s;
+            }
+            p.well_bg = lab_to_rgba_with_lut(
+                Lab {
+                    l: target_l,
+                    a: well_lab.a,
+                    b: well_lab.b,
+                },
+                255,
+                luts,
+            );
+        } else {
+            let capped = cap_chroma_with_lut(p.well_bg, 11.2, luts);
+            if capped == p.well_bg {
+                well_lum = Some(pre_well_lum);
+            }
+            p.well_bg = capped;
+        }
+    }
 
     // 3. Body text contrast band: 7..=13 normal, 7..=10 in EyeComfort.
     let body_max = if eye_comfort { 9.8 } else { 12.5 };
-    p.text_primary = nudge_contrast(p.text_primary, p.window_bg, 7.2, body_max);
-    p.text_primary = nudge_contrast(p.text_primary, p.grid_bg, 7.1, body_max);
+    p.text_primary = nudge_contrast_with_bg_lum(p.text_primary, win_lum, 7.2, body_max, luts);
+    p.text_primary = nudge_contrast_with_bg_lum(p.text_primary, grid_lum, 7.1, body_max, luts);
     p.syntax_plain = p.text_primary;
-    if contrast(p.text_primary, p.grid_selected_comment_bg) < 7.1 {
+    let text_lum = relative_luminance_with_lut(p.text_primary, luts);
+    if contrast_from_luminance(
+        text_lum,
+        relative_luminance_with_lut(p.grid_selected_comment_bg, luts),
+    ) < 7.1
+    {
         p.grid_selected_comment_bg =
-            nudge_contrast(p.grid_selected_comment_bg, p.text_primary, 7.2, 13.0);
+            nudge_contrast_with_bg_lum(p.grid_selected_comment_bg, text_lum, 7.2, 13.0, luts);
     }
-    let (sec_bg, dis_bg, sec_max, dis_max) = if base == BaseTheme::Dark {
+    let (sec_lum, dis_lum, sec_max, dis_max) = if base == BaseTheme::Dark {
         // Dark second-sub columns (`text_secondary`/`text_disabled`) sit above dark backgrounds;
         // passing WCAG contrast against the single brightest dark surface among `window_bg`,
         // `grid_selected_bg`, and `grid_active_bg` satisfies all three in one nudge pass.
-        let lw = relative_luminance(p.window_bg);
-        let ls = relative_luminance(p.grid_selected_bg);
-        let la = relative_luminance(p.grid_active_bg);
-        let brightest = if ls >= lw && ls >= la {
-            p.grid_selected_bg
-        } else if la >= lw {
-            p.grid_active_bg
-        } else {
-            p.window_bg
-        };
+        let ls = relative_luminance_with_lut(p.grid_selected_bg, luts);
+        let la = relative_luminance_with_lut(p.grid_active_bg, luts);
+        let brightest = win_lum.max(ls).max(la);
         (brightest, brightest, 9.5, 7.0)
     } else {
-        (p.window_bg, p.window_bg, 7.5, 4.4)
+        (win_lum, win_lum, 7.5, 4.4)
     };
-    p.text_secondary = nudge_contrast(p.text_secondary, sec_bg, 4.7, sec_max);
-    p.text_disabled = nudge_contrast(p.text_disabled, dis_bg, 3.2, dis_max);
+    p.text_secondary = nudge_contrast_with_bg_lum(p.text_secondary, sec_lum, 4.7, sec_max, luts);
+    p.text_disabled = nudge_contrast_with_bg_lum(p.text_disabled, dis_lum, 3.2, dis_max, luts);
     if base == BaseTheme::AquaSplash {
         // Aqua Splash pairs light `#FFFEF9` selection text on mid-teal `#227E84`, while light
         // `grid_selected_bg` (`#CEECEE`) renders grid text with `text_primary`.
-        p.selection_text = nudge_contrast(p.selection_text, p.selection_bg, 4.7, 13.0);
-        if contrast(p.selection_text, p.selection_bg) < 4.55 {
-            p.selection_bg = nudge_contrast(p.selection_bg, p.selection_text, 4.7, 13.0);
+        let sel_bg_lum = relative_luminance_with_lut(p.selection_bg, luts);
+        p.selection_text =
+            nudge_contrast_with_bg_lum(p.selection_text, sel_bg_lum, 4.7, 13.0, luts);
+        let sel_txt_lum = relative_luminance_with_lut(p.selection_text, luts);
+        if contrast_from_luminance(sel_txt_lum, sel_bg_lum) < 4.55 {
+            p.selection_bg =
+                nudge_contrast_with_bg_lum(p.selection_bg, sel_txt_lum, 4.7, 13.0, luts);
         }
     } else {
-        p.selection_text = nudge_contrast(p.selection_text, p.selection_bg, 7.2, 13.0);
-        p.selection_text = nudge_contrast(p.selection_text, p.grid_selected_bg, 7.2, 13.0);
+        p.selection_text = nudge_contrast_with_bg_lum(
+            p.selection_text,
+            relative_luminance_with_lut(p.selection_bg, luts),
+            7.2,
+            13.0,
+            luts,
+        );
+        p.selection_text = nudge_contrast_with_bg_lum(
+            p.selection_text,
+            relative_luminance_with_lut(p.grid_selected_bg, luts),
+            7.2,
+            13.0,
+            luts,
+        );
     }
 
     // 4. All syntax tokens & accents >= 3.2:1 on their background.
+    let panel_lum = if p.panel_bg == p.window_bg {
+        win_lum
+    } else {
+        relative_luminance_with_lut(p.panel_bg, luts)
+    };
     for tok in [
         &mut p.syntax_brace,
         &mut p.syntax_tag_name,
@@ -720,89 +1019,80 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
         &mut p.syntax_drawing,
         &mut p.syntax_error,
     ] {
-        *tok = nudge_contrast(*tok, p.panel_bg, 3.3, 12.0);
+        *tok = nudge_contrast_with_bg_lum(*tok, panel_lum, 3.3, 12.0, luts);
     }
-    p.focus_ring = nudge_contrast(p.focus_ring, p.window_bg, 3.3, 12.0);
-    p.warning = nudge_contrast(p.warning, p.window_bg, 3.3, 12.0);
-    p.error = nudge_contrast(p.error, p.window_bg, 3.3, 12.0);
+    p.focus_ring = nudge_contrast_with_bg_lum(p.focus_ring, win_lum, 3.3, 12.0, luts);
+    let dialog_lum = if p.dialog_bg == p.window_bg {
+        win_lum
+    } else {
+        relative_luminance_with_lut(p.dialog_bg, luts)
+    };
+    if contrast_from_luminance(
+        relative_luminance_with_lut(p.cyber_header_accent, luts),
+        dialog_lum,
+    ) < 3.1
+    {
+        p.cyber_header_accent =
+            nudge_contrast_with_bg_lum(p.cyber_header_accent, dialog_lum, 3.1, 12.0, luts);
+    }
+    if contrast_from_luminance(
+        relative_luminance_with_lut(p.grid_fold_frame_border, luts),
+        grid_lum,
+    ) < 3.1
+    {
+        p.grid_fold_frame_border =
+            nudge_contrast_with_bg_lum(p.grid_fold_frame_border, grid_lum, 3.1, 12.0, luts);
+    }
+    let resolved_well_lum =
+        well_lum.unwrap_or_else(|| relative_luminance_with_lut(p.well_bg, luts));
+    if contrast_from_luminance(text_lum, resolved_well_lum) < 4.7 {
+        p.well_bg = nudge_contrast_with_bg_lum(p.well_bg, text_lum, 4.8, 13.5, luts);
+    }
+    if p.elevated_card_bg != p.window_bg
+        && contrast_from_luminance(
+            text_lum,
+            relative_luminance_with_lut(p.elevated_card_bg, luts),
+        ) < 4.7
+    {
+        p.elevated_card_bg =
+            nudge_contrast_with_bg_lum(p.elevated_card_bg, text_lum, 4.8, 13.5, luts);
+    }
+    if contrast_from_luminance(
+        text_lum,
+        relative_luminance_with_lut(p.grid_fold_collapsed_bg, luts),
+    ) < 4.7
+    {
+        p.grid_fold_collapsed_bg =
+            nudge_contrast_with_bg_lum(p.grid_fold_collapsed_bg, text_lum, 4.8, 13.0, luts);
+    }
+    p.warning = nudge_contrast_with_bg_lum(p.warning, win_lum, 3.3, 12.0, luts);
+    p.error = nudge_contrast_with_bg_lum(p.error, win_lum, 3.3, 12.0, luts);
 
     // 5. CVD-safe lightness + blue-yellow (b*) separation for CPS ok / warn / error / overlap:
-    // Every pair differs by >= 20 ΔE under normal vision, deuteranopia, AND protanopia while
-    // keeping contrast >= 3.1:1 against `grid_bg`.
-    let (ok_lab, warn_lab, err_lab, over_lab) = match base {
-        BaseTheme::Light | BaseTheme::AquaSplash => (
-            Lab {
-                l: 48.0,
-                a: -24.0,
-                b: -16.0,
-            },
-            Lab {
-                l: 52.0,
-                a: 10.0,
-                b: 54.0,
-            },
-            Lab {
-                l: 24.0,
-                a: 42.0,
-                b: 18.0,
-            },
-            Lab {
-                l: 16.0,
-                a: 22.0,
-                b: -30.0,
-            },
-        ),
-        BaseTheme::Dark => (
-            Lab {
-                l: 78.0,
-                a: -28.0,
-                b: -16.0,
-            },
-            Lab {
-                l: 82.0,
-                a: 8.0,
-                b: 52.0,
-            },
-            Lab {
-                l: 54.0,
-                a: 46.0,
-                b: 22.0,
-            },
-            Lab {
-                l: 46.0,
-                a: 24.0,
-                b: -34.0,
-            },
-        ),
+    let base_statuses = match base {
+        BaseTheme::Light | BaseTheme::AquaSplash => BASE_STATUS_LIGHT,
+        BaseTheme::Dark => BASE_STATUS_DARK,
     };
-    let status_warm = if eye_comfort && strength > 0 {
-        Some(WarmTransform::new(strength / 2))
+    let [mut s_ok, mut s_warn, mut s_err, mut s_over] = if eye_comfort && strength > 0 {
+        let tf = WarmTransform::new(strength / 2);
+        [
+            tf.apply_with_lut(base_statuses[0], luts),
+            tf.apply_with_lut(base_statuses[1], luts),
+            tf.apply_with_lut(base_statuses[2], luts),
+            tf.apply_with_lut(base_statuses[3], luts),
+        ]
     } else {
-        None
+        base_statuses
     };
-    let to_status = |lab: Lab| {
-        let raw = lab_to_rgba(lab, 255);
-        match status_warm {
-            Some(tf) => tf.apply(raw),
-            None => raw,
-        }
-    };
-    p.grid_cps_ok = to_status(ok_lab);
-    p.grid_cps_warn = to_status(warn_lab);
-    p.grid_cps_error = to_status(err_lab);
-    p.grid_overlap = to_status(over_lab);
-
-    // Ensure all four status colors pass >= 3.05:1 on `grid_bg`.
-    for status in [
-        &mut p.grid_cps_ok,
-        &mut p.grid_cps_warn,
-        &mut p.grid_cps_error,
-        &mut p.grid_overlap,
-    ] {
-        if contrast(*status, p.grid_bg) < 3.05 {
-            *status = nudge_contrast(*status, p.grid_bg, 3.1, 12.0);
+    for status in [&mut s_ok, &mut s_warn, &mut s_err, &mut s_over] {
+        if contrast_from_luminance(relative_luminance_with_lut(*status, luts), grid_lum) < 3.05 {
+            *status = nudge_contrast_with_bg_lum(*status, grid_lum, 3.1, 12.0, luts);
         }
     }
+    p.grid_cps_ok = s_ok;
+    p.grid_cps_warn = s_warn;
+    p.grid_cps_error = s_err;
+    p.grid_overlap = s_over;
 
     p
 }
@@ -916,6 +1206,8 @@ mod tests {
             ("menu_bg", p.menu_bg),
             ("toolbar_bg", p.toolbar_bg),
             ("dialog_bg", p.dialog_bg),
+            ("well_bg", p.well_bg),
+            ("elevated_card_bg", p.elevated_card_bg),
             ("grid_bg", p.grid_bg),
             ("grid_zebra_bg", p.grid_zebra_bg),
             ("audio_bg", p.audio_bg),
@@ -1161,6 +1453,112 @@ mod tests {
                 assert_ne!(p.grid_selected_comment_bg, p.grid_comment_bg);
                 assert_ne!(p.grid_selected_comment_bg, p.grid_active_bg);
             }
+        }
+    }
+
+    #[test]
+    fn w18_elevation_audio_inactive_and_folding_tokens_satisfy_wcag_and_distinctness() {
+        for base in [BaseTheme::Light, BaseTheme::Dark, BaseTheme::AquaSplash] {
+            let base_spec = match base {
+                BaseTheme::Light => ThemeSpec::Light,
+                BaseTheme::Dark => ThemeSpec::Dark,
+                BaseTheme::AquaSplash => ThemeSpec::AquaSplash,
+            };
+            for spec in [
+                base_spec,
+                ThemeSpec::EyeComfort { base, strength: 60 },
+                ThemeSpec::EyeComfort {
+                    base,
+                    strength: 100,
+                },
+            ] {
+                let p = palette(spec);
+
+                // 4-tier luminance hierarchy: Tier 0 well is strictly recessed below Tier 1
+                // window_bg across all themes & Eye Comfort strengths; Tier 2 elevated_card_bg
+                // rises strictly above Tier 1 on Dark (all strengths) and standard Light/Aqua
+                // (while EyeComfort Light/Aqua caps bright white-point clipping cleanly).
+                let l_well = relative_luminance(p.well_bg);
+                let l_win = relative_luminance(p.window_bg);
+                let l_elev = relative_luminance(p.elevated_card_bg);
+                assert!(
+                    l_well < l_win,
+                    "{spec:?}: Tier 0 well_bg must be darker/recessed below window_bg: well={l_well:.4}, win={l_win:.4}"
+                );
+                if base == BaseTheme::Dark || !spec.is_eye_comfort() {
+                    assert!(
+                        l_win < l_elev,
+                        "{spec:?}: Tier 2 elevated_card_bg must rise above window_bg: win={l_win:.4}, elev={l_elev:.4}"
+                    );
+                } else {
+                    assert!(
+                        l_win <= l_elev,
+                        "{spec:?}: Tier 2 elevated_card_bg must not sink below window_bg: win={l_win:.4}, elev={l_elev:.4}"
+                    );
+                }
+                assert!(
+                    contrast(p.text_primary, p.well_bg) >= 4.5,
+                    "{spec:?}: text_primary on well_bg below WCAG AA"
+                );
+                assert!(
+                    contrast(p.text_primary, p.elevated_card_bg) >= 4.5,
+                    "{spec:?}: text_primary on elevated_card_bg below WCAG AA"
+                );
+                assert!(
+                    contrast(p.cyber_header_accent, p.dialog_bg) >= 3.0,
+                    "{spec:?}: cyber_header_accent below 3.0:1 on dialog_bg"
+                );
+
+                // W18-UI-10: audio inactive wash alpha in 96..=118 + crisp border.
+                assert!(
+                    (96..=118).contains(&p.audio_inactive.a),
+                    "{spec:?}: audio_inactive alpha {} not in 96..=118",
+                    p.audio_inactive.a
+                );
+                assert!(
+                    p.audio_inactive_border.a >= 180,
+                    "{spec:?}: audio_inactive_border alpha {} too faint",
+                    p.audio_inactive_border.a
+                );
+
+                // W18-UI-17: folding tokens contrast & distinctness.
+                assert!(
+                    contrast(p.text_primary, p.grid_fold_collapsed_bg) >= 4.5,
+                    "{spec:?}: text_primary on grid_fold_collapsed_bg below WCAG AA"
+                );
+                assert!(
+                    contrast(p.grid_fold_frame_border, p.grid_bg) >= 3.0,
+                    "{spec:?}: grid_fold_frame_border below 3.0:1 on grid_bg"
+                );
+                assert_ne!(p.grid_fold_collapsed_bg, p.grid_bg);
+                assert_ne!(p.grid_fold_collapsed_bg, p.grid_zebra_bg);
+                assert_ne!(p.grid_fold_collapsed_bg, p.grid_comment_bg);
+                assert_ne!(p.grid_fold_collapsed_bg, p.grid_selected_bg);
+                assert_ne!(p.grid_fold_collapsed_bg, p.grid_active_bg);
+            }
+        }
+    }
+
+    #[test]
+    fn mean_linear_blue_matches_token_array_across_themes() {
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 100,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 100,
+            },
+        ] {
+            let p = palette(spec);
+            let blues = p.token_blue_channels();
+            let exact_mean: f64 =
+                blues.iter().map(|&b| srgb_u8_to_linear(b)).sum::<f64>() / (blues.len() as f64);
+            assert!((p.mean_linear_blue() - exact_mean).abs() < 1e-14);
         }
     }
 }

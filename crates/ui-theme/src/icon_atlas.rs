@@ -620,6 +620,60 @@ impl IconSlot<'_> {
     ) {
         self.arc(cx, cy, rx, ry, 0.0, TAU, width, color);
     }
+
+    /// Paints a seamless, exact-SDF regular 5-pointed star pointing straight up in `0..16` icon
+    /// coordinates.
+    pub fn fill_star(&mut self, cx: f32, cy: f32, outer_r: f32, inner_r: f32, color: Color32) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !outer_r.is_finite()
+            || !inner_r.is_finite()
+            || outer_r <= 0.0
+            || inner_r <= 0.0
+        {
+            return;
+        }
+        let r_max = outer_r.max(inner_r);
+        let sector = TAU / 5.0;
+        let half_sector = sector * 0.5;
+        let (sin36, cos36) = half_sector.sin_cos();
+        let bx = inner_r * cos36;
+        let by = inner_r * sin36;
+        let ex = bx - outer_r;
+        let ey = by;
+        let inv_len_sq = 1.0 / (ex * ex + ey * ey).max(1e-6);
+        let inv_len = inv_len_sq.sqrt();
+
+        self.shade_sdf_bbox(
+            color,
+            cx - r_max,
+            cy - r_max,
+            cx + r_max,
+            cy + r_max,
+            |x, y| {
+                let px = x - cx;
+                let py = y - cy;
+                let len = px.hypot(py);
+                if len <= 1e-6 {
+                    return -(outer_r * by) * inv_len;
+                }
+                let theta = px.atan2(-py);
+                let folded = ((theta + half_sector).rem_euclid(sector) - half_sector).abs();
+                let (sf, cf) = folded.sin_cos();
+                let u = len * cf;
+                let v = len * sf;
+
+                let dx = u - outer_r;
+                let dy = v;
+                let t = ((dx * ex + dy * ey) * inv_len_sq).clamp(0.0, 1.0);
+                let rx = dx - ex * t;
+                let ry = dy - ey * t;
+                let dist = (rx * rx + ry * ry).sqrt();
+                let cross = ex * dy - ey * dx;
+                if cross > 0.0 { -dist } else { dist }
+            },
+        );
+    }
 }
 
 /// Computes the UV rectangle for `slot` out of `slot_count` in a horizontal sprite atlas.
@@ -820,5 +874,26 @@ mod tests {
         assert!((uv.max.x - (23.5 / 48.0)).abs() < 1e-6);
         assert!((uv.min.y - (48.5 / 72.0)).abs() < 1e-6);
         assert!((uv.max.y - (71.5 / 72.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_star_renders_symmetric_seamless_five_point_star() {
+        let mut atlas = IconAtlasBuilder::new(1, 32);
+        let gold = Color32::from_rgb(242, 196, 68);
+        atlas
+            .slot(0)
+            .fill_star(8.0, 8.0, 4.0, 4.0 * 0.381_966, gold);
+        let img = atlas.into_color_image();
+        // Center must be solidly filled.
+        assert_eq!(img.pixels[16 * 32 + 16], gold);
+        // Upper vertical star arm (row 12 = y ~ 6.25, ~2 px wide) must be solidly filled, while
+        // far corners (0, 0) remain transparent.
+        assert_eq!(img.pixels[0], Color32::TRANSPARENT);
+        assert!(img.pixels[12 * 32 + 15].a() > 200);
+        assert!(img.pixels[12 * 32 + 16].a() > 200);
+        // Horizontal mirror symmetry around x=16 (col 15 vs col 16 at sample row 14).
+        let left_a = img.pixels[14 * 32 + 10].a();
+        let right_a = img.pixels[14 * 32 + 21].a();
+        assert!(left_a.abs_diff(right_a) <= 2);
     }
 }

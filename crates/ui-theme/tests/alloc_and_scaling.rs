@@ -5,7 +5,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Instant;
 use theme::{BaseTheme, Rgba8, ThemeSpec};
-use ui_theme::{one_px_stroke, resolve_theme_spec, rgba, snap_px};
+use ui_theme::{
+    eval_modal_open_spring, eval_popup_open_spring, eval_tab_transition_spring, eval_toggle_spring,
+    one_px_stroke, resolve_theme_spec, rgba, snap_px, snap_rect_px,
+};
 
 struct CountingAlloc;
 
@@ -35,14 +38,17 @@ fn allocs() -> usize {
 fn hot_path_zero_alloc() {
     let prefs = AppearancePrefs::default();
     let c = Rgba8::rgb(220, 200, 180);
+    let sample_rect =
+        egui::Rect::from_min_max(egui::Pos2::new(10.3, 20.7), egui::Pos2::new(200.4, 80.1));
 
     let before = allocs();
     for m in 0..1440u16 {
         let spec = resolve_theme_spec(&prefs, true, m);
         let col = rgba(c);
         let snapped = snap_px(f32::from(m) + 0.3, 1.5);
+        let snapped_r = snap_rect_px(sample_rect, 1.5);
         let stroke = one_px_stroke(c, 1.5);
-        let _ = std::hint::black_box((spec, col, snapped, stroke));
+        let _ = std::hint::black_box((spec, col, snapped, snapped_r, stroke));
     }
     let after = allocs();
     assert_eq!(
@@ -50,6 +56,62 @@ fn hot_path_zero_alloc() {
         0,
         "ui-theme hot-path helpers allocated {} times",
         after - before
+    );
+
+    // Settled W18 critically damped springs must allocate 0 bytes across steady-state frames.
+    let ctx = egui::Context::default();
+    let m_id = egui::Id::unique("alloc_modal");
+    let p_id = egui::Id::unique("alloc_popup");
+    let tab_id = egui::Id::unique("alloc_tab");
+    let toggle_id = egui::Id::unique("alloc_toggle");
+    for _ in 0..12 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(200.0, 100.0),
+                )),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| {
+                let _ = eval_modal_open_spring(ui.ctx(), m_id, true);
+                let _ = eval_popup_open_spring(ui.ctx(), p_id, true);
+                let _ = eval_tab_transition_spring(ui.ctx(), tab_id, 2);
+                let _ = eval_toggle_spring(ui.ctx(), toggle_id, true);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    let mut spring_allocs = 0usize;
+    for _ in 0..10 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(200.0, 100.0),
+                )),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| {
+                let b = allocs();
+                let v = (
+                    eval_modal_open_spring(ui.ctx(), m_id, true),
+                    eval_popup_open_spring(ui.ctx(), p_id, true),
+                    eval_tab_transition_spring(ui.ctx(), tab_id, 2),
+                    eval_toggle_spring(ui.ctx(), toggle_id, true),
+                );
+                let a = allocs();
+                spring_allocs += a - b;
+                let _ = std::hint::black_box(v);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    assert_eq!(
+        spring_allocs, 0,
+        "settled W18 springs allocated {spring_allocs} times during steady frames"
     );
 }
 
