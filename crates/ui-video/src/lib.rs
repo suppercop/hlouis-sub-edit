@@ -25,8 +25,8 @@ use std::fmt::Write as _;
 use theme::{Palette, Rgba8};
 use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
 use ui_theme::{
-    eval_popup_open_spring, eval_toggle_spring, one_px_stroke, paint_cyber_elevation_edges,
-    paint_spring_pill, rgba, snap_px, snap_rect_px, spring_icon_rect, step_spring_button,
+    eval_popup_open_spring, eval_toggle_spring, paint_spring_pill, rgba, snap_px, snap_rect_px,
+    spring_icon_rect, step_spring_button,
 };
 pub use video_geometry::AspectRatioMode;
 use video_geometry::{AEGISUB_ZOOM_TENTHS, Rotation, VideoDisplayState};
@@ -441,8 +441,10 @@ pub struct VideoPanelState {
     pub show_second_sub_on_video: bool,
     second_sub_spring_target: bool,
     second_sub_spring_active: bool,
+    seek_thumb_spring_active: bool,
     speed_popup_anim_active: bool,
     zoom_popup_anim_active: bool,
+    seek_shapes_buf: Vec<Shape>,
     /// Optional interactive 4-corner sign tracker quad drawn/dragged directly over video.
     pub tracker_overlay: Option<TrackerQuadOverlay>,
     pub(crate) tracker_drag_idx: Option<usize>,
@@ -721,8 +723,10 @@ impl VideoPanelState {
             show_second_sub_on_video: false,
             second_sub_spring_target: false,
             second_sub_spring_active: false,
+            seek_thumb_spring_active: false,
             speed_popup_anim_active: false,
             zoom_popup_anim_active: false,
+            seek_shapes_buf: Vec::new(),
             tracker_overlay: None,
             tracker_drag_idx: None,
             tracker_drag_last_video: None,
@@ -1792,6 +1796,47 @@ pub fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
     video_geometry::step_zoom_tenths(current, zoom_in)
 }
 
+/// Paints a Tier 2 Cyber-HUD surface (`elevated_card_bg`, crisp `1 px` border, `1 px` top glass
+/// highlight, and `3/4`-alpha bottom shadow) in a single `painter.extend` batch (`0` extra `ctx` locks).
+#[inline]
+pub(crate) fn paint_cyber_tier2_bar(
+    painter: &egui::Painter,
+    snapped: Rect,
+    ppp: f32,
+    one_px: f32,
+    pal: &Palette,
+) {
+    let rect_shape = Shape::Rect(egui::epaint::RectShape::new(
+        snapped,
+        0.0,
+        rgba(pal.elevated_card_bg),
+        Stroke::new(one_px, rgba(pal.border)),
+        egui::StrokeKind::Inside,
+    ));
+    let x0 = snapped.min.x + one_px;
+    let x1 = snapped.max.x - one_px;
+    let top_y = snap_px(snapped.min.y + one_px * 1.5, ppp);
+    let bot_y = snap_px(snapped.max.y - one_px * 1.5, ppp);
+    if x1 <= x0 || bot_y <= top_y {
+        painter.add(rect_shape);
+        return;
+    }
+    let sh = pal.well_inner_shadow;
+    let bot_col =
+        Color32::from_rgba_unmultiplied(sh.r, sh.g, sh.b, ((u16::from(sh.a) * 3) / 4) as u8);
+    painter.extend([
+        rect_shape,
+        Shape::line_segment(
+            [Pos2::new(x0, top_y), Pos2::new(x1, top_y)],
+            Stroke::new(one_px, rgba(pal.elevated_top_highlight)),
+        ),
+        Shape::line_segment(
+            [Pos2::new(x0, bot_y), Pos2::new(x1, bot_y)],
+            Stroke::new(one_px, bot_col),
+        ),
+    ]);
+}
+
 /// Renders the complete Aegisub 3.5.1 video panel:
 /// - 9 visual tool icons on the left (8 tools + `?` help) with pressed frame
 /// - Full-fill true-colour video canvas (minimal letterboxing, rotation/flip aware)
@@ -1812,6 +1857,8 @@ pub fn show_video_panel(
     state.left_toolbar_rect = None;
     state.seek_transport_rect = None;
     let ppp = ui.ctx().pixels_per_point();
+    let one_px = 1.0 / ppp.max(0.5);
+    let panel_enabled = ui.is_enabled();
     let frame = pb.current_frame();
     state.current_video_time_ms = pb.current_time_ms();
     let raw_total = supplier.total_frames();
@@ -1842,15 +1889,7 @@ pub fn show_video_panel(
             ppp,
         );
         state.left_toolbar_rect = Some(left_strip_rect);
-        ui.painter()
-            .rect_filled(left_strip_rect, 2.0, rgba(palette.elevated_card_bg));
-        ui.painter().rect_stroke(
-            left_strip_rect,
-            2.0,
-            Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
-            egui::StrokeKind::Inside,
-        );
-        paint_cyber_elevation_edges(ui.painter(), left_strip_rect, palette, 2, 2.0);
+        paint_cyber_tier2_bar(ui.painter(), left_strip_rect, ppp, one_px, palette);
         let left_tb_inner = ui.allocate_ui_with_layout(
             Vec2::new(left_w, canvas_h),
             egui::Layout::top_down(egui::Align::Center),
@@ -1939,7 +1978,7 @@ pub fn show_video_panel(
                         Pos2::new(div_rect.left() + 3.0, div_y),
                         Pos2::new(div_rect.right() - 3.0, div_y),
                     ],
-                    one_px_stroke(palette.border, ppp),
+                    Stroke::new(one_px, rgba(palette.border)),
                 );
 
                 let eye_tip = catalog
@@ -2334,27 +2373,19 @@ pub fn show_video_panel(
         ppp,
     );
     state.seek_transport_rect = Some(transport_strip_rect);
-    ui.painter()
-        .rect_filled(transport_strip_rect, 2.0, rgba(palette.elevated_card_bg));
-    ui.painter().rect_stroke(
-        transport_strip_rect,
-        2.0,
-        Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
-        egui::StrokeKind::Inside,
-    );
-    paint_cyber_elevation_edges(ui.painter(), transport_strip_rect, palette, 2, 2.0);
+    paint_cyber_tier2_bar(ui.painter(), transport_strip_rect, ppp, one_px, palette);
 
     // Row 1 below video: seek track (Tier 0 recessed well) + keyframe ticks + vertical handle thumb.
     let (seek_rect, seek_resp) =
         ui.allocate_exact_size(Vec2::new(seek_w, 16.0), Sense::click_and_drag());
     if state.request_seek_focus {
         state.request_seek_focus = false;
-        if ui.is_enabled() {
+        if panel_enabled {
             seek_resp.request_focus();
         }
     }
     let seek_label = catalog.get("vid-seek-bar").unwrap_or("Video seek bar");
-    seek_resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(frame), seek_label));
+    seek_resp.widget_info(|| WidgetInfo::slider(panel_enabled, f64::from(frame), seek_label));
     let seek_resp = if seek_resp.hovered() {
         seek_resp.on_hover_text(seek_label)
     } else {
@@ -2368,8 +2399,9 @@ pub fn show_video_panel(
         ),
         ppp,
     );
-    sp.rect_filled(track_rect, 0.5, rgba(palette.well_bg));
+    state.seek_shapes_buf.clear();
     if let Some(raw_frac) = state.indexing_progress {
+        sp.rect_filled(track_rect, 0.5, rgba(palette.well_bg));
         let frac = if raw_frac.is_finite() {
             raw_frac.clamp(0.0, 1.0)
         } else {
@@ -2382,14 +2414,23 @@ pub fn show_video_panel(
             paint_indexing_shimmer_mesh(&sp, prog_rect, ui.input(|i| i.time), palette);
         }
         ui.ctx().request_repaint();
+        sp.rect_stroke(
+            track_rect,
+            0.5,
+            Stroke::new(one_px, rgba(palette.border)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        state
+            .seek_shapes_buf
+            .push(Shape::Rect(egui::epaint::RectShape::new(
+                track_rect,
+                0.5,
+                rgba(palette.well_bg),
+                Stroke::new(one_px, rgba(palette.border)),
+                egui::StrokeKind::Inside,
+            )));
     }
-    sp.rect_stroke(
-        track_rect,
-        0.5,
-        Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
-        egui::StrokeKind::Inside,
-    );
-    paint_cyber_elevation_edges(&sp, track_rect, palette, 0, 0.5);
     if seek_resp.has_focus() {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -2400,19 +2441,22 @@ pub fn show_video_panel(
                 },
             );
         });
-        sp.rect_stroke(
-            track_rect.expand(2.0),
-            1.5,
-            Stroke::new(1.5, rgba(palette.focus_ring)),
-            egui::StrokeKind::Outside,
-        );
+        state
+            .seek_shapes_buf
+            .push(Shape::Rect(egui::epaint::RectShape::new(
+                track_rect.expand(2.0),
+                1.5,
+                Color32::TRANSPARENT,
+                Stroke::new(1.5, rgba(palette.focus_ring)),
+                egui::StrokeKind::Outside,
+            )));
     }
 
     // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
     if state.show_keyframes_slider {
-        let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
+        let tick_stroke = Stroke::new(one_px, rgba(palette.audio_keyframe));
         let pb_kfs = pb.keyframes();
         let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
             supplier.keyframes()
@@ -2421,33 +2465,35 @@ pub fn show_video_panel(
         };
         if let Some(kfs) = kfs_slice {
             let step = (kfs.len() / 320).max(1);
+            let tick_top = track_rect.top() + 1.0;
+            let tick_bot = track_rect.bottom() - 1.0;
+            let inv_max_f = 1.0 / (max_f as f32);
+            let tr_left = track_rect.left();
+            let tr_w = track_rect.width();
             for &kf_f in kfs.iter().step_by(step) {
                 if kf_f < total {
-                    let frac = (kf_f as f32) / (max_f as f32);
-                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                    sp.line_segment(
-                        [
-                            Pos2::new(tx, track_rect.top() + 1.0),
-                            Pos2::new(tx, track_rect.bottom() - 1.0),
-                        ],
+                    let tx = snap_px(tr_left + ((kf_f as f32) * inv_max_f) * tr_w, ppp);
+                    state.seek_shapes_buf.push(Shape::line_segment(
+                        [Pos2::new(tx, tick_top), Pos2::new(tx, tick_bot)],
                         tick_stroke,
-                    );
+                    ));
                 }
             }
         } else {
             let kf_stride = (total / 160).max(1);
+            let tick_top = track_rect.top() + 1.0;
+            let tick_bot = track_rect.bottom() - 1.0;
+            let inv_max_f = 1.0 / (max_f as f32);
+            let tr_left = track_rect.left();
+            let tr_w = track_rect.width();
             let mut kf_f = 0u32;
             while kf_f < total {
                 if supplier.is_keyframe(kf_f) {
-                    let frac = (kf_f as f32) / (max_f as f32);
-                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                    sp.line_segment(
-                        [
-                            Pos2::new(tx, track_rect.top() + 1.0),
-                            Pos2::new(tx, track_rect.bottom() - 1.0),
-                        ],
+                    let tx = snap_px(tr_left + ((kf_f as f32) * inv_max_f) * tr_w, ppp);
+                    state.seek_shapes_buf.push(Shape::line_segment(
+                        [Pos2::new(tx, tick_top), Pos2::new(tx, tick_bot)],
                         tick_stroke,
-                    );
+                    ));
                 }
                 kf_f = kf_f.saturating_add(kf_stride);
             }
@@ -2465,15 +2511,22 @@ pub fn show_video_panel(
         ppp,
     );
     let seek_hovered =
-        ui.is_enabled() && (seek_resp.hovered() || seek_resp.dragged() || seek_resp.has_focus());
-    let seek_active_t = step_spring_button(
-        ui,
-        seek_resp.id.with("thumb_spring"),
-        ui.is_enabled(),
-        seek_hovered,
-        ui.is_enabled() && seek_resp.is_pointer_button_down_on(),
-    )
-    .hover_t;
+        panel_enabled && (seek_resp.hovered() || seek_resp.dragged() || seek_resp.has_focus());
+    let seek_down = panel_enabled && seek_resp.is_pointer_button_down_on();
+    let seek_active_t = if seek_hovered || seek_down || state.seek_thumb_spring_active {
+        let sv = step_spring_button(
+            ui,
+            seek_resp.id.with("thumb_spring"),
+            panel_enabled,
+            seek_hovered,
+            seek_down,
+        );
+        state.seek_thumb_spring_active =
+            sv.animating || sv.hover_t > 0.0 || seek_hovered || seek_down;
+        sv.hover_t
+    } else {
+        0.0
+    };
     let thumb_fill = if seek_active_t > 0.0 {
         blend_color(
             rgba(palette.text_secondary),
@@ -2483,13 +2536,16 @@ pub fn show_video_panel(
     } else {
         rgba(palette.text_secondary)
     };
-    sp.rect_filled(thumb_r, 1.0, thumb_fill);
-    sp.rect_stroke(
-        thumb_r,
-        1.0,
-        Stroke::new(1.0 / ppp.max(0.5), rgba(palette.text_primary)),
-        egui::StrokeKind::Inside,
-    );
+    state
+        .seek_shapes_buf
+        .push(Shape::Rect(egui::epaint::RectShape::new(
+            thumb_r,
+            1.0,
+            thumb_fill,
+            Stroke::new(one_px, rgba(palette.text_primary)),
+            egui::StrokeKind::Inside,
+        )));
+    sp.extend(state.seek_shapes_buf.drain(..));
     let max_valid_frame = raw_total.saturating_sub(1);
     let seek_pos_target = |pos: Pos2| -> u32 {
         let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -2497,7 +2553,7 @@ pub fn show_video_panel(
         let target = ((frac * (max_valid_frame as f32)).round() as u32).min(max_valid_frame);
         target
     };
-    if ui.is_enabled() && raw_total > 0 {
+    if panel_enabled && raw_total > 0 {
         if seek_resp.drag_started() {
             state.seek_drag_active = true;
             pb.pause();
@@ -2630,6 +2686,7 @@ pub fn show_video_panel(
             let each_box_w = ((boxes_total_w - gap) * 0.5).floor().max(44.0);
             let box_h = control_h;
 
+            let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
             let can_seek = supplier.total_frames() > 1;
             let cur_ms = pb.current_time_ms();
             let rkey = (
@@ -2640,8 +2697,8 @@ pub fn show_video_panel(
                 state.is_approximate(),
             );
             let time_box_id = ui.make_persistent_id("hlouis_video_time_frame_box");
-            let time_box_focused = ui.ctx().memory(|m| m.has_focus(time_box_id));
             if state.last_readout_key != Some(rkey) {
+                let time_box_focused = ui.ctx().memory(|m| m.has_focus(time_box_id));
                 if !time_box_focused {
                     state.frame_time_buf.clear();
                     let clamped = cur_ms.max(0);
@@ -2701,8 +2758,10 @@ pub fn show_video_panel(
             } else {
                 tf_resp
             };
-            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if can_seek && enter_pressed && (tf_resp.lost_focus() || tf_resp.has_focus()) {
+            if can_seek
+                && (tf_resp.lost_focus() || tf_resp.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
                 if let Some(target_f) =
                     parse_video_seek_input(&state.frame_time_buf, frame, pb, total)
                 {
@@ -2723,7 +2782,7 @@ pub fn show_video_panel(
                 .get("vid-offset-subs-tip")
                 .unwrap_or("Time of this frame relative to start and end of current subs");
             off_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, false, offset_tip));
-            if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+            if has_accesskit {
                 let off_val = state.offset_buf.as_str();
                 ui.ctx().accesskit_node_builder(off_resp.id, |node| {
                     node.set_label(offset_tip);
@@ -2747,30 +2806,32 @@ pub fn show_video_panel(
                 let text_col = rgba(palette.text_primary);
                 let p = ui.painter();
                 let cr = CornerRadius::same(3);
-                p.rect_filled(off_rect, cr, card_fill);
-                p.rect_stroke(
-                    off_rect,
-                    cr,
-                    Stroke::new(1.0, card_bd),
-                    egui::StrokeKind::Inside,
-                );
                 // Top & left crisp inner highlight bevel so the readout card rises subtly off the dock.
                 let bevel_y = snap_px(off_rect.top() + 1.0, ppp);
                 let bevel_x = snap_px(off_rect.left() + 1.0, ppp);
-                p.line_segment(
-                    [
-                        Pos2::new(off_rect.left() + 2.0, bevel_y),
-                        Pos2::new(off_rect.right() - 2.0, bevel_y),
-                    ],
-                    Stroke::new(1.0, top_bevel),
-                );
-                p.line_segment(
-                    [
-                        Pos2::new(bevel_x, off_rect.top() + 2.0),
-                        Pos2::new(bevel_x, off_rect.bottom() - 2.0),
-                    ],
-                    Stroke::new(1.0, top_bevel),
-                );
+                p.extend([
+                    Shape::Rect(egui::epaint::RectShape::new(
+                        off_rect,
+                        cr,
+                        card_fill,
+                        Stroke::new(1.0, card_bd),
+                        egui::StrokeKind::Inside,
+                    )),
+                    Shape::line_segment(
+                        [
+                            Pos2::new(off_rect.left() + 2.0, bevel_y),
+                            Pos2::new(off_rect.right() - 2.0, bevel_y),
+                        ],
+                        Stroke::new(1.0, top_bevel),
+                    ),
+                    Shape::line_segment(
+                        [
+                            Pos2::new(bevel_x, off_rect.top() + 2.0),
+                            Pos2::new(bevel_x, off_rect.bottom() - 2.0),
+                        ],
+                        Stroke::new(1.0, top_bevel),
+                    ),
+                ]);
                 let from_start = cur_ms.saturating_sub(state.active_line_start_ms);
                 let to_end = cur_ms.saturating_sub(state.active_line_end_ms);
                 let epoch = state.crosshair_epoch.sync(ui.ctx());
@@ -2838,7 +2899,7 @@ pub fn show_video_panel(
                 );
                 let btn = egui::Button::new(RichText::new(label).size(10.5).color(text_col))
                     .fill(bg)
-                    .stroke(Stroke::new(1.0 / ppp.max(0.5), border_col))
+                    .stroke(Stroke::new(one_px, border_col))
                     .min_size(Vec2::new(second_sub_w, control_h));
                 let switch_tip = catalog
                     .get("vid-second-sub-switch-tip")
@@ -2881,7 +2942,7 @@ pub fn show_video_panel(
                     state.speed_popup_anim_active = false;
                 }
             }
-            if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+            if has_accesskit {
                 let speed_a11y_label = catalog
                     .get("menu-playback-speed")
                     .unwrap_or("Playback Speed");
@@ -2955,7 +3016,7 @@ pub fn show_video_panel(
                 }
             }
             let zoom_tip = catalog.get("vid-zoom-tip").unwrap_or("Video zoom");
-            if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+            if has_accesskit {
                 ui.ctx()
                     .accesskit_node_builder(zoom_combo.response.id, |node| {
                         node.set_label(zoom_tip);

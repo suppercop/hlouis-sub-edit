@@ -19,8 +19,7 @@ use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::icon_atlas::slot_uv_inset;
 use ui_theme::{
-    paint_cyber_elevation_edges, paint_spring_pill, rgba, snap_px, snap_rect_px, spring_icon_rect,
-    step_spring_button,
+    paint_spring_pill, rgba, snap_px, snap_rect_px, spring_icon_rect, step_spring_button,
 };
 use video_geometry::{Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{
@@ -1811,15 +1810,7 @@ pub(crate) fn show_tool_sub_toolbar(
             ),
             ppp,
         );
-        ui.painter()
-            .rect_filled(sub_rect, 2.0, rgba(pal.elevated_card_bg));
-        ui.painter().rect_stroke(
-            sub_rect,
-            2.0,
-            Stroke::new(1.0 / ppp.max(0.5), rgba(pal.border)),
-            egui::StrokeKind::Inside,
-        );
-        paint_cyber_elevation_edges(ui.painter(), sub_rect, pal, 2, 2.0);
+        crate::paint_cyber_tier2_bar(ui.painter(), sub_rect, ppp, 1.0 / ppp.max(0.5), pal);
     }
     match state.active_tool {
         ActiveVisualTool::Drag => {
