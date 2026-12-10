@@ -1540,12 +1540,53 @@ fn lint_known_tag_args(
         return;
     }
     let trimmed = arg.trim();
-    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+    if !trimmed.starts_with('(') {
+        if !trimmed.starts_with('!') {
+            out.push(Diagnostic {
+                line_index,
+                column: arg_offset + 1,
+                severity: Severity::Error,
+                code: "E_MISSING_PAREN",
+                target: DiagnosticTarget::Text,
+                message_en: format!(
+                    "Tag `\\{tag}` requires arguments enclosed in parentheses `(...)`."
+                ),
+                message_vi: format!(
+                    "Thẻ `\\{tag}` yêu cầu tham số đặt trong cặp ngoặc đơn `(...)`."
+                ),
+                fix: None,
+            });
+        }
         return;
     }
     let lead_ws = arg.len() - arg.trim_start().len();
-    let inner = &trimmed[1..trimmed.len() - 1];
     let inner_offset = arg_offset + lead_ws + 1;
+    let inner = if trimmed.ends_with(')') {
+        &trimmed[1..trimmed.len() - 1]
+    } else if let Some(close_pos) = find_matching_close_paren(trimmed) {
+        let trailing = &trimmed[close_pos + 1..];
+        if !is_trailing_inline_lua_only(trailing) {
+            out.push(Diagnostic {
+                line_index,
+                column: arg_offset + lead_ws + close_pos + 2,
+                severity: Severity::Error,
+                code: "E_TRAILING_TAG_TEXT",
+                target: DiagnosticTarget::Text,
+                message_en: format!("Unexpected trailing text after `)` in `\\{tag}`."),
+                message_vi: format!("Dư ký tự sau dấu `)` trong thẻ `\\{tag}`."),
+                fix: None,
+            });
+        }
+        &trimmed[1..close_pos]
+    } else {
+        // Unclosed `(` (already reported as `E_UNBALANCED_PAREN` by `lint_override_block`):
+        // skip arg validation if it spans into a following `\tag` so safe autofixes stay clean.
+        let unclosed_inner = &trimmed[1..];
+        if find_top_level_backslash(unclosed_inner).is_some() {
+            return;
+        }
+        unclosed_inner
+    };
     let parts_enum = split_top_level_commas(inner);
     let parts = parts_enum.as_slice();
 
@@ -1607,28 +1648,53 @@ fn lint_known_tag_args(
         "t" => {
             if let Some(bs_pos) = find_top_level_backslash(inner) {
                 let prefix = &inner[..bs_pos];
-                let prefix_commas = split_top_level_commas(prefix)
-                    .as_slice()
-                    .len()
-                    .saturating_sub(1);
-                if prefix_commas > 3 {
-                    out.push(Diagnostic {
-                        line_index,
-                        column: arg_offset + 1,
-                        severity: Severity::Error,
-                        code: "E_TAG_ARG_COUNT",
-                        target: DiagnosticTarget::Text,
-                        message_en: format!(
-                            "`\\t` expects 1 to 4 arguments, found {}.",
-                            prefix_commas + 1
-                        ),
-                        message_vi: format!(
-                            "`\\t` cần từ 1 đến 4 tham số, hiện có {}.",
-                            prefix_commas + 1
-                        ),
-                        fix: None,
-                    });
-                } else if depth < 2 {
+                let prefix_trim = prefix.trim();
+                if !prefix_trim.is_empty() {
+                    let prefix_end = prefix.trim_end();
+                    let has_comma_sep = prefix_end.ends_with(',');
+                    let num_slice = if has_comma_sep {
+                        &prefix_end[..prefix_end.len() - 1]
+                    } else {
+                        prefix_end
+                    };
+                    let prefix_parts = split_top_level_commas(num_slice);
+                    let ps = prefix_parts.as_slice();
+                    if ps.len() > 3 {
+                        out.push(Diagnostic {
+                            line_index,
+                            column: arg_offset + 1,
+                            severity: Severity::Error,
+                            code: "E_TAG_ARG_COUNT",
+                            target: DiagnosticTarget::Text,
+                            message_en: format!(
+                                "`\\t` expects at most 3 timing/accel arguments before tags, found {}.",
+                                ps.len()
+                            ),
+                            message_vi: format!(
+                                "`\\t` chỉ nhận tối đa 3 tham số thời gian/gia tốc trước thẻ, hiện có {}.",
+                                ps.len()
+                            ),
+                            fix: None,
+                        });
+                    } else {
+                        check_numeric_tuple(line_index, "t", ps, inner_offset, out);
+                        if !has_comma_sep {
+                            out.push(Diagnostic {
+                                line_index,
+                                column: inner_offset + prefix_end.len() + 1,
+                                severity: Severity::Error,
+                                code: "E_MISSING_COMMA",
+                                target: DiagnosticTarget::Text,
+                                message_en: "Missing `,` before override tags inside `\\t(...)`."
+                                    .to_owned(),
+                                message_vi: "Thiếu dấu `,` trước thẻ override trong `\\t(...)`."
+                                    .to_owned(),
+                                fix: None,
+                            });
+                        }
+                    }
+                }
+                if depth < 2 {
                     lint_override_block(
                         line_index,
                         &inner[bs_pos..],
@@ -1689,6 +1755,76 @@ fn lint_known_tag_args(
         }
         _ => {}
     }
+}
+
+fn find_matching_close_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_bang = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_bang {
+            if bytes[i] == b'!' {
+                in_bang = false;
+            } else if is_lua_string_start(bytes, i) {
+                i = skip_lua_string(bytes, i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'!' => in_bang = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` when `tail` after a closed tag `(...)` contains only whitespace and balanced
+/// inline `!expr!` Lua blocks (e.g. `\t(...)!(cond) and "\\fad(0,40)" or ""!`).
+fn is_trailing_inline_lua_only(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'!' {
+            return false;
+        }
+        i += 1;
+        let mut closed = false;
+        while i < len {
+            if bytes[i] == b'!' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if is_lua_string_start(bytes, i) {
+                i = skip_lua_string(bytes, i);
+                continue;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_numeric_tuple(
@@ -1995,7 +2131,12 @@ fn lint_lua_code<'a, const FAST: bool>(
             }
             let preceded_by_dot = start > 0 && matches!(bytes[start - 1], b'.' | b':');
             let ident = &code[start..i];
-            if !is_inline_expr && block_depth == 0 && !preceded_by_dot && ident == "local" {
+            if !is_inline_expr
+                && block_depth == 0
+                && !preceded_by_dot
+                && ident == "local"
+                && should_warn_top_level_local(code, i)
+            {
                 out.push(Diagnostic {
                     line_index,
                     column: base_offset + start + 1,
@@ -2049,6 +2190,108 @@ fn lint_lua_code<'a, const FAST: bool>(
         }
     }
     check_unknown_lua_calls(line_index, code, base_offset, user_defined, out);
+}
+
+fn skip_ws_and_lua_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i = skip_lua_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Returns `true` when a top-level `local` declaration is likely an unintended shadow rather than
+/// a `local function` helper or an upvalue captured by a closure/function in the same chunk.
+fn should_warn_top_level_local(code: &str, after_local: usize) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut p = skip_ws_and_lua_comments(bytes, after_local);
+    if p >= len || !(bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+        return true;
+    }
+    let first_start = p;
+    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+        p += 1;
+    }
+    let first_ident = &code[first_start..p];
+    if first_ident == "function" {
+        return false;
+    }
+
+    let mut names: [&str; 8] = [""; 8];
+    names[0] = first_ident;
+    let mut n_names = 1usize;
+    loop {
+        p = skip_ws_and_lua_comments(bytes, p);
+        if p < len && bytes[p] == b',' {
+            p = skip_ws_and_lua_comments(bytes, p + 1);
+            if p < len && (bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+                let s = p;
+                while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+                    p += 1;
+                }
+                if n_names < names.len() {
+                    names[n_names] = &code[s..p];
+                    n_names += 1;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Scan remaining chunk for any reference to the declared local(s) inside a `function ... end`.
+    let mut i = p;
+    let mut depth = 0u32;
+    let mut fn_mask = 0u64;
+    while i < len {
+        let b = bytes[i];
+        if is_lua_string_start(bytes, i) {
+            i = skip_lua_string(bytes, i);
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i = skip_lua_comment(bytes, i);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let preceded_by_dot = start > 0 && matches!(bytes[start - 1], b'.' | b':');
+            let ident = &code[start..i];
+            if !preceded_by_dot {
+                if fn_mask != 0 && names[..n_names].contains(&ident) {
+                    return false;
+                }
+                if ident == "function" {
+                    if depth < 64 {
+                        fn_mask |= 1u64 << depth;
+                    }
+                    depth += 1;
+                } else if matches!(ident, "if" | "do" | "repeat") {
+                    if depth < 64 {
+                        fn_mask &= !(1u64 << depth);
+                    }
+                    depth += 1;
+                } else if matches!(ident, "end" | "until") {
+                    depth = depth.saturating_sub(1);
+                    if depth < 64 {
+                        fn_mask &= !(1u64 << depth);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn collect_defined_functions<'a>(code: &'a str, out: &mut HashSet<&'a str>) {
@@ -3155,6 +3398,85 @@ mod tests {
         assert!(
             diags.is_empty(),
             "multi-target assignments should satisfy declared globals/functions: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn h12_10_missing_parens_t_prefix_args_and_local_fn_upvalue() {
+        // 1) Missing parens (`\pos100,200`) and trailing text (`\pos(100,200)bad`) emit errors,
+        //    and unclosed `(\pos(100}` validates arg count as well as `E_UNBALANCED_PAREN`.
+        let missing = script_from_events(&[
+            ("Comment", "template syl", r"{\pos100,200}hi"),
+            ("Comment", "template syl", r"{\pos(100,200)bad}hi"),
+            ("Comment", "template syl", r"{\pos(100}hi"),
+        ]);
+        let missing_diags = lint_script(&missing);
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.line_index == 0 && d.code == "E_MISSING_PAREN"),
+            "missing parens on \\pos must error: {missing_diags:?}"
+        );
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.line_index == 1 && d.code == "E_TRAILING_TAG_TEXT"),
+            "trailing text after \\pos(...) must error: {missing_diags:?}"
+        );
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.line_index == 2 && d.code == "E_UNBALANCED_PAREN")
+                && missing_diags
+                    .iter()
+                    .any(|d| d.line_index == 2 && d.code == "E_TAG_ARG_COUNT"),
+            "unclosed \\pos(100 must flag unbalanced paren and arg count: {missing_diags:?}"
+        );
+
+        // 2) Non-numeric prefix args or missing comma in `\t(...)` emit errors; valid numeric passes.
+        let bad_t = script_from_events(&[
+            ("Comment", "template syl", r"{\t(abc,500,\blur2)}hi"),
+            ("Comment", "template syl", r"{\t(0,500,fast,\blur2)}hi"),
+            ("Comment", "template syl", r"{\t(0,500\blur2)}hi"),
+            ("Comment", "template syl", r"{\t(0,500,1.5,\blur2)}hi"),
+        ]);
+        let t_diags = lint_script(&bad_t);
+        assert!(
+            t_diags
+                .iter()
+                .any(|d| d.line_index == 0 && d.code == "E_NON_NUMERIC_ARG"),
+            "{t_diags:?}"
+        );
+        assert!(
+            t_diags
+                .iter()
+                .any(|d| d.line_index == 1 && d.code == "E_NON_NUMERIC_ARG"),
+            "{t_diags:?}"
+        );
+        assert!(
+            t_diags
+                .iter()
+                .any(|d| d.line_index == 2 && d.code == "E_MISSING_COMMA"),
+            "{t_diags:?}"
+        );
+        assert!(
+            !t_diags.iter().any(|d| d.line_index == 3),
+            "valid \\t(0,500,1.5,\\blur2) must have 0 diagnostics: {t_diags:?}"
+        );
+
+        // 3) Upvalue locals and `local function` helpers must NOT trigger `W_LUA_TOP_LOCAL`.
+        let upvalue = script_from_events(&[
+            (
+                "Comment",
+                "code once",
+                "local cache = {}; local function add_one(x) return x + 1 end; pub_fn = function(v) if v > 0 then cache[1] = add_one(v) end; return cache[1] end",
+            ),
+            ("Comment", "template syl", "!pub_fn(2)!"),
+        ]);
+        let uv_diags = lint_script(&upvalue);
+        assert!(
+            !uv_diags.iter().any(|d| d.code == "W_LUA_TOP_LOCAL"),
+            "upvalue & local function must not trigger W_LUA_TOP_LOCAL: {uv_diags:?}"
         );
     }
 }

@@ -65,10 +65,224 @@ pub struct SemVer {
 
 /// Zero-allocation `SemVer` including whether the tag carried a `-prerelease` suffix so callers
 /// can distinguish `1.0.0-rc.1 < 1.0.0`.
+///
+/// For full `SemVer` 2.0.0 identifier-by-identifier pre-release precedence (`alpha.1 < beta.1`,
+/// numeric vs alphanumeric identifiers), use [`SemVerFull`] and [`check_for_updates_full`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemVerWithPre {
     pub core: SemVer,
     pub is_prerelease: bool,
+}
+
+impl SemVerWithPre {
+    /// Constructs a stable [`SemVerWithPre`] without needing a raw struct literal.
+    #[inline]
+    #[must_use]
+    pub const fn stable(core: SemVer) -> Self {
+        Self {
+            core,
+            is_prerelease: false,
+        }
+    }
+}
+
+/// Zero-allocation, stack-stored `SemVer` 2.0.0 pre-release tag (up to 64 ASCII bytes, excluding `-`
+/// and `+build`).
+#[derive(Clone, Copy)]
+pub struct PreRelease {
+    len: u8,
+    bytes: [u8; 64],
+}
+
+impl PreRelease {
+    /// Parses a validated dot-separated `SemVer` 2.0.0 pre-release tag without heap allocation.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let b = raw.as_bytes();
+        if b.is_empty() || b.len() > 64 {
+            return None;
+        }
+        for part in raw.split('.') {
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                return None;
+            }
+            // SemVer 2.0.0 Section 9: numeric pre-release identifiers MUST NOT include leading zeros.
+            if part.bytes().all(|c| c.is_ascii_digit()) && part.len() > 1 && part.starts_with('0') {
+                return None;
+            }
+        }
+        let mut buf = [0u8; 64];
+        buf[..b.len()].copy_from_slice(b);
+        u8::try_from(b.len())
+            .ok()
+            .map(|len| Self { len, bytes: buf })
+    }
+
+    /// Borrowed pre-release tag slice (without leading `-`).
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl PartialEq for PreRelease {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for PreRelease {}
+
+impl fmt::Debug for PreRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PreRelease").field(&self.as_str()).finish()
+    }
+}
+
+impl fmt::Display for PreRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn cmp_prerelease_segment(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_num = a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+        // SemVer 2.0.0 Section 11.4.3: numeric identifiers always have lower precedence than
+        // non-numeric identifiers.
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+impl Ord for PreRelease {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let mut it_a = self.as_str().split('.');
+        let mut it_b = other.as_str().split('.');
+        loop {
+            match (it_a.next(), it_b.next()) {
+                (Some(sa), Some(sb)) => {
+                    let ord = cmp_prerelease_segment(sa, sb);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, None) => return std::cmp::Ordering::Equal,
+            }
+        }
+    }
+}
+
+impl PartialOrd for PreRelease {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Full zero-allocation `SemVer` 2.0.0 (`major.minor.patch[-prerelease]`) preserving exact
+/// pre-release identifiers for precedence comparison (`1.0.0-alpha.1 < 1.0.0-beta.1 < 1.0.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemVerFull {
+    pub core: SemVer,
+    pub pre: Option<PreRelease>,
+}
+
+impl SemVerFull {
+    /// Parses `raw` per `SemVer` 2.0.0 (`v` prefix allowed, `+build` metadata ignored in ordering).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let no_v = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let no_build = match no_v.split_once('+') {
+            Some((before_plus, build)) => {
+                if build.is_empty()
+                    || build.split('.').any(|seg| {
+                        seg.is_empty()
+                            || !seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                {
+                    return None;
+                }
+                before_plus
+            }
+            None => no_v,
+        };
+        let (core_str, pre) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(PreRelease::parse(p)?)),
+            None => (no_build, None),
+        };
+        let mut parts = core_str.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch = match parts.next() {
+            Some(p) => p.parse::<u32>().ok()?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            core: SemVer {
+                major,
+                minor,
+                patch,
+            },
+            pre,
+        })
+    }
+
+    /// Converts to compact [`SemVerWithPre`] compatibility view.
+    #[inline]
+    #[must_use]
+    pub const fn to_semver_with_pre(self) -> SemVerWithPre {
+        SemVerWithPre {
+            core: self.core,
+            is_prerelease: self.pre.is_some(),
+        }
+    }
+}
+
+impl Ord for SemVerFull {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (self.pre, other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp(&b),
+            })
+    }
+}
+
+impl PartialOrd for SemVerFull {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for SemVerFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.pre {
+            Some(pre) => write!(f, "{}-{pre}", self.core),
+            None => fmt::Display::fmt(&self.core, f),
+        }
+    }
+}
+
+/// Parses and compares two version strings using full `SemVer` 2.0.0 pre-release precedence.
+#[must_use]
+pub fn compare_semver_strings(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(SemVerFull::parse(a)?.cmp(&SemVerFull::parse(b)?))
 }
 
 impl Ord for SemVerWithPre {
@@ -610,6 +824,47 @@ pub fn check_for_updates(
     )
 }
 
+/// Checks for updates using full `SemVer` 2.0.0 pre-release precedence via [`SemVerFull`].
+///
+/// # Errors
+/// Returns [`UpdateError::OptInDisabled`] when `opt_in_enabled == false`, or transport/parse errors.
+pub fn check_for_updates_full(
+    current: SemVerFull,
+    opt_in_enabled: bool,
+    allow_prerelease_targets: bool,
+    timeout: Duration,
+    transport: &dyn ReleaseTransport,
+) -> Result<UpdateStatus, UpdateError> {
+    if !opt_in_enabled {
+        return Err(UpdateError::OptInDisabled);
+    }
+    let raw = transport.fetch_latest_json(RELEASES_API_URL, timeout)?;
+    let dto: GitHubReleaseDto =
+        serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
+    let latest_ver = SemVerFull::parse(&dto.tag_name)
+        .ok_or_else(|| UpdateError::InvalidVersion(dto.tag_name.clone()))?;
+    let is_pre = dto.prerelease || latest_ver.pre.is_some();
+    if dto.draft || (!allow_prerelease_targets && is_pre) || latest_ver <= current {
+        return Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        });
+    }
+    Ok(UpdateStatus::UpdateAvailable {
+        current: current.core,
+        latest: ReleaseInfo {
+            version: latest_ver.core,
+            tag_name: dto.tag_name,
+            name: dto.name.unwrap_or_default(),
+            html_url: dto
+                .html_url
+                .filter(|url| is_valid_release_html_url(url))
+                .unwrap_or_default(),
+            body: dto.body.unwrap_or_default(),
+            published_at: dto.published_at.unwrap_or_default(),
+        },
+    })
+}
+
 /// Checks for updates using full [`SemVerWithPre`] comparison so pre-release builds (such as
 /// `"1.0.0-rc.1"`) are notified when matching stable `"1.0.0"` is released.
 ///
@@ -1118,5 +1373,51 @@ mod tests {
             }
             UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
         }
+    }
+
+    #[test]
+    fn semver_2_0_0_prerelease_ordering_and_update_check_full() {
+        let seq = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        let parsed: Vec<SemVerFull> = seq
+            .iter()
+            .map(|s| SemVerFull::parse(s).expect("valid semver"))
+            .collect();
+        for win in parsed.windows(2) {
+            assert!(win[0] < win[1], "{} must sort before {}", win[0], win[1]);
+        }
+        assert_eq!(
+            compare_semver_strings("v1.0.0-rc.1+build.5", "1.0.0-rc.1+build.99"),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert!(SemVerFull::parse("1.0.0-01").is_none());
+
+        let cur = SemVerFull::parse("1.0.0-alpha.1").expect("cur");
+        let beta_rel = MockTransport {
+            response: Ok(
+                r#"{"tag_name":"v1.0.0-beta.1","prerelease":true,"draft":false}"#.to_owned(),
+            ),
+        };
+        assert!(matches!(
+            check_for_updates_full(cur, true, true, DEFAULT_TIMEOUT, &beta_rel).expect("ok"),
+            UpdateStatus::UpdateAvailable { .. }
+        ));
+        let alpha0_rel = MockTransport {
+            response: Ok(
+                r#"{"tag_name":"v1.0.0-alpha.0","prerelease":true,"draft":false}"#.to_owned(),
+            ),
+        };
+        assert!(matches!(
+            check_for_updates_full(cur, true, true, DEFAULT_TIMEOUT, &alpha0_rel).expect("ok"),
+            UpdateStatus::UpToDate { .. }
+        ));
     }
 }

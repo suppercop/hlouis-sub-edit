@@ -1,7 +1,7 @@
 //! Matroska track metadata, `SeekHead`, `Info`, `Tracks`, and `Cues` parsing with no track-count limit.
 
 use crate::MkvError;
-use crate::ebml::{EbmlReader, id, is_segment_top_level_id};
+use crate::ebml::{EbmlReader, ElementHeader, id, is_segment_top_level_id};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -466,18 +466,10 @@ fn parse_single_segment_metadata<R: Read + Seek>(
                 if !segment_unknown_size || (stop_at_cluster_when_ready && saw_info && saw_tracks) {
                     break;
                 }
-                if let Some(size) = hdr.size {
-                    reader.skip(size)?;
-                } else {
-                    skip_unknown_size_element(reader, segment_end)?;
-                }
+                checked_skip_bounded(reader, &hdr, segment_end)?;
             }
             _ => {
-                if let Some(size) = hdr.size {
-                    reader.skip(size)?;
-                } else {
-                    skip_unknown_size_element(reader, segment_end)?;
-                }
+                checked_skip_bounded(reader, &hdr, segment_end)?;
             }
         }
     }
@@ -567,6 +559,27 @@ fn parse_single_segment_metadata<R: Read + Seek>(
     })
 }
 
+/// Skips an EBML element while enforcing `hdr.data_pos + sz <= limit` (or delegating unknown-size
+/// elements to [`skip_unknown_size_element`]).
+pub(crate) fn checked_skip_bounded<R: Read + Seek>(
+    reader: &mut EbmlReader<R>,
+    hdr: &ElementHeader,
+    limit: u64,
+) -> Result<(), MkvError> {
+    match hdr.size {
+        Some(sz) => {
+            if hdr.data_pos.checked_add(sz).is_none_or(|e| e > limit) {
+                return Err(MkvError::MalformedEbml(format!(
+                    "EBML element 0x{:X} at offset {} (size {sz}) exceeds container limit {limit}",
+                    hdr.id, hdr.header_pos
+                )));
+            }
+            reader.skip(sz)
+        }
+        None => skip_unknown_size_element(reader, limit),
+    }
+}
+
 /// Skips an unknown-size non-Cluster Segment child by scanning until the next top-level Segment ID.
 pub(crate) fn skip_unknown_size_element<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
@@ -577,9 +590,19 @@ pub(crate) fn skip_unknown_size_element<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        if let Some(sz) = hdr.size {
-            reader.skip(sz)?;
+        let Some(sz) = hdr.size else {
+            return Err(MkvError::MalformedEbml(format!(
+                "nested unknown-size element 0x{:X} at offset {} inside skipped container",
+                hdr.id, hdr.header_pos
+            )));
+        };
+        if hdr.data_pos.checked_add(sz).is_none_or(|e| e > limit) {
+            return Err(MkvError::MalformedEbml(format!(
+                "EBML element 0x{:X} at offset {} (size {sz}) exceeds container limit {limit}",
+                hdr.id, hdr.header_pos
+            )));
         }
+        reader.skip(sz)?;
     }
     Ok(())
 }

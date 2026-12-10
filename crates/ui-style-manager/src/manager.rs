@@ -1,5 +1,6 @@
 //! Full Aegisub 3.5.1 Styles Manager UI (`egui 0.37`) wired to [`styles_catalog`] (`.sty`
-//! catalog storage + import from another `.ass` script via native `rfd` file dialog) and
+//! catalog storage + import from another `.ass` script via host-provided file dialog or inline
+//! fallback panel) and
 //! [`style_editor`] (duplicate, delete with in-use warning, sort, reorder top/up/down/bottom).
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
@@ -82,8 +83,13 @@ pub struct StyleManagerState {
     pub pending_delete: Option<PendingDeleteConfirm>,
     /// Import-from-another-script checklist state.
     pub import_panel: ScriptImportPanel,
-    /// When `true` (headless/tests), show an inline path + Load fallback instead of invoking `rfd`.
+    /// When `true` (headless/tests), show an inline path + Load fallback.
     pub headless_import_fallback: bool,
+    /// When `true`, clicking "Import from script..." sets [`Self::pending_import_browse`] for a
+    /// host with a parent window handle instead of opening the inline path fallback panel.
+    pub host_handles_import_browse: bool,
+    /// Set to `true` when the user clicked "Import from script..." while [`Self::host_handles_import_browse`] is `true`.
+    pub pending_import_browse: bool,
     /// Last status or error feedback shown in the dialog footer.
     pub status_message: Option<String>,
     /// Whether a second subtitle is open and available as a target.
@@ -416,6 +422,8 @@ impl StyleManagerState {
             pending_delete: None,
             import_panel: ScriptImportPanel::default(),
             headless_import_fallback: false,
+            host_handles_import_browse: false,
+            pending_import_browse: false,
             status_message: None,
             second_sub_available: false,
             target_second_sub: false,
@@ -715,7 +723,12 @@ impl StyleManagerState {
         self.load_import_script_file_with_catalog(path, None)
     }
 
-    fn load_import_script_file_with_catalog(
+    /// Loads styles from an external `.ass` file on disk into `import_panel`, localizing status
+    /// messages via `catalog` when provided.
+    ///
+    /// # Errors
+    /// Returns an error message if `path` cannot be read.
+    pub fn load_import_script_file_with_catalog(
         &mut self,
         path: &Path,
         catalog: Option<&Catalog>,
@@ -1164,6 +1177,47 @@ fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Ca
         if state.new_catalog_prompt_open {
             render_new_catalog_prompt(ui, state, catalog);
         }
+
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            let pol_lbl = ui.label(
+                catalog
+                    .get("dlg-styles-on-conflict")
+                    .unwrap_or("On conflict:"),
+            );
+            let cur_lbl = match state.conflict_policy {
+                ConflictPolicy::Overwrite => catalog
+                    .get("dlg-styles-conflict-overwrite")
+                    .unwrap_or("Overwrite"),
+                ConflictPolicy::RenameWithSuffix => catalog
+                    .get("dlg-styles-conflict-rename")
+                    .unwrap_or("Rename with suffix"),
+                ConflictPolicy::Skip => catalog.get("dlg-styles-conflict-skip").unwrap_or("Skip"),
+            };
+            egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict_policy")
+                .selected_text(cur_lbl)
+                .width((avail_w - pol_lbl.rect.width() - gap * 2.0).clamp(130.0, 220.0))
+                .show_ui(ui, |ui| {
+                    for (pol, key, fb) in [
+                        (
+                            ConflictPolicy::RenameWithSuffix,
+                            "dlg-styles-conflict-rename",
+                            "Rename with suffix",
+                        ),
+                        (
+                            ConflictPolicy::Overwrite,
+                            "dlg-styles-conflict-overwrite",
+                            "Overwrite",
+                        ),
+                        (ConflictPolicy::Skip, "dlg-styles-conflict-skip", "Skip"),
+                    ] {
+                        let txt = catalog.get(key).unwrap_or(fb);
+                        let _ = ui.selectable_value(&mut state.conflict_policy, pol, txt);
+                    }
+                })
+                .response
+                .labelled_by(pol_lbl.id);
+        });
     });
 }
 
@@ -1188,13 +1242,13 @@ fn render_storage_group(
         let mut double_clicked_storage: Option<usize> = None;
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(list_w, 246.0), |ui| {
+            ui.allocate_ui(Vec2::new(list_w, 220.0), |ui| {
                 ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 236.0));
+                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 210.0));
                     ScrollArea::vertical()
                         .id_salt("hlouis_style_mgr_storage_scroll")
-                        .min_scrolled_height(236.0)
-                        .max_height(236.0)
+                        .min_scrolled_height(210.0)
+                        .max_height(210.0)
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 if let Some(cat) = state.active_catalog_ref() {
@@ -1497,9 +1551,9 @@ fn render_script_group(
         let gap = ui.spacing().item_spacing.x;
         let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
         let list_h = if state.second_sub_available {
-            222.0
+            196.0
         } else {
-            246.0
+            220.0
         };
         let mut tip_buf = String::new();
         let mut size_buf = String::new();
@@ -1757,24 +1811,10 @@ fn render_script_group(
                 )
                 .clicked()
             {
-                if state.headless_import_fallback {
+                if state.host_handles_import_browse && !state.headless_import_fallback {
+                    state.pending_import_browse = true;
+                } else {
                     state.import_panel.open = !state.import_panel.open;
-                } else if let Some(path) = rfd::FileDialog::new()
-                    .set_title(
-                        catalog
-                            .get("dlg-styles-import-title")
-                            .unwrap_or("Import Styles from Script"),
-                    )
-                    .add_filter(
-                        catalog.get("dlg-fmt-ass").unwrap_or("ASS Subtitles"),
-                        &["ass"],
-                    )
-                    .pick_file()
-                {
-                    match state.load_import_script_file_with_catalog(&path, Some(catalog)) {
-                        Ok(_) => state.import_panel.open = true,
-                        Err(err) => state.status_message = Some(err),
-                    }
                 }
             }
         });
@@ -1979,7 +2019,7 @@ pub fn show_styles_manager(
                                 "dlg-styles-status-delete-failed",
                                 "name",
                                 &pending.style_name,
-                                "error",
+                                "err",
                                 &err_str,
                                 &format!(
                                     "Failed to delete style '{}': {err_str}",
@@ -2024,7 +2064,7 @@ pub fn show_styles_manager(
                     state.import_panel.open = false;
                 }
             });
-            if state.headless_import_fallback {
+            if state.headless_import_fallback || !state.host_handles_import_browse {
                 ui.horizontal(|ui| {
                     let path_lbl = ui.label(
                         catalog
@@ -2724,5 +2764,106 @@ mod tests {
             shared.borrow().1,
             "outer shell closes once sub-panels are dismissed"
         );
+    }
+
+    #[test]
+    fn style_manager_conflict_policy_ui_delete_err_param_vi_and_host_import_request() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // 1. H07-11 Part 2: Vietnamese delete failure formats { $err } instead of raw fallback.
+        let broken_script = ScriptFile::new_default();
+        let cat_vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        let cat_en = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut mgr_err = StyleManagerState::new_in_memory();
+        mgr_err.pending_delete = Some(PendingDeleteConfirm {
+            style_name: "NonExistentStyle".to_owned(),
+            in_use_count: 1,
+        });
+        let st_err = Rc::new(RefCell::new(mgr_err));
+        let st_err_ui = Rc::clone(&st_err);
+        let cat_vi_ui = cat_vi.clone();
+        let fonts_vi = ui_theme::build_fast_font_definitions();
+        let mut h_err_inited = false;
+        let mut h_err = Harness::builder()
+            .with_size(Vec2::new(720.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !h_err_inited {
+                    ui.ctx().set_fonts(fonts_vi.clone());
+                    h_err_inited = true;
+                }
+                let mut g = st_err_ui.borrow_mut();
+                let _ = show_styles_manager(ui, &mut g, &broken_script, &cat_vi_ui);
+            });
+        h_err.run();
+        let del_anyway_vi = cat_vi.get("dlg-styles-delete-anyway").unwrap_or("Vẫn xóa");
+        h_err.get_by_label(del_anyway_vi).click();
+        h_err.run();
+        let err_status = st_err
+            .borrow()
+            .status_message
+            .clone()
+            .expect("delete failure status");
+        assert!(
+            !err_status.contains("Failed to delete style"),
+            "Vi delete failure leaked English fallback (likely wrong $err param): {err_status}"
+        );
+        assert!(
+            !err_status.contains("$err"),
+            "unsubstituted $err placeholder in status: {err_status}"
+        );
+
+        // 2. H10B-07 + V02-NEW-02: ConflictPolicy ComboBox updates state and Copy uses chosen policy,
+        // and clicking "Import from script..." queues pending_import_browse when host_handles_import_browse is true.
+        let script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut mgr = StyleManagerState::new_in_memory();
+        mgr.host_handles_import_browse = true;
+        if let Some(cat) = mgr.active_catalog_mut() {
+            cat.styles[0].set_fontsize(72.0);
+        }
+        let st_rc = Rc::new(RefCell::new(mgr));
+        let st_ui = Rc::clone(&st_rc);
+        let cat_en_ui = cat_en.clone();
+        let script_ui = script.clone();
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(720.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let _ = show_styles_manager(ui, &mut g, &script_ui, &cat_en_ui);
+            });
+        h.run();
+        assert!(h.query_by_label("On conflict:").is_some());
+        h.get_by_label("Import from script...").click();
+        h.run();
+        assert!(
+            st_rc.borrow().pending_import_browse,
+            "Import from script must signal pending_import_browse instead of invoking unparented rfd"
+        );
+
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "On conflict:")
+            .click();
+        h.run();
+        let overwrite_lbl = cat_en
+            .get("dlg-styles-conflict-overwrite")
+            .unwrap_or("Overwrite");
+        h.get_by_label(overwrite_lbl).click();
+        h.run();
+        assert_eq!(st_rc.borrow().conflict_policy, ConflictPolicy::Overwrite);
+
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "On conflict:")
+            .click();
+        h.run();
+        let skip_lbl = cat_en.get("dlg-styles-conflict-skip").unwrap_or("Skip");
+        h.get_by_label(skip_lbl).click();
+        h.run();
+        assert_eq!(st_rc.borrow().conflict_policy, ConflictPolicy::Skip);
     }
 }

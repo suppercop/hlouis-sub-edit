@@ -70,6 +70,7 @@ fn non_empty_owned(primary: String, fallback: &str) -> String {
 
 /// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
 pub fn sync_video_details_from_provider(app: &mut EditorApp) {
+    let cat = &app.shell.catalog;
     let w = app.video.width();
     let h = app.video.height();
     let frames = app.video.frame_count();
@@ -87,9 +88,17 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     let source_name = app.video_path.as_deref().map_or_else(
         || {
             if app.video.needs_host_subtitle_compositing() {
-                format!("Dummy ({w}x{h})")
+                let w_s = w.to_string();
+                let h_s = h.to_string();
+                let mut s = String::new();
+                if !cat.format_into("dlg-vdetails-dummy", &[("w", &w_s), ("h", &h_s)], &mut s) {
+                    s = format!("Dummy ({w}x{h})");
+                }
+                s
             } else {
-                "Loaded Video".to_owned()
+                cat.get("dlg-vdetails-loaded-video")
+                    .unwrap_or("Loaded Video")
+                    .to_owned()
             }
         },
         |p| p.display().to_string(),
@@ -103,10 +112,12 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
         .ycbcr_matrix
         .filter(|m| *m != YCbCrMatrix::None)
         .map_or_else(|| actual_color_matrix.clone(), |m| m.as_str().to_owned());
-    let actual_color_range = non_empty_owned(tech.actual_color_range, "Limited");
+    let limited_label = cat.get("dlg-vdetails-range-limited").unwrap_or("Limited");
+    let actual_color_range = non_empty_owned(tech.actual_color_range, limited_label);
     let forced_color_range = actual_color_range.clone();
     let default_decoder = if app.video.needs_host_subtitle_compositing() {
-        "Dummy Video"
+        cat.get("dlg-vdetails-decoder-dummy")
+            .unwrap_or("Dummy Video")
     } else {
         "FFmpegSource"
     };
@@ -115,16 +126,19 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     } else {
         tech.decoder_name.to_owned()
     };
-    let pixel_format = non_empty_owned(tech.pixel_format, "N/A");
+    let na_label = cat.get("dlg-vdetails-na").unwrap_or("N/A");
+    let pixel_format = non_empty_owned(tech.pixel_format, na_label);
     let default_primaries = format!("ITU-R ({})", matrix.as_str());
     let color_primaries_transfer =
         non_empty_owned(tech.color_primaries_transfer, &default_primaries);
-    let hdr_mode_label = match app.shell.settings.video.hdr_mode {
-        settings::HdrDisplayMode::Auto => "Auto",
-        settings::HdrDisplayMode::HdrPassthrough => "HDR Passthrough",
-        settings::HdrDisplayMode::ToneMapSdr => "Tone-map to SDR",
-    }
-    .to_owned();
+    let (hdr_key, hdr_fallback) = match app.shell.settings.video.hdr_mode {
+        settings::HdrDisplayMode::Auto => ("dlg-vdetails-hdr-auto", "Auto"),
+        settings::HdrDisplayMode::HdrPassthrough => {
+            ("dlg-vdetails-hdr-passthrough", "HDR Passthrough")
+        }
+        settings::HdrDisplayMode::ToneMapSdr => ("dlg-vdetails-hdr-tonemap", "Tone-map to SDR"),
+    };
+    let hdr_mode_label = cat.get(hdr_key).unwrap_or(hdr_fallback).to_owned();
     app.shell.video_details = VideoDetailsInfo {
         source_name,
         width: w,
@@ -153,6 +167,10 @@ pub struct FontProviderBridge<'a>(pub &'a dyn crate::media::FontProvider);
 impl FontAvailability for FontProviderBridge<'_> {
     fn has_font(&self, family: &str) -> bool {
         self.0.has_font(family)
+    }
+
+    fn has_font_styled(&self, family: &str, weight: u16, italic: bool) -> bool {
+        self.0.has_font_styled(family, weight, italic)
     }
 
     fn missing_glyphs(&self, spec: &fonts::FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
@@ -298,8 +316,14 @@ fn open_with_charset_inspection(
                     .to_owned(),
             ));
         }
-        load_with_stamp_meta(app, path, &decoded, stamp, enc_name, false)?;
-        app.shell.status_message = format!("Opened '{}' ({enc_name})", app.shell.script_name);
+        let norm_enc = normalize_encoding_label(enc_name);
+        load_with_stamp_meta(app, path, &decoded, stamp, norm_enc, false)?;
+        let msg = app.fmt_msg(
+            "status-opened-charset",
+            &[("name", &app.shell.script_name), ("encoding", norm_enc)],
+            &format!("Opened '{}' ({norm_enc})", app.shell.script_name),
+        );
+        app.shell.status_message = msg;
         return Ok(true);
     }
     let inspection = inspect_charset(&bytes);
@@ -329,18 +353,21 @@ fn open_with_charset_inspection(
         );
         return Ok(false);
     }
+    let norm_enc = normalize_encoding_label(inspection.detected.name);
     load_with_stamp_meta(
         app,
         path,
         &inspection.decoded_text,
         stamp,
-        inspection.detected.name,
+        norm_enc,
         inspection.detected.has_bom,
     )?;
-    app.shell.status_message = format!(
-        "Opened '{}' ({})",
-        app.shell.script_name, inspection.detected.name
+    let msg = app.fmt_msg(
+        "status-opened-charset",
+        &[("name", &app.shell.script_name), ("encoding", norm_enc)],
+        &format!("Opened '{}' ({norm_enc})", app.shell.script_name),
     );
+    app.shell.status_message = msg;
     Ok(true)
 }
 
@@ -365,8 +392,13 @@ pub fn open_subtitle_with_charset_check(
         let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
         match String::from_utf8(bytes) {
             Ok(text) => {
-                load_with_stamp_meta(app, path, &text, stamp, "Unicode (UTF-8)", has_utf8_bom)?;
-                app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
+                load_with_stamp_meta(app, path, &text, stamp, "UTF-8", has_utf8_bom)?;
+                let msg = app.fmt_msg(
+                    "status-opened-charset",
+                    &[("name", &app.shell.script_name), ("encoding", "UTF-8")],
+                    &format!("Opened '{}' (UTF-8)", app.shell.script_name),
+                );
+                app.shell.status_message = msg;
                 return Ok(true);
             }
             Err(err) => {
@@ -404,6 +436,15 @@ pub(crate) fn looks_like_ass_or_ssa(text: &str) -> bool {
         || trimmed.contains("Comment:")
 }
 
+#[inline]
+pub(crate) fn normalize_encoding_label(enc: &str) -> &str {
+    if enc.eq_ignore_ascii_case("Unicode (UTF-8)") || enc.eq_ignore_ascii_case("utf8") {
+        "UTF-8"
+    } else {
+        enc
+    }
+}
+
 fn load_with_stamp(
     app: &mut EditorApp,
     path: &Path,
@@ -415,11 +456,12 @@ fn load_with_stamp(
         path,
         decoded_text,
         stamp,
-        "Unicode (UTF-8)",
+        "UTF-8",
         decoded_text.starts_with('\u{FEFF}'),
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_with_stamp_meta(
     app: &mut EditorApp,
     path: &Path,
@@ -449,6 +491,13 @@ fn load_with_stamp_meta(
             }
             parsed
         };
+        app.shell
+            .editbox
+            .rollback_color_dialog_on(&mut app.shell.doc);
+        app.shell
+            .editbox
+            .rollback_font_dialog_on(&mut app.shell.doc);
+        app.clear_second_subtitle_state();
         app.shell.doc = DocumentController::new(script);
         app.on_new_subtitle_doc_loaded();
         app.transport.invalidate();
@@ -458,6 +507,7 @@ fn load_with_stamp_meta(
         app.close_confirmed = false;
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
+        app.pending_post_open = None;
         app.current_path = None;
         let stem = path
             .file_stem()
@@ -485,8 +535,22 @@ fn load_with_stamp_meta(
     let event_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
+    let normalized_enc = normalize_encoding_label(encoding);
     let mut document = DocumentController::new(script);
-    document.associate_open_file_with_metadata(path, stamp, encoding, has_bom, parsed.warnings);
+    document.associate_open_file_with_metadata(
+        path,
+        stamp,
+        normalized_enc,
+        has_bom,
+        parsed.warnings,
+    );
+    app.shell
+        .editbox
+        .rollback_color_dialog_on(&mut app.shell.doc);
+    app.shell
+        .editbox
+        .rollback_font_dialog_on(&mut app.shell.doc);
+    app.clear_second_subtitle_state();
     app.shell.doc = document;
     if warn_count > 0 {
         app.shell.dialogs.log_lines.push(format!(
@@ -596,12 +660,30 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
         }
     }
 
+    if app.shell.take_pending_style_import_browse() {
+        let picked = app
+            .file_dialogs
+            .as_mut()
+            .and_then(|d| d.pick_file(crate::media::PickKind::Subtitles));
+        if let Some(path) = picked {
+            app.shell.style_manager.import_panel.open = true;
+            if let Err(err) = app
+                .shell
+                .style_manager
+                .load_import_script_file_with_catalog(&path, Some(&app.shell.catalog))
+            {
+                app.shell.style_manager.import_panel.status = Some(err);
+            }
+        }
+    }
+
     if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
         let is_non_ass = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| {
                 !ext.eq_ignore_ascii_case("ass")
+                    && !ext.eq_ignore_ascii_case("ssa")
                     && (subtitle_formats::SubtitleFormat::from_extension(ext).is_some()
                         || subtitle_formats::SubtitleFormat::is_matroska_extension(ext))
             });
@@ -616,9 +698,9 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
             }
         } else {
             let chosen_enc = if app.shell.choose_encoding.selected_encoding.is_empty() {
-                "Unicode (UTF-8)".to_owned()
+                "UTF-8".to_owned()
             } else {
-                app.shell.choose_encoding.selected_encoding.clone()
+                normalize_encoding_label(&app.shell.choose_encoding.selected_encoding).to_owned()
             };
             let has_bom = decoded_text.starts_with('\u{FEFF}');
             let result = match app.pending_encoding_stamp.take() {
@@ -646,11 +728,102 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 if app.pending_post_open.is_none() {
                     app.finish_subtitle_open_hooks(&path);
                 }
-                app.shell.status_message = format!(
-                    "Opened '{}' ({})",
-                    app.shell.script_name, app.shell.choose_encoding.selected_encoding
+                let shown_enc = normalize_encoding_label(&chosen_enc);
+                let msg = app.fmt_msg(
+                    "status-opened-charset",
+                    &[("name", &app.shell.script_name), ("encoding", shown_enc)],
+                    &format!("Opened '{}' ({shown_enc})", app.shell.script_name),
                 );
+                app.shell.status_message = msg;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    struct StyledMockFontProvider;
+    impl crate::media::FontProvider for StyledMockFontProvider {
+        fn has_font(&self, family: &str) -> bool {
+            family.eq_ignore_ascii_case("Arial")
+        }
+        fn has_font_styled(&self, family: &str, weight: u16, italic: bool) -> bool {
+            family.eq_ignore_ascii_case("Arial") && weight >= 700 && italic
+        }
+        fn available_fonts(&self) -> Vec<String> {
+            vec!["Arial".to_owned()]
+        }
+    }
+
+    struct FixedSubDialogProvider(Option<PathBuf>);
+    impl crate::media::FileDialogs for FixedSubDialogProvider {
+        fn pick_file(&mut self, _kind: crate::media::PickKind) -> Option<PathBuf> {
+            self.0.take()
+        }
+        fn pick_save(&mut self, _suggested_name: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[test]
+    fn h10b_04_h03_02_v01_new_02_and_v02_new_02_extra_bridge_regressions() {
+        let provider = StyledMockFontProvider;
+        let bridge = FontProviderBridge(&provider);
+        assert!(bridge.has_font("Arial"));
+        assert!(!bridge.has_font_styled("Arial", 400, false));
+        assert!(bridge.has_font_styled("Arial", 700, true));
+
+        assert_eq!(normalize_encoding_label("Unicode (UTF-8)"), "UTF-8");
+        assert_eq!(normalize_encoding_label("Shift_JIS"), "Shift_JIS");
+
+        let dir = tempdir().expect("tempdir");
+        let ass_path = dir.path().join("main.ass");
+        let srt_path = dir.path().join("other.srt");
+        std::fs::write(&ass_path, "[Script Info]\nScriptType: v4.00+\n").expect("write ass");
+        std::fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").expect("write srt");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        assert!(
+            open_subtitle_with_charset_check(&mut app, &ass_path).expect("open ass"),
+            "clean utf-8 opens immediately"
+        );
+        assert_eq!(app.shell.doc.encoding(), "UTF-8");
+
+        // Attach a stale second sub, pending_post_open, and open color dialog before loading .srt.
+        app.open_second_subtitle_script(
+            ScriptFile::new_default(),
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        app.pending_post_open = Some(crate::PendingPostOpen {
+            path: ass_path.clone(),
+            needs_line_class: true,
+            frame_rendered: false,
+        });
+        assert!(app.second_sub.is_some());
+        assert!(open_subtitle_with_charset_check(&mut app, &srt_path).expect("open srt"));
+        assert!(app.second_sub.is_none());
+        assert!(app.pending_post_open.is_none());
+
+        // V02-NEW-02: take_pending_style_import_browse loads style panel via host FileDialogProvider.
+        let import_src = dir.path().join("styles.ass");
+        std::fs::write(
+            &import_src,
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: ExtraStyle,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .expect("write styles");
+        app.file_dialogs = Some(Box::new(FixedSubDialogProvider(Some(import_src))));
+        app.shell.style_manager.pending_import_browse = true;
+        process_pending_extra_actions(&mut app);
+        assert!(app.shell.style_manager.import_panel.open);
+        assert_eq!(app.shell.style_manager.import_panel.loaded_styles.len(), 1);
+        assert_eq!(
+            app.shell.style_manager.import_panel.loaded_styles[0].name(),
+            "ExtraStyle"
+        );
     }
 }

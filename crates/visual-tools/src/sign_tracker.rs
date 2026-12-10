@@ -640,25 +640,39 @@ impl SignTrackerSession {
         })
     }
 
-    /// Re-anchors tracking at an intermediate keyframe after a manual user quad correction.
-    pub fn correct_frame_quad(
+    /// Returns the original anchor `[TL, TR, BR, BL]` quad with which this session was initialized
+    /// (scale & rotation metrics remain relative to this initial anchor across manual re-anchors).
+    #[inline]
+    #[must_use]
+    pub const fn anchor_quad(&self) -> [Vec2; 4] {
+        self.anchor_quad
+    }
+
+    /// Computes `(scale_x, scale_y, rotation_deg)` of `current` quad relative to `anchor` quad.
+    #[inline]
+    #[must_use]
+    pub fn compute_quad_metrics(anchor: [Vec2; 4], current: [Vec2; 4]) -> (f64, f64, f64) {
+        quad_metrics(anchor, current)
+    }
+
+    /// Re-anchors tracking at an intermediate keyframe after a manual user quad correction,
+    /// returning the updated `(scale_x, scale_y, rotation_deg)` relative to [`Self::anchor_quad`].
+    ///
+    /// Returns an `Err` if `frame_rgba` is invalid, `corrected_quad` is non-convex / degenerate,
+    /// or the region has insufficient texture contrast (leaving the session unmodified on error).
+    pub fn try_correct_frame_quad(
         &mut self,
         frame: u32,
         corrected_quad: [Vec2; 4],
         frame_rgba: &[u8],
         w: u32,
         h: u32,
-    ) {
-        if validate_frame_buffer(frame_rgba, w, h).is_err() {
-            return;
-        }
+    ) -> Result<(f64, f64, f64), String> {
+        validate_frame_buffer(frame_rgba, w, h)?;
         build_pyramid(frame_rgba, w, h, &mut self.work_pyr);
-        let Ok(new_template) = build_template_grid(&self.work_pyr, corrected_quad) else {
-            return;
-        };
+        let new_template = build_template_grid(&self.work_pyr, corrected_quad)?;
         self.width = w;
         self.height = h;
-        self.anchor_quad = corrected_quad;
         self.anchor_center = quad_center(corrected_quad);
         self.anchor_offsets = [
             Vec2::new(
@@ -690,6 +704,25 @@ impl SignTrackerSession {
         self.last_homog = solve_planar_homography(corrected_quad, 1.0, 1.0);
         self.velocity = Vec2::new(0.0, 0.0);
         self.was_occluded = false;
+        Ok(quad_metrics(self.anchor_quad, corrected_quad))
+    }
+
+    /// Legacy infallible compatibility wrapper; new callers should prefer
+    /// [`Self::try_correct_frame_quad`] so degenerate quads / flat patches can be reported.
+    pub fn correct_frame_quad(
+        &mut self,
+        frame: u32,
+        corrected_quad: [Vec2; 4],
+        frame_rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) {
+        if self
+            .try_correct_frame_quad(frame, corrected_quad, frame_rgba, w, h)
+            .is_err()
+        {
+            // Compatibility wrapper preserves session state on invalid re-anchor.
+        }
     }
 
     fn predict_and_coarse_search(&self) -> (Vec2, (f64, f64), f64) {
@@ -1721,6 +1754,12 @@ pub(crate) fn ms_to_ass_time(ms: i64) -> AssTime {
     AssTime::from_ms_rounded(clamped)
 }
 
+#[inline]
+pub(crate) fn ms_to_ass_time_floor(ms: i64) -> AssTime {
+    let cs = u32::try_from(ms.max(0) / 10).unwrap_or(u32::MAX);
+    AssTime::from_cs(cs)
+}
+
 pub(crate) fn frame_time_window_cs(
     frame: u32,
     fallback_time_ms: i64,
@@ -1737,19 +1776,27 @@ pub(crate) fn frame_time_window_cs(
         frame_times_ms.iter().copied().find(|item| item.0 == frame)
     };
 
-    let (start_ms, end_ms) = if let Some((_, s_ms, e_ms)) = found {
-        (s_ms.max(0), e_ms.max(s_ms))
+    if let Some((_, s_ms, e_ms)) = found {
+        let start_ms = s_ms.max(0);
+        let end_ms = e_ms.max(start_ms);
+        let start = ms_to_ass_time(start_ms);
+        let mut end = ms_to_ass_time(end_ms);
+        if end_ms > start_ms && end <= start {
+            end = AssTime::from_cs(start.as_cs().saturating_add(1));
+        }
+        (start, end)
     } else {
-        let s_ms = fallback_time_ms.max(0);
-        (s_ms, s_ms.saturating_add(default_frame_dur_ms.max(10)))
-    };
-
-    let start = ms_to_ass_time(start_ms);
-    let mut end = ms_to_ass_time(end_ms);
-    if end_ms > start_ms && end <= start {
-        end = AssTime::from_cs(start.as_cs().saturating_add(1));
+        // Fallback exact PTS: truncate down to centisecond so ASS `start_cs * 10 <= pts_ms < end_cs * 10`
+        // holds even when `pts_ms` ends in `*5..*9 ms` (e.g. `1045 ms -> 104 cs`, never `105 cs`).
+        let start_ms = fallback_time_ms.max(0);
+        let end_ms = start_ms.saturating_add(default_frame_dur_ms.max(10));
+        let start = ms_to_ass_time_floor(start_ms);
+        let mut end = ms_to_ass_time_floor(end_ms);
+        if end <= start {
+            end = AssTime::from_cs(start.as_cs().saturating_add(1));
+        }
+        (start, end)
     }
-    (start, end)
 }
 
 pub(crate) fn find_tag_payload(text: &str, tag_name: &str) -> Option<(String, String)> {

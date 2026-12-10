@@ -55,8 +55,8 @@ pub struct AssBitmap<'a> {
 
 mod ffi {
     use super::{
-        AssBitmap, RenderError, RenderStats, blend_rgb_swar, extract_loaded_header, fast_div_255,
-        find_events_section_header, find_format_line,
+        AssBitmap, RenderError, RenderStats, blend_rgb_swar, extract_fonts_section_signature,
+        extract_loaded_header, fast_div_255, find_events_section_header, find_format_line,
     };
     use libass_sys::{
         ASS_Event, ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library,
@@ -91,9 +91,12 @@ mod ffi {
         storage_size_explicit: bool,
         par: f64,
         loaded_initial_script: Option<String>,
-        loaded_header: Option<String>,
+        pub(super) loaded_header: Option<String>,
         loaded_events: String,
         events_replaced: bool,
+        pub(super) embedded_fonts_sig: Option<u64>,
+        #[cfg(test)]
+        pub(super) embedded_fonts_clear_count: u64,
         sorted_events: Vec<(i64, i64, usize)>,
         prefix_max_end: Vec<i64>,
         active_events: Vec<usize>,
@@ -166,6 +169,9 @@ mod ffi {
                 loaded_header: None,
                 loaded_events: String::new(),
                 events_replaced: false,
+                embedded_fonts_sig: None,
+                #[cfg(test)]
+                embedded_fonts_clear_count: 0,
                 sorted_events: Vec::new(),
                 prefix_max_end: Vec::new(),
                 active_events: Vec::new(),
@@ -276,7 +282,7 @@ mod ffi {
             Ok(())
         }
 
-        pub(crate) fn clear_fonts(&mut self) {
+        fn clear_library_fonts(&mut self) -> Result<(), RenderError> {
             // Tear down `track` and `renderer` BEFORE `ass_clear_fonts`: libass renderer caches
             // retain raw references into font buffers freed by `ass_clear_fonts`.
             if let Some(old_track) = self.track.take() {
@@ -295,30 +301,38 @@ mod ffi {
             unsafe {
                 ass_clear_fonts(self.library.as_ptr());
             }
-            // SAFETY: `self.library` remains valid; rebuild renderer and re-apply track if loaded.
-            if let Some(renderer) =
-                NonNull::new(unsafe { ass_renderer_init(self.library.as_ptr()) })
+            self.embedded_fonts_sig = None;
+            #[cfg(test)]
             {
-                Self::configure_renderer(renderer, self.frame_size, self.storage_size, self.par);
-                self.renderer = Some(renderer);
-                let reload = if self.events_replaced {
-                    self.loaded_header.as_ref().map(|hdr| {
-                        let mut full =
-                            String::with_capacity(hdr.len() + self.loaded_events.len() + 1);
-                        full.push_str(hdr);
-                        if !full.is_empty() && !full.ends_with('\n') {
-                            full.push('\n');
-                        }
-                        full.push_str(&self.loaded_events);
-                        full
-                    })
-                } else {
-                    self.loaded_initial_script.clone()
-                };
-                if let Some(script) = reload {
-                    let _ = self.load_ass_memory(&script);
-                }
+                self.embedded_fonts_clear_count += 1;
             }
+            // SAFETY: `self.library` remains valid; rebuild renderer before returning.
+            let renderer = NonNull::new(unsafe { ass_renderer_init(self.library.as_ptr()) })
+                .ok_or(RenderError::RendererInitFailed)?;
+            Self::configure_renderer(renderer, self.frame_size, self.storage_size, self.par);
+            self.renderer = Some(renderer);
+            Ok(())
+        }
+
+        pub(crate) fn clear_fonts(&mut self) -> Result<(), RenderError> {
+            self.clear_library_fonts()?;
+            let reload = if self.events_replaced {
+                self.loaded_header.as_ref().map(|hdr| {
+                    let mut full = String::with_capacity(hdr.len() + self.loaded_events.len() + 1);
+                    full.push_str(hdr);
+                    if !full.is_empty() && !full.ends_with('\n') {
+                        full.push('\n');
+                    }
+                    full.push_str(&self.loaded_events);
+                    full
+                })
+            } else {
+                self.loaded_initial_script.clone()
+            };
+            if let Some(script) = reload {
+                self.load_ass_memory(&script)?;
+            }
+            Ok(())
         }
 
         pub(crate) fn set_fonts_dir(&mut self, dir: &str) -> Result<(), RenderError> {
@@ -331,6 +345,10 @@ mod ffi {
         }
 
         pub(crate) fn load_ass_memory(&mut self, content: &str) -> Result<(), RenderError> {
+            let new_fonts_sig = extract_fonts_section_signature(content);
+            if self.embedded_fonts_sig.is_some() && self.embedded_fonts_sig != new_fonts_sig {
+                self.clear_library_fonts()?;
+            }
             self.parse_buf.clear();
             self.parse_buf.extend_from_slice(content.as_bytes());
             let buf_len = self.parse_buf.len();
@@ -351,6 +369,7 @@ mod ffi {
                 // SAFETY: `old_track` was owned by `self` and is no longer referenced.
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
+            self.embedded_fonts_sig = new_fonts_sig;
             self.loaded_initial_script = Some(content.to_owned());
             self.loaded_header = Some(extract_loaded_header(content));
             self.loaded_events.clear();
@@ -1544,9 +1563,9 @@ impl AssSubRenderer {
     }
 
     /// Clears all in-memory font attachments previously added via [`Self::add_font`].
-    pub fn clear_fonts(&mut self) {
-        self.ctx.clear_fonts();
+    pub fn clear_fonts(&mut self) -> Result<(), RenderError> {
         self.overlay_valid = false;
+        self.ctx.clear_fonts()
     }
 
     /// Sets an additional directory for `libass` to search for font files.
@@ -1832,34 +1851,89 @@ fn find_format_line(content: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn is_section_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('[') && t.ends_with(']') && t.len() >= 2
+}
+
+fn extract_fonts_section_signature(content: &str) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut in_fonts = false;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut non_empty = false;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if is_section_header(trimmed) {
+            in_fonts = trimmed.eq_ignore_ascii_case("[Fonts]");
+            continue;
+        }
+        if in_fonts && !trimmed.is_empty() {
+            non_empty = true;
+            line.hash(&mut hasher);
+        }
+    }
+    non_empty.then(|| hasher.finish())
+}
+
 fn extract_loaded_header(content: &str) -> String {
-    if let Some((ev_start, ev_end)) = find_events_section_header(content) {
-        let before = &content[..ev_start];
-        let mut out = String::with_capacity(ev_start + 128);
-        out.push_str(before);
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("[Events]\n");
-        if let Some(next_line) = content[ev_end..].split_inclusive('\n').next()
-            && next_line
-                .trim_start()
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("format:"))
-        {
-            out.push_str(next_line.trim_end_matches(['\r', '\n']));
-            out.push('\n');
-        }
-        out
-    } else {
+    let Some((ev_start, ev_end)) = find_events_section_header(content) else {
         let mut out = String::with_capacity(content.len() + 10);
         out.push_str(content);
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out.push_str("[Events]\n");
-        out
+        return out;
+    };
+    let before = &content[..ev_start];
+    let after = &content[ev_end..];
+    let mut format_line: Option<&str> = None;
+    let mut trailing_sections = String::new();
+    let mut in_trailing_non_events = false;
+    let mut saw_any_section_after_events = false;
+    for line in after.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if is_section_header(trimmed) {
+            saw_any_section_after_events = true;
+            in_trailing_non_events = !trimmed.eq_ignore_ascii_case("[Events]");
+            if in_trailing_non_events {
+                if !trailing_sections.is_empty() && !trailing_sections.ends_with('\n') {
+                    trailing_sections.push('\n');
+                }
+                trailing_sections.push_str(line);
+            }
+            continue;
+        }
+        if !saw_any_section_after_events {
+            if format_line.is_none()
+                && line
+                    .trim_start()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("format:"))
+            {
+                format_line = Some(line.trim_end_matches(['\r', '\n']));
+            }
+        } else if in_trailing_non_events {
+            trailing_sections.push_str(line);
+        }
     }
+    let mut out = String::with_capacity(before.len() + trailing_sections.len() + 128);
+    out.push_str(before);
+    if !trailing_sections.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&trailing_sections);
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("[Events]\n");
+    if let Some(fmt) = format_line {
+        out.push_str(fmt);
+        out.push('\n');
+    }
+    out
 }
 
 /// Alpha-blends a single 8-bit coverage `bitmap` onto tightly packed `frame_rgba`.
@@ -2504,7 +2578,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,FirstLine
 ";
         renderer.load_ass_memory(header_and_ev).expect("load");
         assert!(renderer.has_bitmaps_at(500));
-        renderer.clear_fonts();
+        renderer.clear_fonts().expect("clear_fonts");
         // Post clear_fonts render + replace_events_raw + resize must not UAF or crash.
         assert!(renderer.has_bitmaps_at(500));
         renderer
@@ -2513,7 +2587,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,FirstLine
         assert!(!renderer.has_bitmaps_at(500));
         assert!(renderer.has_bitmaps_at(2500));
         renderer.resize(640, 360);
-        renderer.clear_fonts();
+        renderer.clear_fonts().expect("clear_fonts");
         assert!(renderer.has_bitmaps_at(2500));
     }
 
@@ -2571,7 +2645,7 @@ Dialogue: 0:00:02.00,0:00:03.00,Default,SecondLine
         renderer
             .replace_events_raw("Dialogue: 0:00:04.00,0:00:05.00,Default,ReplacedCustom\n")
             .expect("replace custom");
-        renderer.clear_fonts();
+        renderer.clear_fonts().expect("clear_fonts");
         assert!(!renderer.has_bitmaps_at(500));
         assert!(renderer.has_bitmaps_at(4500));
 
@@ -2596,7 +2670,7 @@ Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,1
             )
             .expect("replace on no-events script");
         assert!(renderer.has_bitmaps_at(1500));
-        renderer.clear_fonts();
+        renderer.clear_fonts().expect("clear_fonts");
         assert!(
             renderer.has_bitmaps_at(1500),
             "clear_fonts() lost events added after loading a script without [Events]"
@@ -2636,7 +2710,7 @@ Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,1
             elapsed < std::time::Duration::from_secs(5),
             "1,000 replace_events_raw calls with 5 MB [Fonts] took {elapsed:?}"
         );
-        renderer.clear_fonts();
+        renderer.clear_fonts().expect("clear_fonts");
         assert!(renderer.has_bitmaps_at(1500));
     }
 
@@ -3026,7 +3100,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         anamorphic.resize(720, 540);
         assert_eq!(anamorphic.storage_size(), (1440, 1080));
         assert!((anamorphic.pixel_aspect() - 0.75).abs() < 1e-6);
-        anamorphic.clear_fonts();
+        anamorphic.clear_fonts().expect("clear_fonts");
         assert_eq!(anamorphic.storage_size(), (1440, 1080));
         assert!((anamorphic.pixel_aspect() - 0.75).abs() < 1e-6);
 
@@ -3129,5 +3203,90 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .expect("replace bare dialogue");
         assert!(!renderer.has_bitmaps_at(500));
         assert!(renderer.has_bitmaps_at(2_500));
+    }
+
+    #[test]
+    fn h14_05_extract_loaded_header_preserves_trailing_fonts_and_graphics_after_events() {
+        let ass = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 320\n",
+            "PlayResY: 180\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,OldLine\n\n",
+            "[Fonts]\n",
+            "fontname: embedded_trailing.ttf\n",
+            "AAAA\n\n",
+            "[Graphics]\n",
+            "filename: logo.png\n",
+            "BBBB\n",
+        );
+        let hdr = extract_loaded_header(ass);
+        assert!(hdr.contains("[Fonts]\nfontname: embedded_trailing.ttf\nAAAA\n"));
+        assert!(hdr.contains("[Graphics]\nfilename: logo.png\nBBBB\n"));
+        assert!(!hdr.contains("OldLine"));
+        assert!(hdr.ends_with(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        ));
+
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        renderer.load_ass_memory(ass).expect("load ass");
+        renderer
+            .replace_events_raw("Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Updated\n")
+            .expect("replace events");
+        let saved_hdr = renderer.ctx.loaded_header.as_deref().unwrap_or("");
+        assert!(saved_hdr.contains("[Fonts]\nfontname: embedded_trailing.ttf\nAAAA\n"));
+        assert!(saved_hdr.contains("[Graphics]\nfilename: logo.png\nBBBB\n"));
+        renderer
+            .clear_fonts()
+            .expect("clear_fonts preserves trailing fonts");
+        assert!(renderer.has_bitmaps_at(2_500));
+    }
+
+    #[test]
+    fn h14_05_load_ass_memory_clears_stale_fonts_when_fonts_section_changes_or_clears() {
+        let base = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 320\n",
+            "PlayResY: 180\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n",
+        );
+        let script_a = format!("{base}\n[Fonts]\nfontname: a.ttf\nAAAA\n");
+        let script_a_same_fonts = format!(
+            "{base}Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Two\n\n[Fonts]\nfontname: a.ttf\nAAAA\n"
+        );
+        let script_b = format!("{base}\n[Fonts]\nfontname: b.ttf\nBBBB\n");
+
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        renderer.load_ass_memory(&script_a).expect("load script A");
+        assert_eq!(renderer.ctx.embedded_fonts_clear_count, 0);
+        assert!(renderer.ctx.embedded_fonts_sig.is_some());
+
+        // Reloading with identical `[Fonts]` must NOT unnecessarily flush library fonts.
+        renderer
+            .load_ass_memory(&script_a_same_fonts)
+            .expect("load script A'");
+        assert_eq!(renderer.ctx.embedded_fonts_clear_count, 0);
+
+        // Changing `[Fonts]` must clear stale font buffers before reading script B.
+        renderer.load_ass_memory(&script_b).expect("load script B");
+        assert_eq!(renderer.ctx.embedded_fonts_clear_count, 1);
+
+        // Removing `[Fonts]` altogether must clear stale font buffers as well.
+        renderer
+            .load_ass_memory(base)
+            .expect("load script without fonts");
+        assert_eq!(renderer.ctx.embedded_fonts_clear_count, 2);
+        assert!(renderer.ctx.embedded_fonts_sig.is_none());
     }
 }

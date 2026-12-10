@@ -59,13 +59,24 @@ impl AppShell {
                 self.sync_grid_after_structural_edit();
             }
         }
-        self.status_message = match count {
-            0 => "Tone marks: nothing to change".to_owned(),
-            n => format!(
-                "Normalized tone marks in {n} line(s) ({})",
-                target.as_code()
-            ),
-        };
+        self.status_message.clear();
+        if count == 0 {
+            self.status_message.push_str(
+                self.catalog
+                    .get("status-tone-marks-none")
+                    .unwrap_or("Tone marks: nothing to change"),
+            );
+        } else {
+            let cnt_str = count.to_string();
+            let style = target.as_code();
+            if !self.catalog.format_into(
+                "status-tone-marks-normalized",
+                &[("count", &cnt_str), ("style", style)],
+                &mut self.status_message,
+            ) {
+                self.status_message = format!("Normalized tone marks in {count} line(s) ({style})");
+            }
+        }
         count
     }
 }

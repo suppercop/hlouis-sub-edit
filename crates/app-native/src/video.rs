@@ -1,7 +1,7 @@
 //! [`NativeVideo`]: asynchronous `VideoProvider` over the background video worker
 //! (`BestSource` with instant fast-open, FFMS2 fallback, libass compositing).
 
-use crate::gpu_preview::GpuPreview;
+use crate::gpu_preview::{GpuPreview, GpuSubmitOutcome};
 use crate::hdr_surface::HdrSurface;
 use crate::video_player::{PlaybackDrive, PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
 use app_core::media::{MediaEvent, VideoMeta, VideoProvider, VideoTechDetails};
@@ -55,6 +55,7 @@ pub struct NativeVideo {
     display_rotation_deg: i32,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
+    sar: (u32, u32),
     revision: u64,
     frame_request: u64,
     min_accepted_request: u64,
@@ -176,6 +177,35 @@ impl NativeVideo {
         worker_threads: u32,
         hw_accel_d3d11va: bool,
     ) -> Result<Self, String> {
+        Self::open_track_with_gpu_and_error_flag(
+            path,
+            track,
+            ctx,
+            ass_text,
+            gate,
+            gpu,
+            None,
+            instant_open,
+            index_preferences,
+            worker_threads,
+            hw_accel_d3d11va,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_track_with_gpu_and_error_flag(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        gpu_error_flag: Option<Arc<AtomicBool>>,
+        instant_open: bool,
+        index_preferences: (bool, u64),
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
+    ) -> Result<Self, String> {
         let has_gpu = gpu.is_some();
         let has_loaded_static_header = !ass_text.trim().is_empty();
         // Start the worker (cached index open + libass init + frame 0 decode) before compiling
@@ -196,7 +226,10 @@ impl NativeVideo {
         handle.open_video_track(path.to_path_buf(), track)?;
         let hdr_surface = gpu.clone().map(HdrSurface::new);
         let gpu = gpu
-            .map(|state| GpuPreview::new(state, ctx.clone()))
+            .map(|state| match gpu_error_flag {
+                Some(flag) => GpuPreview::with_error_flag(state, ctx.clone(), flag),
+                None => GpuPreview::new(state, ctx.clone()),
+            })
             .transpose()
             .map_err(|e| format!("could not start GPU preview: {e}"))?;
         let timecodes =
@@ -215,6 +248,7 @@ impl NativeVideo {
             display_rotation_deg: 0,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
+            sar: (1, 1),
             revision: 0,
             frame_request: 0,
             min_accepted_request: 0,
@@ -303,6 +337,44 @@ impl NativeVideo {
         true
     }
 
+    /// Clears cached per-monitor HDR status and retry cooldowns on `WM_DISPLAYCHANGE` (`H14-08`).
+    pub fn notify_display_change(&mut self) {
+        if let Some(hdr) = &mut self.hdr_surface {
+            hdr.notify_display_change();
+        }
+    }
+
+    fn trigger_gpu_software_fallback(&mut self, frame: Option<ReadyFrame>, reason: String) {
+        if let Some(gpu) = self.gpu.take() {
+            crate::reaper::retire(gpu);
+        }
+        self.hdr_surface = None;
+        let _ = self.handle.disable_hardware();
+        self.deferred_events
+            .push(MediaEvent::HardwareFallback(reason));
+        let fallback_idx = frame
+            .as_ref()
+            .and_then(|f| u32::try_from(f.frame_index).ok())
+            .or_else(|| self.presented_frame());
+        if let Some(mut f) = frame {
+            if let Some(ref yuv) = f.yuv
+                && let (Ok(w), Ok(h)) = (usize::try_from(f.width), usize::try_from(f.height))
+                && let Some(mut rgba) = render_ready_yuv_full_rgba(&f, yuv, w, h, true)
+            {
+                f.yuv = None;
+                f.preview_image =
+                    crate::video_player::prepare_preview_image(&mut rgba, f.width, f.height);
+                f.rgba = rgba;
+                self.finish_frame(f, true);
+                return;
+            }
+            self.finish_frame(f, false);
+        }
+        if let Some(target) = fallback_idx {
+            self.send_frame_request(target, false, false);
+        }
+    }
+
     /// Dynamically updates the worker paused frame cache and `BestSource` memory cap (`#91`).
     pub fn set_frame_cache_max_mb(&mut self, max_mb: u64) {
         let _ = self.handle.set_frame_cache_max_mb(max_mb);
@@ -372,8 +444,12 @@ impl NativeVideo {
         } else if frame.yuv.is_some()
             && let Some(gpu) = &mut self.gpu
         {
-            if let Some((frame, current)) = gpu.submit(frame) {
-                self.finish_frame(frame, current);
+            match gpu.submit(frame) {
+                GpuSubmitOutcome::Queued => {}
+                GpuSubmitOutcome::Frame { frame, show } => self.finish_frame(frame, show),
+                GpuSubmitOutcome::FallbackToSoftware { frame, reason } => {
+                    self.trigger_gpu_software_fallback(Some(frame), reason);
+                }
             }
         } else {
             self.invalidate_gpu_frames(true);
@@ -382,17 +458,26 @@ impl NativeVideo {
     }
 
     fn adopt_uploaded_frame(&mut self) {
-        if let Some((frame, current)) = self
+        let Some(outcome) = self
             .gpu
             .as_mut()
             .and_then(|gpu| gpu.take_completed(self.min_accepted_request))
-        {
-            let show = current
-                && self
-                    .latest
-                    .as_ref()
-                    .is_none_or(|cur| frame.request >= cur.request);
-            self.finish_frame(frame, show);
+        else {
+            return;
+        };
+        match outcome {
+            GpuSubmitOutcome::Frame { frame, show } => {
+                let accept = show
+                    && self
+                        .latest
+                        .as_ref()
+                        .is_none_or(|cur| frame.request >= cur.request);
+                self.finish_frame(frame, accept);
+            }
+            GpuSubmitOutcome::FallbackToSoftware { frame, reason } => {
+                self.trigger_gpu_software_fallback(Some(frame), reason);
+            }
+            GpuSubmitOutcome::Queued => {}
         }
     }
 
@@ -446,6 +531,7 @@ impl NativeVideo {
         self.frame_count = meta.frame_count;
         self.timecodes = meta.timecodes.clone();
         self.keyframes.clone_from(&meta.keyframes);
+        self.sar = meta.sar;
         Some(meta)
     }
 
@@ -554,19 +640,7 @@ impl NativeVideo {
                 }
             }
             PlayerEvent::PlaybackEnded => {}
-            PlayerEvent::Frame(frame) => {
-                if let Some(PlayerEvent::PacketReady { info, position }) =
-                    events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
-                {
-                    self.refine(&info, Some(position), false, out);
-                }
-                if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
-                {
-                    self.finish_frame(frame, false);
-                } else {
-                    self.queue_frame(frame);
-                }
-            }
+            PlayerEvent::Frame(frame) => self.handle_decoded_frame_event(frame, events, out),
             PlayerEvent::AssError(e) => {
                 if self.last_ass_error.as_deref() != Some(e.as_str()) {
                     out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));
@@ -574,6 +648,73 @@ impl NativeVideo {
                 }
             }
             PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
+        }
+    }
+
+    fn handle_decoded_frame_event(
+        &mut self,
+        frame: ReadyFrame,
+        events: &mut std::iter::Peekable<std::vec::IntoIter<PlayerEvent>>,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        if let Some(PlayerEvent::PacketReady { info, position }) =
+            events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
+        {
+            self.refine(&info, Some(position), false, out);
+        }
+        if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
+        {
+            self.finish_frame(frame, false);
+        } else {
+            self.queue_frame(frame);
+        }
+    }
+
+    fn wait_exact_frame_for_snapshot(&mut self, frame: u32) {
+        self.send_frame_request(frame, false, false);
+        let _ = self.handle.wait_frame_arrival(
+            frame as usize,
+            self.frame_request,
+            std::time::Duration::from_millis(250),
+        );
+        let mut deferred = std::mem::take(&mut self.deferred_events);
+        let mut events = self.handle.drain_events().into_iter().peekable();
+        while let Some(evt) = events.next() {
+            self.handle_player_event(evt, &mut events, &mut deferred);
+        }
+        self.adopt_uploaded_frame();
+        self.deferred_events = deferred;
+        if self
+            .latest
+            .as_ref()
+            .is_none_or(|f| f.frame_index != frame as usize)
+            && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
+                gpu.wait_completed(
+                    self.min_accepted_request,
+                    std::time::Duration::from_millis(100),
+                )
+            })
+        {
+            match outcome {
+                GpuSubmitOutcome::Frame {
+                    frame: uploaded,
+                    show,
+                } => {
+                    let accept = show
+                        && self
+                            .latest
+                            .as_ref()
+                            .is_none_or(|cur| uploaded.request >= cur.request);
+                    self.finish_frame(uploaded, accept);
+                }
+                GpuSubmitOutcome::FallbackToSoftware {
+                    frame: uploaded,
+                    reason,
+                } => {
+                    self.trigger_gpu_software_fallback(Some(uploaded), reason);
+                }
+                GpuSubmitOutcome::Queued => {}
+            }
         }
     }
 
@@ -777,11 +918,11 @@ struct YuvPlaneView<'a> {
 
 struct SdrParams {
     coeff10: [i32; 4],
+    scale10: i32,
     offset10: i32,
     coeff8: [i32; 4],
     scale8: i32,
     offset8: i32,
-    scale: i32,
 }
 
 impl SdrParams {
@@ -802,40 +943,46 @@ impl SdrParams {
         } else {
             65_536 * 255 / 219
         };
-        let coeff10 = coeff.map(|c| {
-            i32::try_from((i64::from(c) * 65_536 + 32_768) / i64::from(scale)).unwrap_or(0)
-        });
-        let offset10 = if config.full_range {
-            0
+        let coeff10 = if config.full_range {
+            coeff.map(|c| {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    ((i64::from(c) * 1_020 + 511) / 1_023) as i32
+                }
+            })
         } else {
-            326 * scale - 400 * 65_536
+            coeff
         };
+        let scale10 = if config.full_range {
+            (65_536 * 1_020 + 511) / 1_023
+        } else {
+            scale
+        };
+        let offset10 = if config.full_range { 0 } else { 64 };
         let coeff8 = coeff.map(|c| (c + 4) >> 3);
         let scale8 = (scale + 4) >> 3;
         let offset8 = if config.full_range { 0 } else { 16 };
         Self {
             coeff10,
+            scale10,
             offset10,
             coeff8,
             scale8,
             offset8,
-            scale,
         }
     }
 }
 
-fn sample_yuv_sdr_passthrough(
+fn sample_yuv_sdr_passthrough_with_params(
     planes: &YuvPlaneView<'_>,
     px: usize,
     py: usize,
-    config: &render::yuv::VideoColorConfig,
+    params: &SdrParams,
     overlay: Option<&render::SubtitleOverlay>,
 ) -> Option<[u8; 4]> {
-    let params = SdrParams::from_config(config);
-
     let code = if planes.depth == 10 {
         let y_raw = read_luma_raw(planes.luma, planes.stride_y, px, py, true)?;
-        let luma10 = (i32::try_from(y_raw >> 6).ok()? + 2) >> 2;
+        let y10 = i32::try_from(y_raw >> 6).ok()?;
         let cx = (px >> 1).min(planes.ch_w - 1);
         let py_i = i32::try_from(py).ok()?;
         let y_idx = (py_i * 2 - 1) >> 2;
@@ -845,24 +992,24 @@ fn sample_yuv_sdr_passthrough(
         let a_raw = read_chroma_raw(planes.chroma, planes.stride_uv, cx, row0, true)?;
         let b_raw = read_chroma_raw(planes.chroma, planes.stride_uv, cx, row1, true)?;
         let uv0 = [
-            i32::try_from(a_raw[0] >> 6).ok()? << 5,
-            i32::try_from(a_raw[1] >> 6).ok()? << 5,
+            i32::try_from(a_raw[0] >> 6).ok()?,
+            i32::try_from(a_raw[1] >> 6).ok()?,
         ];
         let uv1 = [
-            i32::try_from(b_raw[0] >> 6).ok()? << 5,
-            i32::try_from(b_raw[1] >> 6).ok()? << 5,
+            i32::try_from(b_raw[0] >> 6).ok()?,
+            i32::try_from(b_raw[1] >> 6).ok()?,
         ];
         let weight = if (py & 1) != 0 { 1 } else { 3 };
-        let cb = ((uv0[0] * (4 - weight) + uv1[0] * weight + 256) >> 9).clamp(0, 255);
-        let cr = ((uv0[1] * (4 - weight) + uv1[1] * weight + 256) >> 9).clamp(0, 255);
-        let off_r = ((cr * params.coeff10[0]) >> 16) - (params.coeff10[0] >> 9);
-        let off_g = (((cr * params.coeff10[2]) >> 16) - (params.coeff10[2] >> 9))
-            + (((cb * params.coeff10[3]) >> 16) - (params.coeff10[3] >> 9));
-        let off_b = ((cb * params.coeff10[1]) >> 16) - (params.coeff10[1] >> 9);
+        let cb = ((uv0[0] * (4 - weight) + uv1[0] * weight + 2) >> 2).clamp(0, 1023) - 512;
+        let cr = ((uv0[1] * (4 - weight) + uv1[1] * weight + 2) >> 2).clamp(0, 1023) - 512;
+        let y_term = (y10 - params.offset10) * params.scale10;
+        let off_r = cr * params.coeff10[0];
+        let off_g = cr * params.coeff10[2] + cb * params.coeff10[3];
+        let off_b = cb * params.coeff10[1];
         [
-            ((luma10 + off_r) * params.scale + params.offset10 + 32_768) >> 16,
-            ((luma10 + off_g) * params.scale + params.offset10 + 32_768) >> 16,
-            ((luma10 + off_b) * params.scale + params.offset10 + 32_768) >> 16,
+            (y_term + off_r + 131_072) >> 18,
+            (y_term + off_g + 131_072) >> 18,
+            (y_term + off_b + 131_072) >> 18,
         ]
     } else {
         let luma =
@@ -969,17 +1116,16 @@ fn sample_bilinear_yuv_norm(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn sample_yuv_hdr_to_srgb(
+fn sample_yuv_hdr_to_srgb_with_params(
     planes: &YuvPlaneView<'_>,
     px: usize,
     py: usize,
-    config: &render::yuv::VideoColorConfig,
+    params: &HdrParams,
     overlay: Option<&render::SubtitleOverlay>,
 ) -> Option<[u8; 4]> {
     let (y_raw, uv_raw) = sample_bilinear_yuv_norm(planes, px, py)?;
-    let params = HdrParams::from_config(config, planes.depth == 10);
     let sub = overlay.and_then(|ov| sample_overlay_rgba(ov, px, py));
-    Some(params.yuv_to_srgb_pixel(y_raw, uv_raw, sub))
+    Some(params.yuv_to_srgb_pixel(y_raw, uv_raw, sub, px, py))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -997,6 +1143,7 @@ struct HdrParams {
     hdr_kind: HdrTransferKind,
     is_2020_cs: bool,
     full_range: bool,
+    dither: bool,
     sdr_white_nits: f32,
     kr: f32,
     kg: f32,
@@ -1067,6 +1214,7 @@ impl HdrParams {
             hdr_kind,
             is_2020_cs,
             full_range,
+            dither: config.dither,
             sdr_white_nits,
             kr,
             kg,
@@ -1141,7 +1289,13 @@ impl HdrParams {
     }
 
     #[inline]
-    fn tone_map_and_blend_srgb(&self, rgb_nits: [f32; 3], sub: Option<[u8; 4]>) -> [u8; 4] {
+    fn tone_map_and_blend_srgb(
+        &self,
+        rgb_nits: [f32; 3],
+        sub: Option<[u8; 4]>,
+        px: usize,
+        py: usize,
+    ) -> [u8; 4] {
         let mut rgb_lin = if self.hdr_kind == HdrTransferKind::Sdr {
             rgb_nits.map(|c| c.max(0.0) / self.sdr_white_nits.max(1.0))
         } else {
@@ -1197,19 +1351,39 @@ impl HdrParams {
                 ];
             }
         }
+        let d = if self.dither {
+            ign_dither_srgb(px, py)
+        } else {
+            0.0
+        };
         [
-            f32_to_u8(linear_to_srgb_chan(rgb_lin[0])),
-            f32_to_u8(linear_to_srgb_chan(rgb_lin[1])),
-            f32_to_u8(linear_to_srgb_chan(rgb_lin[2])),
+            f32_to_u8((linear_to_srgb_chan(rgb_lin[0]) + d).clamp(0.0, 1.0)),
+            f32_to_u8((linear_to_srgb_chan(rgb_lin[1]) + d).clamp(0.0, 1.0)),
+            f32_to_u8((linear_to_srgb_chan(rgb_lin[2]) + d).clamp(0.0, 1.0)),
             255,
         ]
     }
 
     #[inline]
-    fn yuv_to_srgb_pixel(&self, y_raw: f32, uv_raw: [f32; 2], sub: Option<[u8; 4]>) -> [u8; 4] {
+    fn yuv_to_srgb_pixel(
+        &self,
+        y_raw: f32,
+        uv_raw: [f32; 2],
+        sub: Option<[u8; 4]>,
+        px: usize,
+        py: usize,
+    ) -> [u8; 4] {
         let rgb_nits = self.sample_rgb_nits(y_raw, uv_raw);
-        self.tone_map_and_blend_srgb(rgb_nits, sub)
+        self.tone_map_and_blend_srgb(rgb_nits, sub, px, py)
     }
+}
+
+#[inline]
+#[allow(clippy::cast_precision_loss)]
+fn ign_dither_srgb(px: usize, py: usize) -> f32 {
+    let dot = (px as f32) * 0.067_110_56 + (py as f32) * 0.005_837_15;
+    let n = (52.982_918 * dot.fract()).fract();
+    (n - 0.5) / 255.0
 }
 
 fn overlay_hits_row(overlay: &render::SubtitleOverlay, py: u32) -> bool {
@@ -1319,33 +1493,30 @@ fn render_yuv_sdr_p010_full(
         for px in 0..width {
             let y_off = px * 2;
             let y_raw = u32::from(u16::from_le_bytes([luma_row[y_off], luma_row[y_off + 1]]));
-            let luma10 = (i32::try_from(y_raw >> 6).ok()? + 2) >> 2;
+            let y10 = i32::try_from(y_raw >> 6).ok()?;
             let cx = (px >> 1).min(last_ch_x);
             let chroma_byte_off = cx * 4;
             let a0 = i32::from(
                 u16::from_le_bytes([c0_row[chroma_byte_off], c0_row[chroma_byte_off + 1]]) >> 6,
-            ) << 5;
+            );
             let a1 = i32::from(
                 u16::from_le_bytes([c0_row[chroma_byte_off + 2], c0_row[chroma_byte_off + 3]]) >> 6,
-            ) << 5;
+            );
             let b0 = i32::from(
                 u16::from_le_bytes([c1_row[chroma_byte_off], c1_row[chroma_byte_off + 1]]) >> 6,
-            ) << 5;
+            );
             let b1 = i32::from(
                 u16::from_le_bytes([c1_row[chroma_byte_off + 2], c1_row[chroma_byte_off + 3]]) >> 6,
-            ) << 5;
-            let cb = ((a0 * inv_weight + b0 * weight + 256) >> 9).clamp(0, 255);
-            let cr = ((a1 * inv_weight + b1 * weight + 256) >> 9).clamp(0, 255);
-            let off_r = ((cr * params.coeff10[0]) >> 16) - (params.coeff10[0] >> 9);
-            let off_g = (((cr * params.coeff10[2]) >> 16) - (params.coeff10[2] >> 9))
-                + (((cb * params.coeff10[3]) >> 16) - (params.coeff10[3] >> 9));
-            let off_b = ((cb * params.coeff10[1]) >> 16) - (params.coeff10[1] >> 9);
-            let red =
-                (((luma10 + off_r) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
-            let green =
-                (((luma10 + off_g) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
-            let blue =
-                (((luma10 + off_b) * params.scale + params.offset10 + 32_768) >> 16).clamp(0, 255);
+            );
+            let cb = ((a0 * inv_weight + b0 * weight + 2) >> 2).clamp(0, 1023) - 512;
+            let cr = ((a1 * inv_weight + b1 * weight + 2) >> 2).clamp(0, 1023) - 512;
+            let y_term = (y10 - params.offset10) * params.scale10;
+            let off_r = cr * params.coeff10[0];
+            let off_g = cr * params.coeff10[2] + cb * params.coeff10[3];
+            let off_b = cb * params.coeff10[1];
+            let red = ((y_term + off_r + 131_072) >> 18).clamp(0, 255);
+            let green = ((y_term + off_g + 131_072) >> 18).clamp(0, 255);
+            let blue = ((y_term + off_b + 131_072) >> 18).clamp(0, 255);
             let d_off = px * 4;
             dst_row[d_off] = u8::try_from(red).unwrap_or(0);
             dst_row[d_off + 1] = u8::try_from(green).unwrap_or(0);
@@ -1520,7 +1691,7 @@ fn render_yuv_hdr_to_srgb_full(
                     + (c01[1] + (c11[1] - c01[1]) * fx) * fy,
             ];
             let sub = row_ov.and_then(|ov| sample_overlay_rgba(ov, px, py));
-            let rgba = params.yuv_to_srgb_pixel(y_raw, uv_raw, sub);
+            let rgba = params.yuv_to_srgb_pixel(y_raw, uv_raw, sub, px, py);
             let d_off = px * 4;
             dst_row[d_off..d_off + 4].copy_from_slice(&rgba);
         }
@@ -1528,8 +1699,183 @@ fn render_yuv_hdr_to_srgb_full(
     Some(())
 }
 
+fn deinterleave_semiplanar_uv(
+    view: &YuvPlaneView<'_>,
+    ch_w: usize,
+    ch_h: usize,
+    bps: usize,
+    uv_pack_stride: usize,
+    ch_size: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut u = vec![0u8; ch_size];
+    let mut v = vec![0u8; ch_size];
+    for row in 0..ch_h {
+        let src_row = view
+            .chroma
+            .get(row * view.stride_uv..row * view.stride_uv + ch_w * bps * 2)?;
+        for cx in 0..ch_w {
+            let s = cx * bps * 2;
+            let d = row * uv_pack_stride + cx * bps;
+            u[d..d + bps].copy_from_slice(&src_row[s..s + bps]);
+            v[d..d + bps].copy_from_slice(&src_row[s + bps..s + bps * 2]);
+        }
+    }
+    Some((u, v))
+}
+
+fn interleave_semiplanar_uv(
+    out_u: &[u8],
+    out_v: &[u8],
+    ch_w: usize,
+    ch_h: usize,
+    bps: usize,
+    uv_pack_stride: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let tight_uv_stride = ch_w.checked_mul(bps * 2)?;
+    let mut packed_uv = vec![0u8; ch_h.checked_mul(tight_uv_stride)?];
+    for row in 0..ch_h {
+        for cx in 0..ch_w {
+            let s = row * uv_pack_stride + cx * bps;
+            let d = row * tight_uv_stride + cx * bps * 2;
+            packed_uv[d..d + bps].copy_from_slice(&out_u[s..s + bps]);
+            packed_uv[d + bps..d + bps * 2].copy_from_slice(&out_v[s..s + bps]);
+        }
+    }
+    Some((packed_uv, tight_uv_stride))
+}
+
+fn deinterlace_semiplanar_yuv(
+    curr: &YuvPlaneView<'_>,
+    prev: Option<&YuvPlaneView<'_>>,
+    next: Option<&YuvPlaneView<'_>>,
+    w: usize,
+    h: usize,
+    field: render::yuv::DeinterlaceField,
+) -> Option<(Vec<u8>, Vec<u8>, usize, usize)> {
+    let is_10 = curr.depth == 10;
+    let bps = if is_10 { 2usize } else { 1usize };
+    let y_row_bytes = w.checked_mul(bps)?;
+    let uv_pack_stride = curr.ch_w.checked_mul(bps)?;
+    let y_size = h.checked_mul(y_row_bytes)?;
+    let ch_size = curr.ch_h.checked_mul(uv_pack_stride)?;
+    let deinterlace_component = |p_slice: &[u8],
+                                 c_slice: &[u8],
+                                 n_slice: &[u8],
+                                 cw: usize,
+                                 ch: usize,
+                                 stride: usize,
+                                 dst: &mut [u8]| {
+        if is_10 {
+            render::deinterlace::deinterlace_plane_u16_depth_into(
+                p_slice, c_slice, n_slice, cw, ch, stride, 6, 10, field, dst,
+            );
+        } else {
+            render::deinterlace::deinterlace_plane_u8_into(
+                p_slice, c_slice, n_slice, cw, ch, stride, field, dst,
+            );
+        }
+    };
+
+    // Require BOTH distinct neighbors (`prev` & `next`) with matching luma/chroma strides;
+    // otherwise pass `(curr, curr, curr)` so `deinterlace` uses spatial 7-Angle ESTDIF.
+    let valid_temporal = prev.zip(next).filter(|(p, n)| {
+        p.depth == curr.depth
+            && n.depth == curr.depth
+            && p.stride_y == curr.stride_y
+            && n.stride_y == curr.stride_y
+            && p.ch_w == curr.ch_w
+            && n.ch_w == curr.ch_w
+            && p.ch_h == curr.ch_h
+            && n.ch_h == curr.ch_h
+            && p.luma.len() >= curr.stride_y.saturating_mul(h)
+            && n.luma.len() >= curr.stride_y.saturating_mul(h)
+    });
+    let mut packed_y = vec![0u8; curr.stride_y.checked_mul(h)?];
+    let (py_in, ny_in) = valid_temporal.map_or((curr.luma, curr.luma), |(p, n)| (p.luma, n.luma));
+    deinterlace_component(py_in, curr.luma, ny_in, w, h, curr.stride_y, &mut packed_y);
+    if curr.stride_y != y_row_bytes {
+        let mut tight_y = vec![0u8; y_size];
+        for row in 0..h {
+            tight_y[row * y_row_bytes..(row + 1) * y_row_bytes]
+                .copy_from_slice(&packed_y[row * curr.stride_y..row * curr.stride_y + y_row_bytes]);
+        }
+        packed_y = tight_y;
+    }
+
+    let (cu, cv) =
+        deinterleave_semiplanar_uv(curr, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size)?;
+    let (pu, pv, nu, nv) = if let Some((p, n)) = valid_temporal
+        && let (Some((pu, pv)), Some((nu, nv))) = (
+            deinterleave_semiplanar_uv(p, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size),
+            deinterleave_semiplanar_uv(n, curr.ch_w, curr.ch_h, bps, uv_pack_stride, ch_size),
+        ) {
+        (Some(pu), Some(pv), Some(nu), Some(nv))
+    } else {
+        (None, None, None, None)
+    };
+    let mut out_u = vec![0u8; ch_size];
+    let mut out_v = vec![0u8; ch_size];
+    deinterlace_component(
+        pu.as_deref().unwrap_or(&cu),
+        &cu,
+        nu.as_deref().unwrap_or(&cu),
+        curr.ch_w,
+        curr.ch_h,
+        uv_pack_stride,
+        &mut out_u,
+    );
+    deinterlace_component(
+        pv.as_deref().unwrap_or(&cv),
+        &cv,
+        nv.as_deref().unwrap_or(&cv),
+        curr.ch_w,
+        curr.ch_h,
+        uv_pack_stride,
+        &mut out_v,
+    );
+    let (packed_uv, tight_uv_stride) =
+        interleave_semiplanar_uv(&out_u, &out_v, curr.ch_w, curr.ch_h, bps, uv_pack_stride)?;
+    Some((packed_y, packed_uv, y_row_bytes, tight_uv_stride))
+}
+
+fn resolve_neighbor_yuv_view<'a>(
+    hw: Option<&'a media::OwnedDisplayFrame>,
+    flat: Option<&'a Vec<u8>>,
+    yuv: &'a crate::video_player::ReadyYuv,
+    w: usize,
+    h: usize,
+) -> Option<YuvPlaneView<'a>> {
+    let ch_w = w.div_ceil(2);
+    let ch_h = h.div_ceil(2);
+    if ch_w == 0 || ch_h == 0 {
+        return None;
+    }
+    let (luma, chroma, stride_y, stride_uv) = if let Some(owned) = hw {
+        let p0 = &owned.planes[0];
+        let p1 = &owned.planes[1];
+        (p0.raw_slice(), p1.raw_slice(), p0.stride(), p1.stride())
+    } else {
+        let flat_vec = flat?;
+        let stride_y = usize::try_from(yuv.strides[0]).ok()?;
+        let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
+        let len_y = stride_y.checked_mul(h)?;
+        let (luma, chroma) = flat_vec.split_at_checked(len_y)?;
+        (luma, chroma, stride_y, stride_uv)
+    };
+    Some(YuvPlaneView {
+        luma,
+        chroma,
+        stride_y,
+        stride_uv,
+        ch_w,
+        ch_h,
+        depth: yuv.depth,
+    })
+}
+
 /// Renders an entire [`ReadyYuv`] frame into a tightly-packed native source-resolution (`w * h * 4`)
-/// RGBA8 buffer, hoisting per-frame color constants outside the pixel loops.
+/// RGBA8 buffer, hoisting per-frame color constants outside the pixel loops and honoring
+/// `yuv.deinterlace`.
 fn render_ready_yuv_full_rgba(
     frame: &ReadyFrame,
     yuv: &crate::video_player::ReadyYuv,
@@ -1542,6 +1888,45 @@ fn render_ready_yuv_full_rgba(
     }
     let total_bytes = w.checked_mul(h)?.checked_mul(4)?;
     let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
+    let deint_backing = if yuv.deinterlace == render::yuv::DeinterlaceField::Off {
+        None
+    } else {
+        let prev = resolve_neighbor_yuv_view(
+            yuv.hw_prev.as_deref(),
+            yuv.prev_planes.as_deref(),
+            yuv,
+            w,
+            h,
+        );
+        let next = resolve_neighbor_yuv_view(
+            yuv.hw_next.as_deref(),
+            yuv.next_planes.as_deref(),
+            yuv,
+            w,
+            h,
+        );
+        Some(deinterlace_semiplanar_yuv(
+            &planes,
+            prev.as_ref(),
+            next.as_ref(),
+            w,
+            h,
+            yuv.deinterlace,
+        )?)
+    };
+    let effective_planes = if let Some((ref dy, ref duv, sy, suv)) = deint_backing {
+        YuvPlaneView {
+            luma: dy.as_slice(),
+            chroma: duv.as_slice(),
+            stride_y: sy,
+            stride_uv: suv,
+            ch_w: planes.ch_w,
+            ch_h: planes.ch_h,
+            depth: planes.depth,
+        }
+    } else {
+        planes
+    };
     let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
     let overlay = if include_overlay {
         yuv.overlay.as_deref()
@@ -1553,11 +1938,94 @@ fn render_ready_yuv_full_rgba(
         config.hdr_output,
         render::yuv::HdrOutputMode::EncodedPassthrough
     ) {
-        render_yuv_sdr_passthrough_full(&planes, w, h, &config, overlay, &mut out)?;
+        render_yuv_sdr_passthrough_full(&effective_planes, w, h, &config, overlay, &mut out)?;
     } else {
-        render_yuv_hdr_to_srgb_full(&planes, w, h, &config, overlay, &mut out)?;
+        render_yuv_hdr_to_srgb_full(&effective_planes, w, h, &config, overlay, &mut out)?;
     }
     Some(out)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn apply_anamorphic_sar_snapshot(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    sar: (u32, u32),
+    rotation_deg: i32,
+) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 {
+        return (w, h, rgba);
+    }
+    let norm = rotation_deg.rem_euclid(360);
+    let (eff_num, eff_den) = if norm == 90 || norm == 270 {
+        (sar.1, sar.0)
+    } else {
+        (sar.0, sar.1)
+    };
+    if eff_num == 0 || eff_den == 0 || eff_num == eff_den {
+        return (w, h, rgba);
+    }
+    let (dst_w, dst_h) = if eff_num > eff_den {
+        let scaled =
+            (u64::from(w) * u64::from(eff_num) + u64::from(eff_den) / 2) / u64::from(eff_den);
+        (u32::try_from(scaled.max(1)).unwrap_or(w), h)
+    } else {
+        let scaled =
+            (u64::from(h) * u64::from(eff_den) + u64::from(eff_num) / 2) / u64::from(eff_num);
+        (w, u32::try_from(scaled.max(1)).unwrap_or(h))
+    };
+    if (dst_w, dst_h) == (w, h) {
+        return (w, h, rgba);
+    }
+    let Ok(dst_bytes) = media::checked_rgba_frame_bytes(dst_w, dst_h) else {
+        return (w, h, rgba);
+    };
+    let sw = w as usize;
+    let sh = h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if rgba.len() != sw.saturating_mul(sh).saturating_mul(4) {
+        return (w, h, rgba);
+    }
+    let mut out = vec![0u8; dst_bytes];
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    let scale_x = (sw as f64) / (dw as f64);
+    let scale_y = (sh as f64) / (dh as f64);
+    for dy in 0..dh {
+        let src_row_f = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f64);
+        let y0 = (src_row_f.floor() as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let fy = (src_row_f - y0 as f64) as f32;
+        let row0 = &rgba[y0 * sw * 4..(y0 + 1) * sw * 4];
+        let row1 = &rgba[y1 * sw * 4..(y1 + 1) * sw * 4];
+        let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+        for dx in 0..dw {
+            let src_col_f = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f64);
+            let x0 = (src_col_f.floor() as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let fx = (src_col_f - x0 as f64) as f32;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let i00 = x0 * 4;
+            let i10 = x1 * 4;
+            let d = dx * 4;
+            for c in 0..4 {
+                let v = f32::from(row0[i00 + c]) * w00
+                    + f32::from(row0[i10 + c]) * w10
+                    + f32::from(row1[i00 + c]) * w01
+                    + f32::from(row1[i10 + c]) * w11;
+                dst_row[d + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (dst_w, dst_h, out)
 }
 
 /// Rotates a tightly-packed `(w x h)` RGBA8 buffer clockwise by `rot_deg` (`0`, `90`, `180`, `270`).
@@ -1662,9 +2130,11 @@ fn sample_ready_yuv_rgba(
         config.hdr_output,
         render::yuv::HdrOutputMode::EncodedPassthrough
     ) {
-        sample_yuv_sdr_passthrough(&planes, px, py, &config, overlay)
+        let params = SdrParams::from_config(&config);
+        sample_yuv_sdr_passthrough_with_params(&planes, px, py, &params, overlay)
     } else {
-        sample_yuv_hdr_to_srgb(&planes, px, py, &config, overlay)
+        let params = HdrParams::from_config(&config, planes.depth == 10);
+        sample_yuv_hdr_to_srgb_with_params(&planes, px, py, &params, overlay)
     }
 }
 
@@ -1680,19 +2150,28 @@ fn sample_ready_yuv_patch_9x9(
     let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
     let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
     let overlay = yuv.overlay.as_deref();
-    let passthrough = matches!(
+    if matches!(
         config.hdr_output,
         render::yuv::HdrOutputMode::EncodedPassthrough
-    );
-    for (dy_idx, dy) in (-4isize..=4).enumerate() {
-        let py = cy.saturating_add_signed(dy).min(h - 1);
-        for (dx_idx, dx) in (-4isize..=4).enumerate() {
-            let px = cx.saturating_add_signed(dx).min(w - 1);
-            out[dy_idx * 9 + dx_idx] = if passthrough {
-                sample_yuv_sdr_passthrough(&planes, px, py, &config, overlay)?
-            } else {
-                sample_yuv_hdr_to_srgb(&planes, px, py, &config, overlay)?
-            };
+    ) {
+        let params = SdrParams::from_config(&config);
+        for (dy_idx, dy) in (-4isize..=4).enumerate() {
+            let py = cy.saturating_add_signed(dy).min(h - 1);
+            for (dx_idx, dx) in (-4isize..=4).enumerate() {
+                let px = cx.saturating_add_signed(dx).min(w - 1);
+                out[dy_idx * 9 + dx_idx] =
+                    sample_yuv_sdr_passthrough_with_params(&planes, px, py, &params, overlay)?;
+            }
+        }
+    } else {
+        let params = HdrParams::from_config(&config, planes.depth == 10);
+        for (dy_idx, dy) in (-4isize..=4).enumerate() {
+            let py = cy.saturating_add_signed(dy).min(h - 1);
+            for (dx_idx, dx) in (-4isize..=4).enumerate() {
+                let px = cx.saturating_add_signed(dx).min(w - 1);
+                out[dy_idx * 9 + dx_idx] =
+                    sample_yuv_hdr_to_srgb_with_params(&planes, px, py, &params, overlay)?;
+            }
         }
     }
     Some(())
@@ -1722,37 +2201,7 @@ impl VideoProvider for NativeVideo {
     }
     fn capture_snapshot_rgba(&mut self, frame: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
         if !self.presented_frame_exact(frame) {
-            self.send_frame_request(frame, false, false);
-            let _ = self.handle.wait_frame_arrival(
-                frame as usize,
-                self.frame_request,
-                std::time::Duration::from_millis(250),
-            );
-            let mut deferred = std::mem::take(&mut self.deferred_events);
-            let mut events = self.handle.drain_events().into_iter().peekable();
-            while let Some(evt) = events.next() {
-                self.handle_player_event(evt, &mut events, &mut deferred);
-            }
-            self.adopt_uploaded_frame();
-            self.deferred_events = deferred;
-            if self
-                .latest
-                .as_ref()
-                .is_none_or(|f| f.frame_index != frame as usize)
-                && let Some((uploaded, current)) = self.gpu.as_mut().and_then(|gpu| {
-                    gpu.wait_completed(
-                        self.min_accepted_request,
-                        std::time::Duration::from_millis(100),
-                    )
-                })
-            {
-                let show = current
-                    && self
-                        .latest
-                        .as_ref()
-                        .is_none_or(|cur| uploaded.request >= cur.request);
-                self.finish_frame(uploaded, show);
-            }
+            self.wait_exact_frame_for_snapshot(frame);
         }
         if let Some(ref f) = self.latest
             && f.frame_index == frame as usize
@@ -1761,12 +2210,13 @@ impl VideoProvider for NativeVideo {
                 let w = usize::try_from(f.width).ok()?;
                 let h = usize::try_from(f.height).ok()?;
                 let rgba = render_ready_yuv_full_rgba(f, yuv, w, h, !raw)?;
-                return Some(rotate_rgba_cw(
-                    f.width,
-                    f.height,
-                    rgba,
-                    self.display_rotation_deg,
-                ));
+                let (rw, rh, rot) =
+                    rotate_rgba_cw(f.width, f.height, rgba, self.display_rotation_deg);
+                return Some(if raw {
+                    (rw, rh, rot)
+                } else {
+                    apply_anamorphic_sar_snapshot(rw, rh, rot, self.sar, self.display_rotation_deg)
+                });
             }
             let expected = usize::try_from(self.width)
                 .ok()
@@ -1782,10 +2232,13 @@ impl VideoProvider for NativeVideo {
                 && expected.is_some_and(|exp| exp > 0 && f.software_rgba().len() == exp)
             {
                 let rgba = f.software_rgba().to_vec();
-                return Some(rotate_rgba_cw(
-                    self.width,
-                    self.height,
-                    rgba,
+                let (rw, rh, rot) =
+                    rotate_rgba_cw(self.width, self.height, rgba, self.display_rotation_deg);
+                return Some(apply_anamorphic_sar_snapshot(
+                    rw,
+                    rh,
+                    rot,
+                    self.sar,
                     self.display_rotation_deg,
                 ));
             }
@@ -2072,10 +2525,19 @@ impl VideoProvider for NativeVideo {
             );
         }
     }
+    fn notify_display_change(&mut self) {
+        Self::notify_display_change(self);
+    }
     fn last_subtitle_epoch(&self) -> u64 {
         self.subtitle_epoch.unwrap_or(0)
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+        if self.gpu.as_ref().is_some_and(GpuPreview::has_device_error) {
+            self.trigger_gpu_software_fallback(
+                None,
+                "GPU preview device error; falling back to software rendering.".to_owned(),
+            );
+        }
         if !self.deferred_events.is_empty() {
             out.append(&mut self.deferred_events);
         }
@@ -2084,6 +2546,9 @@ impl VideoProvider for NativeVideo {
             self.handle_player_event(evt, &mut events, out);
         }
         self.adopt_uploaded_frame();
+        if !self.deferred_events.is_empty() {
+            out.append(&mut self.deferred_events);
+        }
     }
     fn attach_scene_consumer(
         &mut self,
@@ -3083,5 +3548,307 @@ mod tests {
         assert_eq!((w270, h270), (2, 3));
         assert_eq!(r270[0], 2);
         assert_eq!(r270[4 * 4], 0);
+    }
+
+    #[test]
+    fn h14_01_cpu_p010_sdr_limited_range_endpoints_match_gpu_precision() {
+        let mut planes = vec![0u8; 4 * 4 * 2 + 2 * 2 * 4];
+        let fill_p010 = |buf: &mut [u8], y10: u16, u10: u16, v10: u16| {
+            let (ys, uvs) = buf.split_at_mut(4 * 4 * 2);
+            for chunk in ys.as_chunks_mut::<2>().0 {
+                chunk.copy_from_slice(&(y10 << 6).to_le_bytes());
+            }
+            for chunk in uvs.as_chunks_mut::<4>().0 {
+                chunk[0..2].copy_from_slice(&(u10 << 6).to_le_bytes());
+                chunk[2..4].copy_from_slice(&(v10 << 6).to_le_bytes());
+            }
+        };
+        let cfg = render::yuv::VideoColorConfig {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: false,
+            primaries: 1,
+            transfer: 1,
+            matrix: render::yuv::ColorSpaceMatrix::Bt709,
+            hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+            deinterlace: render::yuv::DeinterlaceField::Off,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            dither: false,
+        };
+        let params = SdrParams::from_config(&cfg);
+        assert_eq!(params.scale10, 65_536 * 255 / 219);
+        assert_eq!(params.offset10, 64);
+
+        fill_p010(&mut planes, 64, 512, 512);
+        let view = YuvPlaneView {
+            luma: &planes[..32],
+            chroma: &planes[32..],
+            stride_y: 8,
+            stride_uv: 8,
+            ch_w: 2,
+            ch_h: 2,
+            depth: 10,
+        };
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        render_yuv_sdr_p010_full(&view, 4, 4, &params, &mut rgba).unwrap();
+        assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+        assert_eq!(
+            sample_yuv_sdr_passthrough_with_params(&view, 0, 0, &params, None).unwrap(),
+            [0, 0, 0, 255]
+        );
+
+        fill_p010(&mut planes, 940, 512, 512);
+        let view = YuvPlaneView {
+            luma: &planes[..32],
+            chroma: &planes[32..],
+            stride_y: 8,
+            stride_uv: 8,
+            ch_w: 2,
+            ch_h: 2,
+            depth: 10,
+        };
+        render_yuv_sdr_p010_full(&view, 4, 4, &params, &mut rgba).unwrap();
+        assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
+        assert_eq!(
+            sample_yuv_sdr_passthrough_with_params(&view, 0, 0, &params, None).unwrap(),
+            [255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn h14_04_snapshot_deinterlaces_dithers_hdr_and_scales_rotated_anamorphic_sar() {
+        // 1) Snapshot deinterlacing eliminates combed odd rows when deinterlace != Off.
+        let (w, h) = (8u32, 8u32);
+        let mut combed = vec![16u8; (w * h) as usize + (w as usize / 2) * (h as usize / 2) * 2];
+        for row in (1..h as usize).step_by(2) {
+            for x in 2..6 {
+                combed[row * w as usize + x] = 235;
+            }
+        }
+        combed[(w * h) as usize..].fill(128);
+        let frame = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                strides: [w, w],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::TopFieldFirst,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(combed)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let rgba = render_ready_yuv_full_rgba(
+            &frame,
+            frame.yuv.as_ref().unwrap(),
+            w as usize,
+            h as usize,
+            false,
+        )
+        .unwrap();
+        assert!(
+            rgba[(3 * w as usize + 4) * 4] < 20,
+            "combed odd-row tooth must be removed in deinterlaced snapshot"
+        );
+
+        // 2) Anamorphic SAR scaling after 90deg rotation: 144x108 SAR 4:3 -> 108x192 display snapshot.
+        let src = vec![200u8; 108 * 144 * 4];
+        let (dw, dh, scaled) = apply_anamorphic_sar_snapshot(108, 144, src, (4, 3), 90);
+        assert_eq!((dw, dh), (108, 192));
+        assert_eq!(scaled.len(), 108 * 192 * 4);
+
+        // 3) IGN dither varies quantized output between adjacent pixels on uniform HDR gradient.
+        let mut cfg = render::yuv::VideoColorConfig {
+            coefficients: [0; 4],
+            full_range: true,
+            primaries: 9,
+            transfer: 16,
+            matrix: render::yuv::ColorSpaceMatrix::Bt2020Ncl,
+            hdr_output: render::yuv::HdrOutputMode::ToneMapSdr,
+            deinterlace: render::yuv::DeinterlaceField::Off,
+            max_cll: 1000,
+            max_fall: 400,
+            mastering_max_nits: 1000.0,
+            dither: true,
+        };
+        let hdr_dither = HdrParams::from_config(&cfg, true);
+        cfg.dither = false;
+        let hdr_nodither = HdrParams::from_config(&cfg, true);
+        let diff_exists = (0..16).any(|px| {
+            let d = hdr_dither.tone_map_and_blend_srgb([40.0, 40.0, 40.0], None, px, 1)[0];
+            let nd = hdr_nodither.tone_map_and_blend_srgb([40.0, 40.0, 40.0], None, px, 1)[0];
+            d != nd
+        });
+        assert!(diff_exists, "IGN dither must dither HDR->sRGB output");
+    }
+
+    #[test]
+    fn h14_07_trigger_gpu_software_fallback_clears_hdr_and_renders_yuv_fallback() {
+        let ctx = egui::Context::default();
+        let handle =
+            VideoPlayerHandle::spawn(String::new(), false, 64, ctx).expect("spawn video worker");
+        let timecodes = Timecodes::from_cfr(24_000, 1_001).unwrap();
+        let mut video = NativeVideo {
+            handle,
+            gate: Arc::new(AudioGate::default()),
+            width: 8,
+            height: 8,
+            frame_count: 1,
+            timecodes,
+            keyframes: Vec::new(),
+            latest: None,
+            gpu: None,
+            hdr_surface: None,
+            display_rotation_deg: 0,
+            hdr_mode: settings::HdrDisplayMode::Auto,
+            deinterlace_mode: settings::DeinterlaceMode::Off,
+            sar: (1, 1),
+            revision: 0,
+            frame_request: 1,
+            min_accepted_request: 0,
+            playing: false,
+            last_pct: -100,
+            last_ass_error: None,
+            subtitle_epoch: None,
+            playback_snapshot: false,
+            has_loaded_static_header: false,
+            worker_threads: 0,
+            hw_accel_d3d11va: true,
+            video_path: std::path::PathBuf::new(),
+            track: -1,
+            index_cache_max_mb: 64,
+            scene_cancel: Arc::new(AtomicBool::new(false)),
+            deferred_events: Vec::new(),
+        };
+        let (w, h) = (8u32, 8u32);
+        let mut planes = vec![235u8; (w * h) as usize + (w as usize / 2) * (h as usize / 2) * 2];
+        planes[(w * h) as usize..].fill(128);
+        let hw_frame = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                strides: [w, w],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(planes)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        video.trigger_gpu_software_fallback(Some(hw_frame), "simulated GPU error".to_owned());
+        assert!(video.gpu.is_none());
+        assert!(video.hdr_surface.is_none());
+        let latest = video.latest.as_ref().expect("fallback frame rendered");
+        assert!(latest.yuv.is_none());
+        assert_ne!(latest.software_rgba().len(), 0);
+        assert!(
+            video.frame_image(0).is_some(),
+            "software ColorImage must be ready"
+        );
+
+        let mut events = Vec::new();
+        video.poll(&mut events);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            MediaEvent::HardwareFallback(msg) if msg == "simulated GPU error"
+        )));
+    }
+
+    #[test]
+    fn h14_11_sample_ready_yuv_patch_9x9_fills_all_81_pixels() {
+        let (w, h) = (16u32, 16u32);
+        let mut planes = vec![235u8; (w * h) as usize + (w as usize / 2) * (h as usize / 2) * 2];
+        planes[(w * h) as usize..].fill(128);
+        let frame = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                strides: [w, w],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(planes)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let mut patch = [[0u8; 4]; 81];
+        sample_ready_yuv_patch_9x9(
+            &frame,
+            frame.yuv.as_ref().unwrap(),
+            16,
+            16,
+            8,
+            8,
+            &mut patch,
+        )
+        .unwrap();
+        assert!(patch.iter().all(|&px| px == [255, 255, 255, 255]));
     }
 }

@@ -20,7 +20,8 @@ use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use mkv_subs::list_tracks;
 use script_props::{
-    ResCheckPolicy, ResMismatchDecision, ScriptProperties, YCbCrMatrix, check_resolution_mismatch,
+    ResCheckPolicy, ResMismatchDecision, ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision,
+    check_script_resolution_mismatch, check_ycbcr_mismatch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -30,7 +31,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, open_subtitle_bytes,
-    write_subtitle_bytes,
 };
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
@@ -376,6 +376,7 @@ fn validate_or_decode_zero_event_ass(
     Ok(None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn open_subtitle_any_format_inner(
     app: &mut EditorApp,
     path: &Path,
@@ -401,11 +402,12 @@ fn open_subtitle_any_format_inner(
 
     let bytes = fs::read(path)?;
     let stamp = DiskStamp::from_metadata(&fs::metadata(path)?);
-    let (script, format, detected_encoding) = if ext == "srt" && bytes.is_empty() {
+    let (script, format, detected_encoding, warnings) = if ext == "srt" && bytes.is_empty() {
         (
             ScriptFile::new_default(),
             SubtitleFormat::Srt,
             "UTF-8".to_owned(),
+            Vec::new(),
         )
     } else {
         match open_subtitle_bytes(&bytes, &ext, opts) {
@@ -430,23 +432,39 @@ fn open_subtitle_any_format_inner(
                     && let Some((enc_name, decoded)) =
                         validate_or_decode_zero_event_ass(app, &bytes)?
                 {
-                    let parsed = ass_core::parse_ass(&decoded).value;
+                    let mut parsed = ass_core::parse_ass(&decoded);
+                    parsed.value.has_bom = decoded.starts_with('\u{FEFF}');
+                    let mut all_warns = opened.warnings;
+                    all_warns.extend(parsed.warnings.into_iter().map(|w| {
+                        if w.line > 0 {
+                            format!("line {}: {}", w.line, w.message)
+                        } else {
+                            w.message
+                        }
+                    }));
                     apply_opened_subtitle_script(
                         app,
                         path,
                         stamp,
-                        parsed,
+                        parsed.value,
                         SubtitleFormat::Ass,
                         enc_name,
+                        all_warns,
                     );
                     return Ok(true);
                 }
-                (opened.script, opened.format, opened.detected_encoding)
+                (
+                    opened.script,
+                    opened.format,
+                    opened.detected_encoding,
+                    opened.warnings,
+                )
             }
             Err(SubtitleFormatError::EmptyInput) if ext == "srt" => (
                 ScriptFile::new_default(),
                 SubtitleFormat::Srt,
                 "UTF-8".to_owned(),
+                Vec::new(),
             ),
             Err(SubtitleFormatError::MicroDvdFpsRequired) => {
                 if defer_microdvd_fps {
@@ -464,7 +482,15 @@ fn open_subtitle_any_format_inner(
         }
     };
 
-    apply_opened_subtitle_script(app, path, stamp, script, format, &detected_encoding);
+    apply_opened_subtitle_script(
+        app,
+        path,
+        stamp,
+        script,
+        format,
+        &detected_encoding,
+        warnings,
+    );
     Ok(true)
 }
 
@@ -475,12 +501,48 @@ fn apply_opened_subtitle_script(
     script: ScriptFile,
     format: SubtitleFormat,
     detected_encoding: &str,
+    warnings: Vec<String>,
 ) {
+    let norm_enc = crate::dialogs_extra_bridge::normalize_encoding_label(detected_encoding);
+    let has_bom = script.has_bom;
     let is_ass = format == SubtitleFormat::Ass;
+    for w in &warnings {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() {
+            app.shell.dialogs.log_lines.push(format!("WARN  {trimmed}"));
+        }
+    }
+    if !warnings.is_empty() {
+        let joined = format!(
+            "Subtitle open warnings ({}): {}",
+            path.display(),
+            warnings.join("; ")
+        );
+        match app.notice {
+            Some(ref mut existing) => {
+                existing.push('\n');
+                existing.push_str(&joined);
+            }
+            None => app.notice = Some(joined),
+        }
+    }
     let mut doc = DocumentController::new(script);
     if is_ass {
-        doc.associate_open_file(path, stamp);
+        let parse_warnings: Vec<ass_core::ParseWarning> = warnings
+            .into_iter()
+            .map(|message| ass_core::ParseWarning { line: 0, message })
+            .collect();
+        doc.associate_open_file_with_metadata(path, stamp, norm_enc, has_bom, parse_warnings);
+    } else {
+        doc.set_encoding_metadata(norm_enc, has_bom);
     }
+    app.shell
+        .editbox
+        .rollback_color_dialog_on(&mut app.shell.doc);
+    app.shell
+        .editbox
+        .rollback_font_dialog_on(&mut app.shell.doc);
+    app.clear_second_subtitle_state();
     app.shell.doc = doc;
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
@@ -567,24 +629,23 @@ pub fn save_subtitle_any_format_for(
     microdvd_fps: Option<f64>,
 ) -> Result<(), AppError> {
     app.commit_pending_editbox_time_if_needed();
+    let norm_enc = crate::dialogs_extra_bridge::normalize_encoding_label(encoding);
     let fmt = SubtitleFormat::from_path(dest).unwrap_or(SubtitleFormat::Ass);
     if is_second
         && fmt == SubtitleFormat::Ass
-        && encoding.eq_ignore_ascii_case("UTF-8")
+        && norm_enc.eq_ignore_ascii_case("UTF-8")
         && app
             .second_sub
             .as_ref()
             .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable)
     {
         app.save_second_subtitle_as(dest)?;
-        if let Some(ref sec) = app.second_sub {
-            app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
-        }
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         app.shell.record_recent_file(dest.to_path_buf());
         return Ok(());
     }
     let opts = WriteOptions {
-        encoding: encoding.to_owned(),
+        encoding: norm_enc.to_owned(),
         microdvd_fps: microdvd_fps.unwrap_or(23.976),
     };
     let Some(_save_guard) =
@@ -618,16 +679,22 @@ pub fn save_subtitle_any_format_for(
             app.shell.catalog.get(key).unwrap_or(key).to_owned(),
         ));
     }
+    let mut autobackup_err: Option<String> = None;
     if app.shell.settings.autosave.backup_enabled
-        && dest.try_exists()?
+        && fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
         && let Err(err) = autosave::create_autobackup_namespaced(dest, &app.autosave_cfg.backup_dir)
     {
-        app.notify_error(format!("Autobackup failed: {err}"));
+        let msg = app.fmt_msg(
+            "err-autobackup-failed",
+            &[("error", &err.to_string())],
+            &format!("Autobackup failed: {err}"),
+        );
+        autobackup_err = Some(msg);
     }
     if !is_second && fmt == SubtitleFormat::Ass {
         app.cancel_pending_autosaves();
     }
-    let bytes = if is_second {
+    let (bytes, has_bom) = if is_second {
         let sec = app.second_sub.as_mut().ok_or_else(|| {
             AppError::Document(
                 app.shell
@@ -640,28 +707,47 @@ pub fn save_subtitle_any_format_for(
         sec.doc
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
-        write_subtitle_bytes(sec.doc.script(), fmt, &opts)
-            .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?
+        let bom = sec.doc.has_bom();
+        let written =
+            subtitle_formats::write_subtitle_bytes_with_bom(sec.doc.script(), fmt, &opts, bom)
+                .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?;
+        (written, bom)
     } else {
         app.shell
             .doc
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
-        write_subtitle_bytes(app.shell.doc.script(), fmt, &opts)
-            .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?
+        let bom = app.shell.doc.has_bom();
+        let written = subtitle_formats::write_subtitle_bytes_with_bom(
+            app.shell.doc.script(),
+            fmt,
+            &opts,
+            bom,
+        )
+        .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?;
+        (written, bom)
     };
-    autosave::write_atomic(dest, &bytes).map_err(|e| AppError::Autosave(e.to_string()))?;
-    let stamp = fs::metadata(dest)
-        .ok()
-        .map(|m| DiskStamp::from_metadata(&m));
+    if let Err(e) = autosave::write_atomic(dest, &bytes) {
+        if let Some(msg) = autobackup_err {
+            app.push_log_line(format!("ERROR {msg}"));
+        }
+        return Err(AppError::Autosave(e.to_string()));
+    }
+    if let Some(msg) = autobackup_err {
+        app.notify_error(msg);
+    }
+    let stamp = Some(DiskStamp::from_metadata(&fs::metadata(dest)?));
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
-                sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, encoding, stamp);
-                app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, norm_enc, stamp);
+                sec.doc.set_encoding_metadata(norm_enc, has_bom);
             }
+            crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         } else {
-            app.shell.doc.mark_saved_at(dest, encoding, stamp);
+            app.shell
+                .doc
+                .mark_saved_at_with_bom(dest, norm_enc, has_bom, stamp);
             app.current_path = Some(dest.to_path_buf());
             if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
                 name.clone_into(&mut app.shell.script_name);
@@ -677,8 +763,9 @@ pub fn save_subtitle_any_format_for(
         }
         && let Some(ref mut sec) = app.second_sub
     {
-        sec.mark_saved_at_path(dest, sec_fmt, encoding, stamp);
-        app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+        sec.mark_saved_at_path(dest, sec_fmt, norm_enc, stamp);
+        sec.doc.set_encoding_metadata(norm_enc, has_bom);
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
     }
     app.shell.record_recent_file(dest.to_path_buf());
     Ok(())
@@ -813,22 +900,11 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
 
 fn apply_video_attachment_script_props(app: &mut EditorApp) {
     let video_mat = app.shell.video_details.ycbcr_matrix;
-    let vw = app.video.width();
-    let vh = app.video.height();
-    let policy = match app.shell.settings.video.check_script_res {
-        0 => ResCheckPolicy::Never,
-        1 => ResCheckPolicy::Ask,
-        3 => ResCheckPolicy::ResampleToVideo,
-        _ => ResCheckPolicy::SetToVideo,
-    };
+    let (vw, vh) = app.upright_video_dimensions();
+    let policy = ResCheckPolicy::from_pref_value(app.shell.settings.video.check_script_res);
     let mut props = ScriptProperties::from_script(app.shell.doc.script());
-    let has_events = app
-        .shell
-        .doc
-        .script()
-        .events_section()
-        .is_some_and(|s| s.event_count() > 0);
-    let res_decision = check_resolution_mismatch(&props, vw, vh, has_events, policy);
+    let res_decision =
+        check_script_resolution_mismatch(app.shell.doc.script(), &props, vw, vh, policy);
     let untouched_blank_untitled = app.current_path.is_none()
         && !app.shell.doc.is_dirty()
         && app.shell.doc.undo_len() == 0
@@ -839,23 +915,43 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
     let use_first_video_res = app.shell.settings.video.use_first_video_res;
     if untouched_blank_untitled {
         let mut changed = false;
-        if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
-            props.ycbcr_matrix = Some(video_mat);
+        if let YCbCrMismatchDecision::SetHeader(m) = check_ycbcr_mismatch(&props, video_mat) {
+            props.ycbcr_matrix = Some(m);
             changed = true;
         }
-        if (use_first_video_res
-            || matches!(
-                res_decision,
-                ResMismatchDecision::SetToVideo { .. }
-                    | ResMismatchDecision::ResampleToVideo { .. }
-            ))
-            && (props.play_res_x != vw || props.play_res_y != vh)
-            && vw > 0
-            && vh > 0
+        let adopt_video_res = if props.play_res_x == 0 && props.play_res_y == 0 {
+            policy != ResCheckPolicy::Never
+        } else {
+            match policy {
+                ResCheckPolicy::Never | ResCheckPolicy::Ask => false,
+                ResCheckPolicy::AutoBlankAskOtherwise => use_first_video_res,
+                ResCheckPolicy::SetToVideo | ResCheckPolicy::ResampleToVideo => true,
+            }
+        };
+        if adopt_video_res && (props.play_res_x != vw || props.play_res_y != vh) && vw > 0 && vh > 0
         {
             props.play_res_x = vw;
             props.play_res_y = vh;
             changed = true;
+        } else if !adopt_video_res
+            && policy == ResCheckPolicy::Ask
+            && vw > 0
+            && vh > 0
+            && (props.play_res_x != vw || props.play_res_y != vh)
+        {
+            let (script_w, script_h) = (props.play_res_x, props.play_res_y);
+            apply_video_mismatch_decision(
+                app,
+                &mut props,
+                video_mat,
+                ResMismatchDecision::PromptUser {
+                    script_w,
+                    script_h,
+                    video_w: vw,
+                    video_h: vh,
+                },
+            );
+            return;
         }
         if changed {
             let mut script = app.shell.doc.script().clone();
@@ -884,6 +980,7 @@ fn apply_video_mismatch_decision(
             let _ = app.commit_and_sync(label, cmd, CommitType::SCRIPT_INFO);
         }
     };
+    let ycbcr_decision = check_ycbcr_mismatch(props, video_mat);
     match res_decision {
         ResMismatchDecision::ResampleToVideo { video_w, video_h } => {
             let opts = ResampleOptions {
@@ -895,8 +992,13 @@ fn apply_video_mismatch_decision(
                 margin_right: 0,
                 margin_top: 0,
                 margin_bottom: 0,
-                ycbcr_matrix: (video_mat != YCbCrMatrix::None)
-                    .then(|| video_mat.as_str().to_owned()),
+                ycbcr_matrix: match ycbcr_decision {
+                    YCbCrMismatchDecision::SetHeader(m) => Some(m.as_str().to_owned()),
+                    YCbCrMismatchDecision::PromptUser { .. } => {
+                        (video_mat != YCbCrMatrix::None).then(|| video_mat.as_str().to_owned())
+                    }
+                    YCbCrMismatchDecision::NoAction => None,
+                },
             };
             let _ = app.apply_resample(&opts);
         }
@@ -906,10 +1008,6 @@ fn apply_video_mismatch_decision(
             video_w,
             video_h,
         } => {
-            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
-                props.ycbcr_matrix = Some(video_mat);
-                apply_ycbcr(app, props, "auto-apply video YCbCr Matrix");
-            }
             app.shell.ycbcr_mismatch = ui_dialogs_extra::YCbCrMismatchInfo {
                 script_matrix: props.ycbcr_matrix.unwrap_or(YCbCrMatrix::None),
                 video_matrix: video_mat,
@@ -925,8 +1023,8 @@ fn apply_video_mismatch_decision(
                 props.play_res_y = video_h;
                 changed = true;
             }
-            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
-                props.ycbcr_matrix = Some(video_mat);
+            if let YCbCrMismatchDecision::SetHeader(m) = ycbcr_decision {
+                props.ycbcr_matrix = Some(m);
                 changed = true;
             }
             if changed {
@@ -934,8 +1032,8 @@ fn apply_video_mismatch_decision(
             }
         }
         ResMismatchDecision::NoAction => {
-            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
-                props.ycbcr_matrix = Some(video_mat);
+            if let YCbCrMismatchDecision::SetHeader(m) = ycbcr_decision {
+                props.ycbcr_matrix = Some(m);
                 apply_ycbcr(app, props, "auto-apply video YCbCr Matrix");
             }
         }
@@ -1080,10 +1178,10 @@ fn build_snapshot_font_provider(
     )
 }
 
-fn run_standard_fonts_collect(
+fn run_standard_fonts_collect<P: CoreFontProvider + FontFileProvider>(
     mode: FontsCollectorMode,
     script: &ScriptFile,
-    snapshot_provider: &SnapshotFontProvider,
+    provider: &P,
     dest_opt: Option<&Path>,
     script_path: Option<&Path>,
     is_vi: bool,
@@ -1099,7 +1197,7 @@ fn run_standard_fonts_collect(
     };
     let res = match run_fonts_collector_localized_cancellable(
         script,
-        snapshot_provider,
+        provider,
         action,
         dest_opt,
         script_path,
@@ -1171,7 +1269,7 @@ fn run_standard_fonts_collect(
 }
 
 #[allow(clippy::too_many_lines)]
-fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
+pub(crate) fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
     app.shell
         .doc
         .flush_amend()
@@ -1254,28 +1352,45 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
                     fraction: 0.25,
                     status: collecting_status,
                 });
-                let snapshot_provider = if let Some((snap, _)) = sync_snapshot {
-                    snap
+                let out = if let Some((snap, _)) = sync_snapshot {
+                    run_standard_fonts_collect(
+                        mode,
+                        &script,
+                        &snap,
+                        dest_opt.as_deref(),
+                        script_path.as_deref(),
+                        is_vi,
+                        Some(&worker_cancel),
+                    )
                 } else if let Some(factory) = worker_factory
                     && let Some(prov) = factory()
                 {
-                    build_snapshot_font_provider(&script, prov.as_ref()).0
+                    let bridge = FontFileProviderBridge(prov.as_ref());
+                    run_standard_fonts_collect(
+                        mode,
+                        &script,
+                        &bridge,
+                        dest_opt.as_deref(),
+                        script_path.as_deref(),
+                        is_vi,
+                        Some(&worker_cancel),
+                    )
                 } else {
-                    SnapshotFontProvider {
+                    let empty = SnapshotFontProvider {
                         available: HashSet::new(),
                         missing_glyphs_map: BTreeMap::new(),
                         files_map: HashMap::new(),
-                    }
-                };
-                let out = run_standard_fonts_collect(
-                    mode,
-                    &script,
-                    &snapshot_provider,
-                    dest_opt.as_deref(),
-                    script_path.as_deref(),
-                    is_vi,
-                    Some(&worker_cancel),
-                )
+                    };
+                    run_standard_fonts_collect(
+                        mode,
+                        &script,
+                        &empty,
+                        dest_opt.as_deref(),
+                        script_path.as_deref(),
+                        is_vi,
+                        Some(&worker_cancel),
+                    )
+                }
                 .map(|mut outcome| {
                     outcome.cancelled = outcome.cancelled || worker_cancel.load(Ordering::Relaxed);
                     outcome
@@ -1447,7 +1562,7 @@ pub(crate) fn run_file_menu_host_command(
                 let is_second = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.contains(".second."));
+                    .is_some_and(autosave::is_second_sub_autosave_filename);
                 app.recover_from_path_bytes(&path, &bytes, is_second);
                 let name = path
                     .file_name()
@@ -1465,6 +1580,7 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         "file/unsaved/save_and_continue" => {
+            app.commit_pending_editbox_time_if_needed();
             if app.shell.doc.is_dirty() && !app.save_or_save_as()? {
                 app.shell.file_menu.pending_unsaved_action = None;
                 return Ok(());
@@ -1472,7 +1588,7 @@ pub(crate) fn run_file_menu_host_command(
             if app
                 .second_sub
                 .as_ref()
-                .is_some_and(second_sub::SecondSubController::has_unsaved_changes)
+                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
                 && !app.save_second_subtitle_or_save_as()?
             {
                 app.shell.file_menu.pending_unsaved_action = None;
@@ -1666,4 +1782,102 @@ pub(crate) fn run_file_menu_host_command(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime};
+    use tempfile::tempdir;
+
+    #[test]
+    fn opus5_h00_08_h01_09_h08_01_video_attachment_res_and_ycbcr_rules() {
+        // 1. Default check_script_res == 2 (AutoBlankAskOtherwise) on scripted lines must prompt,
+        // NOT silently overwrite PlayRes or pre-clobber YCbCr Matrix before MismatchPrompt.
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nYCbCr Matrix: TV.601\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n";
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+        app.shell.settings.video.check_script_res = 2;
+        app.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(1920, 1080, 24, 1)),
+            Some(PathBuf::from("hd.mkv")),
+        );
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MismatchPrompt));
+        let props = ScriptProperties::from_script(app.shell.doc.script());
+        assert_eq!(props.play_res_x, 1280);
+        assert_eq!(props.play_res_y, 720);
+        assert_eq!(
+            props.ycbcr_matrix,
+            Some(YCbCrMatrix::Tv601),
+            "H00-08: YCbCr must not be overwritten before MismatchPrompt"
+        );
+        assert_eq!(app.shell.ycbcr_mismatch.script_matrix, YCbCrMatrix::Tv601);
+        assert_eq!(app.shell.ycbcr_mismatch.video_matrix, YCbCrMatrix::Tv709);
+
+        // 2. Intentional `YCbCr Matrix: None` is preserved on video open.
+        let raw_none = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nYCbCr Matrix: None\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n";
+        let mut app_none = EditorApp::new_without_demo_media(ass_core::parse_ass(raw_none).value);
+        app_none.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(1920, 1080, 24, 1)),
+            Some(PathBuf::from("hd2.mkv")),
+        );
+        assert_eq!(
+            ScriptProperties::from_script(app_none.shell.doc.script()).ycbcr_matrix,
+            Some(YCbCrMatrix::None)
+        );
+
+        // 3. H01-09: `use_first_video_res = false` keeps configured default resolution on blank untitled script.
+        let mut app_fixed = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app_fixed.shell.settings.video.use_first_video_res = false;
+        app_fixed.shell.settings.video.default_res_x = 1280;
+        app_fixed.shell.settings.video.default_res_y = 720;
+        app_fixed.new_script();
+        app_fixed.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(1920, 1080, 24, 1)),
+            Some(PathBuf::from("hd3.mkv")),
+        );
+        let fixed_props = ScriptProperties::from_script(app_fixed.shell.doc.script());
+        assert_eq!(fixed_props.play_res_x, 1280);
+        assert_eq!(fixed_props.play_res_y, 720);
+    }
+
+    #[test]
+    fn h02_05_v01_new_02_h02_06_bom_unicode_label_and_save_and_continue() {
+        let dir = tempdir().expect("tempdir");
+        let ass_path = dir.path().join("bom_test.ass");
+        let mut content = vec![0xEF, 0xBB, 0xBF];
+        content.extend_from_slice(
+            b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n",
+        );
+        std::fs::write(&ass_path, &content).expect("write bom ass");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        open_subtitle_any_format(&mut app, &ass_path, None).expect("open bom");
+        assert!(app.shell.doc.has_bom());
+        assert_eq!(app.shell.doc.encoding(), "UTF-8");
+
+        // Save via normalized `"Unicode (UTF-8)"` preserves UTF-8 BOM cleanly without InvalidEncoding.
+        let out_path = dir.path().join("out_bom.ass");
+        save_subtitle_any_format_for(&mut app, &out_path, "Unicode (UTF-8)", false, None)
+            .expect("save with Unicode (UTF-8)");
+        let saved = std::fs::read(&out_path).expect("read out_bom");
+        assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(app.shell.doc.has_bom());
+    }
+
+    #[test]
+    fn opus6_second_sub_autosave_filename_check_ignores_main_with_dot_second_in_name() {
+        assert!(!autosave::is_second_sub_autosave_filename(
+            "episode.second.edition.20260101-010101.AUTOSAVE.ass"
+        ));
+        assert!(autosave::is_second_sub_autosave_filename(
+            "episode.0123456789abcdef.second.20260101-010101.AUTOSAVE.ass"
+        ));
+        let mut s = ScriptFile::new_default();
+        s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            "x".to_owned(),
+        ));
+        assert_eq!(s.events().count(), 1);
+    }
 }

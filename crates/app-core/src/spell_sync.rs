@@ -73,16 +73,25 @@ struct ResolvedCfg {
     tone_src: String,
     lang: SpellLanguage,
     tone: ToneStyle,
+    cfg_hash: u64,
+}
+
+fn hash_lang_tone(lang: &SpellLanguage, tone: ToneStyle) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(lang).hash(&mut h);
+    tone.hash(&mut h);
+    h.finish()
 }
 
 /// Mutable bookkeeping owned by [`EditorApp`].
 #[derive(Debug, Default)]
 pub(crate) struct SpellSync {
-    active_key: Option<(usize, u64, u64)>,
+    active_key: Option<(usize, u64, u64, u64)>,
     active_last_idx: Option<usize>,
     active_dirty_since: Option<SpellStamp>,
     active_grid_pending: bool,
-    grid_key: Option<(u64, u64)>,
+    grid_key: Option<(u64, u64, u64)>,
     grid_pending_vis: Option<(u64, Vec<usize>, SpellStamp)>,
     grid_vis_scratch: Vec<usize>,
     cfg: Option<ResolvedCfg>,
@@ -103,6 +112,13 @@ impl SpellSync {
         self.grid_key = None;
         self.grid_pending_vis = None;
         self.cfg = None;
+    }
+
+    /// Returns `true` when an immediate next-frame spellcheck check is pending (`SpellStamp::NextFrame`, `H03-03`).
+    #[must_use]
+    pub(crate) const fn needs_immediate_repaint(&self) -> bool {
+        matches!(self.active_dirty_since, Some(SpellStamp::NextFrame))
+            || matches!(&self.grid_pending_vis, Some((_, _, SpellStamp::NextFrame)))
     }
 
     /// Returns the shortest remaining debounce wait so the UI schedules a single wakeup repaint
@@ -281,14 +297,18 @@ impl EditorApp {
             return;
         }
         let prev_tone = self.spell_sync.cfg.as_ref().map(|c| c.tone);
+        let lang = self.active_spell_language();
+        let tone = self.active_tone_style();
+        let cfg_hash = hash_lang_tone(&lang, tone);
         let cfg = ResolvedCfg {
             non_text_rev,
             info_lang_src: info_lang.map(str::to_owned),
             info_tone_src: info_tone.map(str::to_owned),
             lang_src: sc.language.clone(),
             tone_src: sc.tone_style.clone(),
-            lang: self.active_spell_language(),
-            tone: self.active_tone_style(),
+            lang,
+            tone,
+            cfg_hash,
         };
         if prev_tone != Some(cfg.tone) {
             self.spellcheck.set_tone_style(cfg.tone);
@@ -492,7 +512,13 @@ impl EditorApp {
             } else {
                 (active_idx, self.shell.doc.commit_id(), active_idx)
             };
-        let key = (spell_key, target_commit_id, self.spellcheck.dict_rev());
+        let cfg_hash = self.spell_sync.cfg.as_ref().map_or(0, |c| c.cfg_hash);
+        let key = (
+            spell_key,
+            target_commit_id,
+            self.spellcheck.dict_rev(),
+            cfg_hash,
+        );
         let switched_line = self.spell_sync.active_last_idx != Some(spell_key);
         let key_changed = self.spell_sync.active_key != Some(key);
 
@@ -586,7 +612,7 @@ impl EditorApp {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        self.sync_grid_spell_with(&cfg.lang, active_idx, now_ns);
+        self.sync_grid_spell_with(&cfg.lang, cfg.cfg_hash, active_idx, now_ns);
         self.spell_sync.cfg = Some(cfg);
     }
 
@@ -599,7 +625,13 @@ impl EditorApp {
         }
     }
 
-    fn sync_grid_spell_with(&mut self, lang: &SpellLanguage, active_idx: usize, now_ns: u64) {
+    fn sync_grid_spell_with(
+        &mut self,
+        lang: &SpellLanguage,
+        cfg_hash: u64,
+        active_idx: usize,
+        now_ns: u64,
+    ) {
         let mut vis = std::mem::take(&mut self.spell_sync.grid_vis_scratch);
         self.collect_visible_rows_into(&mut vis);
         let all_dirty = self.shell.grid.spell.take_all_dirty();
@@ -619,7 +651,7 @@ impl EditorApp {
             }
         }
         let vis_hash = hash_visible_rows(&vis);
-        let grid_key = (vis_hash, self.spellcheck.dict_rev());
+        let grid_key = (vis_hash, self.spellcheck.dict_rev(), cfg_hash);
         let viewport_changed = self.spell_sync.grid_key != Some(grid_key);
         if all_dirty || (viewport_changed && self.spell_sync.grid_key.is_none()) {
             self.spell_sync.grid_pending_vis = None;
@@ -720,7 +752,12 @@ impl EditorApp {
             return;
         }
         self.refresh_cfg();
-        let Some(lang) = self.spell_sync.cfg.as_ref().map(|c| c.lang.clone()) else {
+        let Some((lang, cfg_hash)) = self
+            .spell_sync
+            .cfg
+            .as_ref()
+            .map(|c| (c.lang.clone(), c.cfg_hash))
+        else {
             return;
         };
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
@@ -777,13 +814,17 @@ impl EditorApp {
             self.shell.grid.spell.set_row(row, buf);
         }
         self.spell_sync.grid_vis_scratch = vis;
-        self.spell_sync.active_key =
-            Some((spell_key, target_commit_id, self.spellcheck.dict_rev()));
+        self.spell_sync.active_key = Some((
+            spell_key,
+            target_commit_id,
+            self.spellcheck.dict_rev(),
+            cfg_hash,
+        ));
         self.spell_sync.active_last_idx = Some(spell_key);
         self.spell_sync.active_dirty_since = None;
         self.spell_sync.active_grid_pending = false;
         self.spell_sync.grid_pending_vis = None;
-        self.spell_sync.grid_key = Some((vis_hash, self.spellcheck.dict_rev()));
+        self.spell_sync.grid_key = Some((vis_hash, self.spellcheck.dict_rev(), cfg_hash));
     }
 }
 
@@ -941,5 +982,37 @@ mod w14_6b_spell_tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(!app.spellcheck.poll_results());
         assert!(!woke.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn h03_03_next_frame_repaint_and_lang_tone_cache_invalidation() {
+        let mut script = EditorApp::default_untitled_script();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(100),
+                ass_core::AssTime::from_cs(200),
+                "Xin chao the gioi",
+            ));
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.settings.spellcheck.enabled = true;
+        app.shell.settings.spellcheck.language = "vi".to_owned();
+        app.shell.settings.spellcheck.tone_style = "new".to_owned();
+
+        // Line switch arms SpellStamp::NextFrame -> needs_immediate_repaint() must be true!
+        app.sync_spellcheck(1, 100);
+        assert!(
+            app.spell_sync.needs_immediate_repaint(),
+            "line switch must request next-frame repaint"
+        );
+        // Switching language or tone invalidates active_key & grid_key immediately.
+        app.flush_spellcheck_visible();
+        let prev_active_key = app.spell_sync.active_key;
+        let prev_grid_key = app.spell_sync.grid_key;
+        app.shell.settings.spellcheck.tone_style = "old".to_owned();
+        app.refresh_cfg();
+        app.flush_spellcheck_visible();
+        assert_ne!(app.spell_sync.active_key, prev_active_key);
+        assert_ne!(app.spell_sync.grid_key, prev_grid_key);
     }
 }

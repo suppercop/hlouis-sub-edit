@@ -509,10 +509,12 @@ fn scan_override_line<'a>(
     }
 }
 
-/// Collects used fonts in `script` and checks availability and glyph coverage against `provider`.
+/// Collects used fonts in `script` and checks availability and glyph coverage against `provider`
+/// (treating embedded `[Fonts]` attachments matched via [`is_font_attached`] as available).
 #[must_use]
 pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontCheckReport {
     let (used_fonts, warnings) = collect_used_fonts_with_warnings(script);
+    let mut attached_fonts = None;
     let mut missing_fonts = Vec::new();
     let mut missing_glyphs = Vec::new();
 
@@ -527,7 +529,10 @@ pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontChec
                 });
             }
         } else {
-            missing_fonts.push(usage.clone());
+            let attached = attached_fonts.get_or_insert_with(|| collect_attached_fonts(script));
+            if !is_font_attached(&usage.spec, attached) {
+                missing_fonts.push(usage.clone());
+            }
         }
     }
 
@@ -860,8 +865,39 @@ fn parse_ascii_u32(s: &str) -> Option<u32> {
 /// Scans an `{...}` override block starting immediately after `{`, applying `\fn`, `\b`, `\i`,
 /// `\r`, and `\p` overrides in-place with zero heap allocations. Returns the byte index after `}`
 /// (or `text.len()` if unclosed).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn scan_override_block<'a>(
+    text: &'a str,
+    pos: usize,
+    active_family: &mut &'a str,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    drawing_level: &mut u32,
+    line_idx: usize,
+    warnings: &mut Vec<FontCheckWarning>,
+) -> usize {
+    scan_override_block_depth(
+        text,
+        pos,
+        active_family,
+        active_weight,
+        active_italic,
+        current_style,
+        base_spec,
+        styles,
+        drawing_level,
+        line_idx,
+        warnings,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_override_block_depth<'a>(
     text: &'a str,
     mut pos: usize,
     active_family: &mut &'a str,
@@ -873,6 +909,7 @@ fn scan_override_block<'a>(
     drawing_level: &mut u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
+    depth: u8,
 ) -> usize {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -906,67 +943,151 @@ fn scan_override_block<'a>(
             pos += 1;
         }
         let raw_tag = &text[tag_start..pos];
-        if raw_tag.is_empty() {
-            continue;
-        }
-        let tb = raw_tag.as_bytes();
-        match tb[0] {
-            b'f' if tb.len() >= 2 && tb[1] == b'n' => {
-                let val = raw_tag[2..].trim();
-                if val.is_empty() {
-                    *active_family = &current_style.family;
-                } else {
-                    *active_family = val.strip_prefix('@').unwrap_or(val);
-                }
-            }
-            b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *active_weight = current_style.weight;
-                } else if let Some(v) = parse_ascii_i32(val) {
-                    *active_weight = ass_bold_to_weight(v);
-                }
-            }
-            b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *active_italic = current_style.italic;
-                } else if let Some(v) = parse_ascii_i32(val) {
-                    *active_italic = v != 0;
-                }
-            }
-            b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *current_style = base_spec;
-                } else {
-                    let clean_name = val.strip_prefix('*').unwrap_or(val);
-                    if let Some(idx) = styles.lookup(clean_name) {
-                        *current_style = &styles.specs[idx];
-                    } else {
-                        warnings.push(FontCheckWarning::UnknownStyle {
-                            line: line_idx,
-                            style: clean_name.to_owned(),
-                        });
-                        *current_style = base_spec;
-                    }
-                }
-                *active_family = &current_style.family;
-                *active_weight = current_style.weight;
-                *active_italic = current_style.italic;
-            }
-            b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
-                let val = raw_tag[1..].trim();
-                if val.is_empty() {
-                    *drawing_level = 0;
-                } else if let Some(v) = parse_ascii_u32(val) {
-                    *drawing_level = v;
-                }
-            }
-            _ => {}
+        if !raw_tag.is_empty() {
+            apply_override_tag(
+                raw_tag,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth,
+            );
         }
     }
     len
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_transform_override_tag_cold<'a>(
+    raw_tag: &'a str,
+    active_family: &mut &'a str,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    drawing_level: &mut u32,
+    line_idx: usize,
+    warnings: &mut Vec<FontCheckWarning>,
+    depth: u8,
+) {
+    let after_t = raw_tag[1..].trim_start();
+    if depth < 8
+        && let Some(paren_body) = after_t.strip_prefix('(')
+    {
+        let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
+        if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
+            let _ = scan_override_block_depth(
+                inner,
+                rel,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth + 1,
+            );
+        }
+    }
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn apply_override_tag<'a>(
+    raw_tag: &'a str,
+    active_family: &mut &'a str,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    drawing_level: &mut u32,
+    line_idx: usize,
+    warnings: &mut Vec<FontCheckWarning>,
+    depth: u8,
+) {
+    let tb = raw_tag.as_bytes();
+    match tb[0] {
+        b'f' if tb.len() >= 2 && tb[1] == b'n' => {
+            let val = raw_tag[2..].trim();
+            if val.is_empty() {
+                *active_family = &current_style.family;
+            } else {
+                *active_family = val.strip_prefix('@').unwrap_or(val);
+            }
+        }
+        b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *active_weight = current_style.weight;
+            } else if let Some(v) = parse_ascii_i32(val) {
+                *active_weight = ass_bold_to_weight(v);
+            }
+        }
+        b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *active_italic = current_style.italic;
+            } else if let Some(v) = parse_ascii_i32(val) {
+                *active_italic = v != 0;
+            }
+        }
+        b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *current_style = base_spec;
+            } else {
+                let clean_name = val.strip_prefix('*').unwrap_or(val);
+                if let Some(idx) = styles.lookup(clean_name) {
+                    *current_style = &styles.specs[idx];
+                } else {
+                    warnings.push(FontCheckWarning::UnknownStyle {
+                        line: line_idx,
+                        style: clean_name.to_owned(),
+                    });
+                    *current_style = base_spec;
+                }
+            }
+            *active_family = &current_style.family;
+            *active_weight = current_style.weight;
+            *active_italic = current_style.italic;
+        }
+        b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+            let val = raw_tag[1..].trim();
+            if val.is_empty() {
+                *drawing_level = 0;
+            } else if let Some(v) = parse_ascii_u32(val) {
+                *drawing_level = v;
+            }
+        }
+        b't' => {
+            apply_transform_override_tag_cold(
+                raw_tag,
+                active_family,
+                active_weight,
+                active_italic,
+                current_style,
+                base_spec,
+                styles,
+                drawing_level,
+                line_idx,
+                warnings,
+                depth,
+            );
+        }
+        _ => {}
+    }
 }
 
 #[cold]
@@ -1000,7 +1121,8 @@ const fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
         && (b.len() == 3
             || matches!(
                 b[3],
-                b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
+                b'x' | b'y' | b'z' | b's' | b'X' | b'Y' | b'Z' | b'S' | b'0'
+                    ..=b'9' | b'-' | b'+' | b'.' | b' ' | b'\t'
             ))
 }
 
@@ -1368,6 +1490,50 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(10,20}hi{\\fnMissingFon
         assert!(
             used.iter().any(|u| u.spec.family == "MissingFont"),
             "MissingFont after unclosed paren must be detected: {used:?}"
+        );
+    }
+
+    #[test]
+    fn transform_fn_r_vsfiltermod_rnd_and_embedded_fonts_work() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: AltStyle,EmbeddedOnlyFont,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+
+[Fonts]
+fontname: EmbeddedOnlyFont.ttf
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\t(0,500,\\fnTransformFont)\\rnds10\\rnd.5}One
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\t(0,500,\\rAltStyle)}Two
+";
+        let script = parse_ass(raw).value;
+        let (used, warnings) = collect_used_fonts_with_warnings(&script);
+        assert!(
+            warnings.is_empty(),
+            "no unknown style warning for \\rnds/\\rnd.: {warnings:?}"
+        );
+        assert!(
+            used.iter().any(|u| u.spec.family == "TransformFont"),
+            "{used:?}"
+        );
+        assert!(
+            used.iter().any(|u| u.spec.family == "EmbeddedOnlyFont"),
+            "{used:?}"
+        );
+
+        let mut provider = MockFontProvider::default();
+        provider.add_full_font(FontSpec::new("TransformFont", WEIGHT_NORMAL, false));
+        let report = check_fonts(&script, &provider);
+        assert!(
+            report.missing_fonts.is_empty(),
+            "EmbeddedOnlyFont in [Fonts] must not be flagged missing: {:?}",
+            report.missing_fonts
         );
     }
 }

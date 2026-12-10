@@ -287,14 +287,22 @@ impl<'a> ParseAccum<'a> {
     ) {
         if self.has_started {
             self.flush_current();
+            self.raw_start = brace_pos;
+            self.raw_end = next;
+            self.has_raw = true;
+            self.needs_raw = false;
+        } else if self.has_raw {
+            self.push_raw_range(brace_pos, next);
+            self.needs_raw = true;
+        } else {
+            self.raw_start = brace_pos;
+            self.raw_end = next;
+            self.has_raw = true;
+            self.needs_raw = false;
         }
-        self.raw_start = brace_pos;
-        self.raw_end = next;
-        self.has_raw = true;
         self.cur_kind = Some(kind);
         self.cur_dur = dur;
         self.has_started = true;
-        self.needs_raw = false;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -312,8 +320,11 @@ impl<'a> ParseAccum<'a> {
             }
             self.cur_tags.push_span(self.src, brace_pos, next);
             self.push_raw_range(brace_pos, next);
-            self.has_started = true;
             return;
+        }
+
+        if !self.has_started && self.has_raw {
+            self.needs_raw = true;
         }
 
         let mut cursor = start;
@@ -425,7 +436,7 @@ impl<'a> ParseAccum<'a> {
     }
 
     fn finish(mut self) -> Vec<KaraokeSyllable> {
-        if self.has_started {
+        if self.has_started || !self.cur_tags.is_empty() {
             self.flush_current();
         }
         self.out
@@ -701,16 +712,39 @@ pub fn split_syllable(
     let left_chars = visible_text_char_count(&left_text) as u64;
     let total_chars = left_chars + (visible_text_char_count(&right_text) as u64);
 
-    let total_dur = syl.duration_cs;
-    let left_dur = (u64::from(total_dur) * left_chars + total_chars / 2)
-        .checked_div(total_chars)
-        .map_or_else(
-            || total_dur.saturating_add(1) / 2,
-            |v| u32::try_from(v).unwrap_or(total_dur / 2),
-        );
-    let right_dur = total_dur.saturating_sub(left_dur);
+    let (left_dur, right_dur, kind) = if syl.kind == Some(KaraokeKind::Kt) {
+        let kt_left = syl.duration_cs;
+        let span_cs = syllables
+            .get(idx + 1)
+            .filter(|next| next.kind == Some(KaraokeKind::Kt))
+            .map_or(0, |next| next.duration_cs.saturating_sub(kt_left));
+        let offset_cs = if span_cs == 0 {
+            0
+        } else {
+            (u64::from(span_cs) * left_chars + total_chars / 2)
+                .checked_div(total_chars)
+                .map_or_else(
+                    || span_cs.saturating_add(1) / 2,
+                    |v| u32::try_from(v).unwrap_or(span_cs / 2),
+                )
+        };
+        (
+            kt_left,
+            kt_left.saturating_add(offset_cs),
+            Some(KaraokeKind::Kt),
+        )
+    } else {
+        let total_dur = syl.duration_cs;
+        let left_dur = (u64::from(total_dur) * left_chars + total_chars / 2)
+            .checked_div(total_chars)
+            .map_or_else(
+                || total_dur.saturating_add(1) / 2,
+                |v| u32::try_from(v).unwrap_or(total_dur / 2),
+            );
+        let right_dur = total_dur.saturating_sub(left_dur);
+        (left_dur, right_dur, syl.kind.or(Some(KaraokeKind::K)))
+    };
 
-    let kind = syl.kind.or(Some(KaraokeKind::K));
     let left_syl = KaraokeSyllable {
         kind: syl.kind,
         duration_cs: left_dur,
@@ -885,5 +919,35 @@ mod tests {
             rebuild_karaoke_line(&mixed),
             r"{\k50}Hello{\c&H00FF00&}world"
         );
+    }
+
+    #[test]
+    fn leading_non_karaoke_block_does_not_emit_phantom_zero_syllable_and_kt_splits_offset() {
+        let syls = parse_karaoke_syllables(r"{\an8}{\k50}Hel{\k30}lo");
+        assert_eq!(syls.len(), 2);
+        assert_eq!(syls[0].kind, Some(KaraokeKind::K));
+        assert_eq!(syls[0].duration_cs, 50);
+        assert_eq!(syls[0].tags, r"{\an8}");
+        assert_eq!(syls[0].text, "Hel");
+        assert_eq!(rebuild_karaoke_line(&syls), r"{\an8}{\k50}Hel{\k30}lo");
+
+        let syls_no_k = parse_karaoke_syllables(r"{\an8}Plain");
+        assert_eq!(syls_no_k.len(), 1);
+        assert_eq!(syls_no_k[0].tags, r"{\an8}");
+        assert_eq!(syls_no_k[0].text, "Plain");
+
+        let syls_only_tags = parse_karaoke_syllables(r"{\an8}");
+        assert_eq!(syls_only_tags.len(), 1);
+        assert_eq!(rebuild_karaoke_line(&syls_only_tags), r"{\an8}");
+
+        // Splitting a `\kt` syllable preserves left `\kt` and advances right `\kt` proportionally.
+        let mut kt_syls = parse_karaoke_syllables(r"{\kt100}abcd{\kt140}ef");
+        assert!(split_syllable(&mut kt_syls, 0, 2));
+        assert_eq!(kt_syls.len(), 3);
+        assert_eq!(kt_syls[0].kind, Some(KaraokeKind::Kt));
+        assert_eq!(kt_syls[0].duration_cs, 100);
+        assert_eq!(kt_syls[1].kind, Some(KaraokeKind::Kt));
+        assert_eq!(kt_syls[1].duration_cs, 120);
+        assert_eq!(kt_syls[2].duration_cs, 140);
     }
 }

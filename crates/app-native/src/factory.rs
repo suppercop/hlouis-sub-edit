@@ -9,7 +9,7 @@ use app_core::media::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
 pub struct NativeFactory {
@@ -17,7 +17,9 @@ pub struct NativeFactory {
     audio_cache_ram_mb: Option<u32>,
     worker_threads: u32,
     hw_accel_d3d11va: bool,
+    spectrum_quality: u8,
     gpu: Option<egui_wgpu::RenderState>,
+    gpu_error_flag: Option<Arc<AtomicBool>>,
     audio_control: NativeAudioControl,
 }
 
@@ -28,7 +30,9 @@ impl Default for NativeFactory {
             audio_cache_ram_mb: None,
             worker_threads: 0,
             hw_accel_d3d11va: true,
+            spectrum_quality: 1,
             gpu: None,
+            gpu_error_flag: None,
             audio_control: NativeAudioControl::default(),
         }
     }
@@ -61,6 +65,19 @@ impl NativeFactory {
     #[must_use]
     pub const fn hw_accel_d3d11va(&self) -> bool {
         self.hw_accel_d3d11va
+    }
+
+    /// Shares an external `wgpu` uncaptured-error latch so `GpuPreview` checks device health
+    /// without overwriting `main.rs`'s global `on_uncaptured_error` handler (`H14-07`).
+    pub fn set_gpu_error_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.gpu_error_flag = Some(flag);
+    }
+
+    /// Builder helper attaching an external `wgpu` uncaptured-error latch (`H14-07`).
+    #[must_use]
+    pub fn with_gpu_error_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.gpu_error_flag = Some(flag);
+        self
     }
 
     pub(crate) fn with_gpu_and_control(
@@ -143,6 +160,10 @@ impl MediaFactory for NativeFactory {
         NativeFactory::set_hw_accel_d3d11va(self, enabled);
     }
 
+    fn set_spectrum_quality(&mut self, quality: u8) {
+        self.spectrum_quality = quality;
+    }
+
     fn list_video_tracks(&self, path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
         let tracks = media::list_video_tracks(path).map_err(|e| e.to_string())?;
         Ok(to_video_track_entries(tracks))
@@ -169,13 +190,14 @@ impl MediaFactory for NativeFactory {
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open_track_with_gpu_and_prefs(
+        let video = NativeVideo::open_track_with_gpu_and_error_flag(
             path,
             track,
             ctx,
             ass_text,
             Arc::clone(&gate),
             self.gpu.clone(),
+            self.gpu_error_flag.clone(),
             true,
             self.index_preferences.unwrap_or((false, 2_048)),
             self.worker_threads,
@@ -189,14 +211,16 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options(
             path,
             -1,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
-        )?))
+        )?;
+        audio.set_spectrum_quality(self.spectrum_quality);
+        Ok(Box::new(audio))
     }
 
     fn list_audio_tracks(&self, path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
@@ -214,14 +238,16 @@ impl MediaFactory for NativeFactory {
         track: i32,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options(
             path,
             track,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
-        )?))
+        )?;
+        audio.set_spectrum_quality(self.spectrum_quality);
+        Ok(Box::new(audio))
     }
 }
 

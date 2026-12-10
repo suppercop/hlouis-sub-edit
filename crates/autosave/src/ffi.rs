@@ -2,7 +2,9 @@ use std::io;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME,
+};
 use windows_sys::Win32::Globalization::GetACP;
 use windows_sys::Win32::Storage::FileSystem::{
     REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
@@ -58,6 +60,16 @@ pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
     }
     Ok((exit_code == STILL_ACTIVE.cast_unsigned())
         .then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)))
+}
+
+/// Returns `true` when an OS error code is `ERROR_ACCESS_DENIED` (5), indicating a protected or
+/// higher-privilege live process exists at that PID even though this process cannot inspect it.
+#[inline]
+pub(crate) fn is_access_denied_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error().map(i32::cast_unsigned),
+        Some(ERROR_ACCESS_DENIED)
+    )
 }
 
 /// Converts Unix epoch seconds (UTC) into local calendar components `(year, month, day, hour, minute, second)`

@@ -2,7 +2,7 @@
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{
-    BIG5, Encoding, GB18030, GBK, ISO_8859_2, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1250,
+    BIG5, Encoding, GB18030, GBK, ISO_8859_2, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1250,
     WINDOWS_1252, WINDOWS_1254, WINDOWS_1257, WINDOWS_1258,
 };
 use std::borrow::Cow;
@@ -213,6 +213,10 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
         // Short Portuguese phrases with `ão`/`ãe`/`õe` (e.g. "Bom dia, mãe") are sometimes
         // guessed as Windows-1250 (Romanian `ă`) by chardetng; upgrade to Windows-1252.
         enc = WINDOWS_1252;
+    } else if is_single_byte_latin && looks_like_short_shift_jis(bytes) {
+        // Short Shift_JIS runs embedded in ASCII-heavy files (e.g. a 3-kanji SRT cue) can be
+        // misclassified as Windows-1250/1252 by chardetng.
+        enc = SHIFT_JIS;
     } else if enc == GBK {
         // GB18030 is a strict superset of GBK; upgrading handles 4-byte Chinese extensions too.
         enc = GB18030;
@@ -535,6 +539,58 @@ fn looks_like_spanish_inverted_punct(bytes: &[u8]) -> bool {
     inverted_punct && high_count <= 2
 }
 
+#[inline]
+const fn is_sjis_lead(b: u8) -> bool {
+    matches!(b, 0x81..=0x9F | 0xE0..=0xEF)
+}
+
+#[inline]
+const fn is_sjis_trail(b: u8) -> bool {
+    matches!(b, 0x40..=0x7E | 0x80..=0xFC)
+}
+
+/// Disambiguates short `Shift_JIS` runs (e.g. 3-kanji SRT cues embedded in mostly ASCII timing/markup)
+/// that `chardetng` can misclassify as Windows-1250/1252.
+fn looks_like_short_shift_jis(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut both_high_pairs = 0usize;
+    let mut c1_non_alpha_leads = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        if is_sjis_lead(b) && i + 1 < bytes.len() && is_sjis_trail(bytes[i + 1]) {
+            if bytes[i + 1] >= 0x80 {
+                both_high_pairs += 1;
+            }
+            // Exclude Windows-1250/1252 letter slots (`Š`, `Œ`, `Ž`, `š`, `œ`, `ž`, `Ÿ`).
+            if matches!(b, 0x81..=0x9F)
+                && !matches!(b, 0x8A | 0x8C | 0x8E | 0x9A | 0x9C | 0x9E | 0x9F)
+            {
+                c1_non_alpha_leads += 1;
+            }
+            i += 2;
+            continue;
+        }
+        return false;
+    }
+    if both_high_pairs < 2 || c1_non_alpha_leads == 0 {
+        return false;
+    }
+    let (decoded, _, had_errors) = SHIFT_JIS.decode(bytes);
+    if had_errors {
+        return false;
+    }
+    decoded.chars().filter(|&c| !c.is_ascii()).all(|c| {
+        matches!(
+            c as u32,
+            0x3000..=0x30FF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +667,24 @@ mod tests {
         let (decoded_zh, enc_zh) = decode_bytes(&gb_bytes);
         assert_eq!(enc_zh.name, "gb18030");
         assert_eq!(decoded_zh, zh);
+    }
+
+    #[test]
+    fn detects_short_shift_jis_embedded_in_ascii_srt() {
+        let mut bytes =
+            b"1\n00:00:01,000 --> 00:00:02,000\n<font face=\"Arial\" size=\"24\">".to_vec();
+        bytes.extend_from_slice(&[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]); // "日本語" in Shift_JIS
+        bytes.extend_from_slice(b"</font>\n");
+        let (decoded, enc) = decode_bytes(&bytes);
+        assert_eq!(enc.name, "Shift_JIS");
+        assert!(decoded.contains("日本語"), "decoded was: {decoded}");
+
+        let (cp1252_quotes, _, unmappable) =
+            WINDOWS_1252.encode("1\n00:00:01,000 --> 00:00:02,000\n“Hello”—said Zoë!\n");
+        assert!(!unmappable);
+        let (decoded_latin, enc_latin) = decode_bytes(&cp1252_quotes);
+        assert_ne!(enc_latin.name, "Shift_JIS");
+        assert!(decoded_latin.contains("“Hello”—said Zoë!"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ mod fonts;
 mod gpu_preview;
 pub mod hdr_surface;
 pub mod monitor_hdr;
-mod reaper;
+pub mod reaper;
 mod video;
 pub mod video_player;
 
@@ -19,6 +19,7 @@ pub use audio_control::{NativeAudioControl, spatial_mode_to_audio_out};
 pub use audio_out::SpatialMode;
 pub use factory::{NativeFactory, NativeFileDialogs, set_file_dialog_owner_hwnd};
 pub use fonts::{LibassRenderer, NativeFontProvider};
+pub use reaper::shutdown_and_drain;
 pub use video::{AudioGate, GateState, NativeVideo};
 
 use app_core::EditorApp;
@@ -65,13 +66,26 @@ pub fn native_editor_with_gpu_and_control(
     script: ScriptFile,
     gpu: Option<egui_wgpu::RenderState>,
 ) -> (EditorApp, NativeAudioControl, Vec<String>) {
+    native_editor_with_gpu_control_and_error_flag(script, gpu, None)
+}
+
+/// Creates the native editor with the wgpu preview path, [`NativeAudioControl`], and an optional
+/// shared `wgpu` uncaptured-error latch so `GpuPreview` checks device health without overwriting
+/// the host's global `on_uncaptured_error` handler.
+#[must_use]
+pub fn native_editor_with_gpu_control_and_error_flag(
+    script: ScriptFile,
+    gpu: Option<egui_wgpu::RenderState>,
+    gpu_error_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> (EditorApp, NativeAudioControl, Vec<String>) {
     let mut app = EditorApp::new_without_demo_media(script);
     let mut problems = Vec::new();
     let control = NativeAudioControl::new();
-    app.factory = Some(Box::new(NativeFactory::with_gpu_and_control(
-        gpu,
-        control.clone(),
-    )));
+    let mut factory = NativeFactory::with_gpu_and_control(gpu, control.clone());
+    if let Some(flag) = gpu_error_flag {
+        factory.set_gpu_error_flag(flag);
+    }
+    app.factory = Some(Box::new(factory));
     app.file_dialogs = Some(Box::new(NativeFileDialogs));
     app.renderer = Box::new(LibassRenderer::default());
     match NativeFontProvider::new() {

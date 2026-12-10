@@ -17,7 +17,7 @@ pub use manager::{
 };
 pub use preview::{
     PreviewBackdrop, StylePreviewCache, StylePreviewTarget, build_preview_script,
-    build_preview_script_for_res,
+    build_preview_script_for_res, build_preview_script_with_fonts,
 };
 
 #[cfg(test)]

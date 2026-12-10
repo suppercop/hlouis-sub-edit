@@ -12,7 +12,9 @@ use theme::Palette;
 #[derive(Clone, Copy)]
 struct ModalPosState {
     last_pass: u64,
+    open_frames: u32,
     pos: Pos2,
+    size: Vec2,
 }
 
 /// Clamps a floating window's top-left corner within `screen`.
@@ -145,14 +147,16 @@ fn paint_modal_title_bar(
     title: &str,
     close_label: &str,
     def_width: f32,
+    min_bar_width: f32,
+    clamp_to_def: bool,
     panel_bg: Color32,
     border_col: Color32,
     text_primary: Color32,
 ) -> (bool, Vec2) {
-    let bar_w = if ui.is_sizing_pass() {
+    let bar_w = if ui.is_sizing_pass() || clamp_to_def {
         def_width
     } else {
-        ui.available_width().max(def_width)
+        ui.available_width().max(min_bar_width)
     };
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
 
@@ -272,6 +276,67 @@ fn paint_modal_backdrop(ctx: &egui::Context, id: Id, screen: egui::Rect, is_ligh
         });
 }
 
+fn build_modal_window_frame(ctx: &egui::Context, dialog_bg: Color32, border_col: Color32) -> Frame {
+    Frame::window(ctx.global_style().as_ref())
+        .fill(dialog_bg)
+        .stroke(Stroke::new(1.0, border_col))
+        .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(32),
+        })
+        .inner_margin(Margin::ZERO)
+}
+
+fn load_modal_pos_state(
+    ctx: &egui::Context,
+    pos_id: Id,
+    cur_pass: u64,
+    clamped_default: Pos2,
+    init_size: Vec2,
+) -> ModalPosState {
+    let stored = ctx.data(|d| d.get_temp::<ModalPosState>(pos_id));
+    let is_new_open = stored.is_none_or(|s| cur_pass.saturating_sub(s.last_pass) > 1);
+    let mut pos_state = stored.unwrap_or(ModalPosState {
+        last_pass: cur_pass,
+        open_frames: 0,
+        pos: clamped_default,
+        size: init_size,
+    });
+    if is_new_open {
+        pos_state.open_frames = 0;
+        pos_state.pos = clamped_default;
+        pos_state.size = init_size;
+    } else {
+        pos_state.open_frames = pos_state.open_frames.saturating_add(1);
+    }
+    pos_state
+}
+
+fn compute_modal_layout(
+    screen: egui::Rect,
+    has_screen: bool,
+    def_size: Vec2,
+    min_size: Vec2,
+) -> (Vec2, Vec2, Vec2, Pos2) {
+    let max_win = if has_screen {
+        clamped_modal_max_size(screen)
+    } else {
+        Vec2::new(1280.0, 720.0)
+    };
+    let eff_min = min_size.min(max_win);
+    let init_size = def_size.max(eff_min).min(max_win);
+    let default_raw = if has_screen {
+        screen.center() - init_size * 0.5
+    } else {
+        Pos2::new(60.0, 60.0)
+    };
+    let clamped_default = clamp_window_pos(screen, default_raw, init_size);
+    (max_win, eff_min, init_size, clamped_default)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -295,47 +360,20 @@ fn show_modal_with_colors<R>(
         paint_modal_backdrop(ctx, id, screen, is_light);
     }
 
-    let max_win = if has_screen {
-        clamped_modal_max_size(screen)
-    } else {
-        Vec2::new(1280.0, 720.0)
-    };
-    let eff_min = min_size.min(max_win);
-    let init_size = def_size.max(eff_min).min(max_win);
-
+    let (max_win, eff_min, init_size, clamped_default) =
+        compute_modal_layout(screen, has_screen, def_size, min_size);
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
-    let default_raw = if has_screen {
-        screen.center() - init_size * 0.5
-    } else {
-        Pos2::new(60.0, 60.0)
-    };
-    let clamped_default = clamp_window_pos(screen, default_raw, init_size);
-    let mut pos_state =
-        ctx.data(|d| d.get_temp::<ModalPosState>(pos_id))
-            .unwrap_or(ModalPosState {
-                last_pass: 0,
-                pos: clamped_default,
-            });
-    if cur_pass.saturating_sub(pos_state.last_pass) > 1 {
-        pos_state.pos = clamped_default;
-    }
-    let win_pos = clamp_window_pos(screen, pos_state.pos, init_size);
+    let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
+    let clamp_size = pos_state.size.max(eff_min).min(max_win);
+    let win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
 
-    let frame = Frame::window(ctx.global_style().as_ref())
-        .fill(dialog_bg)
-        .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(6))
-        .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 12,
-            spread: 0,
-            color: Color32::from_black_alpha(32),
-        })
-        .inner_margin(Margin::ZERO);
+    let frame = build_modal_window_frame(ctx, dialog_bg, border_col);
 
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
+    let clamp_initial_width = !resizable || pos_state.open_frames <= 1;
+    let min_bar_width = eff_min.x.max(180.0_f32.min(init_size.x));
 
     let mut win = egui::Window::new(title)
         .id(id)
@@ -353,7 +391,7 @@ fn show_modal_with_colors<R>(
     }
     let win_resp = win.show(ctx, |ui| {
         ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-        if ui.is_sizing_pass() || !resizable {
+        if ui.is_sizing_pass() || clamp_initial_width {
             ui.set_max_width(init_size.x);
         }
 
@@ -363,6 +401,8 @@ fn show_modal_with_colors<R>(
             title,
             close_label,
             init_size.x,
+            min_bar_width,
+            clamp_initial_width,
             panel_bg,
             border_col,
             text_primary,
@@ -385,8 +425,12 @@ fn show_modal_with_colors<R>(
     if closed_x {
         ctx.data_mut(|d| d.remove::<ModalPosState>(pos_id));
     } else {
+        let actual_size = win_resp
+            .as_ref()
+            .map_or(clamp_size, |r| r.response.rect.size().max(Vec2::splat(1.0)));
         pos_state.last_pass = cur_pass;
-        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, init_size);
+        pos_state.size = actual_size;
+        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, actual_size);
         ctx.data_mut(|d| d.insert_temp(pos_id, pos_state));
     }
 
@@ -401,12 +445,7 @@ fn paint_primary_default_border(ui: &Ui, resp: &Response, is_primary: bool) {
         && !resp.is_pointer_button_down_on()
         && ui.is_rect_visible(resp.rect)
     {
-        let is_light = ui.visuals().window_fill.r() > 128;
-        let col = if is_light {
-            Color32::from_rgb(0, 103, 192)
-        } else {
-            ui.visuals().hyperlink_color
-        };
+        let col = ui.visuals().hyperlink_color;
         ui.painter().rect_stroke(
             resp.rect,
             CornerRadius::same(3),
@@ -876,5 +915,45 @@ mod tests {
         assert!(max_win.x <= tiny.width());
         assert!(max_win.y <= tiny.height());
         assert!(max_win.x >= 1.0 && max_win.y >= 1.0);
+    }
+
+    #[test]
+    fn resizable_modal_keeps_default_width_against_expanding_children() {
+        let pal = theme::palette(theme::ThemeSpec::Light);
+        let win_id = Id::unique("test_resizable_modal_compact");
+        let rect_cell = std::rc::Rc::new(std::cell::Cell::new(Rect::NOTHING));
+        let rect_ui = std::rc::Rc::clone(&rect_cell);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                show_modal_dialog_window_with_min(
+                    ui.ctx(),
+                    win_id,
+                    "Style Editor",
+                    "Close",
+                    Vec2::new(700.0, 445.0),
+                    Vec2::new(420.0, 320.0),
+                    true,
+                    &pal,
+                    |body| {
+                        body.columns(2, |cols| {
+                            cols[0].set_min_width(cols[0].available_width());
+                            cols[0].label("Left pane");
+                            cols[1].set_min_width(cols[1].available_width());
+                            cols[1].label("Right pane");
+                        });
+                    },
+                );
+                if let Some(r) = ui.ctx().memory(|m| m.area_rect(win_id)) {
+                    rect_ui.set(r);
+                }
+            });
+        harness.run_steps(10);
+        let r = rect_cell.get();
+        assert!(
+            r.width() <= 708.0 && r.width() >= 680.0,
+            "resizable modal stretched past default width: rect={r:?}"
+        );
     }
 }

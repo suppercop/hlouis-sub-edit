@@ -42,10 +42,10 @@ pub use fonts::{
     build_fast_font_definitions, build_fast_font_definitions_for_polarity, build_font_definitions,
     build_font_definitions_for_polarity, bundled_ui_font_key, default_cjk_vi_fallback_candidates,
     default_windows_mono_font_candidates, default_windows_ui_font_candidates,
-    install_font_definitions, installed_system_font_families, is_system_font_installed,
-    refresh_installed_system_font_families, register_custom_font_families,
-    spawn_background_font_loader, spawn_background_font_loader_for_polarity,
-    sync_ctx_font_polarity,
+    ensure_preview_font_family, install_font_definitions, installed_system_font_families,
+    is_system_font_installed, refresh_installed_system_font_families,
+    register_custom_font_families, spawn_background_font_loader,
+    spawn_background_font_loader_for_polarity, sync_ctx_font_polarity,
 };
 pub use menu_icons::{
     MENU_ATLAS_COLS, MENU_ATLAS_ROWS, MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas,
@@ -61,10 +61,11 @@ pub use modal::{
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
-    Color32, CornerRadius, FontDefinitions, FontId, Margin, Stroke, Style, TextStyle, Vec2, Visuals,
+    Color32, CornerRadius, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style, TextStyle,
+    Vec2, Visuals,
 };
 use settings::{AppearancePrefs, ThemeMode};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 
 /// Maximum animation duration (seconds) allowed across the UI (`<= 150 ms`).
@@ -158,10 +159,39 @@ pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
 }
 
 const DEFAULT_UI_SIZE: f32 = 12.0;
+const DEFAULT_GRID_SIZE: f32 = 12.0;
 const DEFAULT_SMALL_SIZE: f32 = 10.5;
 const DEFAULT_HEADING_SIZE: f32 = 14.0;
 const DEFAULT_EDIT_BOX_SIZE: f32 = 13.0;
 const CTRL_ROUNDING: CornerRadius = CornerRadius::same(3);
+
+/// Returns the configured logical font size for the subtitle grid (`12.0` default) from
+/// `ui.style().text_styles` without allocating.
+#[must_use]
+pub fn grid_font_size(ui: &egui::Ui) -> f32 {
+    for (style, font_id) in &ui.style().text_styles {
+        if let TextStyle::Name(name) = style
+            && name.as_ref() == GRID_FONT_FAMILY_NAME
+        {
+            return font_id.size;
+        }
+    }
+    DEFAULT_GRID_SIZE
+}
+
+/// Returns the configured logical font size for the subtitle edit box (`13.0` default) from
+/// `ui.style().text_styles` without allocating.
+#[must_use]
+pub fn edit_box_font_size(ui: &egui::Ui) -> f32 {
+    for (style, font_id) in &ui.style().text_styles {
+        if let TextStyle::Name(name) = style
+            && name.as_ref() == EDIT_BOX_FONT_FAMILY_NAME
+        {
+            return font_id.size;
+        }
+    }
+    DEFAULT_EDIT_BOX_SIZE
+}
 
 /// Branchless integer RGB blend (`num / den`, power-of-2 `den` preferred) staying in `Palette`'s
 /// colour space (so Eye Comfort warmth and Aqua Splash accents are never polluted by raw blue).
@@ -176,12 +206,27 @@ const fn mix_rgb_color(a: Rgba8, b: Rgba8, num: u16, den: u16) -> Color32 {
     )
 }
 
+/// Power-of-two shift variant of [`mix_rgb_color`] (`num / (1 << shift)`).
 #[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn mix_rgb_color_shift(a: Rgba8, b: Rgba8, num: u16, shift: u8) -> Color32 {
+    let inv = (1u16 << shift) - num;
+    Color32::from_rgb(
+        ((a.r as u16 * inv + b.r as u16 * num) >> shift) as u8,
+        ((a.g as u16 * inv + b.g as u16 * num) >> shift) as u8,
+        ((a.b as u16 * inv + b.b as u16 * num) >> shift) as u8,
+    )
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
+    let focus_col = rgba(pal.focus_ring);
+    let text_primary_col = rgba(pal.text_primary);
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
-    let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
-    let active_stroke = Stroke::new(1.2, rgba(pal.focus_ring));
-    let text_primary_stroke = Stroke::new(1.0, rgba(pal.text_primary));
+    let focus_stroke = Stroke::new(1.0, focus_col);
+    let active_stroke = Stroke::new(1.2, focus_col);
+    let text_primary_stroke = Stroke::new(1.0, text_primary_col);
     let selection_text_stroke = Stroke::new(1.0, rgba(pal.selection_text));
     let rounding = CornerRadius::same(2);
 
@@ -195,29 +240,31 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.faint_bg_color = rgba(pal.grid_zebra_bg);
     v.extreme_bg_color = rgba(pal.grid_bg);
     v.code_bg_color = panel_bg;
-    v.hyperlink_color = rgba(pal.focus_ring);
+    v.hyperlink_color = focus_col;
     v.window_stroke = border_stroke;
     v.window_corner_radius = CTRL_ROUNDING;
     v.menu_corner_radius = rounding;
     v.warn_fg_color = rgba(pal.warning);
     v.error_fg_color = rgba(pal.error);
-    v.override_text_color = Some(rgba(pal.text_primary));
+    v.override_text_color = Some(text_primary_col);
 
     v.selection = Selection {
         bg_fill: selection_bg,
         stroke: selection_text_stroke,
     };
 
-    v.text_cursor.stroke = Stroke::new(1.5, rgba(pal.focus_ring));
+    v.text_cursor.stroke = Stroke::new(1.5, focus_col);
     v.text_cursor.preview = false;
     v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
+    v.slider_trailing_fill = true;
 
-    let inactive_fill = mix_rgb_color(pal.grid_bg, pal.panel_bg, 1, 2);
-    let hovered_fill = mix_rgb_color(pal.hover, pal.selection_bg, 1, 4);
-    let active_fill = mix_rgb_color(pal.hover, pal.selection_bg, 3, 8);
+    let inactive_fill = mix_rgb_color_shift(pal.grid_bg, pal.panel_bg, 1, 1);
+    let rail_fill = mix_rgb_color_shift(pal.panel_bg, pal.border, 1, 1);
+    let hovered_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 1, 2);
+    let active_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 3, 3);
 
     let inactive_ctrl = WidgetVisuals {
-        bg_fill: inactive_fill,
+        bg_fill: rail_fill,
         weak_bg_fill: inactive_fill,
         bg_stroke: border_stroke,
         corner_radius: CTRL_ROUNDING,
@@ -315,36 +362,77 @@ fn base_style_template(dark: bool) -> &'static Style {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn clone_custom_text_styles(
+    base_styles: &std::collections::BTreeMap<TextStyle, FontId>,
+    fonts: &FontConfig,
+) -> std::collections::BTreeMap<TextStyle, FontId> {
+    let mut text_styles = base_styles.clone();
+    for (text_style, font_id) in &mut text_styles {
+        match text_style {
+            TextStyle::Body | TextStyle::Button => {
+                *font_id = FontId::proportional(fonts.ui_size);
+            }
+            TextStyle::Small => {
+                *font_id = FontId::proportional(fonts.small_size);
+            }
+            TextStyle::Heading => {
+                *font_id = FontId::proportional(fonts.heading_size);
+            }
+            TextStyle::Monospace => {
+                *font_id = FontId::monospace(fonts.edit_box_size);
+            }
+            TextStyle::Name(_) => {}
+        }
+    }
+    if fonts.grid_size.to_bits() != DEFAULT_GRID_SIZE.to_bits() {
+        let fam: Arc<str> = Arc::from(GRID_FONT_FAMILY_NAME);
+        text_styles.insert(
+            TextStyle::Name(Arc::clone(&fam)),
+            FontId::new(fonts.grid_size, FontFamily::Name(fam)),
+        );
+    }
+    if fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits() {
+        let fam: Arc<str> = Arc::from(EDIT_BOX_FONT_FAMILY_NAME);
+        text_styles.insert(
+            TextStyle::Name(Arc::clone(&fam)),
+            FontId::new(fonts.edit_box_size, FontFamily::Name(fam)),
+        );
+    }
+    text_styles
+}
+
 /// Maps [`Palette`] + [`FontConfig`] into a full [`egui::Style`] matching Aegisub 3.2.2 density.
 #[must_use]
 pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
-    let mut style = base_style_template(dark).clone();
+    let base = base_style_template(dark);
+    let custom_bits = (fonts.ui_size.to_bits() ^ DEFAULT_UI_SIZE.to_bits())
+        | (fonts.grid_size.to_bits() ^ DEFAULT_GRID_SIZE.to_bits())
+        | (fonts.small_size.to_bits() ^ DEFAULT_SMALL_SIZE.to_bits())
+        | (fonts.heading_size.to_bits() ^ DEFAULT_HEADING_SIZE.to_bits())
+        | (fonts.edit_box_size.to_bits() ^ DEFAULT_EDIT_BOX_SIZE.to_bits());
+    let text_styles = if custom_bits == 0 {
+        base.text_styles.clone()
+    } else {
+        clone_custom_text_styles(&base.text_styles, fonts)
+    };
+
+    let mut style = Style {
+        override_text_style: None,
+        override_font_id: None,
+        override_text_valign: None,
+        text_styles,
+        drag_value_text_style: TextStyle::Button,
+        number_formatter: base.number_formatter.clone(),
+        wrap_mode: None,
+        spacing: base.spacing.clone(),
+        interaction: base.interaction.clone(),
+        visuals: base.visuals.clone(),
+        animation_time: MAX_ANIMATION_SECS,
+        ..*base
+    };
     apply_palette_to_visuals(&mut style.visuals, pal);
-
-    if fonts.ui_size.to_bits() != DEFAULT_UI_SIZE.to_bits()
-        || fonts.small_size.to_bits() != DEFAULT_SMALL_SIZE.to_bits()
-        || fonts.heading_size.to_bits() != DEFAULT_HEADING_SIZE.to_bits()
-        || fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits()
-    {
-        for (text_style, font_id) in &mut style.text_styles {
-            match text_style {
-                TextStyle::Body | TextStyle::Button => {
-                    *font_id = FontId::proportional(fonts.ui_size);
-                }
-                TextStyle::Small => {
-                    *font_id = FontId::proportional(fonts.small_size);
-                }
-                TextStyle::Heading => {
-                    *font_id = FontId::proportional(fonts.heading_size);
-                }
-                TextStyle::Monospace => {
-                    *font_id = FontId::monospace(fonts.edit_box_size);
-                }
-                TextStyle::Name(_) => {}
-            }
-        }
-    }
-
     style
 }
 
@@ -543,15 +631,81 @@ mod tests {
 
             let fonts_defs = build_font_definitions(ctrl.fonts());
             let mut inited = false;
+            let expected_grid = ctrl.fonts().grid_size;
+            let expected_edit = ctrl.fonts().edit_box_size;
             let mut harness = Harness::new_ui(move |ui| {
                 if !inited {
                     ui.ctx().set_fonts(fonts_defs.clone());
                     ui.ctx().set_global_style(style.clone());
                     inited = true;
                 }
+                assert!((grid_font_size(ui) - expected_grid).abs() < 1e-4);
+                assert!((edit_box_font_size(ui) - expected_edit).abs() < 1e-4);
                 show_theme_sample_panel(ui, &pal);
             });
             harness.run();
+        }
+    }
+
+    #[test]
+    fn build_style_propagates_custom_grid_and_edit_box_font_sizes() {
+        let fonts = FontConfig {
+            grid_size: 16.5,
+            edit_box_size: 18.0,
+            ..FontConfig::default()
+        };
+        let pal = theme::palette(ThemeSpec::Light);
+        let style = build_style(&pal, false, &fonts);
+        let got_grid = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let got_edit = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let got_grid_ui = std::rc::Rc::clone(&got_grid);
+        let got_edit_ui = std::rc::Rc::clone(&got_edit);
+        let mut h = Harness::new_ui(move |ui| {
+            ui.ctx().set_global_style(style.clone());
+            got_grid_ui.set(grid_font_size(ui));
+            got_edit_ui.set(edit_box_font_size(ui));
+        });
+        h.run();
+        assert!((got_grid.get() - 16.5).abs() < 1e-4);
+        assert!((got_edit.get() - 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn build_style_preserves_base_template_and_handles_translucent_palette_tokens() {
+        let fonts = FontConfig::default();
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 65,
+            },
+        ] {
+            let dark = is_dark_spec(spec);
+            let mut pal = theme::palette(spec);
+            let base = base_style_template(dark);
+            let style = build_style(&pal, dark, &fonts);
+            assert_eq!(style.visuals.dark_mode, dark);
+            assert_eq!(style.spacing, base.spacing);
+            assert_eq!(style.interaction, base.interaction);
+            assert_eq!(style.text_styles, base.text_styles);
+            assert!((style.animation_time - MAX_ANIMATION_SECS).abs() < f32::EPSILON);
+            assert!(!style.visuals.text_cursor.blink);
+            assert!(!style.visuals.text_cursor.preview);
+            assert_eq!(style.visuals.panel_fill, rgba(pal.panel_bg));
+            assert_eq!(style.visuals.window_fill, rgba(pal.dialog_bg));
+            assert_eq!(style.visuals.hyperlink_color, rgba(pal.focus_ring));
+
+            // Exercise non-255 alpha fallback in `rgba_fast_opaque`.
+            pal.selection_bg = Rgba8::rgba(100, 150, 200, 128);
+            pal.warning = Rgba8::rgba(255, 180, 40, 0);
+            let translucent = build_style(&pal, dark, &fonts);
+            assert_eq!(
+                translucent.visuals.selection.bg_fill,
+                rgba(Rgba8::rgba(100, 150, 200, 128))
+            );
+            assert_eq!(translucent.visuals.warn_fg_color, Color32::TRANSPARENT);
         }
     }
 
@@ -1225,6 +1379,38 @@ mod tests {
             r1.width() > r0.width() + 50.0,
             "resizable modal failed to resize on drag: before={r0:?}, after={r1:?}"
         );
+    }
+
+    #[test]
+    fn bug_s1_4_s3_1_s5_3_slider_rail_fill_contrasts_against_window_and_menu_bg_all_themes() {
+        for (spec, is_dark) in [
+            (ThemeSpec::Light, false),
+            (ThemeSpec::Dark, true),
+            (ThemeSpec::AquaSplash, false),
+            (
+                ThemeSpec::EyeComfort {
+                    base: theme::BaseTheme::Light,
+                    strength: 60,
+                },
+                false,
+            ),
+        ] {
+            let pal = theme::palette(spec);
+            let style = build_style(&pal, is_dark, &FontConfig::default());
+            assert!(
+                style.visuals.slider_trailing_fill,
+                "slider_trailing_fill must be enabled for {spec:?}"
+            );
+            let rail = style.visuals.widgets.inactive.bg_fill;
+            let win = style.visuals.window_fill;
+            let diff = i16::from(rail.r()).abs_diff(i16::from(win.r()))
+                + i16::from(rail.g()).abs_diff(i16::from(win.g()))
+                + i16::from(rail.b()).abs_diff(i16::from(win.b()));
+            assert!(
+                diff >= 40,
+                "slider rail {rail:?} must clearly stand out against window_fill {win:?} in {spec:?} (sum diff={diff})"
+            );
+        }
     }
 }
 

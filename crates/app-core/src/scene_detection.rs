@@ -737,9 +737,13 @@ impl SceneDetectController {
         if done
             && let Some(mut finished_job) = self.active.take()
             && let Some(handle) = finished_job.worker.take()
-            && handle.is_finished()
         {
-            let _ = handle.join();
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                self.retired_workers.retain(|h| !h.is_finished());
+                self.retired_workers.push(handle);
+            }
         }
         (updated, error)
     }
@@ -978,5 +982,47 @@ mod w14_6b_unit_tests {
         let _ = ctrl.poll();
         assert!(ctrl.is_completed());
         assert_eq!(ctrl.progress_pct(), 100);
+    }
+
+    #[test]
+    fn h04_09_poll_retires_unfinished_worker_handle_on_disconnect() {
+        let mut ctrl = SceneDetectController::new(None);
+        let gate = Arc::new(AtomicBool::new(false));
+        let gate_worker = Arc::clone(&gate);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(SceneDetectEvent::Finished {
+                keyframes: vec![0, 42],
+                from_cache: false,
+            });
+            drop(tx);
+            while !gate_worker.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        while !ctrl.is_completed() {
+            if ctrl.active.is_none() {
+                ctrl.active = Some(ActiveJob {
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    source_cancel: None,
+                    processed_frames: Arc::new(AtomicU32::new(0)),
+                    total_frames: 100,
+                    rx,
+                    worker: Some(handle),
+                });
+                break;
+            }
+        }
+        // Wait until Finished event has been queued, while worker thread is still alive.
+        std::thread::sleep(Duration::from_millis(25));
+        let (updated, _) = ctrl.poll();
+        assert!(updated);
+        assert!(ctrl.is_completed());
+        assert_eq!(
+            ctrl.retired_workers.len(),
+            1,
+            "unfinished worker handle must be pushed to retired_workers instead of leaked"
+        );
+        gate.store(true, Ordering::Release);
     }
 }

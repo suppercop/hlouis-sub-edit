@@ -260,7 +260,11 @@ pub fn duplicate_selected_with_active(
         for (offset, &orig_idx) in idxs[run_start..=run_end].iter().enumerate() {
             if let Some(ev) = sec.get_event(orig_idx) {
                 let final_idx = insert_base + offset;
-                items.push((final_idx, ev.clone_with_new_id()));
+                let mut dup = ev.clone_with_new_id();
+                if dup.text().as_bytes().starts_with(b"{=") {
+                    strip_leading_extradata_prefix(&mut dup);
+                }
+                items.push((final_idx, dup));
                 new_selected.push(final_idx);
                 if active == Some(orig_idx) {
                     new_active = Some(final_idx);
@@ -898,6 +902,18 @@ pub fn cut_lines(
     Ok((text, cmd))
 }
 
+#[inline]
+fn is_blank_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.is_empty() {
+        return true;
+    }
+    if b[0] > b' ' && b[0] < 0x80 {
+        return false;
+    }
+    line.trim().is_empty()
+}
+
 /// Parses clipboard text into [`AssEvent`] rows.
 ///
 /// Lines starting with `Dialogue:` or `Comment:` (case-insensitive, tolerating optional UTF-8 BOM)
@@ -910,7 +926,7 @@ pub fn parse_clipboard_lines(clipboard: &str) -> Vec<AssEvent> {
     let mut out = Vec::with_capacity(est);
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
     for line in body.lines() {
-        if line.is_empty() {
+        if is_blank_line(line) {
             continue;
         }
         if let Some(ev) = parse_ass_event_line(line) {
@@ -948,21 +964,48 @@ pub fn paste_lines(
     let est = (clipboard.len() / 64).max(4);
     let mut items = Vec::with_capacity(est);
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
+    let may_have_extradata = body.contains("{=");
     let mut offset = 0usize;
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
+    if may_have_extradata {
+        for line in body.lines() {
+            if is_blank_line(line) {
+                continue;
+            }
+            let mut ev = parse_ass_event_line(line).unwrap_or_else(|| {
+                AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
+            });
+            if ev.text().as_bytes().starts_with(b"{=") {
+                strip_leading_extradata_prefix(&mut ev);
+            }
+            items.push((insert_at + offset, ev));
+            offset += 1;
         }
-        let ev = parse_ass_event_line(line).unwrap_or_else(|| {
-            AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
-        });
-        items.push((insert_at + offset, ev));
-        offset += 1;
+    } else {
+        for line in body.lines() {
+            if is_blank_line(line) {
+                continue;
+            }
+            let ev = parse_ass_event_line(line).unwrap_or_else(|| {
+                AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
+            });
+            items.push((insert_at + offset, ev));
+            offset += 1;
+        }
     }
     if items.is_empty() {
         Ok(EditCommand::Batch(Vec::new()))
     } else {
         Ok(EditCommand::InsertEvents(items))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_leading_extradata_prefix(ev: &mut AssEvent) {
+    let plen = ass_core::extradata::event_extradata_prefix_len(ev.text());
+    if plen > 0 {
+        let stripped = ev.text()[plen..].to_owned();
+        ev.set_text(stripped);
     }
 }
 
@@ -1060,7 +1103,18 @@ pub fn paste_over(
             after.set_effect_str(src.effect());
         }
         if mask.text {
-            after.set_text_str(src.text());
+            let src_text = src.text();
+            let src_plen = ass_core::extradata::event_extradata_prefix_len(src_text);
+            let dst_text = before.text();
+            let dst_plen = ass_core::extradata::event_extradata_prefix_len(dst_text);
+            if dst_plen > 0 {
+                let mut merged = String::with_capacity(dst_plen + src_text.len() - src_plen);
+                merged.push_str(&dst_text[..dst_plen]);
+                merged.push_str(&src_text[src_plen..]);
+                after.set_text_str(&merged);
+            } else {
+                after.set_text_str(&src_text[src_plen..]);
+            }
         }
 
         let changed = before.kind() != after.kind()
@@ -1716,5 +1770,52 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
             s_dup.events().map(AssEvent::text).collect::<Vec<_>>(),
             script.events().map(AssEvent::text).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn duplicate_paste_and_paste_over_do_not_duplicate_extradata_prefix_and_clipboard_skips_whitespace()
+     {
+        let mut s = ScriptFile::new_default();
+        s.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "{=5}Line 1",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "{=9}Target",
+            )),
+        ]);
+
+        // 1. Duplicate must strip `{=5}` from the copied event so fold IDs are not duplicated.
+        let dup_cmd = duplicate_selected(&s, &[0]).expect("dup");
+        let mut s_dup = s.clone();
+        dup_cmd.apply(&mut s_dup).expect("apply dup");
+        let dup_texts: Vec<_> = s_dup.events().map(AssEvent::text).collect();
+        assert_eq!(dup_texts, vec!["{=5}Line 1", "Line 1", "{=9}Target"]);
+
+        // 2. Paste lines must strip `{=5}` when pasted from copied ASS dialogue lines.
+        let pasted_clip = copy_lines(&s, &[0]).expect("copy");
+        let paste_cmd = paste_lines(&s, 2, &pasted_clip).expect("paste");
+        let mut s_paste = s.clone();
+        paste_cmd.apply(&mut s_paste).expect("apply paste");
+        assert_eq!(s_paste.events().nth(2).unwrap().text(), "Line 1");
+
+        // 3. Paste Over must keep target's `{=9}` and strip source's `{=5}`.
+        let mask = PasteOverMask {
+            text: true,
+            ..PasteOverMask::default()
+        };
+        let po_cmd = paste_over(&s, &[1], &pasted_clip, mask).expect("paste over");
+        let mut s_po = s.clone();
+        po_cmd.apply(&mut s_po).expect("apply po");
+        assert_eq!(s_po.events().nth(1).unwrap().text(), "{=9}Line 1");
+
+        // 4. `parse_clipboard_lines` ignores whitespace-only lines cleanly just like `paste_lines`.
+        let parsed_ws = parse_clipboard_lines("   \n\t\nHello\n  \r\n");
+        assert_eq!(parsed_ws.len(), 1);
+        assert_eq!(parsed_ws[0].text(), "Hello");
     }
 }

@@ -223,28 +223,58 @@ impl StyleEditorState {
     }
 }
 
-fn enforce_installed_font(fontname: &mut String, available_fonts: &[String]) {
-    if available_fonts.is_empty() {
-        return;
-    }
-    let trimmed = fontname.trim();
-    if let Some(exact) = available_fonts
-        .iter()
-        .find(|f| f.eq_ignore_ascii_case(trimmed))
-    {
-        if fontname != exact {
-            exact.clone_into(fontname);
+fn script_attached_font_names(script: &ScriptFile) -> Vec<String> {
+    let mut out = Vec::new();
+    for sec in &script.sections {
+        if let ass_core::Section::Fonts(raw) = sec {
+            for line in &raw.lines {
+                if let Some((k, rest)) = line.trim().split_once(':')
+                    && k.trim().eq_ignore_ascii_case("fontname")
+                {
+                    let file = rest.trim();
+                    if !file.is_empty() {
+                        let base = file.rsplit_once('.').map_or(file, |(b, _)| b);
+                        if !base.is_empty()
+                            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(base))
+                        {
+                            out.push(base.to_owned());
+                        }
+                    }
+                }
+            }
         }
-        return;
     }
-    if let Some(arial) = available_fonts
+    out
+}
+
+fn font_matches_installed_or_attached(
+    fontname: &str,
+    available_fonts: &[String],
+    attached_fonts: &[String],
+) -> bool {
+    let trimmed = fontname.trim();
+    if trimmed.is_empty() || available_fonts.is_empty() {
+        return true;
+    }
+    if available_fonts
         .iter()
-        .find(|f| f.eq_ignore_ascii_case("Arial"))
+        .any(|f| f.eq_ignore_ascii_case(trimmed))
     {
-        arial.clone_into(fontname);
-    } else {
-        available_fonts[0].clone_into(fontname);
+        return true;
     }
+    let norm = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    attached_fonts.iter().any(|a| {
+        let a_norm = a
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect::<String>();
+        a.eq_ignore_ascii_case(trimmed) || (!norm.is_empty() && a_norm.starts_with(&norm))
+    })
 }
 
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -328,19 +358,41 @@ fn localized_border_label(border_style: BorderStyle, catalog: &Catalog) -> &str 
     }
 }
 
+#[derive(Clone, Copy)]
+struct EditorColumnCtx<'a> {
+    script: &'a ScriptFile,
+    catalog: &'a Catalog,
+    warning_color: Color32,
+    error_color: Color32,
+    border: Color32,
+}
+
+#[derive(Clone, Copy)]
+struct StylePreviewParams<'a> {
+    col_w: f32,
+    script_play_res_y: u32,
+    preview_target: Option<&'a dyn StylePreviewTarget>,
+}
+
 fn show_left_column(
     ui: &mut Ui,
     state: &mut StyleEditorState,
+    ctx: EditorColumnCtx<'_>,
     available_fonts: &[String],
     name_valid: bool,
-    error_color: Color32,
-    catalog: &Catalog,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    show_name_group(ui, state, name_valid, error_color, catalog);
-    show_font_group(ui, state, available_fonts, catalog);
-    show_colors_group(ui, state, catalog);
-    show_margins_and_alignment_row(ui, state, catalog);
+    show_name_group(ui, state, name_valid, ctx.error_color, ctx.catalog);
+    show_font_group(
+        ui,
+        state,
+        ctx.script,
+        available_fonts,
+        ctx.warning_color,
+        ctx.catalog,
+    );
+    show_colors_group(ui, state, ctx.catalog);
+    show_margins_and_alignment_row(ui, state, ctx.catalog);
 }
 
 fn show_name_group(
@@ -404,35 +456,55 @@ fn show_name_group(
 fn show_font_group(
     ui: &mut Ui,
     state: &mut StyleEditorState,
+    script: &ScriptFile,
     available_fonts: &[String],
+    warning_color: Color32,
     catalog: &Catalog,
 ) {
+    let attached_fonts = script_attached_font_names(script);
+    let known_font =
+        font_matches_installed_or_attached(&state.draft.fontname, available_fonts, &attached_fonts);
     ui.group(|ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(catalog.get("dlg-style-ed-font-group").unwrap_or("Font")).strong());
+        let font_lbl = ui.label(
+            RichText::new(catalog.get("dlg-style-ed-font-group").unwrap_or("Font")).strong(),
+        );
         ui.horizontal(|ui| {
             let size_w = 56.0;
-            let combo_w = (ui.available_width() - size_w - 8.0).clamp(130.0, 245.0);
+            let picker_w = 24.0;
+            let gap = ui.spacing().item_spacing.x;
+            let edit_w = (ui.available_width() - size_w - picker_w - gap * 2.0).clamp(110.0, 220.0);
             let hint = catalog
                 .get("dlg-style-ed-font-filter-hint")
                 .unwrap_or("Filter fonts...");
+            ui.add_sized(
+                Vec2::new(edit_w, 22.0),
+                egui::TextEdit::singleline(&mut state.draft.fontname),
+            )
+            .labelled_by(font_lbl.id);
             egui::ComboBox::from_id_salt("style_ed_font_combo")
-                .selected_text(state.draft.fontname.as_str())
-                .width(combo_w)
+                .selected_text("")
+                .width(picker_w)
                 .show_ui(ui, |ui| {
-                    if available_fonts.is_empty() {
+                    if available_fonts.is_empty() && attached_fonts.is_empty() {
                         let _ = ui.selectable_label(true, &state.draft.fontname);
                         return;
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut state.font_search)
                             .hint_text(hint)
-                            .desired_width(combo_w.max(180.0)),
+                            .desired_width(210.0),
                     );
                     ScrollArea::vertical()
                         .id_salt("style_ed_font_list_scroll")
                         .max_height(240.0)
                         .show(ui, |ui| {
+                            for att in &attached_fonts {
+                                if !contains_ignore_case(att, &state.font_search) {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut state.draft.fontname, att.clone(), att);
+                            }
                             for fam in available_fonts {
                                 if !contains_ignore_case(fam, &state.font_search) {
                                     continue;
@@ -451,6 +523,14 @@ fn show_font_group(
             sz_resp
                 .widget_info(|| labeled_drag_info(ui.is_enabled(), state.draft.fontsize, sz_a11y));
         });
+        if !known_font {
+            ui.colored_label(
+                warning_color,
+                catalog
+                    .get("dlg-style-ed-font-not-installed")
+                    .unwrap_or("Font not installed on this system (name preserved)."),
+            );
+        }
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut state.draft.bold,
@@ -646,24 +726,13 @@ fn show_margins_and_alignment_row(ui: &mut Ui, state: &mut StyleEditorState, cat
 fn show_right_column(
     ui: &mut Ui,
     state: &mut StyleEditorState,
-    col_w: f32,
-    script_play_res_y: u32,
-    preview_target: Option<&dyn StylePreviewTarget>,
-    border: Color32,
-    catalog: &Catalog,
+    ctx: EditorColumnCtx<'_>,
+    preview: StylePreviewParams<'_>,
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    show_outline_group(ui, state, catalog);
-    show_misc_group(ui, state, catalog);
-    show_preview_group(
-        ui,
-        state,
-        col_w,
-        script_play_res_y,
-        preview_target,
-        border,
-        catalog,
-    );
+    show_outline_group(ui, state, ctx.catalog);
+    show_misc_group(ui, state, ctx.catalog);
+    show_preview_group(ui, state, ctx, preview);
 }
 
 fn show_outline_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog) {
@@ -854,12 +923,20 @@ fn show_misc_group(ui: &mut Ui, state: &mut StyleEditorState, catalog: &Catalog)
 fn show_preview_group(
     ui: &mut Ui,
     state: &mut StyleEditorState,
-    col_w: f32,
-    script_play_res_y: u32,
-    preview_target: Option<&dyn StylePreviewTarget>,
-    border: Color32,
-    catalog: &Catalog,
+    ctx: EditorColumnCtx<'_>,
+    preview: StylePreviewParams<'_>,
 ) {
+    let EditorColumnCtx {
+        script,
+        catalog,
+        border,
+        ..
+    } = ctx;
+    let StylePreviewParams {
+        col_w,
+        script_play_res_y,
+        preview_target,
+    } = preview;
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         let prev_lbl = ui.label(
@@ -880,13 +957,14 @@ fn show_preview_group(
         let preview_w = (((display_w * ppp * 0.5).round() as u32) * 2).clamp(64, 1536);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let preview_h = (((display_h * ppp * 0.5).round() as u32) * 2).clamp(32, 512);
-        let tex_id = state.preview_cache.ensure_texture_for_res(
+        let tex_id = state.preview_cache.ensure_texture_with_script(
             ui.ctx(),
             &state.draft,
             state.preview_backdrop,
             preview_w,
             preview_h,
             script_play_res_y,
+            Some(script),
             preview_target,
         );
         let (rect, _) =
@@ -938,18 +1016,17 @@ pub fn show_style_editor(
     palette: &Palette,
     catalog: &Catalog,
 ) -> StyleEditorAction {
-    enforce_installed_font(&mut state.draft.fontname, available_fonts);
-
     let mut action = StyleEditorAction::None;
     let border = rgba(palette.border);
+    let warning_color = rgba(palette.warning);
     let error_color = rgba(palette.error);
     let trimmed_name = state.draft.name.trim();
     let name_valid = !trimmed_name.is_empty() && !trimmed_name.contains(',');
 
-    let avail_w = ui.available_width().max(560.0);
+    let avail_w = ui.available_width().clamp(560.0, 720.0);
     let col_gap = 10.0;
-    let left_w = ((avail_w - col_gap) * 0.42).clamp(260.0, 340.0);
-    let right_w = (avail_w - col_gap - left_w).max(290.0);
+    let left_w = ((avail_w - col_gap) * 0.42).clamp(260.0, 320.0);
+    let right_w = (avail_w - col_gap - left_w).clamp(290.0, 400.0);
     let script_play_res_y = script
         .script_info()
         .and_then(|s| s.get("PlayResY"))
@@ -957,6 +1034,13 @@ pub fn show_style_editor(
         .filter(|&y| y > 0)
         .unwrap_or(1080);
 
+    let col_ctx = EditorColumnCtx {
+        script,
+        catalog,
+        warning_color,
+        error_color,
+        border,
+    };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = col_gap;
         ui.allocate_ui_with_layout(
@@ -964,7 +1048,7 @@ pub fn show_style_editor(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(left_w);
-                show_left_column(ui, state, available_fonts, name_valid, error_color, catalog);
+                show_left_column(ui, state, col_ctx, available_fonts, name_valid);
             },
         );
         ui.allocate_ui_with_layout(
@@ -975,11 +1059,12 @@ pub fn show_style_editor(
                 show_right_column(
                     ui,
                     state,
-                    right_w,
-                    script_play_res_y,
-                    preview_target,
-                    border,
-                    catalog,
+                    col_ctx,
+                    StylePreviewParams {
+                        col_w: right_w,
+                        script_play_res_y,
+                        preview_target,
+                    },
                 );
             },
         );
@@ -1323,8 +1408,9 @@ mod tests {
     }
 
     #[test]
-    fn style_editor_only_allows_installed_fonts_and_drops_uninstalled_font_on_reopen() {
+    fn style_editor_preserves_embedded_and_uninstalled_fonts_and_bounds_wide_panel() {
         use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
         use i18n_catalog::Locale;
         use theme::ThemeSpec;
 
@@ -1352,7 +1438,7 @@ mod tests {
         ];
         let mut inited = false;
         let mut harness = Harness::builder()
-            .with_size(Vec2::new(820.0, 445.0))
+            .with_size(Vec2::new(1440.0, 460.0))
             .with_accessibility_check(false)
             .build_ui(move |ui| {
                 if !inited {
@@ -1364,14 +1450,18 @@ mod tests {
             });
         harness.run();
 
-        // Uninstalled font immediately snapped to Arial (installed fallback) and never retained.
-        assert_eq!(st_rc.borrow().draft.fontname, "Arial");
-
-        // When Arial itself is absent, snaps to first installed font.
-        let mut state2 = StyleEditorState::default();
-        state2.draft.fontname = "GoneFont".to_owned();
-        let fallback_only = vec!["Calibri".to_owned(), "Tahoma".to_owned()];
-        enforce_installed_font(&mut state2.draft.fontname, &fallback_only);
-        assert_eq!(state2.draft.fontname, "Calibri");
+        // H10B-01: Uninstalled / remote / embedded font name MUST be preserved instead of replaced by Arial.
+        assert_eq!(st_rc.borrow().draft.fontname, "UninstalledCustomFont999");
+        assert!(
+            harness
+                .query_by_label("Font not installed on this system (name preserved).")
+                .is_some()
+        );
+        // W17-11: Even in a 1440dp wide container, Style Editor stays compact instead of stretching full screen.
+        let preview_rect = harness.get_by_label("Preview").rect();
+        assert!(
+            preview_rect.right() <= 760.0,
+            "Style Editor stretched horizontally across wide window: preview_rect={preview_rect:?}"
+        );
     }
 }

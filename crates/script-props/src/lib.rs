@@ -666,10 +666,40 @@ pub enum ResCheckPolicy {
     Never,
     /// `1`: Ask user what to do.
     Ask,
-    /// `2`: Automatically set to video resolution (without resampling).
+    /// `2`: Automatically set `PlayRes` to video resolution ONLY when the script is blank
+    /// (0 events or single blank default untitled event), and prompt the user otherwise.
+    AutoBlankAskOtherwise,
+    /// Explicitly auto-set `PlayRes` to video resolution without prompting.
     SetToVideo,
     /// `3`: Automatically resample script to video resolution.
     ResampleToVideo,
+}
+
+impl ResCheckPolicy {
+    /// Maps persisted `VideoPrefs::check_script_res` (`0..=3`) to [`ResCheckPolicy`].
+    #[must_use]
+    pub const fn from_pref_value(value: u8) -> Self {
+        match value {
+            0 => Self::Never,
+            1 => Self::Ask,
+            3 => Self::ResampleToVideo,
+            _ => Self::AutoBlankAskOtherwise,
+        }
+    }
+}
+
+/// Returns `true` when `script` counts as blank for [`ResCheckPolicy::AutoBlankAskOtherwise`]:
+/// zero events or at most one empty-text default untitled event.
+#[must_use]
+pub fn is_script_blank_for_res_check(script: &ScriptFile) -> bool {
+    let mut count = 0usize;
+    for ev in script.events() {
+        count += 1;
+        if count > 1 || !ev.text().is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Decision emitted when video resolution differs from `PlayResX`/`PlayResY`.
@@ -719,11 +749,39 @@ pub fn check_resolution_mismatch(
             video_w,
             video_h,
         },
+        ResCheckPolicy::AutoBlankAskOtherwise => {
+            if script_has_events {
+                ResMismatchDecision::PromptUser {
+                    script_w: props.play_res_x,
+                    script_h: props.play_res_y,
+                    video_w,
+                    video_h,
+                }
+            } else {
+                ResMismatchDecision::SetToVideo { video_w, video_h }
+            }
+        }
         ResCheckPolicy::SetToVideo => ResMismatchDecision::SetToVideo { video_w, video_h },
         ResCheckPolicy::ResampleToVideo => {
             ResMismatchDecision::ResampleToVideo { video_w, video_h }
         }
     }
+}
+
+/// Convenience wrapper over [`check_resolution_mismatch`] that evaluates
+/// [`is_script_blank_for_res_check`] on `script` so single-blank-line untitled documents count as
+/// blank while any script with positioned/non-empty lines or multiple lines triggers
+/// `PromptUser` under [`ResCheckPolicy::AutoBlankAskOtherwise`].
+#[must_use]
+pub fn check_script_resolution_mismatch(
+    script: &ScriptFile,
+    props: &ScriptProperties,
+    video_w: u32,
+    video_h: u32,
+    policy: ResCheckPolicy,
+) -> ResMismatchDecision {
+    let has_non_blank_events = !is_script_blank_for_res_check(script);
+    check_resolution_mismatch(props, video_w, video_h, has_non_blank_events, policy)
 }
 
 /// Decision emitted when video color matrix differs from `YCbCr Matrix` header.
@@ -1032,5 +1090,68 @@ mod tests {
         let reverted = ScriptProperties::from_script(&script);
         assert_eq!(reverted.layout_res_x, Some(1920));
         assert_eq!(reverted.layout_res_y, Some(1080));
+    }
+
+    #[test]
+    fn opus_05_auto_blank_ask_otherwise_prompts_when_script_has_dialogue_and_auto_sets_when_blank()
+    {
+        // Default policy index 2 maps to AutoBlankAskOtherwise.
+        let policy = ResCheckPolicy::from_pref_value(2);
+        assert_eq!(policy, ResCheckPolicy::AutoBlankAskOtherwise);
+
+        // Script with 1280x720 + positioned line -> attaching 1920x1080 MUST prompt user, NOT overwrite PlayRes!
+        let positioned_ass = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(100,200)}Title\n";
+        let positioned_script = ass_core::parse_ass(positioned_ass).value;
+        let positioned_props = ScriptProperties::from_script(&positioned_script);
+        assert!(!is_script_blank_for_res_check(&positioned_script));
+        assert_eq!(
+            check_script_resolution_mismatch(
+                &positioned_script,
+                &positioned_props,
+                1920,
+                1080,
+                policy
+            ),
+            ResMismatchDecision::PromptUser {
+                script_w: 1280,
+                script_h: 720,
+                video_w: 1920,
+                video_h: 1080,
+            }
+        );
+
+        // Script with 1 blank default untitled event (0..1 empty text) -> counts as blank & auto-sets to video.
+        let blank_single_ass = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,\n";
+        let blank_single_script = ass_core::parse_ass(blank_single_ass).value;
+        let blank_single_props = ScriptProperties::from_script(&blank_single_script);
+        assert!(is_script_blank_for_res_check(&blank_single_script));
+        assert_eq!(
+            check_script_resolution_mismatch(
+                &blank_single_script,
+                &blank_single_props,
+                1920,
+                1080,
+                policy
+            ),
+            ResMismatchDecision::SetToVideo {
+                video_w: 1920,
+                video_h: 1080,
+            }
+        );
+
+        // Two events (even empty text) count as non-blank and prompt!
+        let two_empty_ass = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,\nDialogue: 0,0:00:05.00,0:00:10.00,Default,,0,0,0,,\n";
+        let two_empty_script = ass_core::parse_ass(two_empty_ass).value;
+        assert!(!is_script_blank_for_res_check(&two_empty_script));
+        assert!(matches!(
+            check_script_resolution_mismatch(
+                &two_empty_script,
+                &ScriptProperties::from_script(&two_empty_script),
+                1920,
+                1080,
+                policy
+            ),
+            ResMismatchDecision::PromptUser { .. }
+        ));
     }
 }

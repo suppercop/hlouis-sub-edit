@@ -24,7 +24,9 @@ mod policy;
 
 pub use policy::{
     AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, cleanup_untitled_autosaves,
-    format_autosave_timestamp, list_autosave_groups, prune_expired_autosaves,
+    cleanup_untitled_autosaves_for_pid, format_autosave_timestamp, is_autosave_filename,
+    is_autosave_or_crash_recovery_filename, is_crash_recovery_filename,
+    is_second_sub_autosave_filename, list_autosave_groups, prune_expired_autosaves,
 };
 
 /// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.
@@ -201,6 +203,24 @@ pub fn canonical_path_hash(path: &Path) -> u64 {
 
 const SECOND_SUFFIX_BYTES: usize = ".second".len();
 
+/// Returns a per-process/per-instance untitled autosave stem (`untitled.p<pid>-<seq>` or
+/// `second_sub.second.p<pid>-<seq>`) so concurrent untitled windows never collide on `.AUTOSAVE.`
+/// filenames or misclassify another window's snapshots on clean exit.
+#[must_use]
+pub fn untitled_instance_stem(is_second_sub: bool, seq: u64) -> String {
+    untitled_instance_stem_for_pid(is_second_sub, std::process::id(), seq)
+}
+
+/// Pure helper backing [`untitled_instance_stem`] with an explicit PID for deterministic testing.
+#[must_use]
+pub fn untitled_instance_stem_for_pid(is_second_sub: bool, pid: u32, seq: u64) -> String {
+    if is_second_sub {
+        format!("second_sub.second.p{pid}-{seq}")
+    } else {
+        format!("untitled.p{pid}-{seq}")
+    }
+}
+
 /// Returns a path-namespaced autosave stem (`<safe_stem>.<hash16>`) when `doc_path` is `Some`,
 /// or `<safe_stem>` for unsaved/untitled documents, capped to `<= MAX_BASE_STEM_BYTES` (136 bytes)
 /// so adding a secondary-instance suffix (`.p<pid>-<seq>`) stays within `MAX_STEM_BYTES` (160)
@@ -299,6 +319,22 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     }
 }
 
+#[inline]
+#[cfg(windows)]
+fn is_alive_from_windows_probe(
+    probe: &std::io::Result<Option<u64>>,
+    expected_start_time: Option<u64>,
+) -> bool {
+    match probe {
+        Ok(actual) => actual
+            .is_some_and(|actual| expected_start_time.is_none_or(|expected| expected == actual)),
+        // `OpenProcess` returning `ERROR_ACCESS_DENIED` means a live protected/elevated process
+        // owns this PID; never misclassify it as dead/stale.
+        Err(err) if ffi::is_access_denied_err(err) => true,
+        Err(_) => false,
+    }
+}
+
 /// Returns `true` if `pid` is currently alive and (when `expected_start_time` is known on a
 /// platform that supports start-time inspection) matches `expected_start_time`.
 #[must_use]
@@ -330,10 +366,7 @@ pub fn is_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
     }
     #[cfg(windows)]
     {
-        ffi::live_start_time(pid).is_ok_and(|actual| {
-            actual
-                .is_some_and(|actual| expected_start_time.is_none_or(|expected| expected == actual))
-        })
+        is_alive_from_windows_probe(&ffi::live_start_time(pid), expected_start_time)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -476,6 +509,18 @@ fn is_transient_rename_lock(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// Atomically renames `temp_path` over `dest`, retrying transient Windows locking errors
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`) and falling back to
+/// `ReplaceFileW` when replacing an existing destination on Windows.
+///
+/// # Errors
+/// Returns the underlying `std::io::Error` if renaming and all fallbacks fail.
+#[inline]
+pub fn rename_replacing_with_retry(temp_path: &Path, dest: &Path) -> std::io::Result<()> {
+    rename_with_retry(temp_path, dest)
+}
+
+#[inline]
 fn rename_with_retry(temp_path: &Path, dest: &Path) -> std::io::Result<()> {
     match fs::rename(temp_path, dest) {
         Ok(()) => Ok(()),
@@ -523,22 +568,33 @@ fn write_atomic_inner(
     };
 
     if check_existing_dest {
-        // Fail fast if an existing target is a directory or marked read-only.
-        if let Ok(meta) = fs::metadata(dest) {
-            if meta.is_dir() {
-                return Err(AutosaveError::Io {
-                    path: dest.to_path_buf(),
-                    source: std::io::Error::new(
-                        ErrorKind::IsADirectory,
-                        "target path is a directory",
-                    ),
-                });
-            }
-            if meta.permissions().readonly() {
-                return Err(AutosaveError::ReadOnlyTarget {
-                    path: dest.to_path_buf(),
-                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-                });
+        // Fail fast if an existing target is a directory or marked read-only, using handle-free
+        // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
+        if let Ok(sym_meta) = fs::symlink_metadata(dest) {
+            let resolved = if sym_meta.file_type().is_symlink() {
+                fs::metadata(dest).ok()
+            } else {
+                Some(sym_meta)
+            };
+            if let Some(meta) = resolved {
+                if meta.is_dir() {
+                    return Err(AutosaveError::Io {
+                        path: dest.to_path_buf(),
+                        source: std::io::Error::new(
+                            ErrorKind::IsADirectory,
+                            "target path is a directory",
+                        ),
+                    });
+                }
+                if meta.permissions().readonly() {
+                    return Err(AutosaveError::ReadOnlyTarget {
+                        path: dest.to_path_buf(),
+                        source: std::io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "target is read-only",
+                        ),
+                    });
+                }
             }
         }
     }
@@ -666,6 +722,31 @@ fn autobackup_extension(saved_file: &Path) -> Cow<'_, str> {
     }
 }
 
+fn read_file_sequential(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        let cap = f
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
 /// Creates an Aegisub-style `<stem>.ORIGINAL.<ext>` autobackup of `saved_file` inside `backup_dir`.
 ///
 /// Copies the existing `saved_file` before an overwrite save so the original version is preserved.
@@ -673,11 +754,11 @@ fn autobackup_extension(saved_file: &Path) -> Cow<'_, str> {
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn create_autobackup(saved_file: &Path, backup_dir: &Path) -> Result<PathBuf, AutosaveError> {
-    let bytes = fs::read(saved_file).map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
-    let stem = saved_file.file_stem().map_or_else(
-        || "untitled".to_owned(),
-        |s| s.to_string_lossy().into_owned(),
-    );
+    let bytes = read_file_sequential(saved_file)
+        .map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
+    let stem = saved_file
+        .file_stem()
+        .map_or(Cow::Borrowed("untitled"), std::ffi::OsStr::to_string_lossy);
     let safe_stem = sanitize_stem_with_limit(&stem, MAX_BASE_STEM_BYTES);
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{safe_stem}.ORIGINAL.{ext}"));
@@ -699,13 +780,21 @@ pub fn create_autobackup_namespaced(
     let stem = namespaced_doc_stem(Some(saved_file), "untitled");
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{stem}.ORIGINAL.{ext}"));
-    if let Ok(meta) = fs::metadata(&dest)
-        && meta.is_file()
-        && meta.len() > 0
-    {
-        return Ok(dest);
+    if let Ok(sym_meta) = fs::symlink_metadata(&dest) {
+        let meta = if sym_meta.file_type().is_symlink() {
+            fs::metadata(&dest).ok()
+        } else {
+            Some(sym_meta)
+        };
+        if let Some(meta) = meta
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Ok(dest);
+        }
     }
-    let bytes = fs::read(saved_file).map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
+    let bytes = read_file_sequential(saved_file)
+        .map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
     write_atomic(&dest, &bytes)?;
     Ok(dest)
 }
@@ -715,6 +804,38 @@ pub fn create_autobackup_namespaced(
 pub struct SaveLockGuard {
     path: PathBuf,
     file: Option<fs::File>,
+}
+
+fn open_save_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Omit `FILE_SHARE_DELETE` (0x4): kernel rejects `DeleteFile` while any saver or contender
+        // holds a handle, preventing lock-stealing and `STATUS_DELETE_PENDING` races across writers.
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        opts.share_mode(FILE_SHARE_READ_WRITE);
+    }
+    opts.open(lock_path)
+}
+
+#[cfg(unix)]
+fn same_lock_inode(file: &fs::File, lock_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(p_meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
+}
+
+#[inline]
+fn is_windows_lock_contention(err: &std::io::Error) -> bool {
+    // Windows: ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_DELETE_PENDING (303).
+    cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33 | 303))
 }
 
 impl SaveLockGuard {
@@ -728,32 +849,67 @@ impl SaveLockGuard {
             .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
         let dest_key = canonical_path_hash(dest);
         let lock_path = autosave_dir.join(format!("{dest_key:016x}.save.lock"));
-        let file = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| classify_io_err(lock_path.clone(), e))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self {
-                path: lock_path,
-                file: Some(file),
-            })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(classify_io_err(lock_path, e)),
+        for attempt in 0..8u8 {
+            let file = match open_save_lock_file(&lock_path) {
+                Ok(f) => f,
+                Err(e) if attempt < 7 && is_windows_lock_contention(&e) => {
+                    if attempt < 3 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    continue;
+                }
+                Err(e)
+                    if attempt < 7
+                        && cfg!(windows)
+                        && matches!(e.raw_os_error(), Some(5))
+                        && !matches!(
+                            fs::symlink_metadata(&lock_path),
+                            Ok(meta) if meta.permissions().readonly()
+                        ) =>
+                {
+                    if attempt < 3 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    continue;
+                }
+                Err(e) if is_windows_lock_contention(&e) => return Ok(None),
+                Err(e) => return Err(classify_io_err(lock_path, e)),
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if !same_lock_inode(&file, &lock_path) {
+                        drop(file);
+                        continue;
+                    }
+                    return Ok(Some(Self {
+                        path: lock_path,
+                        file: Some(file),
+                    }));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) if is_windows_lock_contention(&e) => {
+                    return Ok(None);
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(classify_io_err(lock_path, e)),
+            }
         }
+        // Final retry exhausted on unlinked-inode race: conservatively treat as contended.
+        Ok(None)
     }
 }
 
 impl Drop for SaveLockGuard {
     fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = file.unlock();
-            drop(file);
-        }
-        // Best-effort cleanup of uncontested `.save.lock` files so they never accumulate forever;
-        // on Windows, remove_file safely leaves the file alone if another saver opened it first.
+        // Closing `file` releases the OS file lock atomically with closing the handle; we never
+        // unlock before dropping so no contender can steal the lock prior to handle close. On
+        // Windows, opening without `FILE_SHARE_DELETE` also ensures `remove_file` fails harmlessly
+        // if another saver already holds a handle to the same `.save.lock`.
+        drop(self.file.take());
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -1555,10 +1711,7 @@ impl AutosaveWorker {
             .recv()
             .map_err(|_| AutosaveError::WorkerDisconnected)?
     }
-}
-
-impl Drop for AutosaveWorker {
-    fn drop(&mut self) {
+    fn signal_and_join(&mut self) {
         // Signal shutdown without cancelling the coalesced latest pending snapshot per document
         // so the newest state flushes cleanly before the worker thread exits.
         {
@@ -1574,6 +1727,36 @@ impl Drop for AutosaveWorker {
             let _ = h.join();
         }
     }
+
+    /// Synchronously signals the autosave worker to flush all pending queued writes, joins its
+    /// background thread, and returns all completed results (to be called BEFORE clean-shutdown
+    /// sentinel/untitled cleanup so flushed snapshots are never orphaned on exit).
+    #[must_use]
+    pub fn shutdown_and_flush(&mut self) -> Vec<Result<PathBuf, AutosaveError>> {
+        self.signal_and_join();
+        self.shared.results_ready.0.store(false, Ordering::SeqCst);
+        let mut out = Vec::new();
+        while let Ok(r) = self.rx.try_recv() {
+            out.push(r);
+        }
+        out
+    }
+}
+
+impl Drop for AutosaveWorker {
+    fn drop(&mut self) {
+        self.signal_and_join();
+    }
+}
+
+#[inline]
+fn cmp_autosave_os_names(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> CmpOrdering {
+    let a_key = a.to_str().and_then(parse_autosave_order_key);
+    let b_key = b.to_str().and_then(parse_autosave_order_key);
+    match (a_key, b_key) {
+        (Some(ak), Some(bk)) => ak.cmp(&bk).then_with(|| a.cmp(b)),
+        _ => a.cmp(b),
+    }
 }
 
 fn prune_old_autosaves(
@@ -1582,7 +1765,7 @@ fn prune_old_autosaves(
     max_keep: usize,
     keep_target: Option<&Path>,
 ) -> Result<(), AutosaveError> {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<std::ffi::OsString> = Vec::new();
 
     for entry in
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?
@@ -1596,25 +1779,27 @@ fn prune_old_autosaves(
                 .is_some_and(|rest| rest.starts_with(".AUTOSAVE."))
             && has_ass_extension(name)
         {
-            files.push(entry.path());
+            files.push(fname);
         }
     }
 
     if files.len() > max_keep {
         let to_remove = files.len() - max_keep;
+        let keep_name = keep_target.and_then(Path::file_name);
         if to_remove == 1 {
-            // Steady-state fast path: find the single oldest file without sorting the whole Vec.
-            if let Some(oldest) = files
+            // Steady-state fast path: find the single oldest file without sorting or allocating paths.
+            if let Some(oldest_name) = files
                 .iter()
-                .filter(|p| keep_target.is_none_or(|kt| kt != p.as_path()))
-                .min_by(|a, b| cmp_autosave_paths(a, b))
+                .filter(|name| keep_name.is_none_or(|kn| kn != name.as_os_str()))
+                .min_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()))
             {
-                match fs::remove_file(oldest) {
+                let oldest_path = autosave_dir.join(oldest_name);
+                match fs::remove_file(&oldest_path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => {
                         return Err(AutosaveError::PruneFailed {
-                            path: oldest.clone(),
+                            path: oldest_path,
                             source: e,
                         });
                     }
@@ -1625,23 +1810,24 @@ fn prune_old_autosaves(
 
         // Order oldest first by numeric (epoch_ms, seq) with lexicographical fallback; explicitly
         // skip `keep_target` so a backward clock step can never prune the newly written autosave.
-        files.sort_by(|a, b| cmp_autosave_paths(a, b));
+        files.sort_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()));
         let mut first_failure: Option<AutosaveError> = None;
         let mut removed = 0usize;
-        for old in &files {
+        for old_name in &files {
             if removed >= to_remove {
                 break;
             }
-            if keep_target.is_some_and(|kt| kt == old.as_path()) {
+            if keep_name.is_some_and(|kn| kn == old_name.as_os_str()) {
                 continue;
             }
-            match fs::remove_file(old) {
+            let old_path = autosave_dir.join(old_name);
+            match fs::remove_file(&old_path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => removed += 1,
                 Err(e) => {
                     if first_failure.is_none() {
                         first_failure = Some(AutosaveError::PruneFailed {
-                            path: old.clone(),
+                            path: old_path,
                             source: e,
                         });
                     }
@@ -2485,6 +2671,106 @@ mod tests {
         let res1 = worker.recv_result().expect("res1");
         assert!(res1.starts_with(&as_dir_2), "{res1:?}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn h02_07_windows_access_denied_pid_is_treated_as_live_and_absent_as_dead() {
+        use std::io;
+        let denied = io::Error::from_raw_os_error(5); // ERROR_ACCESS_DENIED
+        assert!(is_alive_from_windows_probe(&Err(denied), Some(12345)));
+        assert!(!is_alive_from_windows_probe(&Ok(None), Some(12345)));
+        assert!(is_alive_from_windows_probe(&Ok(Some(12345)), Some(12345)));
+        assert!(!is_alive_from_windows_probe(&Ok(Some(99999)), Some(12345)));
+        // Live Windows System process (PID 4) refuses non-SYSTEM OpenProcess with ERROR_ACCESS_DENIED.
+        assert!(is_process_alive(4, None));
+    }
+
+    #[test]
+    fn h02_07_save_lock_guard_mutual_exclusion_under_three_thread_contention() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = temp_test_dir("save_lock_stress");
+        let target = dir.join("shared.ass");
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let total_acquires = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let d = &dir;
+                let t = &target;
+                let active = Arc::clone(&active_holders);
+                let max_c = Arc::clone(&max_concurrent);
+                let total = Arc::clone(&total_acquires);
+                let bar = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    bar.wait();
+                    for _ in 0..80 {
+                        if let Some(guard) = SaveLockGuard::try_acquire(d, t).expect("try_acquire")
+                        {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = max_c.fetch_max(cur, Ordering::SeqCst);
+                            total.fetch_add(1, Ordering::SeqCst);
+                            thread::yield_now();
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(guard);
+                        } else {
+                            thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert!(total_acquires.load(Ordering::SeqCst) > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_lock_guard_treats_windows_sharing_violation_as_contended() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp_test_dir("save_lock_sharing_violation");
+        let target = dir.join("shared.ass");
+        let dest_key = canonical_path_hash(&target);
+        let lock_path = dir.join(format!("{dest_key:016x}.save.lock"));
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+            .expect("open exclusive save lock");
+        let probe = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("ERROR_SHARING_VIOLATION must be treated as Ok(None)");
+        assert!(probe.is_none());
+        drop(exclusive);
+        let acquired = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("acquire after exclusive release")
+            .expect("acquired");
+        drop(acquired);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h02_03_autosave_worker_shutdown_and_flush_drains_pending_before_return() {
+        let dir = temp_test_dir("worker_flush_before_exit");
+        let cfg = AutosaveConfig::from_base_dir(&dir);
+        let as_dir = cfg.autosave_dir.clone();
+        let mut worker = AutosaveWorker::spawn(cfg).expect("spawn");
+        worker
+            .enqueue_bytes("untitled.p42-1", b"[Script Info]\n".to_vec())
+            .expect("enqueue");
+        let results = worker.shutdown_and_flush();
+        assert_eq!(results.len(), 1);
+        let written = results[0].as_ref().expect("flush ok");
+        assert!(written.starts_with(&as_dir));
+        assert!(written.exists());
+        drop(worker);
         let _ = fs::remove_dir_all(&dir);
     }
 }

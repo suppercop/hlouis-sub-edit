@@ -3,8 +3,11 @@
 //! Converts `WebVTT` cues to ASS [`ScriptFile`] with default `[V4+ Styles]` and `PlayResX/Y`,
 //! reusing `mkv_import::srt_text_to_ass_into` for inline HTML tag conversion.
 
-use ass_core::{AssEvent, AssTime, RawOverrideItem, ScriptFile, decode_bytes, scan_override_block};
+use ass_core::{
+    AssEvent, AssTime, RawOverrideItem, ScriptFile, decode_bytes_cow, scan_override_block,
+};
 use mkv_import::srt_text_to_ass_into;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// Parses a `WebVTT` timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`) into [`AssTime`].
@@ -168,12 +171,54 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
     (script, warnings)
 }
 
-/// Decodes bytes with charset detection and parses `WebVTT`.
+/// Decodes `WebVTT` bytes as UTF-8 (honoring explicit Unicode BOMs when present).
+pub(crate) fn decode_vtt_bytes(bytes: &[u8]) -> (Cow<'_, str>, &'static str, bool, Option<String>) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return (Cow::Borrowed(s), "UTF-8", true, None);
+        }
+        let (cow, had_errors) = encoding_rs::UTF_8.decode_without_bom_handling(rest);
+        return (
+            cow,
+            "UTF-8",
+            true,
+            crate::replacement_warning("UTF-8", had_errors),
+        );
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        let (cow, enc) = decode_bytes_cow(bytes);
+        return (
+            cow,
+            enc.name,
+            enc.has_bom,
+            crate::replacement_warning(enc.name, enc.had_errors),
+        );
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (Cow::Borrowed(s), "UTF-8", false, None);
+    }
+    let (cow, had_errors) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
+    (
+        cow,
+        "UTF-8",
+        false,
+        crate::replacement_warning("UTF-8", had_errors),
+    )
+}
+
+/// Decodes bytes as `WebVTT` UTF-8 (with BOM handling) and parses `WebVTT`.
 #[must_use]
 pub fn parse_vtt_bytes(bytes: &[u8]) -> (ScriptFile, Vec<String>) {
-    let (decoded, enc) = decode_bytes(bytes);
-    let (mut script, warnings) = parse_vtt(&decoded);
-    script.has_bom = enc.has_bom;
+    let (decoded, _enc_name, has_bom, enc_warning) = decode_vtt_bytes(bytes);
+    let (mut script, mut warnings) = parse_vtt(&decoded);
+    script.has_bom = has_bom;
+    if let Some(w) = enc_warning {
+        warnings.push(w);
+    }
     (script, warnings)
 }
 
@@ -718,6 +763,18 @@ mod tests {
                 r"{\i1}A & <B> > C{\i0}",
                 "xy&z",
             ]
+        );
+    }
+
+    #[test]
+    fn parse_vtt_bytes_emits_warning_on_encoding_replacement_errors() {
+        let invalid_utf8 = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nBad\xFF\xFEbytes\n";
+        let (_script, warnings) = parse_vtt_bytes(invalid_utf8);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("U+FFFD") || w.contains("invalid")),
+            "expected invalid UTF-8 warning, got: {warnings:?}"
         );
     }
 }

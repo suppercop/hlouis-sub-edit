@@ -48,6 +48,21 @@ pub trait PcmSource: Send + Sync + 'static {
         self.prefetch_hint(start_frame);
         true
     }
+
+    /// Internal hook letting [`crate::Engine`] own lock-free single-writer spatial DSP state on
+    /// real-time audio threads without blocking on the source's mutex.
+    #[doc(hidden)]
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        None
+    }
+}
+
+/// Configuration enabling single-owner lock-free real-time `HLouisSpatialSource` DSP in [`crate::Engine`].
+#[doc(hidden)]
+pub struct RtSpatialSourceConfig {
+    pub(crate) inner: Arc<dyn PcmSource>,
+    pub(crate) extra_trim: f32,
+    pub(crate) reset_gen: Arc<AtomicU64>,
 }
 
 /// Wraps any [`PcmSource`] (or `Arc<S>`) with an explicit [`ChannelLayout`] and optional
@@ -108,6 +123,10 @@ impl<S: PcmSource> PcmSource for LayoutPcmSource<S> {
     fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
         self.inner.prime_for_play(start_frame, max_wait)
     }
+
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        self.inner.rt_spatial_source_config()
+    }
 }
 
 impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
@@ -141,6 +160,10 @@ impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
 
     fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
         (**self).prime_for_play(start_frame, max_wait)
+    }
+
+    fn rt_spatial_source_config(&self) -> Option<RtSpatialSourceConfig> {
+        (**self).rt_spatial_source_config()
     }
 }
 
@@ -282,6 +305,7 @@ struct PrefetchState {
     rt_ack_gen: AtomicU64,
     hint_state: Mutex<HintState>,
     hint_cv: Condvar,
+    writer_lock: Mutex<()>,
     stop: AtomicBool,
     worker_thread: Mutex<Option<Thread>>,
     #[cfg(test)]
@@ -318,6 +342,32 @@ impl PrefetchState {
         self.stream_read_pos.store(target_frame, Ordering::Release);
         self.stream_write_pos.store(target_frame, Ordering::Release);
         self.active_gen.store(odd + 1, Ordering::Release);
+    }
+
+    fn try_prime_chunk_sync(&self, start_frame: u64) -> bool {
+        let Ok(_wguard) = self.writer_lock.try_lock() else {
+            return false;
+        };
+        let rt_gen = self.rt_seek_gen.load(Ordering::Acquire);
+        if rt_gen != self.rt_ack_gen.load(Ordering::Relaxed) {
+            self.rt_ack_gen.store(rt_gen, Ordering::Release);
+        }
+        if let Ok(mut h) = self.hint_state.lock()
+            && h.frame == Some(start_frame)
+        {
+            h.frame = None;
+            h.done_seq = h.done_seq.max(h.seq);
+            self.hint_cv.notify_all();
+        }
+        let r = self.stream_read_pos.load(Ordering::Acquire);
+        let w = self.stream_write_pos.load(Ordering::Acquire);
+        if start_frame < r || start_frame >= w {
+            self.reset_ring_to(start_frame);
+        }
+        let chunk_frames = 2048.min(self.cap_frames);
+        let mut scratch = vec![0.0f32; chunk_frames * self.ch];
+        let _ = self.fill_ahead(&mut scratch);
+        true
     }
 
     fn fill_ahead(&self, scratch: &mut [f32]) -> bool {
@@ -388,6 +438,7 @@ impl std::fmt::Debug for PrefetchingPcmSource {
 
 impl PrefetchingPcmSource {
     /// Wraps `inner` with an SPSC lock-free ring buffer populated by a non-RT worker thread.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn new(inner: Arc<dyn PcmSource>) -> Self {
         let ch = usize::from(inner.channels().max(1));
@@ -414,6 +465,7 @@ impl PrefetchingPcmSource {
             rt_ack_gen: AtomicU64::new(0),
             hint_state: Mutex::new(HintState::default()),
             hint_cv: Condvar::new(),
+            writer_lock: Mutex::new(()),
             stop: AtomicBool::new(false),
             worker_thread: Mutex::new(None),
             #[cfg(test)]
@@ -427,43 +479,51 @@ impl PrefetchingPcmSource {
         let _ = state.fill_ahead(&mut scratch);
 
         let st = Arc::clone(&state);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let worker = thread::Builder::new()
             .name("hlouis-audio-prefetch".to_owned())
             .spawn(move || {
                 if let Ok(mut guard) = st.worker_thread.lock() {
                     *guard = Some(thread::current());
                 }
+                let _ = ready_tx.send(());
                 while !st.stop.load(Ordering::Acquire) {
-                    let mut processed_hint_seq: Option<u64> = None;
-                    let rt_gen = st.rt_seek_gen.load(Ordering::Acquire);
-                    let hint = st
-                        .hint_state
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.frame.take().map(|target| (target, g.seq)));
-                    if let Some((target, seq)) = hint {
-                        if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
+                    let filled = {
+                        let Ok(_wguard) = st.writer_lock.lock() else {
+                            break;
+                        };
+                        let mut processed_hint_seq: Option<u64> = None;
+                        let rt_gen = st.rt_seek_gen.load(Ordering::Acquire);
+                        let hint = st
+                            .hint_state
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.frame.take().map(|target| (target, g.seq)));
+                        if let Some((target, seq)) = hint {
+                            if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
+                                st.rt_ack_gen.store(rt_gen, Ordering::Release);
+                            }
+                            let r = st.stream_read_pos.load(Ordering::Acquire);
+                            let w = st.stream_write_pos.load(Ordering::Acquire);
+                            if target < r || target >= w {
+                                st.reset_ring_to(target);
+                            }
+                            processed_hint_seq = Some(seq);
+                        } else if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
+                            let target = st.rt_seek_frame.load(Ordering::Acquire);
+                            st.reset_ring_to(target);
                             st.rt_ack_gen.store(rt_gen, Ordering::Release);
                         }
-                        let r = st.stream_read_pos.load(Ordering::Acquire);
-                        let w = st.stream_write_pos.load(Ordering::Acquire);
-                        if target < r || target >= w {
-                            st.reset_ring_to(target);
-                        }
-                        processed_hint_seq = Some(seq);
-                    } else if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
-                        let target = st.rt_seek_frame.load(Ordering::Acquire);
-                        st.reset_ring_to(target);
-                        st.rt_ack_gen.store(rt_gen, Ordering::Release);
-                    }
 
-                    let filled = st.fill_ahead(&mut scratch);
-                    if let Some(seq) = processed_hint_seq
-                        && let Ok(mut guard) = st.hint_state.lock()
-                    {
-                        guard.done_seq = guard.done_seq.max(seq);
-                        st.hint_cv.notify_all();
-                    }
+                        let filled = st.fill_ahead(&mut scratch);
+                        if let Some(seq) = processed_hint_seq
+                            && let Ok(mut guard) = st.hint_state.lock()
+                        {
+                            guard.done_seq = guard.done_seq.max(seq);
+                            st.hint_cv.notify_all();
+                        }
+                        filled
+                    };
                     if filled {
                         continue;
                     }
@@ -490,6 +550,10 @@ impl PrefetchingPcmSource {
                 }
             })
             .ok();
+
+        if worker.is_some() {
+            let _ = ready_rx.recv_timeout(Duration::from_millis(250));
+        }
 
         Self { state, worker }
     }
@@ -638,6 +702,12 @@ impl PcmSource for PrefetchingPcmSource {
         if start_frame >= total || self.has_buffered_frame(start_frame) {
             return true;
         }
+        if self.state.try_prime_chunk_sync(start_frame) {
+            self.state.unpark_worker_blocking();
+            if self.has_buffered_frame(start_frame) {
+                return true;
+            }
+        }
         let target_seq = {
             let Ok(mut guard) = self.state.hint_state.lock() else {
                 self.state.unpark_worker_blocking();
@@ -667,6 +737,9 @@ impl PcmSource for PrefetchingPcmSource {
             }
         }
         drop(guard);
+        if !self.has_buffered_frame(start_frame) && self.state.try_prime_chunk_sync(start_frame) {
+            self.state.unpark_worker_blocking();
+        }
         self.has_buffered_frame(start_frame)
     }
 }

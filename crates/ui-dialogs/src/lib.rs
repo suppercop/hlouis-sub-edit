@@ -549,22 +549,61 @@ impl ChooseAudioTrackItem {
     /// falling back to `fallback_label` when codec and language metadata are absent.
     #[must_use]
     pub fn format_label(&self, index: usize) -> String {
+        self.format_label_impl(index, None)
+    }
+
+    /// Formats a localized track row using `catalog` when present.
+    #[must_use]
+    pub fn format_label_localized(&self, index: usize, catalog: &Catalog) -> String {
+        self.format_label_impl(index, Some(catalog))
+    }
+
+    fn format_label_impl(&self, index: usize, catalog: Option<&Catalog>) -> String {
         use std::fmt::Write as _;
         if self.codec.is_empty() && self.language.is_empty() && !self.fallback_label.is_empty() {
             return self.fallback_label.clone();
         }
+        let unknown_codec = catalog
+            .and_then(|c| c.get("dlg-audio-track-unknown-codec"))
+            .unwrap_or("audio");
+        let unknown_lang = catalog
+            .and_then(|c| c.get("dlg-audio-track-unknown-lang"))
+            .unwrap_or("und");
         let codec = if self.codec.is_empty() {
-            "audio"
+            unknown_codec
         } else {
             self.codec.as_str()
         };
         let lang = if self.language.is_empty() {
-            "und"
+            unknown_lang
         } else {
             self.language.as_str()
         };
-        let mut out = String::with_capacity(32);
-        let _ = write!(out, "Track {:02}: {codec} - [{lang}]", index + 1);
+        let num_s = format!("{:02}", index + 1);
+        let mut out = String::with_capacity(40);
+        if let Some(cat) = catalog {
+            if self.title.is_empty() {
+                if cat.format_into(
+                    "dlg-audio-track-item",
+                    &[("num", num_s.as_str()), ("codec", codec), ("lang", lang)],
+                    &mut out,
+                ) {
+                    return out;
+                }
+            } else if cat.format_into(
+                "dlg-audio-track-item-titled",
+                &[
+                    ("num", num_s.as_str()),
+                    ("codec", codec),
+                    ("lang", lang),
+                    ("title", self.title.as_str()),
+                ],
+                &mut out,
+            ) {
+                return out;
+            }
+        }
+        let _ = write!(out, "Track {num_s}: {codec} - [{lang}]");
         if !self.title.is_empty() {
             let _ = write!(out, " - {}", self.title);
         }
@@ -845,7 +884,7 @@ impl ActiveDialog {
             Self::Hotkeys => Vec2::new(780.0, 540.0),
             Self::Preferences => Vec2::new(880.0, 495.0),
             Self::MkvImport => Vec2::new(768.0, 432.0),
-            Self::StyleEditor => Vec2::new(816.0, 459.0),
+            Self::StyleEditor => Vec2::new(700.0, 445.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::OpenAutosave => Vec2::new(680.0, 380.0),
             Self::Properties => Vec2::new(500.0, 520.0),
@@ -1142,6 +1181,8 @@ pub struct DialogHostState {
     help_overlay_topic: Option<HelpTopic>,
     help_prev_focus: Option<egui::Id>,
     last_skip_ws_setting: Option<bool>,
+    jump_to_was_open: bool,
+    resample_snapshot: Option<(ResampleExtraState, dialogs_model::ResampleDialog)>,
 }
 
 impl Default for DialogHostState {
@@ -1246,7 +1287,62 @@ impl DialogHostState {
             help_overlay_topic: None,
             help_prev_focus: None,
             last_skip_ws_setting: None,
+            jump_to_was_open: false,
+            resample_snapshot: None,
         }
+    }
+
+    /// Synchronizes `JumpTo` frame-rate and resets the text edit buffers to the current
+    /// target frame/time so stale or invalid input never survives across dialog opens.
+    pub fn sync_jump_to_open(&mut self, fps: Option<f64>) {
+        if let Some(vfps) = fps
+            && vfps.is_finite()
+            && vfps > 0.0
+        {
+            self.jump_to_fps = vfps;
+        }
+        self.reset_jump_to_buffers();
+    }
+
+    /// Resets `JumpTo` input buffers back to `models.jump_to` values.
+    pub fn reset_jump_to_buffers(&mut self) {
+        let d = &self.models.jump_to;
+        self.jump_to_frame_text = d.frame.to_string();
+        let sync_ms = if d.mode == JumpToMode::Time || d.time_ms > 0 {
+            d.time_ms
+        } else {
+            frame_to_ms_fps(d.frame, self.jump_to_fps)
+        };
+        self.jump_to_time_text = format_ass_time_ms(sync_ms);
+        self.jump_to_synced_frame = d.frame;
+        self.jump_to_synced_ms = d.time_ms;
+    }
+
+    /// Ensures `ShiftTimes` falls back from disabled `Frames` mode to `Time` when no video is loaded.
+    pub fn sync_shift_times_video_state(&mut self) {
+        if !self.video_loaded && self.models.shift_times.mode == ShiftModeKind::Frames {
+            self.models.shift_times.mode = ShiftModeKind::Time;
+        }
+    }
+
+    /// Captures the current `Resample` values so cancelling restores the pre-edit snapshot.
+    pub fn snapshot_resample_on_open(&mut self) {
+        self.resample_snapshot = Some((self.resample_extra.clone(), self.models.resample.clone()));
+    }
+
+    /// Restores the last `Resample` snapshot if present (used on Cancel / Esc).
+    pub fn restore_resample_snapshot(&mut self) {
+        if let Some((extra, model)) = self.resample_snapshot.take() {
+            self.resample_extra = extra;
+            self.models.resample = model;
+        }
+    }
+
+    /// Resets `AudioEqualizer` transient UI state after syncing from `settings`.
+    pub fn reset_audio_eq_on_open(&mut self, settings: &AppSettings) {
+        self.models.sync_from_settings(settings);
+        self.audio_eq_ui
+            .reset_transient_state(&self.models.audio_eq.profiles);
     }
 }
 
@@ -1351,6 +1447,17 @@ struct TppUiCache {
 
 thread_local! {
     static TPP_UI_CACHE: RefCell<TppUiCache> = RefCell::new(TppUiCache::default());
+}
+
+/// Clears transient Timing Post-Processor UI interaction state (active `DragValue` focus,
+/// drag accumulator, and edit mask) when closing or cancelling the dialog.
+pub fn reset_tpp_ui_cache() {
+    TPP_UI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.editing_mask = 0;
+        cache.focus_edit_slot = None;
+        cache.drag_accum = [0.0; 7];
+    });
 }
 
 fn build_static_tpp_data(
@@ -2830,6 +2937,7 @@ fn show_active_dialog_inner(
 
     match active {
         ActiveDialog::ShiftTimes => {
+            host.sync_shift_times_video_state();
             let d = &mut host.models.shift_times;
             if host.shift_time_synced_cs != d.time_cs {
                 host.shift_time_text = format_ass_time_ms(i64::from(d.time_cs) * 10);
@@ -3148,6 +3256,13 @@ fn show_active_dialog_inner(
             }
         }
         ActiveDialog::TimingPostProcessor => {
+            if host.tpp_none_selected && host.tpp_selected_only {
+                host.tpp_selected_only = false;
+            }
+            host.models
+                .tpp
+                .styles_filter
+                .retain(|s| host.script_styles.iter().any(|cur| cur == s));
             TPP_UI_CACHE.with(|cell| {
                 let mut cache = cell.borrow_mut();
                 cache.sync(ui, catalog, &host.script_styles);
@@ -3635,6 +3750,9 @@ fn show_active_dialog_inner(
             out = tools_dialogs::show_update_checker_dialog(ui, host, palette, catalog);
         }
         ActiveDialog::Resample => {
+            if host.resample_snapshot.is_none() {
+                host.snapshot_resample_on_open();
+            }
             out = assistants::show_resample_dialog(ui, host, palette, catalog);
         }
         ActiveDialog::StylingAssistant => {
@@ -3972,6 +4090,10 @@ fn show_active_dialog_inner(
         }
         ActiveDialog::JumpTo => {
             ui.set_min_width(310.0);
+            if !host.jump_to_was_open {
+                host.reset_jump_to_buffers();
+                host.jump_to_was_open = true;
+            }
             let d = &mut host.models.jump_to;
             if d.frame != host.jump_to_synced_frame || d.time_ms != host.jump_to_synced_ms {
                 host.jump_to_frame_text = d.frame.to_string();
@@ -4205,7 +4327,7 @@ fn show_active_dialog_inner(
                 ui.vertical(|ui| {
                     ui.label(RichText::new("HLouis Sub Edit").strong());
                     ui.label(
-                        RichText::new("Beta 16")
+                        RichText::new("Beta 17")
                             .small()
                             .color(rgba(palette.text_secondary)),
                     );
@@ -4432,6 +4554,92 @@ fn show_active_dialog_inner(
                 out = Some(DialogAction::Close);
             }
         }
+        ActiveDialog::MismatchPrompt => {
+            let body_tmpl = catalog.get("prompt-res-mismatch-body").unwrap_or(
+                "Script resolution ({ $script_res }) differs from video ({ $video_res }). Resample script?",
+            );
+            let mut body_msg = String::new();
+            if !catalog.format_into(
+                "prompt-res-mismatch-body",
+                &[
+                    ("script_res", host.mismatch_script_res.as_str()),
+                    ("video_res", host.mismatch_video_res.as_str()),
+                ],
+                &mut body_msg,
+            ) {
+                body_msg = body_tmpl
+                    .replace("{ $script_res }", &host.mismatch_script_res)
+                    .replace("{ $video_res }", &host.mismatch_video_res);
+            }
+            ui.colored_label(rgba(palette.warning), RichText::new(body_msg).strong());
+            ui.add_space(6.0);
+            egui::Grid::new("ui_dialogs_mismatch_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            catalog
+                                .get("dlg-ycbcr-res-pair")
+                                .unwrap_or("Script / Video Res:"),
+                        )
+                        .strong(),
+                    );
+                    let vs = catalog.get("dlg-ycbcr-vs").unwrap_or("vs");
+                    ui.label(format!(
+                        "{}  {vs}  {}",
+                        host.mismatch_script_res, host.mismatch_video_res
+                    ));
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(
+                            catalog
+                                .get("dlg-ycbcr-script-matrix")
+                                .unwrap_or("Script YCbCr Matrix:"),
+                        )
+                        .strong(),
+                    );
+                    ui.label(&host.mismatch_script_ycbcr);
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(
+                            catalog
+                                .get("dlg-ycbcr-video-matrix")
+                                .unwrap_or("Video YCbCr Matrix:"),
+                        )
+                        .strong(),
+                    );
+                    ui.label(&host.mismatch_video_ycbcr);
+                    ui.end_row();
+                });
+            ui.add_space(8.0);
+            let resample_lbl = catalog
+                .get("prompt-res-mismatch-resample")
+                .unwrap_or("Resample Script");
+            let header_lbl = catalog
+                .get("prompt-res-mismatch-set-header")
+                .unwrap_or("Update Header Only");
+            let keep_lbl = catalog
+                .get("prompt-res-mismatch-ignore")
+                .unwrap_or("Keep As Is");
+            let [res_c, hdr_c, keep_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (resample_lbl, true, true),
+                    (header_lbl, true, false),
+                    (keep_lbl, true, false),
+                ],
+            );
+            if res_c {
+                out = Some(DialogAction::ResolveMismatchResample);
+            } else if hdr_c {
+                out = Some(DialogAction::ResolveMismatchHeaderOnly);
+            } else if keep_c {
+                out = Some(DialogAction::ResolveMismatchIgnore);
+            }
+        }
         ActiveDialog::Attachments
         | ActiveDialog::ChooseEncoding
         | ActiveDialog::PasteOver
@@ -4443,8 +4651,7 @@ fn show_active_dialog_inner(
         | ActiveDialog::StyleManager
         | ActiveDialog::FontsCheck
         | ActiveDialog::Preferences
-        | ActiveDialog::MkvImport
-        | ActiveDialog::MismatchPrompt => {}
+        | ActiveDialog::MkvImport => {}
         ActiveDialog::Help(topic) => {
             out = show_help_dialog(ui, topic, catalog);
         }
@@ -4604,7 +4811,7 @@ fn show_active_dialog_inner(
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             for (i, item) in st.tracks.iter().enumerate() {
-                                let label = item.format_label(i);
+                                let label = item.format_label_localized(i, catalog);
                                 let selected = st.selected_idx == i;
                                 let resp = ui.selectable_label(selected, label);
                                 if resp.clicked() {
@@ -4818,10 +5025,32 @@ fn show_active_dialog_inner(
                     ActiveDialog::UnsavedChangesPrompt => DialogAction::UnsavedCancel,
                     ActiveDialog::AutomationLuaDialog => DialogAction::AutomationLuaCancel,
                     ActiveDialog::ChooseAudioTrack => DialogAction::CancelAudioTrack,
+                    ActiveDialog::MismatchPrompt => DialogAction::ResolveMismatchIgnore,
                     _ => DialogAction::Close,
                 });
             }
         }
+    }
+
+    match (active, &out) {
+        (ActiveDialog::TimingPostProcessor, Some(DialogAction::Close | DialogAction::ApplyTpp)) => {
+            reset_tpp_ui_cache();
+        }
+        (ActiveDialog::Resample, Some(DialogAction::Close)) => {
+            host.restore_resample_snapshot();
+        }
+        (ActiveDialog::Resample, Some(DialogAction::ApplyResample)) => {
+            host.resample_snapshot = None;
+        }
+        (ActiveDialog::JumpTo, Some(DialogAction::Close | DialogAction::ApplyJumpTo)) => {
+            host.reset_jump_to_buffers();
+            host.jump_to_was_open = false;
+        }
+        (ActiveDialog::AudioEqualizer, Some(DialogAction::Close)) => {
+            host.audio_eq_ui
+                .reset_transient_state(&host.models.audio_eq.profiles);
+        }
+        _ => {}
     }
 
     if matches!(
@@ -4833,6 +5062,9 @@ fn show_active_dialog_inner(
                 | DialogAction::ApplyCustomAspectRatio(_)
                 | DialogAction::UnsavedCancel
                 | DialogAction::AutomationLuaCancel
+                | DialogAction::ResolveMismatchResample
+                | DialogAction::ResolveMismatchHeaderOnly
+                | DialogAction::ResolveMismatchIgnore
         )
     ) {
         host.open = None;
@@ -5565,7 +5797,7 @@ mod tests {
             });
         h.run();
         assert!(h.query_by_label("HLouis Sub Edit").is_some());
-        assert!(h.query_by_label("Beta 16").is_some());
+        assert!(h.query_by_label("Beta 17").is_some());
         assert!(
             h.query_by_label("Licensed under BSD-3-Clause. Third-party notices (FFmpeg/LGPLv2+, FFMS2, BestSource, libass, Hunspell, HarfBuzz, FriBidi, Lua 5.1) in THIRD_PARTY.md / licenses/.")
                 .is_some()
@@ -7011,5 +7243,310 @@ mod tests {
             ta.next_translatable_line(lines.len(), 0, true, |i| lines.get(i).copied()),
             Some(1)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tpp_shift_times_resample_jump_to_find_replace_and_assistants_w17_regressions() {
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        // 1. H10A-02: TPP clears stuck selected_only when nothing selected & prunes stale styles_filter.
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::TimingPostProcessor);
+        host.tpp_none_selected = true;
+        host.tpp_selected_only = true;
+        host.script_styles = vec!["Default".to_owned()];
+        host.models.tpp.styles_filter = vec!["Default".to_owned(), "OldScriptStyle".to_owned()];
+        {
+            let state = std::rc::Rc::new(std::cell::RefCell::new((host, AppSettings::default())));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::TimingPostProcessor.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings) = *g;
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
+                });
+            h.run();
+            assert!(!state.borrow().0.tpp_selected_only);
+            assert_eq!(
+                state.borrow().0.models.tpp.styles_filter,
+                vec!["Default".to_owned()]
+            );
+            h.get_by_label("Cancel").click();
+            h.run();
+            TPP_UI_CACHE.with(|c| {
+                let b = c.borrow();
+                assert_eq!(b.editing_mask, 0);
+                assert_eq!(b.focus_edit_slot, None);
+            });
+        }
+
+        // 2. H10A-06: ShiftTimes falls back from Frames -> Time when video_loaded == false.
+        let mut st_host = DialogHostState::new();
+        st_host.open = Some(ActiveDialog::ShiftTimes);
+        st_host.video_loaded = false;
+        st_host.models.shift_times.mode = ShiftModeKind::Frames;
+        st_host.sync_shift_times_video_state();
+        assert_eq!(st_host.models.shift_times.mode, ShiftModeKind::Time);
+
+        // 3. H10A-07: Resample Cancel restores pre-open snapshot.
+        let mut res_host = DialogHostState::new();
+        res_host.open = Some(ActiveDialog::Resample);
+        res_host.resample_extra.reset_from_script(
+            1280,
+            720,
+            "TV.601",
+            &mut res_host.models.resample,
+        );
+        res_host.snapshot_resample_on_open();
+        res_host.resample_extra.source_override_active = true;
+        res_host.models.resample.dest_x = 1920;
+        {
+            let state =
+                std::rc::Rc::new(std::cell::RefCell::new((res_host, AppSettings::default())));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::Resample.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings) = *g;
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
+                });
+            h.run();
+            h.get_by_label("Cancel").click();
+            h.run();
+            let g = state.borrow();
+            assert!(!g.0.resample_extra.source_override_active);
+            assert_eq!(g.0.models.resample.dest_x, 1280);
+        }
+
+        // 4. H10A-09: JumpTo 60fps formats frame 600 as 0:00:10.00 & Cancel clears stale invalid text.
+        let mut j_host = DialogHostState::new();
+        j_host.models.jump_to.frame = 600;
+        j_host.sync_jump_to_open(Some(60.0));
+        assert_eq!(j_host.jump_to_time_text, "0:00:10.00");
+        j_host.open = Some(ActiveDialog::JumpTo);
+        j_host.jump_to_frame_text = "invalid_num".to_owned();
+        {
+            let state = std::rc::Rc::new(std::cell::RefCell::new((j_host, AppSettings::default())));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::JumpTo.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings) = *g;
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
+                });
+            h.run();
+            // Clicking Cancel clears stale invalid input buffer when closing.
+            h.get_by_label("Cancel").click();
+            h.run();
+            assert_eq!(state.borrow().0.jump_to_frame_text, "600");
+        }
+
+        // 5. H10A-08: FindReplace validation error overrides stale find_status_msg.
+        let mut fr_host = DialogHostState::new();
+        fr_host.open = Some(ActiveDialog::FindReplace);
+        fr_host.models.find_replace.query = "[unclosed".to_owned();
+        fr_host.models.find_replace.use_regex = true;
+        fr_host.find_status_msg = Some("No more matches.".to_owned());
+        {
+            let state =
+                std::rc::Rc::new(std::cell::RefCell::new((fr_host, AppSettings::default())));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::FindReplace.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings) = *g;
+                    let _ = show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c);
+                });
+            h.run();
+            assert!(h.query_by_label("Invalid regular expression.").is_some());
+            assert!(h.query_by_label("No more matches.").is_none());
+        }
+
+        // 6. H10A-03: StylingAssistant & TranslationAssistant keep Enter working after list/checkbox click.
+        let mut styling_host = DialogHostState::new();
+        styling_host.open = Some(ActiveDialog::StylingAssistant);
+        styling_host.styling_assistant.available_styles =
+            vec!["Default".to_owned(), "Sign".to_owned()];
+        {
+            let state = std::rc::Rc::new(std::cell::RefCell::new((
+                styling_host,
+                AppSettings::default(),
+                Vec::<DialogAction>::new(),
+            )));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::StylingAssistant.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings, ref mut acts) = *g;
+                    if let Some(a) =
+                        show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c)
+                    {
+                        acts.push(a);
+                    }
+                });
+            h.run();
+            h.get_by_label("Sign").click();
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            assert_eq!(
+                state.borrow().2.last(),
+                Some(&DialogAction::StylingSetStyle("Sign".to_owned()))
+            );
+        }
+
+        let mut ta_host = DialogHostState::new();
+        ta_host.open = Some(ActiveDialog::TranslationAssistant);
+        ta_host.translation_assistant.translation_buf = "Xin chào".to_owned();
+        {
+            let state = std::rc::Rc::new(std::cell::RefCell::new((
+                ta_host,
+                AppSettings::default(),
+                Vec::<DialogAction>::new(),
+            )));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts.clone();
+            let cmds_c = cmds.clone();
+            let pal_c = pal.clone();
+            let cat_c = cat.clone();
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::TranslationAssistant.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings, ref mut acts) = *g;
+                    if let Some(a) =
+                        show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat_c)
+                    {
+                        acts.push(a);
+                    }
+                });
+            h.run();
+            h.get_by_label("Enable preview").click();
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            assert_eq!(
+                state.borrow().2.last(),
+                Some(&DialogAction::TranslationCommitNext("Xin chào".to_owned()))
+            );
+        }
+
+        // 7. H10A-16 & H00-08 & W17-11 checks.
+        assert_eq!(
+            ActiveDialog::StyleEditor.default_size(),
+            Vec2::new(700.0, 445.0)
+        );
+        let trk = ChooseAudioTrackItem {
+            stream_index: 2,
+            codec: String::new(),
+            language: String::new(),
+            title: String::new(),
+            fallback_label: String::new(),
+        };
+        let lbl_vi = trk.format_label_localized(0, &cat_vi);
+        assert!(lbl_vi.contains("01"));
+        let mut mm_host = DialogHostState::new();
+        mm_host.open = Some(ActiveDialog::MismatchPrompt);
+        {
+            let state = std::rc::Rc::new(std::cell::RefCell::new((
+                mm_host,
+                AppSettings::default(),
+                Vec::<DialogAction>::new(),
+            )));
+            let state_ui = std::rc::Rc::clone(&state);
+            let fonts_c = fonts;
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(ActiveDialog::MismatchPrompt.default_size())
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings, ref mut acts) = *g;
+                    if let Some(a) = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat)
+                    {
+                        acts.push(a);
+                    }
+                });
+            h.run();
+            assert!(h.query_by_label("Resample Script").is_some());
+            assert!(h.query_by_label("Update Header Only").is_some());
+            assert!(h.query_by_label("Keep As Is").is_some());
+            h.get_by_label("Resample Script").click();
+            h.run();
+            assert_eq!(
+                state.borrow().2.last(),
+                Some(&DialogAction::ResolveMismatchResample)
+            );
+        }
     }
 }

@@ -303,6 +303,28 @@ mod imp {
             })
         }
 
+        pub(crate) fn set_bounds_preserving_visibility(&self, rect_px: [i32; 4]) {
+            let Some(hwnd) = hwnd_from_isize(self.hwnd) else {
+                return;
+            };
+            let x = rect_px[0];
+            let y = rect_px[1];
+            let w = rect_px[2].saturating_sub(rect_px[0]).max(1);
+            let h = rect_px[3].saturating_sub(rect_px[1]).max(1);
+            // SAFETY: `self.hwnd` is exclusively owned by this wrapper and destroyed only in `Drop`.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+
         pub(crate) fn set_bounds_and_visibility(&self, rect_px: [i32; 4], visible: bool) {
             let Some(hwnd) = hwnd_from_isize(self.hwnd) else {
                 return;

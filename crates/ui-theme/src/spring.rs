@@ -343,13 +343,27 @@ pub fn paint_spring_pill_shapes(
         SPRING_DISABLED_OPACITY
     };
     let fill = if active && glow <= 0.02 {
-        let sel = rgba(pal.selection_bg);
+        // Light palettes whose text-selection fill is dark (e.g. Aqua Splash `#227E84`)
+        // must paint a light tinted active pill behind dark toolbar icons.
+        let sel_rgb = if !is_dark
+            && (u16::from(pal.selection_bg.r)
+                + u16::from(pal.selection_bg.g)
+                + u16::from(pal.selection_bg.b))
+                < 480
+        {
+            pal.grid_selected_bg
+        } else {
+            pal.selection_bg
+        };
+        let sel = rgba(sel_rgb);
         if enabled {
             sel
         } else {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let sel_a = (f32::from(sel.a()) * alpha_scale).round().clamp(0.0, 255.0) as u8;
-            Color32::from_rgba_unmultiplied(sel.r(), sel.g(), sel.b(), sel_a)
+            let sel_a = (f32::from(sel_rgb.a) * alpha_scale)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(sel_rgb.r, sel_rgb.g, sel_rgb.b, sel_a)
         }
     } else {
         let fill_base: f32 = if active {
@@ -726,5 +740,33 @@ mod tests {
             out.textures_delta.clear();
             assert_ne!(out.shapes.len(), 0);
         }
+    }
+
+    #[test]
+    fn bug_s1_3_aqua_splash_resting_active_pill_uses_light_high_contrast_fill() {
+        let pal = theme::palette(ThemeSpec::AquaSplash);
+        let mut shapes = Vec::new();
+        paint_spring_pill_shapes(
+            &mut shapes,
+            Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::new(24.0, 24.0)),
+            5.0,
+            &pal,
+            0.0,
+            true,
+            true,
+        );
+        let fill_col = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some(r.fill),
+                _ => None,
+            })
+            .expect("resting active pill must emit filled rect");
+        let sum = u16::from(fill_col.r()) + u16::from(fill_col.g()) + u16::from(fill_col.b());
+        assert!(
+            sum > 600,
+            "Aqua Splash active pill must use sunlit light fill for dark icons, got {fill_col:?}"
+        );
+        assert_eq!(fill_col, rgba(pal.grid_selected_bg));
     }
 }

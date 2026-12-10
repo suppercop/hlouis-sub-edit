@@ -555,6 +555,7 @@ class RgbaConverter {
     bool SrgbReady = false;
     int LutTrc = -1;
     float LutPeakNits = 0.0f;
+    uint64_t LutRebuilds = 0;
     std::array<float, kLutSize> EotfLut{};
     std::array<float, kLutSize> ToneNitsLut{};
     std::array<float, kLutSize> HlgGainLut{};
@@ -568,10 +569,10 @@ class RgbaConverter {
             }
             SrgbReady = true;
         }
-        if (LutsReady && LutTrc == trc && std::fabs(LutPeakNits - peak_nits) < 1.0f)
-            return;
         const bool is_hlg = (trc == AVCOL_TRC_ARIB_STD_B67);
         const float safe_peak = std::clamp(peak_nits > 0.0f ? peak_nits : 1000.0f, 203.0f, 10000.0f);
+        if (LutsReady && LutTrc == trc && std::fabs(LutPeakNits - safe_peak) < 1.0f)
+            return;
         for (size_t i = 0; i < kLutSize; ++i) {
             const float t = static_cast<float>(i) / static_cast<float>(kLutSize - 1);
             EotfLut[i] = is_hlg ? HlgInvOetf(t) : PqEotfNits(t);
@@ -586,6 +587,7 @@ class RgbaConverter {
         LutTrc = trc;
         LutPeakNits = safe_peak;
         LutsReady = true;
+        ++LutRebuilds;
     }
 
     static float LookupLinear(const std::array<float, kLutSize> &lut, float x) noexcept {
@@ -1258,6 +1260,8 @@ class RgbaConverter {
     }
 
 public:
+    uint64_t ToneMapLutRebuildsForTest() const noexcept { return LutRebuilds; }
+
     template <typename SpawnFn, typename RowFn>
     static void RunRowWorkersWithFallback(int Workers, int Height, SpawnFn &&Spawn, RowFn &&RunRows) {
         if (Workers <= 1 || Height <= 1) {
@@ -1550,6 +1554,101 @@ public:
         Convert(F, Meta, Width, Height, Dst, Stride);
     }
 
+    static void ConvertSdr10BitDirect(const AVFrame *F, int Width, int Height, int NewCs, int NewRange,
+                                      uint8_t *Dst, ptrdiff_t Stride) noexcept {
+        const bool is_p010 = (F->format == AV_PIX_FMT_P010LE);
+        const int shift = is_p010 ? 6 : 0;
+        const int *tbl = sws_getCoefficients(NewCs);
+        int coeff[4] = {tbl[0], tbl[1], -tbl[2], -tbl[3]};
+        int scale_10;
+        int offset_10;
+        if (NewRange != 0) {
+            for (int k = 0; k < 4; ++k) {
+                const int64_t c_full = (static_cast<int64_t>(coeff[k]) * 224) / 255;
+                coeff[k] = static_cast<int>((c_full * 1020 + 511) / 1023);
+            }
+            scale_10 = (65536 * 1020 + 511) / 1023;
+            offset_10 = 0;
+        } else {
+            scale_10 = (65536 * 255) / 219;
+            offset_10 = 64;
+        }
+
+        const int chroma_h = (Height + 1) / 2;
+        const int last_row = std::max(0, chroma_h - 1);
+        for (int py = 0; py < Height; ++py) {
+            const auto *y_row = reinterpret_cast<const uint16_t *>(
+                F->data[0] + static_cast<ptrdiff_t>(py) * F->linesize[0]);
+            const int r0 = (py <= 0) ? 0 : std::min(last_row, (py - 1) / 2);
+            const int r1 = (py <= 0) ? 0 : std::min(last_row, r0 + 1);
+            const int weight = ((py & 1) != 0) ? 1 : 3;
+            const int w0 = 4 - weight;
+            uint8_t *dst_row = Dst + static_cast<ptrdiff_t>(py) * Stride;
+
+            if (is_p010) {
+                const auto *uv_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r0) * F->linesize[1]);
+                const auto *uv_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r1) * F->linesize[1]);
+                for (int px = 0; px < Width; ++px) {
+                    const int cx2 = (px >> 1) * 2;
+                    const int au = static_cast<int>(uv_r0[cx2] >> shift);
+                    const int av = static_cast<int>(uv_r0[cx2 + 1] >> shift);
+                    const int bu = static_cast<int>(uv_r1[cx2] >> shift);
+                    const int bv = static_cast<int>(uv_r1[cx2 + 1] >> shift);
+                    const int u10 = std::clamp((au * w0 + bu * weight + 2) >> 2, 0, 1023) - 512;
+                    const int v10 = std::clamp((av * w0 + bv * weight + 2) >> 2, 0, 1023) - 512;
+                    const int y_val = std::clamp(static_cast<int>(y_row[px] >> shift), 0, 1023);
+                    const int64_t y_term = static_cast<int64_t>(y_val - offset_10) * scale_10;
+                    const int r = static_cast<int>(
+                        (y_term + static_cast<int64_t>(v10) * coeff[0] + 131072) >> 18);
+                    const int g = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[2] +
+                         static_cast<int64_t>(v10) * coeff[3] + 131072) >>
+                        18);
+                    const int b = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[1] + 131072) >> 18);
+                    dst_row[px * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                    dst_row[px * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                    dst_row[px * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                    dst_row[px * 4 + 3] = 255;
+                }
+            } else {
+                const auto *u_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r0) * F->linesize[1]);
+                const auto *u_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[1] + static_cast<ptrdiff_t>(r1) * F->linesize[1]);
+                const auto *v_r0 = reinterpret_cast<const uint16_t *>(
+                    F->data[2] + static_cast<ptrdiff_t>(r0) * F->linesize[2]);
+                const auto *v_r1 = reinterpret_cast<const uint16_t *>(
+                    F->data[2] + static_cast<ptrdiff_t>(r1) * F->linesize[2]);
+                for (int px = 0; px < Width; ++px) {
+                    const int cx = px >> 1;
+                    const int au = static_cast<int>(u_r0[cx]);
+                    const int bu = static_cast<int>(u_r1[cx]);
+                    const int av = static_cast<int>(v_r0[cx]);
+                    const int bv = static_cast<int>(v_r1[cx]);
+                    const int u10 = std::clamp((au * w0 + bu * weight + 2) >> 2, 0, 1023) - 512;
+                    const int v10 = std::clamp((av * w0 + bv * weight + 2) >> 2, 0, 1023) - 512;
+                    const int y_val = std::clamp(static_cast<int>(y_row[px]), 0, 1023);
+                    const int64_t y_term = static_cast<int64_t>(y_val - offset_10) * scale_10;
+                    const int r = static_cast<int>(
+                        (y_term + static_cast<int64_t>(v10) * coeff[0] + 131072) >> 18);
+                    const int g = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[2] +
+                         static_cast<int64_t>(v10) * coeff[3] + 131072) >>
+                        18);
+                    const int b = static_cast<int>(
+                        (y_term + static_cast<int64_t>(u10) * coeff[1] + 131072) >> 18);
+                    dst_row[px * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                    dst_row[px * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                    dst_row[px * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                    dst_row[px * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+
     void Convert(const AVFrame *F, const bs_frame_props *Meta, int Width, int Height, uint8_t *Dst,
                  ptrdiff_t Stride) {
         if (!F || !Dst || !ValidRgbaLayout(Width, Height, Stride))
@@ -1557,6 +1656,13 @@ public:
         const int effective_cs = PopulateFrameProps(F, Meta, nullptr).colorspace;
         int NewCs = bs_rust_sws_colorspace(effective_cs, F->height);
         int NewRange = IsFullRange(F) ? 1 : 0;
+        if (Width == F->width && Height == F->height && F->data[0] && F->data[1] &&
+            F->linesize[0] > 0 && F->linesize[1] > 0 &&
+            (F->format == AV_PIX_FMT_P010LE ||
+             (F->format == AV_PIX_FMT_YUV420P10LE && F->data[2] && F->linesize[2] > 0))) {
+            ConvertSdr10BitDirect(F, Width, Height, NewCs, NewRange, Dst, Stride);
+            return;
+        }
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
             sws_freeContext(Sws);
             Sws = sws_getContext(Width, Height, static_cast<AVPixelFormat>(F->format), Width, Height, AV_PIX_FMT_RGBA,
@@ -2225,7 +2331,7 @@ static bool StreamLacksCodecParams(const AVStream *St) noexcept {
 }
 
 static bool FormatNeedsMpegtsStreamProbe(const AVFormatContext *Format, bool VideoOnly,
-                                         bool RequireAllAudioAndVideo) noexcept {
+                                         bool /*RequireAllAudioAndVideo*/) noexcept {
     if (!Format || !Format->iformat || !Format->iformat->name ||
         strcmp(Format->iformat->name, "mpegts") != 0)
         return false;
@@ -2243,16 +2349,12 @@ static bool FormatNeedsMpegtsStreamProbe(const AVFormatContext *Format, bool Vid
             saw_video = true;
             if (StreamLacksCodecParams(St))
                 return true;
-        } else if (!VideoOnly && Par->codec_type == AVMEDIA_TYPE_AUDIO) {
+        } else if (Par->codec_type == AVMEDIA_TYPE_AUDIO) {
             saw_audio = true;
-            if (StreamLacksCodecParams(St))
+            if (!VideoOnly && StreamLacksCodecParams(St))
                 return true;
         }
     }
-    if (VideoOnly)
-        return !saw_video;
-    if (RequireAllAudioAndVideo)
-        return !saw_video || !saw_audio;
     return !saw_video && !saw_audio;
 }
 
@@ -2419,6 +2521,9 @@ bool IsSequentialDisplayFrame(int64_t N) noexcept {
 }
 
 bool CanIdentifyAnchorByPts() noexcept;
+bool IsAllPtsNonDecreasing() noexcept;
+bool IsUniqueAnchorPts(int64_t FramePts) noexcept;
+bool LookupD3D11AnchorHash(int64_t Pts, uint8_t *OutHash, size_t OutLen) noexcept;
 bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept;
 
 int TransferD3D11Frame(AVFrame *Dst, const AVFrame *HWFrame) noexcept {
@@ -2536,10 +2641,18 @@ static bool AudioStreamNeedsCodecParams(const AVFormatContext *Format, int Selec
     if (!Format || Format->nb_streams == 0)
         return true;
     bool saw = false;
+    bool saw_valid_av = false;
     for (unsigned i = 0; i < Format->nb_streams; ++i) {
         const AVStream *St = Format->streams[i];
         const AVCodecParameters *p = St ? St->codecpar : nullptr;
-        if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
+        if (!p)
+            continue;
+        if (p->codec_type == AVMEDIA_TYPE_VIDEO &&
+            !(St->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+            !StreamLacksCodecParams(St)) {
+            saw_valid_av = true;
+        }
+        if (p->codec_type != AVMEDIA_TYPE_AUDIO)
             continue;
         if (Selected >= 0 && static_cast<int>(i) != Selected)
             continue;
@@ -2549,6 +2662,8 @@ static bool AudioStreamNeedsCodecParams(const AVFormatContext *Format, int Selec
             return true;
         }
     }
+    if (Selected < 0 && !saw && saw_valid_av)
+        return false;
     return !saw;
 }
 
@@ -2722,7 +2837,11 @@ struct bs_video {
     bool CheckedPtsMonotonic = false;
     bool AllPtsStrictlyIncreasing = false;
     bool AllPtsNonDecreasing = false;
-    std::vector<int64_t> UniqueSortedPtsFallback;
+    struct UniquePtsHash {
+        int64_t Pts = AV_NOPTS_VALUE;
+        std::array<uint8_t, HashSize> Hash{};
+    };
+    std::vector<UniquePtsHash> UniqueSortedPtsFallback;
     int64_t LastDisplayFrame = -1;
     DisplayMemoryBudget DisplayBudget;
     std::unique_ptr<BestVideoFrame> DisplayFrame;
@@ -2781,6 +2900,7 @@ struct bs_video {
         if (CheckedPtsMonotonic)
             return;
         CheckedPtsMonotonic = true;
+        UniqueSortedPtsFallback.clear();
         const int64_t NumFrames = Src ? Src->GetVideoProperties().NumFrames : 0;
         if (NumFrames <= 0) {
             AllPtsStrictlyIncreasing = false;
@@ -2814,36 +2934,57 @@ struct bs_video {
         AllPtsStrictlyIncreasing = StrictlyIncreasing;
         AllPtsNonDecreasing = NonDecreasing;
         if (!NonDecreasing) {
-            // Non-monotonic timestamps: collect and sort all valid PTS values so unique PTS
-            // anchors can still skip intermediate GPU->CPU readbacks during cold GOP seeks.
-            std::vector<int64_t> All;
+            // Non-monotonic timestamps: collect and sort all valid (PTS, Hash) pairs so unique
+            // PTS anchors can both skip intermediate GPU->CPU readbacks and resolve indexed hashes.
+            std::vector<UniquePtsHash> All;
             All.reserve(static_cast<size_t>(NumFrames));
             for (int64_t i = 0; i < NumFrames; ++i) {
-                const int64_t Pts = Src->GetFrameInfo(i).PTS;
-                if (Pts == AV_NOPTS_VALUE) {
+                const auto &FI = Src->GetFrameInfo(i);
+                if (FI.PTS == AV_NOPTS_VALUE) {
                     UniqueSortedPtsFallback.clear();
                     return;
                 }
-                All.push_back(Pts);
+                All.push_back(UniquePtsHash{FI.PTS, FI.Hash});
             }
-            std::sort(All.begin(), All.end());
-            UniqueSortedPtsFallback.clear();
-            for (size_t i = 0; i < All.size();) {
-                size_t j = i + 1;
-                while (j < All.size() && All[j] == All[i])
-                    ++j;
-                if (j == i + 1)
-                    UniqueSortedPtsFallback.push_back(All[i]);
-                i = j;
-            }
+            BuildUniquePtsHashTable(All, UniqueSortedPtsFallback);
         }
+    }
+
+    static void BuildUniquePtsHashTable(std::vector<UniquePtsHash> &All,
+                                        std::vector<UniquePtsHash> &Out) {
+        std::sort(All.begin(), All.end(), [](const UniquePtsHash &A, const UniquePtsHash &B) {
+            return A.Pts < B.Pts;
+        });
+        Out.clear();
+        for (size_t i = 0; i < All.size();) {
+            size_t j = i + 1;
+            while (j < All.size() && All[j].Pts == All[i].Pts)
+                ++j;
+            if (j == i + 1)
+                Out.push_back(All[i]);
+            i = j;
+        }
+    }
+
+    static bool LookupUniquePtsHashEntry(const std::vector<UniquePtsHash> &Table, int64_t Pts,
+                                         uint8_t *OutHash, size_t OutLen) noexcept {
+        if (Pts == AV_NOPTS_VALUE || !OutHash || OutLen != HashSize)
+            return false;
+        auto It = std::lower_bound(Table.begin(), Table.end(), Pts,
+            [](const UniquePtsHash &Entry, int64_t P) { return Entry.Pts < P; });
+        if (It == Table.end() || It->Pts != Pts)
+            return false;
+        std::memcpy(OutHash, It->Hash.data(), OutLen);
+        return true;
     }
 
     bool IsUniqueSortedPts(int64_t Pts) const noexcept {
         if (Pts == AV_NOPTS_VALUE || !Src)
             return false;
         if (!AllPtsNonDecreasing) {
-            return std::binary_search(UniqueSortedPtsFallback.begin(), UniqueSortedPtsFallback.end(), Pts);
+            auto It = std::lower_bound(UniqueSortedPtsFallback.begin(), UniqueSortedPtsFallback.end(), Pts,
+                [](const UniquePtsHash &Entry, int64_t P) { return Entry.Pts < P; });
+            return It != UniqueSortedPtsFallback.end() && It->Pts == Pts;
         }
         const int64_t NumFrames = Src->GetVideoProperties().NumFrames;
         int64_t Lo = 0;
@@ -2862,6 +3003,12 @@ struct bs_video {
         if (Lo + 1 < NumFrames && Src->GetFrameInfo(Lo + 1).PTS == Pts)
             return false;
         return true;
+    }
+
+    bool LookupUniqueAnchorHash(int64_t Pts, uint8_t *OutHash, size_t OutLen) const noexcept {
+        if (AllPtsNonDecreasing)
+            return false;
+        return LookupUniquePtsHashEntry(UniqueSortedPtsFallback, Pts, OutHash, OutLen);
     }
 
     void ResetHardwareRequestState() {
@@ -2899,6 +3046,25 @@ bool CanIdentifyAnchorByPts() noexcept {
            (g_all_pts_strictly_increasing ||
             (g_current_bs_video &&
              (g_current_bs_video->AllPtsNonDecreasing || !g_current_bs_video->UniqueSortedPtsFallback.empty())));
+}
+
+bool IsAllPtsNonDecreasing() noexcept {
+    return g_all_pts_strictly_increasing ||
+           (g_current_bs_video && g_current_bs_video->AllPtsNonDecreasing);
+}
+
+bool IsUniqueAnchorPts(int64_t FramePts) noexcept {
+    if (FramePts == AV_NOPTS_VALUE)
+        return false;
+    if (g_all_pts_strictly_increasing)
+        return true;
+    return g_current_bs_video && g_current_bs_video->IsUniqueSortedPts(FramePts);
+}
+
+bool LookupD3D11AnchorHash(int64_t Pts, uint8_t *OutHash, size_t OutLen) noexcept {
+    if (!g_d3d11_device || !g_current_bs_video || g_current_bs_video->AllPtsNonDecreasing)
+        return false;
+    return g_current_bs_video->LookupUniqueAnchorHash(Pts, OutHash, OutLen);
 }
 
 bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept {
@@ -2972,43 +3138,62 @@ extern "C" bs_partial_index *bs_partial_index_create(void) {
 }
 
 extern "C" void bs_partial_index_free(bs_partial_index *p) {
-    delete p;
+    try {
+        delete p;
+    } catch (...) {
+    }
 }
 
 extern "C" int64_t bs_partial_index_len(const bs_partial_index *p) {
     if (!p || !p->Data)
         return 0;
-    std::lock_guard<std::mutex> Lock(p->Data->Mu);
-    return static_cast<int64_t>(p->Data->Pts.size());
+    try {
+        std::lock_guard<std::mutex> Lock(p->Data->Mu);
+        return static_cast<int64_t>(p->Data->Pts.size());
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int bs_partial_index_is_exact_at(const bs_partial_index *p, int64_t n) {
     if (!p || !p->Data || n < 0)
         return 0;
-    std::lock_guard<std::mutex> Lock(p->Data->Mu);
-    const size_t Idx = static_cast<size_t>(n);
-    return (Idx < p->Data->Pts.size() && p->Data->Pts[Idx] != AV_NOPTS_VALUE) ? 1 : 0;
+    try {
+        std::lock_guard<std::mutex> Lock(p->Data->Mu);
+        const size_t Idx = static_cast<size_t>(n);
+        return (Idx < p->Data->Pts.size() && p->Data->Pts[Idx] != AV_NOPTS_VALUE) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int64_t bs_partial_index_next_keyframe(const bs_partial_index *p, int64_t current) {
     if (!p || !p->Data)
         return -1;
-    std::lock_guard<std::mutex> Lock(p->Data->Mu);
-    const auto &Kfs = p->Data->Keyframes;
-    auto It = std::upper_bound(Kfs.begin(), Kfs.end(), current);
-    return (It != Kfs.end()) ? *It : -1;
+    try {
+        std::lock_guard<std::mutex> Lock(p->Data->Mu);
+        const auto &Kfs = p->Data->Keyframes;
+        auto It = std::upper_bound(Kfs.begin(), Kfs.end(), current);
+        return (It != Kfs.end()) ? *It : -1;
+    } catch (...) {
+        return -1;
+    }
 }
 
 extern "C" int64_t bs_partial_index_prev_keyframe(const bs_partial_index *p, int64_t current) {
     if (!p || !p->Data)
         return -1;
-    std::lock_guard<std::mutex> Lock(p->Data->Mu);
-    const auto &Kfs = p->Data->Keyframes;
-    auto It = std::lower_bound(Kfs.begin(), Kfs.end(), current);
-    if (It == Kfs.begin())
+    try {
+        std::lock_guard<std::mutex> Lock(p->Data->Mu);
+        const auto &Kfs = p->Data->Keyframes;
+        auto It = std::lower_bound(Kfs.begin(), Kfs.end(), current);
+        if (It == Kfs.begin())
+            return -1;
+        --It;
+        return *It;
+    } catch (...) {
         return -1;
-    --It;
-    return *It;
+    }
 }
 
 extern "C" int bs_version(void) {
@@ -3016,7 +3201,10 @@ extern "C" int bs_version(void) {
 }
 
 extern "C" void bs_set_ffmpeg_log_level(int level) {
-    SetFFmpegLogLevel(level);
+    try {
+        SetFFmpegLogLevel(level);
+    } catch (...) {
+    }
 }
 
 extern "C" int bs_track_list(const char *path_utf8, int *media_types, int cap, char *err, size_t err_len) {
@@ -3069,7 +3257,8 @@ extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *o
             const AVCodecParameters *par = raw->streams[i]->codecpar;
             if (par && par->codec_type == AVMEDIA_TYPE_AUDIO) {
                 has_audio = true;
-                if (par->sample_rate <= 0 || par->ch_layout.nb_channels <= 0) {
+                if (par->codec_id == AV_CODEC_ID_NONE || par->sample_rate <= 0 ||
+                    par->ch_layout.nb_channels <= 0) {
                     needs_probe = true;
                     break;
                 }
@@ -3182,14 +3371,14 @@ extern "C" int bs_video_open_with_partial_and_scene(const char *path_utf8, int t
     }
     *out = nullptr;
     PartialIndexData *Sink = (partial && partial->Data) ? partial->Data.get() : nullptr;
-    if (Sink) {
-        std::lock_guard<std::mutex> Lock(Sink->Mu);
-        Sink->Pts.clear();
-        Sink->Keyframes.clear();
-        Sink->StrictlyIncreasing = true;
-    }
     ProgressCtx Ctx{progress, progress_user};
     int R = Guard(err, err_len, [&]() -> int {
+        if (Sink) {
+            std::lock_guard<std::mutex> Lock(Sink->Mu);
+            Sink->Pts.clear();
+            Sink->Keyframes.clear();
+            Sink->StrictlyIncreasing = true;
+        }
         ScopedPartialHook Hook(Sink);
         ScopedSceneHook SceneHook(scene_cb, scene_user);
         ScopedQuickProbeMeta QuickMeta;
@@ -3224,8 +3413,11 @@ extern "C" int bs_video_open(const char *path_utf8, int track, int threads, int 
 }
 
 extern "C" void bs_d3d11_prewarm(void) {
-    if (AVBufferRef *Ref = GetOrCreateSharedD3D11Device())
-        av_buffer_unref(&Ref);
+    try {
+        if (AVBufferRef *Ref = GetOrCreateSharedD3D11Device())
+            av_buffer_unref(&Ref);
+    } catch (...) {
+    }
 }
 
 extern "C" int bs_video_open_cached(const char *path_utf8, int track, int threads, int cache_mode,
@@ -3271,27 +3463,36 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
 }
 
 extern "C" void bs_video_close(bs_video *v) {
-    delete v;
+    try {
+        delete v;
+    } catch (...) {
+    }
 }
 
 extern "C" void bs_video_set_cancel(bs_video *v, bs_cancel_cb cb, void *user) {
-    if (!v)
+    if (!v || !v->Src)
         return;
-    v->CancelCb = cb;
-    v->CancelUser = user;
-    if (cb)
-        v->Src->SetCancellationCallback([v]() { return v->CancelCb && v->CancelCb(v->CancelUser) != 0; });
-    else
-        v->Src->SetCancellationCallback(nullptr);
+    try {
+        v->CancelCb = cb;
+        v->CancelUser = user;
+        if (cb)
+            v->Src->SetCancellationCallback([v]() { return v->CancelCb && v->CancelCb(v->CancelUser) != 0; });
+        else
+            v->Src->SetCancellationCallback(nullptr);
+    } catch (...) {
+    }
 }
 
 extern "C" void bs_video_set_limits(bs_video *v, size_t max_cache_bytes, int max_decoders) {
     if (!v || !v->Src)
         return;
-    if (max_cache_bytes > 0)
-        v->Src->SetMaxCacheSize(max_cache_bytes);
-    if (max_decoders > 0)
-        v->Src->SetMaxDecoderInstances(max_decoders);
+    try {
+        if (max_cache_bytes > 0)
+            v->Src->SetMaxCacheSize(max_cache_bytes);
+        if (max_decoders > 0)
+            v->Src->SetMaxDecoderInstances(max_decoders);
+    } catch (...) {
+    }
 }
 
 static int64_t PositiveFileStartPts(int64_t FileStartTime, AVRational FileTb,
@@ -3310,48 +3511,56 @@ static double PositiveFileStartSec(int64_t FileStartTime, BSRational FileTb) noe
 }
 
 extern "C" void bs_video_get_props(const bs_video *v, bs_video_props *o) {
-    if (!v || !o)
+    if (!v || !v->Src || !o)
         return;
-    const BSVideoProperties &P = v->Src->GetVideoProperties();
-    o->track = v->Src->GetTrack();
-    o->width = P.Width;
-    o->height = P.Height;
-    o->num_frames = P.NumFrames;
-    o->fps_num = P.FPS.Num;
-    o->fps_den = P.FPS.Den;
-    o->time_base_num = P.TimeBase.Num;
-    o->time_base_den = P.TimeBase.Den;
-    o->duration = P.Duration;
-    o->pts_origin = PositiveFileStartPts(
-        P.FileStartTime, AVRational{static_cast<int>(P.FileTimeBase.Num), static_cast<int>(P.FileTimeBase.Den)},
-        AVRational{static_cast<int>(P.TimeBase.Num), static_cast<int>(P.TimeBase.Den)});
-    o->start_time = P.StartTime - PositiveFileStartSec(P.FileStartTime, P.FileTimeBase);
-    o->pix_fmt = P.Format;
-    o->color_family = P.VF.ColorFamily;
-    o->bits = P.VF.Bits;
-    o->sub_sampling_w = P.VF.SubSamplingW;
-    o->sub_sampling_h = P.VF.SubSamplingH;
-    o->sar_num = static_cast<int>(P.SAR.Num);
-    o->sar_den = static_cast<int>(P.SAR.Den);
-    o->interlaced_frame = v->StreamMeta.interlaced_frame;
-    o->top_field_first = v->StreamMeta.top_field_first;
-    o->colorspace = v->StreamMeta.colorspace;
-    o->primaries = v->StreamMeta.primaries;
-    o->transfer = v->StreamMeta.transfer;
-    o->max_cll = v->StreamMeta.max_cll;
-    o->max_fall = v->StreamMeta.max_fall;
-    o->mastering_max_nits = v->StreamMeta.mastering_max_nits;
-    o->rotation_deg = v->StreamMeta.rotation_deg;
+    try {
+        const BSVideoProperties &P = v->Src->GetVideoProperties();
+        o->track = v->Src->GetTrack();
+        o->width = P.Width;
+        o->height = P.Height;
+        o->num_frames = P.NumFrames;
+        o->fps_num = P.FPS.Num;
+        o->fps_den = P.FPS.Den;
+        o->time_base_num = P.TimeBase.Num;
+        o->time_base_den = P.TimeBase.Den;
+        o->duration = P.Duration;
+        o->pts_origin = PositiveFileStartPts(
+            P.FileStartTime, AVRational{static_cast<int>(P.FileTimeBase.Num), static_cast<int>(P.FileTimeBase.Den)},
+            AVRational{static_cast<int>(P.TimeBase.Num), static_cast<int>(P.TimeBase.Den)});
+        o->start_time = P.StartTime - PositiveFileStartSec(P.FileStartTime, P.FileTimeBase);
+        o->pix_fmt = P.Format;
+        o->color_family = P.VF.ColorFamily;
+        o->bits = P.VF.Bits;
+        o->sub_sampling_w = P.VF.SubSamplingW;
+        o->sub_sampling_h = P.VF.SubSamplingH;
+        o->sar_num = static_cast<int>(P.SAR.Num);
+        o->sar_den = static_cast<int>(P.SAR.Den);
+        o->interlaced_frame = v->StreamMeta.interlaced_frame;
+        o->top_field_first = v->StreamMeta.top_field_first;
+        o->colorspace = v->StreamMeta.colorspace;
+        o->primaries = v->StreamMeta.primaries;
+        o->transfer = v->StreamMeta.transfer;
+        o->max_cll = v->StreamMeta.max_cll;
+        o->max_fall = v->StreamMeta.max_fall;
+        o->mastering_max_nits = v->StreamMeta.mastering_max_nits;
+        o->rotation_deg = v->StreamMeta.rotation_deg;
+    } catch (...) {
+        *o = {};
+    }
 }
 
 extern "C" void bs_video_get_frame_props(const bs_video *v, bs_frame_props *o) {
     if (!v || !o)
         return;
-    *o = v->LastFrameProps;
+    try {
+        *o = v->LastFrameProps;
+    } catch (...) {
+        *o = {};
+    }
 }
 
 extern "C" int bs_video_frame_table(const bs_video *v, int64_t *pts, uint8_t *keyframe, int64_t count) {
-    if (!v || count < 0)
+    if (!v || !v->Src || count < 0)
         return BS_ERR;
     try {
         int64_t N = v->Src->GetVideoProperties().NumFrames;
@@ -3372,7 +3581,7 @@ extern "C" int bs_video_frame_table(const bs_video *v, int64_t *pts, uint8_t *ke
 
 extern "C" int bs_video_get_frame_rgba_opt(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                                            int height, int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len) {
-    if (!v || !dst) {
+    if (!v || !v->Src || !dst) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
@@ -3455,7 +3664,10 @@ struct bs_retained_display_frame {
 };
 
 extern "C" void bs_retained_display_frame_free(bs_retained_display_frame *f) {
-    delete f;
+    try {
+        delete f;
+    } catch (...) {
+    }
 }
 
 static void WriteDisplayFrame(const AVFrame *F, const bs_frame_props &Props, uint64_t Budget, bs_display_frame *out) {
@@ -3484,17 +3696,17 @@ extern "C" int bs_video_get_frame_d3d11_retained(bs_video *v, int64_t n, int pla
                                                    char *err, size_t err_len) {
     if (retained_out)
         *retained_out = nullptr;
-    if (!v || !out) {
+    if (!v || !v->Src || !out) {
         SetErr(err, err_len, "null D3D11VA argument");
-        return BS_ERR;
-    }
-    if (n < 0 || n >= v->Src->GetVideoProperties().NumFrames) {
-        SetErr(err, err_len, "D3D11VA frame index out of range");
         return BS_ERR;
     }
     const int rc = Guard(err, err_len, [&]() -> int {
         ScopedVideoCacheProbe VideoProbe;
         const BSVideoProperties &VP = v->Src->GetVideoProperties();
+        if (n < 0 || n >= VP.NumFrames) {
+            SetErr(err, err_len, "D3D11VA frame index out of range");
+            return BS_ERR;
+        }
         ThrowIfD3D11ProfileUnsupported(VP.VF, v->CodecId, VP.Width, VP.Height);
         if (v->D3D11 && !IsD3D11DeviceHealthy(v->D3D11)) {
             InvalidateSharedD3D11IfRemoved(v->D3D11);
@@ -3554,12 +3766,15 @@ extern "C" int bs_video_get_frame_d3d11_retained(bs_video *v, int64_t n, int pla
         return BS_OK;
     });
     if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
-        if (!IsD3D11DeviceHealthy(v->D3D11)) {
-            InvalidateSharedD3D11IfRemoved(v->D3D11);
-            v->CloseDisplay();
-        } else {
-            // Keep D3D11 device and staging texture alive so later seeks/playback stay on hardware.
-            v->ResetHardwareRequestState();
+        try {
+            if (!IsD3D11DeviceHealthy(v->D3D11)) {
+                InvalidateSharedD3D11IfRemoved(v->D3D11);
+                v->CloseDisplay();
+            } else {
+                // Keep D3D11 device and staging texture alive so later seeks/playback stay on hardware.
+                v->ResetHardwareRequestState();
+            }
+        } catch (...) {
         }
     }
     return rc;
@@ -3580,7 +3795,7 @@ static bool PlanarPropsMatch(int p_width, int p_height, int p_ss_w, int p_ss_h, 
 
 extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3], const ptrdiff_t stride[3],
                                          char *err, size_t err_len) {
-    if (!v || !dst || !stride || !dst[0] || stride[0] < 0 || stride[1] < 0 || stride[2] < 0) {
+    if (!v || !v->Src || !dst || !stride || !dst[0] || stride[0] < 0 || stride[1] < 0 || stride[2] < 0) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
@@ -3662,43 +3877,53 @@ extern "C" int bs_audio_open_cached(const char *path_utf8, int track, int thread
 }
 
 extern "C" void bs_audio_close(bs_audio *a) {
-    delete a;
+    try {
+        delete a;
+    } catch (...) {
+    }
 }
 
 extern "C" void bs_audio_set_cancel(bs_audio *a, bs_cancel_cb cb, void *user) {
-    if (!a)
+    if (!a || !a->Src)
         return;
-    a->CancelCb = cb;
-    a->CancelUser = user;
-    if (cb)
-        a->Src->SetCancellationCallback([a]() { return a->CancelCb && a->CancelCb(a->CancelUser) != 0; });
-    else
-        a->Src->SetCancellationCallback(nullptr);
+    try {
+        a->CancelCb = cb;
+        a->CancelUser = user;
+        if (cb)
+            a->Src->SetCancellationCallback([a]() { return a->CancelCb && a->CancelCb(a->CancelUser) != 0; });
+        else
+            a->Src->SetCancellationCallback(nullptr);
+    } catch (...) {
+    }
 }
 
 extern "C" void bs_audio_get_props(const bs_audio *a, bs_audio_props *o) {
-    if (!a || !o)
+    if (!a || !a->Src || !o)
         return;
-    const BSAudioProperties &P = a->Src->GetAudioProperties();
-    o->track = a->Src->GetTrack();
-    o->sample_rate = P.SampleRate;
-    o->channels = P.Channels;
-    o->bits_per_sample = P.BitsPerSample;
-    o->bytes_per_sample = P.AF.BytesPerSample;
-    o->is_float = P.AF.Float ? 1 : 0;
-    o->num_samples = P.NumSamples;
-    o->num_frames = P.NumFrames;
-    o->start_time = P.StartTime - PositiveFileStartSec(P.FileStartTime, P.FileTimeBase);
-    o->channel_layout = P.ChannelLayout;
-    o->has_downmix_info = a->HasDownmixInfo;
-    o->center_mix_level = a->CenterMixLevel;
-    o->surround_mix_level = a->SurroundMixLevel;
-    o->lfe_mix_level = a->LfeMixLevel;
+    try {
+        const BSAudioProperties &P = a->Src->GetAudioProperties();
+        o->track = a->Src->GetTrack();
+        o->sample_rate = P.SampleRate;
+        o->channels = P.Channels;
+        o->bits_per_sample = P.BitsPerSample;
+        o->bytes_per_sample = P.AF.BytesPerSample;
+        o->is_float = P.AF.Float ? 1 : 0;
+        o->num_samples = P.NumSamples;
+        o->num_frames = P.NumFrames;
+        o->start_time = P.StartTime - PositiveFileStartSec(P.FileStartTime, P.FileTimeBase);
+        o->channel_layout = P.ChannelLayout;
+        o->has_downmix_info = a->HasDownmixInfo;
+        o->center_mix_level = a->CenterMixLevel;
+        o->surround_mix_level = a->SurroundMixLevel;
+        o->lfe_mix_level = a->LfeMixLevel;
+    } catch (...) {
+        *o = {};
+    }
 }
 
 extern "C" int bs_audio_get_packed(bs_audio *a, uint8_t *dst, int64_t start, int64_t count, char *err,
                                    size_t err_len) {
-    if (!a || !dst) {
+    if (!a || !a->Src || !dst) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
@@ -3868,19 +4093,23 @@ extern "C" size_t bs_partial_index_read(const bs_partial_index *index, size_t st
                                         int64_t *pts, uint8_t *keys, size_t capacity) {
     if (!index || !index->Data || !pts || !keys || capacity == 0)
         return 0;
-    const auto &data = index->Data;
-    std::lock_guard<std::mutex> lock(data->Mu);
-    if (start >= data->Pts.size())
+    try {
+        const auto &data = index->Data;
+        std::lock_guard<std::mutex> lock(data->Mu);
+        if (start >= data->Pts.size())
+            return 0;
+        const size_t count = std::min(capacity, data->Pts.size() - start);
+        auto key = std::lower_bound(data->Keyframes.begin(), data->Keyframes.end(), static_cast<int64_t>(start));
+        for (size_t i = 0; i < count; ++i) {
+            pts[i] = data->Pts[start + i];
+            keys[i] = key != data->Keyframes.end() && *key == static_cast<int64_t>(start + i);
+            if (keys[i])
+                ++key;
+        }
+        return count;
+    } catch (...) {
         return 0;
-    const size_t count = std::min(capacity, data->Pts.size() - start);
-    auto key = std::lower_bound(data->Keyframes.begin(), data->Keyframes.end(), static_cast<int64_t>(start));
-    for (size_t i = 0; i < count; ++i) {
-        pts[i] = data->Pts[start + i];
-        keys[i] = key != data->Keyframes.end() && *key == static_cast<int64_t>(start + i);
-        if (keys[i])
-            ++key;
     }
-    return count;
 }
 
 extern "C" int bs_partial_index_append(bs_partial_index *index, size_t start, const int64_t *pts,
@@ -3927,8 +4156,12 @@ extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *
 extern "C" int bs_partial_index_strictly_increasing(const bs_partial_index *index) {
     if (!index || !index->Data)
         return 0;
-    std::lock_guard<std::mutex> lock(index->Data->Mu);
-    return (!index->Data->Pts.empty() && index->Data->StrictlyIncreasing) ? 1 : 0;
+    try {
+        std::lock_guard<std::mutex> lock(index->Data->Mu);
+        return (!index->Data->Pts.empty() && index->Data->StrictlyIncreasing) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 struct bs_stream_audio {
@@ -4215,8 +4448,15 @@ extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream
         props->sample_rate = f->sample_rate;
         props->channels = audio->channels;
         props->bytes_per_sample = av_get_bytes_per_sample(packed);
-        props->bits_per_sample = props->bytes_per_sample * 8;
+        const int container_bits = props->bytes_per_sample * 8;
         props->is_float = packed == AV_SAMPLE_FMT_FLT || packed == AV_SAMPLE_FMT_DBL;
+        if (props->is_float) {
+            props->bits_per_sample = container_bits;
+        } else {
+            const int raw_bits = audio->decoder->GetCodecBitsPerSample();
+            props->bits_per_sample =
+                (raw_bits >= 8 && raw_bits <= container_bits) ? raw_bits : container_bits;
+        }
         props->num_samples = stream.NumSamples;
         props->start_time =
             static_cast<double>(audio->first_sample) / static_cast<double>(audio->sample_rate);
@@ -4228,7 +4468,12 @@ extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream
     });
 }
 
-extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
+extern "C" void bs_stream_audio_close(bs_stream_audio *audio) {
+    try {
+        delete audio;
+    } catch (...) {
+    }
+}
 
 extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len) {
     if (!audio) {
@@ -4313,20 +4558,13 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             audio->pos_known = true;
             return BS_OK;
         }
-        const int64_t near_eof_margin =
-            std::max<int64_t>(static_cast<int64_t>(audio->sample_rate) * 4,
-                              static_cast<int64_t>(preroll) * 4);
-        const bool near_eof =
-            target >= audio->total_samples ||
-            (audio->total_samples > target && (audio->total_samples - target) <= near_eof_margin);
         if (res != SeekOutcome::Ok || is_overshoot(res, start)) {
             int64_t fallback_start = AV_NOPTS_VALUE;
             const SeekOutcome fb = seek_once(true, fallback_start);
             if (fb == SeekOutcome::Ok && !is_overshoot(fb, fallback_start)) {
                 start = fallback_start;
                 res = SeekOutcome::Ok;
-            } else if (fb == SeekOutcome::PastEnd &&
-                       (near_eof || (res == SeekOutcome::PastEnd && target >= audio->seek_floor))) {
+            } else if (fb == SeekOutcome::PastEnd && target >= audio->total_samples) {
                 audio->cur_sample = target;
                 audio->pos_known = true;
                 return BS_OK;
@@ -4946,9 +5184,12 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
 extern "C" void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partial) {
     if (!q)
         return;
-    q->Partial = partial ? partial->Data : nullptr;
-    if (q->Display)
-        q->Display->Partial = q->Partial;
+    try {
+        q->Partial = partial ? partial->Data : nullptr;
+        if (q->Display)
+            q->Display->Partial = q->Partial;
+    } catch (...) {
+    }
 }
 
 extern "C" int bs_quick_last_exact(const bs_quick *q, int64_t frame) {
@@ -4975,45 +5216,56 @@ extern "C" int bs_quick_enable_keyframe_preview(bs_quick *q, char *err, size_t e
 }
 
 extern "C" void bs_quick_close(bs_quick *q) {
-    delete q;
+    try {
+        delete q;
+    } catch (...) {
+    }
 }
 
 extern "C" void bs_quick_get_props(const bs_quick *q, bs_quick_props *o) {
     if (!q || !o)
         return;
-    o->track = q->Track;
-    o->width = q->Width;
-    o->height = q->Height;
-    o->num_frames_estimate = q->VP.NumFrames;
-    o->fps_num = q->VP.FPS.Num;
-    o->fps_den = q->VP.FPS.Den;
-    o->time_base_num = q->VP.TimeBase.Num;
-    o->time_base_den = q->VP.TimeBase.Den;
-    o->first_pts = q->FirstPTS;
-    o->duration = q->VP.Duration > 0 ? q->VP.Duration : 0;
-    o->sar_num = static_cast<int>(q->VP.SAR.Num);
-    o->sar_den = static_cast<int>(q->VP.SAR.Den);
-    o->interlaced_frame = q->StreamMeta.interlaced_frame;
-    o->top_field_first = q->StreamMeta.top_field_first;
-    o->colorspace = q->StreamMeta.colorspace;
-    o->primaries = q->StreamMeta.primaries;
-    o->transfer = q->StreamMeta.transfer;
-    o->max_cll = q->StreamMeta.max_cll;
-    o->max_fall = q->StreamMeta.max_fall;
-    o->mastering_max_nits = q->StreamMeta.mastering_max_nits;
-    o->rotation_deg = q->StreamMeta.rotation_deg;
-    o->pts_origin = PositiveFileStartPts(
-        q->VP.FileStartTime,
-        AVRational{static_cast<int>(q->VP.FileTimeBase.Num),
-                   static_cast<int>(q->VP.FileTimeBase.Den)},
-        AVRational{static_cast<int>(q->VP.TimeBase.Num),
-                   static_cast<int>(q->VP.TimeBase.Den)});
+    try {
+        o->track = q->Track;
+        o->width = q->Width;
+        o->height = q->Height;
+        o->num_frames_estimate = q->VP.NumFrames;
+        o->fps_num = q->VP.FPS.Num;
+        o->fps_den = q->VP.FPS.Den;
+        o->time_base_num = q->VP.TimeBase.Num;
+        o->time_base_den = q->VP.TimeBase.Den;
+        o->first_pts = q->FirstPTS;
+        o->duration = q->VP.Duration > 0 ? q->VP.Duration : 0;
+        o->sar_num = static_cast<int>(q->VP.SAR.Num);
+        o->sar_den = static_cast<int>(q->VP.SAR.Den);
+        o->interlaced_frame = q->StreamMeta.interlaced_frame;
+        o->top_field_first = q->StreamMeta.top_field_first;
+        o->colorspace = q->StreamMeta.colorspace;
+        o->primaries = q->StreamMeta.primaries;
+        o->transfer = q->StreamMeta.transfer;
+        o->max_cll = q->StreamMeta.max_cll;
+        o->max_fall = q->StreamMeta.max_fall;
+        o->mastering_max_nits = q->StreamMeta.mastering_max_nits;
+        o->rotation_deg = q->StreamMeta.rotation_deg;
+        o->pts_origin = PositiveFileStartPts(
+            q->VP.FileStartTime,
+            AVRational{static_cast<int>(q->VP.FileTimeBase.Num),
+                       static_cast<int>(q->VP.FileTimeBase.Den)},
+            AVRational{static_cast<int>(q->VP.TimeBase.Num),
+                       static_cast<int>(q->VP.TimeBase.Den)});
+    } catch (...) {
+        *o = {};
+    }
 }
 
 extern "C" void bs_quick_get_frame_props(const bs_quick *q, bs_frame_props *o) {
     if (!q || !o)
         return;
-    *o = q->LastFrameProps;
+    try {
+        *o = q->LastFrameProps;
+    } catch (...) {
+        *o = {};
+    }
 }
 
 extern "C" int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
@@ -5131,11 +5383,14 @@ extern "C" int bs_quick_get_frame_d3d11_retained(bs_quick *q, int64_t n, bs_disp
         return BS_OK;
     });
     if (rc != BS_OK && q) {
-        if (q->D3D11)
-            InvalidateSharedD3D11IfRemoved(q->D3D11);
-        q->Display.reset();
-        av_buffer_unref(&q->D3D11);
-        q->DisplayBudget.Reset();
+        try {
+            if (q->D3D11)
+                InvalidateSharedD3D11IfRemoved(q->D3D11);
+            q->Display.reset();
+            av_buffer_unref(&q->D3D11);
+            q->DisplayBudget.Reset();
+        } catch (...) {
+        }
     }
     return rc;
 }
@@ -5586,6 +5841,371 @@ extern "C" int bs_test_w14_shard3_checks(const char *attached_mkv_path) {
             if (bs_scan_packets(attached_mkv_path, bvp.track, on_pkt, nullptr, &tn, &td, &dns, &tr, err, sizeof(err)) != BS_OK) {
                 std::fprintf(stderr, "bs_scan_packets failed: %s\n", err);
                 return -16;
+            }
+        }
+
+        return BS_OK;
+    } catch (...) {
+        return BS_ERR;
+    }
+}
+
+extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *seek_mkv_path) {
+    try {
+        // H13-09: Verify RgbaConverter::EnsureToneMapLuts caches peak_nits == 0.0f without rebuilding per frame.
+        {
+            constexpr int kW = 8;
+            constexpr int kH = 8;
+            struct FrameGuard {
+                AVFrame *f = av_frame_alloc();
+                ~FrameGuard() { av_frame_free(&f); }
+            } fg;
+            if (!fg.f)
+                return -101;
+            fg.f->format = AV_PIX_FMT_YUV420P10LE;
+            fg.f->width = kW;
+            fg.f->height = kH;
+            fg.f->colorspace = AVCOL_SPC_BT2020_NCL;
+            fg.f->color_primaries = AVCOL_PRI_BT2020;
+            fg.f->color_trc = AVCOL_TRC_SMPTE2084;
+            fg.f->color_range = AVCOL_RANGE_MPEG;
+            if (av_frame_get_buffer(fg.f, 32) < 0)
+                return -102;
+            for (int y = 0; y < kH; ++y) {
+                auto *row = reinterpret_cast<uint16_t *>(fg.f->data[0] + y * fg.f->linesize[0]);
+                for (int x = 0; x < kW; ++x)
+                    row[x] = 512;
+            }
+            for (int y = 0; y < kH / 2; ++y) {
+                auto *u = reinterpret_cast<uint16_t *>(fg.f->data[1] + y * fg.f->linesize[1]);
+                auto *v = reinterpret_cast<uint16_t *>(fg.f->data[2] + y * fg.f->linesize[2]);
+                for (int x = 0; x < kW / 2; ++x) {
+                    u[x] = 512;
+                    v[x] = 512;
+                }
+            }
+            bs_frame_props meta{};
+            meta.colorspace = AVCOL_SPC_BT2020_NCL;
+            meta.primaries = AVCOL_PRI_BT2020;
+            meta.transfer = AVCOL_TRC_SMPTE2084;
+            meta.mastering_max_nits = 0.0;
+            std::array<uint8_t, kW * kH * 4> rgba{};
+            RgbaConverter conv;
+            for (int i = 0; i < 5; ++i)
+                conv.ConvertWithOptions(fg.f, &meta, kW, kH, rgba.data(), kW * 4, true);
+            if (conv.ToneMapLutRebuildsForTest() != 1)
+                return -103;
+            fg.f->color_trc = AVCOL_TRC_ARIB_STD_B67;
+            meta.transfer = AVCOL_TRC_ARIB_STD_B67;
+            for (int i = 0; i < 2; ++i)
+                conv.ConvertWithOptions(fg.f, &meta, kW, kH, rgba.data(), kW * 4, true);
+            if (conv.ToneMapLutRebuildsForTest() != 2)
+                return -104;
+        }
+
+        // H13-04: Verify MPEG-TS containers with valid PAT/PMT stream params on the existing
+        // media type do not trigger 64 MiB / 60s probe bumps for missing opposite media type,
+        // while streams with AV_CODEC_ID_NONE or missing params still request probing.
+        {
+            struct FmtGuard {
+                AVFormatContext *ctx = avformat_alloc_context();
+                ~FmtGuard() {
+                    if (ctx) {
+                        ctx->iformat = nullptr;
+                        avformat_free_context(ctx);
+                    }
+                }
+            } fg;
+            if (!fg.ctx)
+                return -201;
+            const AVInputFormat *ts = av_find_input_format("mpegts");
+            if (!ts)
+                return -202;
+            fg.ctx->iformat = ts;
+            if (!FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
+                !bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                return -203;
+
+            AVStream *vs = avformat_new_stream(fg.ctx, nullptr);
+            if (!vs || !vs->codecpar)
+                return -204;
+            vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+            vs->codecpar->codec_id = AV_CODEC_ID_H264;
+            vs->codecpar->width = 1920;
+            vs->codecpar->height = 1080;
+            vs->time_base = AVRational{1, 90000};
+            if (FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
+                FormatNeedsMpegtsStreamProbe(fg.ctx, true, false) ||
+                bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                return -205;
+
+            const int64_t orig_probe = fg.ctx->probesize;
+            {
+                ScopedMpegtsProbeBump bump(fg.ctx, FormatNeedsMpegtsStreamProbe(fg.ctx, false, true));
+                if (bump.Bumped || fg.ctx->probesize != orig_probe)
+                    return -206;
+            }
+
+            AVStream *as = avformat_new_stream(fg.ctx, nullptr);
+            if (!as || !as->codecpar)
+                return -207;
+            as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+            as->codecpar->codec_id = AV_CODEC_ID_NONE;
+            as->codecpar->sample_rate = 48000;
+            as->codecpar->ch_layout = AV_CHANNEL_LAYOUT_STEREO;
+            if (!FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
+                !bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, static_cast<int>(as->index)))
+                return -208;
+
+            as->codecpar->codec_id = AV_CODEC_ID_AAC;
+            if (FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
+                bs_shim_hooks::AudioStreamNeedsCodecParams(fg.ctx, -1))
+                return -209;
+        }
+
+        // H13-04 audio-only MPEG-TS case.
+        {
+            struct FmtGuard {
+                AVFormatContext *ctx = avformat_alloc_context();
+                ~FmtGuard() {
+                    if (ctx) {
+                        ctx->iformat = nullptr;
+                        avformat_free_context(ctx);
+                    }
+                }
+            } fg;
+            const AVInputFormat *ts = av_find_input_format("mpegts");
+            if (!fg.ctx || !ts)
+                return -210;
+            fg.ctx->iformat = ts;
+            AVStream *as = avformat_new_stream(fg.ctx, nullptr);
+            if (!as || !as->codecpar)
+                return -211;
+            as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+            as->codecpar->codec_id = AV_CODEC_ID_AAC;
+            as->codecpar->sample_rate = 48000;
+            as->codecpar->ch_layout = AV_CHANNEL_LAYOUT_STEREO;
+            if (FormatNeedsMpegtsStreamProbe(fg.ctx, false, true) ||
+                FormatNeedsMpegtsStreamProbe(fg.ctx, true, false))
+                return -212;
+        }
+
+        // H13-02: Non-monotonic PTS lookup resolves unique anchors and rejects duplicates.
+        {
+            auto make_hash = [](uint8_t tag) {
+                std::array<uint8_t, HashSize> h{};
+                h[0] = tag;
+                h[7] = static_cast<uint8_t>(tag ^ 0xA5);
+                return h;
+            };
+            std::vector<bs_video::UniquePtsHash> all{
+                {100, make_hash(0x11)},
+                {300, make_hash(0x33)},
+                {200, make_hash(0x21)},
+                {200, make_hash(0x22)},
+                {50, make_hash(0x05)},
+            };
+            bs_video video{};
+            video.AllPtsNonDecreasing = false;
+            bs_video::BuildUniquePtsHashTable(all, video.UniqueSortedPtsFallback);
+            std::array<uint8_t, HashSize> out{};
+            if (!video.LookupUniqueAnchorHash(50, out.data(), out.size()) || out != make_hash(0x05))
+                return -301;
+            if (!video.LookupUniqueAnchorHash(100, out.data(), out.size()) || out != make_hash(0x11))
+                return -302;
+            if (!video.LookupUniqueAnchorHash(300, out.data(), out.size()) || out != make_hash(0x33))
+                return -303;
+            if (video.LookupUniqueAnchorHash(200, out.data(), out.size()))
+                return -304;
+            if (video.LookupUniqueAnchorHash(250, out.data(), out.size()))
+                return -305;
+        }
+
+        // H13-01: Hollow (Src == nullptr) and null handle calls never crash or throw across C ABI.
+        {
+            char err[128]{};
+            bs_video hv{};
+            bs_video_props vp{};
+            bs_display_frame df{};
+            bs_retained_display_frame *ret = nullptr;
+            bs_video_set_cancel(&hv, nullptr, nullptr);
+            bs_video_set_limits(&hv, 1024, 1);
+            bs_video_get_props(&hv, &vp);
+            if (bs_video_frame_table(&hv, nullptr, nullptr, 1) != BS_ERR)
+                return -401;
+            uint8_t px[4]{};
+            if (bs_video_get_frame_rgba_opt(&hv, 0, px, 4, 1, 1, 0, nullptr, err, sizeof(err)) != BS_ERR)
+                return -402;
+            if (bs_video_get_frame_d3d11_retained(&hv, 0, 0, &df, &ret, err, sizeof(err)) != BS_ERR || ret != nullptr)
+                return -403;
+            uint8_t *planes[3]{px, nullptr, nullptr};
+            ptrdiff_t strides[3]{4, 0, 0};
+            if (bs_video_get_frame_planar(&hv, 0, planes, strides, err, sizeof(err)) != BS_ERR)
+                return -404;
+
+            bs_audio ha{};
+            bs_audio_props ap{};
+            bs_audio_set_cancel(&ha, nullptr, nullptr);
+            bs_audio_get_props(&ha, &ap);
+            if (bs_audio_get_packed(&ha, px, 0, 1, err, sizeof(err)) != BS_ERR)
+                return -405;
+
+            bs_partial_index empty_pi{};
+            if (bs_partial_index_len(&empty_pi) != 0 ||
+                bs_partial_index_is_exact_at(&empty_pi, 0) != 0 ||
+                bs_partial_index_next_keyframe(&empty_pi, 0) != -1 ||
+                bs_partial_index_prev_keyframe(&empty_pi, 0) != -1 ||
+                bs_partial_index_strictly_increasing(&empty_pi) != 0 ||
+                bs_partial_index_read(&empty_pi, 0, nullptr, nullptr, 0) != 0)
+                return -406;
+            bs_partial_index_free(nullptr);
+            bs_video_close(nullptr);
+            bs_audio_close(nullptr);
+            bs_stream_audio_close(nullptr);
+            bs_quick_close(nullptr);
+            bs_retained_display_frame_free(nullptr);
+        }
+
+        // H15-10 & H13-03: 24-bit PCM in MKV bit depth + near-EOF non-silence seek check.
+        if (s24_mkv_path && seek_mkv_path) {
+            auto write_pcm_mkv = [](const char *path, AVCodecID codec_id, AVSampleFormat sample_fmt,
+                                    int bits_raw, int total_samples, int32_t sample_pattern) -> int {
+                AVFormatContext *oc = nullptr;
+                if (avformat_alloc_output_context2(&oc, nullptr, "matroska", path) < 0 || !oc)
+                    return -501;
+                struct OcGuard {
+                    AVFormatContext *c = nullptr;
+                    AVCodecContext *enc = nullptr;
+                    ~OcGuard() {
+                        avcodec_free_context(&enc);
+                        if (c) {
+                            if (!(c->oformat->flags & AVFMT_NOFILE) && c->pb)
+                                avio_closep(&c->pb);
+                            avformat_free_context(c);
+                        }
+                    }
+                } g{oc, nullptr};
+
+                const AVCodec *codec = avcodec_find_encoder(codec_id);
+                if (!codec)
+                    return -502;
+                AVStream *st = avformat_new_stream(oc, nullptr);
+                if (!st)
+                    return -503;
+                g.enc = avcodec_alloc_context3(codec);
+                if (!g.enc)
+                    return -504;
+                g.enc->sample_rate = 48000;
+                g.enc->sample_fmt = sample_fmt;
+                g.enc->ch_layout = AV_CHANNEL_LAYOUT_MONO;
+                g.enc->time_base = AVRational{1, 48000};
+                if (bits_raw > 0)
+                    g.enc->bits_per_raw_sample = bits_raw;
+                if (oc->oformat->flags & AVFMT_GLOBALHEADER)
+                    g.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+                if (avcodec_open2(g.enc, codec, nullptr) < 0)
+                    return -505;
+                if (avcodec_parameters_from_context(st->codecpar, g.enc) < 0)
+                    return -506;
+                st->time_base = AVRational{1, 1000};
+                if (bits_raw > 0)
+                    st->codecpar->bits_per_raw_sample = bits_raw;
+                if (!(oc->oformat->flags & AVFMT_NOFILE)) {
+                    if (avio_open(&oc->pb, path, AVIO_FLAG_WRITE) < 0)
+                        return -507;
+                }
+                if (avformat_write_header(oc, nullptr) < 0)
+                    return -508;
+
+                const int chunk = 1024;
+                AVFrame *af = av_frame_alloc();
+                AVPacket *pkt = av_packet_alloc();
+                if (!af || !pkt) {
+                    av_frame_free(&af);
+                    av_packet_free(&pkt);
+                    return -509;
+                }
+                af->format = sample_fmt;
+                af->sample_rate = 48000;
+                af->ch_layout = AV_CHANNEL_LAYOUT_MONO;
+                af->nb_samples = chunk;
+                if (av_frame_get_buffer(af, 0) < 0) {
+                    av_frame_free(&af);
+                    av_packet_free(&pkt);
+                    return -510;
+                }
+                int written = 0;
+                while (written < total_samples) {
+                    const int n = std::min(chunk, total_samples - written);
+                    af->nb_samples = n;
+                    af->pts = written;
+                    if (sample_fmt == AV_SAMPLE_FMT_S32) {
+                        auto *p = reinterpret_cast<int32_t *>(af->data[0]);
+                        std::fill_n(p, n, sample_pattern);
+                    } else {
+                        auto *p = reinterpret_cast<int16_t *>(af->data[0]);
+                        std::fill_n(p, n, static_cast<int16_t>(sample_pattern));
+                    }
+                    if (avcodec_send_frame(g.enc, af) >= 0) {
+                        while (avcodec_receive_packet(g.enc, pkt) >= 0) {
+                            pkt->stream_index = st->index;
+                            av_packet_rescale_ts(pkt, g.enc->time_base, st->time_base);
+                            av_interleaved_write_frame(oc, pkt);
+                            av_packet_unref(pkt);
+                        }
+                    }
+                    written += n;
+                }
+                avcodec_send_frame(g.enc, nullptr);
+                while (avcodec_receive_packet(g.enc, pkt) >= 0) {
+                    pkt->stream_index = st->index;
+                    av_packet_rescale_ts(pkt, g.enc->time_base, st->time_base);
+                    av_interleaved_write_frame(oc, pkt);
+                    av_packet_unref(pkt);
+                }
+                av_frame_free(&af);
+                av_packet_free(&pkt);
+                av_write_trailer(oc);
+                return BS_OK;
+            };
+
+            if (write_pcm_mkv(s24_mkv_path, AV_CODEC_ID_PCM_S24LE, AV_SAMPLE_FMT_S32, 24, 4800, 0x123400) != BS_OK)
+                return -520;
+            char err[256]{};
+            bs_stream_audio *sa24 = nullptr;
+            bs_audio_props props24{};
+            if (bs_stream_audio_open_track(s24_mkv_path, -1, &sa24, &props24, err, sizeof(err)) != BS_OK || !sa24)
+                return -521;
+            const bool ok24 = (props24.bytes_per_sample == 4 && props24.bits_per_sample == 24 && props24.is_float == 0);
+            bs_stream_audio_close(sa24);
+            if (!ok24)
+                return -522;
+
+            // 6 seconds @ 48 kHz = 288,000 samples so seek_near_eof (< 4s before end) enters near_eof.
+            constexpr int64_t kSeekTotal = 288000;
+            constexpr int16_t kPattern = 0x2000;
+            if (write_pcm_mkv(seek_mkv_path, AV_CODEC_ID_PCM_S16LE, AV_SAMPLE_FMT_S16, 16, kSeekTotal, kPattern) != BS_OK)
+                return -530;
+            bs_stream_audio *sa16 = nullptr;
+            bs_audio_props props16{};
+            if (bs_stream_audio_open_track(seek_mkv_path, -1, &sa16, &props16, err, sizeof(err)) != BS_OK || !sa16)
+                return -531;
+            if (bs_stream_audio_seek(sa16, kSeekTotal - 24000, err, sizeof(err)) != BS_OK) {
+                bs_stream_audio_close(sa16);
+                return -532;
+            }
+            std::vector<int16_t> read_buf(4096, 0);
+            size_t got = 0;
+            if (bs_stream_audio_read(sa16, reinterpret_cast<uint8_t *>(read_buf.data()), read_buf.size(), &got, err, sizeof(err)) != BS_OK) {
+                bs_stream_audio_close(sa16);
+                return -533;
+            }
+            bs_stream_audio_close(sa16);
+            if (got != read_buf.size())
+                return -534;
+            for (int16_t v : read_buf) {
+                if (v != kPattern)
+                    return -535;
             }
         }
 

@@ -440,44 +440,9 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
     Ok((script, warnings))
 }
 
-/// Strips ASS `{...}` override blocks and converts `\N`/`\n` to `\n` into `out`.
+/// Strips ASS `{...}` override blocks and converts `\N`/`\n` to `\n`, `\h` to `' '` into `out`.
 fn ass_to_ttxt_plain_into(text: &str, out: &mut String) {
-    out.clear();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut in_tag = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'{' {
-            in_tag = true;
-            i += 1;
-            continue;
-        }
-        if b == b'}' && in_tag {
-            in_tag = false;
-            i += 1;
-            continue;
-        }
-        if in_tag {
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
-            out.push('\n');
-            i += 2;
-            continue;
-        }
-        if b == b'\r' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < bytes.len() && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r') {
-            i += 1;
-        }
-        out.push_str(&text[start..i]);
-    }
+    crate::txt::strip_ass_blocks_with_breaks_into(text, "\n", false, out);
 }
 
 /// Serializes `script` to GPAC MPEG-4 Timed Text (`.ttxt` v1.1) XML,

@@ -1,6 +1,7 @@
 //! Embedded Aegisub Automation 4 Lua libraries (`aegisub.*`, `re`, `unicode`, `utils`,
 //! `karaskel`, `cleantags`, `bit`, `clipboard`) and sandboxed `include`/`require` resolution.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
@@ -404,6 +405,8 @@ fn register_unicode_codepoints(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
 const RE_FLAG_ICASE: i64 = 1;
 const RE_FLAG_NOSUB: i64 = 2;
 const RE_FLAG_NEWLINE_ALT: i64 = 4;
+const RE_FLAG_NOT_BOL: i64 = 8;
+const RE_FLAG_NOT_EOL: i64 = 16;
 
 #[derive(Clone, Copy)]
 struct ReFlag(i64);
@@ -465,8 +468,11 @@ impl CaptureLike for fancy_regex::Captures<'_, str> {
 }
 
 const MAX_RE_CACHE: usize = 64;
+const MAX_RE_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RE_CACHE_PATTERN_LEN: usize = 4096;
 const FANCY_BACKTRACK_LIMIT: usize = 250_000;
-const FANCY_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+const FANCY_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const RE_COMPILED_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 enum CompiledRegexKind {
@@ -474,30 +480,150 @@ enum CompiledRegexKind {
     Fancy(fancy_regex::Regex),
 }
 
+struct ReCacheEntry {
+    pattern: String,
+    flags: i64,
+    compiled: CompiledRegexKind,
+    est_bytes: usize,
+}
+
+#[derive(Default)]
+struct BoundedReCache {
+    entries: Vec<ReCacheEntry>,
+    total_bytes: usize,
+}
+
 thread_local! {
-    static RE_CACHE: RefCell<Vec<(String, i64, CompiledRegexKind)>> = const { RefCell::new(Vec::new()) };
+    static RE_CACHE: RefCell<BoundedReCache> = RefCell::new(BoundedReCache::default());
+}
+
+fn check_re_runtime(rt: &Rc<RefCell<RuntimeState>>) -> mlua::Result<()> {
+    if let Ok(mut st) = rt.try_borrow_mut() {
+        if st.is_cancelled() {
+            st.aborted = true;
+            return Err(mlua::Error::external(CancelledSentinel));
+        }
+        if st.aborted {
+            return Err(st.abort_lua_error());
+        }
+        if st.total_exec_elapsed() > st.max_wall_time {
+            st.aborted = true;
+            let msg = format!(
+                "sandbox wall-clock timeout exceeded ({:?})",
+                st.max_wall_time
+            );
+            st.abort_reason.get_or_insert_with(|| msg.clone());
+            return Err(mlua::Error::RuntimeError(msg));
+        }
+    }
+    Ok(())
+}
+
+fn apply_anchor_flags(pattern: &str, flags: i64) -> Cow<'_, str> {
+    let no_line_start = (flags & RE_FLAG_NOT_BOL) != 0;
+    let no_line_end = (flags & RE_FLAG_NOT_EOL) != 0;
+    let newline_alt = (flags & RE_FLAG_NEWLINE_ALT) != 0;
+    if (!no_line_start && !no_line_end)
+        || !pattern
+            .as_bytes()
+            .iter()
+            .any(|&b| b == b'^' || b == b'$' || b == b'\\')
+    {
+        return Cow::Borrowed(pattern);
+    }
+
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    let mut class_head = false;
+    let mut in_quoted = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quoted {
+            out.push(ch);
+            if ch == '\\' && chars.peek() == Some(&'E') {
+                if let Some(e) = chars.next() {
+                    out.push(e);
+                }
+                in_quoted = false;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if in_class {
+                    out.push('\\');
+                    out.push(next);
+                    class_head = false;
+                } else if next == 'Q' {
+                    in_quoted = true;
+                    out.push_str("\\Q");
+                } else if (next == 'A' && no_line_start)
+                    || ((next == 'z' || next == 'Z') && no_line_end)
+                {
+                    out.push_str("(?!)");
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            } else {
+                out.push('\\');
+            }
+            continue;
+        }
+        if in_class {
+            out.push(ch);
+            if class_head && ch == '^' {
+                continue;
+            }
+            if class_head && ch == ']' {
+                class_head = false;
+                continue;
+            }
+            class_head = false;
+            if ch == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            class_head = true;
+            out.push('[');
+        } else if ch == '^' && no_line_start {
+            out.push_str(if newline_alt { "(?<=\\n)" } else { "(?!)" });
+        } else if ch == '$' && no_line_end {
+            out.push_str(if newline_alt { "(?=\\n)" } else { "(?!)" });
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<CompiledRegexKind> {
-    if pattern.len() <= 4096
+    if pattern.len() <= MAX_RE_CACHE_PATTERN_LEN
         && let Some(cached) = RE_CACHE.with(|cache| {
             cache
                 .borrow()
+                .entries
                 .iter()
-                .find(|(p, f, _)| *f == flags && p == pattern)
-                .map(|(_, _, rx)| rx.clone())
+                .find(|e| e.flags == flags && e.pattern == pattern)
+                .map(|e| e.compiled.clone())
         })
     {
         return Ok(cached);
     }
 
-    let compiled = match RegexBuilder::new(pattern)
+    let effective_pat = apply_anchor_flags(pattern, flags);
+    let compiled = match RegexBuilder::new(&effective_pat)
         .case_insensitive((flags & RE_FLAG_ICASE) != 0)
         .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
+        .size_limit(RE_COMPILED_SIZE_LIMIT)
         .build()
     {
         Ok(rx) => CompiledRegexKind::Linear(rx),
-        Err(regex::Error::Syntax(_)) => fancy_regex::RegexBuilder::new(pattern)
+        Err(regex::Error::Syntax(_)) => fancy_regex::RegexBuilder::new(&effective_pat)
             .case_insensitive((flags & RE_FLAG_ICASE) != 0)
             .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
             .backtrack_limit(FANCY_BACKTRACK_LIMIT)
@@ -512,14 +638,38 @@ fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<CompiledRegexKin
         }
     };
 
-    if pattern.len() <= 4096 {
-        RE_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= MAX_RE_CACHE {
-                cache.remove(0);
-            }
-            cache.push((pattern.to_owned(), flags, compiled.clone()));
-        });
+    if pattern.len() <= MAX_RE_CACHE_PATTERN_LEN {
+        let est_bytes = match &compiled {
+            CompiledRegexKind::Linear(_) => pattern
+                .len()
+                .saturating_mul(128)
+                .clamp(8_192, RE_COMPILED_SIZE_LIMIT),
+            CompiledRegexKind::Fancy(_) => pattern
+                .len()
+                .saturating_mul(512)
+                .clamp(32_768, FANCY_SIZE_LIMIT),
+        };
+        if est_bytes <= MAX_RE_CACHE_TOTAL_BYTES {
+            RE_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                while cache.entries.len() >= MAX_RE_CACHE
+                    || cache.total_bytes.saturating_add(est_bytes) > MAX_RE_CACHE_TOTAL_BYTES
+                {
+                    if cache.entries.is_empty() {
+                        break;
+                    }
+                    let evicted = cache.entries.remove(0);
+                    cache.total_bytes = cache.total_bytes.saturating_sub(evicted.est_bytes);
+                }
+                cache.total_bytes = cache.total_bytes.saturating_add(est_bytes);
+                cache.entries.push(ReCacheEntry {
+                    pattern: pattern.to_owned(),
+                    flags,
+                    compiled: compiled.clone(),
+                    est_bytes,
+                });
+            });
+        }
     }
 
     Ok(compiled)
@@ -529,6 +679,7 @@ fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<CompiledRegexKin
 struct CompiledRegex {
     rx: CompiledRegexKind,
     nosub: bool,
+    runtime: Rc<RefCell<RuntimeState>>,
 }
 
 fn make_match_entry(lua: &Lua, text: &str, start: usize, end: usize) -> mlua::Result<Table> {
@@ -544,7 +695,13 @@ fn make_match_entry(lua: &Lua, text: &str, start: usize, end: usize) -> mlua::Re
     Ok(tbl)
 }
 
-fn regex_find_lua(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Value> {
+fn regex_find_lua(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+) -> mlua::Result<Value> {
+    check_re_runtime(rt)?;
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.find input exceeds {} MiB limit",
@@ -552,7 +709,12 @@ fn regex_find_lua(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result
         )));
     }
     let mut results = Vec::new();
+    let mut step = 0usize;
     let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
+        step += 1;
+        if step.trailing_zeros() >= 6 {
+            check_re_runtime(rt)?;
+        }
         if results.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.find match count exceeds {MAX_RE_MATCHES} limit"
@@ -661,6 +823,11 @@ fn expand_re_replacement(
                 i += 2;
                 continue;
             }
+            if next == b'&' {
+                push_re_checked(out, "&")?;
+                i += 2;
+                continue;
+            }
             if next.is_ascii_digit() {
                 let grp = usize::from(next - b'0');
                 if let Some((start, end)) = caps.group_span(grp) {
@@ -676,40 +843,91 @@ fn expand_re_replacement(
             i += 1;
             continue;
         }
-        let ch_len = repl_tpl[i..].chars().next().map_or(1, char::len_utf8);
-        push_re_checked(out, &repl_tpl[i..i + ch_len])?;
-        i += ch_len;
+        let mut chunk_end = i + 1;
+        while chunk_end < bytes.len() && bytes[chunk_end] != b'\\' && bytes[chunk_end] != b'&' {
+            chunk_end += 1;
+        }
+        push_re_checked(out, &repl_tpl[i..chunk_end])?;
+        i = chunk_end;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_re_sub_step(
-    lua: &Lua,
-    text: &str,
-    caps: &impl CaptureLike,
-    repl: &Value,
+struct ReSubState {
+    out: String,
+    last_end: usize,
+    count: usize,
     limit: usize,
-    out: &mut String,
-    last_end: &mut usize,
-    count: &mut usize,
-) -> mlua::Result<bool> {
-    if *count >= limit {
-        return Ok(false);
+}
+
+impl ReSubState {
+    fn new(capacity: usize, limit: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            last_end: 0,
+            count: 0,
+            limit,
+        }
     }
-    if *count >= MAX_RE_MATCHES {
-        return Err(mlua::Error::RuntimeError(format!(
-            "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
-        )));
+
+    #[inline]
+    fn poll_runtime(&self, rt: &Rc<RefCell<RuntimeState>>) -> mlua::Result<()> {
+        if self.count.trailing_zeros() >= 6 {
+            check_re_runtime(rt)?;
+        }
+        Ok(())
     }
-    let Some((m0_start, m0_end)) = caps.group_span(0) else {
-        return Ok(false);
-    };
-    let whole_match = &text[m0_start..m0_end];
-    push_re_checked(out, &text[*last_end..m0_start])?;
-    match repl {
-        Value::String(s) => expand_re_replacement(&s.to_str()?, text, caps, out)?,
-        Value::Function(f) => {
+
+    #[inline]
+    fn can_step(&self) -> mlua::Result<bool> {
+        if self.count >= self.limit {
+            return Ok(false);
+        }
+        if self.count >= MAX_RE_MATCHES {
+            return Err(mlua::Error::RuntimeError(format!(
+                "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
+            )));
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn step_literal(
+        &mut self,
+        text: &str,
+        m_start: usize,
+        m_end: usize,
+        lit: &str,
+    ) -> mlua::Result<bool> {
+        if !self.can_step()? {
+            return Ok(false);
+        }
+        push_re_checked(&mut self.out, &text[self.last_end..m_start])?;
+        push_re_checked(&mut self.out, lit)?;
+        self.last_end = m_end;
+        self.count += 1;
+        Ok(true)
+    }
+
+    fn step_capture(
+        &mut self,
+        lua: &Lua,
+        text: &str,
+        caps: &impl CaptureLike,
+        repl_str: Option<&str>,
+        repl_fn: Option<&Function>,
+    ) -> mlua::Result<bool> {
+        if !self.can_step()? {
+            return Ok(false);
+        }
+        let Some((m0_start, m0_end)) = caps.group_span(0) else {
+            return Ok(false);
+        };
+        let whole_match = &text[m0_start..m0_end];
+        push_re_checked(&mut self.out, &text[self.last_end..m0_start])?;
+        if let Some(tpl) = repl_str {
+            expand_re_replacement(tpl, text, caps, &mut self.out)?;
+        } else if let Some(f) = repl_fn {
             let mut mv = MultiValue::new();
             let grp_len = caps.group_len();
             if grp_len > 1 {
@@ -724,95 +942,125 @@ fn apply_re_sub_step(
             } else {
                 mv.push_back(Value::String(lua.create_string(whole_match)?));
             }
-            let res: Value = f.call(mv)?;
-            match res {
-                Value::String(s) => push_re_checked(out, &s.to_str()?)?,
-                Value::Integer(i) => {
-                    let tmp = i.to_string();
-                    push_re_checked(out, &tmp)?;
-                }
-                Value::Number(n) => {
-                    let tmp = n.to_string();
-                    push_re_checked(out, &tmp)?;
-                }
-                _ => push_re_checked(out, whole_match)?,
+            match f.call::<Value>(mv)? {
+                Value::String(s) => push_re_checked(&mut self.out, &s.to_str()?)?,
+                Value::Integer(i) => push_re_checked(&mut self.out, &i.to_string())?,
+                Value::Number(n) => push_re_checked(&mut self.out, &n.to_string())?,
+                _ => push_re_checked(&mut self.out, whole_match)?,
             }
         }
-        _ => {
-            return Err(mlua::Error::RuntimeError(
-                "aegisub.re.sub replacement must be string or function".to_owned(),
-            ));
-        }
+        self.last_end = m0_end;
+        self.count += 1;
+        Ok(true)
     }
-    *last_end = m0_end;
-    *count += 1;
-    Ok(true)
 }
 
-fn regex_sub_lua(
-    lua: &Lua,
+fn run_re_sub_literal(
+    rt: &Rc<RefCell<RuntimeState>>,
     rx: &CompiledRegexKind,
     text: &str,
-    repl: &Value,
-    max_count: Option<usize>,
-) -> mlua::Result<(String, usize)> {
-    if text.len() > MAX_RE_BYTES {
-        return Err(mlua::Error::RuntimeError(format!(
-            "aegisub.re.sub input exceeds {} MiB limit",
-            MAX_RE_BYTES / (1024 * 1024)
-        )));
+    lit: &str,
+    state: &mut ReSubState,
+) -> mlua::Result<()> {
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                state.poll_runtime(rt)?;
+                if !state.step_literal(text, m.start(), m.end(), lit)? {
+                    break;
+                }
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                state.poll_runtime(rt)?;
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                if !state.step_literal(text, m.start(), m.end(), lit)? {
+                    break;
+                }
+            }
+        }
     }
-    let limit = max_count.unwrap_or(usize::MAX);
-    let mut out = String::with_capacity(text.len().min(64 * 1024));
-    let mut last_end = 0usize;
-    let mut count = 0usize;
+    Ok(())
+}
 
+fn run_re_sub_captures(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+    repl_str: Option<&str>,
+    repl_fn: Option<&Function>,
+    state: &mut ReSubState,
+) -> mlua::Result<()> {
     match rx {
         CompiledRegexKind::Linear(r) => {
             for caps in r.captures_iter(text) {
-                if !apply_re_sub_step(
-                    lua,
-                    text,
-                    &caps,
-                    repl,
-                    limit,
-                    &mut out,
-                    &mut last_end,
-                    &mut count,
-                )? {
+                state.poll_runtime(rt)?;
+                if !state.step_capture(lua, text, &caps, repl_str, repl_fn)? {
                     break;
                 }
             }
         }
         CompiledRegexKind::Fancy(r) => {
             for res in r.captures_iter(text) {
+                state.poll_runtime(rt)?;
                 let caps = res.map_err(|e| map_fancy_err(&e))?;
-                if !apply_re_sub_step(
-                    lua,
-                    text,
-                    &caps,
-                    repl,
-                    limit,
-                    &mut out,
-                    &mut last_end,
-                    &mut count,
-                )? {
+                if !state.step_capture(lua, text, &caps, repl_str, repl_fn)? {
                     break;
                 }
             }
         }
     }
-    push_re_checked(&mut out, &text[last_end..])?;
-    Ok((out, count))
+    Ok(())
+}
+
+fn regex_sub_lua(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+    repl: &Value,
+    max_count: Option<usize>,
+) -> mlua::Result<(String, usize)> {
+    check_re_runtime(rt)?;
+    if text.len() > MAX_RE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.sub input exceeds {} MiB limit",
+            MAX_RE_BYTES / (1024 * 1024)
+        )));
+    }
+    let (repl_cow, repl_fn) = match repl {
+        Value::String(s) => (Some(s.to_str()?), None),
+        Value::Function(f) => (None, Some(f)),
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "aegisub.re.sub replacement must be string or function".to_owned(),
+            ));
+        }
+    };
+    let repl_str = repl_cow.as_deref();
+    let is_literal_repl =
+        repl_str.filter(|tpl| !tpl.as_bytes().iter().any(|&b| b == b'\\' || b == b'&'));
+    let mut state = ReSubState::new(text.len().min(64 * 1024), max_count.unwrap_or(usize::MAX));
+    if let Some(lit) = is_literal_repl {
+        run_re_sub_literal(rt, rx, text, lit, &mut state)?;
+    } else {
+        run_re_sub_captures(lua, rt, rx, text, repl_str, repl_fn, &mut state)?;
+    }
+    push_re_checked(&mut state.out, &text[state.last_end..])?;
+    Ok((state.out, state.count))
 }
 
 fn regex_split_lua(
     lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
     rx: &CompiledRegexKind,
     text: &str,
     skip_empty: bool,
     max_split: Option<usize>,
 ) -> mlua::Result<Table> {
+    check_re_runtime(rt)?;
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.split input exceeds {} MiB limit",
@@ -822,7 +1070,12 @@ fn regex_split_lua(
     let mut parts = Vec::new();
     let mut last = 0usize;
     let limit = max_split.unwrap_or(usize::MAX);
+    let mut step = 0usize;
     let mut push_match = |m_start: usize, m_end: usize| -> mlua::Result<bool> {
+        step += 1;
+        if step.trailing_zeros() >= 6 {
+            check_re_runtime(rt)?;
+        }
         if parts.len() >= limit {
             return Ok(false);
         }
@@ -871,7 +1124,13 @@ fn regex_split_lua(
     Ok(out)
 }
 
-fn regex_gfind_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
+fn regex_gfind_iter(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    text: &str,
+) -> mlua::Result<Function> {
+    check_re_runtime(rt)?;
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gfind input exceeds {} MiB limit",
@@ -880,7 +1139,12 @@ fn regex_gfind_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Resu
     }
     let mut spans: Vec<(String, usize, usize)> = Vec::new();
     let mut total_bytes = 0usize;
+    let mut step = 0usize;
     let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
+        step += 1;
+        if step.trailing_zeros() >= 6 {
+            check_re_runtime(rt)?;
+        }
         if spans.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.gfind match count exceeds {MAX_RE_MATCHES} limit"
@@ -910,8 +1174,10 @@ fn regex_gfind_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Resu
             }
         }
     }
+    let rt_iter = Rc::clone(rt);
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
+        check_re_runtime(&rt_iter)?;
         if pos >= spans.len() {
             return Ok(MultiValue::new());
         }
@@ -933,13 +1199,14 @@ fn push_gmatch_row(
     total_bytes: &mut usize,
     text: &str,
     caps: &impl CaptureLike,
+    nosub: bool,
 ) -> mlua::Result<()> {
     if rows.len() >= MAX_RE_MATCHES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gmatch match count exceeds {MAX_RE_MATCHES} limit"
         )));
     }
-    let grp_len = caps.group_len();
+    let grp_len = if nosub { 1 } else { caps.group_len() };
     let row: Vec<Option<String>> = if grp_len > 1 {
         (1..grp_len)
             .map(|idx| {
@@ -967,7 +1234,14 @@ fn push_gmatch_row(
     Ok(())
 }
 
-fn regex_gmatch_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
+fn regex_gmatch_iter(
+    lua: &Lua,
+    rt: &Rc<RefCell<RuntimeState>>,
+    rx: &CompiledRegexKind,
+    nosub: bool,
+    text: &str,
+) -> mlua::Result<Function> {
+    check_re_runtime(rt)?;
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gmatch input exceeds {} MiB limit",
@@ -976,21 +1250,32 @@ fn regex_gmatch_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Res
     }
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes = 0usize;
+    let mut step = 0usize;
     match rx {
         CompiledRegexKind::Linear(r) => {
             for caps in r.captures_iter(text) {
-                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+                step += 1;
+                if step.trailing_zeros() >= 6 {
+                    check_re_runtime(rt)?;
+                }
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps, nosub)?;
             }
         }
         CompiledRegexKind::Fancy(r) => {
             for res in r.captures_iter(text) {
+                step += 1;
+                if step.trailing_zeros() >= 6 {
+                    check_re_runtime(rt)?;
+                }
                 let caps = res.map_err(|e| map_fancy_err(&e))?;
-                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps, nosub)?;
             }
         }
     }
+    let rt_iter = Rc::clone(rt);
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
+        check_re_runtime(&rt_iter)?;
         if pos >= rows.len() {
             return Ok(MultiValue::new());
         }
@@ -1010,24 +1295,26 @@ fn regex_gmatch_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Res
 impl UserData for CompiledRegex {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("find", |lua, this, text: String| {
-            regex_find_lua(lua, &this.rx, &text)
+            regex_find_lua(lua, &this.runtime, &this.rx, &text)
         });
         methods.add_method(
             "match",
             |lua, this, (text, start): (String, Option<usize>)| {
+                check_re_runtime(&this.runtime)?;
                 regex_match_lua(lua, &this.rx, this.nosub, &text, start)
             },
         );
         methods.add_method("gfind", |lua, this, text: String| {
-            regex_gfind_iter(lua, &this.rx, &text)
+            regex_gfind_iter(lua, &this.runtime, &this.rx, &text)
         });
         methods.add_method("gmatch", |lua, this, text: String| {
-            regex_gmatch_iter(lua, &this.rx, &text)
+            regex_gmatch_iter(lua, &this.runtime, &this.rx, this.nosub, &text)
         });
         methods.add_method(
             "sub",
             |lua, this, (text, repl, max_count): (String, Value, Option<usize>)| {
-                let (out, cnt) = regex_sub_lua(lua, &this.rx, &text, &repl, max_count)?;
+                let (out, cnt) =
+                    regex_sub_lua(lua, &this.runtime, &this.rx, &text, &repl, max_count)?;
                 #[allow(clippy::cast_possible_wrap)]
                 Ok((out, cnt as i64))
             },
@@ -1035,7 +1322,14 @@ impl UserData for CompiledRegex {
         methods.add_method(
             "split",
             |lua, this, (text, skip_empty, max_split): (String, Option<bool>, Option<usize>)| {
-                regex_split_lua(lua, &this.rx, &text, skip_empty.unwrap_or(false), max_split)
+                regex_split_lua(
+                    lua,
+                    &this.runtime,
+                    &this.rx,
+                    &text,
+                    skip_empty.unwrap_or(false),
+                    max_split,
+                )
             },
         );
     }
@@ -1053,22 +1347,31 @@ fn value_to_nonneg_usize(v: &Value) -> Option<usize> {
     }
 }
 
-pub(crate) fn build_re_table(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn build_re_table(
+    lua: &Lua,
+    runtime: &Rc<RefCell<RuntimeState>>,
+) -> mlua::Result<Table> {
     let tbl = lua.create_table_with_capacity(0, 14)?;
     tbl.raw_set("ICASE", ReFlag(RE_FLAG_ICASE))?;
     tbl.raw_set("NOSUB", ReFlag(RE_FLAG_NOSUB))?;
     tbl.raw_set("NEWLINE_ALT", ReFlag(RE_FLAG_NEWLINE_ALT))?;
-    tbl.raw_set("NOT_BOL", ReFlag(8))?;
-    tbl.raw_set("NOT_EOL", ReFlag(16))?;
-    register_re_search(&tbl, lua)?;
-    register_re_transform(&tbl, lua)?;
+    tbl.raw_set("NOT_BOL", ReFlag(RE_FLAG_NOT_BOL))?;
+    tbl.raw_set("NOT_EOL", ReFlag(RE_FLAG_NOT_EOL))?;
+    register_re_search(&tbl, lua, runtime)?;
+    register_re_transform(&tbl, lua, runtime)?;
     Ok(tbl)
 }
 
-fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
+fn register_re_search(
+    tbl: &Table,
+    lua: &Lua,
+    runtime: &Rc<RefCell<RuntimeState>>,
+) -> mlua::Result<()> {
+    let rt_c = Rc::clone(runtime);
     tbl.raw_set(
         "compile",
-        lua.create_function(|_, args: Variadic<Value>| {
+        lua.create_function(move |_, args: Variadic<Value>| {
+            check_re_runtime(&rt_c)?;
             let mut it = args.into_iter();
             let Some(Value::String(pat_s)) = it.next() else {
                 return Err(mlua::Error::RuntimeError(
@@ -1081,12 +1384,14 @@ fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             Ok(CompiledRegex {
                 rx,
                 nosub: (flags & RE_FLAG_NOSUB) != 0,
+                runtime: Rc::clone(&rt_c),
             })
         })?,
     )?;
+    let find_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "find",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1096,12 +1401,14 @@ fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_find_lua(lua, &rx, &s.to_str()?)
+            regex_find_lua(lua, &find_runtime, &rx, &s.to_str()?)
         })?,
     )?;
+    let match_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "match",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
+            check_re_runtime(&match_runtime)?;
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1114,9 +1421,10 @@ fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             regex_match_lua(lua, &rx, (flags & RE_FLAG_NOSUB) != 0, &s.to_str()?, None)
         })?,
     )?;
+    let iter_find_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "gfind",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1126,12 +1434,13 @@ fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_gfind_iter(lua, &rx, &s.to_str()?)
+            regex_gfind_iter(lua, &iter_find_runtime, &rx, &s.to_str()?)
         })?,
     )?;
+    let iter_match_runtime = Rc::clone(runtime);
     tbl.raw_set(
         "gmatch",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1141,15 +1450,26 @@ fn register_re_search(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             };
             let flags = parse_re_flags(&vals[2..]);
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_gmatch_iter(lua, &rx, &s.to_str()?)
+            regex_gmatch_iter(
+                lua,
+                &iter_match_runtime,
+                &rx,
+                (flags & RE_FLAG_NOSUB) != 0,
+                &s.to_str()?,
+            )
         })?,
     )
 }
 
-fn register_re_transform(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
+fn register_re_transform(
+    tbl: &Table,
+    lua: &Lua,
+    runtime: &Rc<RefCell<RuntimeState>>,
+) -> mlua::Result<()> {
+    let rt_s = Rc::clone(runtime);
     tbl.raw_set(
         "sub",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat)), Some(repl)) =
                 (vals.first(), vals.get(1), vals.get(2))
@@ -1167,14 +1487,15 @@ fn register_re_transform(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
                 None => (None, 0),
             };
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            let (out, cnt) = regex_sub_lua(lua, &rx, &s.to_str()?, repl, max_count)?;
+            let (out, cnt) = regex_sub_lua(lua, &rt_s, &rx, &s.to_str()?, repl, max_count)?;
             #[allow(clippy::cast_possible_wrap)]
             Ok((out, cnt as i64))
         })?,
     )?;
+    let rt_sp = Rc::clone(runtime);
     tbl.raw_set(
         "split",
-        lua.create_function(|lua, args: Variadic<Value>| {
+        lua.create_function(move |lua, args: Variadic<Value>| {
             let vals: Vec<Value> = args.into_iter().collect();
             let (Some(Value::String(s)), Some(Value::String(pat))) = (vals.first(), vals.get(1))
             else {
@@ -1201,7 +1522,7 @@ fn register_re_transform(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
                 0
             };
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
-            regex_split_lua(lua, &rx, &s.to_str()?, skip_empty, max_split)
+            regex_split_lua(lua, &rt_sp, &rx, &s.to_str()?, skip_empty, max_split)
         })?,
     )
 }
@@ -2713,6 +3034,40 @@ fn install_abort_wrappers(
     Ok(())
 }
 
+fn check_table_budget_tick(rt: &Rc<RefCell<RuntimeState>>, ops: u64) -> mlua::Result<()> {
+    if let Ok(mut st) = rt.try_borrow_mut() {
+        if st.is_cancelled() {
+            st.aborted = true;
+            return Err(mlua::Error::external(CancelledSentinel));
+        }
+        if st.aborted {
+            return Err(st.abort_lua_error());
+        }
+        if ops.trailing_zeros() >= 10 {
+            st.instructions_executed = st.instructions_executed.saturating_add(1_024);
+            if st.instructions_executed > st.max_instructions {
+                st.aborted = true;
+                let msg = format!(
+                    "sandbox instruction budget exceeded ({})",
+                    st.max_instructions
+                );
+                st.abort_reason.get_or_insert_with(|| msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
+            }
+            if st.total_exec_elapsed() > st.max_wall_time {
+                st.aborted = true;
+                let msg = format!(
+                    "sandbox wall-clock timeout exceeded ({:?})",
+                    st.max_wall_time
+                );
+                st.abort_reason.get_or_insert_with(|| msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn install_safe_stdlib_dos_guards(
     lua: &Lua,
@@ -2788,14 +3143,22 @@ fn install_safe_stdlib_dos_guards(
                 })?,
             )?;
         }
+        str_tbl.raw_set("dump", Value::Nil)?;
         install_safe_string_patterns(lua, &str_tbl, runtime)?;
     }
 
+    lua.load("local mt = getmetatable(\"\"); if type(mt) == \"table\" then if type(mt.__index) == \"table\" then mt.__index.dump = nil end; mt.__metatable = false end")
+        .set_name("=sandbox_lock_string_mt")
+        .set_mode(ChunkMode::Text)
+        .exec()?;
+
     if let Ok(tbl_tbl) = globals.raw_get::<Table>("table") {
         if let Ok(Value::Function(orig_insert)) = tbl_tbl.raw_get::<Value>("insert") {
+            let ins_rt = Rc::clone(runtime);
             tbl_tbl.raw_set(
                 "insert",
                 lua.create_function(move |lua, args: Variadic<Value>| {
+                    check_re_runtime(&ins_rt)?;
                     let vals: Vec<Value> = args.into_iter().collect();
                     if let Some(Value::Table(t)) = vals.first() {
                         let len = t.raw_len();
@@ -2831,16 +3194,142 @@ fn install_safe_stdlib_dos_guards(
             )?;
         }
 
+        if let Ok(Value::Function(orig_remove)) = tbl_tbl.raw_get::<Value>("remove") {
+            let rem_rt = Rc::clone(runtime);
+            tbl_tbl.raw_set(
+                "remove",
+                lua.create_function(move |lua, args: Variadic<Value>| {
+                    check_re_runtime(&rem_rt)?;
+                    let vals: Vec<Value> = args.into_iter().collect();
+                    if let Some(Value::Table(t)) = vals.first() {
+                        let len = t.raw_len();
+                        if len > MAX_SAFE_TABLE_LEN {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "table.remove table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                            )));
+                        }
+                        if vals.len() >= 2 && !matches!(vals[1], Value::Nil) {
+                            let Some(pos_f) = lua.coerce_number(vals[1].clone())? else {
+                                return Err(mlua::Error::RuntimeError(
+                                    "bad argument #2 to 'remove' (number expected)".to_owned(),
+                                ));
+                            };
+                            if !pos_f.is_finite() {
+                                return Err(mlua::Error::RuntimeError(
+                                    "table.remove position must be finite".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    orig_remove.call::<MultiValue>(MultiValue::from_vec(vals))
+                })?,
+            )?;
+        }
+
+        if let Ok(Value::Function(orig_concat)) = tbl_tbl.raw_get::<Value>("concat") {
+            let cat_rt = Rc::clone(runtime);
+            tbl_tbl.raw_set(
+                "concat",
+                lua.create_function(move |lua, args: Variadic<Value>| {
+                    check_re_runtime(&cat_rt)?;
+                    let vals: Vec<Value> = args.into_iter().collect();
+                    if let Some(Value::Table(t)) = vals.first() {
+                        let raw_len = t.raw_len();
+                        let sep_len = match vals.get(1) {
+                            None | Some(Value::Nil) => 0usize,
+                            Some(v) => lua
+                                .coerce_string(v.clone())?
+                                .map_or(0, |s| s.as_bytes().len()),
+                        };
+                        if sep_len > MAX_STRING_REP_BYTES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "table.concat separator exceeds {} MiB limit",
+                                MAX_STRING_REP_BYTES / (1024 * 1024)
+                            )));
+                        }
+                        let i_start: i64 = match vals.get(2) {
+                            None | Some(Value::Nil) => 1,
+                            Some(v) => {
+                                let Some(f) = lua.coerce_number(v.clone())? else {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "bad argument #3 to 'concat' (number expected)".to_owned(),
+                                    ));
+                                };
+                                if !f.is_finite() {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "table.concat start index must be finite".to_owned(),
+                                    ));
+                                }
+                                #[allow(clippy::cast_possible_truncation)]
+                                {
+                                    f.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                                }
+                            }
+                        };
+                        let j_end: i64 = match vals.get(3) {
+                            None | Some(Value::Nil) => i64::try_from(raw_len).unwrap_or(i64::MAX),
+                            Some(v) => {
+                                let Some(f) = lua.coerce_number(v.clone())? else {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "bad argument #4 to 'concat' (number expected)".to_owned(),
+                                    ));
+                                };
+                                if !f.is_finite() {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "table.concat end index must be finite".to_owned(),
+                                    ));
+                                }
+                                #[allow(clippy::cast_possible_truncation)]
+                                {
+                                    f.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                                }
+                            }
+                        };
+                        if i_start <= j_end {
+                            let span = i128::from(j_end) - i128::from(i_start) + 1;
+                            if span > MAX_SAFE_TABLE_LEN as i128 {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.concat range {span} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                            let mut est_bytes = 0usize;
+                            let mut ops = 0u64;
+                            for k in i_start..=j_end {
+                                ops = ops.wrapping_add(1);
+                                check_table_budget_tick(&cat_rt, ops)?;
+                                let item_len = match t.raw_get::<Value>(k)? {
+                                    Value::String(s) => s.as_bytes().len(),
+                                    Value::Integer(_) | Value::Number(_) => 24,
+                                    other => {
+                                        return Err(mlua::Error::RuntimeError(format!(
+                                            "invalid value ({}) at index {k} in table for 'concat'",
+                                            other.type_name()
+                                        )));
+                                    }
+                                };
+                                let sep_add = if k < j_end { sep_len } else { 0 };
+                                est_bytes =
+                                    est_bytes.saturating_add(item_len).saturating_add(sep_add);
+                                if est_bytes > MAX_STRING_REP_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "table.concat output exceeds {} MiB limit",
+                                        MAX_STRING_REP_BYTES / (1024 * 1024)
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    orig_concat.call::<MultiValue>(MultiValue::from_vec(vals))
+                })?,
+            )?;
+        }
+
         if let Ok(Value::Function(orig_sort)) = tbl_tbl.raw_get::<Value>("sort") {
             let sort_rt = Rc::clone(runtime);
             tbl_tbl.raw_set(
                 "sort",
                 lua.create_function(move |lua, args: Variadic<Value>| {
-                    if let Ok(st) = sort_rt.try_borrow()
-                        && (st.aborted || st.is_cancelled())
-                    {
-                        return Err(st.abort_lua_error());
-                    }
+                    check_re_runtime(&sort_rt)?;
                     let mut vals: Vec<Value> = args.into_iter().collect();
                     if let Some(Value::Table(t)) = vals.first() {
                         let len = t.raw_len();
@@ -2856,37 +3345,7 @@ fn install_safe_stdlib_dos_guards(
                         let wrapped_comp =
                             lua.create_function_mut(move |_, (a, b): (Value, Value)| {
                                 cmp_ops = cmp_ops.wrapping_add(1);
-                                if let Ok(mut st) = cmp_rt.try_borrow_mut() {
-                                    if st.is_cancelled() {
-                                        st.aborted = true;
-                                        return Err(mlua::Error::external(CancelledSentinel));
-                                    }
-                                    if st.aborted {
-                                        return Err(st.abort_lua_error());
-                                    }
-                                    if cmp_ops.trailing_zeros() >= 10 {
-                                        st.instructions_executed =
-                                            st.instructions_executed.saturating_add(1_024);
-                                        if st.instructions_executed > st.max_instructions {
-                                            st.aborted = true;
-                                            let msg = format!(
-                                                "sandbox instruction budget exceeded ({})",
-                                                st.max_instructions
-                                            );
-                                            st.abort_reason.get_or_insert_with(|| msg.clone());
-                                            return Err(mlua::Error::RuntimeError(msg));
-                                        }
-                                        if st.total_exec_elapsed() > st.max_wall_time {
-                                            st.aborted = true;
-                                            let msg = format!(
-                                                "sandbox wall-clock timeout exceeded ({:?})",
-                                                st.max_wall_time
-                                            );
-                                            st.abort_reason.get_or_insert_with(|| msg.clone());
-                                            return Err(mlua::Error::RuntimeError(msg));
-                                        }
-                                    }
-                                }
+                                check_table_budget_tick(&cmp_rt, cmp_ops)?;
                                 comp.call::<Value>((a, b))
                             })?;
                         vals[1] = Value::Function(wrapped_comp);
@@ -2896,16 +3355,48 @@ fn install_safe_stdlib_dos_guards(
             )?;
         }
 
+        if let Ok(Value::Function(orig_foreach)) = tbl_tbl.raw_get::<Value>("foreach") {
+            let fe_rt = Rc::clone(runtime);
+            tbl_tbl.raw_set(
+                "foreach",
+                lua.create_function(move |lua, args: Variadic<Value>| {
+                    check_re_runtime(&fe_rt)?;
+                    let mut vals: Vec<Value> = args.into_iter().collect();
+                    if let Some(Value::Table(t)) = vals.first() {
+                        let len = t.raw_len();
+                        if len > MAX_SAFE_TABLE_LEN {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "table.foreach table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                            )));
+                        }
+                    }
+                    if let Some(Value::Function(cb)) = vals.get(1).cloned() {
+                        let cb_rt = Rc::clone(&fe_rt);
+                        let mut cb_ops = 0u64;
+                        let wrapped_cb =
+                            lua.create_function_mut(move |_, cb_args: Variadic<Value>| {
+                                cb_ops = cb_ops.wrapping_add(1);
+                                if cb_ops > MAX_SAFE_TABLE_LEN as u64 {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "table.foreach iteration count exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                    )));
+                                }
+                                check_table_budget_tick(&cb_rt, cb_ops)?;
+                                cb.call::<MultiValue>(MultiValue::from_iter(cb_args))
+                            })?;
+                        vals[1] = Value::Function(wrapped_cb);
+                    }
+                    orig_foreach.call::<MultiValue>(MultiValue::from_vec(vals))
+                })?,
+            )?;
+        }
+
         if let Ok(Value::Function(orig_foreachi)) = tbl_tbl.raw_get::<Value>("foreachi") {
             let fe_rt = Rc::clone(runtime);
             tbl_tbl.raw_set(
                 "foreachi",
                 lua.create_function(move |lua, args: Variadic<Value>| {
-                    if let Ok(st) = fe_rt.try_borrow()
-                        && (st.aborted || st.is_cancelled())
-                    {
-                        return Err(st.abort_lua_error());
-                    }
+                    check_re_runtime(&fe_rt)?;
                     let mut vals: Vec<Value> = args.into_iter().collect();
                     if let Some(Value::Table(t)) = vals.first() {
                         let len = t.raw_len();
@@ -2921,42 +3412,34 @@ fn install_safe_stdlib_dos_guards(
                         let wrapped_cb =
                             lua.create_function_mut(move |_, cb_args: Variadic<Value>| {
                                 cb_ops = cb_ops.wrapping_add(1);
-                                if let Ok(mut st) = cb_rt.try_borrow_mut() {
-                                    if st.is_cancelled() {
-                                        st.aborted = true;
-                                        return Err(mlua::Error::external(CancelledSentinel));
-                                    }
-                                    if st.aborted {
-                                        return Err(st.abort_lua_error());
-                                    }
-                                    if cb_ops.trailing_zeros() >= 10 {
-                                        st.instructions_executed =
-                                            st.instructions_executed.saturating_add(1_024);
-                                        if st.instructions_executed > st.max_instructions {
-                                            st.aborted = true;
-                                            let msg = format!(
-                                                "sandbox instruction budget exceeded ({})",
-                                                st.max_instructions
-                                            );
-                                            st.abort_reason.get_or_insert_with(|| msg.clone());
-                                            return Err(mlua::Error::RuntimeError(msg));
-                                        }
-                                        if st.total_exec_elapsed() > st.max_wall_time {
-                                            st.aborted = true;
-                                            let msg = format!(
-                                                "sandbox wall-clock timeout exceeded ({:?})",
-                                                st.max_wall_time
-                                            );
-                                            st.abort_reason.get_or_insert_with(|| msg.clone());
-                                            return Err(mlua::Error::RuntimeError(msg));
-                                        }
-                                    }
-                                }
+                                check_table_budget_tick(&cb_rt, cb_ops)?;
                                 cb.call::<MultiValue>(MultiValue::from_iter(cb_args))
                             })?;
                         vals[1] = Value::Function(wrapped_cb);
                     }
                     orig_foreachi.call::<MultiValue>(MultiValue::from_vec(vals))
+                })?,
+            )?;
+        }
+
+        if let Ok(Value::Function(orig_maxn)) = tbl_tbl.raw_get::<Value>("maxn") {
+            let maxn_rt = Rc::clone(runtime);
+            tbl_tbl.raw_set(
+                "maxn",
+                lua.create_function(move |_, args: Variadic<Value>| {
+                    check_re_runtime(&maxn_rt)?;
+                    let vals: Vec<Value> = args.into_iter().collect();
+                    if let Some(Value::Table(t)) = vals.first() {
+                        let len = t.raw_len();
+                        if len > MAX_SAFE_TABLE_LEN {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "table.maxn table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                            )));
+                        }
+                    }
+                    let res = orig_maxn.call::<MultiValue>(MultiValue::from_vec(vals))?;
+                    check_re_runtime(&maxn_rt)?;
+                    Ok(res)
                 })?,
             )?;
         }
@@ -3022,7 +3505,7 @@ pub(crate) fn install_aegisub_runtime(
     install_abort_wrappers(lua, &globals, runtime)?;
     install_bit_library(lua)?;
     let unicode_tbl = build_unicode_table(lua)?;
-    let re_tbl = build_re_table(lua)?;
+    let re_tbl = build_re_table(lua, runtime)?;
     let karaskel_tbl = build_karaskel_table(lua, runtime)?;
     lua.load(UTILS_LUA_SRC)
         .set_name("utils.lua")
@@ -3317,12 +3800,8 @@ fn install_media_and_clipboard(
                     "include '{name}' not found in allowed include directories"
                 )));
             };
-            {
-                let mut st = include_rt.borrow_mut();
-                if st.loaded_includes.contains(&path) {
-                    return Ok(Value::Boolean(true));
-                }
-                st.loaded_includes.insert(path.clone());
+            if include_rt.borrow().loaded_includes.contains(&path) {
+                return Ok(Value::Boolean(true));
             }
             let src = fs::read_to_string(&path).map_err(|e| {
                 mlua::Error::external(AutomationError::Io {
@@ -3335,10 +3814,19 @@ fn install_media_and_clipboard(
                     format!("blocked binary bytecode include: '{name}'"),
                 )));
             }
-            lua.load(&src)
+            include_rt.borrow_mut().loaded_includes.insert(path.clone());
+            match lua
+                .load(&src)
                 .set_name(name)
                 .set_mode(ChunkMode::Text)
                 .call::<Value>(())
+            {
+                Ok(val) => Ok(val),
+                Err(err) => {
+                    include_rt.borrow_mut().loaded_includes.remove(&path);
+                    Err(err)
+                }
+            }
         })?,
     )?;
 

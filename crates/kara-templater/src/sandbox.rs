@@ -12,6 +12,10 @@ use mlua::{HookTriggers, Lua, MultiValue, Table, Value, Variadic, VmState};
 use crate::lua_pattern::{KaraPatternRuntime, install_safe_string_patterns};
 use crate::{EngineConfig, KaraError, LineControl, RetimeMode, VideoContext, apply_retime_ctl};
 
+const MAX_STRING_REP_COUNT: i64 = 1_000_000;
+const MAX_STRING_REP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SAFE_TABLE_LEN: usize = 1_000_000;
+
 const RECALL_HELPERS_LUA: &str = r#"
 recall = setmetatable({}, {
     __call = function(t, name, default)
@@ -372,6 +376,7 @@ pub(crate) struct SandboxState {
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
     pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
     flags: Rc<LazyFlags>,
+    pattern_rt: KaraPatternRuntime,
 }
 
 impl SandboxState {
@@ -398,12 +403,12 @@ struct LazyLoaderCtx {
     font_bytes: Arc<HashMap<String, Vec<u8>>>,
     font_loader: Option<crate::FontBytesLoader>,
     logs: Rc<RefCell<Vec<String>>>,
-    cancelled: Rc<Cell<bool>>,
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
     pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
     ctl_state: Rc<RefCell<LineControl>>,
     line_tbl: Option<Table>,
     flags: Rc<LazyFlags>,
+    pattern_rt: KaraPatternRuntime,
 }
 
 #[derive(Clone)]
@@ -802,16 +807,17 @@ fn ensure_aegisub(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
     let debug_tbl = lua.create_table_with_capacity(0, 1)?;
     debug_tbl.raw_set("out", ae_debug_out.clone())?;
 
-    let cancel_flag = Rc::clone(&ctx.cancelled);
+    let cancel_rt = ctx.pattern_rt.clone();
     let ae_cancel = lua.create_function(move |_, ()| -> Result<(), mlua::Error> {
-        cancel_flag.set(true);
+        cancel_rt.cancelled.set(true);
+        cancel_rt.aborted.store(true, Ordering::Relaxed);
         Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()))
     })?;
 
     let progress_tbl = lua.create_table_with_capacity(0, 4)?;
     let noop_str = lua.create_function(|_, _v: Variadic<Value>| Ok(()))?;
-    let cancel_check = Rc::clone(&ctx.cancelled);
-    let is_cancelled_fn = lua.create_function(move |_, ()| Ok(cancel_check.get()))?;
+    let cancel_check = ctx.pattern_rt.clone();
+    let is_cancelled_fn = lua.create_function(move |_, ()| Ok(cancel_check.is_cancelled_flag()))?;
     progress_tbl.raw_set("task", noop_str.clone())?;
     progress_tbl.raw_set("set", noop_str.clone())?;
     progress_tbl.raw_set("title", noop_str)?;
@@ -1114,8 +1120,438 @@ fn materialize_all_lazy_globals(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<
     Ok(())
 }
 
+#[inline]
+fn check_table_budget_tick(rt: &KaraPatternRuntime, ops: u64) -> mlua::Result<()> {
+    if ops.trailing_zeros() >= 10 {
+        rt.charge_periodic()
+    } else {
+        rt.check_not_aborted()
+    }
+}
+
 #[allow(clippy::too_many_lines)]
+fn install_safe_string_and_table_guards(
+    lua: &Lua,
+    globals: &Table,
+    rt: &KaraPatternRuntime,
+) -> Result<(), KaraError> {
+    if let Ok(str_tbl) = globals.raw_get::<Table>("string") {
+        if let Ok(Value::Function(orig_rep)) = str_tbl.raw_get::<Value>("rep") {
+            let rep_rt = rt.clone();
+            str_tbl
+                .raw_set(
+                    "rep",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        rep_rt.check_not_aborted()?;
+                        let vals: Vec<Value> = args.into_iter().collect();
+                        let s_val = vals.first().cloned().unwrap_or(Value::Nil);
+                        let Some(s_str) = lua.coerce_string(s_val)? else {
+                            return Err(mlua::Error::RuntimeError(
+                                "bad argument #1 to 'rep' (string expected)".to_owned(),
+                            ));
+                        };
+                        let n_val = vals.get(1).cloned().unwrap_or(Value::Nil);
+                        let Some(n_f) = lua.coerce_number(n_val)? else {
+                            return Err(mlua::Error::RuntimeError(
+                                "bad argument #2 to 'rep' (number expected)".to_owned(),
+                            ));
+                        };
+                        if !n_f.is_finite() {
+                            return Err(mlua::Error::RuntimeError(
+                                "string.rep count must be finite".to_owned(),
+                            ));
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = if n_f >= (i64::MAX as f64) {
+                            i64::MAX
+                        } else if n_f <= (i64::MIN as f64) {
+                            i64::MIN
+                        } else {
+                            n_f.trunc() as i64
+                        };
+                        if n <= 0 {
+                            return Ok(Value::String(lua.create_string("")?));
+                        }
+                        let sep_opt = match vals.get(2) {
+                            None | Some(Value::Nil) => None,
+                            Some(v) => Some(lua.coerce_string(v.clone())?.ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "bad argument #3 to 'rep' (string expected)".to_owned(),
+                                )
+                            })?),
+                        };
+                        let s_len = s_str.as_bytes().len();
+                        let sep_len = sep_opt.as_ref().map_or(0, |sep| sep.as_bytes().len());
+                        if s_len == 0 && (sep_len == 0 || n <= 1) {
+                            return Ok(Value::String(lua.create_string("")?));
+                        }
+                        if n > MAX_STRING_REP_COUNT {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.rep count {n} exceeds limit {MAX_STRING_REP_COUNT}"
+                            )));
+                        }
+                        let n_u = u128::try_from(n).unwrap_or(0);
+                        let total_bytes =
+                            n_u * (s_len as u128) + (n_u.saturating_sub(1)) * (sep_len as u128);
+                        if total_bytes > (MAX_STRING_REP_BYTES as u128) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.rep output exceeds {} MiB limit",
+                                MAX_STRING_REP_BYTES / (1024 * 1024)
+                            )));
+                        }
+                        if let Some(sep) = sep_opt {
+                            orig_rep.call::<Value>((s_str, n, sep))
+                        } else {
+                            orig_rep.call::<Value>((s_str, n))
+                        }
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+        str_tbl
+            .raw_set("dump", Value::Nil)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    }
+
+    // Lock the shared metatable on Lua strings (`getmetatable("")`) and strip `dump`.
+    lua.load("local mt = getmetatable(\"\"); if type(mt) == \"table\" then if type(mt.__index) == \"table\" then mt.__index.dump = nil end; mt.__metatable = false end")
+        .set_name("=kara_lock_string_mt")
+        .set_mode(mlua::chunk::ChunkMode::Text)
+        .exec()
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+
+    if let Ok(tbl_tbl) = globals.raw_get::<Table>("table") {
+        if let Ok(Value::Function(orig_insert)) = tbl_tbl.raw_get::<Value>("insert") {
+            let ins_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "insert",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        ins_rt.check_not_aborted()?;
+                        let vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.insert table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                            if vals.len() == 3 {
+                                let pos_val = vals[1].clone();
+                                let Some(pos_f) = lua.coerce_number(pos_val)? else {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "bad argument #2 to 'insert' (number expected)".to_owned(),
+                                    ));
+                                };
+                                if !pos_f.is_finite() {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "table.insert position must be finite".to_owned(),
+                                    ));
+                                }
+                                let pos = pos_f.trunc();
+                                #[allow(clippy::cast_precision_loss)]
+                                if pos < 1.0 || pos > ((len + 1) as f64) {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "table.insert position out of range (1..={})",
+                                        len + 1
+                                    )));
+                                }
+                            }
+                        }
+                        orig_insert.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_remove)) = tbl_tbl.raw_get::<Value>("remove") {
+            let rem_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "remove",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        rem_rt.check_not_aborted()?;
+                        let vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.remove table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                            if vals.len() >= 2 && !matches!(vals[1], Value::Nil) {
+                                let Some(pos_f) = lua.coerce_number(vals[1].clone())? else {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "bad argument #2 to 'remove' (number expected)".to_owned(),
+                                    ));
+                                };
+                                if !pos_f.is_finite() {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "table.remove position must be finite".to_owned(),
+                                    ));
+                                }
+                            }
+                        }
+                        orig_remove.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_concat)) = tbl_tbl.raw_get::<Value>("concat") {
+            let cat_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "concat",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        cat_rt.check_not_aborted()?;
+                        let vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let raw_len = t.raw_len();
+                            let sep_len = match vals.get(1) {
+                                None | Some(Value::Nil) => 0usize,
+                                Some(v) => lua
+                                    .coerce_string(v.clone())?
+                                    .map_or(0, |s| s.as_bytes().len()),
+                            };
+                            if sep_len > MAX_STRING_REP_BYTES {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.concat separator exceeds {} MiB limit",
+                                    MAX_STRING_REP_BYTES / (1024 * 1024)
+                                )));
+                            }
+                            let i_start: i64 = match vals.get(2) {
+                                None | Some(Value::Nil) => 1,
+                                Some(v) => {
+                                    let Some(f) = lua.coerce_number(v.clone())? else {
+                                        return Err(mlua::Error::RuntimeError(
+                                            "bad argument #3 to 'concat' (number expected)"
+                                                .to_owned(),
+                                        ));
+                                    };
+                                    if !f.is_finite() {
+                                        return Err(mlua::Error::RuntimeError(
+                                            "table.concat start index must be finite".to_owned(),
+                                        ));
+                                    }
+                                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                                    {
+                                        f.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                                    }
+                                }
+                            };
+                            let j_end: i64 = match vals.get(3) {
+                                None | Some(Value::Nil) => {
+                                    i64::try_from(raw_len).unwrap_or(i64::MAX)
+                                }
+                                Some(v) => {
+                                    let Some(f) = lua.coerce_number(v.clone())? else {
+                                        return Err(mlua::Error::RuntimeError(
+                                            "bad argument #4 to 'concat' (number expected)"
+                                                .to_owned(),
+                                        ));
+                                    };
+                                    if !f.is_finite() {
+                                        return Err(mlua::Error::RuntimeError(
+                                            "table.concat end index must be finite".to_owned(),
+                                        ));
+                                    }
+                                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                                    {
+                                        f.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                                    }
+                                }
+                            };
+                            if i_start <= j_end {
+                                let span = i128::from(j_end) - i128::from(i_start) + 1;
+                                if span > MAX_SAFE_TABLE_LEN as i128 {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "table.concat range {span} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                    )));
+                                }
+                                let mut est_bytes = 0usize;
+                                let mut ops = 0u64;
+                                for k in i_start..=j_end {
+                                    ops = ops.wrapping_add(1);
+                                    check_table_budget_tick(&cat_rt, ops)?;
+                                    let item_len = match t.raw_get::<Value>(k)? {
+                                        Value::String(s) => s.as_bytes().len(),
+                                        Value::Integer(_) | Value::Number(_) => 24,
+                                        other => {
+                                            return Err(mlua::Error::RuntimeError(format!(
+                                                "invalid value ({}) at index {k} in table for 'concat'",
+                                                other.type_name()
+                                            )));
+                                        }
+                                    };
+                                    let sep_add = if k < j_end { sep_len } else { 0 };
+                                    est_bytes =
+                                        est_bytes.saturating_add(item_len).saturating_add(sep_add);
+                                    if est_bytes > MAX_STRING_REP_BYTES {
+                                        return Err(mlua::Error::RuntimeError(format!(
+                                            "table.concat output exceeds {} MiB limit",
+                                            MAX_STRING_REP_BYTES / (1024 * 1024)
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        orig_concat.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_sort)) = tbl_tbl.raw_get::<Value>("sort") {
+            let sort_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "sort",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        sort_rt.check_not_aborted()?;
+                        let mut vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.sort table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                        }
+                        if let Some(Value::Function(comp)) = vals.get(1).cloned() {
+                            let cmp_rt = sort_rt.clone();
+                            let mut cmp_ops = 0u64;
+                            let wrapped_comp =
+                                lua.create_function_mut(move |_, (a, b): (Value, Value)| {
+                                    cmp_ops = cmp_ops.wrapping_add(1);
+                                    check_table_budget_tick(&cmp_rt, cmp_ops)?;
+                                    comp.call::<Value>((a, b))
+                                })?;
+                            vals[1] = Value::Function(wrapped_comp);
+                        }
+                        orig_sort.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_foreach)) = tbl_tbl.raw_get::<Value>("foreach") {
+            let fe_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "foreach",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        fe_rt.check_not_aborted()?;
+                        let mut vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.foreach table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                        }
+                        if let Some(Value::Function(cb)) = vals.get(1).cloned() {
+                            let cb_rt = fe_rt.clone();
+                            let mut cb_ops = 0u64;
+                            let wrapped_cb =
+                                lua.create_function_mut(move |_, cb_args: Variadic<Value>| {
+                                    cb_ops = cb_ops.wrapping_add(1);
+                                    if cb_ops > MAX_SAFE_TABLE_LEN as u64 {
+                                        return Err(mlua::Error::RuntimeError(format!(
+                                            "table.foreach iteration count exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                        )));
+                                    }
+                                    check_table_budget_tick(&cb_rt, cb_ops)?;
+                                    cb.call::<MultiValue>(MultiValue::from_iter(cb_args))
+                                })?;
+                            vals[1] = Value::Function(wrapped_cb);
+                        }
+                        orig_foreach.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_foreachi)) = tbl_tbl.raw_get::<Value>("foreachi") {
+            let fe_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "foreachi",
+                    lua.create_function(move |lua, args: Variadic<Value>| {
+                        fe_rt.check_not_aborted()?;
+                        let mut vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.foreachi table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                        }
+                        if let Some(Value::Function(cb)) = vals.get(1).cloned() {
+                            let cb_rt = fe_rt.clone();
+                            let mut cb_ops = 0u64;
+                            let wrapped_cb =
+                                lua.create_function_mut(move |_, cb_args: Variadic<Value>| {
+                                    cb_ops = cb_ops.wrapping_add(1);
+                                    check_table_budget_tick(&cb_rt, cb_ops)?;
+                                    cb.call::<MultiValue>(MultiValue::from_iter(cb_args))
+                                })?;
+                            vals[1] = Value::Function(wrapped_cb);
+                        }
+                        orig_foreachi.call::<MultiValue>(MultiValue::from_vec(vals))
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+
+        if let Ok(Value::Function(orig_maxn)) = tbl_tbl.raw_get::<Value>("maxn") {
+            let maxn_rt = rt.clone();
+            tbl_tbl
+                .raw_set(
+                    "maxn",
+                    lua.create_function(move |_, args: Variadic<Value>| {
+                        maxn_rt.check_not_aborted()?;
+                        let vals: Vec<Value> = args.into_iter().collect();
+                        if let Some(Value::Table(t)) = vals.first() {
+                            let len = t.raw_len();
+                            if len > MAX_SAFE_TABLE_LEN {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "table.maxn table length {len} exceeds limit {MAX_SAFE_TABLE_LEN}"
+                                )));
+                            }
+                        }
+                        let res = orig_maxn.call::<MultiValue>(MultiValue::from_vec(vals))?;
+                        maxn_rt.check_not_aborted()?;
+                        Ok(res)
+                    })
+                    .map_err(|e| KaraError::SandboxInit(e.to_string()))?,
+                )
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState), KaraError> {
+    create_sandbox_with_cancel(config, config.cancel.clone())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn create_sandbox_with_cancel(
+    config: &EngineConfig,
+    ext_cancel: Option<Arc<AtomicBool>>,
+) -> Result<(Lua, SandboxState), KaraError> {
     let lua = Lua::new_with(
         mlua::StdLib::TABLE | mlua::StdLib::STRING | mlua::StdLib::MATH,
         mlua::LuaOptions::default(),
@@ -1182,6 +1618,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         max_inst,
         timeout,
         cancelled: Rc::clone(&cancelled),
+        ext_cancel,
     };
 
     // Patch `math.random` in Rust (handles `< 1 => 0` and inverted `a > b` swaps) with zero Lua
@@ -1257,24 +1694,16 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         let _ = tbl_tbl.set_metatable(Some(tbl_mt));
     }
 
+    install_safe_string_and_table_guards(&lua, &globals, &pattern_rt)?;
+
     for fn_name in ["pcall", "xpcall"] {
         if let Ok(Value::Function(orig)) = globals.raw_get::<Value>(fn_name) {
-            let aborted_c = Arc::clone(&aborted);
+            let rt_c = pattern_rt.clone();
             let wrapped = lua
                 .create_function(move |_, args: Variadic<Value>| {
-                    if aborted_c.load(Ordering::Relaxed) {
-                        return Err(mlua::Error::RuntimeError(
-                            "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)"
-                                .to_owned(),
-                        ));
-                    }
+                    rt_c.check_not_aborted()?;
                     let res = orig.call::<MultiValue>(MultiValue::from_iter(args));
-                    if aborted_c.load(Ordering::Relaxed) {
-                        return Err(mlua::Error::RuntimeError(
-                            "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)"
-                                .to_owned(),
-                        ));
-                    }
+                    rt_c.check_not_aborted()?;
                     res
                 })
                 .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
@@ -1282,16 +1711,20 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         }
     }
 
-    let hook_aborted = Arc::clone(&aborted);
+    let hook_rt = pattern_rt.clone();
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         move |_lua, _debug| {
             let count = inst_counter.fetch_add(10_000, Ordering::Relaxed) + 10_000;
-            if hook_aborted.load(Ordering::Relaxed)
+            if hook_rt.is_cancelled_flag() {
+                hook_rt.aborted.store(true, Ordering::Relaxed);
+                return Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()));
+            }
+            if hook_rt.aborted.load(Ordering::Relaxed)
                 || count > max_inst
                 || start_time.elapsed() > timeout
             {
-                hook_aborted.store(true, Ordering::Relaxed);
+                hook_rt.aborted.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
                     "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)".to_owned(),
                 ));
@@ -1318,6 +1751,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
             aegisub_tbl: Rc::new(RefCell::new(None)),
             pending_text_extents: Rc::new(RefCell::new(None)),
             flags,
+            pattern_rt,
         },
     ))
 }
@@ -1508,12 +1942,12 @@ pub(crate) fn install_tenv_helpers(
         font_bytes: Arc::clone(&sb.font_bytes),
         font_loader: sb.font_loader.clone(),
         logs: Rc::clone(&sb.logs),
-        cancelled: Rc::clone(&sb.cancelled),
         aegisub_tbl: Rc::clone(&sb.aegisub_tbl),
         pending_text_extents: Rc::clone(&sb.pending_text_extents),
         ctl_state: Rc::clone(ctl_state),
         line_tbl: line_tbl.clone(),
         flags: Rc::clone(&sb.flags),
+        pattern_rt: sb.pattern_rt.clone(),
     };
 
     if materialize_all {
@@ -1816,10 +2250,10 @@ fn populate_syl_table(
         let _ = tbl.raw_set("height", syl.height);
     }
     if fields & SYL_FIELD_X != 0 {
-        let _ = tbl.raw_set("x", line.left + syl.center);
+        let _ = tbl.raw_set("x", crate::syl_x_coord(line, syl));
     }
     if fields & SYL_FIELD_Y != 0 {
-        let _ = tbl.raw_set("y", line.middle);
+        let _ = tbl.raw_set("y", crate::syl_y_coord(line, None));
     }
     if fields & SYL_FIELD_TEXT != 0 {
         let _ = tbl.raw_set("text", syl_text);
@@ -1944,16 +2378,41 @@ pub(crate) fn set_char_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
-    set_syl_globals_inner(
-        lua,
-        tables,
-        line,
-        char_syl,
-        char_text,
-        syl_fx,
-        karaskel_out,
-        parent_syl.is_none(),
-    );
+    // For `template char` / `code char` (`parent_syl` present), bind `syl` to the character unit
+    // while keeping `basesyl` bound to `parent_syl` (matching Aegisub `basesyl` semantics; callers
+    // restore `syl` via `set_syl_globals` afterwards). For `template line char` (`parent_syl` is
+    // `None`), never overwrite `syl` or `basesyl`; only `char` receives the per-character metrics.
+    if let Some(ps) = parent_syl {
+        if tables.usage.need_basesyl
+            && let Some(ref basesyl_tbl) = tables.basesyl
+        {
+            let ps_text = karaskel_out.syllable_text(ps);
+            let ps_fx = karaskel_out.syllable_fx(ps);
+            let style_tbl = tables.current_style_tbl.borrow();
+            let style_ref = style_tbl.as_ref();
+            populate_syl_table(
+                lua,
+                basesyl_tbl,
+                line,
+                ps,
+                ps_text,
+                ps_fx,
+                style_ref,
+                karaskel_out,
+                SYL_FIELD_ALL,
+            );
+        }
+        set_syl_globals_inner(
+            lua,
+            tables,
+            line,
+            char_syl,
+            char_text,
+            syl_fx,
+            karaskel_out,
+            false,
+        );
+    }
     if !tables.usage.need_char {
         return;
     }
@@ -1977,18 +2436,8 @@ pub(crate) fn set_char_globals(
     let _ = char_tbl.raw_set("bottom", line.bottom);
     let _ = char_tbl.raw_set("width", char_syl.width);
     let _ = char_tbl.raw_set("height", char_syl.height);
-    let char_x = match line.alignment {
-        1 | 4 | 7 => line.left + char_syl.left,
-        3 | 6 | 9 => line.left + char_syl.right,
-        _ => line.left + char_syl.center,
-    };
-    let char_y = match line.alignment {
-        7..=9 => line.top,
-        4..=6 => line.middle,
-        _ => line.bottom,
-    };
-    let _ = char_tbl.raw_set("x", char_x);
-    let _ = char_tbl.raw_set("y", char_y);
+    let _ = char_tbl.raw_set("x", crate::syl_x_coord(line, char_syl));
+    let _ = char_tbl.raw_set("y", crate::syl_y_coord(line, None));
     let _ = char_tbl.raw_set("text", char_text);
     let _ = char_tbl.raw_set("text_stripped", char_text);
     let _ = char_tbl.raw_set("inline_fx", syl_fx);
@@ -1998,21 +2447,6 @@ pub(crate) fn set_char_globals(
     if let Some(ps) = parent_syl {
         let ps_text = karaskel_out.syllable_text(ps);
         let ps_fx = karaskel_out.syllable_fx(ps);
-        if tables.usage.need_basesyl
-            && let Some(ref basesyl_tbl) = tables.basesyl
-        {
-            populate_syl_table(
-                lua,
-                basesyl_tbl,
-                line,
-                ps,
-                ps_text,
-                ps_fx,
-                style_ref,
-                karaskel_out,
-                SYL_FIELD_ALL,
-            );
-        }
         if let Some(ref ps_tbl) = tables.char_parent_syl_tbl {
             populate_syl_table(
                 lua,

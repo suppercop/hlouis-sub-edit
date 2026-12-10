@@ -162,6 +162,7 @@ pub struct Palette {
     pub grid_zebra_bg: Rgba8,
     pub grid_comment_bg: Rgba8,
     pub grid_selected_bg: Rgba8,
+    pub grid_selected_comment_bg: Rgba8,
     pub grid_active_bg: Rgba8,
     pub grid_overlap: Rgba8,
     pub grid_cps_ok: Rgba8,
@@ -205,56 +206,57 @@ pub struct Palette {
 }
 
 impl Palette {
-    const fn token_colors(&self) -> [Rgba8; 48] {
+    const fn token_blue_channels(&self) -> [u8; 49] {
         [
-            self.window_bg,
-            self.panel_bg,
-            self.menu_bg,
-            self.toolbar_bg,
-            self.dialog_bg,
-            self.border,
-            self.hover,
-            self.focus_ring,
-            self.text_primary,
-            self.text_secondary,
-            self.text_disabled,
-            self.text_inverse,
-            self.selection_bg,
-            self.selection_text,
-            self.active_line_bg,
-            self.grid_bg,
-            self.grid_zebra_bg,
-            self.grid_comment_bg,
-            self.grid_selected_bg,
-            self.grid_active_bg,
-            self.grid_overlap,
-            self.grid_cps_ok,
-            self.grid_cps_warn,
-            self.grid_cps_error,
-            self.syntax_plain,
-            self.syntax_brace,
-            self.syntax_tag_name,
-            self.syntax_tag_value,
-            self.syntax_karaoke,
-            self.syntax_escape,
-            self.syntax_comment,
-            self.syntax_drawing,
-            self.syntax_error,
-            self.audio_bg,
-            self.audio_waveform,
-            self.audio_waveform_selected,
-            self.audio_selection,
-            self.audio_inactive,
-            self.audio_keyframe,
-            self.audio_line_boundary,
-            self.audio_play_cursor,
-            self.audio_video_marker,
-            self.audio_karaoke_label,
-            self.overlay_handle,
-            self.overlay_cross,
-            self.overlay_clip_outline,
-            self.warning,
-            self.error,
+            self.window_bg.b,
+            self.panel_bg.b,
+            self.menu_bg.b,
+            self.toolbar_bg.b,
+            self.dialog_bg.b,
+            self.border.b,
+            self.hover.b,
+            self.focus_ring.b,
+            self.text_primary.b,
+            self.text_secondary.b,
+            self.text_disabled.b,
+            self.text_inverse.b,
+            self.selection_bg.b,
+            self.selection_text.b,
+            self.active_line_bg.b,
+            self.grid_bg.b,
+            self.grid_zebra_bg.b,
+            self.grid_comment_bg.b,
+            self.grid_selected_bg.b,
+            self.grid_selected_comment_bg.b,
+            self.grid_active_bg.b,
+            self.grid_overlap.b,
+            self.grid_cps_ok.b,
+            self.grid_cps_warn.b,
+            self.grid_cps_error.b,
+            self.syntax_plain.b,
+            self.syntax_brace.b,
+            self.syntax_tag_name.b,
+            self.syntax_tag_value.b,
+            self.syntax_karaoke.b,
+            self.syntax_escape.b,
+            self.syntax_comment.b,
+            self.syntax_drawing.b,
+            self.syntax_error.b,
+            self.audio_bg.b,
+            self.audio_waveform.b,
+            self.audio_waveform_selected.b,
+            self.audio_selection.b,
+            self.audio_inactive.b,
+            self.audio_keyframe.b,
+            self.audio_line_boundary.b,
+            self.audio_play_cursor.b,
+            self.audio_video_marker.b,
+            self.audio_karaoke_label.b,
+            self.overlay_handle.b,
+            self.overlay_cross.b,
+            self.overlay_clip_outline.b,
+            self.warning.b,
+            self.error.b,
         ]
     }
 
@@ -282,6 +284,7 @@ impl Palette {
             ("grid_zebra_bg", self.grid_zebra_bg),
             ("grid_comment_bg", self.grid_comment_bg),
             ("grid_selected_bg", self.grid_selected_bg),
+            ("grid_selected_comment_bg", self.grid_selected_comment_bg),
             ("grid_active_bg", self.grid_active_bg),
             ("grid_overlap", self.grid_overlap),
             ("grid_cps_ok", self.grid_cps_ok),
@@ -315,11 +318,26 @@ impl Palette {
     }
 
     /// Computes mean linear-light blue channel across all palette tokens (zero heap allocations).
+    #[inline]
     #[must_use]
     pub fn mean_linear_blue(&self) -> f64 {
-        let toks = self.token_colors();
-        let sum: f64 = toks.iter().map(|c| srgb_u8_to_linear(c.b)).sum();
-        sum / (toks.len() as f64)
+        let lut = color::srgb_to_linear_table();
+        let blues = self.token_blue_channels();
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let (chunks, rem) = blues.as_chunks::<4>();
+        for &[b0, b1, b2, b3] in chunks {
+            s0 += lut[usize::from(b0)];
+            s1 += lut[usize::from(b1)];
+            s2 += lut[usize::from(b2)];
+            s3 += lut[usize::from(b3)];
+        }
+        for &b in rem {
+            s0 += lut[usize::from(b)];
+        }
+        ((s0 + s1) + (s2 + s3)) / (blues.len() as f64)
     }
 }
 
@@ -370,6 +388,7 @@ const fn base_light() -> Palette {
         grid_zebra_bg: Rgba8::rgb(237, 236, 232),
         grid_comment_bg: Rgba8::rgb(224, 228, 240),
         grid_selected_bg: Rgba8::rgb(204, 232, 218),
+        grid_selected_comment_bg: Rgba8::rgb(204, 222, 242),
         grid_active_bg: Rgba8::rgb(222, 236, 246),
 
         // Distinct L* steps for deuteranopia/protanopia ΔE >= 20
@@ -441,6 +460,7 @@ const fn base_dark() -> Palette {
         grid_zebra_bg: Rgba8::rgb(37, 39, 44),
         grid_comment_bg: Rgba8::rgb(44, 48, 68),
         grid_selected_bg: Rgba8::rgb(34, 60, 52),
+        grid_selected_comment_bg: Rgba8::rgb(30, 48, 68),
         grid_active_bg: Rgba8::rgb(36, 46, 60),
 
         grid_cps_ok: Rgba8::rgb(108, 214, 168),
@@ -511,6 +531,7 @@ const fn base_aqua_splash() -> Palette {
         grid_zebra_bg: Rgba8::rgb(241, 245, 243),
         grid_comment_bg: Rgba8::rgb(226, 234, 244),
         grid_selected_bg: Rgba8::rgb(206, 236, 238),
+        grid_selected_comment_bg: Rgba8::rgb(210, 227, 246),
         grid_active_bg: Rgba8::rgb(218, 242, 243),
 
         // Tuned via CVD-safe Lab coordinates inside `enforce_rules`.
@@ -579,6 +600,7 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     p.grid_zebra_bg = w(p.grid_zebra_bg);
     p.grid_comment_bg = w(p.grid_comment_bg);
     p.grid_selected_bg = w(p.grid_selected_bg);
+    p.grid_selected_comment_bg = w(p.grid_selected_comment_bg);
     p.grid_active_bg = w(p.grid_active_bg);
     // Note: `grid_overlap` and `grid_cps_*` are synthesized with CVD-safe Lab coordinates in
     // `enforce_rules`, so we skip redundant warming here.
@@ -651,6 +673,10 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     p.text_primary = nudge_contrast(p.text_primary, p.window_bg, 7.2, body_max);
     p.text_primary = nudge_contrast(p.text_primary, p.grid_bg, 7.1, body_max);
     p.syntax_plain = p.text_primary;
+    if contrast(p.text_primary, p.grid_selected_comment_bg) < 7.1 {
+        p.grid_selected_comment_bg =
+            nudge_contrast(p.grid_selected_comment_bg, p.text_primary, 7.2, 13.0);
+    }
     let (sec_bg, dis_bg, sec_max, dis_max) = if base == BaseTheme::Dark {
         // Dark second-sub columns (`text_secondary`/`text_disabled`) sit above dark backgrounds;
         // passing WCAG contrast against the single brightest dark surface among `window_bg`,
@@ -810,6 +836,23 @@ mod tests {
         );
         let dis_c = contrast(p.text_disabled, p.window_bg);
         assert!(dis_c >= 3.0, "{spec:?}: disabled contrast {dis_c:.2} < 3.0");
+        assert_ne!(
+            p.grid_selected_comment_bg, p.grid_selected_bg,
+            "{spec:?}: grid_selected_comment_bg must differ from grid_selected_bg"
+        );
+        assert_ne!(
+            p.grid_selected_comment_bg, p.grid_comment_bg,
+            "{spec:?}: grid_selected_comment_bg must differ from grid_comment_bg"
+        );
+        assert_ne!(
+            p.grid_selected_comment_bg, p.grid_active_bg,
+            "{spec:?}: grid_selected_comment_bg must differ from grid_active_bg"
+        );
+        let sel_comment_c = contrast(p.text_primary, p.grid_selected_comment_bg);
+        assert!(
+            sel_comment_c >= 7.0,
+            "{spec:?}: grid_selected_comment_bg text contrast {sel_comment_c:.2} < 7.0"
+        );
         if spec.base_theme() == BaseTheme::Dark {
             for (bg_name, bg) in [
                 ("grid_selected_bg", p.grid_selected_bg),
@@ -1082,6 +1125,42 @@ mod tests {
                 (3.2..=7.0).contains(&raw_dis),
                 "strength={strength}: raw text_disabled contrast {raw_dis:.2} triggers nudge"
             );
+        }
+    }
+
+    #[test]
+    fn selected_comment_bg_satisfies_wcag_aaa_with_zero_nudge_across_all_themes() {
+        for base in [BaseTheme::Light, BaseTheme::Dark, BaseTheme::AquaSplash] {
+            let base_spec = match base {
+                BaseTheme::Light => ThemeSpec::Light,
+                BaseTheme::Dark => ThemeSpec::Dark,
+                BaseTheme::AquaSplash => ThemeSpec::AquaSplash,
+            };
+            let specs = std::iter::once(base_spec)
+                .chain((0u8..=100).map(|strength| ThemeSpec::EyeComfort { base, strength }));
+            for spec in specs {
+                let p = palette(spec);
+                let mut raw_sel_comment = match base {
+                    BaseTheme::Light => base_light().grid_selected_comment_bg,
+                    BaseTheme::Dark => base_dark().grid_selected_comment_bg,
+                    BaseTheme::AquaSplash => base_aqua_splash().grid_selected_comment_bg,
+                };
+                if spec.strength() > 0 {
+                    raw_sel_comment =
+                        color::WarmTransform::new(spec.strength()).apply(raw_sel_comment);
+                }
+                assert_eq!(
+                    p.grid_selected_comment_bg, raw_sel_comment,
+                    "{spec:?}: grid_selected_comment_bg should pass contrast without nudging"
+                );
+                assert!(
+                    contrast(p.text_primary, p.grid_selected_comment_bg) >= 7.1,
+                    "{spec:?}: grid_selected_comment_bg contrast below zero-nudge floor"
+                );
+                assert_ne!(p.grid_selected_comment_bg, p.grid_selected_bg);
+                assert_ne!(p.grid_selected_comment_bg, p.grid_comment_bg);
+                assert_ne!(p.grid_selected_comment_bg, p.grid_active_bg);
+            }
         }
     }
 }

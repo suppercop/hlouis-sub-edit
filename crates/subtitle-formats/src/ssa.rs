@@ -14,10 +14,12 @@ use std::fmt::Write as _;
 enum SsaSection {
     None,
     ScriptInfo,
+    Garbage,
     Styles,
     Events,
     Fonts,
     Graphics,
+    Extradata,
     Other,
 }
 
@@ -154,6 +156,64 @@ fn push_no_newlines(s: &str, out: &mut String) {
     }
 }
 
+fn push_ssa_event_text(s: &str, out: &mut String) {
+    if !s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        out.push_str(s);
+        return;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&s[chunk_start..i]);
+            if bytes.get(i + 1) == Some(&b'\n') {
+                out.push_str(r"\N");
+                i += 2;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else if bytes[i] == b'\n' {
+            out.push_str(&s[chunk_start..i]);
+            out.push_str(r"\N");
+            i += 1;
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[chunk_start..]);
+}
+
+fn push_kv_section_line(
+    kv: &mut KeyValueSection,
+    line: &str,
+    trimmed: &str,
+    upgrade_script_type: bool,
+) {
+    if trimmed.is_empty() {
+        kv.entries.push(KeyValueEntry::Blank);
+    } else if trimmed.starts_with(';') || trimmed.starts_with("!:") {
+        kv.entries.push(KeyValueEntry::Comment(line.to_owned()));
+    } else if let Some((k, v)) = line.split_once(':') {
+        let key = k.trim();
+        let val = v.trim();
+        let out_val = if upgrade_script_type && key.eq_ignore_ascii_case("ScriptType") {
+            "v4.00+".to_owned()
+        } else {
+            val.to_owned()
+        };
+        kv.entries.push(KeyValueEntry::KeyValue {
+            key: key.to_owned(),
+            separator: ": ".to_owned(),
+            value: out_val,
+        });
+    } else {
+        kv.entries.push(KeyValueEntry::Raw(line.to_owned()));
+    }
+}
+
 /// Parses an SSA v4 script and upgrades it to a V4+ ASS [`ScriptFile`].
 #[allow(clippy::too_many_lines)]
 pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
@@ -183,12 +243,19 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         entries: Vec::new(),
     };
     let mut has_script_info = false;
+    let mut garbage_info = KeyValueSection {
+        header: "[Aegisub Project Garbage]".to_owned(),
+        entries: Vec::new(),
+    };
+    let mut has_garbage = false;
     let mut parsed_styles: Vec<AssStyle> = Vec::new();
     let mut style_format: Vec<String> = Vec::new();
+    let mut styles_is_v4_plus = false;
     let mut events_section = EventsSection::new("[Events]".to_owned());
     let mut event_format: Vec<String> = Vec::new();
     let mut fonts_lines: Vec<String> = Vec::new();
     let mut graphics_lines: Vec<String> = Vec::new();
+    let mut extradata_lines: Vec<String> = Vec::new();
 
     let mut sec = SsaSection::None;
 
@@ -202,26 +269,37 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
             && trimmed.ends_with(']')
             && (!in_uuencoded
                 || trimmed.eq_ignore_ascii_case("[Script Info]")
+                || trimmed.eq_ignore_ascii_case("[Aegisub Project Garbage]")
                 || trimmed.eq_ignore_ascii_case("[V4 Styles]")
                 || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
                 || trimmed.eq_ignore_ascii_case("[Events]")
                 || trimmed.eq_ignore_ascii_case("[Fonts]")
                 || trimmed.eq_ignore_ascii_case("[Graphics]")
+                || trimmed.eq_ignore_ascii_case("[Aegisub Extradata]")
                 || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '))
         {
             if trimmed.eq_ignore_ascii_case("[Script Info]") {
                 sec = SsaSection::ScriptInfo;
                 has_script_info = true;
-            } else if trimmed.eq_ignore_ascii_case("[V4 Styles]")
-                || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
-            {
+            } else if trimmed.eq_ignore_ascii_case("[Aegisub Project Garbage]") {
+                sec = SsaSection::Garbage;
+                has_garbage = true;
+            } else if trimmed.eq_ignore_ascii_case("[V4+ Styles]") {
                 sec = SsaSection::Styles;
+                styles_is_v4_plus = true;
+                style_format.clear();
+            } else if trimmed.eq_ignore_ascii_case("[V4 Styles]") {
+                sec = SsaSection::Styles;
+                styles_is_v4_plus = false;
+                style_format.clear();
             } else if trimmed.eq_ignore_ascii_case("[Events]") {
                 sec = SsaSection::Events;
             } else if trimmed.eq_ignore_ascii_case("[Fonts]") {
                 sec = SsaSection::Fonts;
             } else if trimmed.eq_ignore_ascii_case("[Graphics]") {
                 sec = SsaSection::Graphics;
+            } else if trimmed.eq_ignore_ascii_case("[Aegisub Extradata]") {
+                sec = SsaSection::Extradata;
             } else {
                 sec = SsaSection::Other;
             }
@@ -231,30 +309,10 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         match sec {
             SsaSection::None | SsaSection::Other => {}
             SsaSection::ScriptInfo => {
-                if trimmed.is_empty() {
-                    script_info.entries.push(KeyValueEntry::Blank);
-                } else if trimmed.starts_with(';') || trimmed.starts_with("!:") {
-                    script_info
-                        .entries
-                        .push(KeyValueEntry::Comment(line.to_owned()));
-                } else if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    let upgraded_val = if key.eq_ignore_ascii_case("ScriptType") {
-                        "v4.00+".to_owned()
-                    } else {
-                        val.to_owned()
-                    };
-                    script_info.entries.push(KeyValueEntry::KeyValue {
-                        key: key.to_owned(),
-                        separator: ": ".to_owned(),
-                        value: upgraded_val,
-                    });
-                } else {
-                    script_info
-                        .entries
-                        .push(KeyValueEntry::Raw(line.to_owned()));
-                }
+                push_kv_section_line(&mut script_info, line, trimmed, true);
+            }
+            SsaSection::Garbage => {
+                push_kv_section_line(&mut garbage_info, line, trimmed, false);
             }
             SsaSection::Styles => {
                 if trimmed.is_empty() || trimmed.starts_with(';') {
@@ -269,7 +327,13 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
                 }
                 if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Style:") {
                     let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
-                    let st = parse_ssa_style(&style_format, &fields, line_no, &mut warnings);
+                    let st = parse_ssa_style(
+                        &style_format,
+                        &fields,
+                        styles_is_v4_plus,
+                        line_no,
+                        &mut warnings,
+                    );
                     parsed_styles.push(st);
                 }
             }
@@ -303,6 +367,9 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
             SsaSection::Graphics => {
                 graphics_lines.push(line.to_owned());
             }
+            SsaSection::Extradata => {
+                extradata_lines.push(line.to_owned());
+            }
         }
     }
 
@@ -311,6 +378,9 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
     }
     script_info.set("ScriptType", "v4.00+");
     script.sections.push(Section::ScriptInfo(script_info));
+    if has_garbage && !garbage_info.entries.is_empty() {
+        script.sections.push(Section::AegisubGarbage(garbage_info));
+    }
 
     if parsed_styles.is_empty() {
         parsed_styles.push(AssStyle::parser_fallback());
@@ -337,6 +407,12 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         warnings.push("SSA file contains 0 subtitle events".to_owned());
     }
     script.sections.push(Section::Events(events_section));
+    if !extradata_lines.is_empty() {
+        script.sections.push(Section::Unknown(RawSection {
+            header: "[Aegisub Extradata]".to_owned(),
+            lines: extradata_lines,
+        }));
+    }
 
     Ok((script, warnings))
 }
@@ -345,31 +421,60 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
 fn parse_ssa_style(
     format: &[String],
     fields: &[&str],
+    is_v4_plus: bool,
     line_no: usize,
     warnings: &mut Vec<String>,
 ) -> AssStyle {
     let mut style = AssStyle::parser_fallback();
     let cols: &[&str] = if format.is_empty() {
-        &[
-            "name",
-            "fontname",
-            "fontsize",
-            "primarycolour",
-            "secondarycolour",
-            "tertiarycolour",
-            "backcolour",
-            "bold",
-            "italic",
-            "borderstyle",
-            "outline",
-            "shadow",
-            "alignment",
-            "marginl",
-            "marginr",
-            "marginv",
-            "alphalevel",
-            "encoding",
-        ]
+        if is_v4_plus {
+            &[
+                "name",
+                "fontname",
+                "fontsize",
+                "primarycolour",
+                "secondarycolour",
+                "outlinecolour",
+                "backcolour",
+                "bold",
+                "italic",
+                "underline",
+                "strikeout",
+                "scalex",
+                "scaley",
+                "spacing",
+                "angle",
+                "borderstyle",
+                "outline",
+                "shadow",
+                "alignment",
+                "marginl",
+                "marginr",
+                "marginv",
+                "encoding",
+            ]
+        } else {
+            &[
+                "name",
+                "fontname",
+                "fontsize",
+                "primarycolour",
+                "secondarycolour",
+                "tertiarycolour",
+                "backcolour",
+                "bold",
+                "italic",
+                "borderstyle",
+                "outline",
+                "shadow",
+                "alignment",
+                "marginl",
+                "marginr",
+                "marginv",
+                "alphalevel",
+                "encoding",
+            ]
+        }
     } else {
         &[]
     };
@@ -445,6 +550,44 @@ fn parse_ssa_style(
                     style.set_italic(if v == 0 { 0 } else { -1 });
                 }
             }
+            "underline" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_underline(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "strikeout" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_strike_out(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "scalex" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_scale_x(v);
+                }
+            }
+            "scaley" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_scale_y(v);
+                }
+            }
+            "spacing" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_spacing(v);
+                }
+            }
+            "angle" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_angle(v);
+                }
+            }
             "borderstyle" => {
                 if let Ok(v) = val.parse::<i32>() {
                     style.set_border_style(v);
@@ -466,7 +609,11 @@ fn parse_ssa_style(
             }
             "alignment" => {
                 if let Ok(v) = val.parse::<i32>() {
-                    style.set_alignment(ssa_to_ass_alignment(v));
+                    style.set_alignment(if is_v4_plus {
+                        v
+                    } else {
+                        ssa_to_ass_alignment(v)
+                    });
                 } else {
                     warnings.push(format!("line {line_no}: invalid SSA Alignment `{val}`"));
                 }
@@ -679,6 +826,35 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         out.push_str(nl);
     }
 
+    for section in &script.sections {
+        if let Section::AegisubGarbage(kv) = section
+            && !kv.entries.is_empty()
+        {
+            out.push_str(nl);
+            out.push_str("[Aegisub Project Garbage]");
+            out.push_str(nl);
+            for entry in &kv.entries {
+                match entry {
+                    KeyValueEntry::KeyValue {
+                        key,
+                        separator,
+                        value,
+                    } => {
+                        push_no_newlines(key, &mut out);
+                        push_no_newlines(separator, &mut out);
+                        push_no_newlines(value, &mut out);
+                        out.push_str(nl);
+                    }
+                    KeyValueEntry::Comment(c) | KeyValueEntry::Raw(c) => {
+                        push_no_newlines(c, &mut out);
+                        out.push_str(nl);
+                    }
+                    KeyValueEntry::Blank => {}
+                }
+            }
+        }
+    }
+
     out.push_str(nl);
     out.push_str("[V4 Styles]");
     out.push_str(nl);
@@ -768,8 +944,26 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         );
         push_no_commas(ev.effect(), &mut out);
         out.push(',');
-        push_no_newlines(ev.text(), &mut out);
+        push_ssa_event_text(ev.text(), &mut out);
         out.push_str(nl);
+    }
+
+    for section in &script.sections {
+        if let Section::Unknown(raw) = section
+            && raw
+                .header
+                .trim()
+                .eq_ignore_ascii_case("[Aegisub Extradata]")
+            && !raw.lines.is_empty()
+        {
+            out.push_str(nl);
+            out.push_str("[Aegisub Extradata]");
+            out.push_str(nl);
+            for l in &raw.lines {
+                push_no_newlines(l, &mut out);
+                out.push_str(nl);
+            }
+        }
     }
 
     out
@@ -867,5 +1061,42 @@ mod tests {
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         let rt_style = roundtrip.styles().next().expect("roundtrip style");
         assert_eq!(rt_style.primary_colour(), "&H40FFFFFF");
+    }
+
+    #[test]
+    fn ssa_distinguishes_v4_plus_alignment_preserves_garbage_extradata_and_escapes_newlines() {
+        let mixed = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nAudio File: clip.mkv\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: TopMid,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,-1,0,110,100,1,0,1,2,1,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,TopMid,,0,0,0,,{=1}Line A\\NLine B\n\n[Aegisub Extradata]\nData: 1,k,eVal\n";
+        let (mut parsed, warnings) = open_ssa(mixed).expect("open mixed v4+ ssa");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let st = parsed.styles().next().expect("TopMid style");
+        // [V4+ Styles] alignment 8 must NOT be remapped through ssa_to_ass_alignment!
+        assert_eq!(st.alignment(), 8);
+        assert_eq!(st.underline(), -1);
+        assert!((st.scale_x() - 110.0).abs() < 1e-6);
+
+        // Also ensure literal '\n' / "\r\n" in in-memory event text escapes to `\N` in write_ssa.
+        if let Some(ev) = parsed.events_section_mut().and_then(|s| s.get_event_mut(0)) {
+            ev.set_text("{=1}Line A\nLine B\r\nLine C");
+        }
+
+        let exported = write_ssa(&parsed);
+        assert!(exported.contains("[Aegisub Project Garbage]\nAudio File: clip.mkv"));
+        assert!(exported.contains("[Aegisub Extradata]\nData: 1,k,eVal"));
+        assert!(
+            exported.contains(r"{=1}Line A\NLine B\NLine C"),
+            "{exported}"
+        );
+
+        let (rt, _) = open_ssa(&exported).expect("reopen exported ssa");
+        assert_eq!(rt.styles().next().unwrap().alignment(), 8);
+        assert!(
+            rt.sections
+                .iter()
+                .any(|s| matches!(s, Section::AegisubGarbage(_)))
+        );
+        assert!(rt.sections.iter().any(|s| matches!(
+            s,
+            Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case("[Aegisub Extradata]") && !r.lines.is_empty()
+        )));
     }
 }

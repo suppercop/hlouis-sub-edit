@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 16"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 17"
     );
 }
 
@@ -3081,6 +3081,7 @@ fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
     // Case A: default script without karaoke templates or timed \k + only bundled entries.
     let mut shell = AppShell::new(ScriptFile::new_default());
@@ -3137,7 +3138,7 @@ fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
     );
 
     // Case B: script with template comment + \k karaoke lines enables Group 2 items
-    // and clicking Apply Karaoke Template... runs directly without opening any modal dialog.
+    // and clicking Apply Karaoke Template... opens ActiveDialog::KaraokeTemplater (H05-13).
     let kara_script = ass_core::parse_ass(
         "[Script Info]\nScriptType: v4.00+\n\n\
          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
@@ -3160,9 +3161,15 @@ fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
 
     {
         let s = alt_rc.borrow();
-        assert_eq!(s.dialogs.open, None, "direct apply must not open dialog");
+        assert_eq!(
+            s.dialogs.open,
+            Some(ActiveDialog::KaraokeTemplater),
+            "H05-13: Apply Karaoke Template... must open the interactive template confirmation modal"
+        );
+        assert_eq!(s.dialogs.kara_template_count, 1);
+        assert_eq!(s.dialogs.kara_code_count, 0);
         assert!(
-            s.pending_commands
+            !s.pending_commands
                 .iter()
                 .any(|c| c == "automation/kara_templater/apply")
         );
@@ -4426,8 +4433,8 @@ fn w14_ui_shell_second_panel_vi_and_deep_automation_menu() {
     });
     let copy_vi = shell
         .catalog
-        .get("menu-sub-second-copy-text")
-        .expect("menu-sub-second-copy-text in Vi")
+        .get("second-panel-copy-text")
+        .expect("second-panel-copy-text in Vi")
         .to_owned();
     let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
     let sec_rc = std::rc::Rc::new(std::cell::RefCell::new(sec));
@@ -4698,11 +4705,12 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         out.textures_delta.clear();
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
-        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05;
-        let toolbar_h = (s.grid.row_height * 1.35).clamp(31.0, 40.0);
+        let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05 * 1.05 * 1.05;
+        let toolbar_h =
+            (s.grid.row_height * 1.35 * 0.98 * 0.97).clamp(31.0 * 0.98 * 0.97, 40.0 * 0.98 * 0.97);
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
-            "menu bar button rect {file_r:?} must fit inside 1.05*(2/3)*H = {menu_h}"
+            "menu bar button rect {file_r:?} must fit inside 1.05^3*(2/3)*H = {menu_h}"
         );
 
         let mut galleys = Vec::new();
@@ -4846,7 +4854,7 @@ fn w15_audio_video_toolbar_proportions_and_indexing_progress_propagate() {
 
     {
         let s = shell_rc.borrow();
-        let expected_audio_h = (24.0_f32 * 1.48).clamp(32.0, 40.0);
+        let expected_audio_h = (24.0_f32 * 1.48 * 0.98).clamp(32.0 * 0.98, 40.0 * 0.98);
         assert!((s.audio.toolbar_height - expected_audio_h).abs() < 1e-3);
         assert!((s.video.left_toolbar_width - 24.0).abs() < f32::EPSILON);
         assert_eq!(s.video.indexing_progress, Some(0.45));
@@ -5050,35 +5058,50 @@ fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans(
 }
 
 #[test]
-fn w16_main_toolbar_27_icons_7_clusters_live_hotkeys_and_zero_iconless_menus() {
-    use std::cell::RefCell;
+fn w17_16_14_main_toolbar_25_icons_6_clusters_and_sparse_menus() {
     use std::collections::HashSet;
-    use std::rc::Rc;
 
-    // 1. Structural assertions on TOOLBAR_BUTTONS: exact 27 buttons, 7 clusters (6 dividers),
-    // no Open Video, exact plural "Apply Karaoke Templates", and distinct padded vector icons.
-    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 27);
-    let dividers = toolbar::TOOLBAR_BUTTONS
+    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 25);
+    let div_indices: Vec<usize> = toolbar::TOOLBAR_BUTTONS
         .iter()
-        .filter(|b| b.sep_before)
-        .count();
-    assert_eq!(dividers, 6, "7 clusters require exactly 6 dividers");
-    assert!(
-        !toolbar::TOOLBAR_BUTTONS
-            .iter()
-            .any(|b| b.cmd_id == "video/open"),
-        "Main Toolbar Cluster 1 must omit Open Video"
-    );
+        .enumerate()
+        .filter(|(_, b)| b.sep_before)
+        .map(|(idx, _)| idx)
+        .collect();
     assert_eq!(
-        toolbar::TOOLBAR_BUTTONS[25].fallback_en,
-        "Apply Karaoke Templates"
+        div_indices,
+        vec![3, 10, 15, 20, 22],
+        "6 clusters (3, 7, 5, 5, 2, 3) require dividers at [3, 10, 15, 20, 22]"
     );
+    for omitted in [
+        "video/open",
+        "video/detach",
+        "video/frame/save",
+        "video/frame/save/raw",
+        "subtitle/attachment",
+        "tool/select_lines",
+        "tool/kanji_timer",
+        "tool/translation_assistant",
+        "tool/styling_assistant",
+    ] {
+        assert!(
+            !toolbar::TOOLBAR_BUTTONS.iter().any(|b| b.cmd_id == omitted),
+            "W17-16 Main Toolbar must omit {omitted}"
+        );
+    }
+    assert_eq!(
+        toolbar::TOOLBAR_BUTTONS[21].fallback_en,
+        "Apply Karaoke Template"
+    );
+    assert_eq!(toolbar::TOOLBAR_BUTTONS[23].cmd_id, "grid/tag_cycle_hiding");
+
     for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
         let pal = theme::palette(spec);
         let atlas = toolbar::build_toolbar_icon_atlas(28, &pal);
-        assert_eq!(atlas.size, [32 * 27, 32]);
-        let mut seen: HashSet<Vec<egui::Color32>> = HashSet::with_capacity(27);
-        for slot in 0..27 {
+        assert_eq!(atlas.size, [32 * toolbar::TOOLBAR_ATLAS_SLOTS, 32]);
+        let mut seen: HashSet<Vec<egui::Color32>> =
+            HashSet::with_capacity(toolbar::TOOLBAR_ATLAS_SLOTS);
+        for slot in 0..toolbar::TOOLBAR_ATLAS_SLOTS {
             let mut px = Vec::with_capacity(32 * 32);
             let x0 = slot * 32;
             for y in 0..32 {
@@ -5091,21 +5114,35 @@ fn w16_main_toolbar_27_icons_7_clusters_live_hotkeys_and_zero_iconless_menus() {
         }
     }
 
-    // 2. Assert every menu row call inside `menus.rs` specifies an explicit `Some(MenuIcon::...)`.
+    // W17-14: Help menu retains `Some(MenuIcon::...)`; File..View preserve sparse Wave 15b icons.
     let menus_src = include_str!("menus.rs");
-    for (idx, line) in menus_src.lines().enumerate() {
+    let has_sparse_non_help = menus_src.lines().enumerate().any(|(idx, line)| {
         let line_no = idx + 1;
-        if (1170..4760).contains(&line_no)
+        (1222..4586).contains(&line_no)
             && line.contains("None,")
             && !line.trim_start().starts_with("//")
-        {
-            panic!(
-                "menus.rs:{line_no} must not pass `None` icon to a menu/submenu/checkbox row: {line}"
-            );
-        }
+    });
+    assert!(
+        has_sparse_non_help,
+        "W17-14: File..View menus must preserve Wave 15b sparse menu icons"
+    );
+    for (idx, line) in menus_src.lines().enumerate() {
+        let line_no = idx + 1;
+        assert!(
+            !((4588..4680).contains(&line_no)
+                && line.contains("None,")
+                && !line.trim_start().starts_with("//")),
+            "W17-14: Help menu line menus.rs:{line_no} must retain its icon: {line}"
+        );
     }
+}
 
-    // 3. Alt+O invokes Preferences, Preferences displays Alt+O in View & Toolbar, and
+#[test]
+fn w16_live_alt_o_hotkeys_and_select_visible() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Alt+O invokes Preferences, Preferences displays Alt+O in View & Toolbar, and
     // Subtitle -> Select Visible sits below Select All and selects visible lines.
     let mut shell = make_w14_test_shell(2);
     shell.doc.set_selection_presorted(None, Vec::new());
@@ -5290,4 +5327,898 @@ fn w16b_toolbar_spring_hover_and_tooltip_work_with_accesskit_active() {
             .map(|g| g.job.text.as_str())
             .collect::<Vec<_>>()
     );
+}
+
+struct ManualClock(u64);
+impl Clock for ManualClock {
+    fn now_ns(&self) -> u64 {
+        self.0
+    }
+}
+
+#[test]
+fn w17_h05_01_grid_clipboard_copy_cut_paste_fire_once_per_frame() {
+    let mut shell = make_w14_test_shell(2);
+    shell.fonts_installed = true;
+    shell.hosted_by_app_core = true;
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.focused_pane = HotkeyContext::SubtitleGrid;
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let mut out0 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out0.textures_delta.clear();
+
+    for (ev, key, cmd) in [
+        (
+            egui::Event::Paste("ClipOnce".to_owned()),
+            egui::Key::V,
+            "edit/line/paste",
+        ),
+        (egui::Event::Copy, egui::Key::C, "edit/line/copy"),
+        (egui::Event::Cut, egui::Key::X, "edit/line/cut"),
+    ] {
+        shell.pending_commands.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| shell.show(ui, None, None, &ZeroClock),
+        );
+        out.textures_delta.clear();
+        let count = shell
+            .pending_commands
+            .iter()
+            .filter(|c| c.as_str() == cmd)
+            .count();
+        assert_eq!(
+            count, 1,
+            "H05-01: Event + Ctrl+{key:?} must fire `{cmd}` once"
+        );
+    }
+    assert_eq!(shell.pending_paste_text.as_deref(), Some("ClipOnce"));
+}
+
+#[test]
+fn w17_01_h08_04_video_zoom_hidpi_1_to_1_fit_pan_and_step_floor() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.fonts_installed = true;
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    shell.attach_video(tc, 1_000, vec![0], 1920, 1080);
+
+    // Ceiling 100%, floor 25% (no legacy 12.5% = 125 preset).
+    shell.execute_command("video/zoom/100");
+    assert_eq!(shell.video.zoom_tenths, 1000);
+    shell.execute_command("video/zoom/200");
+    assert_eq!(shell.video.zoom_tenths, 1000);
+    shell.settings.video.default_zoom_idx = 0;
+    shell.apply_default_video_zoom_from_prefs();
+    assert_eq!(shell.video.zoom_tenths, 250);
+
+    // 50% fixed zoom must keep identical logical DIP size across 100% and 200% DPI scaling.
+    shell.execute_command("video/zoom/50");
+    let vid = TinyVideo(vec![90u8; 16 * 9 * 4]);
+    let mut rects_by_ppp = Vec::new();
+    for ppp in [1.0_f32, 2.0_f32] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(ppp);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| shell.show(ui, Some(&vid), None, &ZeroClock),
+        );
+        out.textures_delta.clear();
+        rects_by_ppp.push(shell.last_pane_rects.video.expect("video pane rect"));
+    }
+    assert!(
+        (rects_by_ppp[0].width() - rects_by_ppp[1].width()).abs() < 2.0
+            && (rects_by_ppp[0].height() - rects_by_ppp[1].height()).abs() < 2.0,
+        "W17-01: HiDPI fixed zoom must stay 1:1 logical DIP across 1x/2x: {rects_by_ppp:?}"
+    );
+
+    // `video/zoom/fit` resets stale pan to ZERO.
+    shell.video.display.pan = ui_video::visual_tools::Vec2::new(42.0, -18.0);
+    shell.execute_command("video/zoom/fit");
+    assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fit);
+    assert_eq!(
+        shell.video.display.pan,
+        ui_video::visual_tools::Vec2::default()
+    );
+
+    // Stepping out from Fit computes relative to live Fit zoom instead of stale 100% zoom_tenths.
+    shell.video.zoom_tenths = 1000;
+    let ctx = egui::Context::default();
+    let mut out_fit = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, Some(&vid), None, &ZeroClock),
+    );
+    out_fit.textures_delta.clear();
+    let fit_rect = shell.last_pane_rects.video.expect("fit video rect");
+    let expected_fit_tenths = ((fit_rect.width() / 1920.0) * 1000.0).round();
+    shell.execute_command("video/zoom/out");
+    assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fixed);
+    assert!(
+        f32::from(shell.video.zoom_tenths) < expected_fit_tenths,
+        "H08-04: zoom out from Fit ({expected_fit_tenths}) must step below live Fit zoom, got {}",
+        shell.video.zoom_tenths
+    );
+}
+
+#[test]
+fn w17_04_08_09_h05_19_borderless_outer_edges_and_plain_sash_splitters() {
+    fn collect_primitives(
+        shape: &egui::epaint::Shape,
+        lines: &mut Vec<([Pos2; 2], f32)>,
+        rects: &mut Vec<(Rect, f32)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::LineSegment { points, stroke } => {
+                lines.push((*points, stroke.width));
+            }
+            egui::epaint::Shape::Rect(r) if r.fill.a() > 0 && r.stroke.width == 0.0 => {
+                rects.push((r.rect, r.corner_radius.nw.into()));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_primitives(s, lines, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.fonts_installed = true;
+        shell.set_theme(spec);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| shell.show(ui, None, None, &ZeroClock),
+        );
+        let mut lines = Vec::new();
+        let mut rects = Vec::new();
+        for cs in &out.shapes {
+            collect_primitives(&cs.shape, &mut lines, &mut rects);
+        }
+        out.textures_delta.clear();
+
+        let ws = shell.last_pane_rects.workspace;
+        let grid_r = shell.last_pane_rects.grid.expect("grid rect");
+        let vid_r = shell.last_pane_rects.video.expect("video rect");
+        let status_h = (shell.grid.row_height * 0.5).max(10.0);
+        let status_top = 800.0 - status_h;
+
+        // W17-09 + H05-19: no full-width status bar top hairline or grid bottom perimeter line.
+        assert!(
+            !lines.iter().any(|(pts, _)| {
+                (pts[0].y - pts[1].y).abs() < 0.5
+                    && (pts[1].x - pts[0].x).abs() > 800.0
+                    && ((pts[0].y - status_top).abs() < 1.2
+                        || (pts[0].y - grid_r.bottom()).abs() < 1.2)
+            }),
+            "W17-09/H05-19: statusbar top border & grid bottom border must be absent"
+        );
+        // W17-08: no outer left/right/bottom perimeter strokes hugging `workspace` bounds.
+        assert!(
+            !lines.iter().any(|(pts, _)| {
+                let vertical = (pts[0].x - pts[1].x).abs() < 0.2;
+                vertical
+                    && ((pts[0].x - ws.left()).abs() < 0.75 || (pts[0].x - ws.right()).abs() < 0.75)
+                    && (pts[1].y - pts[0].y).abs() > 100.0
+            }),
+            "W17-08: outer left/right workspace framing lines must be absent"
+        );
+        // W17-04: no rounded center grip pill inside the horizontal sash channel.
+        let sash_mid_y = f32::midpoint(vid_r.bottom(), grid_r.top());
+        assert!(
+            !rects.iter().any(|(r, radius)| {
+                *radius >= 1.0
+                    && (r.center().y - sash_mid_y).abs() < 2.0
+                    && r.height() <= 4.0
+                    && r.width() <= 60.0
+            }),
+            "W17-04: center grip pill inside horizontal sash must be removed"
+        );
+    }
+}
+
+#[test]
+fn w17_12_line_insert_preserves_grid_focus_while_commit_next_focuses_editbox() {
+    let mut shell = make_w14_test_shell(2);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.focused_pane = HotkeyContext::SubtitleGrid;
+    shell.editbox.request_focus = false;
+
+    for cmd in [
+        "edit/line/duplicate",
+        "subtitle/insert/after",
+        "subtitle/insert/before",
+    ] {
+        shell.execute_command(cmd);
+        assert!(
+            !shell.editbox.request_focus,
+            "W17-12: `{cmd}` must keep Grid focus instead of stealing focus to EditBox"
+        );
+    }
+
+    // Committing & creating next from an already-focused EditBox retains EditBox focus.
+    shell.fonts_installed = true;
+    shell.editbox.text_has_focus = true;
+    shell.editbox.commit_create_next_requested = true;
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    assert!(
+        shell.editbox.request_focus,
+        "W17-12: commit_create_next_requested from focused EditBox must re-request EditBox focus"
+    );
+}
+
+#[test]
+fn w17_15_audio_prefs_and_vad_preserved_across_attach_detach() {
+    let mut shell = make_w14_test_shell(2);
+    shell.settings.audio.wheel_default_zoom = true;
+    shell.settings.audio.lock_scroll_on_cursor = true;
+    shell.settings.audio.play_on_video_step = true;
+    shell.settings.audio.left_drag_moves_end = false;
+    shell.settings.audio.inactive_lines_mode = 2;
+    shell.settings.audio.include_commented_inactive = true;
+    shell.settings.audio.draw_keyframes_dialogue = false;
+    shell.settings.audio.draw_keyframes_karaoke = false;
+    shell.settings.audio.draw_cursor_time = false;
+    shell.settings.audio.draw_video_position = false;
+    shell.settings.audio.spectrum_scheme = 2;
+    shell.settings.audio.spectrum_cutoff = 4200;
+    shell.sync_audio_from_prefs();
+    shell.audio.auto_scroll = false;
+    shell.audio.auto_next = true;
+    shell.audio.vad_segments = vec![SpeechSegment {
+        start_ms: 100,
+        end_ms: 900,
+    }];
+
+    shell.attach_audio(
+        60_000,
+        audio_view::TimelineMarkerIndex::new(Vec::new(), Vec::new()),
+    );
+    assert_eq!(shell.audio.vad_segments.len(), 1);
+    assert!(!shell.audio.auto_scroll && shell.audio.auto_next);
+    assert!(shell.audio.wheel_default_zoom && shell.audio.lock_scroll_on_cursor);
+    assert!(!shell.audio.left_drag_moves_end && shell.audio.include_commented_inactive);
+    assert_eq!(shell.audio.inactive_lines_mode, 2);
+    assert!(!shell.audio.draw_keyframes_dialogue && !shell.audio.draw_keyframes_karaoke);
+    assert!(!shell.audio.draw_cursor_time && !shell.audio.draw_video_position);
+
+    shell.detach_audio();
+    assert_eq!(shell.audio.vad_segments.len(), 1);
+    assert!(shell.audio.auto_next && shell.audio.wheel_default_zoom);
+}
+
+#[test]
+fn w17_15_opus13_statusbar_perf_overlay() {
+    let mut shell = make_w14_test_shell(2);
+    shell.fonts_installed = true;
+    shell.settings.appearance.show_performance_overlay = true;
+    shell.host_memory_mib = Some(256.4);
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let mut out0 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ManualClock(100_000_000)),
+    );
+    out0.textures_delta.clear();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ManualClock(400_000_000)),
+    );
+    out.textures_delta.clear();
+    let texts: Vec<String> = ui_theme::galley_check::text_galleys(&out.shapes)
+        .into_iter()
+        .map(|g| g.job.text.clone())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("FPS") && t.contains("ms") && t.contains("256 MB")),
+        "Opus-#13 perf overlay missing RAM/FPS readout: {texts:?}"
+    );
+
+    shell.host_memory_mib = None;
+    shell.set_locale(Locale::Vi);
+    let mut out_no_ram = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ManualClock(450_000_000)),
+    );
+    out_no_ram.textures_delta.clear();
+    let texts_no_ram: Vec<String> = ui_theme::galley_check::text_galleys(&out_no_ram.shapes)
+        .into_iter()
+        .map(|g| g.job.text.clone())
+        .collect();
+    assert!(
+        texts_no_ram
+            .iter()
+            .any(|t| t.contains("FPS") && t.contains("ms") && !t.contains("RAM")),
+        "Opus-#13 no-RAM perf overlay mismatch: {texts_no_ram:?}"
+    );
+}
+
+#[test]
+fn w17_16_w17_17_h05_20_cycle_tags_spellcheck_caption_height_and_audio_next_line() {
+    assert!((CAPTION_BAR_HEIGHT - 31.5 * 1.03).abs() < 1e-5);
+    assert!((caption_bar_height(24.0) - (24.0 * 1.05 * 1.05 * 1.03)).abs() < 1e-4);
+    assert_eq!(
+        commands::canonicalize_command_id("grid/tags/cycle"),
+        "grid/tag_cycle_hiding"
+    );
+
+    let mut shell = make_w14_test_shell(1);
+    assert!(
+        shell.settings.spellcheck.enabled,
+        "Spell Checker must default ON"
+    );
+    assert!(shell.editbox.spellcheck_enabled);
+    assert!(shell.grid.spell.enabled);
+    shell.execute_command("subtitle/spellcheck");
+    assert!(!shell.settings.spellcheck.enabled);
+    assert!(!shell.editbox.spellcheck_enabled);
+    assert!(!shell.grid.spell.enabled);
+
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Simplify
+    );
+    shell.execute_command("grid/tag_cycle_hiding");
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 2);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Hide
+    );
+    shell.execute_command("grid/tags/cycle");
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 0);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Show
+    );
+    shell.execute_command("grid/tag_cycle_hiding");
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
+    assert_eq!(
+        shell.grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Simplify
+    );
+
+    // H09-07: `audio/opt/next_line_commit` toggles `audio.auto_next` without touching smart_timing.
+    let smart_before = shell.settings.audio.smart_timing;
+    let next_before = shell.audio.auto_next;
+    shell.execute_command("audio/opt/next_line_commit");
+    assert_eq!(shell.audio.auto_next, !next_before);
+    assert_eq!(
+        shell.dialogue_timing.config.go_to_next_on_commit,
+        !next_before
+    );
+    assert_eq!(shell.settings.audio.smart_timing, smart_before);
+}
+
+#[test]
+fn w17_h02_06_save_on_pending_time_and_app_exit() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = make_w14_test_shell(1);
+    shell.fonts_installed = true;
+    shell.hosted_by_app_core = true;
+    shell.settings.autosave.enabled = false;
+    shell.settings.general.save_on_close = false;
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    shell.attach_video(tc, 1_000, vec![0], 1280, 720);
+    shell.editbox.frame_mode = true;
+    shell
+        .doc
+        .mark_saved_at(std::path::Path::new("clean.ass"), "UTF-8", None);
+    assert!(!shell.can_save_subtitles());
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| shell_ui.borrow_mut().show(ui, None, None, &ZeroClock));
+    h.run();
+
+    h.get_by_label("Start").focus();
+    h.run();
+    let start_id = h
+        .ctx
+        .memory(egui::Memory::focused)
+        .expect("Start field focused");
+    if let Some(mut te_state) = egui::TextEdit::load_state(&h.ctx, start_id) {
+        te_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(12),
+            )));
+        te_state.store(&h.ctx, start_id);
+    }
+    h.get_by_label("Start").type_text("48");
+    h.run();
+
+    let mut s = shell_rc.borrow_mut();
+    assert!(s.editbox.has_pending_time_edit());
+    assert!(!s.doc.is_dirty());
+    assert!(s.can_save_subtitles());
+    assert!(s.window_title().starts_with('*'));
+    s.execute_command("app/exit");
+    assert_eq!(s.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
+}
+
+#[test]
+fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let tmp_dir = std::env::temp_dir().join("hlouis_w17_hotkeys_cancel_test");
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let hk_path = tmp_dir.join("hotkey.json");
+    std::fs::write(
+        &hk_path,
+        r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}],"grid/tag_cycle_hiding":[{"modifiers":["Ctrl","Alt"],"key":"T"}]}}"#,
+    )
+    .expect("write temp hotkey.json");
+
+    let ctrl_alt_s =
+        commands::KeyChord::from_parts(commands::KeyChord::CTRL | commands::KeyChord::ALT, "S")
+            .expect("Ctrl+Alt+S");
+    let mut hk_shell = make_w14_test_shell(1);
+    hk_shell.fonts_installed = true;
+    hk_shell.headless_no_rfd = true;
+    let before_cycle = hk_shell
+        .commands
+        .primary_shortcut_label("grid/tag_cycle_hiding", false);
+    assert_eq!(
+        hk_shell
+            .commands
+            .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+        None
+    );
+    hk_shell
+        .hotkeys_dialog
+        .aegisub_hotkey_path
+        .clone_from(&hk_path);
+    hk_shell.execute_command("app/hotkeys");
+    assert_eq!(hk_shell.dialogs.open, Some(ActiveDialog::Hotkeys));
+
+    let hk_rc = Rc::new(RefCell::new(hk_shell));
+    let hk_ui = Rc::clone(&hk_rc);
+    let mut hk_h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| hk_ui.borrow_mut().show(ui, None, None, &ZeroClock));
+    hk_h.run();
+    hk_h.get_by_label("Import Aegisub Hotkeys...").click();
+    hk_h.run();
+    {
+        let s = hk_rc.borrow();
+        assert!(s.commands.has_custom_bindings());
+        assert_eq!(
+            s.commands
+                .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+            Some("subtitle/save")
+        );
+        assert_ne!(
+            s.commands
+                .primary_shortcut_label("grid/tag_cycle_hiding", false),
+            before_cycle
+        );
+    }
+    hk_h.get_by_label("Cancel").click();
+    hk_h.run();
+    {
+        let s = hk_rc.borrow();
+        assert_eq!(s.dialogs.open, None);
+        assert!(!s.commands.has_custom_bindings());
+        assert_eq!(
+            s.commands
+                .lookup_in_context(commands::HotkeyContext::Default, ctrl_alt_s),
+            None
+        );
+        assert_eq!(
+            s.commands
+                .primary_shortcut_label("grid/tag_cycle_hiding", false),
+            before_cycle
+        );
+        assert!(!s.settings.unknown.contains_key("custom_hotkeys_json"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn w17_h05_11_12_14_16_palette_defer_rfd_and_commit_errors() {
+    use std::collections::HashSet;
+
+    // H05-11: Command palette renders all catalog entries (>180) without duplicate template_doctor.
+    let mut shell = make_w14_test_shell(1);
+    shell.fonts_installed = true;
+    shell.execute_command("app/command_palette");
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    assert!(
+        shell.palette_matches.len() > 180,
+        "H05-11: palette must not cap matches at 180 (got {})",
+        shell.palette_matches.len()
+    );
+    let td_count = commands::COMMANDS
+        .iter()
+        .filter(|c| c.id == "automation/template_doctor")
+        .count();
+    assert_eq!(td_count, 1);
+    let unique_cmds: HashSet<&str> = commands::COMMANDS.iter().map(|c| c.id).collect();
+    assert_eq!(unique_cmds.len(), commands::COMMANDS.len());
+
+    // H05-12 + H05-14: hosted unknown cmd surfaces error; hosted keyframe/timecode defer to host.
+    shell.command_palette_open = false;
+    shell.hosted_by_app_core = true;
+    shell.headless_no_rfd = false;
+    shell.pending_commands.clear();
+    shell.execute_command("bogus/nonexistent_command_w17");
+    assert_eq!(shell.pending_commands, Vec::<String>::new());
+    assert!(shell.pending_error.is_some());
+
+    shell.pending_error = None;
+    shell.execute_command("video/keyframes/open");
+    shell.execute_command("video/timecodes/open");
+    assert_eq!(
+        shell.pending_commands,
+        vec![
+            "video/keyframes/open".to_owned(),
+            "video/timecodes/open".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn w17_h06_04_h10a_h00_08_dialog_flush_lifecycle_crash_and_mismatch() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // H06-04: pending amend_text flushes cleanly before opening modal dialog.
+    let mut shell = make_w14_test_shell(1);
+    shell.fonts_installed = true;
+    shell
+        .doc
+        .amend_text(0, "edit text", "Amended line")
+        .expect("amend line 0");
+    assert!(shell.doc.amended_text_line().is_some());
+    shell.execute_command("time/shift");
+    assert!(shell.doc.amended_text_line().is_none());
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::ShiftTimes));
+
+    // H10A: Resample snapshot/restore on Cancel rolls back uncommitted edits.
+    shell.dialogs.open = None;
+    shell.dialogs.resample_extra.source_override_active = false;
+    shell.execute_command("tool/resample");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Resample));
+    shell.dialogs.resample_extra.source_override_active = true;
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| shell_ui.borrow_mut().show(ui, None, None, &ZeroClock));
+    h.run();
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+    assert!(
+        !shell_rc
+            .borrow()
+            .dialogs
+            .resample_extra
+            .source_override_active,
+        "H10A: Resample Cancel must restore pre-open snapshot"
+    );
+
+    // H10A-10: CrashRecovery retains entries while hosted until app-core finishes recovery.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.hosted_by_app_core = true;
+        s.pending_commands.clear();
+        s.dialogs.recovery_files = vec!["snap.autosave.ass".to_owned()];
+        s.dialogs.open = Some(ActiveDialog::CrashRecovery);
+    }
+    h.run();
+    h.get_by_label("Recover").click();
+    h.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::CrashRecovery));
+        assert_eq!(s.dialogs.recovery_files.len(), 1);
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "dialog/recovery/recover")
+        );
+    }
+
+    // H00-08: YCbCr / resolution MismatchPrompt Keep As Is action closes modal.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.pending_commands.clear();
+        s.ycbcr_mismatch = YCbCrMismatchInfo {
+            script_matrix: script_props::YCbCrMatrix::Tv601,
+            video_matrix: script_props::YCbCrMatrix::Tv709,
+            script_res: "1280x720".to_owned(),
+            video_res: "1920x1080".to_owned(),
+        };
+        s.dialogs.open = Some(ActiveDialog::MismatchPrompt);
+    }
+    h.run();
+    h.get_by_label("Keep As Is").click();
+    h.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+}
+
+#[test]
+fn w17_v02_second_sub_style_editor_and_host_import_browse() {
+    use egui_kittest::kittest::Queryable as _;
+    use second_sub::{LoadedSecondSub, SecondSubController, SecondSubFormat, SecondSubMode};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = make_w14_test_shell(2);
+    shell.fonts_installed = true;
+    shell.hosted_by_app_core = true;
+    let sec_script = ScriptFile::new_default();
+    let mut sec = SecondSubController::from_loaded(LoadedSecondSub {
+        script: sec_script.clone(),
+        path: Some(std::path::PathBuf::from("sec.ass")),
+        format: SecondSubFormat::Ass,
+        warnings: Vec::new(),
+    });
+    sec.mode = SecondSubMode::Editable;
+    shell.style_manager.pending_import_browse = true;
+    assert!(shell.take_pending_style_import_browse());
+    assert!(!shell.take_pending_style_import_browse());
+    shell.dialogs.open = Some(ActiveDialog::StyleManager);
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let sec_rc = Rc::new(RefCell::new(sec));
+    let shell_ui = Rc::clone(&shell_rc);
+    let sec_ui = Rc::clone(&sec_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut sec_b = sec_ui.borrow_mut();
+            shell_ui.borrow_mut().show_with_providers_and_second_sub(
+                ui,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut sec_b),
+                &ZeroClock,
+            );
+        });
+    h.run();
+    assert!(
+        shell_rc.borrow().style_manager.host_handles_import_browse,
+        "V02-NEW-02: StyleManager must enable host_handles_import_browse when hosted"
+    );
+
+    // Open SecondSub StyleEditor and confirm OK commits against editable second_sub cleanly.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.style_editor
+            .load_from_script(&sec_script, Some("Default"), false);
+        s.second_sub_ui.style_editor_targets_second = true;
+        s.dialogs.open = Some(ActiveDialog::StyleEditor);
+    }
+    h.run();
+    h.get_by_label("OK").click();
+    h.run();
+    assert!(sec_rc.borrow().has_unsaved_changes());
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+}
+
+#[test]
+fn w17_h07_h08_03_h05_16_h09_09_eye_comfort_video_modal_errors_and_tone_marks() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // H07-07 + H07-05: EyeComfort grid theme override + column visibility persistence.
+    let mut shell = make_w14_test_shell(2);
+    shell.fonts_installed = true;
+    shell.set_theme(theme::ThemeSpec::EyeComfort {
+        base: BaseTheme::Light,
+        strength: 65,
+    });
+    assert!(
+        shell.grid.header_bg_override.is_some() && shell.grid.line_num_bg_override.is_some(),
+        "H07-07: EyeComfort must populate warm grid header & line number overrides"
+    );
+    shell
+        .settings
+        .set_unknown_bool("grid_show_col_style", false);
+    shell
+        .settings
+        .set_unknown_bool("grid_show_col_second", true);
+    shell.sync_runtime_from_prefs();
+    assert!(!shell.grid.model.columns.style && shell.grid.model.columns.second);
+
+    // H05-16 + H08-03: Failed SvgImport keeps modal open + records error; modal blocks video input.
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    shell.attach_video(tc, 1_000, vec![0], 1920, 1080);
+    shell.dialogs.open = Some(ActiveDialog::SvgImport);
+    shell.dialogs.svg_import.svg_xml = "<svg></svg>".to_owned();
+    let vid = TinyVideo(vec![90u8; 16 * 9 * 4]);
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| shell_ui.borrow_mut().show(ui, Some(&vid), None, &ZeroClock));
+    h.run();
+
+    // Drag across the docked video rect while a modal dialog is open -> H08-03 blocks pan.
+    let vid_r = shell_rc.borrow().last_pane_rects.video.expect("video rect");
+    h.ctx.input_mut(|i| {
+        i.events.push(egui::Event::PointerMoved(vid_r.center()));
+        i.events.push(egui::Event::PointerButton {
+            pos: vid_r.center(),
+            button: egui::PointerButton::Middle,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        i.events.push(egui::Event::PointerMoved(
+            vid_r.center() + Vec2::new(30.0, 15.0),
+        ));
+        i.events.push(egui::Event::PointerButton {
+            pos: vid_r.center() + Vec2::new(30.0, 15.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    });
+    h.run();
+    assert_eq!(
+        shell_rc.borrow().video.display.pan,
+        ui_video::visual_tools::Vec2::default()
+    );
+
+    h.get_by_label("Apply").click();
+    h.run();
+    {
+        let mut s = shell_rc.borrow_mut();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::SvgImport));
+        assert!(s.pending_error.is_some());
+        s.dialogs.open = None;
+
+        // H09-09 + tone_marks Vi i18n: QuickTiming avoids +10ms inflation and tone_marks localizes.
+        s.audio.vad_segments = vec![
+            SpeechSegment {
+                start_ms: 500,
+                end_ms: 500,
+            },
+            SpeechSegment {
+                start_ms: 900,
+                end_ms: 1200,
+            },
+        ];
+        s.doc.set_selection(Some(0), &[0, 1]);
+        assert!(s.quick_timing_align_selected_lines().is_ok());
+        if let Some(ev0) = s
+            .doc
+            .script()
+            .events_section()
+            .and_then(|ev| ev.get_event(0))
+        {
+            assert!(ev0.end().as_cs() >= ev0.start().as_cs());
+        }
+        s.set_locale(Locale::Vi);
+        let _ = s.normalize_tone_marks_command(false);
+        assert!(
+            !s.status_message.is_empty() && !s.status_message.contains("Normalized tone"),
+            "tone_marks status must localize to Vietnamese: {:?}",
+            s.status_message
+        );
+    }
+}
+
+#[test]
+fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
+    use crate::toolbar::{ToolbarContextFlags, ToolbarIcon, toolbar_atlas_slot};
+
+    // W17b-07: CycleTags uses 3 distinct atlas slots for Show / Simplify / Hide and is not
+    // stuck highlighted in default Simplify mode.
+    let s_show = toolbar_atlas_slot(ToolbarIcon::CycleTags, 0);
+    let s_simp = toolbar_atlas_slot(ToolbarIcon::CycleTags, 1);
+    let s_hide = toolbar_atlas_slot(ToolbarIcon::CycleTags, 2);
+    assert_ne!(s_show, s_simp);
+    assert_ne!(s_simp, s_hide);
+    assert_ne!(s_show, s_hide);
+
+    let mut shell = make_w14_test_shell(2);
+    assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
+    // Ensure ToolbarContextFlags does not force an active highlight on CycleTags in Simplify mode.
+    let flags = ToolbarContextFlags {
+        can_undo: false,
+        can_redo: false,
+        has_video: false,
+        has_keyframes: false,
+        has_active_line: true,
+        spellcheck_enabled: false,
+        hide_overrides_mode: 1,
+    };
+    let (_, active_mask) = flags.disabled_and_active_masks();
+    assert_eq!(active_mask & (1 << ToolbarIcon::CycleTags as u32), 0);
+
+    // BUG-S1-6: switching locale live re-localizes Spell Checker status message.
+    shell.set_locale(Locale::En);
+    shell.status_message = "Spell Checker: ON".to_owned();
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Kiểm tra chính tả: BẬT");
+    shell.set_locale(Locale::En);
+    assert_eq!(shell.status_message, "Spell Checker: ON");
+
+    // BUG-S6-1: on_every_change saves immediately when last_autosave_ns==0, then enforces 1.5s cooldown.
+    shell.settings.autosave.enabled = true;
+    shell.settings.autosave.on_every_change = true;
+    let _ = shell.doc.amend_text(0, "typing", "changed");
+    shell.last_autosave_ns = 0;
+    assert!(shell.should_autosave(100_000_000));
+    shell.last_autosave_ns = 100_000_000;
+    assert!(!shell.should_autosave(117_000_000));
+    assert!(shell.should_autosave(100_000_000 + crate::ON_EVERY_CHANGE_MIN_GAP_NS));
 }

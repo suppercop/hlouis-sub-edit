@@ -1,11 +1,11 @@
 //! Virtualised rendering for [`SubtitleGridState`].
 
 use super::{
-    Align, Arc, CELL_LEFT_PAD, CachedHeaderGalley, CachedRow, CachedSecondRowGalley, Catalog,
-    ClippedCellGalley, Color32, FontId, GridAction, GridColumn, GridDisplayConfig, HiddenTagMarker,
-    Key, KeyNav, Layout, LineFilter, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect,
-    SPELL_ERROR_COLOUR, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke,
-    StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
+    Align, Arc, CELL_LEFT_PAD, CachedGridRowGalleys, CachedHeaderGalley, CachedRow,
+    CachedSecondRowGalley, Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn,
+    GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, Palette, Popup,
+    PopupAnchor, PopupKind, Pos2, Rect, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape,
+    Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
     fill_spell_underlines, format_ass_time_bytes, format_i32_bytes, format_u32_bytes,
     is_light_color32, is_light_palette, marker_advance, marker_diameter, marker_text_job,
     one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
@@ -13,6 +13,78 @@ use super::{
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
 const RESIZE_HIT_HALF_PX: f32 = 5.0;
+
+/// Strengthens the vertical column divider stroke by ~+2% contrast relative to `grid_bg` (`W17-07`).
+#[inline]
+#[must_use]
+fn col_divider_stroke(border: theme::Rgba8, grid_bg: theme::Rgba8, base_width: f32) -> Stroke {
+    const DELTA: u8 = 6; // ~2.3% RGB step away from grid_bg
+    let col = if is_light_color32(rgba(grid_bg)) {
+        Color32::from_rgba_unmultiplied(
+            border.r.saturating_sub(DELTA),
+            border.g.saturating_sub(DELTA),
+            border.b.saturating_sub(DELTA),
+            border.a,
+        )
+    } else {
+        Color32::from_rgba_unmultiplied(
+            border.r.saturating_add(DELTA),
+            border.g.saturating_add(DELTA),
+            border.b.saturating_add(DELTA),
+            border.a,
+        )
+    };
+    Stroke::new(base_width, col)
+}
+
+/// Subtle palette-derived in-frame background tint when `highlight_visible_subtitles` is on
+/// (replaces the old 2.5 px `#` bar without sacrificing text contrast).
+#[inline]
+#[must_use]
+fn inframe_tint_bg(palette: &Palette, is_zebra: bool) -> Color32 {
+    let base = if is_zebra {
+        palette.grid_zebra_bg
+    } else {
+        palette.grid_bg
+    };
+    let accent = palette.focus_ring;
+    #[allow(clippy::cast_possible_truncation)]
+    let mix = |a: u8, b: u8| -> u8 { ((u16::from(a) * 92 + u16::from(b) * 8 + 50) / 100) as u8 };
+    Color32::from_rgb(
+        mix(base.r, accent.r),
+        mix(base.g, accent.g),
+        mix(base.b, accent.b),
+    )
+}
+
+/// Comment text ink for selected/active comment rows in non-classic palettes, keeping high WCAG
+/// contrast while visually distinguishing comment lines from dialogue lines.
+#[inline]
+#[must_use]
+fn selected_comment_ink_color(palette: &Palette, bg: Color32) -> Color32 {
+    let dark_ink = dark_comment_text_color(palette);
+    let bg_rgba = theme::Rgba8::rgb(bg.r(), bg.g(), bg.b());
+    if !is_light_color32(bg) {
+        let dark_rgba = theme::Rgba8::rgb(dark_ink.r(), dark_ink.g(), dark_ink.b());
+        if theme::contrast(bg_rgba, dark_rgba) >= 6.5 {
+            return dark_ink;
+        }
+        return crate::contrast_ink_for_fill(bg, palette);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let blend = |a: u8, b: u8| -> u8 { ((u16::from(a) * 76 + u16::from(b) * 24 + 50) / 100) as u8 };
+    let cool = Color32::from_rgb(
+        blend(palette.text_primary.r, palette.syntax_tag_name.r),
+        blend(palette.text_primary.g, palette.syntax_tag_name.g),
+        blend(palette.text_primary.b, palette.syntax_tag_name.b),
+    );
+    let cool_rgba = theme::Rgba8::rgb(cool.r(), cool.g(), cool.b());
+    if theme::contrast(bg_rgba, cool_rgba) >= 6.5 {
+        cool
+    } else {
+        crate::contrast_ink_for_fill(bg, palette)
+    }
+}
 
 /// Computes readable, subtly cool-tinted comment text foreground (`82%` `text_primary` + `18%`
 /// `syntax_tag_name`) for Dark / `EyeComfort` Dark grids so Comment rows stay high-contrast yet
@@ -240,6 +312,8 @@ pub fn show_subtitle_grid_with_second_sub(
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
+    let divider_col_stroke =
+        col_divider_stroke(palette.border, palette.grid_bg, border_stroke.width);
     // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
     // new fonts / pixels-per-point); see `GalleyEpoch`.
     let generation = state.galley_epoch.sync(&ctx);
@@ -256,11 +330,20 @@ pub fn show_subtitle_grid_with_second_sub(
         state.custom_font_avail_cache = Some((generation, avail));
         avail
     };
-    // Aegisub 3.5.1 uses ~12 pt proportional UI font with ~21 px row height.
+    let grid_font_size = ui_theme::grid_font_size(ui);
+    if (grid_font_size - state.last_grid_font_size).abs() > 0.01 {
+        let scaled_auto_h = (20.85 * (grid_font_size / 12.0)).clamp(16.0, 120.0);
+        if (state.row_height - state.last_auto_row_height).abs() < 0.05 {
+            state.row_height = scaled_auto_h;
+        }
+        state.last_auto_row_height = scaled_auto_h;
+        state.last_grid_font_size = grid_font_size;
+    }
+    // Aegisub 3.5.1 uses ~12 pt proportional UI font with ~21 px row height by default.
     let font_body = if use_custom_grid_font {
-        FontId::new(12.0, state.grid_font_family.clone())
+        FontId::new(grid_font_size, state.grid_font_family.clone())
     } else {
-        FontId::proportional(12.0)
+        FontId::proportional(grid_font_size)
     };
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
@@ -420,7 +503,7 @@ pub fn show_subtitle_grid_with_second_sub(
 
     let font_bits = font_body.size.to_bits();
     let catalog_locale = catalog.locale();
-    for &(col, col_idx, x_rel, col_w) in active_cols {
+    for (vis_pos, &(col, col_idx, x_rel, col_w)) in active_cols.iter().enumerate() {
         let hx = header_rect.left() + x_rel;
         let header_slot = if col == GridColumn::Second {
             &mut state.second_header_galley
@@ -472,14 +555,16 @@ pub fn show_subtitle_grid_with_second_sub(
             hgalley,
             header_text_col,
         ));
-        let sx = snap_px(hx + col_w, ppp);
-        header_shapes.push(Shape::line_segment(
-            [
-                Pos2::new(sx, header_rect.top()),
-                Pos2::new(sx, header_rect.bottom()),
-            ],
-            border_stroke,
-        ));
+        if vis_pos + 1 < active_cols.len() {
+            let sx = snap_px(hx + col_w, ppp);
+            header_shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(sx, header_rect.top()),
+                    Pos2::new(sx, header_rect.bottom()),
+                ],
+                divider_col_stroke,
+            ));
+        }
     }
     painter.extend(header_shapes.drain(..));
     state.paint_scratch = header_shapes;
@@ -496,6 +581,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.layer;
+                state.set_user_col_override(GridColumn::Layer, v);
             }
             if ui
                 .checkbox(
@@ -523,6 +610,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.actor;
+                state.set_user_col_override(GridColumn::Actor, v);
             }
             if ui
                 .checkbox(
@@ -532,6 +621,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.effect;
+                state.set_user_col_override(GridColumn::Effect, v);
             }
             if ui
                 .checkbox(
@@ -541,6 +632,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.margin_l;
+                state.set_user_col_override(GridColumn::MarginL, v);
             }
             if ui
                 .checkbox(
@@ -550,6 +643,8 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.margin_r;
+                state.set_user_col_override(GridColumn::MarginR, v);
             }
             if ui
                 .checkbox(
@@ -559,12 +654,18 @@ pub fn show_subtitle_grid_with_second_sub(
                 .changed()
             {
                 state.col_visibility_changed_by_user = true;
+                let v = state.model.columns.margin_v;
+                state.set_user_col_override(GridColumn::MarginV, v);
             }
-            if second_sub.is_some() {
-                ui.checkbox(
-                    &mut state.model.columns.second,
-                    catalog.get("grid-col-second").unwrap_or("Second"),
-                );
+            if second_sub.is_some()
+                && ui
+                    .checkbox(
+                        &mut state.model.columns.second,
+                        catalog.get("grid-col-second").unwrap_or("Second"),
+                    )
+                    .changed()
+            {
+                state.col_visibility_changed_by_user = true;
             }
         });
     }
@@ -633,11 +734,10 @@ pub fn show_subtitle_grid_with_second_sub(
         115
     };
     let soft_col = rgba(palette.warning);
-    let overlap_col = rgba(palette.grid_overlap);
-    let focus_col = rgba(palette.focus_ring);
+    let spell_err_col = rgba(palette.error);
     let second_matched_col = rgba(palette.text_secondary);
     let second_unmatched_col = rgba(palette.text_disabled);
-    let active_stroke = Stroke::new(border_stroke.width, Color32::from_rgb(51, 130, 224));
+    let active_stroke = Stroke::new(border_stroke.width, rgba(palette.focus_ring));
 
     let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
     let mut a11y_grid_id: Option<egui::Id> = None;
@@ -751,6 +851,18 @@ pub fn show_subtitle_grid_with_second_sub(
         } else {
             &vis_rows_spill
         };
+        let needed_slots = vis_rows.len().next_power_of_two().max(256);
+        if state.row_galley_cache.len() < needed_slots {
+            state
+                .row_galley_cache
+                .resize_with(needed_slots, CachedGridRowGalleys::default);
+        }
+        if show_second_col && state.second_row_galley_cache.len() < needed_slots {
+            state
+                .second_row_galley_cache
+                .resize_with(needed_slots, CachedSecondRowGalley::default);
+        }
+        let cache_mask = state.row_galley_cache.len() - 1;
 
         // Pass 1: Lazy-hydrate unhydrated visible rows in a single pass per row, validate galley
         // cache entries, and determine whether any missing galleys require a `fonts_mut` batch.
@@ -780,7 +892,7 @@ pub fn show_subtitle_grid_with_second_sub(
             let Some(row) = state.hydrated_rows.get(row_slot_u32 as usize) else {
                 continue;
             };
-            let slot_idx = vis_idx & 255;
+            let slot_idx = vis_idx & cache_mask;
             let cache_slot = &mut state.row_galley_cache[slot_idx];
             if cache_slot.row_idx != row_idx
                 || cache_slot.meta_rev != row.meta_rev
@@ -975,7 +1087,7 @@ pub fn show_subtitle_grid_with_second_sub(
                     let Some(row) = state.hydrated_rows.get(slot_u32 as usize) else {
                         continue;
                     };
-                    let slot_idx = vis_idx & 255;
+                    let slot_idx = vis_idx & cache_mask;
                     let cache_slot = &mut state.row_galley_cache[slot_idx];
                     if cache_slot.row_idx != row_idx {
                         continue;
@@ -1241,16 +1353,48 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut overflow_text_col: Option<(f32, f32)> = None;
         let mut clipped_cells = std::mem::take(&mut state.clipped_cells_scratch);
         clipped_cells.clear();
+        let mut row_dividers = std::mem::take(&mut state.row_dividers_scratch);
+        row_dividers.clear();
         let mut active_row_rect: Option<Rect> = None;
         let mut first_row_top = f32::NAN;
         let mut last_row_bottom = f32::NAN;
         let mut body_left = 0.0_f32;
         let mut digit_buf = [0u8; 16];
         let active_row = state.model.active_row();
+        // Precompute selected non-comment timing ranges for Aegisub-style time-collision
+        // highlighting (`W17b-04`): 0 heap allocations in the common single-row case.
+        let mut single_sel_range: Option<(u32, u32)> = None;
+        let mut multi_sel_ranges: Vec<(u32, u32)> = Vec::new();
+        let sel_count_for_collide = state.model.selected_count();
+        if sel_count_for_collide <= 1 {
+            if let Some(ar) = active_row {
+                let t = state.model.row_timing(ar);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    single_sel_range = Some((t.start_cs, t.end_cs));
+                }
+            }
+        } else {
+            let sel_rows = state.model.selected_indices();
+            multi_sel_ranges.reserve(sel_rows.len());
+            for sr in sel_rows {
+                let t = state.model.row_timing(sr);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+                }
+            }
+            if let Some(ar) = active_row
+                && !state.model.is_selected(ar)
+            {
+                let t = state.model.row_timing(ar);
+                if !t.is_comment && t.start_cs < t.end_cs {
+                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+                }
+            }
+        }
         let batch_body_resp = if !a11y_enabled && !vis_rows.is_empty() {
             #[allow(clippy::cast_precision_loss)]
             let total_h = (vis_rows.len() as f32) * row_height;
-            Some(ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click()))
+            Some(ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click_and_drag()))
         } else {
             None
         };
@@ -1268,7 +1412,15 @@ pub fn show_subtitle_grid_with_second_sub(
             let is_comment = row.is_comment;
             let is_selected = state.model.is_selected(row_idx);
             let is_active = active_row == Some(row_idx);
-            let is_overlap = state.model.is_overlapping(row_idx);
+            let collides_with_sel = !(is_active || is_selected || is_comment)
+                && row.start_cs < row.end_cs
+                && if let Some((s0, e0)) = single_sel_range {
+                    row.start_cs < e0 && s0 < row.end_cs
+                } else {
+                    multi_sel_ranges
+                        .iter()
+                        .any(|&(s0, e0)| row.start_cs < e0 && s0 < row.end_cs)
+                };
             let is_vis_frame = state.highlight_visible_subtitles
                 && video_time_cs
                     .is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
@@ -1285,7 +1437,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 )
             } else {
                 let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click_and_drag());
                 if a11y_enabled {
                     a11y::emit_grid_row(
                         &ctx,
@@ -1320,18 +1472,28 @@ pub fn show_subtitle_grid_with_second_sub(
 
             let bg = if use_classic_light {
                 if is_active || is_selected {
-                    Color32::from_rgb(206, 255, 231)
+                    if is_comment {
+                        Color32::from_rgb(211, 238, 238)
+                    } else {
+                        Color32::from_rgb(206, 255, 231)
+                    }
                 } else if is_comment {
                     Color32::from_rgb(216, 222, 245)
+                } else if is_vis_frame || collides_with_sel {
+                    Color32::from_rgb(255, 253, 234)
                 } else {
                     Color32::WHITE
                 }
+            } else if (is_active || is_selected) && is_comment {
+                rgba(palette.grid_selected_comment_bg)
             } else if is_active {
                 rgba(palette.grid_active_bg)
             } else if is_selected {
                 rgba(palette.grid_selected_bg)
             } else if is_comment {
                 rgba(palette.grid_comment_bg)
+            } else if is_vis_frame || collides_with_sel {
+                inframe_tint_bg(palette, row_idx % 2 == 1)
             } else if row_idx % 2 == 1 {
                 rgba(palette.grid_zebra_bg)
             } else {
@@ -1341,17 +1503,29 @@ pub fn show_subtitle_grid_with_second_sub(
             shapes.push(Shape::rect_filled(row_fill_rect, 0.0, bg));
 
             let text_col = if use_classic_light {
-                if is_comment {
+                if collides_with_sel {
+                    Color32::from_rgb(235, 0, 0)
+                } else if is_comment {
                     Color32::from_rgb(56, 70, 110)
                 } else {
                     Color32::from_rgb(16, 16, 16)
                 }
             } else if is_selected || is_active {
-                let sel_fg = rgba(palette.selection_text);
-                if is_light_color32(bg) == is_light_color32(sel_fg) {
-                    rgba(palette.text_primary)
+                if is_comment {
+                    selected_comment_ink_color(palette, bg)
                 } else {
-                    sel_fg
+                    let sel_fg = rgba(palette.selection_text);
+                    if is_light_color32(bg) == is_light_color32(sel_fg) {
+                        rgba(palette.text_primary)
+                    } else {
+                        sel_fg
+                    }
+                }
+            } else if collides_with_sel {
+                if is_light_color32(bg) {
+                    Color32::from_rgb(220, 12, 18)
+                } else {
+                    Color32::from_rgb(255, 96, 96)
                 }
             } else if is_comment {
                 dark_comment_text_color(palette)
@@ -1360,8 +1534,9 @@ pub fn show_subtitle_grid_with_second_sub(
             };
 
             let cy = row_rect.center().y;
-            let slot_idx = vis_idx & 255;
-            let cache_slot = &state.row_galley_cache[slot_idx];
+            let slot_idx = vis_idx & cache_mask;
+            let raw_slot = &state.row_galley_cache[slot_idx];
+            let valid_slot = (raw_slot.row_idx == row_idx).then_some(raw_slot);
 
             for &(col, col_idx, x_rel, col_w) in active_cols {
                 let cx = row_rect.left() + x_rel;
@@ -1429,7 +1604,16 @@ pub fn show_subtitle_grid_with_second_sub(
                             } else {
                                 num_base
                             };
-                            cell_text_col = crate::contrast_ink_for_fill(num_bg, palette);
+                            cell_text_col = if collides_with_sel {
+                                if is_light_color32(num_bg) {
+                                    // Vivid Aegisub crimson meeting WCAG AA (>= 4.5:1) on light green gutters.
+                                    Color32::from_rgb(192, 0, 0)
+                                } else {
+                                    Color32::from_rgb(255, 102, 102)
+                                }
+                            } else {
+                                crate::contrast_ink_for_fill(num_bg, palette)
+                            };
                             shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                         } else if use_classic_light {
                             let num_bg = if is_active || is_selected {
@@ -1457,7 +1641,8 @@ pub fn show_subtitle_grid_with_second_sub(
                             };
                             shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
                         }
-                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
@@ -1481,6 +1666,7 @@ pub fn show_subtitle_grid_with_second_sub(
                     GridColumn::Cps => {
                         if !row.cps_exempt {
                             let cps = row.cps;
+                            let light_grid = is_light_palette(palette);
                             if cps >= state.cps_error_threshold {
                                 let cell_rect = Rect::from_min_max(
                                     Pos2::new(cx, y_top),
@@ -1489,7 +1675,13 @@ pub fn show_subtitle_grid_with_second_sub(
                                 let tint = if use_classic_light {
                                     Color32::from_rgb(248, 166, 166)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(215, 55, 55, 110)
+                                    let c = palette.grid_cps_error;
+                                    Color32::from_rgba_unmultiplied(
+                                        c.r,
+                                        c.g,
+                                        c.b,
+                                        if light_grid { 96 } else { 110 },
+                                    )
                                 };
                                 shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
                             } else if cps >= state.cps_warn_threshold {
@@ -1500,12 +1692,19 @@ pub fn show_subtitle_grid_with_second_sub(
                                 let tint = if use_classic_light {
                                     Color32::from_rgb(255, 214, 214)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(215, 85, 85, 62)
+                                    let c = palette.grid_cps_warn;
+                                    Color32::from_rgba_unmultiplied(
+                                        c.r,
+                                        c.g,
+                                        c.b,
+                                        if light_grid { 64 } else { 62 },
+                                    )
                                 };
                                 shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
                             }
                         }
-                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
@@ -1538,7 +1737,9 @@ pub fn show_subtitle_grid_with_second_sub(
                                 true,
                                 text_col,
                             );
-                        } else if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        } else if let Some(cell_galley) =
+                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
@@ -1576,7 +1777,9 @@ pub fn show_subtitle_grid_with_second_sub(
                                 true,
                                 text_col,
                             );
-                        } else if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        } else if let Some(cell_galley) =
+                            valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             let gx = cx + ((col_w - gsize.x) * 0.5).max(1.0);
                             shapes.push(Shape::galley(
@@ -1598,7 +1801,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         }
                     }
                     GridColumn::Start | GridColumn::End => {
-                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             let gx = cx + ((col_w - gsize.x) * 0.5).max(1.0);
                             shapes.push(Shape::galley(
@@ -1633,7 +1837,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         if s.is_empty() {
                             continue;
                         }
-                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
+                        {
                             let gsize = cell_galley.size();
                             let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
                             if gsize.x + CELL_LEFT_PAD > col_w {
@@ -1663,13 +1868,20 @@ pub fn show_subtitle_grid_with_second_sub(
                         }
                     }
                     GridColumn::Text => {
-                        if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                        if let Some(cs) = valid_slot
+                            && let Some(ref cell_galley) = cs.cols[col_idx]
+                        {
                             let gsize = cell_galley.size();
                             let gx = cx + CELL_LEFT_PAD;
                             let gy = cy - gsize.y * 0.5;
-                            let text_x = gx + cache_slot.text_x_offset;
-                            let overflows =
-                                gsize.x + CELL_LEFT_PAD + cache_slot.text_x_offset > col_w;
+                            let text_x = gx + cs.text_x_offset;
+                            let trailing_right = cs
+                                .marker_xs
+                                .as_slice()
+                                .last()
+                                .map_or(0.0, |&mx| mx + marker_d * 0.5);
+                            let content_w = (gsize.x + cs.text_x_offset).max(trailing_right);
+                            let overflows = content_w + CELL_LEFT_PAD > col_w;
                             let tall = gsize.y > row_height;
                             let target_shapes = if overflows {
                                 overflow_text_col = Some((x_rel, col_w));
@@ -1677,7 +1889,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             } else {
                                 &mut shapes
                             };
-                            let mxs = cache_slot.marker_xs.as_slice();
+                            let mxs = cs.marker_xs.as_slice();
                             if !mxs.is_empty() {
                                 let marker_col = Color32::from_rgba_unmultiplied(
                                     text_col.r(),
@@ -1711,7 +1923,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                     let stroke = if soft {
                                         Stroke::new(1.0, soft_col)
                                     } else {
-                                        Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                        Stroke::new(1.5, spell_err_col)
                                     };
                                     target_shapes.push(Shape::line_segment(
                                         [Pos2::new(text_x + x0, uy), Pos2::new(text_x + x1, uy)],
@@ -1758,47 +1970,39 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
             }
 
-            // Left indicator bars painted AFTER `LineNumber` `num_bg` so Classic Light fill never
-            // overwrites them, and overlap + video-frame indicators render side-by-side when both apply.
-            if is_overlap && is_vis_frame {
-                let bar1 = Rect::from_min_max(
-                    Pos2::new(row_rect.left(), y_top),
-                    Pos2::new(row_rect.left() + 2.5, y_bot),
-                );
-                shapes.push(Shape::rect_filled(bar1, 0.0, overlap_col));
-                let bar2 = Rect::from_min_max(
-                    Pos2::new(row_rect.left() + 2.5, y_top),
-                    Pos2::new(row_rect.left() + 5.0, y_bot),
-                );
-                shapes.push(Shape::rect_filled(bar2, 0.0, focus_col));
-            } else if is_overlap {
-                let bar = Rect::from_min_max(
-                    Pos2::new(row_rect.left(), y_top),
-                    Pos2::new(row_rect.left() + 2.5, y_bot),
-                );
-                shapes.push(Shape::rect_filled(bar, 0.0, overlap_col));
-            } else if is_vis_frame {
-                let bar = Rect::from_min_max(
-                    Pos2::new(row_rect.left(), y_top),
-                    Pos2::new(row_rect.left() + 2.5, y_bot),
-                );
-                shapes.push(Shape::rect_filled(bar, 0.0, focus_col));
-            }
-
-            // Crisp 1-px row divider (or Aegisub blue focus frame on active row).
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(row_rect.left(), y_bot),
-                    Pos2::new(row_rect.right(), y_bot),
-                ],
-                border_stroke,
-            ));
+            row_dividers.push(y_bot);
             if is_active {
                 active_row_rect = Some(row_rect);
             }
 
-            // Click selection (or fold toggle when clicking the left fold marker).
+            // Click / drag selection (or fold toggle when clicking the left fold marker).
             if let Some(ref resp) = row_resp {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx_menu_close = true;
+                    state.drag_select_anchor_row = Some(row_idx);
+                    if !shift_down && !ctrl_down {
+                        state.model.click(row_idx);
+                        action = Some(GridAction::SelectionChanged {
+                            active: state.model.active_row(),
+                        });
+                    }
+                }
+                if let Some(anchor) = state.drag_select_anchor_row
+                    && pointer_down
+                    && ui
+                        .input(|i| i.pointer.latest_pos())
+                        .is_some_and(|p| p.y >= row_rect.top() && p.y < row_rect.bottom())
+                    && state.model.active_row() != Some(row_idx)
+                {
+                    state.model.click(anchor);
+                    state.model.shift_click(row_idx);
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
+                }
+                if resp.drag_stopped() || !pointer_down {
+                    state.drag_select_anchor_row = None;
+                }
                 if resp.clicked() {
                     ctx_menu_close = true;
                     apply_row_primary_click(
@@ -1817,35 +2021,76 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
             }
         }
-        if let Some((batch_rect, resp)) = batch_body_resp
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let local_i = (((pos.y - batch_rect.top()).max(0.0) / row_height).floor() as usize)
-                .min(vis_rows.len().saturating_sub(1));
-            let row_idx = vis_rows[local_i].1;
-            if resp.clicked() {
-                #[allow(clippy::cast_precision_loss)]
-                let top = batch_rect.top() + (local_i as f32) * row_height;
-                let row_rect = Rect::from_min_max(
-                    Pos2::new(batch_rect.left(), top),
-                    Pos2::new(batch_rect.right(), top + row_height),
-                );
+        if let Some((batch_rect, resp)) = batch_body_resp {
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| resp.interact_pointer_pos())
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let local_i = (((pos.y - batch_rect.top()).max(0.0) / row_height).floor() as usize)
+                    .min(vis_rows.len().saturating_sub(1));
+                let start_row = vis_rows[local_i].1;
                 ctx_menu_close = true;
-                apply_row_primary_click(
-                    ui,
-                    state,
-                    row_idx,
-                    row_rect,
-                    Some(pos),
-                    shift_down,
-                    ctrl_down,
-                    &mut action,
-                );
+                state.drag_select_anchor_row = Some(start_row);
+                if !shift_down && !ctrl_down {
+                    state.model.click(start_row);
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
+                }
             }
-            if resp.secondary_clicked() {
-                ctx_menu_opened_row = Some(row_idx);
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let Some(anchor) = state.drag_select_anchor_row
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.latest_pos())
+                    .or_else(|| resp.interact_pointer_pos())
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let local_i = (((pos.y - batch_rect.top()).max(0.0) / row_height).floor() as usize)
+                    .min(vis_rows.len().saturating_sub(1));
+                let cur_row = vis_rows[local_i].1;
+                if state.model.active_row() != Some(cur_row) || !state.model.is_selected(anchor) {
+                    state.model.click(anchor);
+                    state.model.shift_click(cur_row);
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
+                }
             }
+            if resp.drag_stopped() || !pointer_down {
+                state.drag_select_anchor_row = None;
+            }
+            if let Some(pos) = resp.interact_pointer_pos() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let local_i = (((pos.y - batch_rect.top()).max(0.0) / row_height).floor() as usize)
+                    .min(vis_rows.len().saturating_sub(1));
+                let row_idx = vis_rows[local_i].1;
+                if resp.clicked() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let top = batch_rect.top() + (local_i as f32) * row_height;
+                    let row_rect = Rect::from_min_max(
+                        Pos2::new(batch_rect.left(), top),
+                        Pos2::new(batch_rect.right(), top + row_height),
+                    );
+                    ctx_menu_close = true;
+                    apply_row_primary_click(
+                        ui,
+                        state,
+                        row_idx,
+                        row_rect,
+                        Some(pos),
+                        shift_down,
+                        ctrl_down,
+                        &mut action,
+                    );
+                }
+                if resp.secondary_clicked() {
+                    ctx_menu_opened_row = Some(row_idx);
+                }
+            }
+        } else if !pointer_down {
+            state.drag_select_anchor_row = None;
         }
 
         let has_clipped = !overflow_text_shapes.is_empty() || !clipped_cells.is_empty();
@@ -1899,6 +2144,26 @@ pub fn show_subtitle_grid_with_second_sub(
             }
         }
 
+        // Emit 1-px horizontal row dividers & vertical column dividers AFTER all row fills so
+        // white/light cells on row `i + 1` never overpaint row `i`'s horizontal border (`W17-06`),
+        // and omit the trailing outer-right vertical divider.
+        if !first_row_top.is_nan() {
+            let row_right = body_left + avail_w;
+            for &y_div in &row_dividers {
+                shapes.push(Shape::line_segment(
+                    [Pos2::new(body_left, y_div), Pos2::new(row_right, y_div)],
+                    border_stroke,
+                ));
+            }
+            for &(_, _, x_rel, col_w) in &active_cols[..active_cols.len().saturating_sub(1)] {
+                let sx = snap_px(body_left + x_rel + col_w, ppp);
+                shapes.push(Shape::line_segment(
+                    [Pos2::new(sx, first_row_top), Pos2::new(sx, last_row_bottom)],
+                    divider_col_stroke,
+                ));
+            }
+        }
+
         // Draw active focus outline directly on snapped row divider boundaries with StrokeKind::Middle
         // so the 1-physical-px focus border cleanly replaces the divider without shrinking row fill.
         if let Some(ar) = active_row_rect {
@@ -1917,21 +2182,13 @@ pub fn show_subtitle_grid_with_second_sub(
                 egui::StrokeKind::Middle,
             ));
         }
-        if !first_row_top.is_nan() {
-            for &(_, _, x_rel, col_w) in active_cols {
-                let sx = snap_px(body_left + x_rel + col_w, ppp);
-                shapes.push(Shape::line_segment(
-                    [Pos2::new(sx, first_row_top), Pos2::new(sx, last_row_bottom)],
-                    border_stroke,
-                ));
-            }
-        }
         if !shapes.is_empty() {
             body_painter.extend(shapes.drain(..));
         }
         state.paint_scratch = shapes;
         state.overflow_text_shapes = overflow_text_shapes;
         state.clipped_cells_scratch = clipped_cells;
+        state.row_dividers_scratch = row_dividers;
     });
 
     let raw_y = out_scroll.state.clamped_offset().y;
@@ -2027,6 +2284,11 @@ pub fn show_subtitle_grid_with_second_sub(
             .gap(0.0)
             .open_memory(open_cmd)
             .show(|ui| {
+                // Clean borderless menu rows matching top-bar menus (`BUG-S2-1`).
+                ui.set_min_width(185.0);
+                ui.visuals_mut().button_frame = false;
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                 if ui
                     .button(
                         catalog
@@ -2070,6 +2332,9 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
                 ui.separator();
                 ui.menu_button(catalog.get("grid-ctx-folding").unwrap_or("Folding"), |ui| {
+                    ui.visuals_mut().button_frame = false;
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                     if ui
                         .add_enabled(
                             sel_count >= 2,
@@ -2139,6 +2404,9 @@ pub fn show_subtitle_grid_with_second_sub(
                         .get("grid-ctx-style-class")
                         .unwrap_or("This style is");
                     ui.menu_button(style_cls_lbl, |ui| {
+                        ui.visuals_mut().button_frame = false;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
                         let auto_lbl = catalog.get("grid-ctx-style-class-auto").unwrap_or("Auto");
                         if ui
                             .selectable_label(cur_override == StyleClassOverride::Auto, auto_lbl)
@@ -2411,6 +2679,10 @@ fn compute_vis_cols(
             vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
             vis_col_count += 1;
             rel_x += col_w;
+        }
+        if vis_col_count > 0 {
+            let last = &mut vis_cols[vis_col_count - 1];
+            last.3 = (avail_w - last.2).max(state.column_widths[last.1].min(120.0));
         }
     }
     vis_col_count

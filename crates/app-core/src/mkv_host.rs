@@ -448,6 +448,14 @@ pub(crate) fn apply_imported_mkv_output(
         }
     };
 
+    let reopen_mkv_on_warning = app.shell.dialogs.open == Some(ActiveDialog::MkvImport);
+    app.shell
+        .editbox
+        .rollback_color_dialog_on(&mut app.shell.doc);
+    app.shell
+        .editbox
+        .rollback_font_dialog_on(&mut app.shell.doc);
+    app.clear_second_subtitle_state();
     let imported_lines = primary_script.events().count();
     app.shell.doc = DocumentController::new(primary_script);
     app.on_new_subtitle_doc_loaded();
@@ -487,9 +495,12 @@ pub(crate) fn apply_imported_mkv_output(
     }
     app.notify_status(msg);
 
-    if app.shell.mkv_dialog.status_warning.is_none()
-        && app.shell.dialogs.open == Some(ActiveDialog::MkvImport)
-    {
+    if app.shell.mkv_dialog.status_warning.is_some() {
+        if reopen_mkv_on_warning {
+            app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+            app.last_open_dialog = app.shell.dialogs.open;
+        }
+    } else if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
         app.shell.dialogs.open = None;
         app.last_open_dialog = None;
     }
@@ -767,5 +778,78 @@ mod tests {
         if let Some(ref job) = app.transport.mkv_preview_job {
             assert!(!job.cancel.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn h03_02_and_v02_new_04_mkv_import_clears_second_sub_and_keeps_warning_dialog_open() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.open_second_subtitle_script(
+            ScriptFile::new_default(),
+            Some(PathBuf::from("stale_second.ass")),
+            second_sub::SecondSubFormat::Ass,
+        );
+        assert!(app.second_sub.is_some());
+
+        app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+        app.last_open_dialog = Some(ActiveDialog::MkvImport);
+
+        let make_track = |number: u64, lang: &str, is_default: bool| mkv_subs::TrackInfo {
+            number,
+            track_type: mkv_subs::TrackType::Subtitle,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            subtitle_codec: mkv_subs::SubtitleCodec::Ass,
+            language: Some(lang.to_owned()),
+            language_bcp47: None,
+            name: None,
+            is_default,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        };
+        let make_non_empty_script = |text: &str| {
+            let mut s = ScriptFile::new_default();
+            s.ensure_events_section_mut()
+                .push_event(ass_core::AssEvent::dialogue(
+                    ass_core::AssTime::ZERO,
+                    ass_core::AssTime::from_cs(200),
+                    text,
+                ));
+            s
+        };
+        let tracks = vec![
+            (make_track(1, "eng", true), make_non_empty_script("Track 1")),
+            (
+                make_track(2, "jpn", false),
+                make_non_empty_script("Track 2"),
+            ),
+            (
+                make_track(3, "vie", false),
+                make_non_empty_script("Track 3"),
+            ),
+        ];
+
+        apply_imported_mkv_output(
+            &mut app,
+            Path::new("movie.mkv"),
+            ImportOutput::Separate(tracks),
+            &["track 2 had minor warning".to_owned()],
+        )
+        .expect("import separate mkv");
+
+        // Extra track #3 triggered status_warning -> dialog must stay open so user sees the warning.
+        assert!(app.shell.mkv_dialog.status_warning.is_some());
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MkvImport));
+
+        // Now import a clean Merged track -> stale secondary track from track #2 MUST be cleared
+        // and MkvImport dialog closes cleanly.
+        apply_imported_mkv_output(
+            &mut app,
+            Path::new("movie2.mkv"),
+            ImportOutput::Merged(make_non_empty_script("Merged clean")),
+            &[],
+        )
+        .expect("import merged mkv");
+        assert!(app.second_sub.is_none());
+        assert_eq!(app.shell.dialogs.open, None);
     }
 }

@@ -207,6 +207,62 @@ const fn ns_to_rounded_ms(ns: i64) -> i64 {
     }
 }
 
+/// Finds the nearest valid (`!= i64::MIN`) indices `(best_le, best_gt)` bracketing `target_ns` in
+/// a non-decreasing PTS timeline that may contain interspersed `i64::MIN` (`NOPTS`) entries.
+#[must_use]
+fn find_nearest_valid_pts_bracket(pts: &[i64], target_ns: i64) -> (Option<usize>, Option<usize>) {
+    let mut lo = 0usize;
+    let mut hi = pts.len();
+    let mut best_le: Option<usize> = None;
+    let mut best_gt: Option<usize> = None;
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pts[mid] != i64::MIN {
+            if pts[mid] <= target_ns {
+                best_le = Some(mid);
+                lo = mid + 1;
+            } else {
+                best_gt = Some(mid);
+                hi = mid;
+            }
+            continue;
+        }
+        // Probe left inside `[lo..mid]` for the nearest valid PTS.
+        let mut l = mid;
+        while l > lo && pts[l] == i64::MIN {
+            l -= 1;
+        }
+        if pts[l] != i64::MIN {
+            if pts[l] <= target_ns {
+                best_le = Some(l);
+                lo = mid + 1;
+            } else {
+                best_gt = Some(l);
+                hi = l;
+            }
+            continue;
+        }
+        // Entire `[lo..=mid]` was `i64::MIN`; scan right inside `mid + 1..hi`.
+        let mut r = mid + 1;
+        while r < hi && pts[r] == i64::MIN {
+            r += 1;
+        }
+        if r >= hi {
+            break;
+        }
+        if pts[r] <= target_ns {
+            best_le = Some(r);
+            lo = r + 1;
+        } else {
+            best_gt = Some(r);
+            break;
+        }
+    }
+
+    (best_le, best_gt)
+}
+
 /// Maps a playhead position to the verified timeline by presentation timestamp (`pts_ns`),
 /// rather than blindly keeping the stale Stage-1 frame number.
 #[must_use]
@@ -219,31 +275,42 @@ pub fn remap_playhead_by_pts(
         return 0;
     }
     let last = verified.pts_ns.len() - 1;
-    let pos = verified.pts_ns.partition_point(|&p| p <= current_pts_ns);
-    let idx = if pos == 0 {
-        0
-    } else if pos > last {
-        last
-    } else {
-        let prev = verified.pts_ns[pos - 1];
-        let next = verified.pts_ns[pos];
-        if prev == i64::MIN || next == i64::MIN {
+    let (best_le, best_gt) = find_nearest_valid_pts_bracket(&verified.pts_ns, current_pts_ns);
+    let idx = match (best_le, best_gt) {
+        (Some(le), Some(gt)) => {
+            if current_pts_ns.saturating_sub(verified.pts_ns[le])
+                <= verified.pts_ns[gt].saturating_sub(current_pts_ns)
+            {
+                le
+            } else {
+                gt
+            }
+        }
+        (Some(le), None) => {
+            if le < last && current_pts_ns > verified.pts_ns[le] {
+                let ms = ns_to_rounded_ms(current_pts_ns);
+                let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
+                fallback.clamp(le, last)
+            } else {
+                le
+            }
+        }
+        (None, Some(gt)) => {
+            if gt > 0 && current_pts_ns < verified.pts_ns[gt] {
+                let ms = ns_to_rounded_ms(current_pts_ns);
+                let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
+                fallback.min(gt)
+            } else {
+                gt
+            }
+        }
+        (None, None) => {
             let ms = ns_to_rounded_ms(current_pts_ns);
             let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
-            return u32::try_from(fallback.min(last)).unwrap_or(u32::MAX);
-        }
-        if current_pts_ns.saturating_sub(prev) <= next.saturating_sub(current_pts_ns) {
-            pos - 1
-        } else {
-            pos
+            fallback.min(last)
         }
     };
-    if verified.pts_ns[idx] != i64::MIN {
-        return u32::try_from(idx).unwrap_or(u32::MAX);
-    }
-    let ms = ns_to_rounded_ms(current_pts_ns);
-    let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
-    u32::try_from(fallback.min(last)).unwrap_or(u32::MAX)
+    u32::try_from(idx).unwrap_or(u32::MAX)
 }
 
 fn sample_anchor_deltas(
@@ -547,5 +614,48 @@ mod tests {
                 assert_eq!(median_i64(&mut a), median_i64_sort_reference(&mut b));
             }
         }
+    }
+
+    #[test]
+    fn remap_playhead_by_pts_handles_interspersed_nopts_entries() {
+        let tc = Timecodes::from_cfr(24, 1).expect("cfr");
+        let vfr = FrameTimeMap {
+            pts_ns: vec![
+                100_000_000,
+                200_000_000,
+                i64::MIN,
+                300_000_000,
+                i64::MIN,
+                400_000_000,
+            ],
+            keyframes: vec![0],
+            duration_ns: 500_000_000,
+        };
+        // Previously `partition_point` checked `pts_ns[3]` / `pts_ns[2] == i64::MIN <= 150ms` and jumped right!
+        assert_eq!(remap_playhead_by_pts(150_000_000, &vfr, &tc), 0);
+        assert_eq!(remap_playhead_by_pts(160_000_000, &vfr, &tc), 1);
+        assert_eq!(remap_playhead_by_pts(290_000_000, &vfr, &tc), 3);
+        assert_eq!(remap_playhead_by_pts(380_000_000, &vfr, &tc), 5);
+    }
+
+    #[test]
+    fn remap_playhead_by_pts_handles_multi_leading_and_trailing_nopts() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let leading = FrameTimeMap {
+            pts_ns: vec![i64::MIN, i64::MIN, 83_416_666],
+            keyframes: vec![0],
+            duration_ns: 125_125_000,
+        };
+        assert_eq!(remap_playhead_by_pts(0, &leading, &tc), 0);
+        assert_eq!(remap_playhead_by_pts(41_708_333, &leading, &tc), 1);
+        assert_eq!(remap_playhead_by_pts(83_416_666, &leading, &tc), 2);
+
+        let trailing = FrameTimeMap {
+            pts_ns: vec![0, 41_708_333, i64::MIN],
+            keyframes: vec![0],
+            duration_ns: 125_125_000,
+        };
+        assert_eq!(remap_playhead_by_pts(41_708_333, &trailing, &tc), 1);
+        assert_eq!(remap_playhead_by_pts(83_416_666, &trailing, &tc), 2);
     }
 }

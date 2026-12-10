@@ -349,7 +349,19 @@ fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
     le_cjk || be_cjk
 }
 
+fn normalize_encoding_alias(trimmed: &str) -> &str {
+    if trimmed.len() > 10
+        && trimmed[..9].eq_ignore_ascii_case("unicode (")
+        && trimmed.ends_with(')')
+    {
+        trimmed[9..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
 fn map_iconv_alias(trimmed: &str) -> &str {
+    let trimmed = normalize_encoding_alias(trimmed);
     if trimmed.eq_ignore_ascii_case("UHC") {
         "EUC-KR"
     } else if trimmed.eq_ignore_ascii_case("ISO-8859-11") || trimmed.eq_ignore_ascii_case("TIS-620")
@@ -363,7 +375,7 @@ fn map_iconv_alias(trimmed: &str) -> &str {
 }
 
 fn resolve_encoding(label: &str) -> Result<&'static Encoding, SubtitleFormatError> {
-    let trimmed = label.trim();
+    let trimmed = normalize_encoding_alias(label.trim());
     if trimmed.is_empty() {
         return Err(SubtitleFormatError::InvalidEncoding(label.to_owned()));
     }
@@ -481,7 +493,7 @@ pub fn decode_subtitle_with_label<'a>(
     bytes: &'a [u8],
     enc_label: &str,
 ) -> Result<(Cow<'a, str>, String, bool, Option<String>), SubtitleFormatError> {
-    let trimmed = enc_label.trim();
+    let trimmed = normalize_encoding_alias(enc_label.trim());
     if trimmed.is_empty() {
         return Err(SubtitleFormatError::InvalidEncoding(enc_label.to_owned()));
     }
@@ -575,7 +587,12 @@ pub fn open_subtitle_bytes(
     }
 
     let (text, detected_encoding, has_bom, enc_warning) =
-        decode_with_options(bytes, opts.encoding.as_deref())?;
+        if format == SubtitleFormat::WebVtt && opts.encoding.is_none() {
+            let (cow, enc_name, bom, warn) = vtt::decode_vtt_bytes(bytes);
+            (cow, enc_name.to_owned(), bom, warn)
+        } else {
+            decode_with_options(bytes, opts.encoding.as_deref())?
+        };
     let mut res = open_subtitle_text(&text, format, opts)?;
     res.detected_encoding = detected_encoding;
     res.script.has_bom = has_bom;
@@ -668,7 +685,7 @@ enum TargetWriteEncoding {
 }
 
 fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFormatError> {
-    let trimmed = label.trim();
+    let trimmed = normalize_encoding_alias(label.trim());
     if trimmed.is_empty() {
         return Err(SubtitleFormatError::InvalidEncoding(label.to_owned()));
     }
@@ -691,7 +708,7 @@ fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFo
 /// [`write_subtitle_bytes`].
 #[must_use]
 pub fn is_encoding_supported(label: &str) -> bool {
-    let trimmed = label.trim();
+    let trimmed = normalize_encoding_alias(label.trim());
     if trimmed.eq_ignore_ascii_case("UTF-16") || trimmed.eq_ignore_ascii_case("UTF-32") {
         return true;
     }
@@ -853,11 +870,41 @@ pub fn encode_text_for_save(text: &str, encoding_label: &str, has_bom: bool) -> 
     })
 }
 
+/// Encodes subtitle text strictly with `encoding_label` and `has_bom`, returning
+/// [`SubtitleFormatError::UnmappableCharacters`] if any character cannot be represented losslessly.
+pub fn encode_text_strict(
+    text: &str,
+    encoding_label: &str,
+    has_bom: bool,
+) -> Result<Vec<u8>, SubtitleFormatError> {
+    let target = resolve_write_encoding(encoding_label)?;
+    encode_text_with_target(text, target, has_bom, false).map(|(bytes, _)| bytes)
+}
+
+/// Checks whether `text` can be encoded cleanly in `encoding_label` without data loss.
+///
+/// Returns [`SubtitleFormatError::UnmappableCharacters`] if characters would be lost or substituted,
+/// or [`SubtitleFormatError::InvalidEncoding`] if the encoding label is unknown.
+pub fn check_text_encoding_lossless(
+    text: &str,
+    encoding_label: &str,
+) -> Result<(), SubtitleFormatError> {
+    let target = resolve_write_encoding(encoding_label)?;
+    match target {
+        TargetWriteEncoding::Utf32Le | TargetWriteEncoding::Utf32Be => Ok(()),
+        TargetWriteEncoding::Whatwg(enc) if enc == UTF_8 || enc == UTF_16LE || enc == UTF_16BE => {
+            Ok(())
+        }
+        _ => encode_text_with_target(text, target, false, false).map(|_| ()),
+    }
+}
+
 fn write_subtitle_bytes_inner(
     script: &ScriptFile,
     format: SubtitleFormat,
     opts: &WriteOptions,
     allow_lossy: bool,
+    bom_override: Option<bool>,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
     if format == SubtitleFormat::EbuStl {
         let stl_fps = if opts.microdvd_fps.is_finite() && opts.microdvd_fps >= 27.5 {
@@ -874,17 +921,19 @@ fn write_subtitle_bytes_inner(
 
     let target = resolve_write_encoding(&opts.encoding)?;
     let text = write_subtitle_text(script, format, opts)?;
-    let default_bom = matches!(
-        target,
-        TargetWriteEncoding::Utf32Le | TargetWriteEncoding::Utf32Be
-    ) || matches!(
-        target,
-        TargetWriteEncoding::Whatwg(enc) if enc == UTF_16LE || enc == UTF_16BE
-    );
-    if matches!(target, TargetWriteEncoding::Whatwg(enc) if enc == UTF_8) {
+    let has_bom = bom_override.unwrap_or_else(|| {
+        matches!(
+            target,
+            TargetWriteEncoding::Utf32Le | TargetWriteEncoding::Utf32Be
+        ) || matches!(
+            target,
+            TargetWriteEncoding::Whatwg(enc) if enc == UTF_16LE || enc == UTF_16BE
+        )
+    });
+    if !has_bom && matches!(target, TargetWriteEncoding::Whatwg(enc) if enc == UTF_8) {
         return Ok(text.into_bytes());
     }
-    encode_text_with_target(&text, target, default_bom, allow_lossy).map(|(bytes, _)| bytes)
+    encode_text_with_target(&text, target, has_bom, allow_lossy).map(|(bytes, _)| bytes)
 }
 
 /// Serializes `script` to bytes in the specified [`SubtitleFormat`] and `opts.encoding`.
@@ -898,7 +947,17 @@ pub fn write_subtitle_bytes(
     format: SubtitleFormat,
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
-    write_subtitle_bytes_inner(script, format, opts, false)
+    write_subtitle_bytes_inner(script, format, opts, false, None)
+}
+
+/// Serializes `script` strictly with an explicit BOM preference (`has_bom`).
+pub fn write_subtitle_bytes_with_bom(
+    script: &ScriptFile,
+    format: SubtitleFormat,
+    opts: &WriteOptions,
+    has_bom: bool,
+) -> Result<Vec<u8>, SubtitleFormatError> {
+    write_subtitle_bytes_inner(script, format, opts, false, Some(has_bom))
 }
 
 /// Lossy variant of [`write_subtitle_bytes`] that substitutes unmappable characters rather than
@@ -908,7 +967,17 @@ pub fn write_subtitle_bytes_lossy(
     format: SubtitleFormat,
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
-    write_subtitle_bytes_inner(script, format, opts, true)
+    write_subtitle_bytes_inner(script, format, opts, true, None)
+}
+
+/// Lossy variant of [`write_subtitle_bytes_with_bom`] with explicit `has_bom`.
+pub fn write_subtitle_bytes_lossy_with_bom(
+    script: &ScriptFile,
+    format: SubtitleFormat,
+    opts: &WriteOptions,
+    has_bom: bool,
+) -> Result<Vec<u8>, SubtitleFormatError> {
+    write_subtitle_bytes_inner(script, format, opts, true, Some(has_bom))
 }
 
 // `[Acute, Grave, Hook Above, Tilde, Dot Below]` per Vietnamese base vowel.
@@ -1434,5 +1503,44 @@ mod tests {
         let (_bytes, had_unmappable) =
             crate::encode_text_for_save("Hello 日本語", "windows-1252", false);
         assert!(had_unmappable);
+    }
+
+    #[test]
+    fn unicode_utf8_alias_bom_control_and_lossless_precheck() {
+        assert!(super::is_encoding_supported("Unicode (UTF-8)"));
+        assert!(super::is_encoding_supported("unicode (utf-8)"));
+        let mut script = crate::ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(100),
+                ass_core::AssTime::from_cs(200),
+                "Xin chào 世界",
+            ));
+        let opts = crate::WriteOptions {
+            encoding: "Unicode (UTF-8)".to_owned(),
+            ..Default::default()
+        };
+        let with_bom =
+            crate::write_subtitle_bytes_with_bom(&script, SubtitleFormat::Srt, &opts, true)
+                .expect("write unicode alias with bom");
+        assert!(with_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let no_bom =
+            crate::write_subtitle_bytes_with_bom(&script, SubtitleFormat::Srt, &opts, false)
+                .expect("write unicode alias without bom");
+        assert!(!no_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let (dec, name, bom, warn) =
+            crate::decode_subtitle_with_label(&with_bom, "Unicode (UTF-8)").expect("decode");
+        assert_eq!(name, "UTF-8");
+        assert!(bom);
+        assert!(warn.is_none());
+        assert!(dec.contains("Xin chào 世界"));
+
+        assert!(crate::check_text_encoding_lossless("Xin chào", "Unicode (UTF-8)").is_ok());
+        assert!(matches!(
+            crate::check_text_encoding_lossless("Hello 日本語", "windows-1252"),
+            Err(crate::SubtitleFormatError::UnmappableCharacters { .. })
+        ));
     }
 }

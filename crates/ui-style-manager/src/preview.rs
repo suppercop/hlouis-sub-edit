@@ -1,7 +1,7 @@
 //! Live RGBA preview rendering for the Style Editor through [`StylePreviewTarget`]
 //! (implemented in `app-core` on top of `SubtitleRenderer`).
 
-use ass_core::{AssEvent, AssStyle, AssTime, ScriptFile};
+use ass_core::{AssEvent, AssStyle, AssTime, ScriptFile, Section};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -101,9 +101,43 @@ impl StylePreviewCache {
         script_play_res_y: u32,
         target: Option<&dyn StylePreviewTarget>,
     ) -> egui::TextureId {
+        self.ensure_texture_with_script(
+            ctx,
+            draft,
+            backdrop,
+            width,
+            height,
+            script_play_res_y,
+            None,
+            target,
+        )
+    }
+
+    /// Ensures the preview texture is up-to-date using embedded `[Fonts]` sections from
+    /// `source_script` when provided (`H10B-01`), returning its [`egui::TextureId`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_texture_with_script(
+        &mut self,
+        ctx: &egui::Context,
+        draft: &StyleDraft,
+        backdrop: PreviewBackdrop,
+        width: u32,
+        height: u32,
+        script_play_res_y: u32,
+        source_script: Option<&ScriptFile>,
+        target: Option<&dyn StylePreviewTarget>,
+    ) -> egui::TextureId {
         let w = width.clamp(64, 1536);
         let h = height.clamp(32, 512);
-        let key = compute_preview_key(draft, backdrop, w, h, script_play_res_y, target.is_some());
+        let key = compute_preview_key(
+            draft,
+            backdrop,
+            w,
+            h,
+            script_play_res_y,
+            source_script,
+            target.is_some(),
+        );
         if self.last_key == Some(key)
             && let Some(ref tex) = self.texture
         {
@@ -115,7 +149,8 @@ impl StylePreviewCache {
         fill_backdrop(&mut self.last_rgba, w, h, backdrop);
 
         if let Some(renderer) = target {
-            let script = build_preview_script_for_res(draft, w, h, script_play_res_y);
+            let script =
+                build_preview_script_with_fonts(draft, w, h, script_play_res_y, source_script);
             renderer.render_preview(&script, 1_000, w, h, &mut self.last_rgba);
         }
 
@@ -151,6 +186,19 @@ pub fn build_preview_script_for_res(
     width: u32,
     height: u32,
     script_play_res_y: u32,
+) -> ScriptFile {
+    build_preview_script_with_fonts(draft, width, height, script_play_res_y, None)
+}
+
+/// Variant of [`build_preview_script_for_res`] that copies any `[Fonts]` embedded font sections
+/// from `source_script` into the generated preview script (`H10B-01`).
+#[must_use]
+pub fn build_preview_script_with_fonts(
+    draft: &StyleDraft,
+    width: u32,
+    height: u32,
+    script_play_res_y: u32,
+    source_script: Option<&ScriptFile>,
 ) -> ScriptFile {
     let mut script = ScriptFile::new_default();
     let info = script.ensure_script_info_mut();
@@ -202,6 +250,14 @@ pub fn build_preview_script_for_res(
     ev.set_style(style_name);
     let events = script.ensure_events_section_mut();
     events.insert_event(0, ev);
+
+    if let Some(src) = source_script {
+        for sec in &src.sections {
+            if matches!(sec, Section::Fonts(_)) {
+                script.sections.push(sec.clone());
+            }
+        }
+    }
 
     script
 }
@@ -272,6 +328,7 @@ fn compute_preview_key(
     width: u32,
     height: u32,
     script_play_res_y: u32,
+    source_script: Option<&ScriptFile>,
     has_renderer: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
@@ -303,6 +360,18 @@ fn compute_preview_key(
     width.hash(&mut h);
     height.hash(&mut h);
     script_play_res_y.hash(&mut h);
+    if let Some(src) = source_script {
+        for sec in &src.sections {
+            if let Section::Fonts(raw) = sec {
+                raw.lines.len().hash(&mut h);
+                for line in &raw.lines {
+                    if line.trim_start().starts_with("fontname:") {
+                        line.hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
     has_renderer.hash(&mut h);
     h.finish()
 }
@@ -405,6 +474,25 @@ mod tests {
             cache.render_count(),
             1,
             "idle 2nd frame must reuse cached preview"
+        );
+    }
+
+    #[test]
+    fn preview_script_with_fonts_retains_embedded_fonts_section() {
+        let src = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,MyAttachedFont,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Fonts]\nfontname: MyAttachedFont.ttf\n!!##\n",
+        )
+        .value;
+        let draft = StyleDraft::from_style(src.styles().next().expect("style"));
+        let preview = build_preview_script_with_fonts(&draft, 440, 104, 1080, Some(&src));
+        assert!(
+            preview
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(r) if r.lines.iter().any(|l| l.contains("MyAttachedFont.ttf")))),
+            "preview script must retain [Fonts] attachments from source script"
         );
     }
 }

@@ -5,7 +5,7 @@
 //! repeating tile texture and shifting UVs on horizontal scroll requires **0 CPU writes and 0 GPU
 //! texture uploads** during scroll.
 
-use super::{AudioPanelState, align_up_ms};
+use super::{AudioPanelState, align_up_ms, blend_color, shade_color};
 use audio_view::compute_ruler_ticks;
 use egui::{
     Color32, ColorImage, FontId, Pos2, Rect, Shape, TextureFilter, TextureOptions, TextureWrapMode,
@@ -14,15 +14,35 @@ use egui::{
 use std::fmt::Write as _;
 use std::sync::Arc;
 use theme::Palette;
-use ui_theme::snap_px;
+use ui_theme::{rgba, snap_px};
 
-/// Always-dark acoustic chrome palette for the audio time ruler (Light, Dark, and Eye Comfort).
-const RULER_BG: Color32 = Color32::from_rgb(10, 12, 16);
-const RULER_BORDER: Color32 = Color32::from_rgb(38, 46, 62);
-const RULER_TICK_MINOR: Color32 = Color32::from_rgb(76, 106, 152);
-const RULER_TICK_MEDIUM: Color32 = Color32::from_rgb(108, 154, 224);
-const RULER_TICK_MAJOR: Color32 = Color32::from_rgb(214, 228, 250);
-const RULER_LABEL_COL: Color32 = Color32::from_rgb(214, 228, 250);
+/// Theme-derived acoustic chrome colors for the audio time ruler (Light, Dark, `AquaSplash`, `EyeComfort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RulerColors {
+    bg: Color32,
+    border: Color32,
+    tick_minor: Color32,
+    tick_medium: Color32,
+    tick_major: Color32,
+    label: Color32,
+}
+
+impl RulerColors {
+    #[inline]
+    fn from_palette(pal: &Palette) -> Self {
+        let bg = shade_color(rgba(pal.audio_bg), -10);
+        let accent = rgba(pal.audio_line_boundary);
+        let ink = rgba(pal.audio_play_cursor);
+        Self {
+            bg,
+            border: blend_color(bg, accent, 0.25),
+            tick_minor: blend_color(bg, accent, 0.50),
+            tick_medium: blend_color(bg, accent, 0.80),
+            tick_major: ink,
+            label: ink,
+        }
+    }
+}
 
 /// Baked 1-major-interval repeating ruler tile cache key (independent of `scroll_ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +91,7 @@ fn ensure_ruler_tile_texture(
     ctx: &egui::Context,
     phys_h: usize,
     ppp: f32,
-    _palette: &Palette,
+    palette: &Palette,
     palette_rev: u64,
     spec: audio_view::RulerTickSpec,
 ) {
@@ -103,11 +123,12 @@ fn ensure_ruler_tile_texture(
 
     let tile_h = phys_h.min(max_side).max(1);
 
-    let bg = RULER_BG;
-    let border_col = RULER_BORDER;
-    let minor_col = RULER_TICK_MINOR;
-    let medium_col = RULER_TICK_MEDIUM;
-    let major_col = RULER_TICK_MAJOR;
+    let cols = RulerColors::from_palette(palette);
+    let bg = cols.bg;
+    let border_col = cols.border;
+    let minor_col = cols.tick_minor;
+    let medium_col = cols.tick_medium;
+    let major_col = cols.tick_major;
 
     let total = tile_w.saturating_mul(tile_h);
     // Unconditionally clear before drawing: `Vec::resize` alone preserves `[0..old_len]` across
@@ -207,6 +228,7 @@ pub(super) fn paint_time_ruler(
         spec,
     );
 
+    let cols = RulerColors::from_palette(palette);
     let rp = ui.painter_at(ruler_rect);
     if let Some(ref rtex) = state.ruler_texture {
         let major_f = spec.major_ms.max(1) as f64;
@@ -221,12 +243,12 @@ pub(super) fn paint_time_ruler(
             Color32::WHITE,
         );
     } else {
-        rp.rect_filled(ruler_rect, 0.0, RULER_BG);
+        rp.rect_filled(ruler_rect, 0.0, cols.bg);
     }
 
     // Non-overlapping timestamp labels over the repeating tick tile (cached galleys).
     let tick_font = FontId::proportional(10.5);
-    let tick_col = RULER_LABEL_COL;
+    let tick_col = cols.label;
     let rkey = RulerLabelKey {
         start_ms,
         end_ms,
@@ -365,7 +387,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = AudioPanelState::new(120_000);
         let pal = theme::palette(theme::ThemeSpec::Dark);
-        let bg = RULER_BG;
+        let bg = RulerColors::from_palette(&pal).bg;
         let phys_h = 16usize;
         let mut distinct_widths = std::collections::HashSet::new();
 
@@ -419,8 +441,9 @@ mod tests {
             "identical (tile_w, spec) must skip redundant CPU tile rebuild"
         );
 
-        // Light theme must also use dark acoustic chrome for the time ruler.
+        // Light theme must use dark acoustic chrome derived from its Palette tokens.
         let light_pal = theme::palette(theme::ThemeSpec::Light);
+        let light_cols = RulerColors::from_palette(&light_pal);
         let mut light_state = AudioPanelState::new(120_000);
         let light_spec = compute_ruler_ticks(10.0);
         ensure_ruler_tile_texture(
@@ -433,7 +456,42 @@ mod tests {
             light_spec,
         );
         let light_key = light_state.ruler_cache_key.expect("light ruler key");
-        assert_eq!(light_state.ruler_pixel_buf[0], RULER_BG);
-        assert!(light_state.ruler_pixel_buf[..light_key.tile_w].contains(&RULER_BG));
+        assert_eq!(light_state.ruler_pixel_buf[0], light_cols.bg);
+        assert!(light_state.ruler_pixel_buf[..light_key.tile_w].contains(&light_cols.bg));
+    }
+
+    #[test]
+    fn h09_11_ruler_renders_distinct_pixels_across_palettes() {
+        let ctx = egui::Context::default();
+        let phys_h = 16usize;
+        let spec = compute_ruler_ticks(10.0);
+
+        let dark_pal = theme::palette(theme::ThemeSpec::Dark);
+        let warm_pal = theme::palette(theme::ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 85,
+        });
+        let light_pal = theme::palette(theme::ThemeSpec::Light);
+
+        let mut dark_state = AudioPanelState::new(120_000);
+        let mut warm_state = AudioPanelState::new(120_000);
+        let mut light_state = AudioPanelState::new(120_000);
+
+        ensure_ruler_tile_texture(&mut dark_state, &ctx, phys_h, 1.0, &dark_pal, 1, spec);
+        ensure_ruler_tile_texture(&mut warm_state, &ctx, phys_h, 1.0, &warm_pal, 2, spec);
+        ensure_ruler_tile_texture(&mut light_state, &ctx, phys_h, 1.0, &light_pal, 3, spec);
+
+        assert_ne!(
+            dark_state.ruler_pixel_buf, warm_state.ruler_pixel_buf,
+            "EyeComfort palette_rev update must re-render ruler pixels cleanly"
+        );
+        assert_ne!(
+            dark_state.ruler_pixel_buf, light_state.ruler_pixel_buf,
+            "Light vs Dark palettes must yield distinct ruler pixels"
+        );
+        assert_ne!(
+            warm_state.ruler_pixel_buf, light_state.ruler_pixel_buf,
+            "EyeComfort vs Light palettes must yield distinct ruler pixels"
+        );
     }
 }

@@ -175,11 +175,11 @@ fn p8_12_video_time_frame_box_seek_parsing() {
 #[test]
 fn p8_13_title_brand_version_and_indexing_progress() {
     let mut app = EditorApp::new(sample_script());
-    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 16");
+    assert_eq!(EditorApp::app_display_title(), "HLouisSub Beta 17");
     app.shell.script_name = "Episode - 08.ass".to_owned();
     assert_eq!(
         app.shell.window_title(),
-        "Episode - 08.ass - HLouisSub Beta 16"
+        "Episode - 08.ass - HLouisSub Beta 17"
     );
 
     // Title bar never appends indexing text; media progress lives on ratio fields.
@@ -187,7 +187,7 @@ fn p8_13_title_brand_version_and_indexing_progress() {
     app.shell.video_indexing_progress = Some("Indexing video 42%".to_owned());
     assert_eq!(
         app.shell.window_title(),
-        "Episode - 08.ass - HLouisSub Beta 16"
+        "Episode - 08.ass - HLouisSub Beta 17"
     );
 }
 

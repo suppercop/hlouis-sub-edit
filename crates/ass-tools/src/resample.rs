@@ -355,7 +355,10 @@ pub fn resample_resolution_with_source_matrix(
     let info = script.script_info();
     let scaled_border_and_shadow = info
         .and_then(|s| s.get("ScaledBorderAndShadow"))
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("no"));
+        .is_none_or(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("yes") || t == "1"
+        });
 
     let mut state = compute_state(
         play_x,
@@ -638,10 +641,21 @@ fn compute_state(
     opts: &ResampleOptions,
     scaled_border_and_shadow: bool,
 ) -> ResampleState {
+    let (margin_left, margin_right, margin_top, margin_bottom) =
+        if opts.ar_mode == AspectRatioMode::Manual {
+            (
+                opts.margin_left,
+                opts.margin_right,
+                opts.margin_top,
+                opts.margin_bottom,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
     let eff_layout_x =
-        (f64::from(layout_x) + f64::from(opts.margin_left) + f64::from(opts.margin_right)).max(1.0);
+        (f64::from(layout_x) + f64::from(margin_left) + f64::from(margin_right)).max(1.0);
     let eff_layout_y =
-        (f64::from(layout_y) + f64::from(opts.margin_top) + f64::from(opts.margin_bottom)).max(1.0);
+        (f64::from(layout_y) + f64::from(margin_top) + f64::from(margin_bottom)).max(1.0);
     let lx = f64::from(opts.dest_x) / eff_layout_x;
     let ly = f64::from(opts.dest_y) / eff_layout_y;
 
@@ -676,10 +690,10 @@ fn compute_state(
         ar,
         border_rx: bscale_x,
         border_ry: bscale_y,
-        shift_x: f64::from(opts.margin_left) * scale_horiz + border_x,
-        shift_right: f64::from(opts.margin_right) * scale_horiz + border_x,
-        shift_y: f64::from(opts.margin_top) * scale_vert + border_y,
-        shift_bottom: f64::from(opts.margin_bottom) * scale_vert + border_y,
+        shift_x: f64::from(margin_left) * scale_horiz + border_x,
+        shift_right: f64::from(margin_right) * scale_horiz + border_x,
+        shift_y: f64::from(margin_top) * scale_vert + border_y,
+        shift_bottom: f64::from(margin_bottom) * scale_vert + border_y,
         color_conv: None,
     }
 }
@@ -985,7 +999,7 @@ fn write_resampled_transform(
         out.push(',');
     }
     if let Some(acc) = accel {
-        write_num(out, acc);
+        write_num_precise(out, acc);
         out.push(',');
     }
     let mut inner_changed = false;
@@ -1371,6 +1385,51 @@ fn write_num(out: &mut String, v: f64) {
     }
 }
 
+/// Appends `v` without rounding small fractional parameters (like `\t` `accel = 0.004`) to zero.
+#[inline]
+fn write_num_precise(out: &mut String, v: f64) {
+    if !v.is_finite() {
+        out.push('0');
+        return;
+    }
+    if v == 0.0 {
+        out.push('0');
+        return;
+    }
+    let scaled_f = (v * 1_000_000.0).round();
+    if scaled_f.abs() >= 1e14 || (scaled_f == 0.0 && v != 0.0) {
+        let _ = write!(out, "{v}");
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let scaled = scaled_f as i64;
+    if scaled < 0 {
+        out.push('-');
+    }
+    let abs = scaled.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let mut frac = abs % 1_000_000;
+    push_u64_digits(out, whole);
+    if frac != 0 {
+        out.push('.');
+        let mut digits = [0u8; 6];
+        for i in (0..6).rev() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                digits[i] = b'0' + (frac % 10) as u8;
+            }
+            frac /= 10;
+        }
+        let mut len = 6;
+        while len > 0 && digits[len - 1] == b'0' {
+            len -= 1;
+        }
+        for &d in &digits[..len] {
+            out.push(char::from(d));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1689,6 +1748,7 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Bot,,0,0,0,,{\\p1}m0 0 l100 50{\\p}plain
 ";
         let mut script = parse_ass(raw).value;
         let mut opts = ResampleOptions::new(1920, 1080);
+        opts.ar_mode = AspectRatioMode::Manual;
         opts.margin_top = 20;
         opts.margin_bottom = 40;
         let cmd = resample_resolution(&script, &opts).expect("resample");
@@ -2004,5 +2064,30 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&}Green
         let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts[0], r"{\p1}m 20 40 l 60 80{\r}Score 100 200");
         assert_eq!(texts[1], r"{\p1}m 20 40{\rnd5}l 60 80");
+    }
+
+    #[test]
+    fn accel_precision_manual_only_margins_and_scaled_border_truthiness() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: false\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\t(0,500,0.004,\\fs40)\\pos(320,180)}Hi\n";
+        let mut script = parse_ass(raw).value;
+        // Non-Manual ar_mode (AddBorders) must ignore opts.margin_* offsets.
+        let mut opts = ResampleOptions::new(1280, 720);
+        opts.margin_left = 100;
+        opts.margin_top = 50;
+        let cmd = resample_resolution(&script, &opts).expect("resample");
+        cmd.apply(&mut script).expect("apply");
+
+        // ScaledBorderAndShadow=false -> treated as false (borders NOT scaled by ry=2.0).
+        let st = script.styles().next().unwrap();
+        assert!((st.outline() - 2.0).abs() < 1e-6);
+        assert_eq!(
+            script.script_info().unwrap().get("ScaledBorderAndShadow"),
+            Some("yes")
+        );
+
+        let text = script.events().next().unwrap().text();
+        // `\t` accel 0.004 must not round to 0; `\pos` ignores margins when not Manual (320*2=640, 180*2=360).
+        assert!(text.contains(r"\t(0,500,0.004,\fs80)"), "got: {text}");
+        assert!(text.contains(r"\pos(640,360)"), "got: {text}");
     }
 }

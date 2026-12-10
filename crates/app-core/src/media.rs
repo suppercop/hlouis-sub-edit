@@ -362,6 +362,10 @@ pub trait VideoProvider {
         _hdr_mode: settings::HdrDisplayMode,
     ) {
     }
+
+    /// Notifies an attached HDR / GPU display surface that monitor color spaces or display
+    /// topology changed (`WM_DISPLAYCHANGE`, `H14-08`).
+    fn notify_display_change(&mut self) {}
 }
 
 /// Native-format audio stream specification for lossless WAV export.
@@ -442,6 +446,8 @@ pub trait AudioProvider {
     }
     /// Requests sparse PCM near the center of the visible spectrum.
     fn request_spectrum_audio(&self, _center_ms: i64) {}
+    /// Configures STFT spectrum quality (`0 = Regular ..= 3 = Ultra`, `H00-12`).
+    fn set_spectrum_quality(&mut self, _quality: u8) {}
     /// Optional thread-safe PCM reader for background GPU spectrum tile precomputation.
     fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
         None
@@ -508,6 +514,8 @@ pub trait MediaFactory {
     fn set_worker_threads(&mut self, _threads: u32) {}
     /// Enables or disables D3D11VA hardware-accelerated video decoding.
     fn set_hw_accel_d3d11va(&mut self, _enabled: bool) {}
+    /// Configures default STFT spectrum quality (`0 = Regular ..= 3 = Ultra`, `H00-12`).
+    fn set_spectrum_quality(&mut self, _quality: u8) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,

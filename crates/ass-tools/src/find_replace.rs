@@ -572,7 +572,7 @@ fn line_has_match_skipping_tags(
     }
     let bytes = text.as_bytes();
     if !crate::contains_either_byte_swar(bytes, b'{', b'\\') {
-        return Ok(true);
+        return matcher.may_match_line(text);
     }
     let len = bytes.len();
     let mut drawing_level = 0u32;
@@ -1446,5 +1446,75 @@ mod tests {
             min_ms < budget_ms,
             "200k find_next min-of-3 took {min_ms:.2} ms (budget < {budget_ms:.0} ms)"
         );
+    }
+
+    #[test]
+    fn skip_tags_plain_line_still_checks_regex_and_unicode_icase() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "Xin chào thế giới",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "Tiếng Việt Nam",
+            )),
+        ]);
+
+        // Plain lines with no `{` or `\` must not falsely match when `skip_tags = true`.
+        let non_matching = find_next_matching_event(
+            &script,
+            FindReplaceOptions {
+                query: "không khớp",
+                replacement: "",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+            None,
+            false,
+        )
+        .expect("unicode icase");
+        assert_eq!(non_matching, None);
+
+        let regex_non_matching = find_next_matching_event(
+            &script,
+            FindReplaceOptions {
+                query: r"^không\s+khớp$",
+                replacement: "",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: true,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+            None,
+            false,
+        )
+        .expect("regex");
+        assert_eq!(regex_non_matching, None);
+
+        // Wait: line 1 ("Tiếng Việt Nam") must still match case-insensitively with `skip_tags = true`.
+        let matching = find_next_matching_event(
+            &script,
+            FindReplaceOptions {
+                query: "tiếng việt",
+                replacement: "",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+            None,
+            false,
+        )
+        .expect("unicode icase hit");
+        assert_eq!(matching, Some(1));
     }
 }

@@ -7,6 +7,8 @@
 //!   and strips ASS override tags.
 
 use crate::SubtitleFormatError;
+use ass_core::extradata::event_extradata_prefix_len;
+use ass_core::tags::{RawOverrideItem, scan_override_block};
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 
 /// Options matching Aegisub 3.5.1's Text import dialog.
@@ -118,35 +120,137 @@ pub fn open_txt(
     open_txt_with_options(text, &opts)
 }
 
-/// Strips `{...}` override blocks from ASS text into `out`.
-pub(crate) fn strip_ass_tags_into(text: &str, out: &mut String) {
-    out.clear();
-    let bytes = text.as_bytes();
+#[inline]
+fn is_plain_single_line_ass(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|&b| b <= b'\r' || b == b'{' || b == b'\\')
+}
+
+#[inline]
+fn push_txt_row(out: &mut String, is_comment: bool, write_actors: bool, actor: &str, text: &str) {
+    let extra = (usize::from(is_comment) * 2)
+        + if write_actors { actor.len() + 2 } else { 0 }
+        + text.len()
+        + 1;
+    out.reserve(extra);
+    if is_comment {
+        out.push_str("# ");
+    }
+    if write_actors {
+        out.push_str(actor);
+        out.push_str(": ");
+    }
+    out.push_str(text);
+    out.push('\n');
+}
+
+/// Appends ASS text to `out` after stripping `{=id}` prefixes and `{...}` override blocks
+/// (tracking `\p1..\p0` and `\r` drawing levels without swallowing unclosed `{`), mapping
+/// `\N`/`\n` -> `nl` and `\h` -> `' '`.
+pub(crate) fn append_stripped_ass_blocks_with_breaks(
+    text: &str,
+    nl: &str,
+    strip_raw_newlines: bool,
+    out: &mut String,
+) {
+    let all_bytes = text.as_bytes();
+    if is_plain_single_line_ass(all_bytes) {
+        out.push_str(text);
+        return;
+    }
+    let prefix_len = if all_bytes.starts_with(b"{=") {
+        event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    let body = &text[prefix_len..];
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut drawing_level = 0u32;
     let mut i = 0usize;
-    let mut in_tag = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'{' {
-            in_tag = true;
+
+    while i < len {
+        if bytes[i] == b'{' {
+            if bytes[i + 1..].contains(&b'}') {
+                let (next_i, _) = scan_override_block(body, i + 1, |item| {
+                    let RawOverrideItem::Tag { name, raw_args } = item else {
+                        return;
+                    };
+                    if name == "p" {
+                        let raw_arg = raw_args.trim();
+                        if raw_arg.is_empty() {
+                            drawing_level = 0;
+                        } else if let Ok(v) = raw_arg.parse::<i32>() {
+                            drawing_level = v.max(0).cast_unsigned();
+                        }
+                    } else if name == "r" {
+                        drawing_level = 0;
+                    }
+                });
+                i = next_i;
+                continue;
+            }
+            if drawing_level == 0 {
+                out.push('{');
+            }
             i += 1;
             continue;
         }
-        if b == b'}' && in_tag {
-            in_tag = false;
+        if drawing_level > 0 {
+            let next_brace = bytes[i..].iter().position(|&b| b == b'{');
+            i = next_brace.map_or(len, |rel| i + rel);
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < len {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    out.push_str(nl);
+                    i += 2;
+                    continue;
+                }
+                b'h' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if bytes[i] == b'\r' {
             i += 1;
             continue;
         }
-        if in_tag {
+        if bytes[i] == b'\n' {
+            if !strip_raw_newlines {
+                out.push_str(nl);
+            }
             i += 1;
             continue;
         }
         let start = i;
         i += 1;
-        while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b'}' {
+        while i < len {
+            let b = bytes[i];
+            if b == b'{' || b == b'\r' || b == b'\n' {
+                break;
+            }
+            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                break;
+            }
             i += 1;
         }
-        out.push_str(&text[start..i]);
+        out.push_str(&body[start..i]);
     }
+}
+
+/// Clears `out` and formats stripped ASS text with `\N`/`\n` -> `nl` and `\h` -> `' '`.
+pub(crate) fn strip_ass_blocks_with_breaks_into(
+    text: &str,
+    nl: &str,
+    strip_raw_newlines: bool,
+    out: &mut String,
+) {
+    out.clear();
+    append_stripped_ass_blocks_with_breaks(text, nl, strip_raw_newlines, out);
 }
 
 /// Serializes `script` to Aegisub-compatible plain text (`.txt`).
@@ -154,7 +258,9 @@ pub(crate) fn strip_ass_tags_into(text: &str, out: &mut String) {
 pub fn write_txt(script: &ScriptFile) -> String {
     let mut num_actor_names = 0usize;
     let mut num_dialogue_lines = 0usize;
+    let mut num_events = 0usize;
     for ev in script.events() {
+        num_events += 1;
         if ev.kind() == EventKind::Dialogue {
             num_dialogue_lines += 1;
             if !ev.name().is_empty() {
@@ -164,24 +270,36 @@ pub fn write_txt(script: &ScriptFile) -> String {
     }
     let write_actors = num_actor_names > num_dialogue_lines / 2;
 
-    let mut out = String::with_capacity(64 + num_dialogue_lines * 48);
+    let mut out = String::with_capacity(64 + num_events * 48);
     out.push_str("# Exported by hlouis-sub-edit\n");
 
-    let mut stripped = String::with_capacity(128);
+    let mut stripped = String::new();
     for ev in script.events() {
-        strip_ass_tags_into(ev.text(), &mut stripped);
+        let raw = ev.text();
+        if raw.is_empty() {
+            continue;
+        }
+        if is_plain_single_line_ass(raw.as_bytes()) {
+            push_txt_row(
+                &mut out,
+                ev.kind() == EventKind::Comment,
+                write_actors,
+                ev.name(),
+                raw,
+            );
+            continue;
+        }
+        strip_ass_blocks_with_breaks_into(raw, "\n", false, &mut stripped);
         if stripped.is_empty() {
             continue;
         }
-        if ev.kind() == EventKind::Comment {
-            out.push_str("# ");
-        }
-        if write_actors {
-            out.push_str(ev.name());
-            out.push_str(": ");
-        }
-        out.push_str(&stripped);
-        out.push('\n');
+        push_txt_row(
+            &mut out,
+            ev.kind() == EventKind::Comment,
+            write_actors,
+            ev.name(),
+            &stripped,
+        );
     }
 
     out

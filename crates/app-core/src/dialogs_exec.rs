@@ -28,12 +28,8 @@ pub(crate) fn sync_properties_from_script(app: &mut EditorApp) {
     let props = ScriptProperties::from_script(app.shell.doc.script());
     let d = &mut app.shell.dialogs.models.properties;
     d.title = props.title.unwrap_or_default();
-    if props.play_res_x > 0 {
-        d.play_res_x = props.play_res_x;
-    }
-    if props.play_res_y > 0 {
-        d.play_res_y = props.play_res_y;
-    }
+    d.play_res_x = props.play_res_x;
+    d.play_res_y = props.play_res_y;
     d.wrap_style = match props.wrap_style.unwrap_or(WrapStyle::SmartTopWider) {
         WrapStyle::SmartTopWider => 0,
         WrapStyle::EndOfLine => 1,
@@ -62,8 +58,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         }
         Some(ActiveDialog::Resample) => {
             app.shell.sync_resample_extra_from_doc();
-            let vw = app.video.width();
-            let vh = app.video.height();
+            let (vw, vh) = app.upright_video_dimensions();
             if app.shell.playback.is_some() && vw > 0 && vh > 0 {
                 let re = &mut app.shell.dialogs.resample_extra;
                 re.video_loaded = true;
@@ -94,6 +89,18 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         Some(ActiveDialog::MotionTracker) => {
             crate::sign_tracker_host::sync_motion_tracker_on_open(app);
         }
+        Some(ActiveDialog::FontsCheck) => {
+            app.fonts.refresh_fonts();
+            app.shell.available_fonts = app.fonts.available_fonts();
+            if app.shell.fonts_check.defer_start_check_to_host
+                && app.shell.fonts_check.mode == ui_dialogs_extra::FontsCollectorMode::CheckOnly
+                && app.shell.fonts_check.report.is_none()
+                && !app.shell.fonts_check.running
+                && let Err(err) = crate::file_menu::start_background_fonts_collect(app)
+            {
+                app.notify_error(err.to_string());
+            }
+        }
         Some(ActiveDialog::Export) => {
             crate::automation_bridge::ensure_loaded(app);
             crate::automation_bridge::sync_ui_state(app);
@@ -103,7 +110,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             app.shell.available_fonts = app.fonts.available_fonts();
             app.shell.clear_style_editor_font_refresh();
         }
-        Some(ActiveDialog::StyleManager | ActiveDialog::FontsCheck) => {
+        Some(ActiveDialog::StyleManager) => {
             app.fonts.refresh_fonts();
             app.shell.available_fonts = app.fonts.available_fonts();
         }
@@ -198,16 +205,32 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 .pending_hlouis_clean
                 .take()
                 .unwrap_or(app.shell.dialogs.hlouis_clean_opts);
-            let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
-            let rep = hlouis_tools::clean_whitespace(app.shell.doc.script(), &sel_set, opts);
-            if rep.changed_count > 0 {
-                app.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
-            }
-            app.shell.status_message = if app.shell.catalog.locale() == i18n_catalog::Locale::Vi {
-                rep.message_vi
+            let sel = app.shell.doc.selection();
+            let vis_opt = app.shell.grid.model.visible_slice();
+            let sel_set: BTreeSet<usize> = if let Some(vis) = vis_opt {
+                if sel.is_empty() {
+                    vis.iter().copied().collect()
+                } else {
+                    sel.iter()
+                        .copied()
+                        .filter(|r| vis.binary_search(r).is_ok())
+                        .collect()
+                }
             } else {
-                rep.message_en
+                sel.iter().copied().collect()
             };
+            if vis_opt.is_none() || !sel_set.is_empty() {
+                let rep = hlouis_tools::clean_whitespace(app.shell.doc.script(), &sel_set, opts);
+                if rep.changed_count > 0 {
+                    app.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
+                }
+                app.shell.status_message = if app.shell.catalog.locale() == i18n_catalog::Locale::Vi
+                {
+                    rep.message_vi
+                } else {
+                    rep.message_en
+                };
+            }
             app.shell.dialogs.open = None;
             Ok(true)
         }
@@ -258,9 +281,18 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 app.shell.grid.scroll_to_active();
             }
             app.shell.status_message = if count > 0 {
-                format!("Selected {count} line(s)")
+                let cnt = count.to_string();
+                app.fmt_msg(
+                    "status-select-lines-count",
+                    &[("count", &cnt)],
+                    &format!("Selected {count} line(s)"),
+                )
             } else {
-                "Select Lines: no matching lines".to_owned()
+                app.shell
+                    .catalog
+                    .get("status-select-lines-none")
+                    .unwrap_or("Select Lines: no matching lines")
+                    .to_owned()
             };
             if cmd_id == "dialog/select_lines/apply_and_close" {
                 app.shell.dialogs.open = None;
@@ -286,18 +318,32 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 (re.source_ycbcr_matrix.clone(), opts.dest_x, opts.dest_y)
             };
             app.apply_resample_with_source_matrix(&opts, Some(&source_ycbcr_matrix))?;
-            app.shell.status_message = format!("Resampled script to {dx}x{dy}");
+            let width_s = dx.to_string();
+            let height_s = dy.to_string();
+            app.shell.status_message = app.fmt_msg(
+                "status-resampled-script",
+                &[("w", &width_s), ("h", &height_s)],
+                &format!("Resampled script to {dx}x{dy}"),
+            );
             app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/properties/apply" => {
             let undo_before = app.shell.doc.undo_len();
             crate::file_menu::apply_extended_properties(app)?;
-            if app.shell.doc.undo_len() > undo_before {
-                "Updated script properties.".clone_into(&mut app.shell.status_message);
+            app.shell.status_message = if app.shell.doc.undo_len() > undo_before {
+                app.shell
+                    .catalog
+                    .get("status-properties-updated")
+                    .unwrap_or("Updated script properties.")
+                    .to_owned()
             } else {
-                "Script properties unchanged.".clone_into(&mut app.shell.status_message);
-            }
+                app.shell
+                    .catalog
+                    .get("status-properties-unchanged")
+                    .unwrap_or("Script properties unchanged.")
+                    .to_owned()
+            };
             app.shell.dialogs.open = None;
             Ok(true)
         }
@@ -308,9 +354,13 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         }
         "dialog/recovery/recover" => {
             if app.recovery_candidates.is_empty() {
-                return Err(AppError::Autosave(
-                    "no recovery candidates available".to_owned(),
-                ));
+                let msg = app
+                    .shell
+                    .catalog
+                    .get("err-no-recovery-candidates")
+                    .unwrap_or("no recovery candidates available")
+                    .to_owned();
+                return Err(AppError::Autosave(msg));
             }
             let idx = app
                 .shell
@@ -341,7 +391,12 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 app.shell.dialogs.open = None;
                 "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
             } else {
-                let msg = format!("Failed to discard recovery file(s): {}", failed.join("; "));
+                let joined = failed.join("; ");
+                let msg = app.fmt_msg(
+                    "status-recovery-discarded-err",
+                    &[("errors", &joined)],
+                    &format!("Failed to discard recovery file(s): {joined}"),
+                );
                 app.shell.dialogs.recovery_status = Some(msg.clone());
                 app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::CrashRecovery);
                 app.notify_error(msg);
@@ -349,28 +404,40 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/mismatch/resample" => {
+            let (vw, vh) = app.upright_video_dimensions();
+            let vmat = app.shell.video_details.ycbcr_matrix;
             let opts = ResampleOptions {
-                dest_x: app.video.width().max(1),
-                dest_y: app.video.height().max(1),
+                dest_x: vw.max(1),
+                dest_y: vh.max(1),
                 source_override: None,
                 ar_mode: AspectRatioMode::AddBorders,
                 margin_left: 0,
                 margin_right: 0,
                 margin_top: 0,
                 margin_bottom: 0,
-                ycbcr_matrix: Some(app.shell.video_details.ycbcr_matrix.as_str().to_owned()),
+                ycbcr_matrix: (vmat != script_props::YCbCrMatrix::None)
+                    .then(|| vmat.as_str().to_owned()),
             };
             app.apply_resample(&opts)?;
-            app.shell.status_message =
-                format!("Resampled script to {}x{}", opts.dest_x, opts.dest_y);
+            let width_s = opts.dest_x.to_string();
+            let height_s = opts.dest_y.to_string();
+            app.shell.status_message = app.fmt_msg(
+                "status-resampled-script",
+                &[("w", &width_s), ("h", &height_s)],
+                &format!("Resampled script to {}x{}", opts.dest_x, opts.dest_y),
+            );
             app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/mismatch/header_only" => {
+            let (vw, vh) = app.upright_video_dimensions();
+            let vmat = app.shell.video_details.ycbcr_matrix;
             let mut props = ScriptProperties::from_script(app.shell.doc.script());
-            props.play_res_x = app.video.width().max(1);
-            props.play_res_y = app.video.height().max(1);
-            props.ycbcr_matrix = Some(app.shell.video_details.ycbcr_matrix);
+            props.play_res_x = vw.max(1);
+            props.play_res_y = vh.max(1);
+            if vmat != script_props::YCbCrMatrix::None {
+                props.ycbcr_matrix = Some(vmat);
+            }
             let edit = props
                 .build_edit(app.shell.doc.script())
                 .map_err(|e| AppError::Edit(e.to_string()))?;
@@ -381,7 +448,12 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     CommitType::SCRIPT_INFO,
                 )?;
             }
-            "Updated script header to match video.".clone_into(&mut app.shell.status_message);
+            app.shell.status_message = app
+                .shell
+                .catalog
+                .get("status-mismatch-header-updated")
+                .unwrap_or("Updated script header to match video.")
+                .to_owned();
             app.shell.dialogs.open = None;
             Ok(true)
         }
@@ -786,36 +858,100 @@ fn apply_sort_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-fn filtered_search_scope(app: &EditorApp, base_scope: SearchScope<'_>) -> Option<BTreeSet<usize>> {
-    app.shell
-        .grid
-        .model
-        .visible_slice()
-        .map(|vis| match base_scope {
-            SearchScope::All => vis.iter().copied().collect(),
-            SearchScope::Selected(sel) => vis.iter().copied().filter(|r| sel.contains(r)).collect(),
-        })
-}
-
 fn find_next_match_with_filter(
     app: &EditorApp,
     after_index: Option<usize>,
 ) -> Result<Option<usize>, AppError> {
-    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
-    let mut opts = app
-        .shell
-        .dialogs
-        .models
-        .find_replace
-        .to_find_replace_options(&sel_set)
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-    let filtered_scope = filtered_search_scope(app, opts.scope);
-    if let Some(ref set) = filtered_scope {
-        opts.scope = SearchScope::Selected(set);
+    let vis_opt = app.shell.grid.model.visible_slice();
+    if vis_opt.is_some_and(<[usize]>::is_empty) {
+        return Ok(None);
     }
+    let model = &app.shell.dialogs.models.find_replace;
+    let total = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let active_filter = vis_opt.filter(|vis| vis.len() < total);
+
+    if model.selected_only {
+        let sel_set: BTreeSet<usize> = match active_filter {
+            Some(vis) => app
+                .shell
+                .doc
+                .selection()
+                .iter()
+                .copied()
+                .filter(|r| vis.binary_search(r).is_ok())
+                .collect(),
+            None => app.shell.doc.selection().iter().copied().collect(),
+        };
+        if sel_set.is_empty() {
+            return Ok(None);
+        }
+        let mut opts = model
+            .to_find_replace_options(&sel_set)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        opts.scope = SearchScope::Selected(&sel_set);
+        return find_next_matching_event(
+            app.shell.doc.script(),
+            opts,
+            after_index,
+            app.shell.dialogs.find_skip_comments,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()));
+    }
+
+    let empty = BTreeSet::new();
+    let opts = model
+        .to_find_replace_options(&empty)
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    let Some(vis) = active_filter else {
+        return find_next_matching_event(
+            app.shell.doc.script(),
+            opts,
+            after_index,
+            app.shell.dialogs.find_skip_comments,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()));
+    };
+
+    // Fast path for filtered grids: probe unfiltered matches and accept the first visible row
+    // without allocating a 200k-entry `BTreeSet`. Fall back to `SearchScope::Selected` only if
+    // >16 consecutive hidden hits are skipped.
+    let mut probe_after = after_index;
+    let mut first_hit = None;
+    for _ in 0..16 {
+        let Some(hit) = find_next_matching_event(
+            app.shell.doc.script(),
+            opts,
+            probe_after,
+            app.shell.dialogs.find_skip_comments,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if vis.binary_search(&hit).is_ok() {
+            return Ok(Some(hit));
+        }
+        match first_hit {
+            Some(first) if first == hit => return Ok(None),
+            None => first_hit = Some(hit),
+            _ => {}
+        }
+        probe_after = Some(hit);
+    }
+
+    let vis_set: BTreeSet<usize> = vis.iter().copied().collect();
+    let mut fallback_opts = model
+        .to_find_replace_options(&vis_set)
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    fallback_opts.scope = SearchScope::Selected(&vis_set);
     find_next_matching_event(
         app.shell.doc.script(),
-        opts,
+        fallback_opts,
         after_index,
         app.shell.dialogs.find_skip_comments,
     )
@@ -853,16 +989,21 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 
 fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let active = app.shell.doc.active_line();
-    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+    let model_selected_only = app.shell.dialogs.models.find_replace.selected_only;
+    let saved_selection: Vec<usize> = if model_selected_only {
+        app.shell.doc.selection().to_vec()
+    } else {
+        Vec::new()
+    };
     let active_target = if let Some(cur) = active {
         let model = &app.shell.dialogs.models.find_replace;
-        let in_selection = !model.selected_only || sel_set.contains(&cur);
+        let in_selection = !model.selected_only || app.shell.doc.selection().contains(&cur);
         let in_visible = app
             .shell
             .grid
             .model
             .visible_slice()
-            .is_none_or(|vis| vis.contains(&cur));
+            .is_none_or(|vis| vis.binary_search(&cur).is_ok());
         if in_selection && in_visible {
             let single = BTreeSet::from([cur]);
             let mut probe_opts = model
@@ -906,10 +1047,21 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     opts.scope = SearchScope::Selected(&single);
     let count = app.apply_find_replace(opts)?;
     if count > 0 {
+        if model_selected_only && saved_selection.len() > 1 {
+            app.shell.doc.set_selection(Some(target), &saved_selection);
+        }
         let next_idx = find_next_match_with_filter(app, Some(target))?
-            .filter(|&idx| idx > target)
+            .filter(|&idx| idx != target)
             .unwrap_or(target);
-        app.select_line(next_idx);
+        if model_selected_only && saved_selection.len() > 1 {
+            app.shell
+                .doc
+                .set_selection(Some(next_idx), &saved_selection);
+            app.sync_ui_from_doc();
+            app.sync_transport_active_line_marker(Some(next_idx));
+        } else {
+            select_row_synced(app, next_idx);
+        }
         app.shell.grid.scroll_to_active();
         let cnt_str = count.to_string();
         let mut msg = String::new();
@@ -998,11 +1150,21 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             JumpToMode::Time => target_ms,
         };
         app.stop_audio_only();
-        app.shell.status_message = format!("Jumped to frame {target_frame}");
+        let f_s = target_frame.to_string();
+        app.shell.status_message = app.fmt_msg(
+            "status-jumped-to-frame",
+            &[("frame", &f_s)],
+            &format!("Jumped to frame {target_frame}"),
+        );
         ms
     } else {
         app.stop_audio_only();
-        "Jump To: no video loaded.".clone_into(&mut app.shell.status_message);
+        app.shell.status_message = app
+            .shell
+            .catalog
+            .get("status-jumped-no-video")
+            .unwrap_or("Jump To: no video loaded.")
+            .to_owned();
         target_ms
     };
     app.shell.set_video_marker_for_current_frame(marker_ms);
@@ -1040,13 +1202,23 @@ fn apply_hlouis_select_by_style(app: &mut EditorApp) {
         rows.retain(|r| vis.binary_search(r).is_ok());
     }
     if rows.is_empty() {
-        "Select by Style: no matching lines.".clone_into(&mut app.shell.status_message);
+        app.shell.status_message = app
+            .shell
+            .catalog
+            .get("status-style-select-none")
+            .unwrap_or("Select by Style: no matching lines.")
+            .to_owned();
     } else {
         let active = rows.first().copied();
         app.shell.doc.set_selection(active, &rows);
         app.shell.grid.model.set_selection(active, &rows);
         app.shell.grid.scroll_to_active();
-        app.shell.status_message = format!("Selected {} line(s) by style", rows.len());
+        let cnt = rows.len().to_string();
+        app.shell.status_message = app.fmt_msg(
+            "status-style-selected-count",
+            &[("count", &cnt)],
+            &format!("Selected {} line(s) by style", rows.len()),
+        );
     }
 }
 
@@ -1251,6 +1423,47 @@ fn seek_video_to_line_if_enabled(app: &mut EditorApp, line_idx: usize, should_se
     }
 }
 
+fn step_in_visible_slice(
+    vis: Option<&[usize]>,
+    count: usize,
+    cur: usize,
+    delta: isize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let Some(vis) = vis else {
+        return Some(if delta >= 0 {
+            cur.saturating_add(1).min(count - 1)
+        } else {
+            cur.saturating_sub(1)
+        });
+    };
+    if vis.is_empty() {
+        return None;
+    }
+    match vis.binary_search(&cur) {
+        Ok(pos) => {
+            if delta >= 0 {
+                vis.get(pos + 1).copied().or_else(|| vis.last().copied())
+            } else {
+                pos.checked_sub(1)
+                    .and_then(|p| vis.get(p).copied())
+                    .or_else(|| vis.first().copied())
+            }
+        }
+        Err(ins) => {
+            if delta >= 0 {
+                vis.get(ins).copied().or_else(|| vis.last().copied())
+            } else {
+                ins.checked_sub(1)
+                    .and_then(|p| vis.get(p).copied())
+                    .or_else(|| vis.first().copied())
+            }
+        }
+    }
+}
+
 fn step_styling_assistant(app: &mut EditorApp, delta: isize) {
     let count = app
         .shell
@@ -1258,13 +1471,10 @@ fn step_styling_assistant(app: &mut EditorApp, delta: isize) {
         .script()
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    if count > 0 {
-        let cur = app.shell.doc.active_line().unwrap_or(0);
-        let next = if delta >= 0 {
-            cur.saturating_add(1).min(count - 1)
-        } else {
-            cur.saturating_sub(1)
-        };
+    let cur = app.shell.doc.active_line().unwrap_or(0);
+    if let Some(next) =
+        step_in_visible_slice(app.shell.grid.model.visible_slice(), count, cur, delta)
+    {
         select_row_synced(app, next);
         let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
         seek_video_to_line_if_enabled(app, next, do_seek);
@@ -1313,10 +1523,13 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
             CommitType::STYLES.union(CommitType::TEXT),
         )?;
     }
-    let next = active.saturating_add(1).min(count - 1);
-    select_row_synced(app, next);
-    let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
-    seek_video_to_line_if_enabled(app, next, do_seek);
+    if let Some(next) =
+        step_in_visible_slice(app.shell.grid.model.visible_slice(), count, active, 1)
+    {
+        select_row_synced(app, next);
+        let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
+        seek_video_to_line_if_enabled(app, next, do_seek);
+    }
     app.shell.sync_styling_assistant_from_doc(true);
     Ok(())
 }
@@ -1324,6 +1537,7 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
 fn next_translatable_dialogue_row(
     script: &ass_core::ScriptFile,
     ta: &ui_dialogs::TranslationAssistantState,
+    vis: Option<&[usize]>,
     cur: usize,
     delta: isize,
 ) -> Option<usize> {
@@ -1334,8 +1548,10 @@ fn next_translatable_dialogue_row(
     }
     let cur = cur.min(count - 1);
     let matches_row = |i: usize| {
-        sec.get_event(i)
-            .is_some_and(|e| e.kind() == EventKind::Dialogue && !ta.should_skip_line(e.text()))
+        vis.is_none_or(|v| v.binary_search(&i).is_ok())
+            && sec
+                .get_event(i)
+                .is_some_and(|e| e.kind() == EventKind::Dialogue && !ta.should_skip_line(e.text()))
     };
     if delta >= 0 {
         ((cur + 1)..count).find(|&i| matches_row(i))
@@ -1394,6 +1610,7 @@ fn step_translation_assistant(app: &mut EditorApp, delta: isize) {
     if let Some(next) = next_translatable_dialogue_row(
         app.shell.doc.script(),
         &app.shell.dialogs.translation_assistant,
+        app.shell.grid.model.visible_slice(),
         cur,
         delta,
     ) {
@@ -1459,6 +1676,7 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
     if let Some(next) = next_translatable_dialogue_row(
         app.shell.doc.script(),
         &app.shell.dialogs.translation_assistant,
+        app.shell.grid.model.visible_slice(),
         active,
         1,
     ) {
@@ -1704,6 +1922,12 @@ fn apply_svg_import_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         EditCommand::Batch(cmds),
         CommitType::ORDER,
     )?;
+    let new_sel: Vec<usize> = (insert_idx..insert_idx + count).collect();
+    if let Some(&first) = new_sel.first() {
+        app.shell.doc.set_selection(Some(first), &new_sel);
+        app.sync_ui_from_doc();
+        app.shell.grid.scroll_to_active();
+    }
     let msg = format_auto_count(app, "status-auto-svg-done", "SVG Import", count);
     app.notify_status(msg);
     Ok(())
@@ -1716,12 +1940,34 @@ fn browse_svg_dialog(app: &mut EditorApp) {
         .get("dlg-auto-svg-browse")
         .unwrap_or("Browse .svg...")
         .to_owned();
-    if let Some(path) = app.file_dialogs.as_mut().and_then(|d| {
-        d.pick_file_with_filters(PickKind::Subtitles, &title, &[("SVG Vector", &["svg"])])
-    }) && let Ok(xml) = std::fs::read_to_string(&path)
-    {
-        app.shell.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
-        app.shell.dialogs.svg_import.svg_xml = xml;
+    let filter_lbl = app
+        .shell
+        .catalog
+        .get("dlg-svg-vector-filter")
+        .unwrap_or("SVG Vector")
+        .to_owned();
+    let Some(path) = app.file_dialogs.as_mut().and_then(|d| {
+        d.pick_file_with_filters(PickKind::Subtitles, &title, &[(&filter_lbl, &["svg"])])
+    }) else {
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(xml) => {
+            app.shell.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
+            app.shell.dialogs.svg_import.svg_xml = xml;
+            app.shell.dialogs.svg_import.status_msg = None;
+        }
+        Err(err) => {
+            let path_s = path.display().to_string();
+            let err_s = err.to_string();
+            let msg = app.fmt_msg(
+                "err-read-svg-failed",
+                &[("path", &path_s), ("error", &err_s)],
+                &format!("Failed to read SVG '{path_s}': {err_s}"),
+            );
+            app.shell.dialogs.svg_import.status_msg = Some(msg.clone());
+            app.notify_error(msg);
+        }
     }
 }
 
@@ -1729,9 +1975,18 @@ fn browse_svg_dialog(app: &mut EditorApp) {
 pub(crate) fn build_kara_templater_video_ctx(
     app: &mut EditorApp,
 ) -> Option<kara_templater::VideoContext> {
-    if app.video.width() == 0 || app.video.height() == 0 {
+    let (width, height) = app.upright_video_dimensions();
+    if width == 0 || height == 0 {
         return None;
     }
+    let aspect_ratio_type = match app.shell.video.display.aspect_mode {
+        video_geometry::AspectRatioMode::Default => 0,
+        video_geometry::AspectRatioMode::Fullscreen4x3 => 1,
+        video_geometry::AspectRatioMode::Widescreen16x9 => 2,
+        video_geometry::AspectRatioMode::Cinematic235 => 3,
+        video_geometry::AspectRatioMode::Custom(_) => 4,
+    };
+    let aspect_ratio = app.shell.video.display.effective_aspect();
     let tc = app.active_video_timecodes();
     let (fps_num, fps_den, frame_times_ms) = if let Some((num, den)) = tc.cfr_rational() {
         (
@@ -1741,15 +1996,16 @@ pub(crate) fn build_kara_templater_video_ctx(
         )
     } else {
         let frame_count = app.video.frame_count().max(1);
-        let cs = app.cached_video_frame_times_cs(&tc, frame_count);
-        let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
+        let ms = (0..frame_count)
+            .map(|f| tc.frame_to_time_ms(f, keyframes::TimeType::Exact))
+            .collect();
         (24_000, 1_001, ms)
     };
     Some(kara_templater::VideoContext {
-        width: app.video.width(),
-        height: app.video.height(),
-        aspect_ratio: 0.0,
-        aspect_ratio_type: 0,
+        width,
+        height,
+        aspect_ratio,
+        aspect_ratio_type,
         fps_num,
         fps_den,
         frame_times_ms,
@@ -1757,14 +2013,36 @@ pub(crate) fn build_kara_templater_video_ctx(
     })
 }
 
+const KARA_TEMPLATER_TIMEOUT_SECS: u64 = 10;
+
 /// Runs Karaoke Templater over `target` in place using live attached fonts, indexed system fonts,
-/// [`crate::text_extents::app_text_extents`], and optional `video_ctx` (`Opus #23`).
+/// [`crate::text_extents::app_text_extents`], and optional `video_ctx` (`Opus #23`), guarded by
+/// a bounded wall-clock cancellation timeout (`H12-01`).
 pub(crate) fn run_karaoke_templater_on_script(
     target: &mut ass_core::ScriptFile,
     fonts: &dyn crate::media::FontProvider,
     video_ctx: Option<kara_templater::VideoContext>,
     abort_on_lint_errors: bool,
     keep_templates: bool,
+) -> Result<kara_templater::RunReport, String> {
+    run_karaoke_templater_on_script_with_timeout(
+        target,
+        fonts,
+        video_ctx,
+        abort_on_lint_errors,
+        keep_templates,
+        std::time::Duration::from_secs(KARA_TEMPLATER_TIMEOUT_SECS),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_karaoke_templater_on_script_with_timeout(
+    target: &mut ass_core::ScriptFile,
+    fonts: &dyn crate::media::FontProvider,
+    video_ctx: Option<kara_templater::VideoContext>,
+    abort_on_lint_errors: bool,
+    keep_templates: bool,
+    timeout: std::time::Duration,
 ) -> Result<kara_templater::RunReport, String> {
     let mut attached_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -1829,7 +2107,34 @@ pub(crate) fn run_karaoke_templater_on_script(
     };
     let engine = kara_templater::KaraTemplater::new(cfg);
     let metrics = crate::text_extents::app_text_extents(target);
-    let report = engine.apply(target, &metrics).map_err(|e| e.to_string())?;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let wd_cancel = std::sync::Arc::clone(&cancel);
+    let wd_done = std::sync::Arc::clone(&done_pair);
+    let spawn_res = std::thread::Builder::new()
+        .name("hlouis-kara-watchdog".to_owned())
+        .spawn(move || {
+            let (lock, cv) = &*wd_done;
+            if let Ok(guard) = lock.lock() {
+                let wait_res = cv.wait_timeout_while(guard, timeout, |done| !*done);
+                if wait_res.is_ok() {
+                    wd_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    let report = engine.apply_with_cancel(target, &metrics, Some(cancel));
+    if let (lock, cv) = &*done_pair
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = true;
+        cv.notify_all();
+    }
+    if let Ok(handle) = spawn_res
+        && handle.join().is_err()
+    {
+        return Err("karaoke templater watchdog panicked".to_owned());
+    }
+    let report = report.map_err(|e| e.to_string())?;
     if !keep_templates && let Some(sec) = target.events_section_mut() {
         let mut to_remove: Vec<usize> = sec
             .events()
@@ -2020,5 +2325,73 @@ mod tests {
             evs[1].start().as_cs(),
             evs[1].end().as_cs()
         );
+    }
+
+    #[test]
+    fn h12_01_h02_09_h03_04_06_07_09_dialogs_exec_regressions() {
+        // 1. H12-01: infinite-loop karaoke template aborts cleanly within timeout instead of hanging.
+        let loop_raw = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,while true do end\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,karaoke,{\\k50}hi\n";
+        let mut loop_script = ass_core::parse_ass(loop_raw).value;
+        let app_fonts = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let res = run_karaoke_templater_on_script_with_timeout(
+            &mut loop_script,
+            app_fonts.fonts.as_ref(),
+            None,
+            false,
+            false,
+            std::time::Duration::from_millis(80),
+        );
+        assert!(
+            res.is_err(),
+            "runaway karaoke template must abort via cancel/timeout guard"
+        );
+
+        // 2. H02-09: sync_properties_from_script copies PlayResX == 0 unconditionally & mismatch header keeps YCbCr.
+        let mut zero_script = ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
+        zero_script.ensure_events_section_mut().insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "A"),
+        );
+        let mut app = EditorApp::new_without_demo_media(zero_script);
+        app.shell.dialogs.models.properties.play_res_x = 1920;
+        app.shell.dialogs.models.properties.play_res_y = 1080;
+        sync_properties_from_script(&mut app);
+        assert_eq!(app.shell.dialogs.models.properties.play_res_x, 0);
+        assert_eq!(app.shell.dialogs.models.properties.play_res_y, 0);
+
+        // 3. H03-07: Replace One with selected_only keeps multi-line selection intact.
+        let mut rep_script = ScriptFile::new_default();
+        let es = rep_script.ensure_events_section_mut();
+        es.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "foo 1"),
+        );
+        es.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "bar 2"),
+        );
+        es.insert_event(
+            2,
+            AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(300), "foo 3"),
+        );
+        let mut rep_app = EditorApp::new_without_demo_media(rep_script);
+        rep_app.shell.doc.set_selection(Some(0), &[0, 2]);
+        rep_app.shell.dialogs.models.find_replace.query = "foo".to_owned();
+        rep_app.shell.dialogs.models.find_replace.replacement = "baz".to_owned();
+        rep_app.shell.dialogs.models.find_replace.selected_only = true;
+        apply_replace_one_dialog(&mut rep_app).expect("replace one");
+        assert_eq!(rep_app.shell.doc.selection(), &[0, 2]);
+        assert_eq!(rep_app.shell.doc.active_line(), Some(2));
+        assert_eq!(rep_app.shell.doc.effective_event_text(0), Some("baz 1"));
+
+        // 4. H03-06: SVG Import selects newly inserted lines & step_in_visible_slice honors filter.
+        assert_eq!(step_in_visible_slice(Some(&[0, 2]), 4, 0, 1), Some(2));
+        assert_eq!(step_in_visible_slice(Some(&[0, 2]), 4, 2, -1), Some(0));
+        let svg_doc =
+            r#"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50"/></svg>"#;
+        rep_app.shell.dialogs.svg_import.svg_xml = svg_doc.to_owned();
+        apply_svg_import_dialog(&mut rep_app).expect("svg import");
+        assert_ne!(rep_app.shell.doc.selection().len(), 0);
+        assert!(rep_app.shell.doc.selection().contains(&3));
     }
 }

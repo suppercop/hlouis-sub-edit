@@ -32,6 +32,35 @@ type WorkerOutput = (u64, TextureCacheKey, ColorImage, bool);
 struct Connection {
     tx: Sender<(u64, Job)>,
     rx: Receiver<WorkerOutput>,
+    recycle_pool: Arc<Mutex<Vec<Vec<egui::Color32>>>>,
+}
+
+fn push_recycled_color_buf(pool: &Mutex<Vec<Vec<egui::Color32>>>, mut buf: Vec<egui::Color32>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    if let Ok(mut guard) = pool.try_lock()
+        && guard.len() < 2
+    {
+        buf.clear();
+        guard.push(buf);
+    }
+}
+
+fn pop_recycled_color_buf(
+    pool: &Mutex<Vec<Vec<egui::Color32>>>,
+    needed_cap: usize,
+) -> Vec<egui::Color32> {
+    if let Ok(mut guard) = pool.try_lock()
+        && let Some(mut buf) = guard.pop()
+    {
+        buf.clear();
+        if buf.capacity() < needed_cap {
+            buf.reserve(needed_cap.saturating_sub(buf.capacity()));
+        }
+        return buf;
+    }
+    Vec::with_capacity(needed_cap)
 }
 
 /// One in-flight viewport is enough. Intermediate decode updates and scroll positions coalesce.
@@ -56,7 +85,9 @@ impl SpectrumWorker {
         if let Ok(mut rev_guard) = self.publish_lock.lock() {
             *rev_guard = self.revision;
             if let Some(conn) = &self.connection {
-                while conn.rx.try_recv().is_ok() {}
+                while let Ok(stale) = conn.rx.try_recv() {
+                    push_recycled_color_buf(&conn.recycle_pool, stale.2.pixels);
+                }
             }
         }
         self.pending = false;
@@ -96,7 +127,9 @@ impl SpectrumWorker {
         // has already finished invoking `ctx.request_repaint()`, preventing races where a
         // repaint fires after the consumer already drained the result (B39).
         let _publish_guard = self.publish_lock.lock().ok();
-        let rx = &self.connection.as_ref()?.rx;
+        let conn = self.connection.as_ref()?;
+        let rx = &conn.rx;
+        let recycle_pool = &conn.recycle_pool;
         let mut latest: Option<WorkerOutput> = None;
         loop {
             match rx.try_recv() {
@@ -109,7 +142,11 @@ impl SpectrumWorker {
                     }
                     let delta = item.0.wrapping_sub(self.min_valid_revision);
                     if delta > 0 && delta < (1u64 << 63) {
-                        latest = Some(item);
+                        if let Some(prev) = latest.replace(item) {
+                            push_recycled_color_buf(recycle_pool, prev.2.pixels);
+                        }
+                    } else {
+                        push_recycled_color_buf(recycle_pool, item.2.pixels);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -148,9 +185,11 @@ impl SpectrumWorker {
         if self.connection.is_none() {
             let (tx, jobs) = mpsc::channel();
             let (results, rx) = mpsc::channel();
+            let recycle_pool = Arc::new(Mutex::new(Vec::with_capacity(2)));
             let worker_ctx = ctx.clone();
             let latest_revision = Arc::clone(&self.latest_revision);
             let publish_lock = Arc::clone(&self.publish_lock);
+            let worker_recycle = Arc::clone(&recycle_pool);
             if std::thread::Builder::new()
                 .name("hlouis-spectrum-viewport".into())
                 .spawn(move || {
@@ -160,6 +199,7 @@ impl SpectrumWorker {
                         &worker_ctx,
                         &latest_revision,
                         &publish_lock,
+                        &worker_recycle,
                     );
                 })
                 .is_err()
@@ -168,7 +208,11 @@ impl SpectrumWorker {
                 ctx.request_repaint();
                 return;
             }
-            self.connection = Some(Connection { tx, rx });
+            self.connection = Some(Connection {
+                tx,
+                rx,
+                recycle_pool,
+            });
         }
         self.revision = self.revision.wrapping_add(1);
         self.latest_revision.store(self.revision, Ordering::Release);
@@ -197,6 +241,7 @@ fn render_spec(
     job: &Job,
     pixels: &mut Vec<theme::Rgba8>,
     pcm: &mut Vec<i16>,
+    recycle_pool: &Mutex<Vec<Vec<egui::Color32>>>,
 ) -> Option<ColorImage> {
     let pixel_count = spec.width_px.checked_mul(spec.height_px)?;
     if pixel_count == 0 {
@@ -230,13 +275,17 @@ fn render_spec(
         },
         pixels,
     );
-    Some(ColorImage::new(
-        [spec.width_px, spec.height_px],
+    let mut out_pixels = pop_recycled_color_buf(recycle_pool, pixel_count);
+    out_pixels.extend(
         pixels
             .iter()
-            .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
-            .collect(),
-    ))
+            .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b)),
+    );
+    Some(ColorImage {
+        size: [spec.width_px, spec.height_px],
+        source_size: egui::Vec2::new(spec.width_px as f32, spec.height_px as f32),
+        pixels: out_pixels,
+    })
 }
 
 fn run(
@@ -245,6 +294,7 @@ fn run(
     ctx: &egui::Context,
     latest_revision: &AtomicU64,
     publish_lock: &Mutex<u64>,
+    recycle_pool: &Mutex<Vec<Vec<egui::Color32>>>,
 ) {
     let mut renderer = RealtimeSpectrumRenderer::new(512);
     let mut pixels = Vec::new();
@@ -280,11 +330,17 @@ fn run(
                 width_px: spec.width_px.div_ceil(COARSE_FIRST_STRIDE),
                 ..spec
             };
-            if let Some(coarse_img) =
-                render_spec(&mut renderer, coarse_spec, &job, &mut pixels, &mut pcm)
-            {
+            if let Some(coarse_img) = render_spec(
+                &mut renderer,
+                coarse_spec,
+                &job,
+                &mut pixels,
+                &mut pcm,
+                recycle_pool,
+            ) {
                 if let Ok(rev_guard) = publish_lock.lock() {
                     if *rev_guard != revision {
+                        push_recycled_color_buf(recycle_pool, coarse_img.pixels);
                         continue;
                     }
                     if results
@@ -312,11 +368,19 @@ fn run(
         if latest_revision.load(Ordering::Acquire) != revision {
             continue;
         }
-        let Some(image) = render_spec(&mut renderer, spec, &job, &mut pixels, &mut pcm) else {
+        let Some(image) = render_spec(
+            &mut renderer,
+            spec,
+            &job,
+            &mut pixels,
+            &mut pcm,
+            recycle_pool,
+        ) else {
             continue;
         };
         if let Ok(rev_guard) = publish_lock.lock() {
             if *rev_guard != revision {
+                push_recycled_color_buf(recycle_pool, image.pixels);
                 continue;
             }
             if results.send((revision, job.key, image, true)).is_err() {
@@ -814,5 +878,17 @@ mod tests {
         }
         worker.invalidate();
         assert!(worker.poll_latest().is_none());
+    }
+
+    #[test]
+    fn h09_12_recycle_pool_reuses_color_buffer_capacity_without_realloc() {
+        let pool = Mutex::new(Vec::new());
+        let buf = Vec::with_capacity(64);
+        let orig_ptr = buf.as_ptr();
+        push_recycled_color_buf(&pool, buf);
+        let popped = pop_recycled_color_buf(&pool, 64);
+        assert_eq!(popped.as_ptr(), orig_ptr);
+        assert!(popped.capacity() >= 64);
+        assert_eq!(popped.len(), 0);
     }
 }

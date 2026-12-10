@@ -1343,7 +1343,8 @@ fn rfind_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
 /// Returns `true` when `tag` (without leading `\`) is a `VSFilterMod` `\rnd`, `\rndx`, `\rndy`,
 /// or `\rndz` tag rather than an ASS `\r` style reset.
 #[inline]
-fn is_vsfiltermod_rnd(tag: &[u8]) -> bool {
+#[must_use]
+pub fn is_vsfiltermod_rnd(tag: &[u8]) -> bool {
     if tag.len() < 3 || !tag[..3].eq_ignore_ascii_case(b"rnd") {
         return false;
     }
@@ -1360,7 +1361,8 @@ fn is_vsfiltermod_rnd(tag: &[u8]) -> bool {
 /// represents an ASS `\r` style reset rather than `VSFilterMod` `\rnd*` (unless a style matching the
 /// tag's remainder explicitly exists in `styles`).
 #[inline]
-fn is_r_reset_tag(raw: &[u8], styles: &[AssStyle]) -> bool {
+#[must_use]
+pub fn is_r_reset_tag(raw: &[u8], styles: &[AssStyle]) -> bool {
     if raw.is_empty() || raw[0] != b'r' {
         return false;
     }

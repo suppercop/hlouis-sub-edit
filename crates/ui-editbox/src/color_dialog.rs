@@ -2,9 +2,11 @@
 //! (4 `AB` channel buttons `\c`/`\2c`/`\3c`/`\4c` and `"edit/color/*"`).
 
 use crate::{a11y, compute_non_overlapping_pos, parse_ass_colour_rgb};
-use ass_core::{AssStyle, ScriptFile};
+use ass_core::AssStyle;
 use document::DocumentController;
-use edit_box_ops::{TextSelection, effective_state_at, set_alpha, set_color_with_styles};
+use edit_box_ops::{
+    TextSelection, effective_state_at, is_r_reset_tag, set_alpha, set_color_with_styles,
+};
 use egui::{
     Color32, ColorImage, CornerRadius, Key, Pos2, Rect, RichText, Sense, Stroke, TextEdit,
     TextureHandle, TextureOptions, Ui, Vec2,
@@ -120,17 +122,32 @@ pub(crate) enum ColorDialogOutcome {
     HelpRequested,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct DesktopSamplerCell(Option<win_colour_picker::ScreenSampler>);
+
+#[cfg(windows)]
+impl Clone for DesktopSamplerCell {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
 /// Self-contained state for the floating Aegisub-style `Select Color` window.
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ColorDialogState {
     pub open: bool,
     pub open_gen: u64,
+    pub doc_instance_id: u64,
+    pub base_commit_id: u64,
+    pub last_preview_commit_id: Option<u64>,
     pub line_idx: Option<usize>,
     pub doc_slot: u8,
     pub channel: u8,
     pub spectrum_mode: SpectrumMode,
     pub eyedropper_active: bool,
+    pub stale_rollback: bool,
 
     user_dragged: bool,
     drag_pos: Option<Pos2>,
@@ -175,6 +192,8 @@ pub(crate) struct ColorDialogState {
     alpha_image: ColorImage,
     alpha_tex: Option<TextureHandle>,
     alpha_key: Option<[u8; 3]>,
+    #[cfg(windows)]
+    desktop_sampler: DesktopSamplerCell,
 }
 
 const FOCUS_RED: u16 = 1 << 0;
@@ -207,11 +226,15 @@ impl Default for ColorDialogState {
         Self {
             open: false,
             open_gen: 0,
+            doc_instance_id: 0,
+            base_commit_id: 0,
+            last_preview_commit_id: None,
             line_idx: None,
             doc_slot: 0,
             channel: 1,
             spectrum_mode: SpectrumMode::HsvH,
             eyedropper_active: false,
+            stale_rollback: false,
             user_dragged: false,
             drag_pos: None,
             last_auto_pos: None,
@@ -247,6 +270,8 @@ impl Default for ColorDialogState {
             alpha_image: ColorImage::filled([0, 0], Color32::TRANSPARENT),
             alpha_tex: None,
             alpha_key: None,
+            #[cfg(windows)]
+            desktop_sampler: DesktopSamplerCell::default(),
         }
     }
 }
@@ -511,17 +536,19 @@ fn scan_alpha_tags(
             while j < len && bytes[j] != b'\\' {
                 j += 1;
             }
-            let target = block[arg_start..j].trim();
-            *current = if target.is_empty() {
-                base_alpha
-            } else {
-                let st = styles
-                    .iter()
-                    .find(|s| s.name().eq_ignore_ascii_case(target));
-                style_color_and_alpha(st, channel).1
-            };
-            i = j;
-            continue;
+            if is_r_reset_tag(&bytes[i..j], styles) {
+                let target = block[arg_start..j].trim();
+                *current = if target.is_empty() {
+                    base_alpha
+                } else {
+                    let st = styles
+                        .iter()
+                        .find(|s| s.name().eq_ignore_ascii_case(target));
+                    style_color_and_alpha(st, channel).1
+                };
+                i = j;
+                continue;
+            }
         }
         if i + 4 <= len && block[i..].starts_with("alpha") {
             let arg_start = i + 5;
@@ -591,7 +618,10 @@ pub fn effective_channel_color_and_alpha(
     let rgb = parse_ass_colour_rgb(col_str).map_or(style_rgb, |c| [c.r(), c.g(), c.b()]);
 
     let mut current_alpha = base_alpha;
-    let limit = cursor_byte.min(text.len());
+    let mut limit = cursor_byte.min(text.len());
+    while limit > 0 && !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let mut pos = 0usize;
     while pos < limit {
         let Some(rel_open) = text[pos..limit].find('{') else {
@@ -653,23 +683,26 @@ impl ColorDialogState {
 
     pub fn open_for_line(
         &mut self,
-        script: &ScriptFile,
-        (line_idx, doc_slot, channel): (usize, u8, u8),
+        styles: &[AssStyle],
+        (doc_instance_id, base_commit_id, line_idx, doc_slot, channel): (u64, u64, usize, u8, u8),
         text: &str,
         style_name: &str,
         sel: TextSelection,
     ) {
         let ch = channel.clamp(1, 4);
-        let styles: Vec<AssStyle> = script.styles().cloned().collect();
         let clamped_sel = TextSelection::clamped(sel.start, sel.end, text);
         let (init_rgb, init_alpha) =
-            effective_channel_color_and_alpha(text, style_name, &styles, clamped_sel.start, ch);
+            effective_channel_color_and_alpha(text, style_name, styles, clamped_sel.start, ch);
 
         self.ensure_image_buffers();
+        self.doc_instance_id = doc_instance_id;
+        self.base_commit_id = base_commit_id;
+        self.last_preview_commit_id = Some(base_commit_id);
         self.line_idx = Some(line_idx);
         self.doc_slot = doc_slot;
         self.channel = ch;
         self.eyedropper_active = false;
+        self.stale_rollback = false;
         self.initial_rgb = init_rgb;
         self.initial_alpha = init_alpha;
         self.rollback_text.clear();
@@ -691,9 +724,33 @@ impl ColorDialogState {
     pub fn close(&mut self) {
         self.open = false;
         self.eyedropper_active = false;
+        self.stale_rollback = false;
+        self.doc_instance_id = 0;
+        self.base_commit_id = 0;
+        self.last_preview_commit_id = None;
         self.line_idx = None;
         self.focus_mask = 0;
         self.drag_pos = None;
+    }
+
+    /// Re-synchronizes `rollback_text` after a deliberate user `EditBox` mutation on the active
+    /// line so Cancel or subsequent slider drags never clobber the user's newer typing.
+    pub fn sync_base_after_editbox_mutation(
+        &mut self,
+        doc_instance_id: u64,
+        commit_id: u64,
+        text: &str,
+        sel: TextSelection,
+    ) {
+        if !self.open || self.doc_instance_id != doc_instance_id {
+            return;
+        }
+        self.rollback_text.clear();
+        self.rollback_text.push_str(text);
+        self.rollback_sel = TextSelection::clamped(sel.start, sel.end, text);
+        self.base_commit_id = commit_id;
+        self.last_preview_commit_id = Some(commit_id);
+        self.stale_rollback = false;
     }
 
     pub fn set_from_rgb_u8(&mut self, rgb: [u8; 3], skip_focus_mask: u16) {
@@ -982,11 +1039,12 @@ impl ColorDialogState {
         (id_2d, id_1d, id_a)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         doc: &mut DocumentController,
+        styles: &[AssStyle],
         recent_palette: &mut [Color32; 32],
         [panel_rect, text_rect]: [Rect; 2],
         (palette, catalog): (&Palette, &Catalog),
@@ -999,6 +1057,10 @@ impl ColorDialogState {
             self.close();
             return ColorDialogOutcome::None;
         };
+        if doc.instance_id() != self.doc_instance_id {
+            self.close();
+            return ColorDialogOutcome::None;
+        }
 
         let viewport = ctx.input(egui::InputState::viewport_rect);
         let auto_pos =
@@ -1027,6 +1089,7 @@ impl ColorDialogState {
         let mut cancel_req = false;
         let mut help_req = false;
         let mut color_changed = false;
+        let mut eyedropper_toggled = false;
 
         let title = catalog
             .get("editbox-color-dlg-title")
@@ -1669,6 +1732,14 @@ impl ColorDialogState {
                                     a11y_enabled,
                                 ) {
                                     self.eyedropper_active = !self.eyedropper_active;
+                                    eyedropper_toggled = true;
+                                    #[cfg(windows)]
+                                    if self.eyedropper_active {
+                                        let sampler = self.desktop_sampler.0.get_or_insert_with(
+                                            win_colour_picker::ScreenSampler::new,
+                                        );
+                                        sampler.refresh_monitors();
+                                    }
                                 }
 
                                 // 38x38 active/initial split swatch
@@ -1804,6 +1875,48 @@ impl ColorDialogState {
             self.last_dlg_rect = Some(inner.response.rect);
         }
 
+        #[cfg(windows)]
+        if self.eyedropper_active && !eyedropper_toggled {
+            let sampler = self
+                .desktop_sampler
+                .0
+                .get_or_insert_with(win_colour_picker::ScreenSampler::new);
+            let clicked_outside = ctx.input(|i| i.pointer.primary_clicked())
+                && ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .is_none_or(|p| self.last_dlg_rect.is_none_or(|r| !r.contains(p)));
+            if let Ok((_, Some(rgb))) = sampler.pick_under_cursor_into() {
+                if clicked_outside {
+                    self.set_from_rgb_u8([rgb.r, rgb.g, rgb.b], 0);
+                    self.eyedropper_active = false;
+                    color_changed = true;
+                } else if let Some(ptr) = ctx.input(|i| i.pointer.latest_pos())
+                    && self.last_dlg_rect.is_none_or(|r| !r.contains(ptr))
+                {
+                    let picked_color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+                    let chip_pos = ptr + Vec2::new(14.0, 14.0);
+                    egui::Area::new(dlg_id.with("desktop_dropper_preview"))
+                        .order(egui::Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(chip_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(rgba(palette.panel_bg))
+                                .stroke(Stroke::new(1.0, rgba(palette.border)))
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    let (sw_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    ui.painter().rect_filled(sw_r, 2.0, picked_color);
+                                });
+                        });
+                    ctx.request_repaint();
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = eyedropper_toggled;
+
         if !win_open {
             cancel_req = true;
         }
@@ -1820,14 +1933,29 @@ impl ColorDialogState {
             let rollback_text = self.rollback_text.clone();
             let rollback_sel = self.rollback_sel;
             let doc_slot = self.doc_slot;
-            let _ = doc.amend_text(line_idx, "colour_pick", &rollback_text);
-            let _ = doc.flush_amend();
+            let can_rollback = !self.stale_rollback && doc.instance_id() == self.doc_instance_id;
+            if can_rollback {
+                let _ = doc.amend_text(line_idx, "colour_pick", &rollback_text);
+                let _ = doc.flush_amend();
+            }
             self.close();
+            if can_rollback {
+                return ColorDialogOutcome::Cancelled {
+                    line_idx,
+                    doc_slot,
+                    rollback_text,
+                    rollback_sel,
+                };
+            }
+            let cur_text = doc
+                .effective_event_text(line_idx)
+                .map_or(rollback_text, str::to_owned);
+            let clamped = TextSelection::clamped(rollback_sel.start, rollback_sel.end, &cur_text);
             return ColorDialogOutcome::Cancelled {
                 line_idx,
                 doc_slot,
-                rollback_text,
-                rollback_sel,
+                rollback_text: cur_text,
+                rollback_sel: clamped,
             };
         }
 
@@ -1842,8 +1970,7 @@ impl ColorDialogState {
             {
                 self.set_from_rgb_u8(parsed, 0);
             }
-            let styles: Vec<AssStyle> = doc.script().styles().cloned().collect();
-            if let Some((preview_text, _)) = self.build_preview_text(&styles) {
+            if let Some((preview_text, _)) = self.build_preview_text(styles) {
                 let _ = doc.amend_text(line_idx, "colour_pick", &preview_text);
             }
             let _ = doc.flush_amend();
@@ -1861,19 +1988,18 @@ impl ColorDialogState {
             };
         }
 
-        if color_changed {
-            let styles: Vec<AssStyle> = doc.script().styles().cloned().collect();
-            if let Some((new_text, selection)) = self.build_preview_text(&styles) {
-                let _ = doc.amend_text(line_idx, "colour_pick", &new_text);
-                if help_req {
-                    return ColorDialogOutcome::HelpRequested;
-                }
-                return ColorDialogOutcome::LivePreview {
-                    line_idx,
-                    new_text,
-                    selection,
-                };
+        if color_changed && let Some((new_text, selection)) = self.build_preview_text(styles) {
+            if let Ok(cid) = doc.amend_text(line_idx, "colour_pick", &new_text) {
+                self.last_preview_commit_id = Some(cid);
             }
+            if help_req {
+                return ColorDialogOutcome::HelpRequested;
+            }
+            return ColorDialogOutcome::LivePreview {
+                line_idx,
+                new_text,
+                selection,
+            };
         }
 
         if help_req {

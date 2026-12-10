@@ -897,7 +897,6 @@ struct ActivatedSpatialStream {
     bed_layout: crate::layout::ChannelLayout,
     max_frames: u32,
     engine: Engine,
-    spatial_bed_gain: f32,
 }
 
 const SPATIAL_BED_STEREO: &[u32] = &[SPATIAL_OBJ_FRONT_LEFT, SPATIAL_OBJ_FRONT_RIGHT];
@@ -915,6 +914,53 @@ fn spatial_client_bed_candidates(
     } else {
         spatial_bed_candidates(src_layout)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpatialBedSelection {
+    bed_layout: ChannelLayout,
+    object_types: &'static [u32],
+    use_surround_downmix: bool,
+    bed_gain: f32,
+}
+
+fn choose_spatial_bed_and_source(
+    src_layout: ChannelLayout,
+    levels: crate::layout::DownmixLevels,
+    native_mask: u32,
+    max_dynamic: u32,
+    fallback_gain: f32,
+) -> Option<SpatialBedSelection> {
+    for &(bed_layout, object_types) in spatial_client_bed_candidates(src_layout) {
+        let mask = spatial_object_mask(object_types);
+        if (native_mask & mask) == mask {
+            let bed_gain = if src_layout.is_surround() {
+                crate::layout::spatial_bed_gain_for_client(bed_layout, levels, max_dynamic)
+            } else {
+                fallback_gain
+            };
+            return Some(SpatialBedSelection {
+                bed_layout,
+                object_types,
+                use_surround_downmix: false,
+                bed_gain,
+            });
+        }
+    }
+    if src_layout.is_surround() {
+        for &(bed_layout, object_types) in STEREO_BED_CANDIDATES {
+            let mask = spatial_object_mask(object_types);
+            if (native_mask & mask) == mask {
+                return Some(SpatialBedSelection {
+                    bed_layout,
+                    object_types,
+                    use_surround_downmix: true,
+                    bed_gain: fallback_gain,
+                });
+            }
+        }
+    }
+    None
 }
 
 impl SpatialAudioStream {
@@ -1126,19 +1172,21 @@ fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, u32, 
     Some((client, native_mask, max_dynamic, formats))
 }
 
-fn try_activate_spatial_client(
-    source: &Arc<dyn PcmSource>,
+fn try_activate_spatial_bed_from_candidates(
+    client: *mut ISpatialAudioClient,
+    native_mask: u32,
+    formats: &[ObjectFormat],
+    active_source: &Arc<dyn PcmSource>,
+    candidates: &[(ChannelLayout, &'static [u32])],
     bed_gain: f32,
 ) -> Option<ActivatedSpatialStream> {
-    let (client, native_mask, _max_dynamic, formats) = open_enabled_spatial_client()?;
-
-    let src_layout = source.channel_layout();
-    for &(bed_layout, object_types) in spatial_client_bed_candidates(src_layout) {
+    let active_layout = active_source.channel_layout();
+    for &(bed_layout, object_types) in candidates {
         let object_mask = spatial_object_mask(object_types);
         if (native_mask & object_mask) != object_mask {
             continue;
         }
-        for fmt in &formats {
+        for fmt in formats {
             let mut max_frames = 0u32;
             // SAFETY: `client` is live; `fmt.as_ptr()` points to a valid `WAVEFORMATEX(TENSIBLE)`.
             let max_hr = unsafe {
@@ -1159,16 +1207,15 @@ fn try_activate_spatial_client(
                 let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
                 if !wake_event.is_null()
                     && let Ok(mut engine) = Engine::new_with_layouts(
-                        Arc::clone(source),
+                        Arc::clone(active_source),
                         dev_rate,
                         bed_layout.channels(),
-                        src_layout,
+                        active_layout,
                         bed_layout,
                     )
                 {
                     engine.set_end_fade_enabled(true);
-                    // SAFETY: `client` is no longer needed once stream activation succeeds.
-                    unsafe { release_com(client) };
+                    engine.set_bed_gain(bed_gain);
                     return Some(ActivatedSpatialStream {
                         stream,
                         event,
@@ -1178,7 +1225,6 @@ fn try_activate_spatial_client(
                         bed_layout,
                         max_frames,
                         engine,
-                        spatial_bed_gain: bed_gain,
                     });
                 }
                 if !wake_event.is_null() {
@@ -1194,10 +1240,107 @@ fn try_activate_spatial_client(
             }
         }
     }
-
-    // SAFETY: releasing `client` when all candidate spatial beds were rejected.
-    unsafe { release_com(client) };
     None
+}
+
+fn spatial_client_has_bed_support(
+    client: *mut ISpatialAudioClient,
+    native_mask: u32,
+    formats: &[ObjectFormat],
+    src_layout: ChannelLayout,
+) -> bool {
+    let probe_group = |candidates: &[(ChannelLayout, &'static [u32])]| -> bool {
+        for &(_, object_types) in candidates {
+            let object_mask = spatial_object_mask(object_types);
+            if (native_mask & object_mask) != object_mask {
+                continue;
+            }
+            for fmt in formats {
+                let mut max_frames = 0u32;
+                // SAFETY: `client` is live; `fmt.as_ptr()` points to a valid `WAVEFORMATEX(TENSIBLE)`.
+                let max_hr = unsafe {
+                    ((*(*client).lp_vtbl).get_max_frame_count)(
+                        client,
+                        fmt.as_ptr(),
+                        &raw mut max_frames,
+                    )
+                };
+                if max_hr >= 0 && max_frames > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    probe_group(spatial_client_bed_candidates(src_layout))
+        || (src_layout.is_surround() && probe_group(STEREO_BED_CANDIDATES))
+}
+
+fn is_spatial_primary_available(src_layout: ChannelLayout) -> bool {
+    let Some((client, native_mask, _max_dynamic, formats)) = open_enabled_spatial_client() else {
+        return false;
+    };
+    let ok = spatial_client_has_bed_support(client, native_mask, &formats, src_layout);
+    // SAFETY: `client` was opened strictly to check bed capability without starting a stream.
+    unsafe { release_com(client) };
+    ok
+}
+
+fn try_activate_spatial_client(
+    source: &Arc<dyn PcmSource>,
+    bed_gain: f32,
+) -> Option<ActivatedSpatialStream> {
+    let (client, native_mask, max_dynamic, formats) = open_enabled_spatial_client()?;
+    let src_layout = source.channel_layout();
+    let downmix = source.downmix_levels();
+
+    // Try direct multichannel static bed first for surround sources (`H15-02`); fall back to
+    // calibrated stereo downmix ONLY if the endpoint supports no multichannel bed for `src_layout`.
+    let activated = if let Some(choice) =
+        choose_spatial_bed_and_source(src_layout, downmix, native_mask, max_dynamic, bed_gain)
+    {
+        if choice.use_surround_downmix {
+            let stereo_src = crate::wrap_calibrated_surround_downmix(Arc::clone(source), 1.0);
+            try_activate_spatial_bed_from_candidates(
+                client,
+                native_mask,
+                &formats,
+                &stereo_src,
+                STEREO_BED_CANDIDATES,
+                choice.bed_gain,
+            )
+        } else {
+            let direct = try_activate_spatial_bed_from_candidates(
+                client,
+                native_mask,
+                &formats,
+                source,
+                spatial_client_bed_candidates(src_layout),
+                choice.bed_gain,
+            );
+            if direct.is_some() {
+                direct
+            } else if src_layout.is_surround() {
+                let stereo_src = crate::wrap_calibrated_surround_downmix(Arc::clone(source), 1.0);
+                try_activate_spatial_bed_from_candidates(
+                    client,
+                    native_mask,
+                    &formats,
+                    &stereo_src,
+                    STEREO_BED_CANDIDATES,
+                    bed_gain,
+                )
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // SAFETY: release `client` whether activation succeeded or failed.
+    unsafe { release_com(client) };
+    activated
 }
 
 unsafe fn release_spatial_resources(
@@ -1308,7 +1451,7 @@ fn render_spatial_pass(
                 let dst =
                     unsafe { std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), dst_frames) };
                 for (f, dst_sample) in dst.iter_mut().enumerate() {
-                    *dst_sample = buf[f * bed_ch_usize + ch_idx] * act.spatial_bed_gain;
+                    *dst_sample = buf[f * bed_ch_usize + ch_idx];
                 }
             }
         }
@@ -1337,6 +1480,7 @@ fn recover_with_backoff<T, F>(
     stop: &AtomicBool,
     mut try_primary: impl FnMut() -> Option<T>,
     mut should_probe_primary: impl FnMut() -> bool,
+    mut is_primary_available: impl FnMut() -> bool,
     mut try_fallback: impl FnMut(Arc<AtomicBool>) -> Result<F, crate::AudioOutError>,
     mut wait: impl FnMut(&AtomicBool, Duration) -> bool,
 ) -> RecoveryOutcome<T> {
@@ -1366,9 +1510,10 @@ fn recover_with_backoff<T, F>(
                     if fallback_err.load(Ordering::Acquire) {
                         break;
                     }
-                    if should_probe_primary() {
-                        // Drop `fallback_stream` BEFORE probing/starting the replacement primary
-                        // stream so old/new audio handles never run simultaneously.
+                    if should_probe_primary() && is_primary_available() {
+                        // Drop `fallback_stream` strictly AFTER confirming primary availability
+                        // and BEFORE starting the replacement primary stream so old/new handles
+                        // never run simultaneously and unrelated property events cause zero glitch.
                         drop(fallback_opt.take());
                         if let Some(reopened) = try_primary() {
                             return RecoveryOutcome::Primary(reopened);
@@ -1420,10 +1565,12 @@ fn recover_spatial_stream(
     shared.set_offline(true);
     spatial_reprobe.store(false, Ordering::Release);
     let src_rate = raw_source.sample_rate().max(1);
+    let src_layout = source.channel_layout();
     match recover_with_backoff(
         stop,
         || try_activate_spatial_client(source, bed_gain),
         || spatial_reprobe.swap(false, Ordering::AcqRel),
+        || is_spatial_primary_available(src_layout),
         |err_flag| {
             if let Some((low_lat, linfo)) = WasapiLowLatencyStream::try_open_with_error_flag(
                 Arc::clone(raw_source),
@@ -2156,6 +2303,57 @@ fn select_low_latency_source(
     select_low_latency_source_with_kind(raw_source, options).0
 }
 
+fn probe_default_endpoint_format_and_availability() -> Option<(u32, u16)> {
+    let device = default_render_device()?;
+    let client = activate_audio_client3(device);
+    if client.is_null() {
+        // SAFETY: releasing `device` when `IAudioClient3` is unavailable.
+        unsafe { release_com(device) };
+        return None;
+    }
+
+    let mut fmt_ptr: *mut WAVEFORMATEX = null_mut();
+    // SAFETY: `client` is a live `IAudioClient3*`.
+    let fmt_hr = unsafe { ((*(*client).lp_vtbl).get_mix_format)(client, &raw mut fmt_ptr) };
+    let parsed = if fmt_hr >= 0 {
+        parse_mix_format_f32(fmt_ptr)
+    } else {
+        None
+    };
+
+    let mut period_ok = false;
+    if let Some((_ch, _rate, _mask)) = parsed {
+        let (mut default_period, mut fundamental, mut min_period, mut max_period) =
+            (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: `client` and `fmt_ptr` are valid until cleanup below.
+        let per_hr = unsafe {
+            ((*(*client).lp_vtbl).get_shared_mode_engine_period)(
+                client,
+                fmt_ptr,
+                &raw mut default_period,
+                &raw mut fundamental,
+                &raw mut min_period,
+                &raw mut max_period,
+            )
+        };
+        period_ok = per_hr >= 0 && default_period > 0 && max_period >= min_period;
+    }
+
+    // SAFETY: releasing temporary COM probe handles without starting an audio stream.
+    unsafe {
+        if !fmt_ptr.is_null() {
+            CoTaskMemFree(fmt_ptr.cast::<c_void>());
+        }
+        release_com(client);
+        release_com(device);
+    }
+    if period_ok {
+        parsed.map(|(ch, rate, _)| (rate, ch))
+    } else {
+        None
+    }
+}
+
 fn recover_low_latency_stream(
     raw_source: &Arc<dyn PcmSource>,
     options: Option<crate::OutputOptions>,
@@ -2176,6 +2374,7 @@ fn recover_low_latency_stream(
             try_activate_low_latency(&current)
         },
         || endpoint_changed.swap(false, Ordering::AcqRel),
+        || probe_default_endpoint_format_and_availability().is_some(),
         |err_flag| {
             let fallback_source = select_low_latency_source(raw_source, options);
             let stream =
@@ -2334,6 +2533,119 @@ fn pump_low_latency_period(
     rb_hr < 0
 }
 
+const LOW_LATENCY_MAX_CONSECUTIVE_TIMEOUTS: u32 = SPATIAL_MAX_CONSECUTIVE_TIMEOUTS;
+
+#[derive(Debug, PartialEq, Eq)]
+enum LowLatencyWaitAction {
+    AudioEvent,
+    WakeEvent,
+    Timeout,
+    StreamLost,
+}
+
+fn should_recover_on_endpoint_change(
+    options: Option<crate::OutputOptions>,
+    cur_os_spatial: bool,
+    cur_dev_rate: u32,
+    cur_dev_channels: u16,
+    now_os_spatial: bool,
+    now_format: Option<(u32, u16)>,
+) -> bool {
+    let tracks_spatial = options.is_some_and(|o| {
+        matches!(
+            o.effective_spatial_mode(),
+            crate::SpatialMode::Auto | crate::SpatialMode::System | crate::SpatialMode::HLouis
+        )
+    });
+    if tracks_spatial && now_os_spatial != cur_os_spatial {
+        return true;
+    }
+    matches!(now_format, Some((r, ch)) if r != cur_dev_rate || ch != cur_dev_channels)
+}
+
+fn classify_low_latency_wait(
+    wait_res: u32,
+    consecutive_timeouts: &mut u32,
+    endpoint_spatial_or_format_changed: bool,
+) -> LowLatencyWaitAction {
+    if endpoint_spatial_or_format_changed {
+        *consecutive_timeouts = 0;
+        return LowLatencyWaitAction::StreamLost;
+    }
+    if wait_res == WAIT_OBJECT_0 {
+        *consecutive_timeouts = 0;
+        LowLatencyWaitAction::AudioEvent
+    } else if wait_res == WAIT_OBJECT_0 + 1 {
+        *consecutive_timeouts = 0;
+        LowLatencyWaitAction::WakeEvent
+    } else if wait_res == WAIT_TIMEOUT {
+        *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+        if *consecutive_timeouts >= LOW_LATENCY_MAX_CONSECUTIVE_TIMEOUTS {
+            LowLatencyWaitAction::StreamLost
+        } else {
+            LowLatencyWaitAction::Timeout
+        }
+    } else {
+        // `WAIT_FAILED` (0xFFFF_FFFF) or abandoned wait: NEVER busy-spin with 0ms sleep on a
+        // `TIME_CRITICAL` thread; treat immediately as stream loss so recovery runs.
+        LowLatencyWaitAction::StreamLost
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_low_latency_wait(
+    act: &mut ActivatedLowLatency,
+    shared: &Shared,
+    options: Option<crate::OutputOptions>,
+    cur_os_spatial: bool,
+    wait_res: u32,
+    consecutive_timeouts: &mut u32,
+    endpoint_changed: &AtomicBool,
+    default_changed: &AtomicBool,
+) -> bool {
+    let ep_spatial_or_fmt_changed = if endpoint_changed.swap(false, Ordering::AcqRel) {
+        let now_os_spatial = is_spatial_audio_enabled();
+        let now_fmt = probe_default_endpoint_format_and_availability();
+        should_recover_on_endpoint_change(
+            options,
+            cur_os_spatial,
+            act.dev_rate,
+            act.dev_channels,
+            now_os_spatial,
+            now_fmt,
+        )
+    } else {
+        false
+    };
+
+    let t0 = Instant::now();
+    if default_changed.swap(false, Ordering::AcqRel) {
+        *consecutive_timeouts = 0;
+        return true;
+    }
+    match classify_low_latency_wait(wait_res, consecutive_timeouts, ep_spatial_or_fmt_changed) {
+        LowLatencyWaitAction::StreamLost => true,
+        LowLatencyWaitAction::AudioEvent
+        | LowLatencyWaitAction::WakeEvent
+        | LowLatencyWaitAction::Timeout => {
+            let (cmd_seq, cmd_ver) = shared.command_seq_and_version();
+            let play_req = shared.play_requested();
+            if should_flush_low_latency(
+                cmd_seq,
+                act.last_cmd_seq,
+                cmd_ver,
+                act.last_cmd_version,
+                play_req,
+                act.engine.is_actively_playing(),
+            ) {
+                !flush_idle_and_start(act, shared, cmd_seq, cmd_ver, t0)
+            } else {
+                pump_low_latency_period(act, shared, cmd_seq, cmd_ver, t0)
+            }
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_low_latency_thread(
     raw_source: Arc<dyn PcmSource>,
@@ -2355,6 +2667,7 @@ fn run_low_latency_thread(
 
     let (initial_source, hlouis_spatial) =
         select_low_latency_source_with_kind(&raw_source, options);
+    let mut cur_os_spatial = is_spatial_audio_enabled();
     let Some(mut act) = try_activate_low_latency(&initial_source) else {
         let _ = init_tx.send(None);
         return;
@@ -2377,6 +2690,8 @@ fn run_low_latency_thread(
         return;
     }
 
+    let mut consecutive_timeouts = 0u32;
+
     while !stop.load(Ordering::Acquire) {
         let handles = [act.audio_event, act.wake_event];
         // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit.
@@ -2384,29 +2699,17 @@ fn run_low_latency_thread(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_OBJECT_0 + 1 && wait_res != WAIT_TIMEOUT {
-            continue;
-        }
 
-        let t0 = Instant::now();
-        let invalidated = if default_changed.swap(false, Ordering::AcqRel) {
-            true
-        } else {
-            let (cmd_seq, cmd_ver) = shared.command_seq_and_version();
-            let play_req = shared.play_requested();
-            if should_flush_low_latency(
-                cmd_seq,
-                act.last_cmd_seq,
-                cmd_ver,
-                act.last_cmd_version,
-                play_req,
-                act.engine.is_actively_playing(),
-            ) {
-                !flush_idle_and_start(&mut act, &shared, cmd_seq, cmd_ver, t0)
-            } else {
-                pump_low_latency_period(&mut act, &shared, cmd_seq, cmd_ver, t0)
-            }
-        };
+        let invalidated = step_low_latency_wait(
+            &mut act,
+            &shared,
+            options,
+            cur_os_spatial,
+            wait_res,
+            &mut consecutive_timeouts,
+            &endpoint_changed,
+            &default_changed,
+        );
 
         if invalidated && !stop.load(Ordering::Acquire) {
             if let Some(ref flag) = fallback_error {
@@ -2423,6 +2726,8 @@ fn run_low_latency_thread(
                 &endpoint_changed,
                 &mut act,
             ) {
+                cur_os_spatial = is_spatial_audio_enabled();
+                consecutive_timeouts = 0;
                 continue;
             }
             return;
@@ -2544,7 +2849,6 @@ mod tests {
             bed_layout: ChannelLayout::Stereo,
             max_frames: 480,
             engine,
-            spatial_bed_gain: 1.22,
         };
         let mut objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
             [null_mut(); MAX_MIX_CHANNELS];
@@ -2590,6 +2894,7 @@ mod tests {
                 }
             },
             || false,
+            || true,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, d| {
                 waits.push(d);
@@ -2622,6 +2927,7 @@ mod tests {
                 if attempts2 == 7 { Some(77u32) } else { None }
             },
             || false,
+            || true,
             |err_flag| {
                 fb_opened += 1;
                 *fb_err_ref.borrow_mut() = Some(Arc::clone(&err_flag));
@@ -2645,6 +2951,7 @@ mod tests {
         let outcome4 = recover_with_backoff(
             &stop4,
             || None::<u32>,
+            || false,
             || false,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, _| !s.load(Ordering::Acquire),
@@ -2683,6 +2990,7 @@ mod tests {
                 }
             },
             || notify.swap(false, Ordering::AcqRel),
+            || true,
             |_err_flag| {
                 events
                     .lock()
@@ -2772,5 +3080,201 @@ mod tests {
     fn w14_p2_spatial_period_ns_uses_actual_pass_frames_not_max_frames() {
         assert_eq!(spatial_period_ns(240, 48_000), 5_000_000);
         assert_eq!(spatial_period_ns(480, 48_000), 10_000_000);
+    }
+
+    #[test]
+    fn h15_01_low_latency_wait_handles_timeouts_wait_failed_and_endpoint_changes() {
+        let mut timeouts = 0u32;
+        for _ in 0..(LOW_LATENCY_MAX_CONSECUTIVE_TIMEOUTS - 1) {
+            assert_eq!(
+                classify_low_latency_wait(WAIT_TIMEOUT, &mut timeouts, false),
+                LowLatencyWaitAction::Timeout
+            );
+        }
+        assert_eq!(
+            classify_low_latency_wait(WAIT_TIMEOUT, &mut timeouts, false),
+            LowLatencyWaitAction::StreamLost
+        );
+        // Normal event resets consecutive timeouts.
+        assert_eq!(
+            classify_low_latency_wait(WAIT_OBJECT_0, &mut timeouts, false),
+            LowLatencyWaitAction::AudioEvent
+        );
+        assert_eq!(timeouts, 0);
+
+        // WAIT_FAILED (0xFFFF_FFFF) NEVER returns Timeout/continue; it triggers immediate loss!
+        assert_eq!(
+            classify_low_latency_wait(0xFFFF_FFFF, &mut timeouts, false),
+            LowLatencyWaitAction::StreamLost
+        );
+
+        // Endpoint spatial/format transition triggers immediate StreamLost recovery.
+        assert_eq!(
+            classify_low_latency_wait(WAIT_OBJECT_0, &mut timeouts, true),
+            LowLatencyWaitAction::StreamLost
+        );
+
+        // Dolby Atmos / Windows Sonic toggling under Auto/System/HLouis recovers, whereas
+        // unrelated endpoint notifications with unchanged spatial/format do not.
+        for mode in [
+            crate::SpatialMode::Auto,
+            crate::SpatialMode::System,
+            crate::SpatialMode::HLouis,
+        ] {
+            let opts = Some(crate::OutputOptions::from_mode(mode));
+            assert!(should_recover_on_endpoint_change(
+                opts,
+                false,
+                48_000,
+                2,
+                true,
+                Some((48_000, 2)),
+            ));
+            assert!(!should_recover_on_endpoint_change(
+                opts,
+                false,
+                48_000,
+                2,
+                false,
+                Some((48_000, 2)),
+            ));
+        }
+        assert!(!should_recover_on_endpoint_change(
+            Some(crate::OutputOptions::from_mode(crate::SpatialMode::Off)),
+            false,
+            48_000,
+            2,
+            true,
+            Some((48_000, 2)),
+        ));
+        assert!(should_recover_on_endpoint_change(
+            None,
+            false,
+            48_000,
+            2,
+            false,
+            Some((96_000, 2)),
+        ));
+    }
+
+    #[test]
+    fn h15_02_51_source_selects_6_object_static_bed_when_supported_else_falls_back_to_stereo() {
+        let levels = crate::layout::DownmixLevels::default();
+        let mask_51_side = spatial_object_mask(SPATIAL_BED_5POINT1_SIDE);
+        let sel_6obj = choose_spatial_bed_and_source(
+            ChannelLayout::Layout5Point1Side,
+            levels,
+            mask_51_side,
+            128,
+            crate::SURROUND_SPATIAL_BED_GAIN,
+        )
+        .expect("6-object static bed");
+        assert_eq!(sel_6obj.bed_layout, ChannelLayout::Layout5Point1Side);
+        assert_eq!(sel_6obj.object_types.len(), 6);
+        assert!(!sel_6obj.use_surround_downmix);
+        assert!(
+            (sel_6obj.bed_gain
+                - crate::layout::spatial_bed_gain_for_client(
+                    ChannelLayout::Layout5Point1Side,
+                    levels,
+                    128
+                ))
+            .abs()
+                < 1e-6
+        );
+
+        let stereo_only_mask = spatial_object_mask(SPATIAL_BED_STEREO);
+        let sel_fallback = choose_spatial_bed_and_source(
+            ChannelLayout::Layout5Point1Side,
+            levels,
+            stereo_only_mask,
+            128,
+            crate::SURROUND_SPATIAL_BED_GAIN,
+        )
+        .expect("stereo bed fallback");
+        assert_eq!(sel_fallback.bed_layout, ChannelLayout::Stereo);
+        assert_eq!(sel_fallback.object_types, SPATIAL_BED_STEREO);
+        assert!(sel_fallback.use_surround_downmix);
+        assert!((sel_fallback.bed_gain - crate::SURROUND_SPATIAL_BED_GAIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h15_03_recover_keeps_fallback_uninterrupted_when_unrelated_probe_finds_no_primary() {
+        struct TrackedFallback(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TrackedFallback {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("drop_fallback");
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let mut attempts = 0usize;
+        let mut polls = 0usize;
+        let notify = AtomicBool::new(false);
+        let available = AtomicBool::new(false);
+
+        let outcome = recover_with_backoff(
+            &stop,
+            || {
+                attempts += 1;
+                if available.load(Ordering::Acquire) {
+                    events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push("primary_start");
+                    Some(123u32)
+                } else {
+                    None
+                }
+            },
+            || notify.swap(false, Ordering::AcqRel),
+            || {
+                events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("probe_avail");
+                available.load(Ordering::Acquire)
+            },
+            |_| {
+                events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("fallback_open");
+                Ok::<_, crate::AudioOutError>(TrackedFallback(Arc::clone(&events)))
+            },
+            |s, _| {
+                polls += 1;
+                if matches!(polls, 10 | 20 | 30) {
+                    // Unrelated mic/BT property events while primary is still unavailable.
+                    notify.store(true, Ordering::Release);
+                } else if polls == 40 {
+                    available.store(true, Ordering::Release);
+                    notify.store(true, Ordering::Release);
+                }
+                !s.load(Ordering::Acquire)
+            },
+        );
+        assert_eq!(outcome, RecoveryOutcome::Primary(123));
+        assert_eq!(attempts, 6);
+        let log = events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            log,
+            vec![
+                "fallback_open",
+                "probe_avail",
+                "probe_avail",
+                "probe_avail",
+                "probe_avail",
+                "drop_fallback",
+                "primary_start",
+            ],
+            "fallback must stay open and uninterrupted across unavailable property probes"
+        );
     }
 }

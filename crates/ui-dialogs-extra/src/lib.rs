@@ -42,7 +42,8 @@ pub use export::{
     encode_ass_for_save, encode_export_text, export_script_to_path,
     export_script_to_path_with_timecodes, export_script_to_string,
     export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
-    show_export_dialog_with_runners,
+    show_export_dialog_with_runners, try_encode_export_text,
+    try_export_script_to_string_with_timecodes,
 };
 pub use fonts_check::{
     FontAvailability, FontsCheckAction, FontsCheckState, FontsCollectorMode, FontsLogLine,
@@ -53,81 +54,17 @@ pub use sort::{SortDialogAction, SortDialogState, show_sort_dialog};
 pub use split_cursor::resolve_split_byte_offset;
 pub use video_details::{VideoDetailsInfo, show_video_details};
 pub use ycbcr_mismatch::{
-    YCbCrMismatchAction, YCbCrMismatchInfo, build_set_ycbcr_command, detect_ycbcr_mismatch,
-    show_ycbcr_mismatch,
+    MismatchPromptAction, YCbCrMismatchAction, YCbCrMismatchInfo, build_set_ycbcr_command,
+    detect_ycbcr_mismatch, show_mismatch_prompt, show_ycbcr_mismatch,
 };
 
-static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Writes `bytes` to `dest` via a unique sibling temp file, `sync_all`, and atomic rename,
-/// without ever removing `dest` prior to rename.
+/// Writes `bytes` to `dest` via a sibling temp file, durability sync, and atomic rename with
+/// transient Windows lock retry (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` /
+/// `ERROR_LOCK_VIOLATION`) and `ReplaceFileW` fallback (`H02-08`).
 pub(crate) fn write_bytes_atomic(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-    }
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let base = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output");
-    let pid = std::process::id();
-
-    let mut tmp_path = None;
-    let mut file = None;
-    for _ in 0..32 {
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cand = parent.join(format!(".{base}.hlouis-tmp-{pid}-{seq}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&cand)
-        {
-            Ok(f) => {
-                tmp_path = Some(cand);
-                file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to create temp file {}: {e}",
-                    cand.display()
-                ));
-            }
-        }
-    }
-
-    let (Some(tmp), Some(mut f)) = (tmp_path, file) else {
-        return Err(format!(
-            "failed to allocate unique temp file for {}",
-            dest.display()
-        ));
-    };
-
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("failed to write temp file {}: {e}", tmp.display()));
-    }
-    drop(f);
-
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to rename {} -> {}: {e}",
-            tmp.display(),
-            dest.display()
-        ));
-    }
-    Ok(())
+    autosave::write_atomic_with_durability(dest, bytes, true)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -623,5 +560,42 @@ mod tests {
             }
             other => panic!("expected Apply action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn write_bytes_atomic_replaces_existing_file_and_retries_windows_sharing_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("hlouis_w17_atomic_retry_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join("export_retry.ass");
+        std::fs::write(&dest, b"initial").expect("seed file");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Hold shared handle (`FILE_SHARE_READ`) blocking rename for ~25 ms so the retry path
+            // (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) must wait and succeed.
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&dest)
+                .expect("open shared lock handle");
+            let dropper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                drop(locked);
+            });
+            write_bytes_atomic(&dest, b"updated_after_lock")
+                .expect("write_bytes_atomic must succeed once transient sharing lock releases");
+            dropper.join().expect("lock release thread");
+            assert_eq!(std::fs::read(&dest).expect("read"), b"updated_after_lock");
+        }
+
+        #[cfg(not(windows))]
+        {
+            write_bytes_atomic(&dest, b"updated_non_win").expect("write_bytes_atomic");
+            assert_eq!(std::fs::read(&dest).expect("read"), b"updated_non_win");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

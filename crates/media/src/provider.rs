@@ -703,10 +703,7 @@ impl HybridVideo {
         bg_cancel: &Arc<AtomicBool>,
         scene_tap: &Arc<SceneTap>,
     ) -> Result<CachedOpen, MediaError> {
-        let Some(store) = &opts.store else {
-            return Ok(CachedOpen::Miss(None));
-        };
-        if existing_entries.is_empty() {
+        if opts.store.is_none() || existing_entries.is_empty() {
             return Ok(CachedOpen::Miss(None));
         }
         // Open only the cached video index on the critical path; audio opens asynchronously
@@ -742,7 +739,7 @@ impl HybridVideo {
                 // lock. Deleting the cache here could remove a concurrent publication.
                 BestSourceAudio::open_cached_only(path, audio_opts).ok()
             } else {
-                salvage_cached_audio(store, path, opts.index_audio, audio_opts)
+                salvage_cached_audio(path, opts.index_audio, audio_opts)
             }
         } else {
             None
@@ -1203,22 +1200,17 @@ impl HybridVideo {
 }
 
 /// The video index is missing or stale. A finished audio index (audio is indexed first) is kept
-/// and reused; only a wholly unusable cache is dropped so it gets rebuilt.
+/// and reused; do not delete sibling cached `.bsindex` files when video fails to open from cache.
 fn salvage_cached_audio(
-    store: &IndexStore,
     path: &Path,
     index_audio: bool,
     audio_opts: &BestSourceOptions,
 ) -> Option<BestSourceAudio> {
-    let audio = if index_audio {
+    if index_audio {
         BestSourceAudio::open_cached_only(path, audio_opts).ok()
     } else {
         None
-    };
-    if audio.is_none() {
-        let _ = store.remove_entries_for(path);
     }
-    audio
 }
 
 fn open_fast_provider(
@@ -1231,14 +1223,10 @@ fn open_fast_provider(
     mut on_progress: impl FnMut(i64, i64),
 ) -> Result<(Box<dyn VideoProvider>, Option<String>), MediaError> {
     let resolved_ffms_track = if track >= 0 {
-        crate::track_types(path)
+        crate::list_video_tracks(path)
             .ok()
-            .and_then(|types| {
-                usize::try_from(track)
-                    .ok()
-                    .filter(|&i| types.get(i) == Some(&0))
-            })
-            .map_or(-1, |_| track)
+            .and_then(|tracks| tracks.into_iter().find(|t| t.stream_index == track))
+            .map_or(-1, |t| t.stream_index)
     } else {
         track
     };
@@ -1469,7 +1457,6 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
                 return;
             }
             if let Some(store) = &args.store
-                && args.vtx.is_some()
                 && let Err(e) = store.ensure_dir_and_sweep()
             {
                 let msg = format!("index cache: {e}");
@@ -1989,5 +1976,80 @@ mod tests {
         assert_eq!(rgba.len(), 64 * 64 * 4);
         drop(hybrid);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h13_05_and_h13_06_salvage_keeps_sibling_indices_and_worker_creates_missing_cache_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("hlouis-w17-prov-{}-{nanos}", std::process::id()));
+        let media_dir = root.join("media");
+        let cache_dir = root.join("nested").join("cache");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+
+        let clip = media_dir.join("clip.mkv");
+        std::fs::write(&clip, b"dummy").expect("dummy clip");
+        let store = IndexStore::new(cache_dir.clone(), 64 * 1024 * 1024);
+        let crate::IndexCache::File(prefix) = store.cache_for(&clip).expect("cache prefix") else {
+            panic!("expected file cache prefix");
+        };
+        let idx0 = PathBuf::from(format!("{}.0.bsindex", prefix.display()));
+        let idx2 = PathBuf::from(format!("{}.2.bsindex", prefix.display()));
+        std::fs::write(&idx0, b"keep-video-0").expect("write idx0");
+        std::fs::write(&idx2, b"keep-audio-2").expect("write idx2");
+
+        let audio_opts = BestSourceOptions {
+            track: -1,
+            threads: 1,
+            cache: crate::IndexCache::File(prefix.clone()),
+        };
+        assert!(salvage_cached_audio(&clip, true, &audio_opts).is_none());
+        assert!(
+            idx0.is_file(),
+            "salvage_cached_audio must not wipe .0.bsindex"
+        );
+        assert!(
+            idx2.is_file(),
+            "salvage_cached_audio must not wipe .2.bsindex"
+        );
+
+        // H13-06: spawn_index_worker ensures cache dir even when `vtx` is `None`.
+        let missing_dir = root.join("fresh_worker_cache").join("sub");
+        assert!(!missing_dir.exists());
+        let missing_store = IndexStore::new(missing_dir.clone(), 64 * 1024 * 1024);
+        let (atx, _arx) = std::sync::mpsc::channel();
+        let worker = spawn_index_worker(WorkerArgs {
+            path: clip.clone(),
+            bs_opts: BestSourceOptions::default(),
+            audio_opts,
+            audio_mode: AudioPhaseMode::AttachCachedThenIndex,
+            packet: None,
+            activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
+            scene_tap: Arc::new(SceneTap::default()),
+            isolate: false,
+            priority: ThreadPriority::BelowNormal,
+            store: Some(missing_store),
+            partial: None,
+            bg_cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Shared {
+                audio: PhaseProgress::new(),
+                video: PhaseProgress::new(),
+            }),
+            first_frame_gate: Arc::new(FirstFrameGate::new()),
+            audio_indexing: Arc::new(AtomicBool::new(false)),
+            vtx: None,
+            atx,
+        })
+        .expect("spawn audio-only index worker");
+        worker.join().expect("join worker");
+        assert!(
+            missing_dir.is_dir(),
+            "spawn_index_worker must create cache directory when vtx is None"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -821,6 +821,20 @@ impl LineClassIndex {
         self.update_line_inner(row, style, effect, text, None)
     }
 
+    /// Incrementally reclassifies a single edited line `row` using borrowed `(style, effect, text)`
+    /// slices plus optional updated `(start_cs, end_cs)` timing so karaoke-translation pairing
+    /// stays accurate when row timings change. Zero heap allocations in steady state.
+    pub fn update_line_fields_with_times(
+        &mut self,
+        row: usize,
+        style: &str,
+        effect: &str,
+        text: &str,
+        times: Option<(u32, u32)>,
+    ) -> bool {
+        self.update_line_inner(row, style, effect, text, times)
+    }
+
     #[inline]
     #[allow(clippy::too_many_lines)]
     fn update_line_inner(
@@ -1637,5 +1651,47 @@ mod tests {
         idx.set_style_override("OP-Romaji", StyleClassOverride::Auto);
         assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
         assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
+    }
+
+    #[test]
+    fn update_line_fields_with_times_updates_karaoke_translation_pairing() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            ass_core::EventEntry::Event(make_ev(
+                EventKind::Dialogue,
+                0,
+                200,
+                "OP-Romaji",
+                "",
+                r"{\k50}ka",
+            )),
+            ass_core::EventEntry::Event(make_ev(
+                EventKind::Dialogue,
+                0,
+                200,
+                "OP-Trans",
+                "",
+                "translation",
+            )),
+        ]);
+        let mut idx = LineClassIndex::from_script(&script);
+        assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
+
+        // Shifting row 1 timing away from row 0 via update_line_fields_with_times must break pairing.
+        let changed = idx.update_line_fields_with_times(
+            1,
+            "OP-Trans",
+            "",
+            "translation",
+            Some((1_000, 1_200)),
+        );
+        assert!(changed);
+        assert_eq!(idx.class_of(1), Some(LineClass::Dialogue));
+
+        // Shifting back restores KaraokeTranslation pairing.
+        let restored =
+            idx.update_line_fields_with_times(1, "OP-Trans", "", "translation", Some((0, 200)));
+        assert!(restored);
+        assert_eq!(idx.class_of(1), Some(LineClass::KaraokeTranslation));
     }
 }

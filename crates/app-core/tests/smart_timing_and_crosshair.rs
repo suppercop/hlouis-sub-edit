@@ -1,6 +1,7 @@
 //! Integration tests for P4 owner-trial-1:
-//! - Smart timing (VAD snapping on `subtitle/insert/after` and `audio/commit/next` onto untimed
-//!   lines, respecting `settings.audio.smart_timing` and lead-in/lead-out padding).
+//! - Smart timing (VAD snapping on `subtitle/insert/after/smart` and `audio/commit/next` onto
+//!   untimed lines, respecting `settings.audio.smart_timing` and lead-in/lead-out padding, while
+//!   plain `subtitle/insert/after` stays standard `H05-15`).
 //! - Video Standard mode (`ActiveVisualTool::Cross`) hover-only crosshair with coordinates.
 
 #![forbid(unsafe_code)]
@@ -53,9 +54,26 @@ fn smart_timing_snaps_insert_after_and_respects_off_switch() {
         ],
     );
 
-    // Insert after line 0 (end = 2000 ms) -> snaps to [3500 - 200, 4800 + 300] = [3300, 5100].
+    // Plain insert after line 0 (`H05-15`) keeps standard timing even when smart_timing is ON.
     app.execute_command("subtitle/insert/after")
-        .expect("insert after");
+        .expect("standard insert after");
+    let ev_std = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("standard inserted line 1");
+    assert_eq!(ev_std.start().as_ms(), 2000);
+    assert_eq!(ev_std.end().as_ms(), 5000);
+    assert!(!app.shell.editbox.request_focus);
+    app.execute_command("edit/undo")
+        .expect("undo standard insert");
+
+    // Smart insert after line 0 (end = 2000 ms) -> snaps to [3500 - 200, 4800 + 300] = [3300, 5100].
+    app.shell.doc.set_selection(Some(0), &[0]);
+    app.execute_command("subtitle/insert/after/smart")
+        .expect("smart insert after");
     let ev1 = app
         .shell
         .doc
@@ -65,13 +83,14 @@ fn smart_timing_snaps_insert_after_and_respects_off_switch() {
         .expect("inserted line 1");
     assert_eq!(ev1.start().as_ms(), 3300);
     assert_eq!(ev1.end().as_ms(), 5100);
+    assert!(!app.shell.editbox.request_focus);
 
-    // Turn smart timing OFF -> insert after line 0 falls back to standard Aegisub timing
+    // Turn smart timing OFF -> smart insert after line 0 falls back to standard Aegisub timing
     // (between line 0 end = 2000 ms and line 1 start = 3300 ms).
     app.shell.settings.audio.smart_timing = false;
     app.shell.doc.set_selection(Some(0), &[0]);
-    app.execute_command("subtitle/insert/after")
-        .expect("insert after with smart timing off");
+    app.execute_command("subtitle/insert/after/smart")
+        .expect("smart insert after with smart timing off");
     let ev_mid = app
         .shell
         .doc

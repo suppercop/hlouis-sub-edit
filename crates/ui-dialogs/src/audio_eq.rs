@@ -59,6 +59,21 @@ impl Default for AudioEqUiState {
     }
 }
 
+impl AudioEqUiState {
+    /// Clears transient inline validation errors and unfinished profile name text when opening
+    /// or dismissing the Audio Equalizer dialog, pruning `selected_profile` if it no longer
+    /// matches any profile in `profiles`.
+    pub fn reset_transient_state(&mut self, profiles: &[settings::AudioEqProfile]) {
+        self.validation_error = None;
+        self.profile_name_input.clear();
+        if let Some(ref sel) = self.selected_profile
+            && !profiles.iter().any(|p| &p.name == sel)
+        {
+            self.selected_profile = None;
+        }
+    }
+}
+
 /// Normalized RBJ biquad coefficients (`a0 = 1.0`) matching `audio-eq`.
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs64 {
@@ -260,6 +275,7 @@ fn bands_equal(a: &[f32; 10], b: &[f32; 10]) -> bool {
         .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_response_curve(
     ui: &mut Ui,
     eq: &AudioEqDialog,
@@ -294,9 +310,12 @@ fn draw_response_curve(
         egui::StrokeKind::Inside,
     );
 
-    let grid_col = rgba(palette.border);
-    let zero_col = rgba(palette.text_secondary);
-    let label_col = rgba(palette.text_secondary);
+    // Graph background is always dark (`audio_bg`): derive grid & labels from bright acoustic ink
+    // (`audio_play_cursor`) and keep top/bottom labels strictly inside `rect` (`BUG-S3-2`).
+    let ink = palette.audio_play_cursor;
+    let grid_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 42);
+    let zero_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 108);
+    let label_col = egui::Color32::from_rgba_unmultiplied(ink.r, ink.g, ink.b, 208);
     let small_font = FontId::proportional(10.0);
 
     // Horizontal dB gridlines: +12, +6, 0, -6, -12 dB
@@ -317,9 +336,14 @@ fn draw_response_curve(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
             stroke,
         );
+        let (y_lbl, align) = if db > 9.0 {
+            ((y + 2.0).max(rect.top() + 2.0), Align2::LEFT_TOP)
+        } else {
+            ((y - 2.0).min(rect.bottom() - 2.0), Align2::LEFT_BOTTOM)
+        };
         painter.text(
-            Pos2::new(rect.left() + 4.0, y - 2.0),
-            Align2::LEFT_BOTTOM,
+            Pos2::new(rect.left() + 4.0, y_lbl),
+            align,
             lbl,
             small_font.clone(),
             label_col,
@@ -338,7 +362,7 @@ fn draw_response_curve(
             Stroke::new(0.5, grid_col),
         );
         painter.text(
-            Pos2::new(x + 2.0, rect.bottom() - 2.0),
+            Pos2::new(x + 3.0, rect.bottom() - 3.0),
             Align2::LEFT_BOTTOM,
             lbl,
             small_font.clone(),
@@ -397,6 +421,12 @@ pub fn show_audio_eq_dialog(
 ) -> Option<DialogAction> {
     let mut changed = false;
     let mut out: Option<DialogAction> = None;
+
+    if let Some(ref sel) = ui_state.selected_profile
+        && !eq.profiles.iter().any(|p| &p.name == sel)
+    {
+        ui_state.selected_profile = None;
+    }
 
     // 1. Top bar: Enable toggle, Preset picker, Reset to Flat, Headroom readout
     ui.horizontal_wrapped(|ui| {
@@ -1086,6 +1116,56 @@ mod tests {
             harness.get_by_label("Close").click();
             harness.run();
             assert_eq!(state.borrow().0.open, None);
+        }
+    }
+
+    #[test]
+    fn audio_eq_resets_transient_validation_error_and_stale_profile_on_close_or_reopen() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+        )));
+        {
+            let mut g = state.borrow_mut();
+            g.0.open = Some(ActiveDialog::AudioEqualizer);
+            g.0.audio_eq_ui.profile_name_input = "unsaved_draft".to_owned();
+            g.0.audio_eq_ui.selected_profile = Some("Missing".to_owned());
+            g.0.audio_eq_ui.validation_error = Some(ValidationError::EmptyEqProfileName);
+        }
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(760.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings) = *g;
+                let _ = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat);
+            });
+        h.run();
+        // Stale selected_profile is pruned immediately while dialog renders.
+        assert_eq!(state.borrow().0.audio_eq_ui.selected_profile, None);
+
+        // Close clears validation_error and unfinished profile_name_input so reopening is clean.
+        h.get_by_label("Close").click();
+        h.run();
+        {
+            let g = state.borrow();
+            assert_eq!(g.0.open, None);
+            assert_eq!(g.0.audio_eq_ui.validation_error, None);
+            assert_eq!(g.0.audio_eq_ui.profile_name_input, "");
         }
     }
 }

@@ -101,7 +101,11 @@ impl Catalog {
             Locale::En => EN_FTL,
             Locale::Vi => VI_FTL,
         };
-        let entries = parse_ftl_static(src);
+        let (entries, duplicates) = parse_ftl_checked(src);
+        debug_assert!(
+            duplicates.is_empty(),
+            "duplicate keys in FTL catalog ({locale:?}): {duplicates:?}"
+        );
         Self { locale, entries }
     }
 
@@ -176,23 +180,88 @@ impl Catalog {
     }
 }
 
-/// Parses a single-line-per-entry `.ftl` resource into zero-copy `(&'static str, &'static str)` pairs.
-fn parse_ftl_static(src: &'static str) -> FastMap {
+/// Parses a `.ftl` resource into zero-copy `(&'static str, &'static str)` pairs while
+/// supporting multiline continuation lines and recording any duplicate keys (`H07-13`).
+/// Single-line entries stay zero-allocation `&'static str` slices directly referencing `src`.
+fn parse_ftl_checked(src: &'static str) -> (FastMap, Vec<&'static str>) {
     let mut map = HashMap::with_capacity_and_hasher(2048, BuildHasherDefault::default());
+    let mut duplicates = Vec::new();
+    let mut cur_key: Option<&'static str> = None;
+    let mut single_val: Option<&'static str> = None;
+    let mut multi_val: Option<String> = None;
+
+    let flush = |map: &mut FastMap,
+                 dups: &mut Vec<&'static str>,
+                 cur_key: &mut Option<&'static str>,
+                 single_val: &mut Option<&'static str>,
+                 multi_val: &mut Option<String>| {
+        let Some(key) = cur_key.take() else {
+            return;
+        };
+        let sv = single_val.take();
+        let mv = multi_val.take();
+        let val: Option<&'static str> = if let Some(buf) = mv {
+            if buf.is_empty() {
+                None
+            } else {
+                Some(Box::leak(buf.into_boxed_str()))
+            }
+        } else {
+            sv.filter(|v| !v.is_empty())
+        };
+        if let Some(v) = val {
+            if map.contains_key(key) {
+                dups.push(key);
+            } else {
+                map.insert(key, v);
+            }
+        }
+    };
+
     for raw_line in src.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
+        let is_indented = raw_line.len() > trimmed_start.len();
+        if is_indented && cur_key.is_some() {
+            let cont = raw_line.trim();
+            if !cont.is_empty() {
+                let buf = multi_val
+                    .get_or_insert_with(|| single_val.take().map_or_default(str::to_owned));
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(cont);
+            }
+            continue;
+        }
+        if let Some((k, v)) = raw_line.split_once('=') {
+            flush(
+                &mut map,
+                &mut duplicates,
+                &mut cur_key,
+                &mut single_val,
+                &mut multi_val,
+            );
             let key = k.trim();
             let val = v.trim();
             if !key.is_empty() {
-                map.insert(key, val);
+                cur_key = Some(key);
+                if !val.is_empty() {
+                    single_val = Some(val);
+                }
             }
         }
     }
-    map
+    flush(
+        &mut map,
+        &mut duplicates,
+        &mut cur_key,
+        &mut single_val,
+        &mut multi_val,
+    );
+    (map, duplicates)
 }
 
 #[cfg(test)]
@@ -366,5 +435,38 @@ mod tests {
             assert!(en.get(key).is_some(), "missing EN key `{key}`");
             assert!(vi.get(key).is_some(), "missing VI key `{key}`");
         }
+    }
+
+    #[test]
+    fn h07_13_parse_ftl_static_supports_multiline_and_detects_duplicates() {
+        let sample = "\
+# Comment
+single = Hello
+multi-inline = First line
+    Second line
+multi-newline =
+    Line A
+    Line B
+duplicate-key = First value
+duplicate-key = Overwritten value
+";
+        let (parsed, dups) = parse_ftl_checked(sample);
+        assert_eq!(parsed.get("single").copied(), Some("Hello"));
+        assert_eq!(
+            parsed.get("multi-inline").copied(),
+            Some("First line\nSecond line")
+        );
+        assert_eq!(parsed.get("multi-newline").copied(), Some("Line A\nLine B"));
+        assert_eq!(
+            parsed.get("duplicate-key").copied(),
+            Some("First value"),
+            "duplicate key must not silently overwrite first entry"
+        );
+        assert_eq!(dups, vec!["duplicate-key"]);
+
+        let (_, en_dups) = parse_ftl_checked(EN_FTL);
+        let (_, vi_dups) = parse_ftl_checked(VI_FTL);
+        assert!(en_dups.is_empty(), "duplicate EN keys: {en_dups:?}");
+        assert!(vi_dups.is_empty(), "duplicate VI keys: {vi_dups:?}");
     }
 }

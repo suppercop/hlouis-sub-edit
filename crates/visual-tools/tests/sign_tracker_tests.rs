@@ -877,3 +877,100 @@ fn w14_p2_165_sign_tracker_clip_and_mask_clamp_non_finite_coords() {
         mask_ev.text()
     );
 }
+
+#[test]
+fn h08_06_try_correct_frame_quad_validates_bowtie_and_preserves_anchor_metrics() {
+    let w = 240u32;
+    let h = 180u32;
+    let q0 = [
+        Vec2::new(70.0, 60.0),
+        Vec2::new(130.0, 60.0),
+        Vec2::new(130.0, 96.0),
+        Vec2::new(70.0, 96.0),
+    ];
+    let f0 = render_textured_sign(w, h, q0, 1.0, false);
+    let mut tracker =
+        SignTrackerSession::new(0, q0, &f0, w, h, SignTrackConfig::default()).expect("init");
+    assert_eq!(tracker.anchor_quad(), q0);
+
+    // Bowtie / self-intersecting quad must fail cleanly without corrupting session.
+    let bowtie = [q0[0], q0[2], q0[1], q0[3]];
+    assert!(
+        tracker
+            .try_correct_frame_quad(1, bowtie, &f0, w, h)
+            .is_err(),
+        "bowtie quad must be rejected"
+    );
+    // Collinear / flat quad must also fail.
+    let flat = [
+        Vec2::new(40.0, 40.0),
+        Vec2::new(80.0, 40.0),
+        Vec2::new(100.0, 40.0),
+        Vec2::new(60.0, 40.0),
+    ];
+    assert!(
+        tracker.try_correct_frame_quad(1, flat, &f0, w, h).is_err(),
+        "collinear quad must be rejected"
+    );
+
+    // Valid rotated + scaled quad must return metrics relative to initial anchor `q0`,
+    // keep `anchor_quad()` anchored at `q0`, and propagate accumulated angle to later frames.
+    let q2 = transform_quad(q0, Vec2::new(20.0, 10.0), 1.5, 30.0);
+    let f2 = render_textured_sign(w, h, q2, 1.0, false);
+    let (sx, sy, rot) = tracker
+        .try_correct_frame_quad(2, q2, &f2, w, h)
+        .expect("valid rotated quad re-anchor");
+    assert!((sx - 1.5).abs() < 1e-3, "scale_x={sx}");
+    assert!((sy - 1.5).abs() < 1e-3, "scale_y={sy}");
+    assert!((rot - 30.0).abs() < 1e-3, "rotation_deg={rot}");
+    assert_eq!(tracker.anchor_quad(), q0);
+
+    let f3 = render_textured_sign(w, h, q2, 1.0, false);
+    let pose3 = tracker.track_step(3, 125, &f3, w, h);
+    assert!(
+        (pose3.rotation_deg - 30.0).abs() < 1.5 && (pose3.scale_x - 1.5).abs() < 0.05,
+        "post-reanchor track_step must retain cumulative pose relative to q0: {pose3:?}"
+    );
+}
+
+#[test]
+fn h04_03_fallback_pts_ending_in_5_to_9ms_truncates_to_ass_centisecond() {
+    let mut script = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(960,540)}SIGN\n",
+    )
+    .value;
+    let anchor = [
+        Vec2::new(860.0, 490.0),
+        Vec2::new(1060.0, 490.0),
+        Vec2::new(1060.0, 590.0),
+        Vec2::new(860.0, 590.0),
+    ];
+    let p_25 = TrackedFramePose {
+        frame: 25,
+        time_ms: 1045,
+        quad: anchor,
+        center: Vec2::new(960.0, 540.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let (cmd, _) = apply_sign_track_to_script(
+        &script,
+        &[0],
+        &[p_25],
+        &[],
+        None,
+        &SignExportConfig {
+            export_text: true,
+            export_mask: false,
+            ..SignExportConfig::default()
+        },
+    )
+    .expect("export fallback pts");
+    cmd.apply(&mut script).expect("apply");
+    let ev = script.events().next().expect("ev");
+    // 1045 ms falls in ASS centisecond 104 (1040..1050 ms), never 105!
+    assert_eq!(ev.start().as_cs(), 104);
+    assert_eq!(ev.end().as_cs(), 108);
+}

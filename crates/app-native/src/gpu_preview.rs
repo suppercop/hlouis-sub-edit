@@ -12,6 +12,7 @@ type PendingFrame = (u64, ReadyFrame);
 struct UploadState {
     pending: Option<PendingFrame>,
     completed: Option<(PendingFrame, Option<egui::TextureId>)>,
+    last_error: Option<String>,
     visible: Option<egui::TextureId>,
     textures: Option<Box<UploadTextures>>,
     working: bool,
@@ -65,10 +66,16 @@ impl UploadWorker {
                             state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
-                    let id = textures.upload(&pending.1, visible, true);
+                    let (id, upload_err) = match textures.upload(&pending.1, visible, true) {
+                        Ok(id) => (Some(id), None),
+                        Err(err) => (None, Some(err)),
+                    };
                     {
                         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
                         state.completed = Some((pending, id));
+                        if upload_err.is_some() {
+                            state.last_error = upload_err;
+                        }
                         state.working = false;
                     }
                     ready.notify_all();
@@ -115,6 +122,12 @@ enum Upload {
     Worker(UploadWorker),
 }
 
+pub(crate) enum GpuSubmitOutcome {
+    Queued,
+    Frame { frame: ReadyFrame, show: bool },
+    FallbackToSoftware { frame: ReadyFrame, reason: String },
+}
+
 pub(crate) struct GpuPreview {
     render: RenderState,
     ctx: egui::Context,
@@ -134,6 +147,16 @@ impl GpuPreview {
             eprintln!("wgpu uncaptured preview error (disabling GPU preview): {err}");
             err_latch.store(true, Ordering::Release);
         }));
+        Self::with_error_flag(render, ctx, device_error)
+    }
+
+    /// Creates a `GpuPreview` sharing an external `device_error` latch (for `main.rs` so
+    /// per-video GPU preview does not overwrite the global `on_uncaptured_error` handler).
+    pub(crate) fn with_error_flag(
+        render: RenderState,
+        ctx: egui::Context,
+        device_error: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             presence: media::PreviewPresence::register()?,
             next_presence_poll: Instant::now(),
@@ -146,6 +169,10 @@ impl GpuPreview {
             device_error,
             visible: None,
         })
+    }
+
+    pub(crate) fn has_device_error(&self) -> bool {
+        self.device_error.load(Ordering::Acquire)
     }
 
     fn refresh_upload_mode(&mut self) {
@@ -184,28 +211,67 @@ impl GpuPreview {
         }
     }
 
-    /// Returns a synchronously uploaded frame or a superseded queued frame.
-    pub(crate) fn submit(&mut self, frame: ReadyFrame) -> Option<(ReadyFrame, bool)> {
+    /// Uploads `frame` inline or submits it to the worker thread, returning an explicit
+    /// `FallbackToSoftware` signal whenever GPU upload fails or `device_error` triggers.
+    pub(crate) fn submit(&mut self, frame: ReadyFrame) -> GpuSubmitOutcome {
         if self.device_error.load(Ordering::Acquire) {
             let _ = self.invalidate(true);
             self.upload = None;
-            return Some((frame, false));
+            return GpuSubmitOutcome::FallbackToSoftware {
+                frame,
+                reason: "GPU preview device error; falling back to software rendering.".to_owned(),
+            };
         }
         self.refresh_upload_mode();
-        match self.upload.as_mut()? {
-            Upload::Inline(textures) => {
-                self.visible = textures.upload(&frame, self.visible, false);
-                Some((frame, true))
-            }
-            Upload::Worker(worker) => {
+        match self.upload.as_mut() {
+            None => GpuSubmitOutcome::FallbackToSoftware {
+                frame,
+                reason: "GPU upload pipeline unavailable; falling back to software rendering."
+                    .to_owned(),
+            },
+            Some(Upload::Inline(textures)) => match textures.upload(&frame, self.visible, false) {
+                Ok(id) => {
+                    if self.device_error.load(Ordering::Acquire) {
+                        self.visible = None;
+                        self.upload = None;
+                        return GpuSubmitOutcome::FallbackToSoftware {
+                            frame,
+                            reason: "GPU preview device error during upload; falling back to software rendering.".to_owned(),
+                        };
+                    }
+                    self.visible = Some(id);
+                    GpuSubmitOutcome::Frame { frame, show: true }
+                }
+                Err(reason) => {
+                    self.visible = None;
+                    self.upload = None;
+                    GpuSubmitOutcome::FallbackToSoftware { frame, reason }
+                }
+            },
+            Some(Upload::Worker(worker)) => {
                 let (state, ready) = &*worker.shared;
-                let old = state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pending
-                    .replace((self.generation, frame));
-                ready.notify_one();
-                old.map(|(_, frame)| (frame, false))
+                let res = {
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(err) = guard.last_error.take() {
+                        Err((frame, err))
+                    } else {
+                        let old = guard.pending.replace((self.generation, frame));
+                        ready.notify_one();
+                        Ok(old)
+                    }
+                };
+                match res {
+                    Err((frame, reason)) => {
+                        let _ = self.invalidate(true);
+                        self.upload = None;
+                        GpuSubmitOutcome::FallbackToSoftware { frame, reason }
+                    }
+                    Ok(Some((_, displaced))) => GpuSubmitOutcome::Frame {
+                        frame: displaced,
+                        show: false,
+                    },
+                    Ok(None) => GpuSubmitOutcome::Queued,
+                }
             }
         }
     }
@@ -229,45 +295,93 @@ impl GpuPreview {
         state.pending.take().map(|(_, frame)| frame)
     }
 
-    pub(crate) fn take_completed(&mut self, min_request: u64) -> Option<(ReadyFrame, bool)> {
-        let Some(Upload::Worker(worker)) = &self.upload else {
-            return None;
-        };
-        let (state, ready) = &*worker.shared;
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        let ((generation, frame), id) = state.completed.take()?;
-        let current = generation == self.generation && frame.request >= min_request && id.is_some();
-        if current {
-            self.visible = id;
-            state.visible = id;
+    fn resolve_worker_completion(
+        &mut self,
+        min_request: u64,
+        completed: (PendingFrame, Option<egui::TextureId>),
+        upload_err: Option<String>,
+        worker_visible: &mut Option<egui::TextureId>,
+    ) -> GpuSubmitOutcome {
+        let ((generation, frame), id) = completed;
+        if self.device_error.load(Ordering::Acquire) || upload_err.is_some() {
+            self.visible = None;
+            *worker_visible = None;
+            return GpuSubmitOutcome::FallbackToSoftware {
+                frame,
+                reason: upload_err.unwrap_or_else(|| {
+                    "GPU preview device error; falling back to software rendering.".to_owned()
+                }),
+            };
         }
-        ready.notify_one();
-        Some((frame, current))
+        if generation == self.generation && frame.request >= min_request {
+            if let Some(tex_id) = id {
+                self.visible = Some(tex_id);
+                *worker_visible = Some(tex_id);
+                return GpuSubmitOutcome::Frame { frame, show: true };
+            }
+            self.visible = None;
+            *worker_visible = None;
+            return GpuSubmitOutcome::FallbackToSoftware {
+                frame,
+                reason:
+                    "GPU preview upload produced no texture; falling back to software rendering."
+                        .to_owned(),
+            };
+        }
+        GpuSubmitOutcome::Frame { frame, show: false }
+    }
+
+    pub(crate) fn take_completed(&mut self, min_request: u64) -> Option<GpuSubmitOutcome> {
+        let shared = match &self.upload {
+            Some(Upload::Worker(worker)) => Arc::clone(&worker.shared),
+            _ => return None,
+        };
+        let outcome = {
+            let (state, ready) = &*shared;
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let completed = guard.completed.take()?;
+            let err = guard.last_error.take();
+            let mut vis = guard.visible;
+            let outcome = self.resolve_worker_completion(min_request, completed, err, &mut vis);
+            guard.visible = vis;
+            ready.notify_one();
+            outcome
+        };
+        if matches!(outcome, GpuSubmitOutcome::FallbackToSoftware { .. }) {
+            self.upload = None;
+        }
+        Some(outcome)
     }
 
     pub(crate) fn wait_completed(
         &mut self,
         min_request: u64,
         timeout: Duration,
-    ) -> Option<(ReadyFrame, bool)> {
-        let Some(Upload::Worker(worker)) = &self.upload else {
-            return None;
+    ) -> Option<GpuSubmitOutcome> {
+        let shared = match &self.upload {
+            Some(Upload::Worker(worker)) => Arc::clone(&worker.shared),
+            _ => return None,
         };
-        let (state, ready) = &*worker.shared;
-        let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut guard, _) = ready
-            .wait_timeout_while(guard, timeout, |st| {
-                st.completed.is_none() && (st.working || st.pending.is_some()) && !st.stopped
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        let ((generation, frame), id) = guard.completed.take()?;
-        let current = generation == self.generation && frame.request >= min_request && id.is_some();
-        if current {
-            self.visible = id;
-            guard.visible = id;
+        let outcome = {
+            let (state, ready) = &*shared;
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut guard, _) = ready
+                .wait_timeout_while(guard, timeout, |st| {
+                    st.completed.is_none() && (st.working || st.pending.is_some()) && !st.stopped
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            let completed = guard.completed.take()?;
+            let err = guard.last_error.take();
+            let mut vis = guard.visible;
+            let outcome = self.resolve_worker_completion(min_request, completed, err, &mut vis);
+            guard.visible = vis;
+            ready.notify_one();
+            outcome
+        };
+        if matches!(outcome, GpuSubmitOutcome::FallbackToSoftware { .. }) {
+            self.upload = None;
         }
-        ready.notify_one();
-        Some((frame, current))
+        Some(outcome)
     }
 }
 
@@ -277,9 +391,6 @@ struct UploadTextures {
     ids: [Option<egui::TextureId>; 2],
     retired: Vec<egui::TextureId>,
     current: usize,
-    scratch_curr: [Vec<u8>; 2],
-    scratch_prev: [Vec<u8>; 2],
-    scratch_next: [Vec<u8>; 2],
 }
 
 impl UploadTextures {
@@ -290,9 +401,6 @@ impl UploadTextures {
             ids: [None; 2],
             retired: Vec::new(),
             current: 0,
-            scratch_curr: [Vec::new(), Vec::new()],
-            scratch_prev: [Vec::new(), Vec::new()],
-            scratch_next: [Vec::new(), Vec::new()],
         }
     }
 
@@ -301,10 +409,13 @@ impl UploadTextures {
         frame: &ReadyFrame,
         visible: Option<egui::TextureId>,
         shared: bool,
-    ) -> Option<egui::TextureId> {
-        let yuv = frame.yuv.as_ref()?;
+    ) -> Result<egui::TextureId, String> {
+        let yuv = frame
+            .yuv
+            .as_ref()
+            .ok_or_else(|| "missing YUV frame data for GPU upload".to_owned())?;
         if media::checked_rgba_frame_bytes(frame.width, frame.height).is_err() {
-            return None;
+            return Err("frame dimensions exceed safety byte limit".to_owned());
         }
         let _trace = perf_metrics::frame_trace::span(if shared {
             "worker.yuv_upload"
@@ -314,7 +425,10 @@ impl UploadTextures {
         let state = &self.render;
         let max_dim = state.device.limits().max_texture_dimension_2d;
         if frame.width > max_dim || frame.height > max_dim {
-            return None;
+            return Err(format!(
+                "video frame {}x{} exceeds GPU max texture dimension ({max_dim}); falling back to software rendering.",
+                frame.width, frame.height
+            ));
         }
         if !self.retired.is_empty() {
             let mut renderer = state.renderer.write();
@@ -342,7 +456,7 @@ impl UploadTextures {
                 yuv.depth,
                 egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
             )
-            .ok()?;
+            .map_err(|e| format!("GPU video texture allocation failed: {e}"))?;
             self.texture = Some(new_tex);
             let ids = std::mem::take(&mut self.ids).into_iter().flatten();
             if shared {
@@ -361,10 +475,15 @@ impl UploadTextures {
                 self.current = next;
             }
         }
-        let texture = self.texture.as_mut()?;
-        let [luma, chroma] = frame.yuv_plane_slices(&mut self.scratch_curr)?;
-        let prev = yuv.prev_plane_slices(frame.height, &mut self.scratch_prev);
-        let next = yuv.next_plane_slices(frame.height, &mut self.scratch_next);
+        let texture = self
+            .texture
+            .as_mut()
+            .ok_or_else(|| "GPU video texture unavailable".to_owned())?;
+        let [luma, chroma] = frame
+            .yuv_plane_slices()
+            .ok_or_else(|| "invalid GPU YUV plane layout".to_owned())?;
+        let prev = yuv.prev_plane_slices(frame.height);
+        let next = yuv.next_plane_slices(frame.height);
         let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
         texture.upload_with_temporal(
             &state.device,
@@ -386,7 +505,7 @@ impl UploadTextures {
                 egui_wgpu::wgpu::FilterMode::Linear,
             )
         });
-        Some(id)
+        Ok(id)
     }
 
     fn keep_visible(&mut self, visible: Option<egui::TextureId>) {
@@ -471,5 +590,130 @@ mod tests {
         });
         assert_eq!(freed, vec![stale]);
         assert_eq!(retired, vec![vis]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h14_07_device_error_flag_and_oversized_frame_trigger_explicit_software_fallback() {
+        let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) {
+            desc.backends = egui_wgpu::wgpu::Backends::DX12;
+        }
+        let instance = egui_wgpu::wgpu::Instance::new(desc);
+        let Ok(adapter) = pollster::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        ) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(
+            adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor::default()),
+        ) else {
+            return;
+        };
+        let renderer = egui_wgpu::Renderer::new(
+            &device,
+            egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        );
+        let shared_err = Arc::new(AtomicBool::new(false));
+        let sentinel = Arc::new(AtomicBool::new(false));
+        let sentinel_hook = Arc::clone(&sentinel);
+        device.on_uncaptured_error(Arc::new(move |_| {
+            sentinel_hook.store(true, Ordering::Release);
+        }));
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let render = RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device,
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
+        };
+
+        let ctx = egui::Context::default();
+        let mut gpu =
+            GpuPreview::with_error_flag(render.clone(), ctx.clone(), Arc::clone(&shared_err))
+                .expect("GpuPreview::with_error_flag");
+
+        let mk_yuv_frame = |w: u32, h: u32, alloc_planes: bool| {
+            let plane_bytes = if alloc_planes {
+                (w as usize) * (h as usize) * 3 / 2
+            } else {
+                0
+            };
+            ReadyFrame {
+                generation: 1,
+                request: 1,
+                frame_index: 0,
+                pts_ms: 0,
+                source_pts: None,
+                exact: true,
+                width: w,
+                height: h,
+                rgba: Vec::new(),
+                preview_image: None,
+                yuv: Some(crate::video_player::ReadyYuv {
+                    depth: 8,
+                    strides: [w, w],
+                    color: render::yuv::Color {
+                        coefficients: [104_597, 132_201, 25_675, 53_279],
+                        full_range: false,
+                        primaries: 1,
+                        transfer: 1,
+                    },
+                    props: media::VideoFrameProps::default(),
+                    hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                    deinterlace: render::yuv::DeinterlaceField::Off,
+                    hw_frame: None,
+                    hw_prev: None,
+                    hw_next: None,
+                    curr_planes: Some(Arc::new(vec![16u8; plane_bytes])),
+                    prev_planes: None,
+                    next_planes: None,
+                    overlay: None,
+                }),
+                decode_ms: 0.0,
+                render_ms: 0.0,
+            }
+        };
+
+        // 1) Oversized frame (> max_texture_dimension_2d) returns explicit FallbackToSoftware.
+        let oversize = mk_yuv_frame(max_dim + 16, 64, false);
+        match gpu.submit(oversize) {
+            GpuSubmitOutcome::FallbackToSoftware { reason, .. } => {
+                assert!(reason.contains("exceeds GPU max texture dimension"));
+            }
+            other => panic!(
+                "expected FallbackToSoftware on oversized frame, got {}",
+                match other {
+                    GpuSubmitOutcome::Queued => "Queued",
+                    GpuSubmitOutcome::Frame { show, .. } =>
+                        if show {
+                            "Frame(show=true)"
+                        } else {
+                            "Frame(show=false)"
+                        },
+                    GpuSubmitOutcome::FallbackToSoftware { .. } => unreachable!(),
+                }
+            ),
+        }
+        assert!(gpu.visible.is_none());
+
+        // 2) Device error latch triggers FallbackToSoftware cleanly without panicking or hiding black.
+        let mut gpu2 = GpuPreview::with_error_flag(render, ctx, Arc::clone(&shared_err))
+            .expect("GpuPreview::with_error_flag 2");
+        shared_err.store(true, Ordering::Release);
+        assert!(gpu2.has_device_error());
+        assert!(
+            matches!(
+                gpu2.submit(mk_yuv_frame(64, 64, true)),
+                GpuSubmitOutcome::FallbackToSoftware { .. }
+            ),
+            "device error must return explicit FallbackToSoftware"
+        );
+        assert!(gpu2.visible.is_none());
+        assert!(!sentinel.load(Ordering::Acquire));
     }
 }

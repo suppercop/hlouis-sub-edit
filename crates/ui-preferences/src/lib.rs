@@ -15,7 +15,9 @@ use egui::{Color32, Galley, Popup, PopupCloseBehavior, Sense, TextStyle, Ui, Vec
 use i18n_catalog::{Catalog, Locale};
 use settings::{
     AppSettings, AppearancePrefs, AudioPrefs, AutomationPrefs, AutosavePrefs, GeneralPrefs,
-    LinkedFilesMode, PathsPrefs, SpellcheckPrefs, TimingPrefs, VideoPrefs,
+    LinkedFilesMode, MAX_AUTOSAVE_AGE_DAYS, MAX_AUTOSAVE_INTERVAL_SECS, MAX_AUTOSAVE_KEEP,
+    MAX_RECENT_FILES, MIN_AUTOSAVE_INTERVAL_SECS, MIN_AUTOSAVE_KEEP, MIN_RECENT_FILES, PathsPrefs,
+    SpellcheckPrefs, TimingPrefs, VideoPrefs,
 };
 use std::fs;
 use std::ops::RangeInclusive;
@@ -721,11 +723,7 @@ fn paint_prefs_footer_buttons(
     let w_inactive = &visuals.widgets.inactive;
     let w_hovered = &visuals.widgets.hovered;
     let w_active = &visuals.widgets.active;
-    let primary_col = if visuals.window_fill.r() > 128 {
-        Color32::from_rgb(0, 103, 192)
-    } else {
-        visuals.hyperlink_color
-    };
+    let primary_col = visuals.hyperlink_color;
     for (i, galley) in galleys.iter().enumerate() {
         let btn_rect = egui::Rect::from_min_size(
             egui::pos2(layout.xs[i], layout.top),
@@ -1036,6 +1034,59 @@ pub(crate) fn apply_live_theme(
     );
 }
 
+fn reset_audio_page_prefs(settings: &mut AppSettings) {
+    let def_aud = AudioPrefs::default();
+    settings.audio.lead_in_ms = def_aud.lead_in_ms;
+    settings.audio.lead_out_ms = def_aud.lead_out_ms;
+    settings.audio.spectrum_cutoff = def_aud.spectrum_cutoff;
+    settings.audio.spectrum_scheme = def_aud.spectrum_scheme;
+    settings.audio.spectrum_quality = def_aud.spectrum_quality;
+    settings.audio.smart_timing = def_aud.smart_timing;
+    settings.audio.wheel_default_zoom = def_aud.wheel_default_zoom;
+    settings.audio.lock_scroll_on_cursor = def_aud.lock_scroll_on_cursor;
+    settings.audio.auto_snap_keyframes = def_aud.auto_snap_keyframes;
+    settings.audio.snap_to_lines = def_aud.snap_to_lines;
+    settings.audio.snap_distance_px = def_aud.snap_distance_px;
+    settings.audio.play_on_video_step = def_aud.play_on_video_step;
+    settings.audio.left_drag_moves_end = def_aud.left_drag_moves_end;
+    settings.audio.medusa_hotkeys = def_aud.medusa_hotkeys;
+    settings.audio.inactive_lines_mode = def_aud.inactive_lines_mode;
+    settings.audio.include_commented_inactive = def_aud.include_commented_inactive;
+    settings.audio.draw_keyframes_dialogue = def_aud.draw_keyframes_dialogue;
+    settings.audio.draw_keyframes_karaoke = def_aud.draw_keyframes_karaoke;
+    settings.audio.draw_cursor_time = def_aud.draw_cursor_time;
+    settings.audio.draw_video_position = def_aud.draw_video_position;
+    settings.timing.default_duration_ms = TimingPrefs::default().default_duration_ms;
+}
+
+fn reset_interface_page_prefs(settings: &mut AppSettings) {
+    let def_app = AppearancePrefs::default();
+    settings.appearance.eye_comfort_schedule_enabled = def_app.eye_comfort_schedule_enabled;
+    settings.appearance.eye_comfort_from_min = def_app.eye_comfort_from_min;
+    settings.appearance.eye_comfort_to_min = def_app.eye_comfort_to_min;
+    settings.appearance.grid_font_face = def_app.grid_font_face;
+    settings.appearance.grid_font_size = def_app.grid_font_size;
+    settings.appearance.edit_box_font_face = def_app.edit_box_font_face;
+    settings.appearance.edit_box_font_size = def_app.edit_box_font_size;
+
+    let def_iface = settings::InterfacePrefs::default();
+    settings.interface.enable_call_tips = def_iface.enable_call_tips;
+    settings.interface.overwrite_time_boxes = def_iface.overwrite_time_boxes;
+    settings.interface.shift_enter_adds_soft_break = def_iface.shift_enter_adds_soft_break;
+    settings.interface.enable_syntax_highlighting = def_iface.enable_syntax_highlighting;
+    settings.interface.skip_whitespace_translation = def_iface.skip_whitespace_translation;
+    settings.interface.max_chars_per_line = def_iface.max_chars_per_line;
+    settings.interface.cps_warn_threshold = def_iface.cps_warn_threshold;
+    settings.interface.cps_error_threshold = def_iface.cps_error_threshold;
+    settings.interface.ignore_whitespace = def_iface.ignore_whitespace;
+    settings.interface.ignore_punctuation = def_iface.ignore_punctuation;
+    settings.interface.highlight_visible_subtitles = def_iface.highlight_visible_subtitles;
+    settings.interface.hide_karaoke_only_markers = def_iface.hide_karaoke_only_markers;
+    settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
+    settings.interface.grid_header_color = def_iface.grid_header_color;
+    settings.interface.grid_line_num_color = def_iface.grid_line_num_color;
+}
+
 fn reset_active_page_to_defaults(
     page: PrefsPage,
     state: &mut PreferencesDialogState,
@@ -1055,18 +1106,7 @@ fn reset_active_page_to_defaults(
             settings.general.save_ui_state_in_script = def_gen.save_ui_state_in_script;
             settings.autosave = AutosavePrefs::default();
         }
-        PrefsPage::Audio => {
-            let keep_spatial = settings.audio.spatial_audio;
-            let keep_mode = settings.audio.spatial_mode;
-            let keep_ram = settings.audio.cache_ram_mb;
-            settings.audio = AudioPrefs {
-                spatial_audio: keep_spatial,
-                spatial_mode: keep_mode,
-                cache_ram_mb: keep_ram,
-                ..AudioPrefs::default()
-            };
-            settings.timing.default_duration_ms = TimingPrefs::default().default_duration_ms;
-        }
+        PrefsPage::Audio => reset_audio_page_prefs(settings),
         PrefsPage::Video => {
             let def_vid = VideoPrefs::default();
             settings.video.default_zoom_idx = def_vid.default_zoom_idx;
@@ -1081,32 +1121,7 @@ fn reset_active_page_to_defaults(
             settings.video.check_script_res = def_vid.check_script_res;
         }
         PrefsPage::InterfaceColours => {
-            let def_app = AppearancePrefs::default();
-            settings.appearance.eye_comfort_schedule_enabled = def_app.eye_comfort_schedule_enabled;
-            settings.appearance.eye_comfort_from_min = def_app.eye_comfort_from_min;
-            settings.appearance.eye_comfort_to_min = def_app.eye_comfort_to_min;
-            settings.appearance.grid_font_face = def_app.grid_font_face;
-            settings.appearance.grid_font_size = def_app.grid_font_size;
-            settings.appearance.edit_box_font_face = def_app.edit_box_font_face;
-            settings.appearance.edit_box_font_size = def_app.edit_box_font_size;
-
-            let def_iface = settings::InterfacePrefs::default();
-            settings.interface.enable_call_tips = def_iface.enable_call_tips;
-            settings.interface.overwrite_time_boxes = def_iface.overwrite_time_boxes;
-            settings.interface.shift_enter_adds_soft_break = def_iface.shift_enter_adds_soft_break;
-            settings.interface.enable_syntax_highlighting = def_iface.enable_syntax_highlighting;
-            settings.interface.skip_whitespace_translation = def_iface.skip_whitespace_translation;
-            settings.interface.max_chars_per_line = def_iface.max_chars_per_line;
-            settings.interface.cps_warn_threshold = def_iface.cps_warn_threshold;
-            settings.interface.cps_error_threshold = def_iface.cps_error_threshold;
-            settings.interface.ignore_whitespace = def_iface.ignore_whitespace;
-            settings.interface.ignore_punctuation = def_iface.ignore_punctuation;
-            settings.interface.highlight_visible_subtitles = def_iface.highlight_visible_subtitles;
-            settings.interface.hide_karaoke_only_markers = def_iface.hide_karaoke_only_markers;
-            settings.interface.hidden_tag_marker = def_iface.hidden_tag_marker;
-            settings.interface.grid_header_color = def_iface.grid_header_color;
-            settings.interface.grid_line_num_color = def_iface.grid_line_num_color;
-
+            reset_interface_page_prefs(settings);
             apply_live_theme(state, ui, settings, theme_ctl);
         }
         PrefsPage::Hotkeys => {
@@ -1611,8 +1626,22 @@ pub(crate) fn paint_gen_check(
     label: Option<&Arc<Galley>>,
 ) {
     let cy = cell_min.y + row_h * 0.5;
+    // Align checkbox square with the first visual line when multi-line labels wrap (`BUG-S1-7`).
+    let (box_cy, text_top) = match label {
+        Some(g) => {
+            let t_top = cy - g.size().y * 0.5;
+            let b_cy = if g.rows.len() > 1 {
+                let first_h = g.rows[0].rect().height();
+                t_top + (first_h * 0.5).max(icon_w * 0.5)
+            } else {
+                cy
+            };
+            (b_cy, t_top)
+        }
+        None => (cy, cy),
+    };
     let box_rect = egui::Rect::from_center_size(
-        egui::pos2(cell_min.x + icon_w * 0.5, cy),
+        egui::pos2(cell_min.x + icon_w * 0.5, box_cy),
         Vec2::splat(icon_w),
     );
     painter.rect(
@@ -1640,7 +1669,7 @@ pub(crate) fn paint_gen_check(
         );
     }
     if let Some(g) = label {
-        let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, cy - g.size().y * 0.5);
+        let text_pos = egui::pos2(cell_min.x + icon_w + icon_gap, text_top);
         painter.galley(text_pos, Arc::clone(g), wv.text_color());
     }
 }
@@ -1859,7 +1888,23 @@ fn show_two_col_general_group<const ROWS: usize>(
         let (outer_rect, group_resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
         let hover_pos = group_resp.hover_pos();
         let pointer_pos = group_resp.interact_pointer_pos();
-        let clicked = group_resp.clicked();
+        let act_pos_click = hover_pos
+            .or(pointer_pos)
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        let fallback_click_pos = if !group_resp.clicked() && !group_resp.dragged() {
+            ui.input(|i| {
+                i.pointer
+                    .primary_clicked()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let clicked = group_resp.clicked()
+            || fallback_click_pos.is_some_and(|pos| {
+                outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            });
         let dragging = group_resp.dragged() || group_resp.is_pointer_button_down_on();
         let drag_delta = if dragging {
             group_resp.drag_delta()
@@ -1921,7 +1966,11 @@ fn show_two_col_general_group<const ROWS: usize>(
         }
 
         if clicked || dragging {
-            let act_pos = hover_pos.or(pointer_pos);
+            let act_pos = if clicked {
+                act_pos_click
+            } else {
+                hover_pos.or(pointer_pos)
+            };
             if let Some(pos) = act_pos {
                 for r in 0..ROWS {
                     let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
@@ -1997,7 +2046,7 @@ fn show_two_col_general_group<const ROWS: usize>(
                                     bsz,
                                 );
                                 if clicked && outer_enabled && box_rect.contains(pos) {
-                                    Popup::toggle_id(ui.ctx(), *popup_id);
+                                    Popup::open_id(ui.ctx(), *popup_id);
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -2401,9 +2450,6 @@ fn show_two_col_general_group<const ROWS: usize>(
                         });
                     }
 
-                    if outer_enabled && combo_resp.clicked() {
-                        Popup::toggle_id(ui.ctx(), *popup_id);
-                    }
                     if ui.is_rect_visible(box_rect.union(lbl_rect)) {
                         let wv = if outer_enabled {
                             ui.style().interact(&combo_resp)
@@ -2428,7 +2474,7 @@ fn show_two_col_general_group<const ROWS: usize>(
                             *selected_galley,
                         );
                     }
-                    if outer_enabled && Popup::is_id_open(ui.ctx(), *popup_id) {
+                    if outer_enabled {
                         Popup::menu(&combo_resp)
                             .id(*popup_id)
                             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -2443,6 +2489,9 @@ fn show_two_col_general_group<const ROWS: usize>(
                                     }
                                 }
                             });
+                        if popup_open && !Popup::is_id_open(ui.ctx(), *popup_id) {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -2536,8 +2585,8 @@ fn show_general_page(
                 label: state.chrome_cache.max_recent_label.as_ref(),
                 num_galley: g_rec,
                 target: NumericTarget::U32(&mut settings.general.max_recent_files),
-                min_f64: 1.0,
-                max_f64: 64.0,
+                min_f64: f64::from(MIN_RECENT_FILES),
+                max_f64: f64::from(MAX_RECENT_FILES),
                 enabled: true,
             },
             GenCell::LinkedCombo {
@@ -2594,8 +2643,8 @@ fn show_general_page(
                 label: state.chrome_cache.autosave_interval_label.as_ref(),
                 num_galley: g_int,
                 target: NumericTarget::U64(&mut settings.autosave.interval_seconds),
-                min_f64: 10.0,
-                max_f64: 3600.0,
+                min_f64: f64::from(MIN_AUTOSAVE_INTERVAL_SECS),
+                max_f64: f64::from(MAX_AUTOSAVE_INTERVAL_SECS),
                 enabled: interval_en,
             },
         ],
@@ -2605,8 +2654,8 @@ fn show_general_page(
                 label: state.chrome_cache.autosave_keep_label.as_ref(),
                 num_galley: g_keep,
                 target: NumericTarget::Usize(&mut settings.autosave.keep_count),
-                min_f64: 1.0,
-                max_f64: 100.0,
+                min_f64: f64::from(MIN_AUTOSAVE_KEEP),
+                max_f64: f64::from(MAX_AUTOSAVE_KEEP),
                 enabled: as_en,
             },
             GenCell::Drag {
@@ -2615,7 +2664,7 @@ fn show_general_page(
                 num_galley: g_age,
                 target: NumericTarget::U32(&mut settings.autosave.max_age_days),
                 min_f64: 0.0,
-                max_f64: 365.0,
+                max_f64: f64::from(MAX_AUTOSAVE_AGE_DAYS),
                 enabled: as_en,
             },
         ],
@@ -2953,7 +3002,7 @@ fn paint_cached_tint_row(
 
 pub(crate) fn show_cached_tint_row(
     ui: &mut Ui,
-    id_salt: &str,
+    (id_salt, popup_id): (&str, egui::Id),
     label: &Arc<Galley>,
     reset_lbl: &Arc<Galley>,
     default_rgba: [u8; 4],
@@ -3035,26 +3084,19 @@ pub(crate) fn show_cached_tint_row(
         );
     }
 
-    let popup_id = ui.make_persistent_id(("prefs_tint_popup", id_salt));
-    if swatch_resp.clicked() {
-        Popup::toggle_id(ui.ctx(), popup_id);
-    }
-    if Popup::is_id_open(ui.ctx(), popup_id) {
-        Popup::menu(&swatch_resp)
-            .id(popup_id)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                let mut cur = color_opt.unwrap_or(default_rgba);
-                let mut srgb = [cur[0], cur[1], cur[2]];
-                if exact_color_edit_button_srgb_localized(ui, id_salt, &mut srgb, catalog).changed()
-                {
-                    cur[0] = srgb[0];
-                    cur[1] = srgb[1];
-                    cur[2] = srgb[2];
-                    *color_opt = Some(cur);
-                }
-            });
-    }
+    Popup::menu(&swatch_resp)
+        .id(popup_id)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let mut cur = color_opt.unwrap_or(default_rgba);
+            let mut srgb = [cur[0], cur[1], cur[2]];
+            if exact_color_edit_button_srgb_localized(ui, id_salt, &mut srgb, catalog).changed() {
+                cur[0] = srgb[0];
+                cur[1] = srgb[1];
+                cur[2] = srgb[2];
+                *color_opt = Some(cur);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -3327,8 +3369,8 @@ mod tests {
         let expected_fields = [
             ("Undo levels:", 200.0_f64, 10.0_f64, 10_000.0_f64),
             ("Max recent files:", 10.0, 1.0, 64.0),
-            ("Autosave interval (seconds):", 30.0, 10.0, 3600.0),
-            ("Keep versions per file:", 10.0, 1.0, 100.0),
+            ("Autosave interval (seconds):", 30.0, 5.0, 3600.0),
+            ("Keep versions per file:", 10.0, 1.0, 200.0),
         ];
         for (label, expected_val, min_v, max_v) in expected_fields {
             let node = harness.get_by_label(label);
@@ -3891,7 +3933,9 @@ mod tests {
 
         // Toggle syntax highlighting on Interface -> updates interface setting live.
         let prev_syntax = settings.borrow().interface.enable_syntax_highlighting;
-        harness.get_by_label("Enable syntax highlighting").click();
+        harness
+            .get_by_label("Enable ASS override syntax highlighting")
+            .click();
         harness.run();
         assert_ne!(
             settings.borrow().interface.enable_syntax_highlighting,
@@ -4362,7 +4406,7 @@ mod tests {
             r#"{
                 "Audio": { "Provider": "BestSource", "Lead": { "IN": 350, "OUT": 450 } },
                 "Tool": { "Auto Save": { "Every Seconds": 45 } },
-                "Video": { "Provider": "BestSource", "Default Zoom": 8 },
+                "Video": { "Provider": "BestSource", "Default Zoom": 7 },
                 "Subtitle": {
                     "Edit Box": { "Font Face": "HLouis Sans" },
                     "Grid": { "Font Face": "HLouis Sans" }
@@ -4736,5 +4780,413 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w17_15_opus_08_preferences_popups_open_select_close_on_first_click() {
+        use egui::epaint::{ClippedShape, Shape};
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+        fn find_text_rect(shapes: &[ClippedShape], needle: &str) -> Option<Rect> {
+            fn walk(s: &Shape, needle: &str) -> Option<Rect> {
+                match s {
+                    Shape::Text(t) if t.galley.text() == needle => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    Shape::Vec(v) => v.iter().find_map(|c| walk(c, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        fn count_text(shapes: &[ClippedShape], needle: &str) -> usize {
+            fn walk(s: &Shape, needle: &str) -> usize {
+                match s {
+                    Shape::Text(t) => usize::from(t.galley.text() == needle),
+                    Shape::Vec(v) => v.iter().map(|c| walk(c, needle)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|cs| walk(&cs.shape, needle)).sum()
+        }
+
+        fn has_rect_at(shapes: &[ClippedShape], pt: Pos2) -> bool {
+            fn walk(s: &Shape, pt: Pos2) -> bool {
+                match s {
+                    Shape::Rect(r) => r.fill.a() > 0 && r.rect.contains(pt),
+                    Shape::Vec(v) => v.iter().any(|c| walk(c, pt)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, pt))
+        }
+
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+        let raw = |events: Vec<Event>| RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(880.0, 520.0))),
+            events,
+            ..Default::default()
+        };
+        let click_at = |p: Pos2| {
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+
+        for enable_a11y in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts.clone());
+            if enable_a11y {
+                ctx.enable_accesskit();
+            }
+            let mut state = PreferencesDialogState {
+                active_page: PrefsPage::General,
+                ..Default::default()
+            };
+            let mut settings = AppSettings::default();
+            let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+            let mut cmds = CommandRegistry::new_default();
+
+            let mut run_step = |st: &mut PreferencesDialogState,
+                                cfg: &mut AppSettings,
+                                events: Vec<Event>,
+                                settle: bool|
+             -> Vec<ClippedShape> {
+                let mut out = ctx.run_ui(raw(events), |ui| {
+                    let _ = show_preferences_dialog(ui, st, cfg, &mut theme_ctl, &mut cmds, &cat);
+                });
+                out.textures_delta.clear();
+                let mut shapes = out.shapes;
+                if settle {
+                    // egui 0.37 Popup runs a 1-frame invisible Area sizing pass before painting shapes
+                    // (and fast non-a11y path schedules 1 frame to switch into Popup::menu).
+                    for _ in 0..4 {
+                        if !ctx.has_requested_repaint() {
+                            break;
+                        }
+                        let mut next = ctx.run_ui(raw(Vec::new()), |ui| {
+                            let _ = show_preferences_dialog(
+                                ui,
+                                st,
+                                cfg,
+                                &mut theme_ctl,
+                                &mut cmds,
+                                &cat,
+                            );
+                        });
+                        next.textures_delta.clear();
+                        shapes = next.shapes;
+                    }
+                }
+                shapes
+            };
+
+            // 1. General -> LinkedCombo ("Ask" -> single click opens -> click header closes -> click opens -> click "Always")
+            let s0 = run_step(&mut state, &mut settings, Vec::new(), true);
+            let linked_pos = find_text_rect(&s0, "Ask").expect("Ask combo").center();
+            let s_open = run_step(&mut state, &mut settings, click_at(linked_pos), true);
+            let always_pos = find_text_rect(&s_open, "Always")
+                .expect("LinkedCombo Always option visible")
+                .center();
+            // Clicking header while open MUST close on first click (no double-toggle!).
+            let s_closed = run_step(&mut state, &mut settings, click_at(linked_pos), false);
+            assert!(
+                find_text_rect(&s_closed, "Always").is_none(),
+                "LinkedCombo must close on first click (a11y={enable_a11y})"
+            );
+            // Re-open and select Always.
+            let s_reopen = run_step(&mut state, &mut settings, click_at(linked_pos), true);
+            assert!(
+                find_text_rect(&s_reopen, "Always").is_some(),
+                "LinkedCombo must re-open on first click after closing (a11y={enable_a11y})"
+            );
+            let _ = run_step(&mut state, &mut settings, click_at(always_pos), true);
+            assert_eq!(
+                settings.general.autoload_linked_files,
+                LinkedFilesMode::Always
+            );
+
+            // 2. Interface -> Hidden tag marker (`show_cached_closed_combo`) + Tint swatch (`show_cached_tint_row`)
+            state.active_page = PrefsPage::InterfaceColours;
+            let i0 = run_step(&mut state, &mut settings, Vec::new(), true);
+            let marker_pos = find_text_rect(&i0, "Aegisub circle")
+                .expect("marker combo")
+                .center();
+            let i_open = run_step(&mut state, &mut settings, click_at(marker_pos), true);
+            let dot_pos = find_text_rect(&i_open, "Small dot")
+                .expect("Small dot option visible")
+                .center();
+            // Click header to close cleanly on first click!
+            let i_closed = run_step(&mut state, &mut settings, click_at(marker_pos), false);
+            assert!(
+                find_text_rect(&i_closed, "Small dot").is_none(),
+                "marker combo must close on first click (a11y={enable_a11y})"
+            );
+            // Re-open & select Small dot!
+            let _ = run_step(&mut state, &mut settings, click_at(marker_pos), true);
+            let _ = run_step(&mut state, &mut settings, click_at(dot_pos), true);
+            assert_eq!(
+                settings.interface.hidden_tag_marker,
+                HiddenTagMarker::SmallDot
+            );
+
+            // Tint swatch (Grid header tint): swatch starts ~8px right of label with width 28px.
+            let i_hdr = run_step(&mut state, &mut settings, Vec::new(), true);
+            let baseline_bundled_fonts = count_text(&i_hdr, "HLouis Sans (Bundled)");
+            assert_eq!(baseline_bundled_fonts, 2);
+            let hdr_lbl_rect =
+                find_text_rect(&i_hdr, "Grid header tint:").expect("Grid header tint label");
+            let swatch_pos = Pos2::new(hdr_lbl_rect.max.x + 20.0, hdr_lbl_rect.center().y);
+            let popup_probe = Pos2::new(swatch_pos.x, hdr_lbl_rect.max.y + 18.0);
+            let i_hdr_open = run_step(&mut state, &mut settings, click_at(swatch_pos), true);
+            assert!(
+                Popup::is_any_open(&ctx) && has_rect_at(&i_hdr_open, popup_probe),
+                "tint popup must stay open and render swatch content after first click (a11y={enable_a11y})"
+            );
+            // Click swatch again to close on first click!
+            let _ = run_step(&mut state, &mut settings, click_at(swatch_pos), false);
+            assert!(
+                !Popup::is_any_open(&ctx),
+                "tint popup must close on first header click (a11y={enable_a11y})"
+            );
+
+            // Grid font combo (`grid_font_face`) opens & renders popup items + closes on first click.
+            let gr_lbl_rect = find_text_rect(&i_hdr, "Grid font:").expect("Grid font label");
+            let gr_box_pos = Pos2::new(gr_lbl_rect.max.x + 24.0, gr_lbl_rect.center().y);
+            let i_gr_open = run_step(&mut state, &mut settings, click_at(gr_box_pos), true);
+            assert!(
+                Popup::is_any_open(&ctx)
+                    && count_text(&i_gr_open, "HLouis Sans (Bundled)") > baseline_bundled_fonts,
+                "grid_font_face combo must open and render options on first click (a11y={enable_a11y})"
+            );
+            let _ = run_step(&mut state, &mut settings, click_at(gr_box_pos), false);
+            assert!(
+                !Popup::is_any_open(&ctx),
+                "grid_font_face combo must close on first click (a11y={enable_a11y})"
+            );
+
+            // Edit Box font combo (`edit_box_font_face`) opens & renders popup items + closes on first click.
+            let eb_lbl_rect =
+                find_text_rect(&i_hdr, "Edit Box font:").expect("Edit Box font label");
+            let eb_box_pos = Pos2::new(eb_lbl_rect.max.x + 24.0, eb_lbl_rect.center().y);
+            let i_eb_open = run_step(&mut state, &mut settings, click_at(eb_box_pos), true);
+            assert!(
+                Popup::is_any_open(&ctx)
+                    && count_text(&i_eb_open, "HLouis Sans (Bundled)") > baseline_bundled_fonts,
+                "edit_box_font_face combo must open and render options on first click (a11y={enable_a11y})"
+            );
+            let _ = run_step(&mut state, &mut settings, click_at(eb_box_pos), false);
+            assert!(
+                !Popup::is_any_open(&ctx),
+                "edit_box_font_face combo must close on first click (a11y={enable_a11y})"
+            );
+        }
+    }
+
+    #[test]
+    fn h00_12_h01_11_audio_spectrum_quality_exposed_and_reset_preserves_toolbar() {
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+
+        let mut state = PreferencesDialogState {
+            active_page: PrefsPage::Audio,
+            ..Default::default()
+        };
+        let mut settings = AppSettings::default();
+        // Flip the 4 Audio toolbar toggles & non-Audio-page fields.
+        settings.audio.spectrum = false;
+        settings.audio.spectrum_freq_scale = 2;
+        settings.audio.auto_focus = false;
+        settings.audio.auto_commit = false;
+        settings.audio.provider = "BestSource".to_owned();
+        settings.audio.cache_ram_mb = 1024;
+        settings.audio.spatial_audio = false;
+        settings.audio.spectrum_quality = 3; // Ultra (controlled on Audio page!)
+        settings.audio.lead_in_ms = 777;
+
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut cmds = CommandRegistry::new_default();
+
+        let mut found_quality_lbl = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(880.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_preferences_dialog(
+                    ui,
+                    &mut state,
+                    &mut settings,
+                    &mut theme_ctl,
+                    &mut cmds,
+                    &cat,
+                );
+                reset_active_page_to_defaults(
+                    PrefsPage::Audio,
+                    &mut state,
+                    &mut settings,
+                    &mut cmds,
+                    &mut theme_ctl,
+                    ui,
+                );
+            },
+        );
+        for cs in &out.shapes {
+            fn walk_text(s: &egui::epaint::Shape, target: &str) -> bool {
+                match s {
+                    egui::epaint::Shape::Text(t) => t.galley.job.text.contains(target),
+                    egui::epaint::Shape::Vec(v) => v.iter().any(|c| walk_text(c, target)),
+                    _ => false,
+                }
+            }
+            if walk_text(&cs.shape, "Spectrum render quality:") {
+                found_quality_lbl = true;
+            }
+        }
+        out.textures_delta.clear();
+        assert!(
+            found_quality_lbl,
+            "Audio page must expose spectrum_quality selector"
+        );
+
+        // Reset Page resets Audio-page controls (incl. lead_in_ms & spectrum_quality) cleanly
+        // while preserving all 4 toolbar toggles, provider, cache_ram_mb, and spatial audio!
+        assert_eq!(settings.audio.lead_in_ms, AudioPrefs::default().lead_in_ms);
+        assert_eq!(
+            settings.audio.spectrum_quality,
+            AudioPrefs::default().spectrum_quality
+        );
+        assert!(!settings.audio.spectrum);
+        assert_eq!(settings.audio.spectrum_freq_scale, 2);
+        assert!(!settings.audio.auto_focus);
+        assert!(!settings.audio.auto_commit);
+        assert_eq!(settings.audio.provider, "BestSource");
+        assert_eq!(settings.audio.cache_ram_mb, 1024);
+        assert!(!settings.audio.spatial_audio);
+    }
+
+    #[test]
+    fn h01_04_h01_13_spellcheck_picker_title_unicode_dict_and_zoom_8_conflict() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        thread_local! {
+            static CAPTURED_TITLE: RefCell<Option<String>> = const { RefCell::new(None) };
+            static CALLED: Cell<bool> = const { Cell::new(false) };
+        }
+        fn mock_picker(title: &str) -> Option<PathBuf> {
+            CAPTURED_TITLE.with(|t| *t.borrow_mut() = Some(title.to_owned()));
+            CALLED.with(|c| c.set(true));
+            None
+        }
+
+        let cat = Catalog::for_locale(Locale::Vi);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+        let state = Rc::new(RefCell::new(PreferencesDialogState {
+            active_page: PrefsPage::Spelling,
+            folder_picker_override: Some(mock_picker),
+            ..Default::default()
+        }));
+        let settings = Rc::new(RefCell::new({
+            let mut s = AppSettings::default();
+            s.spellcheck.user_dictionary = vec!["Hòa".to_owned(), "An".to_owned()];
+            s
+        }));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+
+        let st_ui = Rc::clone(&state);
+        let cfg_ui = Rc::clone(&settings);
+        let cmd_ui = Rc::clone(&cmds);
+        let th_ui = Rc::clone(&theme);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(880.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let mut cfg = cfg_ui.borrow_mut();
+                let mut th = th_ui.borrow_mut();
+                let mut c = cmd_ui.borrow_mut();
+                let _ = show_preferences_dialog(ui, &mut st, &mut cfg, &mut th, &mut c, &cat);
+            });
+        harness.run();
+        harness.get_by_label("Chọn...").click();
+        harness.run();
+
+        let title = CAPTURED_TITLE
+            .with(|t| t.borrow_mut().take())
+            .expect("folder picker called");
+        assert!(
+            !title.chars().all(|c| c.is_ascii_digit()),
+            "folder picker title must be localized text, not numeric widget id: {title:?}"
+        );
+
+        // Unicode filter & dedup on Spelling page: typing "hòa" filters to "Hòa" only and does not
+        // add a duplicate when Add is clicked!
+        state.borrow_mut().dict_word_input = "hòa".to_owned();
+        harness.run();
+        assert!(harness.query_by_label("Hòa").is_some());
+        assert!(harness.query_by_label("An").is_none());
+        harness.get_by_label("Thêm").click();
+        harness.run();
+        assert_eq!(settings.borrow().spellcheck.user_dictionary.len(), 2);
+
+        // H01-13: Default Zoom = 8 (112.5%) triggers conflict and clamps to 7 (100%) on overwrite!
+        let dir = std::env::temp_dir().join(format!("hlouis_h01_13_zoom8_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"Video": { "Default Zoom": 8 }}"#).expect("write");
+        let mut s_scan = AppSettings::default();
+        let mut c_scan = CommandRegistry::new_default();
+        let (pending, _) = conflict::scan_and_prepare_aegisub_import(
+            &cfg_path,
+            &mut s_scan,
+            &mut c_scan,
+            &Catalog::for_locale(Locale::Vi),
+        )
+        .expect("scan");
+        let pending = pending.expect("Default Zoom = 8 must produce conflict");
+        assert!(pending.rows.iter().any(|r| r.aegisub_value == "112.5%"));
+        let mut s_over = AppSettings::default();
+        conflict::apply_pending_aegisub_import(
+            &pending,
+            false,
+            &mut s_over,
+            &mut c_scan,
+            &Catalog::for_locale(Locale::Vi),
+        )
+        .expect("apply overwrite");
+        assert_eq!(s_over.video.default_zoom_idx, 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -442,7 +442,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
     app.factory = Some(Box::new(StubMediaFactory));
     app.new_script();
     assert!(!app.shell.doc.is_dirty());
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
 
     let ctx = egui::Context::default();
     app.open_video(Path::new("episode01.mkv"), &ctx)
@@ -461,7 +461,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
         !app.shell.doc.is_dirty(),
         "opening video/audio alone must not mark the script dirty"
     );
-    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 16");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub Beta 17");
     assert!(app.request_close());
 }
 
@@ -535,7 +535,10 @@ fn insert_before_and_after_gap_touching_overlapping() {
     app.execute_command("subtitle/insert/before")
         .expect("insert before gap");
     assert_eq!(app.shell.doc.active_line(), Some(1));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/before must keep focus off EditBox"
+    );
     let inserted = app
         .shell
         .doc
@@ -554,7 +557,10 @@ fn insert_before_and_after_gap_touching_overlapping() {
     app.execute_command("subtitle/insert/after")
         .expect("insert after gap");
     assert_eq!(app.shell.doc.active_line(), Some(1));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/after must keep focus off EditBox"
+    );
     let inserted = app
         .shell
         .doc
@@ -644,12 +650,15 @@ fn insert_before_and_after_first_last_empty_and_focus() {
     assert_eq!(ev.style(), "Tail");
     assert_eq!(ev.layer(), 4);
 
-    // 6. Empty script (both before and after) + edit box focus on next frame
+    // 6. Empty script (both before and after) keeps focus off EditBox on insert (`W17-12`)
     let mut app = app_with_events(&[]);
     app.execute_command("subtitle/insert/after")
         .expect("insert after empty");
     assert_eq!(app.shell.doc.active_line(), Some(0));
-    assert!(app.shell.editbox.request_focus);
+    assert!(
+        !app.shell.editbox.request_focus,
+        "W17-12: subtitle/insert/after on empty script must keep focus off EditBox"
+    );
     let ev = app
         .shell
         .doc
@@ -670,7 +679,10 @@ fn insert_before_and_after_first_last_empty_and_focus() {
         &mut app,
     );
     assert!(!app.shell.editbox.request_focus);
-    assert!(ctx.egui_wants_keyboard_input(), "edit box must be focused");
+    assert!(
+        !ctx.egui_wants_keyboard_input(),
+        "W17-12: edit box must not steal keyboard focus after insert"
+    );
 }
 
 #[test]

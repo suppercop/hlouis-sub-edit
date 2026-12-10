@@ -1162,6 +1162,24 @@ fn find_in_split_bucket(
     None
 }
 
+#[inline]
+fn event_body_parts(text: &str) -> (&str, &str) {
+    let plen = ass_core::extradata::event_extradata_prefix_len(text);
+    text.split_at(plen)
+}
+
+#[inline]
+fn set_text_with_prefix(ev: &mut AssEvent, prefix: &str, body: &str) {
+    if prefix.is_empty() {
+        ev.set_text(body);
+    } else {
+        let mut out = String::with_capacity(prefix.len() + body.len());
+        out.push_str(prefix);
+        out.push_str(body);
+        ev.set_text(out);
+    }
+}
+
 fn find_dense_split_candidate(
     coalesced: &[RecombineWorkItem],
     j: usize,
@@ -1170,7 +1188,7 @@ fn find_dense_split_candidate(
     split_nodes: &[(usize, usize)],
 ) -> Option<usize> {
     let cur = &coalesced[j];
-    let text = cur.ev.text();
+    let (_, text) = event_body_parts(cur.ev.text());
     if text.is_empty() {
         return None;
     }
@@ -1184,8 +1202,8 @@ fn find_dense_split_candidate(
         split_buckets,
         split_nodes,
         |c| {
-            c.ev.text()
-                .strip_prefix(text)
+            let (_, cb) = event_body_parts(c.ev.text());
+            cb.strip_prefix(text)
                 .is_some_and(|rest| rest.strip_prefix(r"\N").is_some_and(|s| !s.is_empty()))
         },
     ) {
@@ -1199,8 +1217,8 @@ fn find_dense_split_candidate(
         split_buckets,
         split_nodes,
         |c| {
-            c.ev.text()
-                .strip_suffix(text)
+            let (_, cb) = event_body_parts(c.ev.text());
+            cb.strip_suffix(text)
                 .is_some_and(|rest| rest.strip_suffix(r"\N").is_some_and(|s| !s.is_empty()))
         },
     ) {
@@ -1219,14 +1237,15 @@ fn find_dense_split_candidate(
             h_whole_first,
             split_buckets,
             split_nodes,
-            |c| c.ev.text() == first,
+            |c| event_body_parts(c.ev.text()).1 == first,
         ) {
             return Some(hit);
         }
         let h_second = hash_meta_plus_tag_frag(&cur.ev, 3, first.as_bytes());
         if let Some(hit) =
             find_in_split_bucket(coalesced, cur, h_second, split_buckets, split_nodes, |c| {
-                c.ev.text()
+                event_body_parts(c.ev.text())
+                    .1
                     .split_once(r"\N")
                     .is_some_and(|(cf, cs)| !cf.is_empty() && cs == first)
             })
@@ -1245,7 +1264,7 @@ fn find_dense_split_candidate(
             h_whole_last,
             split_buckets,
             split_nodes,
-            |c| c.ev.text() == last,
+            |c| event_body_parts(c.ev.text()).1 == last,
         ) {
             return Some(hit);
         }
@@ -1285,7 +1304,7 @@ fn index_split_item(
     split_nodes: &mut Vec<(usize, usize)>,
 ) {
     let item = &coalesced[idx];
-    let text = item.ev.text();
+    let (_, text) = event_body_parts(item.ev.text());
     if text.is_empty() {
         return;
     }
@@ -1352,26 +1371,16 @@ struct RecombineWorkItem {
 }
 
 #[inline]
-fn try_split_overlap_pair(
+fn try_split_prefix_or_suffix_overlap(
     cur: &mut RecombineWorkItem,
     nxt: &mut RecombineWorkItem,
-    mid_out: &mut Option<RecombineWorkItem>,
+    a_prefix: &str,
+    b_prefix: &str,
+    comb_start: AssTime,
+    comb_end: AssTime,
 ) -> bool {
-    let overlaps = !cur.ev.text().is_empty()
-        && !nxt.ev.text().is_empty()
-        && same_meta(&cur.ev, &nxt.ev)
-        && nxt.ev.start() <= cur.ev.end()
-        && nxt.ev.end() >= cur.ev.start();
-    if !overlaps {
-        return false;
-    }
-    let a_str = cur.ev.text();
-    let b_str = nxt.ev.text();
-    if !(a_str.contains(r"\N") || b_str.contains(r"\N")) {
-        return false;
-    }
-    let comb_start = cur.ev.start().min(nxt.ev.start());
-    let comb_end = cur.ev.end().max(nxt.ev.end());
+    let (_, a_str) = event_body_parts(cur.ev.text());
+    let (_, b_str) = event_body_parts(nxt.ev.text());
 
     // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
     if let Some(rest) = b_str.strip_prefix(a_str)
@@ -1381,7 +1390,7 @@ fn try_split_overlap_pair(
         let b_owned = b_only.to_owned();
         cur.ev.set_start(comb_start);
         cur.ev.set_end(comb_end);
-        nxt.ev.set_text(&b_owned);
+        set_text_with_prefix(&mut nxt.ev, b_prefix, &b_owned);
         return true;
     }
     // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
@@ -1392,7 +1401,7 @@ fn try_split_overlap_pair(
         let b_owned = b_only.to_owned();
         cur.ev.set_start(comb_start);
         cur.ev.set_end(comb_end);
-        nxt.ev.set_text(&b_owned);
+        set_text_with_prefix(&mut nxt.ev, b_prefix, &b_owned);
         return true;
     }
     // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
@@ -1401,7 +1410,7 @@ fn try_split_overlap_pair(
         && !a_only.is_empty()
     {
         let a_owned = a_only.to_owned();
-        cur.ev.set_text(&a_owned);
+        set_text_with_prefix(&mut cur.ev, a_prefix, &a_owned);
         nxt.ev.set_start(comb_start);
         nxt.ev.set_end(comb_end);
         return true;
@@ -1412,11 +1421,48 @@ fn try_split_overlap_pair(
         && !a_only.is_empty()
     {
         let a_owned = a_only.to_owned();
-        cur.ev.set_text(&a_owned);
+        set_text_with_prefix(&mut cur.ev, a_prefix, &a_owned);
         nxt.ev.set_start(comb_start);
         nxt.ev.set_end(comb_end);
         return true;
     }
+    false
+}
+
+#[inline]
+fn try_split_overlap_pair(
+    cur: &mut RecombineWorkItem,
+    nxt: &mut RecombineWorkItem,
+    mid_out: &mut Option<RecombineWorkItem>,
+) -> bool {
+    let (a_prefix, a_str) = event_body_parts(cur.ev.text());
+    let (b_prefix, b_str) = event_body_parts(nxt.ev.text());
+    let overlaps = !a_str.is_empty()
+        && !b_str.is_empty()
+        && same_meta(&cur.ev, &nxt.ev)
+        && nxt.ev.start() <= cur.ev.end()
+        && nxt.ev.end() >= cur.ev.start();
+    if !overlaps || !(a_str.contains(r"\N") || b_str.contains(r"\N")) {
+        return false;
+    }
+    let a_prefix_owned = (!a_prefix.is_empty()).then(|| a_prefix.to_owned());
+    let b_prefix_owned = (!b_prefix.is_empty()).then(|| b_prefix.to_owned());
+    let comb_start = cur.ev.start().min(nxt.ev.start());
+    let comb_end = cur.ev.end().max(nxt.ev.end());
+
+    if try_split_prefix_or_suffix_overlap(
+        cur,
+        nxt,
+        a_prefix_owned.as_deref().unwrap_or(""),
+        b_prefix_owned.as_deref().unwrap_or(""),
+        comb_start,
+        comb_end,
+    ) {
+        return true;
+    }
+
+    let (_, a_str) = event_body_parts(cur.ev.text());
+    let (_, b_str) = event_body_parts(nxt.ev.text());
     // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
     if let Some((a_first, a_second)) = a_str.split_once(r"\N")
         && let Some((b_first, b_second)) = b_str.split_once(r"\N")
@@ -1426,13 +1472,22 @@ fn try_split_overlap_pair(
         && !b_second.is_empty()
     {
         let a_first_owned = a_first.to_owned();
+        let a_second_owned = a_second.to_owned();
         let b_second_owned = b_second.to_owned();
-        let mut mid_ev = cur.ev.clone();
+        let mut mid_ev = cur.ev.clone_with_new_id();
         mid_ev.set_start(comb_start);
         mid_ev.set_end(comb_end);
-        mid_ev.set_text(a_second);
-        cur.ev.set_text(&a_first_owned);
-        nxt.ev.set_text(&b_second_owned);
+        mid_ev.set_text(a_second_owned);
+        set_text_with_prefix(
+            &mut cur.ev,
+            a_prefix_owned.as_deref().unwrap_or(""),
+            &a_first_owned,
+        );
+        set_text_with_prefix(
+            &mut nxt.ev,
+            b_prefix_owned.as_deref().unwrap_or(""),
+            &b_second_owned,
+        );
         let insert_anchor = match nxt.origin {
             RecombineOrigin::Existing(idx) | RecombineOrigin::Inserted(idx) => idx,
         };
@@ -1962,5 +2017,27 @@ mod tests {
             end_times,
             vec![(50, 150), (150, 200), (300, 400), (500, 700), (700, 800)]
         );
+    }
+
+    #[test]
+    fn recombine_double_does_not_duplicate_extradata_prefix_onto_new_split_event() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            ass_core::EventEntry::Event(AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(200),
+                r"{=5}First\NMiddle",
+            )),
+            ass_core::EventEntry::Event(AssEvent::dialogue(
+                ass_core::AssTime::from_cs(100),
+                ass_core::AssTime::from_cs(300),
+                r"Middle\NLast",
+            )),
+        ]);
+
+        let cmd = recombine_lines(&script, &[0, 1]).expect("recombine");
+        cmd.apply(&mut script).expect("apply recombine");
+        let texts: Vec<_> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["{=5}First", "Middle", "Last"]);
     }
 }

@@ -349,9 +349,9 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
 
 #[inline]
 fn script_has_extradata_section(script: &ScriptFile) -> bool {
-    script.sections.iter().any(
-        |sec| matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(EXTRADATA_HEADER)),
-    )
+    script.sections.iter().any(|sec| {
+        matches!(sec, Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(EXTRADATA_HEADER))
+    })
 }
 
 /// Remaps `folds` across an event permutation `order` (`after[dst] = before[order[dst]]`) in
@@ -422,6 +422,35 @@ pub fn remapped_folds_for_permutation(folds: &[FoldRange], order: &[usize]) -> V
     out
 }
 
+fn contains_permute_events(cmd: &crate::history::EditCommand) -> bool {
+    match cmd {
+        crate::history::EditCommand::PermuteEvents(_) => true,
+        crate::history::EditCommand::Batch(cmds) => cmds.iter().any(contains_permute_events),
+        _ => false,
+    }
+}
+
+fn remap_folds_across_command(
+    mut folds: Vec<FoldRange>,
+    cmd: &crate::history::EditCommand,
+) -> Vec<FoldRange> {
+    match cmd {
+        crate::history::EditCommand::PermuteEvents(order) => {
+            remapped_folds_for_permutation(&folds, order)
+        }
+        crate::history::EditCommand::Batch(cmds) => {
+            for sub in cmds {
+                folds = remap_folds_across_command(folds, sub);
+                if folds.is_empty() {
+                    break;
+                }
+            }
+            folds
+        }
+        _ => folds,
+    }
+}
+
 /// Wraps an event-permutation command (`EditCommand::PermuteEvents` or `Batch` containing one)
 /// with [`EditCommand::SyncFolds`] steps before and after the permutation so `{=<id>}` fold markers
 /// never invert or linger as orphans after sorting lines, while keeping Undo/Redo 100% lossless.
@@ -433,17 +462,14 @@ pub fn wrap_permute_command_preserving_folds(
     permute_cmd: crate::history::EditCommand,
 ) -> crate::history::EditCommand {
     use crate::history::EditCommand;
-    if !script_has_extradata_section(script) {
+    if !script_has_extradata_section(script) || !contains_permute_events(&permute_cmd) {
         return permute_cmd;
     }
     let before = extract_folds(script);
     if before.is_empty() {
         return permute_cmd;
     }
-    let after = match &permute_cmd {
-        EditCommand::PermuteEvents(order) => remapped_folds_for_permutation(&before, order),
-        _ => Vec::new(),
-    };
+    let after = remap_folds_across_command(before.clone(), &permute_cmd);
     let mut cmds = Vec::with_capacity(if after.is_empty() { 2 } else { 3 });
     cmds.push(EditCommand::SyncFolds {
         before,
@@ -526,7 +552,7 @@ fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_ass, serialize_ass};
+    use crate::{UndoHistory, parse_ass, serialize_ass};
 
     #[test]
     fn roundtrips_aegisub_folddata_with_nested_folds_and_other_extradata() {
@@ -741,5 +767,34 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Split End
         assert!(orig_texts[2].ends_with("Split Start"));
         assert_eq!(orig_texts[3], "Unrelated Middle");
         assert!(orig_texts[4].ends_with("Split End"));
+    }
+
+    #[test]
+    fn batch_wrapped_permute_and_padded_extradata_header_preserve_folds() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{=1}Line B\nDialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{=2}Line A\n\n [Aegisub Extradata] \nData: 1,_aegi_folddata,e0;0;1\nData: 2,_aegi_folddata,e1;0;1\n";
+        let mut script = parse_ass(raw).value;
+        assert!(script_has_extradata_section(&script));
+
+        let batch_cmd =
+            crate::history::EditCommand::Batch(vec![crate::history::EditCommand::PermuteEvents(
+                vec![1, 0],
+            )]);
+        let wrapped = wrap_permute_command_preserving_folds(&script, batch_cmd);
+        let mut hist = UndoHistory::default();
+        hist.execute(&mut script, wrapped)
+            .expect("apply batch permute");
+
+        let sorted_folds = extract_folds(&script);
+        assert_eq!(sorted_folds.len(), 1);
+        assert_eq!(sorted_folds[0].start, 0);
+        assert_eq!(sorted_folds[0].end, 1);
+        let texts: Vec<&str> = script.events().map(crate::AssEvent::text).collect();
+        assert_eq!(texts, vec!["{=1}Line A", "{=2}Line B"]);
+
+        assert!(hist.undo(&mut script).expect("undo batch permute"));
+        let undone_folds = extract_folds(&script);
+        assert_eq!(undone_folds.len(), 1);
+        assert_eq!(undone_folds[0].start, 0);
+        assert_eq!(undone_folds[0].end, 1);
     }
 }

@@ -5,7 +5,7 @@ use crate::MkvError;
 use crate::ebml::{EbmlReader, id, is_segment_top_level_id};
 use crate::tracks::{
     CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, TrackType,
-    read_metadata, skip_unknown_size_element,
+    checked_skip_bounded, read_metadata, skip_unknown_size_element,
 };
 use ass_core::{AssEvent, AssTime, ScriptFile, parse_ass_bytes};
 use flate2::read::ZlibDecoder;
@@ -348,11 +348,7 @@ fn scan_segment_clusters<R: Read + Seek>(
 
         if hdr.id == id::CLUSTER {
             if skip_clusters.is_some_and(|s| s.contains(&hdr.header_pos)) {
-                if let Some(size) = hdr.size {
-                    ebml.skip(size)?;
-                } else {
-                    skip_unknown_size_element(ebml, segment_end)?;
-                }
+                checked_skip_bounded(ebml, &hdr, segment_end)?;
                 continue;
             }
             scan_cluster(
@@ -364,10 +360,8 @@ fn scan_segment_clusters<R: Read + Seek>(
                 early_stop_limit,
                 cancel,
             )?;
-        } else if let Some(size) = hdr.size {
-            ebml.skip(size)?;
         } else {
-            skip_unknown_size_element(ebml, segment_end)?;
+            checked_skip_bounded(ebml, &hdr, segment_end)?;
         }
     }
     Ok(())
@@ -651,9 +645,19 @@ fn scan_cluster<R: Read + Seek>(
 
         match hdr.id {
             id::CLUSTER_TIMESTAMP => {
-                if let Some(sz) = hdr.size {
-                    cluster_ts = reader.read_uint(sz)?;
+                let Some(sz) = hdr.size else {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "Cluster Timestamp at offset {} cannot have unknown size",
+                        hdr.header_pos
+                    )));
+                };
+                if sz > 8 || hdr.data_pos.checked_add(sz).is_none_or(|e| e > limit) {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "Cluster Timestamp at offset {} (size {sz}) exceeds cluster limit {limit}",
+                        hdr.header_pos
+                    )));
                 }
+                cluster_ts = reader.read_uint(sz)?;
             }
             id::SIMPLE_BLOCK => {
                 let Some(sz) = hdr.size else {
@@ -683,11 +687,7 @@ fn scan_cluster<R: Read + Seek>(
                 }
             }
             _ => {
-                if let Some(sz) = hdr.size {
-                    reader.skip(sz)?;
-                } else {
-                    skip_unknown_size_element(reader, limit)?;
-                }
+                checked_skip_bounded(reader, &hdr, limit)?;
             }
         }
 
@@ -2238,5 +2238,51 @@ mod tests {
         assert!(script.styles().any(|s| s.name() == "Đề"));
         assert!(script.styles().any(|s| s.name() == "音楽"));
         assert_eq!(script.events().count(), 4);
+    }
+
+    #[test]
+    fn malformed_ebml_oversized_child_and_nested_unknown_size_are_rejected_without_hang() {
+        use std::io::Cursor;
+
+        // 1. Unknown Cluster child whose declared size overflows cluster limit -> MalformedEbml.
+        // Element 0xEC (Void) ID=0xEC, VINT size 100 (0x80 | 100 = 0xE4), limit smaller than data_pos + 100.
+        let raw_cluster = vec![
+            0xEC, 0xE4, // Void size 100
+            0x00, 0x00, 0x00, 0x00, // truncated payload (< 100 bytes), limit = 6
+        ];
+        // Test CLUSTER_TIMESTAMP overflowing container limit (limit = 4, data_pos = 2, sz = 4 -> 6 > 4).
+        let raw_ts = vec![0xE7, 0x84, 0x00, 0x01, 0x02, 0x03];
+        let mut table = TrackPacketTable::new(vec![], &HashMap::new());
+        let mut ebml_ts = EbmlReader::new(Cursor::new(&raw_ts)).expect("ebml ts");
+        let err_ts =
+            scan_cluster(&mut ebml_ts, Some(4), 6, 1_000_000, &mut table, None, None).unwrap_err();
+        assert!(matches!(err_ts, MkvError::MalformedEbml(_)), "{err_ts:?}");
+
+        // Test Void overflowing cluster limit -> checked_skip_bounded rejects cleanly.
+        let mut ebml_void = EbmlReader::new(Cursor::new(&raw_cluster)).expect("ebml void");
+        let err_void = scan_cluster(
+            &mut ebml_void,
+            Some(6),
+            6,
+            1_000_000,
+            &mut table,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_void, MkvError::MalformedEbml(_)),
+            "{err_void:?}"
+        );
+
+        // 2. Nested unknown-size element inside skip_unknown_size_element -> returns MalformedEbml immediately (no infinite loop).
+        // Void (0xEC) with unknown size (0xFF) followed by trailing bytes.
+        let nested_unknown = vec![0xEC, 0xFF, 0x00, 0x00];
+        let mut ebml_nested = EbmlReader::new(Cursor::new(&nested_unknown)).expect("ebml nested");
+        let err_nested = skip_unknown_size_element(&mut ebml_nested, 4).unwrap_err();
+        assert!(
+            matches!(err_nested, MkvError::MalformedEbml(_)),
+            "{err_nested:?}"
+        );
     }
 }

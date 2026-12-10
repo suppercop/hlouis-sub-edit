@@ -35,8 +35,9 @@ pub struct AutomationState {
     pub active_macro_cancel: Option<Arc<AtomicBool>>,
     pub active_macro_title: String,
     pub active_doc_instance_id: Option<u64>,
+    pub active_start_commit_id: Option<u64>,
     pub wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub last_validation_key: Option<(u64, Option<usize>, u64)>,
+    pub last_validation_key: Option<(u64, u64, Option<usize>, u64)>,
     cached_script: Option<(u64, u64, Arc<ScriptFile>)>,
     config_fingerprint: Option<(Vec<String>, Vec<String>)>,
 }
@@ -98,31 +99,25 @@ fn configure_host_paths_and_policy(app: &mut EditorApp) {
         .map(|s| PathBuf::from(pctx.decode_path(s)))
         .collect();
 
-    if prefs.autoload_dirs.is_empty() {
-        app.automation
-            .host
-            .configure_paths(Vec::new(), Vec::new(), extras);
-    } else {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut incs: Vec<PathBuf> = Vec::new();
-        for raw in &prefs.autoload_dirs {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let decoded = PathBuf::from(pctx.decode_path(trimmed));
-            if !dirs.contains(&decoded) {
-                if let Some(parent) = decoded.parent() {
-                    let inc = parent.join("include");
-                    if !incs.contains(&inc) {
-                        incs.push(inc);
-                    }
-                }
-                dirs.push(decoded);
-            }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut incs: Vec<PathBuf> = Vec::new();
+    for raw in &prefs.autoload_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        app.automation.host.set_isolated_dirs(dirs, incs, extras);
+        let decoded = PathBuf::from(pctx.decode_path(trimmed));
+        if !dirs.contains(&decoded) {
+            if let Some(parent) = decoded.parent() {
+                let inc = parent.join("include");
+                if !incs.contains(&inc) {
+                    incs.push(inc);
+                }
+            }
+            dirs.push(decoded);
+        }
     }
+    app.automation.host.configure_paths(dirs, incs, extras);
 
     app.automation.config_fingerprint =
         Some((prefs.autoload_dirs.clone(), prefs.extra_scripts.clone()));
@@ -208,6 +203,7 @@ pub fn on_automation_menu_open(app: &mut EditorApp) {
     let commit_id = app.shell.doc.commit_id();
     let instance_id = app.shell.doc.instance_id();
     let key = (
+        instance_id,
         commit_id,
         app.shell.doc.active_line(),
         hash_selection(app.shell.doc.selection()),
@@ -449,6 +445,12 @@ pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppE
     {
         app.automation.wakeup = Some(Arc::new(move || wake.request_repaint()));
     }
+    app.commit_pending_editbox_time_if_needed();
+    app.shell
+        .doc
+        .flush_amend()
+        .map_err(|e| AppError::Document(e.to_string()))?;
+    let start_commit_id = app.shell.doc.commit_id();
     let video_ctx = build_video_context(app);
     let paths = path_context_for_app(
         app.current_path.as_ref(),
@@ -480,6 +482,7 @@ pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppE
     app.automation.active_macro_title.clone_from(&title);
     app.automation.active_macro_cancel = Some(cancel);
     app.automation.active_doc_instance_id = Some(app.shell.doc.instance_id());
+    app.automation.active_start_commit_id = Some(start_commit_id);
     app.shell.auto_running_macro = Some(AutoMacroProgress {
         title,
         task: snap.task.unwrap_or_default(),
@@ -507,6 +510,7 @@ fn clear_running_macro_state(app: &mut EditorApp) {
     app.automation.active_runner = None;
     app.automation.active_macro_cancel = None;
     app.automation.active_doc_instance_id = None;
+    app.automation.active_start_commit_id = None;
     app.automation.active_macro_title.clear();
     app.shell.auto_running_macro = None;
     if app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog) {
@@ -584,8 +588,9 @@ pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
             Ok(())
         }
         PollOutcome::Finished(outcome) => {
+            let start_commit_id = app.automation.active_start_commit_id;
             clear_running_macro_state(app);
-            apply_macro_outcome(app, *outcome)
+            apply_macro_outcome(app, *outcome, start_commit_id)
         }
         PollOutcome::Cancelled(logs) => {
             clear_running_macro_state(app);
@@ -610,7 +615,20 @@ pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
     }
 }
 
-fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(), AppError> {
+fn apply_macro_outcome(
+    app: &mut EditorApp,
+    outcome: MacroOutcome,
+    start_commit_id: Option<u64>,
+) -> Result<(), AppError> {
+    if let Some(expected_commit) = start_commit_id
+        && (app.shell.doc.commit_id() != expected_commit
+            || app.shell.doc.amended_text_line().is_some())
+    {
+        return Err(AppError::Edit(format!(
+            "Automation macro '{}' aborted: script changed while running",
+            outcome.macro_name
+        )));
+    }
     let log_target = format!("automation/{}", outcome.macro_name);
     emit_logs(&app.shell.ring_log, &log_target, &outcome.logs);
 
@@ -839,22 +857,47 @@ fn diff_events(
 
 pub(crate) fn build_video_context(app: &mut EditorApp) -> Option<AutomationVideoContext> {
     app.shell.playback.as_ref()?;
-    let width = app.video.width().max(1);
-    let height = app.video.height().max(1);
+    let (upright_w, upright_h) = app.upright_video_dimensions();
+    let width = upright_w.max(1);
+    let height = upright_h.max(1);
+    let aspect_ratio_type = match app.shell.video.display.aspect_mode {
+        video_geometry::AspectRatioMode::Default => 0,
+        video_geometry::AspectRatioMode::Fullscreen4x3 => 1,
+        video_geometry::AspectRatioMode::Widescreen16x9 => 2,
+        video_geometry::AspectRatioMode::Cinematic235 => 3,
+        video_geometry::AspectRatioMode::Custom(_) => 4,
+    };
+    let aspect_ratio = app.shell.video.display.effective_aspect();
     let tc = app.active_video_timecodes();
-    let (fps_num, fps_den, frame_times_ms) =
-        if let Some((fps_num_u64, fps_den_u64)) = tc.cfr_rational() {
-            (
-                u32::try_from(fps_num_u64).unwrap_or(24_000),
-                u32::try_from(fps_den_u64).unwrap_or(1_001),
-                Vec::new(),
+    let (fps_num, fps_den, frame_times_ms) = if let Some((fps_num_u64, fps_den_u64)) =
+        tc.cfr_rational()
+    {
+        (
+            u32::try_from(fps_num_u64).unwrap_or(24_000),
+            u32::try_from(fps_den_u64).unwrap_or(1_001),
+            Vec::new(),
+        )
+    } else {
+        let frame_count = app.video.frame_count().max(1);
+        let mut ms = Vec::with_capacity(frame_count as usize);
+        for f in 0..frame_count {
+            ms.push(tc.frame_to_time_ms(f, keyframes::TimeType::Exact));
+        }
+        let (fps_num, fps_den) = if frame_count >= 2 {
+            let first = ms[0];
+            let last = ms[ms.len() - 1];
+            let span_ms = (last - first).max(1);
+            let num = u32::try_from(
+                ((u128::from(frame_count - 1) * 1_000_000) / u128::from(span_ms.cast_unsigned()))
+                    .clamp(1, u128::from(u32::MAX)),
             )
+            .unwrap_or(24_000);
+            (num, 1_000)
         } else {
-            let frame_count = app.video.frame_count().max(1);
-            let cs = app.cached_video_frame_times_cs(&tc, frame_count);
-            let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
-            (24_000, 1_001, ms)
+            (24_000, 1_001)
         };
+        (fps_num, fps_den, ms)
+    };
     let keyframes: Vec<i64> = app
         .active_video_keyframes()
         .into_iter()
@@ -863,8 +906,8 @@ pub(crate) fn build_video_context(app: &mut EditorApp) -> Option<AutomationVideo
     Some(AutomationVideoContext {
         width,
         height,
-        aspect_ratio: f64::from(width) / f64::from(height),
-        aspect_ratio_type: 0,
+        aspect_ratio,
+        aspect_ratio_type,
         fps_num,
         fps_den,
         frame_times_ms,
@@ -1022,5 +1065,61 @@ mod w14_6b_unit_tests {
             matches!(cmds[1], EditCommand::InsertEvents(ref v) if v.len() == 1 && v[0].0 == 200)
         );
         assert!(ct.contains(CommitType::TEXT) && ct.contains(CommitType::ORDER));
+    }
+
+    #[test]
+    fn h04_08_validation_key_includes_instance_and_stale_outcome_is_rejected() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        on_automation_menu_open(&mut app);
+        let key1 = app.automation.last_validation_key.expect("key1");
+        app.new_script();
+        on_automation_menu_open(&mut app);
+        let key2 = app.automation.last_validation_key.expect("key2");
+        assert_ne!(
+            key1.0, key2.0,
+            "new_script must change doc instance_id in last_validation_key"
+        );
+
+        let before = app.shell.doc.script().clone();
+        let start_cid = app.shell.doc.commit_id();
+        app.shell
+            .doc
+            .amend_text(0, "edit", "User typed while macro ran")
+            .expect("amend");
+        let outcome = MacroOutcome {
+            macro_id: "test_macro".to_owned(),
+            macro_name: "test".to_owned(),
+            script: before,
+            logs: Vec::new(),
+            selected_events: None,
+            active_event: None,
+            progress_title: None,
+            progress_task: None,
+            summary: String::new(),
+        };
+        assert!(
+            apply_macro_outcome(&mut app, outcome, Some(start_cid)).is_err(),
+            "stale macro outcome must not overwrite concurrent user edit"
+        );
+    }
+
+    #[test]
+    fn h01_05_autoload_dirs_preserves_builtin_exe_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let extra = tmp.path().join("custom_auto");
+        std::fs::create_dir_all(&extra).expect("mkdir");
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.settings.automation.autoload_dirs = vec![extra.to_string_lossy().into_owned()];
+        configure_host_paths_and_policy(&mut app);
+        assert!(
+            app.automation.host.autoload_dirs().contains(&extra),
+            "custom autoload_dir must be included"
+        );
+        if let Some(exe_auto) = default_exe_automation_dir().map(|p| p.join("autoload")) {
+            assert!(
+                app.automation.host.autoload_dirs().contains(&exe_auto),
+                "built-in exe autoload dir must be preserved when extra dirs are configured"
+            );
+        }
     }
 }

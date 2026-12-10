@@ -1292,4 +1292,89 @@ mod tests {
         let _ = std::fs::remove_file(&mkv_path);
         assert_eq!(rc, super::BS_OK);
     }
+
+    #[test]
+    fn w17_shard1b_cpp_shim_and_null_ffi_checks_pass() {
+        unsafe extern "C" {
+            fn bs_test_w17_shard1b_checks(
+                s24_mkv_path: *const super::c_char,
+                seek_mkv_path: *const super::c_char,
+            ) -> c_int;
+        }
+        let pid = std::process::id();
+        let s24_path = std::env::temp_dir().join(format!("hlouis_bs_w17_s24_{pid}.mkv"));
+        let seek_path = std::env::temp_dir().join(format!("hlouis_bs_w17_seek_{pid}.mkv"));
+        let c_s24 = std::ffi::CString::new(s24_path.to_string_lossy().as_bytes())
+            .expect("s24 path has no NUL bytes");
+        let c_seek = std::ffi::CString::new(seek_path.to_string_lossy().as_bytes())
+            .expect("seek path has no NUL bytes");
+        // SAFETY: Deterministic C++ self-test covering H13-01, H13-02, H13-03, H13-04, H13-09, H15-10.
+        let rc = unsafe { bs_test_w17_shard1b_checks(c_s24.as_ptr(), c_seek.as_ptr()) };
+        let _ = std::fs::remove_file(&s24_path);
+        let _ = std::fs::remove_file(&seek_path);
+        assert_eq!(rc, super::BS_OK);
+
+        // H13-01: Verify FFI boundary null guards from Rust directly.
+        let mut err = [0 as super::c_char; 64];
+        let mut vprops = super::bs_video_props::default();
+        let mut aprops = super::bs_audio_props::default();
+        let mut df = super::bs_display_frame::default();
+        let mut retained: *mut super::bs_retained_display_frame = std::ptr::null_mut();
+        let mut px = [0u8; 4];
+        // SAFETY: Passing explicit null handles tests the extern "C" null-safety contract.
+        unsafe {
+            super::bs_video_set_cancel(std::ptr::null_mut(), None, std::ptr::null_mut());
+            super::bs_audio_set_cancel(std::ptr::null_mut(), None, std::ptr::null_mut());
+            super::bs_video_get_props(std::ptr::null(), &raw mut vprops);
+            super::bs_audio_get_props(std::ptr::null(), &raw mut aprops);
+            assert_eq!(
+                super::bs_video_frame_table(
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    1
+                ),
+                super::BS_ERR
+            );
+            assert_eq!(
+                super::bs_video_get_frame_d3d11_retained(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    &raw mut df,
+                    &raw mut retained,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                super::BS_ERR
+            );
+            assert!(retained.is_null());
+            assert_eq!(
+                super::bs_audio_get_packed(
+                    std::ptr::null_mut(),
+                    px.as_mut_ptr(),
+                    0,
+                    1,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                super::BS_ERR
+            );
+            assert_eq!(super::bs_partial_index_len(std::ptr::null()), 0);
+            assert_eq!(super::bs_partial_index_is_exact_at(std::ptr::null(), 0), 0);
+            assert_eq!(
+                super::bs_partial_index_next_keyframe(std::ptr::null(), 0),
+                -1
+            );
+            assert_eq!(
+                super::bs_partial_index_prev_keyframe(std::ptr::null(), 0),
+                -1
+            );
+            assert_eq!(
+                super::bs_partial_index_strictly_increasing(std::ptr::null()),
+                0
+            );
+            super::bs_partial_index_free(std::ptr::null_mut());
+        }
+    }
 }

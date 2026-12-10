@@ -78,12 +78,14 @@ pub struct TransportState {
     snippet_header_prefix: String,
     /// Cached `[Events]\nFormat: ...` header prefix for zero-copy events-only updates (B07/B26).
     snippet_events_header: String,
-    /// Static header `(hash, using_second)` currently loaded into the video renderer's track.
-    renderer_static_rev: Option<(u64, bool)>,
+    /// Static header `(hash, fonts_rev, using_second)` currently loaded into the video renderer's track.
+    renderer_static_rev: Option<(u64, u64, bool)>,
     /// O(1) cache `(non_text_rev, fonts_rev, using_second, static_hash)` so keystrokes skip hashing.
     cached_static_hash: Option<(u64, u64, bool, u64)>,
     snippet_static_rev: Option<(u64, u64, bool)>,
     snippet_cache_rev: Option<(u64, bool)>,
+    /// Last seen [`VisualDragSession::multi_preview_rev`] pushed to the video renderer (`H04-04`).
+    last_visual_preview_rev: u64,
     /// Reusable per-frame event hit buffer (`D-27`, zero allocations on idle/playback scrub).
     snippet_hits_scratch: Vec<usize>,
     pub(crate) requested_frame: Option<u32>,
@@ -96,10 +98,16 @@ pub struct TransportState {
     pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
     active_line_play: Option<ActiveLinePlayback>,
+    /// End timestamp of an active bounded playback range (used to preserve Play Line/Range across seeks, `H04-05`).
+    play_range_end_ms: Option<i64>,
+    /// Saved `active_line_play` during a video seekbar drag (`H04-05`).
+    seek_drag_line_play: Option<ActiveLinePlayback>,
+    /// Saved range end during a video seekbar drag (`H04-05`).
+    seek_drag_range_end_ms: Option<i64>,
     /// True once the user manually chooses display rotation for the active video.
     pub(crate) manual_rotation_override: bool,
-    /// Last `(frame, subtitle_epoch, using_second)` composited onto a host-composited provider.
-    pub(crate) last_composited_key: Option<(u32, u64, bool)>,
+    /// Last `(frame, subtitle_epoch, using_second, multi_preview_rev)` composited onto a host-composited provider.
+    pub(crate) last_composited_key: Option<(u32, u64, bool, u64)>,
     /// Display prefs & frame index to restore once a switched video track emits `VideoReady`.
     pub(crate) pending_track_restore: Option<PendingVideoTrackRestore>,
     /// True once `open_video` begins loading audio from the same video container so discovering
@@ -129,8 +137,6 @@ pub struct TransportState {
     pub(crate) vad_scan_rx:
         Option<std::sync::mpsc::Receiver<(String, Vec<timing_controller::SpeechSegment>)>>,
     pub(crate) vad_scan_pending_key: Option<String>,
-    /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for automation/exact lookups (`D-25`).
-    pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
     /// Cached `(frame_count, cfr_or_hash, start_cs, end_cs)` frame-boundary tables (`TimeType::Start` / `TimeType::End`) for Shift Times (`B04`).
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
@@ -170,6 +176,7 @@ impl Default for TransportState {
             cached_static_hash: None,
             snippet_static_rev: None,
             snippet_cache_rev: None,
+            last_visual_preview_rev: 0,
             snippet_hits_scratch: Vec::with_capacity(16),
             requested_frame: None,
             last_active_line: None,
@@ -180,6 +187,9 @@ impl Default for TransportState {
             pending_audio: None,
             audio_only_end_ms: None,
             active_line_play: None,
+            play_range_end_ms: None,
+            seek_drag_line_play: None,
+            seek_drag_range_end_ms: None,
             manual_rotation_override: false,
             last_composited_key: None,
             pending_track_restore: None,
@@ -197,7 +207,6 @@ impl Default for TransportState {
             retired_mkv_handles: Vec::new(),
             vad_scan_rx: None,
             vad_scan_pending_key: None,
-            cached_frame_times: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
             pending_project_video_pos: None,
@@ -283,6 +292,9 @@ impl TransportState {
         self.snippet_cache_rev = None;
         self.requested_frame = None;
         self.active_line_play = None;
+        self.play_range_end_ms = None;
+        self.seek_drag_line_play = None;
+        self.seek_drag_range_end_ms = None;
         self.last_composited_key = None;
         self.seek_drag_resume = false;
     }
@@ -339,15 +351,26 @@ pub fn timecodes_for(frame_pts_ms: &[i64], fps_num: u64, fps_den: u64) -> Option
 }
 
 impl EditorApp {
+    fn push_log_entry(&mut self, entry: String) {
+        self.shell.dialogs.log_lines.push(entry);
+        let max_entries = self
+            .shell
+            .settings
+            .advanced
+            .log_max_entries
+            .clamp(100, 500_000);
+        if self.shell.dialogs.log_lines.len() > max_entries {
+            let excess = self.shell.dialogs.log_lines.len() - max_entries / 2;
+            self.shell.dialogs.log_lines.drain(..excess);
+        }
+    }
+
     /// Records a visible, user-facing notice (status bar, event log and a dismissable dialog).
     pub fn notify_error(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.pending_error = Some(msg.clone());
-        self.shell.dialogs.log_lines.push(format!("ERROR {msg}"));
-        if self.shell.dialogs.log_lines.len() > 2_000 {
-            self.shell.dialogs.log_lines.drain(..1_000);
-        }
+        self.push_log_entry(format!("ERROR {msg}"));
         self.notice = Some(msg);
     }
 
@@ -357,10 +380,7 @@ impl EditorApp {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.pending_error = Some(msg.clone());
-        self.shell.dialogs.log_lines.push(format!("ERROR {msg}"));
-        if self.shell.dialogs.log_lines.len() > 2_000 {
-            self.shell.dialogs.log_lines.drain(..1_000);
-        }
+        self.push_log_entry(format!("ERROR {msg}"));
     }
 
     /// Records an informational status line (status bar + event log).
@@ -373,17 +393,7 @@ impl EditorApp {
     /// Records an informational log line to the event log without overwriting the status bar.
     pub fn notify_log_only(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        self.shell.dialogs.log_lines.push(format!("INFO  {msg}"));
-        let max_entries = self
-            .shell
-            .settings
-            .advanced
-            .log_max_entries
-            .clamp(100, 500_000);
-        if self.shell.dialogs.log_lines.len() > max_entries {
-            let excess = self.shell.dialogs.log_lines.len() - max_entries / 2;
-            self.shell.dialogs.log_lines.drain(..excess);
-        }
+        self.push_log_entry(format!("INFO  {msg}"));
     }
 
     /// Opens `path` as a video through the native media factory (asynchronous; the first frame
@@ -414,6 +424,7 @@ impl EditorApp {
         self.video
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
+        self.pending_remembered_video = None;
         self.shell.file_menu.video_path_loaded = true;
         self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
@@ -425,6 +436,7 @@ impl EditorApp {
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
         self.transport.pending_video_audio_track_prompt = false;
+        self.shell.active_video_track = None;
         self.shell.detach_video();
         self.transport.invalidate();
         self.ensure_default_untitled_line();
@@ -446,6 +458,8 @@ impl EditorApp {
                 Some(Ok(audio)) => {
                     self.audio = Some(audio);
                     self.audio_path = Some(path.to_path_buf());
+                    self.transport.vad_scan_rx = None;
+                    self.transport.vad_scan_pending_key = None;
                     self.vad_cache.clear();
                     self.detach_audio_preserving_view_prefs();
                     self.transport.pending_video_audio_track_prompt = true;
@@ -468,6 +482,8 @@ impl EditorApp {
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
             self.shell.record_recent_audio(path.to_path_buf());
+            self.transport.vad_scan_rx = None;
+            self.transport.vad_scan_pending_key = None;
             self.vad_cache.clear();
             self.detach_audio_preserving_view_prefs();
             self.transport.pending_video_audio_track_prompt = false;
@@ -653,6 +669,31 @@ impl EditorApp {
         self.shell.video.display.rotation = rotation;
     }
 
+    /// Returns the effective display rotation angle in clockwise degrees (`0`, `90`, `180`, `270`).
+    #[must_use]
+    pub(crate) const fn effective_display_rotation_deg(&self) -> i32 {
+        match self.shell.video.display.rotation {
+            Rotation::Deg0 => 0,
+            Rotation::Deg90 => 90,
+            Rotation::Deg180 => 180,
+            Rotation::Deg270 => 270,
+        }
+    }
+
+    /// Returns the upright post-rotation video dimensions `(width, height)` in pixels (`H08-01`).
+    #[must_use]
+    pub(crate) fn upright_video_dimensions(&self) -> (u32, u32) {
+        let (w, h) = (self.video.width(), self.video.height());
+        if matches!(
+            self.shell.video.display.rotation,
+            Rotation::Deg90 | Rotation::Deg270
+        ) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
     pub(crate) fn composite_dummy_video_if_needed(&mut self) -> bool {
         if !self.video.needs_host_subtitle_compositing() {
             return false;
@@ -664,7 +705,12 @@ impl EditorApp {
             .map_or(0, playback::PlaybackController::current_frame);
         let epoch = self.video.last_subtitle_epoch();
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let key = (frame, epoch, using_second);
+        let preview_rev = if using_second {
+            0
+        } else {
+            self.visual_drag.multi_preview_rev()
+        };
+        let key = (frame, epoch, using_second, preview_rev);
         if self.transport.last_composited_key == Some(key) {
             return false;
         }
@@ -673,21 +719,22 @@ impl EditorApp {
         } else {
             &self.shell.doc
         };
-        if let Some((amended_idx, effective)) = doc.amended_text_line()
-            && doc
-                .script()
+        let has_preview = !using_second && self.visual_drag.is_active() && preview_rev > 0;
+        let has_amend = doc.amended_text_line().is_some_and(|(idx, effective)| {
+            doc.script()
                 .events_section()
-                .and_then(|s| s.get_event(amended_idx))
+                .and_then(|s| s.get_event(idx))
                 .is_some_and(|ev| ev.text() != effective)
-        {
+        });
+        if has_amend || has_preview {
             let frame_ms = self
                 .video
                 .timecodes()
                 .frame_to_time_ms(frame, keyframes::TimeType::Exact);
-            let cur_cs =
-                AssTime::from_ms_rounded(u64::try_from(frame_ms.max(0)).unwrap_or(0)).as_cs();
-            let patched =
-                build_composite_patch_script(doc.script(), cur_cs, amended_idx, effective);
+            let cur_cs = frame_time_ms_to_floor_cs(frame_ms);
+            let patched = build_composite_patch_script_with(doc.script(), cur_cs, |idx, base| {
+                event_text_override(doc, &self.visual_drag, using_second, idx, base)
+            });
             self.video
                 .composite_subtitles_with(frame, &patched, &*self.renderer);
         } else {
@@ -794,6 +841,8 @@ impl EditorApp {
         self.stop_audio_only();
         self.audio = Some(audio);
         self.audio_path = Some(path);
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
         self.vad_cache.clear();
         let tracks = std::mem::take(&mut self.shell.audio_tracks);
         self.detach_audio_preserving_view_prefs();
@@ -844,15 +893,24 @@ impl EditorApp {
     /// without deep-cloning `[Events]` (`D-20`).
     #[must_use]
     pub fn render_ass_text(&self) -> String {
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
+        if !using_second && self.visual_drag.is_active() && self.visual_drag.multi_preview_rev() > 0
+        {
+            return serialize_ass_with_override(script, |idx, base| {
+                event_text_override(doc, &self.visual_drag, false, idx, base)
+            });
+        }
         if let Some((amended_idx, effective)) = doc.amended_text_line()
             && script
                 .events_section()
                 .and_then(|s| s.get_event(amended_idx))
                 .is_some_and(|ev| ev.text() != effective)
         {
-            return serialize_ass_with_text_override(script, amended_idx, effective);
+            return serialize_ass_with_override(script, |idx, _| {
+                (idx == amended_idx).then_some(effective)
+            });
         }
         serialize_ass(script)
     }
@@ -1016,6 +1074,7 @@ impl EditorApp {
             );
             let cur_frame = pb.current_frame();
             let cur_ms = pb.current_time_ms();
+            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
             self.shell.set_video_marker_for_current_frame(cur_ms);
             let kfs = self.shell.loaded_keyframes.clone();
             let tc = self.active_video_timecodes();
@@ -1034,6 +1093,7 @@ impl EditorApp {
                 meta.width,
                 meta.height,
             );
+            self.apply_auto_display_rotation(self.video.display_rotation_deg());
             self.transport.invalidate();
             self.shell.set_video_sar(meta.sar.0, meta.sar.1);
             let restored_track = self.transport.pending_track_restore.take();
@@ -1084,7 +1144,9 @@ impl EditorApp {
                 self.maybe_start_scene_detection();
             }
         }
-        self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        if refined {
+            self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        }
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -1582,12 +1644,12 @@ impl EditorApp {
             .playback
             .as_ref()
             .is_some_and(playback::PlaybackController::is_playing);
-        let audio_active = self.transport.audio_running
-            && (self
-                .audio
-                .as_ref()
-                .is_some_and(|a| a.position_ms().is_some() || a.play_pending())
-                || self.transport.pending_audio.is_some());
+        let audio_live = self
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.position_ms().is_some() || a.play_pending());
+        let audio_active =
+            self.transport.audio_running && (audio_live || self.transport.pending_audio.is_some());
         if !pb_playing && !audio_active && self.transport.pending_audio.is_none() {
             self.transport.active_line_play = None;
             return;
@@ -1637,14 +1699,20 @@ impl EditorApp {
                 return;
             }
         }
-        if let Some(a) = self.audio.as_mut() {
+        if self.transport.audio_running
+            && audio_live
+            && let Some(a) = self.audio.as_mut()
+        {
             a.set_end_ms(new_end_ms);
         }
         if let Some(ref mut pending) = self.transport.pending_audio {
             pending.end_ms = new_end_ms;
         }
-        if self.transport.audio_running {
+        if self.transport.audio_running && audio_live {
             self.transport.audio_only_end_ms = Some(new_end_ms);
+        }
+        if self.transport.play_range_end_ms.is_some() {
+            self.transport.play_range_end_ms = Some(new_end_ms);
         }
     }
 
@@ -1709,6 +1777,7 @@ impl EditorApp {
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.play_range(start_ms, end_ms, false, clock);
         }
+        self.transport.play_range_end_ms = Some(end_ms);
         // Push the full script BEFORE seeking/presenting `start_frame` so the renderer never
         // paints the first playback frame with an outdated paused snippet.
         self.push_playback_subtitles_if_needed();
@@ -1734,7 +1803,13 @@ impl EditorApp {
             self.transport.audio_running = true;
             self.transport.audio_only_end_ms = Some(end_ms);
         } else {
-            self.notify_status("No audio is loaded; playing video only");
+            let msg = self
+                .shell
+                .catalog
+                .get("status-no-audio-video-only")
+                .unwrap_or("No audio is loaded; playing video only")
+                .to_owned();
+            self.notify_status(msg);
         }
     }
 
@@ -1747,6 +1822,9 @@ impl EditorApp {
         self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
         self.transport.active_line_play = None;
+        self.transport.play_range_end_ms = None;
+        self.transport.seek_drag_line_play = None;
+        self.transport.seek_drag_range_end_ms = None;
         self.transport.seek_drag_resume = false;
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.pause();
@@ -1764,6 +1842,8 @@ impl EditorApp {
                     .is_some_and(playback::PlaybackController::is_playing);
                 self.transport.seek_drag_resume =
                     self.transport.was_playing || self.transport.audio_running || pb_playing;
+                self.transport.seek_drag_line_play = self.transport.active_line_play;
+                self.transport.seek_drag_range_end_ms = self.transport.play_range_end_ms;
                 if let Some(pb) = self.shell.playback.as_mut() {
                     pb.pause();
                 }
@@ -1783,6 +1863,8 @@ impl EditorApp {
             }
             VideoPanelAction::SeekDragEnd(target_frame) => {
                 let resume = std::mem::take(&mut self.transport.seek_drag_resume);
+                let saved_line_play = self.transport.seek_drag_line_play.take();
+                let saved_range_end = self.transport.seek_drag_range_end_ms.take();
                 let target_f = u32::try_from(target_frame.max(0)).unwrap_or(0);
                 if let Some(pb) = self.shell.playback.as_mut() {
                     pb.scrub_to_frame(target_f);
@@ -1794,19 +1876,32 @@ impl EditorApp {
                         .playback
                         .as_ref()
                         .map_or(0, playback::PlaybackController::current_time_ms);
-                    let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
-                        if a.is_decoding() {
-                            i64::MAX / 4
-                        } else {
-                            a.duration_ms()
+                    if let Some(range_end) = saved_range_end.filter(|&e| t < e) {
+                        if let Some(pb) = self.shell.playback.as_mut() {
+                            pb.play_range(t, range_end, false, clock);
                         }
-                    });
-                    if let Some(pb) = self.shell.playback.as_mut() {
-                        pb.play(clock);
+                        self.transport.play_range_end_ms = Some(range_end);
+                        self.transport.active_line_play =
+                            saved_line_play.filter(|lp| t < lp.end_ms);
+                        self.push_playback_subtitles_if_needed();
+                        self.start_audio(t, range_end);
+                    } else {
+                        let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
+                            if a.is_decoding() {
+                                i64::MAX / 4
+                            } else {
+                                a.duration_ms()
+                            }
+                        });
+                        if let Some(pb) = self.shell.playback.as_mut() {
+                            pb.play(clock);
+                        }
+                        self.transport.play_range_end_ms = None;
+                        self.transport.active_line_play = None;
+                        self.start_audio(t, end);
                     }
-                    self.transport.active_line_play = None;
-                    self.start_audio(t, end);
                 } else {
+                    self.transport.play_range_end_ms = None;
                     self.stop_audio_only();
                 }
             }
@@ -1814,6 +1909,7 @@ impl EditorApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_video_action(&mut self, act: VideoPanelAction, clock: &dyn Clock) {
         match act {
             VideoPanelAction::PlayToggle => {
@@ -1836,8 +1932,10 @@ impl EditorApp {
                         }
                     });
                     self.transport.active_line_play = None;
+                    self.transport.play_range_end_ms = None;
                     self.start_audio(t, end);
                 } else {
+                    self.transport.play_range_end_ms = None;
                     self.stop_audio_only();
                 }
             }
@@ -1847,16 +1945,35 @@ impl EditorApp {
                     self.arm_active_line_play(idx, sid, s, e);
                 }
             }
-            VideoPanelAction::Stop | VideoPanelAction::StepFrame(_) => {
+            VideoPanelAction::Stop => {
                 self.transport.seek_drag_resume = false;
+                self.transport.play_range_end_ms = None;
+                self.transport.seek_drag_line_play = None;
+                self.transport.seek_drag_range_end_ms = None;
                 self.stop_audio_only();
+            }
+            VideoPanelAction::StepFrame(_) => {
+                self.transport.seek_drag_resume = false;
+                self.transport.play_range_end_ms = None;
+                self.transport.seek_drag_line_play = None;
+                self.transport.seek_drag_range_end_ms = None;
+                let stepped = self
+                    .shell
+                    .playback
+                    .as_ref()
+                    .map(|pb| (pb.current_frame(), pb.current_time_ms()));
+                self.handle_audio_after_video_step(stepped);
             }
             VideoPanelAction::WheelStep(_) => {
                 self.transport.seek_drag_resume = false;
-                if let Some(pb) = self.shell.playback.as_mut() {
+                self.transport.play_range_end_ms = None;
+                self.transport.seek_drag_line_play = None;
+                self.transport.seek_drag_range_end_ms = None;
+                let stepped = self.shell.playback.as_mut().map(|pb| {
                     pb.pause();
-                }
-                self.stop_audio_only();
+                    (pb.current_frame(), pb.current_time_ms())
+                });
+                self.handle_audio_after_video_step(stepped);
             }
             VideoPanelAction::SeekDragStart
             | VideoPanelAction::SeekDrag(_)
@@ -1873,15 +1990,26 @@ impl EditorApp {
                         .playback
                         .as_ref()
                         .map_or(0, playback::PlaybackController::current_time_ms);
-                    let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
-                        if a.is_decoding() {
-                            i64::MAX / 4
-                        } else {
-                            a.duration_ms()
+                    if let Some(range_end) = self.transport.play_range_end_ms.filter(|&e| t < e) {
+                        if let Some(pb) = self.shell.playback.as_mut() {
+                            pb.play_range(t, range_end, false, clock);
                         }
-                    });
-                    self.transport.active_line_play = None;
-                    self.start_audio(t, end);
+                        self.transport.active_line_play =
+                            self.transport.active_line_play.filter(|lp| t < lp.end_ms);
+                        self.push_playback_subtitles_if_needed();
+                        self.start_audio(t, range_end);
+                    } else {
+                        let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
+                            if a.is_decoding() {
+                                i64::MAX / 4
+                            } else {
+                                a.duration_ms()
+                            }
+                        });
+                        self.transport.play_range_end_ms = None;
+                        self.transport.active_line_play = None;
+                        self.start_audio(t, end);
+                    }
                 }
             }
             VideoPanelAction::SetPlaybackSpeed(speed) => {
@@ -1962,6 +2090,7 @@ impl EditorApp {
             AudioPanelAction::PlayToEnd => {
                 if let Some(r) = self.range_for(PlayRangeKind::ToEnd) {
                     self.play_range(r.start_ms, r.end_ms, clock);
+                    self.transport.play_range_end_ms = None;
                 }
             }
             AudioPanelAction::Stop => self.stop_playback(),
@@ -2014,6 +2143,7 @@ impl EditorApp {
                 self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
             }
             AudioPanelAction::OpenTimingOptions => {
+                self.shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Audio;
                 self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Preferences);
             }
             AudioPanelAction::GoToSelection => {
@@ -2285,9 +2415,21 @@ impl EditorApp {
                 if self.shell.quick_timing_jump_to_next_speech() {
                     let active = self.shell.doc.active_line();
                     self.sync_transport_active_line_marker(active);
-                    self.notify_status("Jumped to next speech");
+                    let msg = self
+                        .shell
+                        .catalog
+                        .get("status-jump-next-speech")
+                        .unwrap_or("Jumped to next speech")
+                        .to_owned();
+                    self.notify_status(msg);
                 } else {
-                    self.notify_status("No speech segment found after previous line");
+                    let msg = self
+                        .shell
+                        .catalog
+                        .get("status-jump-no-next-speech")
+                        .unwrap_or("No speech segment found after previous line")
+                        .to_owned();
+                    self.notify_status(msg);
                 }
             }
             "subtitle/open/charset"
@@ -2444,7 +2586,7 @@ impl EditorApp {
                         )?;
                     }
                 }
-                self.notify_status("Added audio lead-in");
+                self.notify_cat("status-audio-lead-in-added", "Added audio lead-in");
             }
             "audio/lead_out/add" | "time/add/lead_out" => {
                 self.handle_audio_action(AudioPanelAction::AddLeadOut, clock);
@@ -2478,7 +2620,7 @@ impl EditorApp {
                         )?;
                     }
                 }
-                self.notify_status("Added audio lead-out");
+                self.notify_cat("status-audio-lead-out-added", "Added audio lead-out");
             }
             "audio/go_to" => {
                 let sel = self.shell.audio.active_selection;
@@ -2487,7 +2629,10 @@ impl EditorApp {
                 let centre = (sel.start_ms + sel.end_ms) as f64 / 2.0;
                 vp.scroll_ms = (centre - width_ms / 2.0).max(0.0);
                 vp.target_scroll_ms = vp.scroll_ms;
-                self.notify_status("Centered audio view on selection");
+                self.notify_cat(
+                    "status-audio-view-centered",
+                    "Centered audio view on selection",
+                );
             }
             "audio/scroll/left" | "audio/scroll/right" => {
                 let dir = if cmd == "audio/scroll/left" {
@@ -2499,11 +2644,11 @@ impl EditorApp {
                 let width_ms = (f64::from(vp.width_px.max(200.0)) * vp.ms_per_px).max(100.0);
                 vp.scroll_ms = (vp.scroll_ms + dir * width_ms * 0.5).max(0.0);
                 vp.target_scroll_ms = vp.scroll_ms;
-                self.notify_status(if dir < 0.0 {
-                    "Scrolled audio view left"
+                if dir < 0.0 {
+                    self.notify_cat("status-audio-scroll-left", "Scrolled audio view left");
                 } else {
-                    "Scrolled audio view right"
-                });
+                    self.notify_cat("status-audio-scroll-right", "Scrolled audio view right");
+                }
             }
             "audio/view/zoom/in" | "audio/view/zoom/out" => {
                 let zoom_in = cmd == "audio/view/zoom/in";
@@ -2518,11 +2663,11 @@ impl EditorApp {
                 vp.scroll_ms = (center_ms - f64::from(vp.width_px) * next * 0.5).max(0.0);
                 vp.target_scroll_ms = vp.scroll_ms;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if zoom_in {
-                    "Zoomed audio view in"
+                if zoom_in {
+                    self.notify_cat("status-audio-zoom-in", "Zoomed audio view in");
                 } else {
-                    "Zoomed audio view out"
-                });
+                    self.notify_cat("status-audio-zoom-out", "Zoomed audio view out");
+                }
             }
             "audio/karaoke/toggle" => {
                 self.shell.audio.karaoke_mode = !self.shell.audio.karaoke_mode;
@@ -2538,63 +2683,84 @@ impl EditorApp {
                         self.shell.karaoke =
                             Some(ui_audio::KaraokeTimingController::from_event(idx, ev));
                     }
-                    self.notify_status("Karaoke mode enabled");
+                    self.notify_cat("status-audio-karaoke-enabled", "Karaoke mode enabled");
                 } else {
                     self.shell.karaoke = None;
-                    self.notify_status("Karaoke mode disabled");
+                    self.notify_cat("status-audio-karaoke-disabled", "Karaoke mode disabled");
                 }
             }
             "audio/opt/auto_commit" => {
                 self.shell.audio.auto_commit = !self.shell.audio.auto_commit;
                 self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if self.shell.audio.auto_commit {
-                    "Audio auto-commit enabled"
+                if self.shell.audio.auto_commit {
+                    self.notify_cat(
+                        "status-audio-autocommit-enabled",
+                        "Audio auto-commit enabled",
+                    );
                 } else {
-                    "Audio auto-commit disabled"
-                });
+                    self.notify_cat(
+                        "status-audio-autocommit-disabled",
+                        "Audio auto-commit disabled",
+                    );
+                }
             }
             "audio/opt/auto_focus" | "audio/opt/auto_goto" => {
                 self.shell.audio.auto_scroll = !self.shell.audio.auto_scroll;
                 self.shell.settings.audio.auto_focus = self.shell.audio.auto_scroll;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if self.shell.audio.auto_scroll {
-                    "Audio auto-focus enabled"
+                if self.shell.audio.auto_scroll {
+                    self.notify_cat("status-audio-autofocus-enabled", "Audio auto-focus enabled");
                 } else {
-                    "Audio auto-focus disabled"
-                });
+                    self.notify_cat(
+                        "status-audio-autofocus-disabled",
+                        "Audio auto-focus disabled",
+                    );
+                }
             }
             "audio/opt/next_line_commit" => {
                 self.shell.settings.audio.smart_timing = !self.shell.settings.audio.smart_timing;
                 self.shell.grid.smart_timing_enabled = self.shell.settings.audio.smart_timing;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if self.shell.settings.audio.smart_timing {
-                    "Next line on commit / smart timing enabled"
+                if self.shell.settings.audio.smart_timing {
+                    self.notify_cat(
+                        "status-audio-next-line-enabled",
+                        "Next line on commit enabled",
+                    );
                 } else {
-                    "Next line on commit / smart timing disabled"
-                });
+                    self.notify_cat(
+                        "status-audio-next-line-disabled",
+                        "Next line on commit disabled",
+                    );
+                }
             }
             "audio/opt/spectrum" => {
                 self.shell.audio.spectrum_mode = !self.shell.audio.spectrum_mode;
                 self.shell.settings.audio.spectrum = self.shell.audio.spectrum_mode;
                 self.shell.settings.ui_state.audio_spectrum_mode = self.shell.audio.spectrum_mode;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if self.shell.audio.spectrum_mode {
-                    "Audio spectrum mode"
+                if self.shell.audio.spectrum_mode {
+                    self.notify_cat("status-audio-spectrum-mode", "Audio spectrum mode");
                 } else {
-                    "Audio waveform mode"
-                });
+                    self.notify_cat("status-audio-waveform-mode", "Audio waveform mode");
+                }
             }
             "audio/opt/vertical_link" => {
                 self.shell.audio.link_zoom_volume = !self.shell.audio.link_zoom_volume;
                 self.shell.settings.ui_state.audio_link_zoom_volume =
                     self.shell.audio.link_zoom_volume;
                 self.ui_state_persist.mark_dirty_for_persist();
-                self.notify_status(if self.shell.audio.link_zoom_volume {
-                    "Linked audio vertical zoom and volume"
+                if self.shell.audio.link_zoom_volume {
+                    self.notify_cat(
+                        "status-audio-link-enabled",
+                        "Linked audio vertical zoom and volume",
+                    );
                 } else {
-                    "Unlinked audio vertical zoom and volume"
-                });
+                    self.notify_cat(
+                        "status-audio-link-disabled",
+                        "Unlinked audio vertical zoom and volume",
+                    );
+                }
             }
             "time/prev" | "audio/prev" => {
                 self.handle_audio_action(AudioPanelAction::PrevLine, clock);
@@ -2712,29 +2878,61 @@ impl EditorApp {
                     }
                 }
                 self.handle_audio_after_video_step(stepped);
-                self.notify_status(if forward {
-                    "Jumped to next subtitle boundary"
+                if forward {
+                    self.notify_cat(
+                        "status-jump-next-sub-boundary",
+                        "Jumped to next subtitle boundary",
+                    );
                 } else {
-                    "Jumped to previous subtitle boundary"
-                });
+                    self.notify_cat(
+                        "status-jump-prev-sub-boundary",
+                        "Jumped to previous subtitle boundary",
+                    );
+                }
             }
             "video/frame/copy" | "video/frame/copy/raw" => {
                 let raw = cmd == "video/frame/copy/raw";
-                if self.shell.playback.is_some() {
-                    if let Ok((w, h, _rgba)) =
-                        crate::tools_host::capture_video_frame_rgba(self, raw)
-                    {
-                        let frame = self
-                            .shell
-                            .playback
-                            .as_ref()
-                            .map_or(0, playback::PlaybackController::current_frame);
-                        self.notify_status(format!("Copied frame #{frame} ({w}x{h})"));
-                    } else {
-                        self.notify_status("Current video frame unavailable");
-                    }
+                if self.shell.playback.is_none() {
+                    self.notify_cat("status-no-video-loaded", "No video loaded");
                 } else {
-                    self.notify_status("No video loaded");
+                    match crate::tools_host::capture_video_frame_rgba(self, raw) {
+                        Ok((w, h, rgba)) => {
+                            let frame = self
+                                .shell
+                                .playback
+                                .as_ref()
+                                .map_or(0, playback::PlaybackController::current_frame);
+                            if let Some(writer) = self.clipboard_image_writer {
+                                match writer(w, h, &rgba) {
+                                    Ok(()) => {
+                                        let f_s = frame.to_string();
+                                        let w_s = w.to_string();
+                                        let h_s = h.to_string();
+                                        let msg = self.fmt_msg(
+                                            "status-video-frame-copied",
+                                            &[("frame", &f_s), ("width", &w_s), ("height", &h_s)],
+                                            &format!("Copied frame #{frame} ({w}x{h})"),
+                                        );
+                                        self.notify_status(msg);
+                                    }
+                                    Err(err) => {
+                                        self.notify_error(format!("Copy frame failed: {err}"));
+                                    }
+                                }
+                            } else {
+                                self.notify_error("Clipboard image writer unavailable");
+                            }
+                        }
+                        Err(err) => {
+                            let unavail = self
+                                .shell
+                                .catalog
+                                .get("status-video-frame-unavailable")
+                                .unwrap_or("Current video frame unavailable")
+                                .to_owned();
+                            self.notify_error(format!("{unavail}: {err}"));
+                        }
+                    }
                 }
             }
             "timecode/open" | "video/timecodes/open" => {
@@ -2744,12 +2942,14 @@ impl EditorApp {
                     .get("dlg-pick-open-timecodes")
                     .unwrap_or("Open Timecodes")
                     .to_owned();
+                let tc_filter = self
+                    .shell
+                    .catalog
+                    .get("dlg-filter-timecodes")
+                    .unwrap_or("Timecodes")
+                    .to_owned();
                 if let Some(p) = self.file_dialogs.as_mut().and_then(|d| {
-                    d.pick_file_with_filters(
-                        PickKind::Subtitles,
-                        &title,
-                        &[("Timecodes", &["txt"])],
-                    )
+                    d.pick_file_with_filters(PickKind::Subtitles, &title, &[(&tc_filter, &["txt"])])
                 }) {
                     match self.shell.open_timecodes_from_path(&p) {
                         Ok(()) => {
@@ -2763,7 +2963,10 @@ impl EditorApp {
                         }
                     }
                 } else {
-                    self.notify_status("Open Timecodes cancelled or unavailable");
+                    self.notify_cat(
+                        "status-timecodes-open-cancelled",
+                        "Open Timecodes cancelled or unavailable",
+                    );
                 }
             }
             "timecode/save" | "video/timecodes/save" => {
@@ -2773,15 +2976,24 @@ impl EditorApp {
                     .get("dlg-pick-save-timecodes")
                     .unwrap_or("Save Timecodes")
                     .to_owned();
+                let tc2_filter = self
+                    .shell
+                    .catalog
+                    .get("dlg-filter-timecodes-v2")
+                    .unwrap_or("Timecodes v2")
+                    .to_owned();
                 if let Some(p) = self.file_dialogs.as_mut().and_then(|d| {
-                    d.pick_save_filtered(&title, "timecodes.txt", &[("Timecodes v2", &["txt"])])
+                    d.pick_save_filtered(&title, "timecodes.txt", &[(&tc2_filter, &["txt"])])
                 }) {
                     match self.shell.save_timecodes_to_path(&p) {
                         Ok(n) => self.notify_status(format!("Saved {n} frame timecodes.")),
                         Err(err) => self.notify_error(err),
                     }
                 } else {
-                    self.notify_status("Save Timecodes cancelled or unavailable");
+                    self.notify_cat(
+                        "status-timecodes-save-cancelled",
+                        "Save Timecodes cancelled or unavailable",
+                    );
                 }
             }
             "timecode/close" | "video/timecodes/close" => {
@@ -2791,8 +3003,83 @@ impl EditorApp {
                 self.refresh_markers(&kfs, &tc);
                 self.notify_status("Closed timecodes.");
             }
+            "keyframe/open" | "video/keyframes/open" => {
+                let title = self
+                    .shell
+                    .catalog
+                    .get("dlg-pick-open-keyframes")
+                    .unwrap_or("Open Keyframes")
+                    .to_owned();
+                let kf_filter = self
+                    .shell
+                    .catalog
+                    .get("dlg-filter-keyframes")
+                    .unwrap_or("Keyframes")
+                    .to_owned();
+                if let Some(p) = self.file_dialogs.as_mut().and_then(|d| {
+                    d.pick_file_with_filters(
+                        PickKind::Subtitles,
+                        &title,
+                        &[(&kf_filter, &["txt", "log", "stats"])],
+                    )
+                }) {
+                    match self.shell.open_keyframes_from_path(&p) {
+                        Ok(n) => {
+                            let tc = self.active_video_timecodes();
+                            let kfs = self.active_video_keyframes();
+                            self.refresh_markers(&kfs, &tc);
+                            self.notify_status(format!(
+                                "Loaded {n} keyframe(s) from {}",
+                                p.display()
+                            ));
+                        }
+                        Err(err) => self.notify_error(err),
+                    }
+                } else {
+                    self.notify_cat(
+                        "status-keyframes-open-cancelled",
+                        "Open Keyframes cancelled or unavailable",
+                    );
+                }
+            }
+            "keyframe/save" | "video/keyframes/save" => {
+                let title = self
+                    .shell
+                    .catalog
+                    .get("dlg-pick-save-keyframes")
+                    .unwrap_or("Save Keyframes")
+                    .to_owned();
+                let kf_filter = self
+                    .shell
+                    .catalog
+                    .get("dlg-filter-aegisub-keyframes")
+                    .unwrap_or("Aegisub Keyframes")
+                    .to_owned();
+                if let Some(p) = self.file_dialogs.as_mut().and_then(|d| {
+                    d.pick_save_filtered(&title, "keyframes.txt", &[(&kf_filter, &["txt"])])
+                }) {
+                    match self.shell.save_keyframes_to_path(&p) {
+                        Ok(n) => self.notify_status(format!("Saved {n} keyframe(s).")),
+                        Err(err) => self.notify_error(err),
+                    }
+                } else {
+                    self.notify_cat(
+                        "status-keyframes-save-cancelled",
+                        "Save Keyframes cancelled or unavailable",
+                    );
+                }
+            }
+            "keyframe/close" | "video/keyframes/close" => {
+                self.shell.close_keyframes();
+                let tc = self.active_video_timecodes();
+                let kfs = self.active_video_keyframes();
+                self.refresh_markers(&kfs, &tc);
+                self.notify_status("Closed keyframes.");
+            }
             "video/focus_seek" => {
-                self.notify_status("Video seek focused");
+                self.shell.video.request_seek_focus = true;
+                self.shell.focused_pane = commands::HotkeyContext::Video;
+                self.notify_cat("status-video-seek-focused", "Video seek focused");
             }
             _ => return Ok(false),
         }
@@ -2920,6 +3207,16 @@ impl EditorApp {
         {
             self.transport.last_active_line = active_idx;
             self.transport.last_active_line_id = active_sid;
+            if let Some(idx) = active_idx
+                && let Some(ev) = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(idx))
+            {
+                self.shell.dialogue_timing.select_line(idx, ev);
+            }
             if let Some((_, _, s, e)) = self.active_event_times() {
                 self.shell.audio.start_snapped_keyframe_ms = None;
                 self.shell.audio.end_snapped_keyframe_ms = None;
@@ -3002,6 +3299,22 @@ impl EditorApp {
             && let Some(f) =
                 self.sync_audio_on_active_or_editbox_change(active_idx, active_sid, None, playing)
         {
+            if !playing
+                && self.video.last_subtitle_epoch() > 0
+                && !self.transport.renderer_has_full_script
+            {
+                let frame_cs = self
+                    .shell
+                    .playback
+                    .as_ref()
+                    .map_or(0, |pb| frame_time_ms_to_floor_cs(pb.current_time_ms()));
+                if self.transport.last_snippet_frame_cs != Some(frame_cs) {
+                    self.transport.last_snippet_frame_cs = Some(frame_cs);
+                    self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                    let epoch = self.transport.subtitle_epoch;
+                    self.push_paused_subtitles_for_frame(frame_cs, epoch);
+                }
+            }
             self.video.seek_and_present_frame(f);
             self.transport.requested_frame = Some(f);
             let _ = self.shell.sync_video_marker_if_frame_changed();
@@ -3109,7 +3422,7 @@ impl EditorApp {
         }
     }
 
-    fn current_renderer_static_rev(&mut self) -> (u64, bool) {
+    fn current_renderer_static_rev(&mut self) -> (u64, u64, bool) {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let (non_text_rev, fonts_rev) = {
             let doc = self.active_video_doc();
@@ -3120,20 +3433,20 @@ impl EditorApp {
             && c_f == fonts_rev
             && c_sec == using_second
         {
-            return (hash, using_second);
+            return (hash, fonts_rev, using_second);
         }
         let hash = hash_snippet_static_parts(self.active_video_doc().script());
         self.transport.cached_static_hash = Some((non_text_rev, fonts_rev, using_second, hash));
-        (hash, using_second)
+        (hash, fonts_rev, using_second)
     }
 
     fn ensure_snippet_cache(&mut self) {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let (static_hash, _) = self.current_renderer_static_rev();
+        let (static_hash, fonts_rev, _) = self.current_renderer_static_rev();
         let (rev, static_rev) = {
             let doc = self.active_video_doc();
             let non_text = doc.non_text_revision();
-            let static_key = (doc.fonts_revision(), static_hash, using_second);
+            let static_key = (fonts_rev, static_hash, using_second);
             ((non_text, using_second), static_key)
         };
         if self.transport.snippet_cache_rev == Some(rev) {
@@ -3248,6 +3561,7 @@ impl EditorApp {
         collect_snippet_hits_for_cs(idx_slice, tree, cap, frame_cs, &mut stack, &mut hits);
         self.transport.snippet_tree_stack = stack;
 
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
         let nl = script.line_ending.as_str();
@@ -3259,9 +3573,13 @@ impl EditorApp {
             for &ev_idx in &hits {
                 if let Some(ev) = ev_sec.get_event(ev_idx) {
                     out.push_str(nl);
-                    let text_override = doc
-                        .effective_event_text(ev_idx)
-                        .filter(|&eff| eff != ev.text());
+                    let text_override = event_text_override(
+                        doc,
+                        &self.visual_drag,
+                        using_second,
+                        ev_idx,
+                        ev.text(),
+                    );
                     ass_core::serializer::write_event_line_into(
                         &mut out,
                         ev,
@@ -3288,6 +3606,7 @@ impl EditorApp {
             .events_section()
             .map_or(0, ass_core::EventsSection::event_count);
         if total_events <= 64 {
+            let using_second = crate::second_sub_bridge::video_target_is_second(self);
             let doc = self.active_video_doc();
             let script = doc.script();
             let nl = script.line_ending.as_str();
@@ -3301,9 +3620,8 @@ impl EditorApp {
                     continue;
                 }
                 out.push_str(nl);
-                let text_override = doc
-                    .effective_event_text(ev_idx)
-                    .filter(|&eff| eff != ev.text());
+                let text_override =
+                    event_text_override(doc, &self.visual_drag, using_second, ev_idx, ev.text());
                 ass_core::serializer::write_event_line_into(
                     &mut out,
                     ev,
@@ -3327,6 +3645,7 @@ impl EditorApp {
         collect_snippet_hits_for_cs(idx_slice, tree, cap, frame_cs, &mut stack, &mut hits);
         self.transport.snippet_tree_stack = stack;
 
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
         let nl = script.line_ending.as_str();
@@ -3338,9 +3657,13 @@ impl EditorApp {
             for &ev_idx in &hits {
                 if let Some(ev) = ev_sec.get_event(ev_idx) {
                     out.push_str(nl);
-                    let text_override = doc
-                        .effective_event_text(ev_idx)
-                        .filter(|&eff| eff != ev.text());
+                    let text_override = event_text_override(
+                        doc,
+                        &self.visual_drag,
+                        using_second,
+                        ev_idx,
+                        ev.text(),
+                    );
                     ass_core::serializer::write_event_line_into(
                         &mut out,
                         ev,
@@ -3358,6 +3681,7 @@ impl EditorApp {
     }
 
     fn build_full_events_section_raw(&self) -> String {
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
         let nl = script.line_ending.as_str();
@@ -3371,9 +3695,8 @@ impl EditorApp {
                 continue;
             }
             out.push_str(nl);
-            let text_override = doc
-                .effective_event_text(ev_idx)
-                .filter(|&eff| eff != ev.text());
+            let text_override =
+                event_text_override(doc, &self.visual_drag, using_second, ev_idx, ev.text());
             ass_core::serializer::write_event_line_into(
                 &mut out,
                 ev,
@@ -3411,20 +3734,30 @@ impl EditorApp {
         let video_doc = self.active_video_doc();
         let marker_rev = video_doc.non_text_revision();
         let commit = video_doc.commit_id();
-        let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
-            AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
-                .as_cs()
-        });
-        let commit_changed = self.transport.last_commit != Some(commit);
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let preview_rev = if using_second {
+            0
+        } else {
+            self.visual_drag.multi_preview_rev()
+        };
+        let frame_cs = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, |pb| frame_time_ms_to_floor_cs(pb.current_time_ms()));
+        let commit_changed = self.transport.last_commit != Some(commit)
+            || self.transport.last_visual_preview_rev != preview_rev;
         let has_video = self.shell.playback.is_some() || self.video_path.is_some();
         if commit_changed || !self.transport.renderer_has_full_script {
             self.transport.last_commit = Some(commit);
+            self.transport.last_visual_preview_rev = preview_rev;
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if has_video {
                 let cur_static_rev = self.current_renderer_static_rev();
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let using_second = crate::second_sub_bridge::video_target_is_second(self);
+                let has_multi_preview =
+                    !using_second && self.visual_drag.is_active() && preview_rev > 0;
                 let mut pushed = false;
                 if !using_second && self.transport.renderer_static_rev == Some(cur_static_rev) {
                     let events_raw = self.build_full_events_section_raw();
@@ -3441,8 +3774,9 @@ impl EditorApp {
                         self.video.invalidate_static_subtitle_header();
                     }
                     let reuse = !using_second
+                        && !has_multi_preview
                         && self.transport.playback_script_revision == Some(marker_rev);
-                    let snapshot_pushed = if using_second {
+                    let snapshot_pushed = if using_second || has_multi_preview {
                         false
                     } else {
                         let doc = &self.shell.doc;
@@ -3495,17 +3829,24 @@ impl EditorApp {
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
         let commit = self.active_video_doc().commit_id();
+        let preview_rev = if crate::second_sub_bridge::video_target_is_second(self) {
+            0
+        } else {
+            self.visual_drag.multi_preview_rev()
+        };
         let playing = self
             .shell
             .playback
             .as_ref()
             .is_some_and(playback::PlaybackController::is_playing);
-        let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
-            AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
-                .as_cs()
-        });
+        let frame_cs = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, |pb| frame_time_ms_to_floor_cs(pb.current_time_ms()));
         let initial_push = self.transport.last_commit.is_none();
-        let commit_changed = self.transport.last_commit != Some(commit);
+        let commit_changed = self.transport.last_commit != Some(commit)
+            || self.transport.last_visual_preview_rev != preview_rev;
         let frame_changed = self.transport.last_snippet_frame_cs != Some(frame_cs);
         let has_video = self.shell.playback.is_some() || self.video_path.is_some();
 
@@ -3516,6 +3857,7 @@ impl EditorApp {
             self.push_playback_subtitles_if_needed();
         } else if initial_push {
             self.transport.last_commit = Some(commit);
+            self.transport.last_visual_preview_rev = preview_rev;
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if has_video {
                 let cur_static_rev = self.current_renderer_static_rev();
@@ -3528,6 +3870,7 @@ impl EditorApp {
             }
         } else if commit_changed {
             self.transport.last_commit = Some(commit);
+            self.transport.last_visual_preview_rev = preview_rev;
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
@@ -3582,11 +3925,18 @@ impl EditorApp {
 
     /// Starts background voice-activity detection for the currently loaded audio provider if
     /// decoding has finished and results are not yet cached. Never blocks the UI thread (`C-02`, `D-21`).
+    fn vad_cache_key(&self, path: &Path) -> String {
+        let track_key = self.shell.active_audio_track.unwrap_or(-1);
+        format!("{}#track={track_key}", path.display())
+    }
+
+    /// Kicks off non-blocking background VAD computation for the currently loaded audio file
+    /// when `audio.smart_timing` is enabled and no cached result exists yet.
     pub fn maybe_kickoff_vad_for_audio(&mut self) {
         let Some(path) = self.audio_path.as_ref() else {
             return;
         };
-        let key = path.to_string_lossy().into_owned();
+        let key = self.vad_cache_key(path);
         self.kickoff_vad_for_current_audio(key);
     }
 
@@ -3594,12 +3944,15 @@ impl EditorApp {
         if let Some(rx) = self.transport.vad_scan_rx.take() {
             match rx.try_recv() {
                 Ok((key, segs)) => {
-                    self.transport.vad_scan_pending_key = None;
-                    if self
-                        .audio_path
-                        .as_ref()
-                        .is_some_and(|p| p.to_string_lossy() == key)
-                    {
+                    let pending_key = self.transport.vad_scan_pending_key.take();
+                    let matches_current = self.audio.is_some()
+                        && self.audio_path.as_ref().is_some_and(|p| {
+                            self.vad_cache_key(p) == key
+                                || (pending_key.as_deref() == Some(key.as_str())
+                                    && !key.contains("#track=")
+                                    && p.to_string_lossy() == key)
+                        });
+                    if matches_current {
                         self.vad_cache.set_ready(key, segs);
                     }
                 }
@@ -3720,28 +4073,6 @@ impl EditorApp {
         };
     }
 
-    /// Cached per-frame timestamp table (cs) for active video timecodes (`D-25`).
-    pub(crate) fn cached_video_frame_times_cs(
-        &mut self,
-        tc: &Timecodes,
-        frame_count: u32,
-    ) -> std::sync::Arc<Vec<u32>> {
-        let count = frame_count.max(1);
-        let h = hash_timecodes_for_cache(tc, count);
-        if let Some((c_cnt, c_hash, ref arc)) = self.transport.cached_frame_times
-            && c_cnt == count
-            && c_hash == h
-        {
-            return std::sync::Arc::clone(arc);
-        }
-        let vec: Vec<u32> = (0..count)
-            .map(|f| tc.frame_to_time_cs(f, TimeType::Exact))
-            .collect();
-        let arc = std::sync::Arc::new(vec);
-        self.transport.cached_frame_times = Some((count, h, std::sync::Arc::clone(&arc)));
-        arc
-    }
-
     /// Cached `(TimeType::Start, TimeType::End)` centisecond frame-boundary tables for
     /// Aegisub-exact Shift Times (Frames) & 0-frame snapping (`B04`).
     pub(crate) fn cached_video_frame_bounds_cs(
@@ -3782,21 +4113,16 @@ impl EditorApp {
 fn hash_timecodes_for_cache(tc: &Timecodes, count: u32) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |acc: u64, val: u64| (acc ^ val).wrapping_mul(0x0100_0000_01b3);
+    h = mix(h, u64::from(count));
     if let Some((num, den)) = tc.cfr_rational() {
         h = mix(h, 1);
         h = mix(h, num);
         h = mix(h, den);
     } else {
         h = mix(h, 2);
-        h = mix(h, u64::from(tc.frame_to_time_cs(0, TimeType::Exact)));
-        h = mix(
-            h,
-            u64::from(tc.frame_to_time_cs(count / 2, TimeType::Exact)),
-        );
-        h = mix(
-            h,
-            u64::from(tc.frame_to_time_cs(count - 1, TimeType::Exact)),
-        );
+        for f in 0..count {
+            h = mix(h, u64::from(tc.frame_to_time_cs(f, TimeType::Exact)));
+        }
     }
     h
 }
@@ -3971,12 +4297,12 @@ fn hash_snippet_static_parts(script: &ass_core::ScriptFile) -> u64 {
             ass_core::Section::Fonts(raw) => {
                 4u8.hash(&mut h);
                 raw.header.hash(&mut h);
-                raw.lines.len().hash(&mut h);
+                raw.lines.hash(&mut h);
             }
             ass_core::Section::Graphics(raw) => {
                 5u8.hash(&mut h);
                 raw.header.hash(&mut h);
-                raw.lines.len().hash(&mut h);
+                raw.lines.hash(&mut h);
             }
             ass_core::Section::Unknown(raw) => {
                 6u8.hash(&mut h);
@@ -3988,11 +4314,34 @@ fn hash_snippet_static_parts(script: &ass_core::ScriptFile) -> u64 {
     h.finish()
 }
 
-fn build_composite_patch_script(
-    script: &ass_core::ScriptFile,
+#[inline]
+#[must_use]
+fn frame_time_ms_to_floor_cs(ms: i64) -> u32 {
+    u32::try_from(ms.max(0) / 10).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn event_text_override<'a>(
+    doc: &'a document::DocumentController,
+    visual_drag: &'a crate::visual_tools_bridge::VisualDragSession,
+    using_second: bool,
+    ev_idx: usize,
+    base_text: &'a str,
+) -> Option<&'a str> {
+    if !using_second
+        && let Some(preview) = visual_drag.preview_text_for(ev_idx)
+        && preview != base_text
+    {
+        return Some(preview);
+    }
+    doc.effective_event_text(ev_idx)
+        .filter(|&eff| eff != base_text)
+}
+
+fn build_composite_patch_script_with<'a>(
+    script: &'a ass_core::ScriptFile,
     frame_cs: u32,
-    amended_idx: usize,
-    effective: &str,
+    mut override_for: impl FnMut(usize, &'a str) -> Option<&'a str>,
 ) -> ass_core::ScriptFile {
     let mut sections = Vec::with_capacity(script.sections.len());
     for sec in &script.sections {
@@ -4012,8 +4361,8 @@ fn build_composite_patch_script(
                     let e = ev.end().as_cs();
                     if s <= frame_cs && frame_cs < e {
                         let mut cloned = ev.clone();
-                        if idx == amended_idx {
-                            cloned.set_text(effective.to_owned());
+                        if let Some(ov) = override_for(idx, ev.text()) {
+                            cloned.set_text(ov.to_owned());
                         }
                         filtered.push_event(cloned);
                     }
@@ -4134,10 +4483,9 @@ fn scan_vad_segments_chunked(
     Some(merged)
 }
 
-fn serialize_ass_with_text_override(
-    script: &ass_core::ScriptFile,
-    amended_idx: usize,
-    effective: &str,
+fn serialize_ass_with_override<'a>(
+    script: &'a ass_core::ScriptFile,
+    mut override_for: impl FnMut(usize, &'a str) -> Option<&'a str>,
 ) -> String {
     let ev_cap = script
         .events_section()
@@ -4196,7 +4544,7 @@ fn serialize_ass_with_text_override(
                     push_nl(&mut out);
                     match entry {
                         ass_core::EventEntry::Event(ev) => {
-                            let ov = (logical == amended_idx).then_some(effective);
+                            let ov = override_for(logical, ev.text());
                             ass_core::serializer::write_event_line_into(
                                 &mut out,
                                 ev,
@@ -5333,12 +5681,19 @@ mod debounce_tests {
 #[cfg(test)]
 mod w14_6b_transport_tests {
     use super::*;
-    use crate::{DummyVideoProvider, EditCommand, VideoProvider};
+    use crate::{DummyVideoProvider, EditCommand, VideoProvider, build_demo_script};
     use document::CommitType;
     use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    struct ManualClock(AtomicU64);
+    impl Clock for ManualClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
 
     struct DecodingAudioMock {
         played: Arc<Mutex<Vec<(i64, i64)>>>,
@@ -5564,7 +5919,9 @@ mod w14_6b_transport_tests {
     fn w14_build_composite_patch_script_skips_inactive_lines_and_fonts() {
         let raw = "[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nfontname: big.ttf\nAAAA\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Active\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Inactive\n";
         let script = ass_core::parse_ass(raw).value;
-        let patched = build_composite_patch_script(&script, 150, 0, "Live Edit");
+        let patched = build_composite_patch_script_with(&script, 150, |idx, _| {
+            (idx == 0).then_some("Live Edit")
+        });
         assert!(
             patched
                 .sections
@@ -5854,5 +6211,141 @@ mod w14_6b_transport_tests {
             );
             assert_eq!(guard.snapshot_pushes, 1, "header edit triggers full reload");
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        clippy::unnecessary_wraps
+    )]
+    fn h04_01_02_05_11_v04_02_v05_01_h15_08_transport_regressions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. H04-02: frame_time_ms_to_floor_cs never rounds half-up past boundary.
+        assert_eq!(frame_time_ms_to_floor_cs(999), 99);
+        assert_eq!(frame_time_ms_to_floor_cs(1000), 100);
+        assert_eq!(frame_time_ms_to_floor_cs(-5), 0);
+
+        // 2. H04-01: video/frame/copy writes RGBA DIB via clipboard_image_writer and surfaces errors.
+        static COPIED: AtomicBool = AtomicBool::new(false);
+        fn mock_clip_ok(w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+            assert_eq!((w, h), (64, 32));
+            assert_eq!(rgba.len(), 64 * 32 * 4);
+            COPIED.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn mock_clip_err(_w: u32, _h: u32, _rgba: &[u8]) -> Result<(), String> {
+            Err("clipboard locked".to_owned())
+        }
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.attach_video_provider(Box::new(DummyVideoProvider::new(64, 32, 24, 1)), None);
+        app.set_clipboard_image_writer(mock_clip_err);
+        app.execute_command("video/frame/copy")
+            .expect("dispatch ok");
+        assert!(app.shell.pending_error.take().is_some());
+        app.set_clipboard_image_writer(mock_clip_ok);
+        app.execute_command("video/frame/copy")
+            .expect("dispatch ok");
+        assert!(COPIED.load(Ordering::SeqCst));
+        assert!(app.shell.status_message.contains("64x32"));
+
+        // 3. H05-08 & H01-11: video/focus_seek focuses seek bar & OpenTimingOptions opens Audio page.
+        app.execute_command("video/focus_seek").expect("focus seek");
+        assert!(app.shell.video.request_seek_focus);
+        assert_eq!(app.shell.focused_pane, commands::HotkeyContext::Video);
+        let clk = ManualClock(AtomicU64::new(0));
+        app.handle_audio_action(AudioPanelAction::OpenTimingOptions, &clk);
+        assert_eq!(
+            app.shell.prefs_dialog.active_page,
+            ui_preferences::PrefsPage::Audio
+        );
+
+        // 4. V04-NEW-02: Fonts/Graphics line payload mutation changes static header hash.
+        let mut s_fonts_a = build_demo_script(1);
+        s_fonts_a
+            .sections
+            .push(ass_core::Section::Fonts(ass_core::RawSection {
+                header: "[Fonts]".to_owned(),
+                lines: vec!["fontname: test.ttf".to_owned(), "ABCD".to_owned()],
+            }));
+        let mut s_fonts_b = build_demo_script(1);
+        s_fonts_b
+            .sections
+            .push(ass_core::Section::Fonts(ass_core::RawSection {
+                header: "[Fonts]".to_owned(),
+                lines: vec!["fontname: test.ttf".to_owned(), "WXYZ".to_owned()],
+            }));
+        assert_ne!(
+            hash_snippet_static_parts(&s_fonts_a),
+            hash_snippet_static_parts(&s_fonts_b)
+        );
+
+        // 5. H04-11: VFR hash differs on middle frame timestamp change.
+        let vfr1 = Timecodes::from_vfr_ms(vec![0, 40, 80, 120]).expect("vfr1");
+        let vfr2 = Timecodes::from_vfr_ms(vec![0, 50, 80, 120]).expect("vfr2");
+        assert_ne!(
+            hash_timecodes_for_cache(&vfr1, 4),
+            hash_timecodes_for_cache(&vfr2, 4)
+        );
+
+        // 6. H15-08: vad_cache_key incorporates active audio track index.
+        app.audio_path = Some(std::path::PathBuf::from("movie.mkv"));
+        app.shell.active_audio_track = Some(0);
+        let k0 = app.vad_cache_key(Path::new("movie.mkv"));
+        app.shell.active_audio_track = Some(1);
+        let k1 = app.vad_cache_key(Path::new("movie.mkv"));
+        assert_ne!(k0, k1);
+
+        // 7. V05-NEW-01: sync_active_line_play_end must not call set_end_ms after audio EOF.
+        struct EofSpyAudio {
+            set_end_called: Arc<AtomicBool>,
+        }
+        impl crate::media::AudioProvider for EofSpyAudio {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn duration_ms(&self) -> i64 {
+                5_000
+            }
+            fn read_mono_i16(&self, _: usize, _: usize, _: &mut Vec<i16>) {}
+            fn query_peaks_into(
+                &self,
+                _: i64,
+                _: i64,
+                _: usize,
+                _: &mut Vec<audio_peaks::PeakBucket>,
+            ) {
+            }
+            fn set_end_ms(&mut self, _: i64) {
+                self.set_end_called.store(true, Ordering::SeqCst);
+            }
+            fn position_ms(&self) -> Option<i64> {
+                None
+            }
+        }
+        let end_spy = Arc::new(AtomicBool::new(false));
+        app.audio = Some(Box::new(EofSpyAudio {
+            set_end_called: Arc::clone(&end_spy),
+        }));
+        app.shell.doc.set_selection(Some(0), &[0]);
+        let ev0_sid = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .stable_id();
+        app.arm_active_line_play(0, ev0_sid, 0, 100);
+        app.transport.audio_running = true;
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.play(&clk);
+        }
+        app.sync_active_line_play_end(&clk);
+        assert!(!end_spy.load(Ordering::SeqCst));
     }
 }

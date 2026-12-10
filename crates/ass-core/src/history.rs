@@ -799,7 +799,10 @@ fn revert_batch_range(
 #[inline]
 fn script_has_extradata(script: &ScriptFile) -> bool {
     script.sections.iter().any(|sec| {
-        matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER))
+        matches!(
+            sec,
+            Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER)
+        )
     })
 }
 
@@ -1208,6 +1211,114 @@ impl UndoHistory {
             self.evict_oldest_if_over_budget();
         }
         Ok(())
+    }
+
+    /// Applies `cmd` and coalesces consecutive same-target `ModifyEvent` / `Batch(ModifyEvent)`
+    /// edits in place while `coalescing_open` is set (`BUG-S2-3`, e.g. `Actor`/`Effect` typing).
+    /// Returns `Ok(true)` if merged into the top undo entry, or `Ok(false)` if pushed as a new step.
+    ///
+    /// # Errors
+    /// Returns an [`AssError`] if [`EditCommand::apply`] fails on `script`.
+    pub fn execute_coalescable(
+        &mut self,
+        script: &mut ScriptFile,
+        cmd: EditCommand,
+    ) -> Result<bool, AssError> {
+        cmd.apply(script)?;
+        self.clear_redo();
+
+        if self.coalescing_open
+            && self.cursor > 0
+            && let Some(last) = self.entries.get_mut(self.cursor - 1)
+        {
+            match (&mut last.cmd, &cmd) {
+                (
+                    EditCommand::ModifyEvent { index: prev_i, .. },
+                    EditCommand::ModifyEvent { index: new_i, .. },
+                ) if *prev_i == *new_i => {
+                    if let EditCommand::ModifyEvent {
+                        after: new_after, ..
+                    } = cmd
+                        && let EditCommand::ModifyEvent {
+                            after: prev_after, ..
+                        } = &mut last.cmd
+                    {
+                        let old_bytes = last.bytes;
+                        *prev_after = new_after;
+                        let new_bytes = last.cmd.approx_bytes();
+                        last.bytes = new_bytes;
+                        self.used_bytes = self
+                            .used_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                        if self.used_bytes > self.max_bytes {
+                            self.evict_oldest_if_over_budget();
+                        }
+                        return Ok(true);
+                    }
+                    unreachable!("matched ModifyEvent pair");
+                }
+                (EditCommand::Batch(prev_cmds), EditCommand::Batch(new_cmds))
+                    if prev_cmds.len() == new_cmds.len()
+                        && !prev_cmds.is_empty()
+                        && prev_cmds.iter().zip(new_cmds.iter()).all(|pair| {
+                            matches!(
+                                pair,
+                                (
+                                    EditCommand::ModifyEvent { index: pi, .. },
+                                    EditCommand::ModifyEvent { index: ni, .. }
+                                ) if pi == ni
+                            )
+                        }) =>
+                {
+                    if let EditCommand::Batch(new_cmds) = cmd
+                        && let EditCommand::Batch(prev_cmds) = &mut last.cmd
+                    {
+                        let old_bytes = last.bytes;
+                        for (prev_c, new_c) in prev_cmds.iter_mut().zip(new_cmds) {
+                            if let (
+                                EditCommand::ModifyEvent {
+                                    after: prev_after, ..
+                                },
+                                EditCommand::ModifyEvent {
+                                    after: new_after, ..
+                                },
+                            ) = (prev_c, new_c)
+                            {
+                                *prev_after = new_after;
+                            }
+                        }
+                        let new_bytes = last.cmd.approx_bytes();
+                        last.bytes = new_bytes;
+                        self.used_bytes = self
+                            .used_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                        if self.used_bytes > self.max_bytes {
+                            self.evict_oldest_if_over_budget();
+                        }
+                        return Ok(true);
+                    }
+                    unreachable!("matched Batch(ModifyEvent) pair");
+                }
+                _ => {}
+            }
+        }
+
+        let bytes = cmd.approx_bytes();
+        self.coalescing_open =
+            matches!(cmd, EditCommand::ModifyEvent { .. } | EditCommand::Batch(_));
+        self.entries.push_back(HistoryEntry {
+            cmd,
+            bytes,
+            text_prefix_flags: 0,
+        });
+        self.cursor = self.entries.len();
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes > self.max_bytes {
+            self.evict_oldest_if_over_budget();
+        }
+        Ok(false)
     }
 
     /// Undoes the most recent command, returning `true` if a step was undone.

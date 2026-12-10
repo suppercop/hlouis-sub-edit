@@ -748,11 +748,27 @@ impl GridModel {
         effect: &str,
         text: &str,
     ) -> bool {
+        self.update_row_class_fields_with_times(row, style, effect, text, None)
+    }
+
+    /// Incrementally reclassifies a single edited row using borrowed `(style, effect, text)`
+    /// slices and optional updated `(start_cs, end_cs)` timings (zero heap allocations in steady
+    /// state).
+    pub fn update_row_class_fields_with_times(
+        &mut self,
+        row: usize,
+        style: &str,
+        effect: &str,
+        text: &str,
+        times: Option<(u32, u32)>,
+    ) -> bool {
         if self.line_class.len() != self.row_count() {
             self.line_class_dirty = true;
             return false;
         }
-        let changed = self.line_class.update_line_fields(row, style, effect, text);
+        let changed = self
+            .line_class
+            .update_line_fields_with_times(row, style, effect, text, times);
         if changed && self.visible_map.is_some() {
             self.rebuild_visible_map();
         }
@@ -1345,11 +1361,76 @@ impl GridModel {
         }
     }
 
+    /// Updates a single row's entry in an active quick-filter mask in O(1)/O(log V) without
+    /// rebuilding the entire mask. Returns `true` if visibility changed.
+    pub fn update_filter_mask_row(&mut self, row: usize, pass: bool) -> bool {
+        if row >= self.row_count() {
+            return false;
+        }
+        let val = u8::from(pass);
+        let Some(mask) = self.filter_mask.as_mut() else {
+            return false;
+        };
+        if mask.get(row).copied() == Some(val) {
+            return false;
+        }
+        if let Some(slot) = mask.get_mut(row) {
+            *slot = val;
+        } else {
+            return false;
+        }
+        let can_patch_vis =
+            self.line_filter == LineFilter::All && !self.folds.iter().any(|f| f.collapsed);
+        if can_patch_vis {
+            let vis = self.visible_map.get_or_insert_with(Vec::new);
+            let pos = vis.partition_point(|&r| r < row);
+            if pass {
+                if vis.get(pos).copied() != Some(row) {
+                    vis.insert(pos, row);
+                }
+            } else if vis.get(pos).copied() == Some(row) {
+                vis.remove(pos);
+            }
+            self.sync_visible_subset_flag();
+        } else {
+            self.rebuild_visible_map();
+        }
+        if !pass && self.is_selected(row) {
+            self.set_bit(row, false);
+            if self.active_row == Some(row) {
+                self.active_row = self.first_selected();
+            }
+            if self.anchor_row == Some(row) {
+                self.anchor_row = self.active_row;
+            }
+        }
+        if self.active_row.is_none() && self.visible_row_count() > 0 {
+            if let Some(first) = self.logical_row_at_visible(0) {
+                self.click(first);
+            }
+        } else if self.visible_row_count() == 0 {
+            self.clear_selection();
+            self.active_row = None;
+            self.anchor_row = None;
+        } else {
+            self.single_is_active =
+                self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
+        }
+        true
+    }
+
     /// Returns `true` when either a quick filter or a line-class filter is active.
     #[inline]
     #[must_use]
     pub const fn is_filtered(&self) -> bool {
         self.filter_mask.is_some() || !matches!(self.line_filter, LineFilter::All)
+    }
+
+    /// Returns `true` when an explicit quick-filter mask is currently installed.
+    #[inline]
+    #[must_use]
+    pub const fn has_filter_mask(&self) -> bool {
+        self.filter_mask.is_some()
     }
 
     fn rebuild_visible_map(&mut self) {
@@ -1592,6 +1673,9 @@ impl GridModel {
             self.set_bit(row, false);
             if self.active_row == Some(row) {
                 self.active_row = self.first_selected();
+            }
+            if self.anchor_row == Some(row) {
+                self.anchor_row = self.active_row;
             }
         } else {
             self.set_bit(row, true);
@@ -2591,5 +2675,32 @@ mod tests {
             Some(0),
             "single_is_active must reflect remaining single active selection after pruning hidden rows"
         );
+    }
+
+    #[test]
+    fn ctrl_click_deselect_updates_anchor_and_delta_filter_updates_visibility() {
+        let mut model = GridModel::new();
+        let rows = (0..4)
+            .map(|i| RowTiming {
+                start_cs: i * 100,
+                end_cs: (i + 1) * 100,
+                is_comment: false,
+            })
+            .collect::<Vec<_>>();
+        model.load_rows(&rows);
+        model.click(1);
+        model.ctrl_click(3); // anchor_row = Some(3), selected = {1, 3}
+        model.ctrl_click(3); // deselects 3 -> anchor_row must move from 3 to remaining active (1)
+        model.shift_click(0); // should select 0..=1, NOT 0..=3
+        assert_eq!(model.selected_indices(), vec![0, 1]);
+
+        model.set_filter_mask(Some(vec![1, 0, 1, 1]));
+        assert_eq!(model.visible_row_count(), 3);
+        assert!(model.update_filter_mask_row(1, true));
+        assert_eq!(model.visible_row_count(), 4);
+        assert_eq!(model.logical_row_at_visible(1), Some(1));
+        assert!(model.update_filter_mask_row(2, false));
+        assert_eq!(model.visible_row_count(), 3);
+        assert_eq!(model.logical_row_at_visible(2), Some(3));
     }
 }

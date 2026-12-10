@@ -872,6 +872,11 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
 }
 
 #[inline]
+fn is_windows_device_path(path: &str) -> bool {
+    path.starts_with(r"\\.\") || path.starts_with(r"\\?\")
+}
+
+#[inline]
 fn is_drive_relative(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 2
@@ -881,14 +886,18 @@ fn is_drive_relative(path: &str) -> bool {
 }
 
 /// Resolves a stored project path (relative, `?script/...`, or absolute) against `script_dir`.
-/// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`), drive-relative Windows
-/// paths (`C:ep01.mkv`), and fully-qualified paths unchanged, and resolves root-relative Windows
-/// paths (`\raws\ep01.mkv`, `/raws/ep01.mkv`) against `script_dir`'s drive/UNC root.
+/// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`), Windows device paths
+/// (`\\.\...`, `\\?\...`), drive-relative Windows paths (`C:ep01.mkv`), and fully-qualified paths
+/// unchanged, and resolves root-relative Windows paths (`\raws\ep01.mkv`, `/raws/ep01.mkv`) against
+/// `script_dir`'s drive/UNC root.
 #[must_use]
 pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     let trimmed = stored.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    if is_windows_device_path(trimmed) {
+        return trimmed.to_owned();
     }
     if is_drive_relative(trimmed)
         && split_win_path(script_dir).is_some_and(|(base_root, _)| base_root.is_windows())
@@ -961,6 +970,51 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
         out.push_str(part);
     }
     out
+}
+
+/// Rebases stored media paths (`video_file`, `audio_file`, `timecodes_file`, `keyframes_file`) in
+/// `links` when saving a script from `old_script_dir` (or unsaved `None`) into `new_script_dir`.
+///
+/// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`), Windows device paths,
+/// and drive-relative paths while recomputing script-relative paths so links stay valid across
+/// `Save As` into a different directory.
+pub fn rebase_project_links_for_save(
+    links: &mut ProjectLinks,
+    old_script_dir: Option<&str>,
+    new_script_dir: &str,
+) {
+    if new_script_dir.trim().is_empty() {
+        return;
+    }
+    if old_script_dir.is_some_and(|old| old == new_script_dir) {
+        return;
+    }
+    for slot in [
+        &mut links.video_file,
+        &mut links.audio_file,
+        &mut links.timecodes_file,
+        &mut links.keyframes_file,
+    ] {
+        let Some(stored) = slot.as_mut() else {
+            continue;
+        };
+        let trimmed = stored.trim();
+        if trimmed.is_empty() || is_windows_device_path(trimmed) || is_drive_relative(trimmed) {
+            continue;
+        }
+        let is_script_marker = trimmed.eq_ignore_ascii_case("?script")
+            || (trimmed.len() >= 8
+                && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
+                && matches!(trimmed.as_bytes()[7], b'/' | b'\\'));
+        if is_aegisub_marker(trimmed) && !is_script_marker {
+            continue;
+        }
+        let abs = match old_script_dir {
+            Some(old) if !old.trim().is_empty() => resolve_project_path(old, trimmed),
+            _ => trimmed.to_owned(),
+        };
+        *stored = make_relative_to_script(new_script_dir, &abs);
+    }
 }
 
 #[inline]
@@ -1569,6 +1623,39 @@ Audio URI: ep01.mka
                 active_line: Some(3),
                 ..ProjectLinks::default()
             },
+        );
+    }
+
+    #[test]
+    fn h02_11_device_paths_not_joined_onto_script_dir_and_save_as_rebases_relative_media() {
+        assert_eq!(
+            resolve_project_path(r"C:\subs", r"\\.\pipe\test"),
+            r"\\.\pipe\test"
+        );
+        assert_eq!(
+            resolve_project_path(r"C:\subs", r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.mkv"),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.mkv"
+        );
+        assert_eq!(
+            resolve_project_path(r"C:\subs", r"\\?\C:\media\clip.mkv"),
+            r"\\?\C:\media\clip.mkv"
+        );
+
+        let mut links = ProjectLinks {
+            video_file: Some("vid.mkv".to_owned()),
+            audio_file: Some("?video".to_owned()),
+            timecodes_file: Some("tc/vfr.txt".to_owned()),
+            keyframes_file: Some(r"\\.\pipe\kf".to_owned()),
+            ..ProjectLinks::default()
+        };
+        rebase_project_links_for_save(&mut links, Some(r"C:\dir1"), r"C:\dir1\sub");
+        assert_eq!(links.video_file.as_deref(), Some("../vid.mkv"));
+        assert_eq!(links.audio_file.as_deref(), Some("?video"));
+        assert_eq!(links.timecodes_file.as_deref(), Some("../tc/vfr.txt"));
+        assert_eq!(links.keyframes_file.as_deref(), Some(r"\\.\pipe\kf"));
+        assert_eq!(
+            resolve_project_path(r"C:\dir1\sub", links.video_file.as_deref().unwrap()),
+            r"C:\dir1\vid.mkv"
         );
     }
 }

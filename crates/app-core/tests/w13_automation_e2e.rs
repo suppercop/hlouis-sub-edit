@@ -175,12 +175,17 @@ fn e2e_fadeworks_blur_glow_video_sample_clip_shape_and_svg_import() {
     };
     app.execute_command("dialog/automation/blur_glow")
         .expect("apply blur glow");
-    // Row 1 replaced by outer glow (layer 0), inner glow (layer 0), border (layer 0), core (layer 1).
+    // Row 1 (orig layer 0) replaced by outer glow (-1), inner glow (-1), border (0), core (1),
+    // preserving strict z-order (`glow < border < core`) per H11B (`blur_glow_preserves_negative_layer_order`).
     assert_eq!(app.shell.doc.script().events().count(), 5);
-    assert!(
-        app.shell.doc.script().events().all(|ev| ev.layer() >= 0),
-        "all Blur & Glow layers must stay non-negative"
-    );
+    let layers: Vec<i32> = app
+        .shell
+        .doc
+        .script()
+        .events()
+        .map(ass_core::AssEvent::layer)
+        .collect();
+    assert_eq!(layers, vec![0, -1, -1, 0, 1]);
     app.execute_command("edit/undo").expect("undo blur glow");
     assert_eq!(app.shell.doc.script().events().count(), 2);
 

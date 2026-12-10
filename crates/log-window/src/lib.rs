@@ -731,9 +731,95 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
     basic_end
 }
 
+#[inline]
+fn is_unc_segment_byte(b: u8) -> bool {
+    !matches!(
+        b,
+        b'\\'
+            | b'/'
+            | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'<'
+            | b'>'
+            | b'|'
+            | b'*'
+            | b'?'
+    ) && !b.is_ascii_control()
+}
+
+/// Matches regular UNC `\\host\share\Users\` / `//host/share/Users/` or JSON-escaped UNC
+/// `\\\\host\\share\\Users\\` at `bytes[start..]` and returns the byte index immediately
+/// following the trailing separator before `<username>`.
+#[cold]
+#[inline(never)]
+fn match_unc_users_prefix(bytes: &[u8], start: usize) -> Option<usize> {
+    let rem = bytes.get(start..)?;
+    if rem.starts_with(br"\\\\") {
+        let mut p = start + 4;
+        let host_start = p;
+        while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
+            p += 1;
+        }
+        if p == host_start || bytes.get(p..p + 2).is_none_or(|s| s != br"\\") {
+            return None;
+        }
+        p += 2;
+        let share_start = p;
+        while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
+            p += 1;
+        }
+        if p == share_start || bytes.get(p..p + 2).is_none_or(|s| s != br"\\") {
+            return None;
+        }
+        p += 2;
+        if bytes.get(p..p + 5)?.eq_ignore_ascii_case(b"users")
+            && bytes.get(p + 5..p + 7).is_some_and(|s| s == br"\\")
+        {
+            return Some(p + 7);
+        }
+        return None;
+    }
+    let is_double_back = rem.starts_with(br"\\") && rem.get(2) != Some(&b'\\');
+    let is_double_fwd = rem.starts_with(b"//")
+        && rem.get(2) != Some(&b'/')
+        && start.checked_sub(1).is_none_or(|prev| bytes[prev] != b':');
+    if !is_double_back && !is_double_fwd {
+        return None;
+    }
+    let mut p = start + 2;
+    let host_start = p;
+    while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
+        p += 1;
+    }
+    if p == host_start || !matches!(bytes.get(p), Some(b'\\' | b'/')) {
+        return None;
+    }
+    p += 1;
+    let share_start = p;
+    while p < bytes.len() && is_unc_segment_byte(bytes[p]) {
+        p += 1;
+    }
+    if p == share_start || !matches!(bytes.get(p), Some(b'\\' | b'/')) {
+        return None;
+    }
+    p += 1;
+    if bytes.get(p..p + 5)?.eq_ignore_ascii_case(b"users")
+        && matches!(bytes.get(p + 5), Some(b'\\' | b'/'))
+    {
+        return Some(p + 6);
+    }
+    None
+}
+
 /// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:\\Users\\<name>\\...`,
-/// `<drive>:/Users/<name>/...`) and Unix (`/home/<name>/...`, `/Users/<name>/...`) personal
-/// directory paths when `include_personal_paths` is `false`.
+/// `<drive>:/Users/<name>/...`, `\Users\<name>\...`), UNC (`\\host\share\Users\<name>\...`,
+/// `//host/share/Users/<name>/...`, JSON-escaped `\\\\host\\share\\Users\\<name>\\...`), and
+/// Unix (`/home/<name>/...`, `/Users/<name>/...`) personal directory paths ASCII
+/// case-insensitively on `users` when `include_personal_paths` is `false`.
 #[must_use]
 pub fn redact_personal_paths(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -743,50 +829,80 @@ pub fn redact_personal_paths(input: &str) -> String {
     let mut i = 0usize;
 
     while let Some(slash) = find_next_slash(bytes, i) {
-        // Windows JSON-escaped: `[A-Za-z]:\\Users\\` (11 bytes, first `\` at offset +2).
-        if bytes[slash] == b'\\'
-            && slash >= last_copy + 2
-            && slash + 9 <= len
-            && bytes[slash - 1] == b':'
-            && bytes[slash - 2].is_ascii_alphabetic()
-            && bytes[slash + 1] == b'\\'
-            && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
-            && bytes[slash + 7] == b'\\'
-            && bytes[slash + 8] == b'\\'
-        {
-            let m_start = slash - 2;
-            out.push_str(&input[last_copy..m_start]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 9;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if slash >= last_copy + 2
+        let b = bytes[slash];
+        let next = bytes.get(slash + 1).copied().unwrap_or(0);
+        if b == next {
+            // Double slash (`\\` or `//`): Windows JSON-escaped `<drive>:\\Users\\`, UNC, or `\\Users\\`.
+            if b == b'\\'
+                && slash >= last_copy + 2
+                && slash + 9 <= len
+                && bytes[slash - 1] == b':'
+                && bytes[slash - 2].is_ascii_alphabetic()
+                && (bytes[slash + 2] | 0x20) == b'u'
+                && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
+                && bytes[slash + 7] == b'\\'
+                && bytes[slash + 8] == b'\\'
+            {
+                let m_start = slash - 2;
+                out.push_str(&input[last_copy..m_start]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 9;
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else if let Some(after_start) = match_unc_users_prefix(bytes, slash) {
+                out.push_str(&input[last_copy..slash]);
+                out.push_str("<REDACTED_USER>");
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else if b == b'\\'
+                && slash + 9 <= len
+                && (bytes[slash + 2] | 0x20) == b'u'
+                && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
+                && bytes[slash + 7] == b'\\'
+                && bytes[slash + 8] == b'\\'
+            {
+                out.push_str(&input[last_copy..slash]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 9;
+                let end_rel = username_segment_end(&bytes[after_start..], true);
+                i = after_start + end_rel;
+                last_copy = i;
+            } else {
+                i = slash + 1;
+            }
+        } else if (next | 0x20) == b'u'
             && slash + 7 <= len
-            && bytes[slash - 1] == b':'
-            && bytes[slash - 2].is_ascii_alphabetic()
             && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
-            && (bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/')
         {
-            // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
-            let m_start = slash - 2;
-            out.push_str(&input[last_copy..m_start]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 7;
-            let end_rel = username_segment_end(&bytes[after_start..], true);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/home/") {
+            let sep_ok = if b == b'\\' {
+                bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/'
+            } else {
+                bytes[slash + 6] == b'/'
+            };
+            if sep_ok {
+                let has_drive = slash >= last_copy + 2
+                    && bytes[slash - 1] == b':'
+                    && bytes[slash - 2].is_ascii_alphabetic();
+                let m_start = if has_drive { slash - 2 } else { slash };
+                out.push_str(&input[last_copy..m_start]);
+                out.push_str("<REDACTED_USER>");
+                let after_start = slash + 7;
+                let end_rel = username_segment_end(&bytes[after_start..], has_drive || b == b'\\');
+                i = after_start + end_rel;
+                last_copy = i;
+            } else {
+                i = slash + 1;
+            }
+        } else if b == b'/'
+            && next == b'h'
+            && slash + 6 <= len
+            && &bytes[slash..slash + 6] == b"/home/"
+        {
             out.push_str(&input[last_copy..slash]);
             out.push_str("<REDACTED_USER>");
             let after_start = slash + 6;
-            let end_rel = username_segment_end(&bytes[after_start..], false);
-            i = after_start + end_rel;
-            last_copy = i;
-        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/Users/") {
-            out.push_str(&input[last_copy..slash]);
-            out.push_str("<REDACTED_USER>");
-            let after_start = slash + 7;
             let end_rel = username_segment_end(&bytes[after_start..], false);
             i = after_start + end_rel;
             last_copy = i;
@@ -1776,5 +1892,33 @@ mod tests {
             Some(LogWindowAction::ExportProblemReport(ref body))
                 if body.contains("0.9.9") && body.contains("Transient sharing lock")
         ));
+    }
+
+    #[test]
+    fn h15_12_redacts_case_insensitive_unix_windows_and_unc_personal_paths() {
+        assert_eq!(
+            redact_personal_paths("Loaded /users/Alice/subs/ep01.ass"),
+            "Loaded <REDACTED_USER>/subs/ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths(r"Loaded \users\Alice\subs\ep01.ass"),
+            r"Loaded <REDACTED_USER>\subs\ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths(r"Opened \\nas01\share\Users\Bob Doe\ep01.ass and done"),
+            r"Opened <REDACTED_USER>\ep01.ass and done"
+        );
+        assert_eq!(
+            redact_personal_paths("Opened //nas01/share/users/Bob/ep01.ass"),
+            "Opened <REDACTED_USER>/ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths(r"Json \\\\filesrv\\team\\USERS\\Jane Doe\\ep01.ass"),
+            r"Json <REDACTED_USER>\\ep01.ass"
+        );
+        assert_eq!(
+            redact_personal_paths(r"Keep C:\work\subtitles\ep01.ass untouched"),
+            r"Keep C:\work\subtitles\ep01.ass untouched"
+        );
     }
 }

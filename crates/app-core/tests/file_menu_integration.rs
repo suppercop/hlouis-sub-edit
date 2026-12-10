@@ -451,10 +451,11 @@ fn w7_ycbcr_auto_applies_on_video_load_and_save_as_non_ass_keeps_ass_dirty() {
     assert!(app.shell.doc.is_dirty(), "doc must stay dirty against .ass");
     assert_eq!(app.shell.file_menu.recent_files.first(), Some(&srt_dest));
     let written_srt = std::fs::read(&srt_dest).expect("read srt");
-    let direct_export = subtitle_formats::write_subtitle_bytes(
+    let direct_export = subtitle_formats::write_subtitle_bytes_with_bom(
         app.shell.doc.script(),
         subtitle_formats::SubtitleFormat::Srt,
         &subtitle_formats::WriteOptions::default(),
+        app.shell.doc.has_bom(),
     )
     .expect("export srt");
     assert_eq!(written_srt, direct_export);

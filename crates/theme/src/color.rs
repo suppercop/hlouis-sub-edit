@@ -142,6 +142,11 @@ pub fn srgb_u8_to_linear(c: u8) -> f64 {
 }
 
 #[inline]
+pub(crate) fn srgb_to_linear_table() -> &'static [f64; 256] {
+    &SRGB_LUTS.to_linear
+}
+
+#[inline]
 #[must_use]
 pub fn linear_to_srgb_u8(v: f64) -> u8 {
     SRGB_LUTS.linear_to_u8(v)

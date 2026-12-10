@@ -557,8 +557,10 @@ enum SharedAttachState {
 }
 
 /// Pull-model renderer running on the audio thread. Allocates only in [`Engine::new`].
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
+    rt_spatial: Option<crate::hlouis_spatial::RtSpatialRenderer>,
     src_ch: usize,
     dev_ch: usize,
     mixer: ChannelMixer,
@@ -599,10 +601,12 @@ pub(crate) struct Engine {
     src_emitted: f64,
     skip: usize,
     playing: bool,
+    natural_eof: bool,
     applied_seq: u64,
     applied_end_seq: u64,
     attach_state: SharedAttachState,
     gain: f32,
+    bed_gain: f32,
     end_fade_frames: usize,
 }
 
@@ -697,9 +701,14 @@ impl Engine {
             .saturating_add(8)
             .max(MAX_STRETCH_REFILL_ITERS);
 
+        let rt_spatial = source
+            .rt_spatial_source_config()
+            .map(crate::hlouis_spatial::RtSpatialRenderer::from_config);
+
         Ok(Self {
             total_frames: source.total_frames(),
             source,
+            rt_spatial,
             src_ch,
             dev_ch,
             mixer,
@@ -739,10 +748,12 @@ impl Engine {
             src_emitted: 0.0,
             skip: 0,
             playing: false,
+            natural_eof: false,
             applied_seq: 0,
             applied_end_seq: 0,
             attach_state: SharedAttachState::Unattached,
             gain: 1.0,
+            bed_gain: 1.0,
             end_fade_frames: 0,
         })
     }
@@ -753,6 +764,28 @@ impl Engine {
         } else {
             0
         };
+    }
+
+    pub(crate) fn set_bed_gain(&mut self, gain: f32) {
+        self.bed_gain = if gain.is_finite() && gain > 0.0 {
+            gain
+        } else {
+            1.0
+        };
+    }
+
+    #[inline]
+    fn read_source_f32_from(
+        rt_spatial: &mut Option<crate::hlouis_spatial::RtSpatialRenderer>,
+        source: &dyn PcmSource,
+        start_frame: u64,
+        out: &mut [f32],
+    ) -> usize {
+        if let Some(rt) = rt_spatial.as_mut() {
+            rt.read_f32(start_frame, out)
+        } else {
+            source.read_f32(start_frame, out)
+        }
     }
 
     pub(crate) const fn source_rate(&self) -> u32 {
@@ -817,6 +850,7 @@ impl Engine {
             self.gain = target_gain;
         }
         self.playing = true;
+        self.natural_eof = false;
     }
 
     fn resume_at_position(
@@ -834,6 +868,7 @@ impl Engine {
             self.src_emitted = self.end as f64;
             self.emitted = self.target;
             self.playing = false;
+            self.natural_eof = true;
             return;
         }
         self.cursor = resume;
@@ -1021,6 +1056,9 @@ impl Engine {
     }
 
     fn update_playback_end(&mut self, requested_end: u64) {
+        if self.natural_eof {
+            return;
+        }
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let clamped_end = requested_end.min(self.total_frames).max(self.start);
         if clamped_end != self.end {
@@ -1042,7 +1080,7 @@ impl Engine {
                 .clamp(self.start as f64, clamped_end as f64) as u64;
             if self.target <= self.emitted {
                 self.reanchor_buffers(anchor, true);
-            } else if clamped_end > old_end {
+            } else if clamped_end > old_end && !self.natural_eof {
                 self.playing = true;
                 if self.tail_pad == TailPadState::FlushedEndZeros {
                     self.reanchor_buffers(anchor, false);
@@ -1086,6 +1124,7 @@ impl Engine {
                         target_speed.to_bits() != DEFAULT_PLAYBACK_SPEED.to_bits();
                     self.stretcher.set_speed(target_speed);
                     self.playing = false;
+                    self.natural_eof = true;
                 } else {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let resume_pos = snap.src_pos_at_cb.round().max(0.0) as u64;
@@ -1105,6 +1144,7 @@ impl Engine {
                     self.restart(start, end, target_speed, target_gain);
                 } else {
                     self.playing = false;
+                    self.natural_eof = false;
                     self.speed_change_audible_ns = 0;
                     self.stretcher.reset();
                     self.finish_pending_eq_disable();
@@ -1112,11 +1152,13 @@ impl Engine {
                     self.crossfade_pos = 0;
                     self.crossfade_len = 0;
                 }
-            } else if self.playing || (play && end > self.end) {
+            } else if self.playing {
                 self.requested_end = end;
             }
         }
-        if self.playing || (shared.play_requested() && self.requested_end > self.end) {
+        if self.playing
+            || (!self.natural_eof && shared.play_requested() && self.requested_end > self.end)
+        {
             self.update_playback_end(self.requested_end);
         }
         self.apply_speed_change(target_speed, cb_ns, latency_ns);
@@ -1194,10 +1236,13 @@ impl Engine {
                 self.rs_len = n;
                 return true;
             }
-            let got = self
-                .source
-                .read_f32(self.cursor, &mut dst[..avail * ch])
-                .min(avail);
+            let got = Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut dst[..avail * ch],
+            )
+            .min(avail);
             if got < avail {
                 dst[got * ch..avail * ch].fill(0.0);
             }
@@ -1214,9 +1259,13 @@ impl Engine {
         }
         let input = &mut self.in_buf[..need * ch];
         let got = if avail > 0 {
-            self.source
-                .read_f32(self.cursor, &mut input[..avail * ch])
-                .min(avail)
+            Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut input[..avail * ch],
+            )
+            .min(avail)
         } else {
             0
         };
@@ -1261,10 +1310,13 @@ impl Engine {
                 if avail == 0 {
                     return false;
                 }
-                let got = self
-                    .source
-                    .read_f32(self.cursor, &mut dst[..avail * ch])
-                    .min(avail);
+                let got = Self::read_source_f32_from(
+                    &mut self.rt_spatial,
+                    &*self.source,
+                    self.cursor,
+                    &mut dst[..avail * ch],
+                )
+                .min(avail);
                 if got < avail {
                     dst[got * ch..avail * ch].fill(0.0);
                 }
@@ -1335,9 +1387,13 @@ impl Engine {
             .unwrap_or(n)
             .min(n);
         let got = if avail > 0 {
-            self.source
-                .read_f32(self.cursor, &mut dst[..avail * ch])
-                .min(avail)
+            Self::read_source_f32_from(
+                &mut self.rt_spatial,
+                &*self.source,
+                self.cursor,
+                &mut dst[..avail * ch],
+            )
+            .min(avail)
         } else {
             0
         };
@@ -1405,6 +1461,57 @@ impl Engine {
         written
     }
 
+    #[inline]
+    fn post_process_output(
+        &mut self,
+        out: &mut [f32],
+        written: usize,
+        step: f32,
+        unity_gain: bool,
+        eq_bypassed: bool,
+        emitted_before: u64,
+    ) {
+        if written == 0 {
+            return;
+        }
+        let has_bed_gain = (self.bed_gain - 1.0).abs() > 1e-6;
+        let active = &mut out[..written * self.dev_ch];
+
+        // Apply spatial bed gain *prior* to GraphicEq's soft-limiter (or via `soft_limit` when EQ
+        // is bypassed), then run 10-band EQ and user volume scaling before end-of-range fade.
+        if has_bed_gain {
+            for s in active.iter_mut() {
+                *s *= self.bed_gain;
+                if eq_bypassed {
+                    *s = crate::layout::soft_limit(*s);
+                }
+            }
+        }
+
+        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp,
+        // and apply the end-of-range fade last so IIR biquad tails taper cleanly to 0.0.
+        if !eq_bypassed {
+            self.eq.process(active, self.dev_ch, self.dev_rate);
+            if !unity_gain {
+                apply_gain_in_place(active, self.dev_ch, self.gain, step);
+                if has_bed_gain {
+                    for s in active.iter_mut() {
+                        *s = crate::layout::soft_limit(*s);
+                    }
+                }
+            }
+        }
+
+        if self.end_fade_frames > 0 && self.target > 0 {
+            let fade_len = (self.end_fade_frames as u64).min(self.target);
+            let fade_start = self.target - fade_len;
+            let chunk_end = emitted_before + written as u64;
+            if chunk_end > fade_start {
+                apply_end_fade(active, self.dev_ch, emitted_before, fade_start, fade_len);
+            }
+        }
+    }
+
     /// Renders one interleaved device buffer and publishes the clock for it.
     pub(crate) fn render(&mut self, shared: &Shared, out: &mut [f32], cb_ns: u64, latency_ns: u64) {
         self.apply_commands(shared, cb_ns, latency_ns);
@@ -1440,30 +1547,7 @@ impl Engine {
             out[written * self.dev_ch..].fill(0.0);
         }
 
-        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp,
-        // and apply the end-of-range fade last so IIR biquad tails taper cleanly to 0.0.
-        if !eq_bypassed && written > 0 {
-            let active = &mut out[..written * self.dev_ch];
-            self.eq.process(active, self.dev_ch, self.dev_rate);
-            if !unity_gain {
-                apply_gain_in_place(active, self.dev_ch, self.gain, step);
-            }
-        }
-
-        if self.end_fade_frames > 0 && written > 0 && self.target > 0 {
-            let fade_len = (self.end_fade_frames as u64).min(self.target);
-            let fade_start = self.target - fade_len;
-            let chunk_end = emitted_before + written as u64;
-            if chunk_end > fade_start {
-                apply_end_fade(
-                    &mut out[..written * self.dev_ch],
-                    self.dev_ch,
-                    emitted_before,
-                    fade_start,
-                    fade_len,
-                );
-            }
-        }
+        self.post_process_output(out, written, step, unity_gain, eq_bypassed, emitted_before);
 
         let latency_src_frames =
             (latency_ns as f64 * 1e-9) * f64::from(self.src_rate.max(1)) * self.active_speed;
@@ -1482,6 +1566,9 @@ impl Engine {
         if self.playing && draining_done {
             self.playing = false;
             self.speed_change_audible_ns = 0;
+            if self.end >= self.requested_end {
+                self.natural_eof = true;
+            }
         }
         self.gain = target_gain;
 
@@ -2767,5 +2854,74 @@ mod tests {
         eng3.render(&shared, &mut buf, 2_000_000_000, 0);
         assert!(buf.iter().all(|&s| s == 0.0));
         assert!(!shared.snapshot().playing);
+    }
+
+    #[test]
+    fn engine_set_end_after_natural_eof_stays_stopped() {
+        let sr = 48_000u32;
+        let src = tone_cache(sr, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, sr, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        // Play `[0, 960)` cleanly to natural EOF (`self.playing == false` while `applied_seq == cmd_seq`).
+        shared.play(0, 960);
+        for cb in 0..8u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, 0);
+        }
+        assert!(!shared.snapshot().playing);
+        assert!(!eng.is_actively_playing());
+
+        // Extending `end` after natural EOF without calling `play()` MUST keep engine stopped.
+        shared.set_end(24_000);
+        for cb in 8..16u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, 0);
+            assert!(
+                buf.iter().all(|&s| s == 0.0),
+                "set_end after natural EOF must output silence, not restart"
+            );
+            assert!(!shared.snapshot().playing);
+            assert!(!eng.is_actively_playing());
+        }
+
+        // Calling `play()` explicitly resumes cleanly as expected.
+        shared.play(0, 2_400);
+        eng.render(&shared, &mut buf, 200_000_000, 0);
+        assert!(shared.snapshot().playing);
+        assert!(buf.iter().any(|&s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn h15_02_and_h15_04_bed_gain_limits_before_output_and_rt_spatial_ignores_source_mutex() {
+        let sr = 48_000u32;
+        // Full-scale square wave stereo source wrapped in HLouisSpatialSource.
+        let mut cfg = audio_cache::AudioCacheConfig::new(sr, 2, 4_800, 1 << 20);
+        cfg.block_frames = 4_800;
+        let cache = Arc::new(audio_cache::AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![i16::MAX; 4_800 * 2].into_boxed_slice())
+            .expect("put full-scale");
+        let raw: Arc<dyn PcmSource> =
+            Arc::new(crate::LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let hlouis = crate::hlouis_spatial::HLouisSpatialSource::wrap(raw);
+
+        let shared = Shared::new();
+        let mut eng = Engine::new(hlouis, sr, 2).expect("engine");
+        eng.set_bed_gain(crate::SURROUND_SPATIAL_BED_GAIN); // 1.245 (> 1.0)
+
+        let mut buf = vec![0.0f32; 480 * 2];
+        shared.play(0, 4_800);
+        for cb in 0..4u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, 0);
+            assert!(
+                buf.iter()
+                    .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)),
+                "spatial bed gain must limit peaks cleanly within [-1.0, 1.0], got out-of-range sample"
+            );
+        }
+        assert!(
+            buf.iter().any(|&s| s.abs() > 0.1),
+            "Engine single-owner RT spatial path must render non-zero audio"
+        );
     }
 }

@@ -167,17 +167,27 @@ pub fn ass_uudecode(lines: &[String]) -> Result<Vec<u8>, String> {
 
 /// Parses a `[Fonts]` or `[Graphics]` raw section into `(filename, line_slice)` entries
 /// borrowing directly from `raw.lines` without cloning data lines.
+///
+/// Skips ASS `; comment` lines and ignores blank header filenames (`fontname:` / `filename:`
+/// with empty remainder) so comments are never decoded as uuencoded payload (`H10B-06`).
 fn parse_section_slices(raw: &RawSection, kind: AttachmentKind) -> Vec<(&str, Vec<&str>)> {
     let prefix = kind.header_prefix();
     let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut active_header_valid = false;
     for line in &raw.lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with(';') {
             continue;
         }
         if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
-            entries.push((rest.trim(), Vec::new()));
-        } else if let Some((_, data_lines)) = entries.last_mut() {
+            let name = rest.trim();
+            if name.is_empty() {
+                active_header_valid = false;
+            } else {
+                active_header_valid = true;
+                entries.push((name, Vec::new()));
+            }
+        } else if active_header_valid && let Some((_, data_lines)) = entries.last_mut() {
             data_lines.push(trimmed);
         }
     }
@@ -205,7 +215,7 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
         let mut current: Option<AttachmentEntry> = None;
         for line in &raw.lines {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with(';') {
                 continue;
             }
             if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
@@ -213,12 +223,15 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
                     entry.decoded_bytes = (entry.encoded_bytes * 3) / 4;
                     out.push(entry);
                 }
-                current = Some(AttachmentEntry {
-                    kind,
-                    filename: rest.trim().to_owned(),
-                    encoded_bytes: 0,
-                    decoded_bytes: 0,
-                });
+                let name = rest.trim();
+                if !name.is_empty() {
+                    current = Some(AttachmentEntry {
+                        kind,
+                        filename: name.to_owned(),
+                        encoded_bytes: 0,
+                        decoded_bytes: 0,
+                    });
+                }
             } else if let Some(ref mut entry) = current {
                 entry.encoded_bytes += trimmed.len();
             }
@@ -230,7 +243,23 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
     }
 }
 
-/// Sanitizes an untrusted attachment header filename down to a safe single-component basename.
+fn is_windows_reserved_dos_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let bytes = stem.as_bytes();
+    matches!(
+        bytes.len(),
+        3 if bytes.eq_ignore_ascii_case(b"CON")
+            || bytes.eq_ignore_ascii_case(b"PRN")
+            || bytes.eq_ignore_ascii_case(b"AUX")
+            || bytes.eq_ignore_ascii_case(b"NUL")
+    ) || (bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9'))
+}
+
+/// Sanitizes an untrusted attachment header filename down to a safe single-component basename,
+/// blocking path traversal, Windows special characters, and reserved DOS device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, even with extensions like `CON.ttf`).
 #[must_use]
 pub fn sanitize_attachment_filename(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -248,6 +277,8 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     let trimmed_dots = cleaned.trim_matches(['.', ' ']);
     if trimmed_dots.is_empty() {
         "attachment.bin".to_owned()
+    } else if is_windows_reserved_dos_device(trimmed_dots) {
+        format!("_{trimmed_dots}")
     } else {
         trimmed_dots.to_owned()
     }
@@ -321,35 +352,80 @@ pub fn extract_attachment_bytes(
     Err(format!("attachment '{filename}' not found"))
 }
 
-/// Deletes the first matching attachment from `script`, removing the section if empty.
+/// Deletes the first matching attachment from `script`, removing the section if empty
+/// while preserving any leading `; comment` lines in sections that retain entries.
 /// Returns `true` if an attachment was removed.
 pub fn delete_attachment(script: &mut ScriptFile, kind: AttachmentKind, filename: &str) -> bool {
+    delete_attachment_occurrence(script, kind, filename, 0)
+}
+
+/// Deletes the `occurrence`-th (0-based) matching attachment named `filename` from `script`,
+/// preserving leading comments when other entries remain. Returns `true` if removed.
+pub fn delete_attachment_occurrence(
+    script: &mut ScriptFile,
+    kind: AttachmentKind,
+    filename: &str,
+    occurrence: usize,
+) -> bool {
+    let prefix = kind.header_prefix();
     let mut removed = false;
     let mut remove_sec_idx = None;
+    let mut matched_seen = 0usize;
+
     for (sec_idx, sec) in script.sections.iter_mut().enumerate() {
         let ((AttachmentKind::Font, Section::Fonts(raw))
         | (AttachmentKind::Graphic, Section::Graphics(raw))) = (kind, sec)
         else {
             continue;
         };
-        let mut entries: Vec<(String, Vec<String>)> = parse_section_slices(raw, kind)
-            .into_iter()
-            .map(|(n, ls)| {
-                (
-                    n.to_owned(),
-                    ls.into_iter().map(ToOwned::to_owned).collect(),
-                )
-            })
-            .collect();
-        if let Some(pos) = entries.iter().position(|(n, _)| n == filename) {
+
+        let mut leading_comments: Vec<String> = Vec::new();
+        let mut saw_header = false;
+        let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+        let mut active_header_valid = false;
+        for line in &raw.lines {
+            let trimmed = line.trim();
+            if !saw_header && trimmed.starts_with(';') {
+                leading_comments.push(line.clone());
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
+                saw_header = true;
+                let name = rest.trim();
+                if name.is_empty() {
+                    active_header_valid = false;
+                } else {
+                    active_header_valid = true;
+                    entries.push((name.to_owned(), Vec::new()));
+                }
+            } else if active_header_valid && let Some((_, data_lines)) = entries.last_mut() {
+                data_lines.push(trimmed.to_owned());
+            }
+        }
+
+        let mut delete_pos = None;
+        for (idx, (n, _)) in entries.iter().enumerate() {
+            if n == filename {
+                if matched_seen == occurrence {
+                    delete_pos = Some(idx);
+                    break;
+                }
+                matched_seen += 1;
+            }
+        }
+
+        if let Some(pos) = delete_pos {
             entries.remove(pos);
             removed = true;
             if entries.is_empty() {
                 remove_sec_idx = Some(sec_idx);
             } else {
-                raw.lines.clear();
+                raw.lines = leading_comments;
                 for (n, data_lines) in entries {
-                    raw.lines.push(format!("{} {n}", kind.header_prefix()));
+                    raw.lines.push(format!("{prefix} {n}"));
                     raw.lines.extend(data_lines);
                 }
             }
@@ -1407,6 +1483,74 @@ mod tests {
             reverted,
             vec!["existing.ttf".to_owned()],
             "1 undo step must revert all 3 attached fonts while keeping pre-existing attachment"
+        );
+    }
+
+    #[test]
+    fn attachments_guard_dos_device_names_skip_comments_empty_headers_and_preserve_comments() {
+        for bad in ["CON.ttf", "nul", "LPT1.png", "prn", "COM9.otf", "AUX.ico"] {
+            let safe = sanitize_attachment_filename(bad);
+            assert!(
+                !is_windows_reserved_dos_device(&safe),
+                "DOS device stem {bad:?} was not neutralized: got {safe:?}"
+            );
+            assert!(
+                safe.starts_with('_'),
+                "expected safe prefix for {bad:?}, got {safe:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_attachment_filename("normal_CON.ttf"),
+            "normal_CON.ttf"
+        );
+
+        let mut script = ScriptFile::new_default();
+        let encoded_a = ass_uuencode(b"alpha");
+        let encoded_b = ass_uuencode(b"beta");
+        let mut lines = vec![
+            "; header comment preserved".to_owned(),
+            "fontname:   ".to_owned(),
+            "fontname: Dup.ttf".to_owned(),
+            "; inline payload comment ignored".to_owned(),
+        ];
+        lines.extend(encoded_a);
+        lines.push("fontname: Dup.ttf".to_owned());
+        lines.extend(encoded_b);
+        script.sections.push(Section::Fonts(RawSection {
+            header: "[Fonts]".to_owned(),
+            lines,
+        }));
+
+        let list = list_attachments(&script);
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Font, "Dup.ttf")
+                .expect("comment line ignored during uudecode"),
+            b"alpha"
+        );
+
+        assert!(delete_attachment_occurrence(
+            &mut script,
+            AttachmentKind::Font,
+            "Dup.ttf",
+            1
+        ));
+        let fonts_sec = script
+            .sections
+            .iter()
+            .find_map(|s| match s {
+                Section::Fonts(r) => Some(r),
+                _ => None,
+            })
+            .expect("fonts section kept");
+        assert_eq!(
+            fonts_sec.lines.first().map(String::as_str),
+            Some("; header comment preserved")
+        );
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Font, "Dup.ttf")
+                .expect("remaining attachment still valid"),
+            b"alpha"
         );
     }
 }

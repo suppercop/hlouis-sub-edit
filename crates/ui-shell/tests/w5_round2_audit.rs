@@ -380,24 +380,67 @@ fn toolbar_buttons_expose_accesskit_labels_and_invoke_commands() {
     let mut harness = make_harness(&shell);
     harness.run();
 
-    // Spot-check buttons across the 27-icon, 7-cluster main toolbar.
+    // Spot-check buttons across the 25-icon, 6-cluster main toolbar (W17-16).
     for label in [
         "New subtitles (Ctrl+N)",
         "Open subtitles (Ctrl+O)",
         "Save subtitles (Ctrl+S)",
+        "Jump to... (Ctrl+G)",
         "Jump Video to Start (Ctrl+1)",
-        "Save Video Screenshot (with Subtitles)",
+        "Snap Start to Video (Ctrl+3)",
+        "Shift to Current Frame (Ctrl+6)",
+        "Shift Times (Ctrl+I)",
+        "Timing Post-Processor",
         "Undo (Ctrl+Z)",
         "Find & Replace (Ctrl+H)",
         "Styles Manager",
+        "Script Properties",
+        "Fonts Collector",
         "Spell Checker",
-        "Shift Times (Ctrl+I)",
+        "Resample Resolution",
+        "Automation Manager",
+        "Apply Karaoke Template",
         "Sign & Motion Tracker",
-        "Apply Karaoke Templates",
+        "Cycle Tag Hiding Mode: Simplify Tags",
         "Preferences (Alt+O)",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
     }
+
+    // Clicking button #24 via AccessKit cycles Simplify Tags -> Hide Tags -> Show Tags -> Simplify Tags.
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Simplify Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Hide Tags",
+    );
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Hide Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Show Tags",
+    );
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Cycle Tag Hiding Mode: Show Tags",
+        )
+        .click();
+    harness.run();
+    let _ = harness.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Cycle Tag Hiding Mode: Simplify Tags",
+    );
 
     // Clicking the Preferences toolbar button via AccessKit opens the Preferences dialog.
     harness

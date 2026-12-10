@@ -8,9 +8,8 @@
 //! - ASS `{...}` override tags stripped, `\N`/`\n` -> `\r\n`, `\h` -> space.
 
 use crate::SubtitleFormatError;
-use crate::encore::normalize_ass_line_breaks_into;
 use crate::non_ass::{SmpteRate, recombine_dialogues};
-use crate::txt::strip_ass_tags_into;
+use crate::txt::strip_ass_blocks_with_breaks_into;
 use ass_core::ScriptFile;
 use ass_core::tags::{OverrideItem, TextBlock, parse_text_blocks};
 use std::fmt::Write as _;
@@ -87,7 +86,6 @@ fn write_transtation_with_rate(script: &ScriptFile, rate: SmpteRate) -> String {
     let cues = recombine_dialogues(script);
     let mut out = String::with_capacity(16 + cues.len() * 64);
     out.push('\u{FEFF}');
-    let mut stripped = String::with_capacity(128);
     let mut clean = String::with_capacity(128);
     let mut wrote_any = false;
     let mut iter = cues.iter().peekable();
@@ -109,8 +107,7 @@ fn write_transtation_with_rate(script: &ScriptFile, rate: SmpteRate) -> String {
         let [eh, em, es, ef] = rate.frames_to_smpte(end_frame);
         let (valign, halign, italic) = transtation_flags(script, ev.style, ev.text);
 
-        strip_ass_tags_into(ev.text, &mut stripped);
-        normalize_ass_line_breaks_into(&stripped, &mut clean);
+        strip_ass_blocks_with_breaks_into(ev.text, "\r\n", false, &mut clean);
 
         let _ = write!(
             out,

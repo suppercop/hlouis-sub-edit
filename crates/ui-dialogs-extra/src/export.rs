@@ -10,7 +10,6 @@ use egui::{
     Align, Color32, CornerRadius, Galley, Key, Modifiers, Role, ScrollArea, Sense, Shape,
     TextStyle, Ui, Vec2, WidgetInfo, epaint::RectShape,
 };
-use encoding_rs::Encoding;
 use frame_tools::{
     FastCfrScale, map_event_times_transform, transform_framerate_in_place, transform_text_time_tags,
 };
@@ -22,7 +21,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use styles_catalog::find_unused_styles;
-use subtitle_formats::{SubtitleFormat, WriteOptions, write_subtitle_bytes, write_subtitle_text};
+use subtitle_formats::{
+    SubtitleFormat, WriteOptions, write_subtitle_bytes, write_subtitle_bytes_with_bom,
+    write_subtitle_text,
+};
 use ui_theme::GalleyEpoch;
 
 /// Output subtitle format for Export.
@@ -197,9 +199,13 @@ pub struct ExportFilterItem {
 /// Text encodings available in the Export dialog (`Unicode (UTF-8)` default).
 pub const EXPORT_ENCODINGS: &[(&str, &str)] = &[
     ("Unicode (UTF-8)", "UTF-8"),
+    ("Local", "Local"),
     ("Unicode (UTF-16LE)", "UTF-16LE"),
     ("Unicode (UTF-16BE)", "UTF-16BE"),
+    ("Unicode (UTF-32LE)", "UTF-32LE"),
+    ("Unicode (UTF-32BE)", "UTF-32BE"),
     ("Windows-1258 (Vietnamese)", "windows-1258"),
+    ("Vietnamese (VISCII)", "VISCII"),
     ("Windows-1252 (Western European)", "windows-1252"),
     ("Shift_JIS (Japanese)", "Shift_JIS"),
     ("GB18030 (Simplified Chinese)", "GB18030"),
@@ -437,8 +443,101 @@ pub fn clean_tags_in_place(script: &mut ScriptFile) -> usize {
     modified
 }
 
-/// Replaces undefined style references on events with `"Default"` (matching Aegisub's
-/// `src/export_fixstyle.cpp`), returning the number of fixed lines.
+fn is_vsfiltermod_rnd_tag(tag: &[u8]) -> bool {
+    tag.len() >= 3
+        && tag[0] == b'r'
+        && tag[1] == b'n'
+        && tag[2] == b'd'
+        && (tag.len() == 3
+            || matches!(
+                tag[3],
+                b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b's' | b'S' | b'0'
+                    ..=b'9' | b'-' | b'+' | b'.' | b' ' | b'\t'
+            ))
+}
+
+fn rewrite_missing_reset_tags(
+    text: &str,
+    defined: &HashSet<String>,
+    fallback: &str,
+) -> Option<String> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'{') || !text.contains("\\r") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied_until = 0usize;
+    let mut modified = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let Some(rel_close) = text[i + 1..].find('}') else {
+            break;
+        };
+        let block_end = i + 1 + rel_close;
+        let mut j = i + 1;
+        let mut paren_depth = 0usize;
+        while j < block_end {
+            match bytes[j] {
+                b'(' => {
+                    paren_depth = paren_depth.saturating_add(1);
+                    j += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    j += 1;
+                }
+                b'\\' => {
+                    let tag_start = j + 1;
+                    let mut k = tag_start;
+                    while k < block_end {
+                        let b = bytes[k];
+                        if b == b'\\' || b == b'(' || (paren_depth > 0 && b == b')') {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    let tag_bytes = &bytes[tag_start..k];
+                    if tag_bytes.len() > 1
+                        && tag_bytes[0] == b'r'
+                        && !is_vsfiltermod_rnd_tag(tag_bytes)
+                    {
+                        let style_raw = &text[tag_start + 1..k];
+                        let key = style_raw
+                            .trim()
+                            .trim_start_matches('*')
+                            .to_ascii_lowercase();
+                        if !key.is_empty() && !defined.contains(&key) {
+                            out.push_str(&text[copied_until..=tag_start]);
+                            out.push_str(fallback);
+                            copied_until = k;
+                            modified = true;
+                        }
+                    }
+                    j = k;
+                }
+                _ => {
+                    j += 1;
+                }
+            }
+        }
+        i = block_end + 1;
+    }
+
+    if !modified {
+        return None;
+    }
+    out.push_str(&text[copied_until..]);
+    Some(out)
+}
+
+/// Replaces undefined style references on events and inline `\rMissingStyle` override tags
+/// with `"Default"` (matching Aegisub's `src/export_fixstyle.cpp`), returning the number of
+/// fixed lines (`H10B-10`).
 pub fn fix_styles_in_place(script: &mut ScriptFile) -> usize {
     let defined: HashSet<String> = script
         .styles()
@@ -449,9 +548,17 @@ pub fn fix_styles_in_place(script: &mut ScriptFile) -> usize {
         return 0;
     };
     for ev in ev_sec.events_mut() {
+        let mut line_fixed = false;
         let key = ev.style().trim_start_matches('*').to_ascii_lowercase();
         if !defined.contains(&key) {
             ev.set_style("Default");
+            line_fixed = true;
+        }
+        if let Some(updated_text) = rewrite_missing_reset_tags(ev.text(), &defined, "Default") {
+            ev.set_text(updated_text);
+            line_fixed = true;
+        }
+        if line_fixed {
             fixed += 1;
         }
     }
@@ -953,6 +1060,13 @@ pub fn apply_export_filters_with_runners(
     )
 }
 
+/// Ordered slot inside the Export dialog's unified filter pipeline (`H10B-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportPipelineSlot {
+    Builtin(ExportFilterKind),
+    Automation(String),
+}
+
 fn apply_export_filters_inner(
     script: &ScriptFile,
     filters: &[ExportFilterItem],
@@ -962,37 +1076,115 @@ fn apply_export_filters_inner(
     catalog: Option<&Catalog>,
     runners: &mut ExportFilterRunners<'_>,
 ) -> Result<(ScriptFile, ExportSummary), String> {
-    let mut effective_opts = opts.clone();
-    let fps_pos = filters
-        .iter()
-        .position(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
-    let any_earlier_filter = fps_pos.is_some_and(|pos| {
-        filters[..pos]
+    apply_export_filters_ordered_inner(
+        script,
+        filters,
+        automation_filters,
+        None,
+        opts,
+        timecodes,
+        catalog,
+        runners,
+    )
+}
+
+fn resolve_export_pipeline_order(
+    filters: &[ExportFilterItem],
+    automation_filters: &[ExportAutomationFilterEntry],
+    pipeline_order: Option<&[ExportPipelineSlot]>,
+) -> Vec<ExportPipelineSlot> {
+    let mut resolved_order: Vec<ExportPipelineSlot> = Vec::new();
+    if let Some(order) = pipeline_order
+        && !order.is_empty()
+    {
+        resolved_order.extend(order.iter().cloned());
+        return resolved_order;
+    }
+    for item in filters {
+        resolved_order.push(ExportPipelineSlot::Builtin(item.kind));
+    }
+    if automation_filters.is_sorted_by(|a, b| a.priority >= b.priority) {
+        for entry in automation_filters {
+            resolved_order.push(ExportPipelineSlot::Automation(entry.id.clone()));
+        }
+    } else {
+        let mut ordered: Vec<(usize, i32)> = automation_filters
             .iter()
-            .any(|f| f.enabled && f.kind != ExportFilterKind::TransformFramerate)
+            .enumerate()
+            .map(|(i, e)| (i, e.priority))
+            .collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, _) in ordered {
+            resolved_order.push(ExportPipelineSlot::Automation(
+                automation_filters[idx].id.clone(),
+            ));
+        }
+    }
+    resolved_order
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_export_filters_ordered_inner(
+    script: &ScriptFile,
+    filters: &[ExportFilterItem],
+    automation_filters: &[ExportAutomationFilterEntry],
+    pipeline_order: Option<&[ExportPipelineSlot]>,
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+    catalog: Option<&Catalog>,
+    runners: &mut ExportFilterRunners<'_>,
+) -> Result<(ScriptFile, ExportSummary), String> {
+    let resolved_order = resolve_export_pipeline_order(filters, automation_filters, pipeline_order);
+
+    let is_slot_enabled = |slot: &ExportPipelineSlot| -> bool {
+        match slot {
+            ExportPipelineSlot::Builtin(kind) => filters
+                .iter()
+                .find(|f| f.kind == *kind)
+                .is_some_and(|f| f.enabled),
+            ExportPipelineSlot::Automation(id) => automation_filters
+                .iter()
+                .find(|a| a.id == *id)
+                .is_some_and(|a| a.enabled),
+        }
+    };
+
+    let mut effective_opts = opts.clone();
+    let fps_pos = resolved_order.iter().position(|s| {
+        matches!(
+            s,
+            ExportPipelineSlot::Builtin(ExportFilterKind::TransformFramerate)
+        ) && is_slot_enabled(s)
     });
-    // Use fused fast transform path when TransformFramerate is not ordered after other filters.
+    let any_earlier_filter = fps_pos.is_some_and(|pos| {
+        resolved_order[..pos].iter().any(|s| {
+            !matches!(
+                s,
+                ExportPipelineSlot::Builtin(ExportFilterKind::TransformFramerate)
+            ) && is_slot_enabled(s)
+        })
+    });
+    // Use fused fast transform path when TransformFramerate is not ordered after other enabled filters.
     effective_opts.framerate.enabled = fps_pos.is_some() && !any_earlier_filter;
 
-    let (out, mut summary, err) =
+    let (mut out, mut summary, err) =
         build_exported_script_inner_localized(script, &effective_opts, timecodes, catalog);
     if let Some(msg) = err {
         return Err(msg);
     }
-    let mut out = out;
 
-    for item in filters {
-        if !item.enabled {
+    for slot in &resolved_order {
+        if !is_slot_enabled(slot) {
             continue;
         }
-        match item.kind {
-            ExportFilterKind::CleanTags => {
+        match slot {
+            ExportPipelineSlot::Builtin(ExportFilterKind::CleanTags) => {
                 let _ = clean_tags_in_place(&mut out);
             }
-            ExportFilterKind::FixStyles => {
+            ExportPipelineSlot::Builtin(ExportFilterKind::FixStyles) => {
                 let _ = fix_styles_in_place(&mut out);
             }
-            ExportFilterKind::KaraokeTemplate => {
+            ExportPipelineSlot::Builtin(ExportFilterKind::KaraokeTemplate) => {
                 if let Some(runner) = runners.run_karaoke_template.as_deref_mut() {
                     runner(&mut out)?;
                 } else {
@@ -1004,7 +1196,7 @@ fn apply_export_filters_inner(
                         .map_err(|e| e.to_string())?;
                 }
             }
-            ExportFilterKind::TransformFramerate => {
+            ExportPipelineSlot::Builtin(ExportFilterKind::TransformFramerate) => {
                 if any_earlier_filter {
                     let mut fps_only = effective_opts.clone();
                     fps_only.framerate.enabled = true;
@@ -1017,11 +1209,12 @@ fn apply_export_filters_inner(
                     out = transformed;
                 }
             }
+            ExportPipelineSlot::Automation(id) => {
+                if let Some(runner) = runners.run_automation_filter.as_deref_mut() {
+                    runner(id, &mut out)?;
+                }
+            }
         }
-    }
-
-    if let Some(runner) = runners.run_automation_filter.as_deref_mut() {
-        run_automation_filters_in_order(automation_filters, &mut out, runner)?;
     }
 
     summary.output_events = out
@@ -1034,42 +1227,17 @@ fn apply_export_filters_inner(
     Ok((out, summary))
 }
 
-fn run_automation_filters_in_order<
-    F: FnMut(&str, &mut ScriptFile) -> Result<(), String> + ?Sized,
->(
-    automation_filters: &[ExportAutomationFilterEntry],
-    out: &mut ScriptFile,
-    runner: &mut F,
-) -> Result<(), String> {
-    if automation_filters.is_empty() {
-        return Ok(());
-    }
-    if automation_filters.is_sorted_by(|a, b| a.priority >= b.priority) {
-        for entry in automation_filters {
-            if entry.enabled {
-                runner(&entry.id, out)?;
-            }
-        }
-    } else {
-        let mut ordered: Vec<(usize, i32)> = automation_filters
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.enabled)
-            .map(|(i, e)| (i, e.priority))
-            .collect();
-        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (idx, _) in ordered {
-            runner(&automation_filters[idx].id, out)?;
-        }
-    }
-    Ok(())
-}
-
 fn resolve_export_encoding_label(encoding_label: &str) -> &str {
-    EXPORT_ENCODINGS
+    if let Some(&(_, code)) = EXPORT_ENCODINGS
         .iter()
         .find(|&&(disp, _)| disp.eq_ignore_ascii_case(encoding_label))
-        .map_or(encoding_label, |&(_, code)| code)
+    {
+        return code;
+    }
+    crate::encoding::ENCODING_CHOICES
+        .iter()
+        .find(|&&(_, disp)| disp.eq_ignore_ascii_case(encoding_label))
+        .map_or(encoding_label, |&(code, _)| code)
 }
 
 fn serialize_in_format(
@@ -1099,7 +1267,58 @@ fn serialize_bytes_in_format(
         encoding: resolve_export_encoding_label(encoding_label).to_owned(),
         microdvd_fps: fps,
     };
-    write_subtitle_bytes(script, format.to_subtitle_format(), &opts).map_err(|e| e.to_string())
+    write_subtitle_bytes_with_bom(script, format.to_subtitle_format(), &opts, script.has_bom)
+        .map_err(|e| e.to_string())
+}
+
+/// Maps each dialogue timestamp through variable-framerate `timecodes` onto a constant `ref_fps`
+/// timeline so `write_microdvd(..., ref_fps)` produces exact VFR frame indices `{start}{end}` (`H10B-03`).
+fn apply_microdvd_vfr_timestamps(script: &ScriptFile, tc: &Timecodes, ref_fps: f64) -> ScriptFile {
+    let safe_fps = if ref_fps.is_finite() && ref_fps > 0.0 {
+        ref_fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    let mut out = script.clone();
+    let Some(ev_sec) = out.events_section_mut() else {
+        return out;
+    };
+    let start_frame_to_ass_cs = |frame: u32| -> AssTime {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cs = ((f64::from(frame) * 100.0) / safe_fps + 1e-9)
+            .floor()
+            .max(0.0) as u32;
+        AssTime::from_cs(cs)
+    };
+    let end_frame_to_ass_cs = |frame: u32| -> AssTime {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cs = ((f64::from(frame) * 100.0) / safe_fps - 1e-9)
+            .ceil()
+            .max(0.0) as u32;
+        AssTime::from_cs(cs)
+    };
+    for ev in ev_sec.events_mut() {
+        let s_ms = i64::from(ev.start().as_cs()) * 10;
+        let e_ms = i64::from(ev.end().as_cs()) * 10;
+        let s_frame = tc.time_ms_to_frame(s_ms, TimeType::Start);
+        let e_frame = tc.time_ms_to_frame(e_ms, TimeType::End).max(s_frame);
+        let start_t = start_frame_to_ass_cs(s_frame);
+        let end_t = end_frame_to_ass_cs(e_frame).max(start_t);
+        ev.set_start(start_t);
+        ev.set_end(end_t);
+    }
+    out
+}
+
+/// Strictly encodes `text` using the Export dialog `encoding_label` and optional `has_bom`,
+/// returning an explicit error if characters cannot be represented in the target charset (`H10B-03`).
+pub fn try_encode_export_text(
+    text: &str,
+    encoding_label: &str,
+    has_bom: bool,
+) -> Result<Vec<u8>, String> {
+    let resolved = resolve_export_encoding_label(encoding_label);
+    subtitle_formats::encode_text_strict(text, resolved, has_bom).map_err(|e| e.to_string())
 }
 
 /// Encodes ASS text for saving using `encoding_label` while honoring `has_bom`.
@@ -1111,32 +1330,15 @@ pub fn encode_ass_for_save(text: &str, encoding_label: &str, has_bom: bool) -> (
     subtitle_formats::encode_text_for_save(text, resolved, has_bom)
 }
 
-/// Encodes `text` using the selected Export dialog encoding display label.
+/// Encodes `text` using the selected Export dialog encoding display label, checking `had_errors`
+/// and decomposing Vietnamese for Windows-1258. Callers needing explicit failure on unmappable
+/// characters should call [`try_encode_export_text`].
 #[must_use]
 pub fn encode_export_text(text: &str, encoding_label: &str) -> Vec<u8> {
-    let whatwg = resolve_export_encoding_label(encoding_label);
-    if whatwg.eq_ignore_ascii_case("UTF-8") {
-        return text.as_bytes().to_vec();
-    }
-    if whatwg.eq_ignore_ascii_case("UTF-16LE") {
-        let mut out = Vec::with_capacity(2 + text.len() * 2);
-        out.extend_from_slice(&[0xFF, 0xFE]);
-        for u in text.encode_utf16() {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        return out;
-    }
-    if whatwg.eq_ignore_ascii_case("UTF-16BE") {
-        let mut out = Vec::with_capacity(2 + text.len() * 2);
-        out.extend_from_slice(&[0xFE, 0xFF]);
-        for u in text.encode_utf16() {
-            out.extend_from_slice(&u.to_be_bytes());
-        }
-        return out;
-    }
-    let enc = Encoding::for_label(whatwg.as_bytes()).unwrap_or(encoding_rs::UTF_8);
-    let (cow, _, _) = enc.encode(text);
-    cow.into_owned()
+    let has_bom = text.starts_with('\u{FEFF}');
+    let resolved = resolve_export_encoding_label(encoding_label);
+    let (bytes, _) = subtitle_formats::encode_text_for_save(text, resolved, has_bom);
+    bytes
 }
 
 /// Builds a transformed & cleaned clone of `script` (CFR->CFR only) without mutating the active document.
@@ -1313,6 +1515,8 @@ pub struct ExportDialogState {
     pub pending_microdvd: Option<PendingMicroDvdExport>,
     /// When `true` (headless/tests), disables spawning native `rfd` save dialogs.
     pub headless_no_rfd: bool,
+    /// Unified interleaved order across built-in and Automation 4 export filters (`H10B-02`).
+    pub pipeline_order: Vec<ExportPipelineSlot>,
 }
 
 impl Default for ExportDialogState {
@@ -1343,22 +1547,99 @@ impl Default for ExportDialogState {
             status_message: None,
             pending_microdvd: None,
             headless_no_rfd: false,
+            pipeline_order: Vec::new(),
         }
     }
 }
 
 impl ExportDialogState {
+    fn sync_pipeline_order(&mut self) {
+        if self.pipeline_order.is_empty() {
+            self.pipeline_order = self
+                .filters
+                .iter()
+                .map(|f| ExportPipelineSlot::Builtin(f.kind))
+                .chain(
+                    self.automation_filters
+                        .iter()
+                        .map(|a| ExportPipelineSlot::Automation(a.id.clone())),
+                )
+                .collect();
+            return;
+        }
+        let filters = &self.filters;
+        let autos = &self.automation_filters;
+        self.pipeline_order.retain(|slot| match slot {
+            ExportPipelineSlot::Builtin(k) => filters.iter().any(|f| f.kind == *k),
+            ExportPipelineSlot::Automation(id) => autos.iter().any(|a| a.id == *id),
+        });
+        for f in filters {
+            let slot = ExportPipelineSlot::Builtin(f.kind);
+            if !self.pipeline_order.contains(&slot) {
+                self.pipeline_order.push(slot);
+            }
+        }
+        for a in autos {
+            let slot = ExportPipelineSlot::Automation(a.id.clone());
+            if !self.pipeline_order.contains(&slot) {
+                self.pipeline_order.push(slot);
+            }
+        }
+    }
+
+    /// Returns the active unified execution/display order across built-in and Automation filters.
+    #[must_use]
+    pub fn pipeline_order(&self) -> &[ExportPipelineSlot] {
+        &self.pipeline_order
+    }
+
+    /// Moves the currently selected filter one step earlier or later across the unified pipeline.
+    pub fn move_selected_filter(&mut self, up: bool) -> bool {
+        self.sync_pipeline_order();
+        let len = self.pipeline_order.len();
+        if len == 0 || self.selected_filter >= len {
+            return false;
+        }
+        let target = if up {
+            if self.selected_filter == 0 {
+                return false;
+            }
+            self.selected_filter - 1
+        } else {
+            if self.selected_filter + 1 >= len {
+                return false;
+            }
+            self.selected_filter + 1
+        };
+        if let (ExportPipelineSlot::Builtin(a_kind), ExportPipelineSlot::Builtin(b_kind)) = (
+            &self.pipeline_order[self.selected_filter],
+            &self.pipeline_order[target],
+        ) && let (Some(ai), Some(bi)) = (
+            self.filters.iter().position(|f| f.kind == *a_kind),
+            self.filters.iter().position(|f| f.kind == *b_kind),
+        ) {
+            self.filters.swap(ai, bi);
+        }
+        self.pipeline_order.swap(self.selected_filter, target);
+        self.selected_filter = target;
+        true
+    }
+
     /// Stably sorts [`Self::automation_filters`] by descending `priority`, preserving
     /// registration order on equal priorities.
     pub fn sort_automation_filters(&mut self) {
         self.automation_filters
             .sort_by_key(|entry| std::cmp::Reverse(entry.priority));
+        self.pipeline_order.clear();
+        self.sync_pipeline_order();
     }
 
     /// Replaces [`Self::automation_filters`] and sorts them by descending `priority`.
     pub fn set_automation_filters(&mut self, mut entries: Vec<ExportAutomationFilterEntry>) {
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
         self.automation_filters = entries;
+        self.pipeline_order.clear();
+        self.sync_pipeline_order();
     }
 
     /// Registers or updates one [`ExportAutomationFilterEntry`] and maintains descending
@@ -1411,10 +1692,12 @@ impl ExportDialogState {
     ) -> Result<ExportSummary, String> {
         let fmt = format_from_path(dest, self.options.format);
         self.options.format = fmt;
-        let (transformed, summary) = match apply_export_filters_inner(
+        self.sync_pipeline_order();
+        let (transformed, summary) = match apply_export_filters_ordered_inner(
             script,
             &self.filters,
             &self.automation_filters,
+            Some(&self.pipeline_order),
             &self.options,
             timecodes,
             Some(catalog),
@@ -1426,14 +1709,22 @@ impl ExportDialogState {
                 return Err(err);
             }
         };
-        let fps = if fmt == ExportFormat::MicroDvd {
-            timecodes.map_or(self.options.framerate.output_fps, estimate_video_fps)
+        let (final_script, fps) = if fmt == ExportFormat::MicroDvd {
+            if let Some(tc) = timecodes {
+                let ref_fps = estimate_video_fps(tc);
+                (
+                    apply_microdvd_vfr_timestamps(&transformed, tc, ref_fps),
+                    ref_fps,
+                )
+            } else {
+                (transformed, self.options.framerate.output_fps)
+            }
         } else {
-            self.options.framerate.output_fps
+            (transformed, self.options.framerate.output_fps)
         };
         write_exported_bytes_result(
             &mut self.status_message,
-            &transformed,
+            &final_script,
             summary.output_events,
             ExportWriteTarget {
                 fmt,
@@ -1558,14 +1849,28 @@ pub fn confirm_pending_microdvd_export(
     let Some(pending) = state.pending_microdvd.take() else {
         return ExportDialogAction::None;
     };
-    let chosen_fps = EXPORT_MICRODVD_FPS_CHOICES
+    let explicit_fps = EXPORT_MICRODVD_FPS_CHOICES
         .get(pending.fps_index)
-        .and_then(|c| c.1)
-        .or_else(|| timecodes.map(estimate_video_fps))
-        .unwrap_or(24_000.0 / 1_001.0);
+        .and_then(|c| c.1);
+    let (chosen_fps, mapped_script) = if let Some(fps) = explicit_fps {
+        (fps, None)
+    } else if let Some(tc) = timecodes {
+        let ref_fps = estimate_video_fps(tc);
+        (
+            ref_fps,
+            Some(apply_microdvd_vfr_timestamps(
+                &pending.transformed,
+                tc,
+                ref_fps,
+            )),
+        )
+    } else {
+        (24_000.0 / 1_001.0, None)
+    };
+    let target_script = mapped_script.as_ref().unwrap_or(&pending.transformed);
     write_exported_bytes(
         &mut state.status_message,
-        &pending.transformed,
+        target_script,
         pending.summary.output_events,
         ExportWriteTarget {
             fmt: ExportFormat::MicroDvd,
@@ -1615,10 +1920,12 @@ fn trigger_native_export(
     if let Some(dest) = dlg.save_file() {
         let fmt = format_from_path(&dest, state.options.format);
         state.options.format = fmt;
-        match apply_export_filters_inner(
+        state.sync_pipeline_order();
+        match apply_export_filters_ordered_inner(
             script,
             &state.filters,
             &state.automation_filters,
+            Some(&state.pipeline_order),
             &state.options,
             timecodes,
             Some(catalog),
@@ -1626,12 +1933,13 @@ fn trigger_native_export(
         ) {
             Ok((transformed, summary)) => {
                 if fmt == ExportFormat::MicroDvd {
+                    let default_fps_idx = if timecodes.is_some() { 0 } else { 2 };
                     state.pending_microdvd = Some(PendingMicroDvdExport {
                         dest,
                         transformed,
                         summary,
                         encoding_label: state.text_encoding.clone(),
-                        fps_index: 2,
+                        fps_index: default_fps_idx,
                     });
                     return ExportDialogAction::None;
                 }
@@ -1682,7 +1990,9 @@ struct StaticExportGalleys {
     output_lbl: Arc<Galley>,
     var_radio: Arc<Galley>,
     const_radio: Arc<Galley>,
+    input_vfr_chk: Arc<Galley>,
     reverse_chk: Arc<Galley>,
+    clean_info_chk: Arc<Galley>,
 }
 
 #[derive(Default)]
@@ -1691,6 +2001,10 @@ struct ExportUiCache {
     last_pass: u64,
     static_key: Option<StaticExportKey>,
     statics: Option<StaticExportGalleys>,
+    auto_key: Option<(u64, u32, Vec<String>)>,
+    auto_filter_galleys: Vec<(String, Arc<Galley>)>,
+    auto_desc_key: Option<(u64, Color32, String)>,
+    auto_desc_galley: Option<Arc<Galley>>,
 }
 
 thread_local! {
@@ -1766,9 +2080,16 @@ fn build_static_export_galleys(
         output_lbl: build("dlg-export-fps-output", "Output:", body_font, text_color),
         var_radio: build("dlg-export-fps-variable", "Variable", body_font, ph),
         const_radio: build("dlg-export-fps-constant", "Constant:", body_font, ph),
+        input_vfr_chk: build("dlg-export-fps-input-vfr", "Variable (VFR)", body_font, ph),
         reverse_chk: build(
             "dlg-export-fps-reverse",
             "Reverse transformation",
+            body_font,
+            ph,
+        ),
+        clean_info_chk: build(
+            "dlg-export-clean-script-info",
+            "Clean Script Info",
             body_font,
             ph,
         ),
@@ -1776,6 +2097,58 @@ fn build_static_export_galleys(
 }
 
 impl ExportUiCache {
+    fn sync_auto_filters(&mut self, ui: &Ui, autos: &[ExportAutomationFilterEntry]) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let body_font = TextStyle::Body.resolve(ui.style());
+        let body_bits = body_font.size.to_bits();
+        let need_rebuild = !matches!(
+            &self.auto_key,
+            Some((ep, b, names))
+                if *ep == epoch_gen
+                    && *b == body_bits
+                    && names.len() == autos.len()
+                    && names.iter().zip(autos.iter()).all(|(n, a)| n == &a.name)
+        );
+        if !need_rebuild {
+            return;
+        }
+        ui.ctx().fonts_mut(|f| {
+            self.auto_filter_galleys.clear();
+            for entry in autos {
+                let g =
+                    f.layout_no_wrap(entry.name.clone(), body_font.clone(), Color32::PLACEHOLDER);
+                self.auto_filter_galleys.push((entry.id.clone(), g));
+            }
+            self.auto_key = Some((
+                epoch_gen,
+                body_bits,
+                autos.iter().map(|a| a.name.clone()).collect(),
+            ));
+        });
+    }
+
+    fn sync_auto_desc(&mut self, ui: &Ui, desc: &str, text_color: Color32) -> Option<Arc<Galley>> {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        if let Some((ep, col, ref cached_desc)) = self.auto_desc_key
+            && ep == epoch_gen
+            && col == text_color
+            && cached_desc == desc
+        {
+            return self.auto_desc_galley.clone();
+        }
+        let body_font = TextStyle::Body.resolve(ui.style());
+        let galley = ui.ctx().fonts_mut(|f| {
+            f.layout(
+                desc.to_owned(),
+                body_font,
+                text_color,
+                EXPORT_DESC_WRAP_WIDTH,
+            )
+        });
+        self.auto_desc_key = Some((epoch_gen, text_color, desc.to_owned()));
+        self.auto_desc_galley = Some(Arc::clone(&galley));
+        Some(galley)
+    }
     fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
         let epoch_gen = self.epoch.sync(ui.ctx());
         let style = ui.style();
@@ -2053,55 +2426,66 @@ fn show_export_filter_rows(
     ui: &mut Ui,
     state: &mut ExportDialogState,
     st: &StaticExportGalleys,
+    auto_galleys: &[(String, Arc<Galley>)],
     box_w: f32,
     just_opened: bool,
 ) {
-    let base_len = state.filters.len();
+    state.sync_pipeline_order();
+    let pipeline_order = &state.pipeline_order;
     let filters = &mut state.filters;
+    let automation_filters = &mut state.automation_filters;
     let selected_filter = &mut state.selected_filter;
     let fps_enabled = &mut state.options.framerate.enabled;
-    for (idx, item) in filters.iter_mut().enumerate() {
-        let kind = item.kind;
+    for (idx, slot) in pipeline_order.iter().enumerate() {
         let is_sel = *selected_filter == idx;
-        let galley = &st.filter_labels[kind.cache_index()];
-        let (toggled, lbl_clicked) = fast_export_filter_row(
-            ui,
-            idx,
-            &mut item.enabled,
-            is_sel,
-            galley,
-            box_w,
-            just_opened && idx == 0,
-        );
-        if toggled {
-            *selected_filter = idx;
-            if kind == ExportFilterKind::TransformFramerate {
-                *fps_enabled = item.enabled;
+        match slot {
+            ExportPipelineSlot::Builtin(kind) => {
+                let Some(item) = filters.iter_mut().find(|f| f.kind == *kind) else {
+                    continue;
+                };
+                let galley = &st.filter_labels[kind.cache_index()];
+                let (toggled, lbl_clicked) = fast_export_filter_row(
+                    ui,
+                    idx,
+                    &mut item.enabled,
+                    is_sel,
+                    galley,
+                    box_w,
+                    just_opened && idx == 0,
+                );
+                if toggled {
+                    *selected_filter = idx;
+                    if *kind == ExportFilterKind::TransformFramerate {
+                        *fps_enabled = item.enabled;
+                    }
+                }
+                if lbl_clicked {
+                    *selected_filter = idx;
+                }
             }
-        }
-        if lbl_clicked {
-            *selected_filter = idx;
-        }
-    }
-    if !state.automation_filters.is_empty() {
-        let body_font = TextStyle::Body.resolve(ui.style());
-        for (offset, entry) in state.automation_filters.iter_mut().enumerate() {
-            let idx = base_len + offset;
-            let is_sel = *selected_filter == idx;
-            let galley = ui.ctx().fonts_mut(|f| {
-                f.layout_no_wrap(entry.name.clone(), body_font.clone(), Color32::PLACEHOLDER)
-            });
-            let (toggled, lbl_clicked) = fast_export_filter_row(
-                ui,
-                idx,
-                &mut entry.enabled,
-                is_sel,
-                &galley,
-                box_w,
-                just_opened && idx == 0,
-            );
-            if toggled || lbl_clicked {
-                *selected_filter = idx;
+            ExportPipelineSlot::Automation(id) => {
+                let Some(entry) = automation_filters.iter_mut().find(|a| a.id == *id) else {
+                    continue;
+                };
+                let galley_opt = auto_galleys
+                    .iter()
+                    .find(|(gid, _)| gid == id)
+                    .map(|(_, g)| g);
+                let Some(galley) = galley_opt else {
+                    continue;
+                };
+                let (toggled, lbl_clicked) = fast_export_filter_row(
+                    ui,
+                    idx,
+                    &mut entry.enabled,
+                    is_sel,
+                    galley,
+                    box_w,
+                    just_opened && idx == 0,
+                );
+                if toggled || lbl_clicked {
+                    *selected_filter = idx;
+                }
             }
         }
     }
@@ -2111,6 +2495,7 @@ fn show_export_filters_box(
     ui: &mut Ui,
     state: &mut ExportDialogState,
     st: &StaticExportGalleys,
+    auto_galleys: &[(String, Arc<Galley>)],
     just_opened: bool,
 ) {
     let avail_w = ui.available_width();
@@ -2121,7 +2506,7 @@ fn show_export_filters_box(
         let bg_slot = ui.painter().add(Shape::Noop);
         let top = ui.cursor().min;
         ui.add_space(4.0);
-        show_export_filter_rows(ui, state, st, avail_w, just_opened);
+        show_export_filter_rows(ui, state, st, auto_galleys, avail_w, just_opened);
         let min_bottom = top.y + 112.0;
         if ui.cursor().min.y < min_bottom {
             let _ = ui.allocate_exact_size(
@@ -2150,7 +2535,7 @@ fn show_export_filters_box(
                 .max_height(104.0)
                 .show(ui, |ui| {
                     let inner_w = ui.available_width();
-                    show_export_filter_rows(ui, state, st, inner_w, just_opened);
+                    show_export_filter_rows(ui, state, st, auto_galleys, inner_w, just_opened);
                 });
         });
     }
@@ -2161,24 +2546,19 @@ fn show_export_filter_buttons(
     state: &mut ExportDialogState,
     st: &StaticExportGalleys,
 ) {
-    let builtin_len = state.filters.len();
-    let can_up = state.selected_filter > 0 && state.selected_filter < builtin_len;
-    let can_down = builtin_len > 0 && state.selected_filter + 1 < builtin_len;
+    state.sync_pipeline_order();
+    let total_len = state.pipeline_order.len();
+    let can_up = state.selected_filter > 0 && state.selected_filter < total_len;
+    let can_down = total_len > 0 && state.selected_filter + 1 < total_len;
     let gap = ui.spacing().item_spacing.x;
     let col_w = ((ui.available_width() - gap * 3.0) * 0.25).max(40.0);
     let size = Vec2::new(col_w, 24.0);
     ui.horizontal(|ui| {
         if fast_fixed_button(ui, size, can_up, &st.btn_move_up) {
-            state
-                .filters
-                .swap(state.selected_filter, state.selected_filter - 1);
-            state.selected_filter -= 1;
+            let _ = state.move_selected_filter(true);
         }
         if fast_fixed_button(ui, size, can_down, &st.btn_move_down) {
-            state
-                .filters
-                .swap(state.selected_filter, state.selected_filter + 1);
-            state.selected_filter += 1;
+            let _ = state.move_selected_filter(false);
         }
         if fast_fixed_button(ui, size, true, &st.btn_select_all) {
             for item in &mut state.filters {
@@ -2205,30 +2585,18 @@ fn show_export_desc_box(
     ui: &mut Ui,
     state: &ExportDialogState,
     st: &StaticExportGalleys,
+    cached_auto_desc: Option<&Arc<Galley>>,
     text_color: Color32,
 ) {
-    let dynamic_desc = if let Some(auto_idx) =
-        state.selected_filter.checked_sub(state.filters.len())
-        && let Some(auto) = state.automation_filters.get(auto_idx)
-    {
-        let body_font = TextStyle::Body.resolve(ui.style());
-        Some(ui.ctx().fonts_mut(|f| {
-            f.layout(
-                auto.description.clone(),
-                body_font,
-                text_color,
-                EXPORT_DESC_WRAP_WIDTH,
-            )
-        }))
-    } else {
-        None
-    };
-    let desc_galley = dynamic_desc.as_ref().or_else(|| {
-        state
+    let selected_slot = state.pipeline_order.get(state.selected_filter);
+    let desc_galley = match selected_slot {
+        Some(ExportPipelineSlot::Automation(_)) => cached_auto_desc,
+        Some(ExportPipelineSlot::Builtin(kind)) => Some(&st.filter_descs[kind.cache_index()]),
+        None => state
             .filters
             .get(state.selected_filter)
-            .map(|sel| &st.filter_descs[sel.kind.cache_index()])
-    });
+            .map(|sel| &st.filter_descs[sel.kind.cache_index()]),
+    };
     let avail_w = ui.available_width();
     if let Some(g) = desc_galley
         && g.size().y <= 68.0
@@ -2284,19 +2652,33 @@ fn show_export_framerate_panel(
 
             ui.horizontal(|ui| {
                 let in_id = paint_galley_label_id(ui, &st.input_fps_lbl, text_color);
-                ui.add(
+                let in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
+                ui.add_enabled(
+                    !in_vfr,
                     egui::DragValue::new(&mut state.options.framerate.input_fps)
                         .speed(0.01)
                         .range(1.0..=240.0)
                         .max_decimals(3),
                 )
                 .labelled_by(in_id);
-                if fast_btn(ui, timecodes.is_some(), &st.from_video_btn)
+                if fast_btn(ui, timecodes.is_some() && !in_vfr, &st.from_video_btn)
                     && let Some(tc) = timecodes
                 {
                     state.options.framerate.input_fps = estimate_video_fps(tc);
                 }
             });
+            let mut in_vfr = state.options.framerate.mode == FramerateTransformMode::VfrToCfr;
+            if timecodes.is_some() {
+                let prev_in_vfr = in_vfr;
+                fast_checkbox(ui, &mut in_vfr, &st.input_vfr_chk);
+                if in_vfr != prev_in_vfr {
+                    state.options.framerate.mode = if in_vfr {
+                        FramerateTransformMode::VfrToCfr
+                    } else {
+                        FramerateTransformMode::CfrToCfr
+                    };
+                }
+            }
 
             ui.add_space(4.0);
             ui.horizontal_top(|ui| {
@@ -2308,8 +2690,10 @@ fn show_export_framerate_panel(
                     }
                     ui.horizontal(|ui| {
                         let is_const =
-                            state.options.framerate.mode == FramerateTransformMode::CfrToCfr;
-                        if fast_radio(ui, is_const, true, &st.const_radio) {
+                            state.options.framerate.mode != FramerateTransformMode::CfrToVfr;
+                        if fast_radio(ui, is_const, true, &st.const_radio)
+                            && state.options.framerate.mode == FramerateTransformMode::CfrToVfr
+                        {
                             state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
                         }
                         ui.add_enabled(
@@ -2327,6 +2711,53 @@ fn show_export_framerate_panel(
             fast_checkbox(ui, &mut state.options.framerate.reverse, &st.reverse_chk);
         });
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_microdvd_fps_list(
+    ui: &mut Ui,
+    pending: &mut PendingMicroDvdExport,
+    timecodes: Option<&Timecodes>,
+    from_video_lbl: &str,
+    just_opened: bool,
+    moved_by_key: bool,
+    confirm: &mut bool,
+) -> bool {
+    let mut list_row_focused = false;
+    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("hlouis_export_microdvd_fps_list")
+            .min_scrolled_height(175.0)
+            .max_height(190.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (idx, choice) in EXPORT_MICRODVD_FPS_CHOICES.iter().enumerate() {
+                    let lbl = if idx == 0 { from_video_lbl } else { choice.0 };
+                    let row_enabled = idx > 0 || timecodes.is_some();
+                    let selected = pending.fps_index == idx;
+                    let resp = ui
+                        .add_enabled_ui(row_enabled, |ui| ui.selectable_label(selected, lbl))
+                        .inner;
+                    if (just_opened || moved_by_key) && selected {
+                        resp.request_focus();
+                    }
+                    if resp.has_focus() {
+                        list_row_focused = true;
+                    }
+                    if moved_by_key && selected {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                    if row_enabled && resp.clicked() {
+                        pending.fps_index = idx;
+                    }
+                    if row_enabled && resp.double_clicked() {
+                        pending.fps_index = idx;
+                        *confirm = true;
+                    }
+                }
+            });
+    });
+    list_row_focused
 }
 
 fn show_microdvd_export_modal(
@@ -2358,7 +2789,8 @@ fn show_microdvd_export_modal(
     ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
 
     let count = EXPORT_MICRODVD_FPS_CHOICES.len();
-    pending.fps_index = pending.fps_index.min(count.saturating_sub(1));
+    let min_idx = usize::from(timecodes.is_none());
+    pending.fps_index = pending.fps_index.clamp(min_idx, count.saturating_sub(1));
     let mut confirm = false;
     let mut cancel = false;
 
@@ -2377,46 +2809,24 @@ fn show_microdvd_export_modal(
                 pending.fps_index = (pending.fps_index + 1).min(count - 1);
                 moved_by_key = true;
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-                pending.fps_index = pending.fps_index.saturating_sub(1);
+                pending.fps_index = pending.fps_index.saturating_sub(1).max(min_idx);
                 moved_by_key = true;
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-                pending.fps_index = 0;
+                pending.fps_index = min_idx;
                 moved_by_key = true;
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
                 pending.fps_index = count - 1;
                 moved_by_key = true;
             }
-            let mut list_row_focused = false;
-            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("hlouis_export_microdvd_fps_list")
-                    .min_scrolled_height(175.0)
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for (idx, choice) in EXPORT_MICRODVD_FPS_CHOICES.iter().enumerate() {
-                            let lbl = if idx == 0 { from_video_lbl } else { choice.0 };
-                            let selected = pending.fps_index == idx;
-                            let resp = ui.selectable_label(selected, lbl);
-                            if (just_opened || moved_by_key) && selected {
-                                resp.request_focus();
-                            }
-                            if resp.has_focus() {
-                                list_row_focused = true;
-                            }
-                            if moved_by_key && selected {
-                                resp.scroll_to_me(Some(Align::Center));
-                            }
-                            if resp.clicked() {
-                                pending.fps_index = idx;
-                            }
-                            if resp.double_clicked() {
-                                pending.fps_index = idx;
-                                confirm = true;
-                            }
-                        }
-                    });
-            });
+            let list_row_focused = show_microdvd_fps_list(
+                ui,
+                &mut pending,
+                timecodes,
+                from_video_lbl,
+                just_opened,
+                moved_by_key,
+                &mut confirm,
+            );
             handle_microdvd_footer_and_keys(
                 ui,
                 ok_lbl,
@@ -2529,18 +2939,31 @@ pub fn show_export_dialog_with_runners(
         state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
     }
 
+    state.sync_pipeline_order();
     EXPORT_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.sync(ui, catalog);
+        cache.sync_auto_filters(ui, &state.automation_filters);
         let cur_pass = ui.ctx().cumulative_pass_nr();
         let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
         cache.last_pass = cur_pass;
+        let strong_color = ui.visuals().strong_text_color();
+        let text_color = ui.visuals().text_color();
+        let auto_desc_str = match state.pipeline_order.get(state.selected_filter) {
+            Some(ExportPipelineSlot::Automation(id)) => state
+                .automation_filters
+                .iter()
+                .find(|a| a.id == *id)
+                .map(|a| a.description.clone()),
+            _ => None,
+        };
+        let cached_auto_desc = auto_desc_str
+            .as_deref()
+            .and_then(|d| cache.sync_auto_desc(ui, d, text_color));
         let Some(ref st) = cache.statics else {
             return;
         };
-
-        let strong_color = ui.visuals().strong_text_color();
-        let text_color = ui.visuals().text_color();
+        let auto_galleys = &cache.auto_filter_galleys;
 
         ui.add_enabled_ui(!has_submodal, |ui| {
             ui.horizontal_top(|ui| {
@@ -2549,12 +2972,25 @@ pub fn show_export_dialog_with_runners(
 
                     ui.group(|ui| {
                         let _ = paint_galley_label_id(ui, &st.filters_heading, strong_color);
-                        show_export_filters_box(ui, state, st, just_opened && !has_submodal);
+                        show_export_filters_box(
+                            ui,
+                            state,
+                            st,
+                            auto_galleys,
+                            just_opened && !has_submodal,
+                        );
                         ui.add_space(4.0);
                         show_export_filter_buttons(ui, state, st);
                         ui.add_space(4.0);
-                        show_export_desc_box(ui, state, st, text_color);
+                        show_export_desc_box(ui, state, st, cached_auto_desc.as_ref(), text_color);
                     });
+
+                    ui.add_space(4.0);
+                    fast_checkbox(
+                        ui,
+                        &mut state.options.clean_info.enabled,
+                        &st.clean_info_chk,
+                    );
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -3498,6 +3934,130 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(
             harness.query_by_label("Runs first").is_some(),
             "selected automation filter description must render in Export description box"
+        );
+    }
+
+    #[test]
+    fn export_fixes_inline_reset_tags_reorders_automation_before_clean_tags_preserves_bom_and_strictly_encodes()
+     {
+        // 1. H10B-10: fix_styles_in_place updates both ev.style and \rMissingStyle, ignoring \rnds.
+        let mut style_script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,GhostStyle,,0,0,0,,{\\rMissingInline\\rnds5\\t(0,100,\\rAlsoMissing)}Text\n",
+        )
+        .value;
+        let fixed = fix_styles_in_place(&mut style_script);
+        assert_eq!(fixed, 1);
+        let ev = style_script.events().next().expect("ev");
+        assert_eq!(ev.style(), "Default");
+        assert_eq!(ev.text(), r"{\rDefault\rnds5\t(0,100,\rDefault)}Text");
+
+        // 2. H10B-03: Strict encoding errors on unmappable chars and preserves UTF-8 BOM.
+        assert!(
+            try_encode_export_text(
+                "Tiếng Việt 日本語",
+                "Windows-1252 (Western European)",
+                false
+            )
+            .is_err(),
+            "unmappable characters in Windows-1252 must return Err instead of silent &#NNNN;"
+        );
+        let bom_bytes = try_encode_export_text("Hello", "Unicode (UTF-8)", true).expect("utf8 bom");
+        assert!(bom_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let mut bom_script = style_script.clone();
+        bom_script.has_bom = true;
+        let serialized_bom =
+            serialize_bytes_in_format(&bom_script, ExportFormat::Ass, 24.0, "Unicode (UTF-8)")
+                .expect("bom ass");
+        assert!(serialized_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        // 3. H10B-03: MicroDVD VFR export maps variable timecodes directly to VFR frame numbers.
+        let vfr_tc = Timecodes::from_vfr_ms(vec![0, 40, 80, 180, 280]).expect("vfr");
+        let vfr_script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.08,0:00:00.28,Default,,0,0,0,,VFR Line\n",
+        )
+        .value;
+        let mapped = apply_microdvd_vfr_timestamps(&vfr_script, &vfr_tc, 25.0);
+        let mapped_ev = mapped.events().next().expect("ev");
+        assert_eq!(mapped_ev.start().as_cs(), 8);
+        assert_eq!(mapped_ev.end().as_cs(), 12);
+        let microdvd_out =
+            serialize_in_format(&mapped, ExportFormat::MicroDvd, 25.0).expect("microdvd serialize");
+        assert!(
+            microdvd_out.contains("{2}{3}VFR Line"),
+            "VFR [80ms, 280ms) must export inclusive frames {{2}}{{3}}, got: {microdvd_out}"
+        );
+
+        // 4. H10B-02: Reordering Automation filter before CleanTags runs Automation first!
+        let mut exp = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        exp.filters[2].enabled = true; // CleanTags
+        exp.set_automation_filters(vec![ExportAutomationFilterEntry {
+            id: "auto.preclean".to_owned(),
+            name: "Pre-Clean".to_owned(),
+            description: "Inserts {} tag".to_owned(),
+            priority: 10,
+            enabled: true,
+        }]);
+        exp.selected_filter = 4; // auto filter
+        assert!(exp.move_selected_filter(true)); // moves above FixStyles (pos 3)
+        assert!(exp.move_selected_filter(true)); // moves above CleanTags (pos 2)
+        let mut ran_before_clean = false;
+        let dir = std::env::temp_dir().join("hlouis_w17_export_order.ass");
+        let _ = fs::remove_file(&dir);
+        let mut auto_cb = |_id: &str, s: &mut ScriptFile| -> Result<(), String> {
+            let ev_mut = s
+                .events_section_mut()
+                .expect("events")
+                .events_mut()
+                .next()
+                .expect("ev");
+            ev_mut.set_text(format!("{{}}{}", ev_mut.text()));
+            ran_before_clean = true;
+            Ok(())
+        };
+        exp.execute_export_with_runners(
+            &style_script,
+            &dir,
+            None,
+            &Catalog::for_locale(i18n_catalog::Locale::En),
+            ExportFilterRunners {
+                run_automation_filter: Some(&mut auto_cb),
+                ..ExportFilterRunners::default()
+            },
+        )
+        .expect("ordered export");
+        assert!(ran_before_clean);
+        let written = fs::read_to_string(&dir).expect("read exported");
+        let _ = fs::remove_file(&dir);
+        assert!(
+            !written.contains("{}"),
+            "CleanTags running AFTER reordered Automation filter must strip the injected {{}}"
+        );
+    }
+
+    #[test]
+    fn microdvd_vfr_export_preserves_ntsc_frames_without_centisecond_drift() {
+        let ntsc_vfr_ms: Vec<i64> = vec![0, 42, 83, 125, 167, 209, 300, 400];
+        let ntsc_tc = Timecodes::from_vfr_ms(ntsc_vfr_ms).expect("ntsc vfr");
+        let ntsc_script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.20,0:00:00.40,Default,,0,0,0,,NTSC VFR\n",
+        )
+        .value;
+        let ntsc_fps = 24_000.0 / 1_001.0;
+        let ntsc_mapped = apply_microdvd_vfr_timestamps(&ntsc_script, &ntsc_tc, ntsc_fps);
+        let ntsc_sub = serialize_in_format(&ntsc_mapped, ExportFormat::MicroDvd, ntsc_fps)
+            .expect("ntsc microdvd");
+        assert!(
+            ntsc_sub.contains("{5}{6}NTSC VFR"),
+            "NTSC VFR [200ms, 400ms) must export exact frames {{5}}{{6}}, got: {ntsc_sub}"
         );
     }
 }

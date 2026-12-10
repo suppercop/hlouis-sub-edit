@@ -565,9 +565,8 @@ impl std::fmt::Debug for MacroSession {
 
 fn parse_lua_selection_return(
     ret_vals: MultiValue,
-) -> Result<(Vec<isize>, Option<isize>), AutomationError> {
+) -> Result<(Option<Vec<isize>>, Option<isize>), AutomationError> {
     let ret_vec: Vec<Value> = ret_vals.into_iter().collect();
-    let mut lua_sel = Vec::new();
     let parse_isize = |v: &Value| -> Option<isize> {
         match v {
             Value::Integer(n) => isize::try_from(*n).ok(),
@@ -579,20 +578,23 @@ fn parse_lua_selection_return(
             _ => None,
         }
     };
-    if let Some(Value::Table(sel_tbl)) = ret_vec.first() {
+    let lua_sel = if let Some(Value::Table(sel_tbl)) = ret_vec.first() {
         let sel_len = sel_tbl.raw_len();
         if sel_len > MAX_SUBS_BATCH {
             return Err(AutomationError::ResourceLimit(format!(
                 "returned selection table length {sel_len} exceeds maximum {MAX_SUBS_BATCH}"
             )));
         }
-        lua_sel.reserve(sel_len.min(1024));
+        let mut items = Vec::with_capacity(sel_len.min(1024));
         for i in 1..=sel_len {
             if let Some(idx) = parse_isize(&sel_tbl.raw_get::<Value>(i)?) {
-                lua_sel.push(idx);
+                items.push(idx);
             }
         }
-    }
+        Some(items)
+    } else {
+        None
+    };
     let lua_act = ret_vec.get(1).and_then(parse_isize);
     Ok((lua_sel, lua_act))
 }
@@ -670,6 +672,9 @@ impl MacroSession {
                         self.pending_dialog = Some(spec.clone());
                         return Ok((Some(self), MacroStep::ShowDialog(spec)));
                     }
+                    return Err(AutomationError::InvalidScript(
+                        "macro called coroutine.yield outside aegisub.dialog.display".to_owned(),
+                    ));
                 }
 
                 if self.runtime.borrow().is_cancelled() {
@@ -699,7 +704,7 @@ impl MacroSession {
                 let subs_snapshot = Rc::try_unwrap(subs_state)
                     .map_or_else(|rc| rc.borrow().clone(), RefCell::into_inner);
                 let (selected_events, active_event) =
-                    subs_snapshot.lua_to_events_selection(&lua_sel, lua_act);
+                    subs_snapshot.lua_opt_to_events_selection(lua_sel.as_deref(), lua_act);
                 let out_script = subs_snapshot.into_script();
                 let rt = runtime.borrow();
                 let logs = rt.logs.clone();

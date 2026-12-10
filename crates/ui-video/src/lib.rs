@@ -424,6 +424,7 @@ pub struct VideoPanelState {
     pub(crate) crosshair_epoch: ui_theme::GalleyEpoch,
     pub(crate) crosshair_glyph_atlas: Option<std::sync::Arc<overlay::CrosshairGlyphAtlas>>,
     pub(crate) crosshair_mesh_cache: Option<overlay::CrosshairMeshCache>,
+    pub(crate) vclip_handles_mesh: Option<std::sync::Arc<Mesh>>,
     loupe_buf: String,
     loupe_galley: Option<LoupeGalleyCache>,
     middle_pan_active: bool,
@@ -445,6 +446,8 @@ pub struct VideoPanelState {
     pub visual_tools_on_hover_only: bool,
     /// Show keyframe tick marks along the video seek slider.
     pub show_keyframes_slider: bool,
+    /// One-shot focus request for the video seekbar (`"video/focus_seek"`).
+    pub request_seek_focus: bool,
 }
 
 impl Default for VideoPanelState {
@@ -557,6 +560,71 @@ impl VideoPanelState {
         self.seek_drag_active = false;
     }
 
+    /// Cancels any active visual tool or tracker drag, restores UI coordinates back to their
+    /// pre-drag baselines, and signals `overlay.pending_drag_cancel` for non-freehand drags so
+    /// callers roll back the document instead of committing half-dragged state (`Esc` / mode switch).
+    pub fn rollback_active_drag(&mut self) {
+        if self.tracker_drag_idx.is_some() {
+            self.tracker_drag_idx = None;
+            self.tracker_drag_last_video = None;
+            if let Some(baseline) = self.overlay.tracker_drag_start_quad.take()
+                && let Some(ov) = &mut self.tracker_overlay
+            {
+                ov.quad = baseline;
+            }
+        }
+        if self.overlay.is_dragging() || self.dragging_vertex.is_some() {
+            let was_freehand = !self.overlay.freehand_scratch.is_empty();
+            let tool = self.active_tool;
+            match tool {
+                ActiveVisualTool::Drag => {
+                    self.drag_pos = self.overlay.drag_start_pos;
+                    self.overlay.move_p1 = self.overlay.drag_start_move_p1;
+                    self.overlay.move_p2 = self.overlay.drag_start_move_p2;
+                }
+                ActiveVisualTool::RotateZ | ActiveVisualTool::RotateXY => {
+                    self.overlay.rot_z = self.overlay.drag_start_rot[0];
+                    self.overlay.rot_x = self.overlay.drag_start_rot[1];
+                    self.overlay.rot_y = self.overlay.drag_start_rot[2];
+                    self.overlay.origin_pos = self.overlay.drag_start_origin;
+                }
+                ActiveVisualTool::Scale => {
+                    self.overlay.scale_x = self.overlay.drag_start_scale[0];
+                    self.overlay.scale_y = self.overlay.drag_start_scale[1];
+                }
+                ActiveVisualTool::RectClip => {
+                    self.rect_clip = self.overlay.drag_start_rect;
+                }
+                ActiveVisualTool::VectorClip => {
+                    if let Some((idx, pos)) = self.overlay.drag_start_vclip_vertex.take()
+                        && let Some(v) = self.vclip_path.vertices.get_mut(idx)
+                    {
+                        v.pos = pos;
+                        if let Some((opp_idx, opp_pos)) =
+                            self.overlay.drag_start_vclip_opposite.take()
+                            && let Some(ov) = self.vclip_path.vertices.get_mut(opp_idx)
+                        {
+                            ov.pos = opp_pos;
+                        }
+                        self.vclip_path.invalidate_raw_original();
+                        self.vclip_path.inverted = self.overlay.vclip_inverted;
+                        self.vclip_path
+                            .write_tag_into(&mut self.overlay.vclip_tag_scratch);
+                    }
+                }
+                ActiveVisualTool::Perspective => {
+                    self.perspective_quad = self.overlay.drag_start_quad;
+                }
+                ActiveVisualTool::Cross => {}
+            }
+            self.overlay.cancel_active_drag();
+            if !was_freehand {
+                self.overlay.pending_drag_cancel = Some(tool);
+            }
+            self.dragging_vertex = None;
+        }
+    }
+
     /// Creates a video panel state initialized for a `video_w × video_h` stream.
     #[must_use]
     pub fn new(video_w: u32, video_h: u32) -> Self {
@@ -633,6 +701,7 @@ impl VideoPanelState {
             crosshair_epoch: ui_theme::GalleyEpoch::default(),
             crosshair_glyph_atlas: None,
             crosshair_mesh_cache: None,
+            vclip_handles_mesh: None,
             loupe_buf: String::with_capacity(64),
             loupe_galley: None,
             middle_pan_active: false,
@@ -646,6 +715,7 @@ impl VideoPanelState {
             indexing_progress: None,
             visual_tools_on_hover_only: true,
             show_keyframes_slider: true,
+            request_seek_focus: false,
         }
     }
 
@@ -1550,6 +1620,7 @@ fn paint_eyedropper_loupe(
 }
 
 /// Paints the active visual tool overlay onto `painter` inside `video_rect`.
+#[inline]
 pub fn paint_visual_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
@@ -1562,14 +1633,12 @@ pub fn paint_visual_overlay(
     overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point, true);
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-#[inline]
-fn lerp_channel_u8(a: u8, b: u8, t: f32) -> u8 {
-    let v = f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0);
-    v.round().clamp(0.0, 255.0) as u8
-}
-
-fn paint_indexing_shimmer_mesh(painter: &egui::Painter, rect: Rect, time_sec: f64) {
+fn paint_indexing_shimmer_mesh(
+    painter: &egui::Painter,
+    rect: Rect,
+    time_sec: f64,
+    palette: &Palette,
+) {
     const SEGMENTS: usize = 12;
     if !rect.is_finite() || rect.width() <= 0.5 || rect.height() <= 0.5 {
         return;
@@ -1581,30 +1650,28 @@ fn paint_indexing_shimmer_mesh(painter: &egui::Painter, rect: Rect, time_sec: f6
     let safe_t = if time_sec.is_finite() { time_sec } else { 0.0 };
     let wave_pos = ((safe_t * 1.15).fract() as f32) * 1.4 - 0.2;
 
+    let accent = rgba(palette.focus_ring);
+    let bright_accent = rgba(palette.overlay_handle);
+    let surface = rgba(palette.panel_bg);
+    let hi_tint = if is_light_palette(palette) {
+        rgba(palette.text_inverse)
+    } else {
+        rgba(palette.text_primary)
+    };
+    let c0 = blend_color(surface, accent, 0.72);
+    let c1 = blend_color(accent, bright_accent, 0.45);
+    let c2 = blend_color(bright_accent, hi_tint, 0.35);
+    let c3 = blend_color(bright_accent, hi_tint, 0.65);
+
     for i in 0..=SEGMENTS {
         let u = (i as f32) / (SEGMENTS as f32);
         let x = rect.left() + u * rect.width();
         let base = if u < 0.42 {
-            let t = u / 0.42;
-            [
-                lerp_channel_u8(12, 24, t),
-                lerp_channel_u8(102, 166, t),
-                lerp_channel_u8(212, 248, t),
-            ]
+            blend_color(c0, c1, u / 0.42)
         } else if u < 0.85 {
-            let t = (u - 0.42) / 0.43;
-            [
-                lerp_channel_u8(24, 68, t),
-                lerp_channel_u8(166, 224, t),
-                lerp_channel_u8(248, 255, t),
-            ]
+            blend_color(c1, c2, (u - 0.42) / 0.43)
         } else {
-            let t = (u - 0.85) / 0.15;
-            [
-                lerp_channel_u8(68, 184, t),
-                lerp_channel_u8(224, 248, t),
-                255,
-            ]
+            blend_color(c2, c3, (u - 0.85) / 0.15)
         };
         let d = ((u - wave_pos) / 0.18).abs();
         let shimmer = if d < 1.0 {
@@ -1612,16 +1679,8 @@ fn paint_indexing_shimmer_mesh(painter: &egui::Painter, rect: Rect, time_sec: f6
         } else {
             0.0
         };
-        let top_col = Color32::from_rgb(
-            lerp_channel_u8(base[0], 235, shimmer * 0.72 + 0.12),
-            lerp_channel_u8(base[1], 252, shimmer * 0.72 + 0.12),
-            lerp_channel_u8(base[2], 255, shimmer * 0.72 + 0.12),
-        );
-        let bot_col = Color32::from_rgb(
-            lerp_channel_u8(base[0], 210, shimmer * 0.48),
-            lerp_channel_u8(base[1], 246, shimmer * 0.48),
-            lerp_channel_u8(base[2], 255, shimmer * 0.48),
-        );
+        let top_col = blend_color(base, hi_tint, shimmer * 0.72 + 0.12);
+        let bot_col = blend_color(base, hi_tint, shimmer * 0.48);
         #[allow(clippy::cast_possible_truncation)]
         let idx = (i * 2) as u32;
         mesh.vertices.push(egui::epaint::Vertex {
@@ -1914,11 +1973,6 @@ pub fn show_video_panel(
         // Main true-colour video canvas filling the panel cleanly at aspect ratio.
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
-        let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
-            ppp
-        } else {
-            1.0
-        };
         let compute_draw_size = |st: &VideoPanelState| -> (f32, f32) {
             if st.zoom_mode == ZoomMode::Fit {
                 let video_aspect = st.effective_display_aspect();
@@ -1929,15 +1983,17 @@ pub fn show_video_panel(
                     (rect.width(), rect.width() / video_aspect)
                 }
             } else {
-                let (dw, dh) = st.fixed_zoom_draw_size();
-                (dw / safe_ppp, dh / safe_ppp)
+                st.fixed_zoom_draw_size()
             }
         };
         let (mut draw_w, mut draw_h) = compute_draw_size(state);
 
         // Middle-mouse drag panning & cursor-anchored Ctrl+Wheel zoom up to 100%.
+        if !ui.is_enabled() {
+            state.middle_pan_active = false;
+        }
         let mut hover_pos: Option<Pos2> = None;
-        if resp.hovered() || state.middle_pan_active {
+        if ui.is_enabled() && (resp.hovered() || state.middle_pan_active) {
             let (scroll_y, ctrl, hp, middle_down, middle_released, pointer_delta) =
                 ui.ctx().input(|i| {
                     let mut mw_ctrl = i.modifiers.ctrl || i.modifiers.command;
@@ -1993,9 +2049,11 @@ pub fn show_video_panel(
             if resp.hovered() && scroll_y.abs() > 0.5 {
                 if ctrl {
                     let (base_1x_w, _) = state.draw_size_for_tenths(1000);
-                    let base_logical_1x_w = (base_1x_w / safe_ppp).max(1.0);
+                    let base_logical_1x_w = base_1x_w.max(1.0);
                     let old_raw_scale = f64::from(draw_w) / f64::from(base_logical_1x_w);
-                    let old_scale = old_raw_scale.clamp(0.25, 1.0);
+                    // Keep `old_scale` unclamped (even when Fit exceeds 100% on a small video or
+                    // drops below 25% on a large one) so cursor-anchored zoom does not jump pan.
+                    let old_scale = old_raw_scale.max(1e-4);
                     let cur_tenths = if state.zoom_mode == ZoomMode::Fixed {
                         state.zoom_tenths.clamp(
                             video_geometry::MIN_ZOOM_TENTHS,
@@ -2004,16 +2062,30 @@ pub fn show_video_panel(
                     } else {
                         video_geometry::zoom_factor_to_tenths(old_raw_scale)
                     };
-                    let next_tenths = step_zoom_preset(cur_tenths, scroll_y > 0.0);
+                    let next_tenths = if state.zoom_mode == ZoomMode::Fit
+                        && old_raw_scale > video_geometry::MAX_ZOOM_FACTOR + 0.01
+                        && scroll_y < 0.0
+                    {
+                        video_geometry::MAX_ZOOM_TENTHS
+                    } else if state.zoom_mode == ZoomMode::Fit
+                        && old_raw_scale < video_geometry::MIN_ZOOM_FACTOR - 0.01
+                        && scroll_y > 0.0
+                    {
+                        video_geometry::MIN_ZOOM_TENTHS
+                    } else {
+                        step_zoom_preset(cur_tenths, scroll_y > 0.0)
+                    };
                     let anchor = hp.unwrap_or_else(|| rect.center());
                     state.zoom_tenths = next_tenths;
                     state.zoom_mode = ZoomMode::Fixed;
                     let (nw, nh) = compute_draw_size(state);
-                    let next_scale =
-                        (f64::from(nw) / f64::from(base_logical_1x_w)).clamp(0.25, 1.0);
+                    let next_scale = (f64::from(nw) / f64::from(base_logical_1x_w)).clamp(
+                        video_geometry::MIN_ZOOM_FACTOR,
+                        video_geometry::MAX_ZOOM_FACTOR,
+                    );
                     state.display.viewport_w = f64::from(rect.width().max(1.0));
                     state.display.viewport_h = f64::from(rect.height().max(1.0));
-                    state.display.dpi_scale = f64::from(safe_ppp);
+                    state.display.dpi_scale = 1.0;
                     state.display.zoom = old_scale;
                     state.display.zoom_around_point(
                         next_scale,
@@ -2096,7 +2168,9 @@ pub fn show_video_panel(
             paint_video_texture(&painter, id, video_rect, &state.display);
         }
 
-        if state.eyedropper_active && !state.middle_pan_active {
+        if !ui.is_enabled() {
+            state.overlay.hover_script_pos = None;
+        } else if state.eyedropper_active && !state.middle_pan_active {
             if let Some(pos) = hover_pos
                 && rect.contains(pos)
             {
@@ -2170,7 +2244,8 @@ pub fn show_video_panel(
                     action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
             }
-        } else if !state.middle_pan_active
+        } else if ui.is_enabled()
+            && !state.middle_pan_active
             && let Some(ov_act) =
                 overlay::handle_video_canvas_interaction(ui, &resp, video_rect, state)
         {
@@ -2179,8 +2254,7 @@ pub fn show_video_panel(
         if (state.eyedropper_active || state.middle_pan_active)
             && (state.overlay.is_dragging() || state.dragging_vertex.is_some())
         {
-            state.overlay.end_active_drag(state.active_tool);
-            state.dragging_vertex = None;
+            state.rollback_active_drag();
         }
 
         let ptr_hover = hover_pos.or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
@@ -2221,6 +2295,12 @@ pub fn show_video_panel(
     let seek_w = (ui.available_width() - 4.0).max(80.0);
     let (seek_rect, seek_resp) =
         ui.allocate_exact_size(Vec2::new(seek_w, 16.0), Sense::click_and_drag());
+    if state.request_seek_focus {
+        state.request_seek_focus = false;
+        if ui.is_enabled() {
+            seek_resp.request_focus();
+        }
+    }
     let seek_label = catalog.get("vid-seek-bar").unwrap_or("Video seek bar");
     seek_resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(frame), seek_label));
     let sp = ui.painter_at(seek_rect);
@@ -2239,7 +2319,7 @@ pub fn show_video_panel(
         if fill_w > 0.5 {
             let prog_rect =
                 Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
-            paint_indexing_shimmer_mesh(&sp, prog_rect, ui.input(|i| i.time));
+            paint_indexing_shimmer_mesh(&sp, prog_rect, ui.input(|i| i.time), palette);
         }
         ui.ctx().request_repaint();
     }
@@ -2249,6 +2329,23 @@ pub fn show_video_panel(
         Stroke::new(1.0, rgba(palette.border)),
         egui::StrokeKind::Inside,
     );
+    if seek_resp.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                seek_resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        sp.rect_stroke(
+            track_rect.expand(2.0),
+            1.5,
+            Stroke::new(1.5, rgba(palette.focus_ring)),
+            egui::StrokeKind::Outside,
+        );
+    }
 
     // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
@@ -2317,7 +2414,7 @@ pub fn show_video_panel(
         let target = ((frac * (max_valid_frame as f32)).round() as u32).min(max_valid_frame);
         target
     };
-    if raw_total > 0 {
+    if ui.is_enabled() && raw_total > 0 {
         if seek_resp.drag_started() {
             state.seek_drag_active = true;
             pb.pause();
@@ -2348,7 +2445,28 @@ pub fn show_video_panel(
         {
             let target = seek_pos_target(pos);
             pb.scrub_to_frame(target);
+            let _ = pb.commit_scrub(clock);
             action = Some(VideoPanelAction::SeekFrame(target));
+        } else if seek_resp.has_focus() {
+            let step = ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    -1_i32
+                } else {
+                    i32::from(i.key_pressed(egui::Key::ArrowRight))
+                }
+            });
+            if step != 0 {
+                // Prevent first-frame arrow press right after `request_focus()` from moving focus away.
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                let target = if step < 0 {
+                    frame.saturating_sub(1)
+                } else {
+                    frame.saturating_add(1).min(max_valid_frame)
+                };
+                pb.scrub_to_frame(target);
+                let _ = pb.commit_scrub(clock);
+                action = Some(VideoPanelAction::SeekFrame(target));
+            }
         }
     } else {
         state.seek_drag_active = false;
@@ -2507,6 +2625,7 @@ pub fn show_video_panel(
                     parse_video_seek_input(&state.frame_time_buf, frame, pb, total)
                 {
                     pb.scrub_to_frame(target_f);
+                    let _ = pb.commit_scrub(clock);
                     action = Some(VideoPanelAction::SeekFrame(target_f));
                 }
                 state.last_readout_key = None;
@@ -4919,11 +5038,15 @@ mod tests {
         );
         out_esc.textures_delta.clear();
         assert!(!state.overlay.is_dragging());
+        assert_eq!(state.overlay.pending_events.len(), 0);
         assert_eq!(
-            state.overlay.pending_events,
-            vec![VisualOverlayEvent::DragEnd {
-                tool: ActiveVisualTool::Drag
-            }]
+            state.overlay.take_drag_cancel(),
+            Some(ActiveVisualTool::Drag)
+        );
+        assert!(
+            (state.drag_pos[0] - 960.0).abs() < 1e-6 && (state.drag_pos[1] - 540.0).abs() < 1e-6,
+            "Escape mid-drag must roll back drag_pos to baseline, got {:?}",
+            state.drag_pos
         );
 
         let mut out_up = ctx.run_ui(
@@ -5064,7 +5187,7 @@ mod tests {
     }
 
     #[test]
-    fn w16_fixed_zoom_divides_by_ppp_and_clamps_pan() {
+    fn w17_fixed_zoom_logical_dips_match_across_dpi_and_clamp_pan() {
         let mut state = VideoPanelState::new(1920, 1080);
         state.zoom_mode = ZoomMode::Fixed;
         state.zoom_tenths = 1000;
@@ -5080,7 +5203,7 @@ mod tests {
         ctx.set_pixels_per_point(2.0);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
 
-        // 100% on ppp=2.0 renders at 960x540 logical (= 1920x1080 physical), NOT capped to canvas.
+        // W17-01: 100% on ppp=2.0 renders at 1920x1080 logical DIPs (1:1 Aegisub parity), NOT / ppp.
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -5091,12 +5214,12 @@ mod tests {
             },
         );
         out.textures_delta.clear();
-        assert!((state.last_video_rect.width() - 960.0).abs() < 0.5);
-        assert!((state.last_video_rect.height() - 540.0).abs() < 0.5);
+        assert!((state.last_video_rect.width() - 1920.0).abs() < 0.5);
+        assert!((state.last_video_rect.height() - 1080.0).abs() < 0.5);
         let w_100 = state.last_video_rect.width();
 
-        // Set pan within 100% overflow bounds, then check 75% (720x405) is strictly smaller AND clamps pan.
-        state.display.pan = V2::new(60.0, -30.0);
+        // Pan within 100% overflow bounds, then check 75% (1440x810) and 37.5% (720x405 -> clamps pan).
+        state.display.pan = V2::new(400.0, -100.0);
         let mut out2 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -5107,7 +5230,7 @@ mod tests {
             },
         );
         out2.textures_delta.clear();
-        assert!(state.display.pan.x > 10.0);
+        assert!(state.display.pan.x > 100.0);
 
         state.zoom_tenths = 750;
         let mut out3 = ctx.run_ui(
@@ -5120,8 +5243,23 @@ mod tests {
             },
         );
         out3.textures_delta.clear();
-        assert!((state.last_video_rect.width() - 720.0).abs() < 0.5);
+        assert!((state.last_video_rect.width() - 1440.0).abs() < 0.5);
+        assert!((state.last_video_rect.height() - 810.0).abs() < 0.5);
         assert!(state.last_video_rect.width() < w_100);
+
+        state.zoom_tenths = 375;
+        let mut out4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out4.textures_delta.clear();
+        assert!((state.last_video_rect.width() - 720.0).abs() < 0.5);
+        assert!((state.last_video_rect.height() - 405.0).abs() < 0.5);
         assert!((state.display.pan.x).abs() < 1e-4 && (state.display.pan.y).abs() < 1e-4);
     }
 
@@ -5658,6 +5796,885 @@ mod tests {
                 .iter()
                 .map(|g| g.job.text.as_str())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn h08_01_rotated_video_overlay_and_affine_no_double_rotation() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        let portrait_vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(270.0, 480.0));
+        for rot in [Rotation::Deg90, Rotation::Deg270] {
+            state.display.rotation = rot;
+            state.display.flip_h = false;
+            state.display.flip_v = false;
+            state.overlay.play_res_x = 1080.0;
+            state.overlay.play_res_y = 1920.0;
+            state.vclip_path.scale = 1;
+            // Upright bottom-center (540, 1700) on 1080x1920 must land at x=40+135=175,
+            // y=20+(1700/1920)*480=445 without a second 90° rotation!
+            let p = state.overlay.script_to_screen_transformed(
+                &state.display,
+                portrait_vr,
+                540.0,
+                1700.0,
+            );
+            assert!(
+                (p.x - 175.0).abs() < 1e-3 && (p.y - 445.0).abs() < 1e-3,
+                "{rot:?} double-rotated overlay: {p:?}"
+            );
+            let back = state
+                .overlay
+                .screen_to_script_transformed(&state.display, portrait_vr, p);
+            assert!(
+                (back.x - 540.0).abs() < 1e-3 && (back.y - 1700.0).abs() < 1e-3,
+                "{rot:?} roundtrip: {back:?}"
+            );
+            let aff = overlay::ClipToScreenAffine::from_state(&state, portrait_vr);
+            let mapped = aff.map(V2::new(540.0, 1700.0));
+            assert!((mapped.x - p.x).abs() < 1e-3 && (mapped.y - p.y).abs() < 1e-3);
+        }
+
+        // Deg180 with flip_h + flip_v mirrors script axes cleanly inside landscape video_rect.
+        state.display.rotation = Rotation::Deg180;
+        state.display.flip_h = true;
+        state.display.flip_v = false;
+        state.overlay.play_res_x = 1920.0;
+        state.overlay.play_res_y = 1080.0;
+        let land_vr = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(960.0, 540.0));
+        let pf = state
+            .overlay
+            .script_to_screen_transformed(&state.display, land_vr, 480.0, 270.0);
+        // u = 0.25 -> flip_h = 0.75 -> 720.0; v = 0.25 -> 135.0
+        assert!((pf.x - 720.0).abs() < 1e-3 && (pf.y - 135.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn h08_01_rotated_video_eyedropper_upright_pixel_and_coords() {
+        // Eyedropper on 4x2 coded frame rotated Deg90 (displayed 2x4 upright):
+        // coded (0, 0) = bright red rotates 90° CW to upright top-right corner.
+        struct Rot4x2Supplier(std::sync::Arc<ColorImage>);
+        impl VideoFrameSupplier for Rot4x2Supplier {
+            fn total_frames(&self) -> u32 {
+                10
+            }
+            fn is_keyframe(&self, frame: u32) -> bool {
+                frame == 0
+            }
+            fn frame_rgba(&self, _frame: u32) -> Option<RgbaFrameRef<'_>> {
+                None
+            }
+            fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<ColorImage>> {
+                Some(&self.0)
+            }
+            fn frame_revision(&self, _frame: u32) -> u64 {
+                1
+            }
+        }
+        let mut pixels = vec![Color32::from_rgb(10, 20, 30); 8];
+        pixels[0] = Color32::from_rgb(255, 0, 0);
+        let sup = Rot4x2Supplier(std::sync::Arc::new(ColorImage::new([4, 2], pixels)));
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 10, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 600.0));
+        let mut ed_state = VideoPanelState::new(4, 2);
+        ed_state.display.rotation = Rotation::Deg90;
+        ed_state.overlay.play_res_x = 200.0;
+        ed_state.overlay.play_res_y = 400.0;
+        ed_state.eyedropper_active = true;
+
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut ed_state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out0.textures_delta.clear();
+        let vr = ed_state.last_video_rect;
+        let click_pos = Pos2::new(
+            vr.left() + vr.width() * 0.75,
+            vr.top() + vr.height() * 0.125,
+        );
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut ed_state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out1.textures_delta.clear();
+        let pick = ed_state
+            .last_eyedropper_pick
+            .as_ref()
+            .expect("eyedropper pick");
+        assert_eq!(pick.rgba, [255, 0, 0, 255]);
+        assert!(
+            pick.script_x >= 140 && pick.script_y <= 60,
+            "upright script coords expected top-right (~150, 50), got ({}, {})",
+            pick.script_x,
+            pick.script_y
+        );
+    }
+
+    #[test]
+    fn h08_04_fit_outside_100_or_25_ctrl_wheel_keeps_anchor_stationary() {
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+
+        // 1) Small 640x360 fitted into large 1200x700 viewport -> Fit scale > 100%.
+        // First Ctrl+Wheel down steps to 100% (1000) cleanly without skipping 100%.
+        let mut small = VideoPanelState::new(640, 360);
+        let mut pb1 = PlaybackController::new(tc.clone(), 120, vec![0], PlaybackConfig::default());
+        let big_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+        let mut o0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(big_screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut small, &sup, &mut pb1, &ZeroClock, &pal, &cat);
+            },
+        );
+        o0.textures_delta.clear();
+        let fit_anchor = small.last_canvas_rect.left_top() + Vec2::new(280.0, 140.0);
+        let mut o1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(big_screen),
+                events: vec![
+                    egui::Event::PointerMoved(fit_anchor),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut small, &sup, &mut pb1, &ZeroClock, &pal, &cat);
+            },
+        );
+        o1.textures_delta.clear();
+        assert_eq!(small.zoom_mode, ZoomMode::Fixed);
+        assert_eq!(small.zoom_tenths, 1000);
+
+        // 2) Large 3840x2160 fitted into compact 640x480 viewport -> Fit < 25%.
+        // Ctrl+Wheel UP at off-center cursor scales up to 25% (960x540 > canvas) keeping the
+        // video UV under the cursor stationary instead of clamping old_scale to 0.25!
+        let mut huge = VideoPanelState::new(3840, 2160);
+        let mut pb2 = PlaybackController::new(tc, 120, vec![0], PlaybackConfig::default());
+        let small_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 520.0));
+        let mut h0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(small_screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut huge, &sup, &mut pb2, &ZeroClock, &pal, &cat);
+            },
+        );
+        h0.textures_delta.clear();
+        let vr_before = huge.last_video_rect;
+        let anchor = Pos2::new(
+            vr_before.left() + vr_before.width() * 0.22,
+            vr_before.top() + vr_before.height() * 0.31,
+        );
+        let u_before = (anchor.x - vr_before.left()) / vr_before.width();
+        let uv_y_before = (anchor.y - vr_before.top()) / vr_before.height();
+
+        let mut h1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(small_screen),
+                events: vec![
+                    egui::Event::PointerMoved(anchor),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut huge, &sup, &mut pb2, &ZeroClock, &pal, &cat);
+            },
+        );
+        h1.textures_delta.clear();
+        assert_eq!(huge.zoom_tenths, 250);
+        let vr_after = huge.last_video_rect;
+        let u_after = (anchor.x - vr_after.left()) / vr_after.width();
+        let uv_y_after = (anchor.y - vr_after.top()) / vr_after.height();
+        assert!(
+            (u_after - u_before).abs() < 0.01 && (uv_y_after - uv_y_before).abs() < 0.01,
+            "cursor-anchored zoom jumped UV from ({u_before:.4},{uv_y_before:.4}) to ({u_after:.4},{uv_y_after:.4})"
+        );
+    }
+
+    #[test]
+    fn h04_12_request_seek_focus_focuses_seekbar_and_scrubs_on_arrows() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.request_seek_focus = true;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        let mut o0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o0.textures_delta.clear();
+        assert!(!state.request_seek_focus);
+
+        let mut seek_act = None;
+        let mut o1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                seek_act = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o1.textures_delta.clear();
+        assert_eq!(pb.current_frame(), 1);
+        assert_eq!(seek_act, Some(VideoPanelAction::SeekFrame(1)));
+    }
+
+    #[test]
+    fn h08_02_vclip_submode_switch_rolls_back_dragged_vertex() {
+        let mut state = VideoPanelState::new(1280, 720);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 120, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        state.active_tool = ActiveVisualTool::VectorClip;
+        state.vclip_mode = VectorClipMode::Drag;
+        state.vclip_path = VectorClipPath::parse("m 100 100 l 960 540 l 1400 800", false);
+        let mut o0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o0.textures_delta.clear();
+        let v1_scr = state.overlay.script_to_screen_transformed(
+            &state.display,
+            state.last_video_rect,
+            960.0,
+            540.0,
+        );
+        let v1_drag = Pos2::new(v1_scr.x + 30.0, v1_scr.y + 20.0);
+        let mut o1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(v1_scr),
+                    egui::Event::PointerButton {
+                        pos: v1_scr,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(v1_drag),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o1.textures_delta.clear();
+        assert!(state.overlay.is_dragging());
+        assert!((state.vclip_path.vertices[1].pos.x - 960.0).abs() > 5.0);
+
+        let mut o2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Num2,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o2.textures_delta.clear();
+        assert_eq!(state.vclip_mode, VectorClipMode::Line);
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(
+            state.overlay.take_drag_cancel(),
+            Some(ActiveVisualTool::VectorClip)
+        );
+        assert!((state.vclip_path.vertices[1].pos.x - 960.0).abs() < 1e-6);
+        assert!((state.vclip_path.vertices[1].pos.y - 540.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h08_02_rect_clip_new_rect_escape_and_eyedropper_roll_back_baseline() {
+        let mut state = VideoPanelState::new(1280, 720);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 120, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        state.active_tool = ActiveVisualTool::RectClip;
+        state.rect_clip = [200.0, 200.0, 400.0, 350.0];
+        let mut o0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o0.textures_delta.clear();
+        let outside_pos = state.overlay.script_to_screen_transformed(
+            &state.display,
+            state.last_video_rect,
+            900.0,
+            500.0,
+        );
+        let mut r_drag = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(outside_pos),
+                    egui::Event::PointerButton {
+                        pos: outside_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(Pos2::new(
+                        outside_pos.x + 25.0,
+                        outside_pos.y + 20.0,
+                    )),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        r_drag.textures_delta.clear();
+        assert!(state.overlay.is_dragging());
+        let mut r_esc = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        r_esc.textures_delta.clear();
+        assert_eq!(
+            state.overlay.take_drag_cancel(),
+            Some(ActiveVisualTool::RectClip)
+        );
+        assert_eq!(state.rect_clip, [200.0, 200.0, 400.0, 350.0]);
+
+        // Shift+I eyedropper toggle mid-Drag rolls back drag_pos instead of committing DragEnd.
+        state.active_tool = ActiveVisualTool::Drag;
+        state.drag_pos = [320.0, 180.0];
+        state.overlay.drag_start_pos = [320.0, 180.0];
+        state.overlay.drag_active = true;
+        state.drag_pos = [500.0, 300.0];
+        let mut o_eye = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::I,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        o_eye.textures_delta.clear();
+        assert!(state.eyedropper_active);
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(
+            state.overlay.take_drag_cancel(),
+            Some(ActiveVisualTool::Drag)
+        );
+        assert_eq!(state.drag_pos, [320.0, 180.0]);
+    }
+
+    #[test]
+    fn h08_03_disabled_panel_and_open_popup_block_visual_tool_hotkeys_and_wheel() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Cross;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        // Frame 1: discover canvas rect while disabled.
+        let mut o0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                });
+            },
+        );
+        o0.textures_delta.clear();
+        let center = state.last_canvas_rect.center();
+
+        // Disabled UI (e.g. behind modal) must ignore hotkeys AND wheel scrub.
+        let mut o1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::Key {
+                        key: egui::Key::D,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                });
+            },
+        );
+        o1.textures_delta.clear();
+        assert_eq!(state.active_tool, ActiveVisualTool::Cross);
+        assert_eq!(pb.current_frame(), 0);
+        assert_eq!(state.overlay.pending_events.len(), 0);
+
+        // Open popup also suppresses visual hotkeys.
+        let popup_id = egui::Id::unique("h08_03_test_popup");
+        let mut o2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::D,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::Popup::open_id(ui.ctx(), popup_id);
+                let _ = overlay::handle_visual_tool_hotkeys(ui, &mut state);
+            },
+        );
+        o2.textures_delta.clear();
+        assert_eq!(state.active_tool, ActiveVisualTool::Cross);
+    }
+
+    fn flatten_shapes<'a>(shape: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::Shape>) {
+        match shape {
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    flatten_shapes(s, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    #[test]
+    fn h08_07_bspline_overlay_paints_smooth_sampled_curve() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.active_tool = ActiveVisualTool::VectorClip;
+        state.vclip_path = VectorClipPath::parse("m 100 100 s 300 100 300 300 100 300 c", false);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vr),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            flatten_shapes(&cs.shape, &mut shapes);
+        }
+        let max_path_pts = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Path(p) => Some(p.points.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_path_pts >= 40,
+            "closed cubic B-spline must render smooth curve spans (>= 40 sampled points), got {max_path_pts}"
+        );
+    }
+
+    #[test]
+    fn h08_10_freehand_samples_in_screen_pixels_across_sd_playres() {
+        let mut fh = VideoPanelState::new(384, 288);
+        fh.overlay.play_res_x = 384.0;
+        fh.overlay.play_res_y = 288.0;
+        fh.zoom_mode = ZoomMode::Fit;
+        fh.active_tool = ActiveVisualTool::VectorClip;
+        fh.vclip_mode = VectorClipMode::Freehand;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 120, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let fh_ctx = egui::Context::default();
+        fh_ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let big_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1020.0, 820.0));
+        let mut f0 = fh_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(big_screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut fh, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        f0.textures_delta.clear();
+        let fvr = fh.last_video_rect;
+        let cx = fvr.center().x;
+        let cy = fvr.center().y;
+        // Diameter ~20 script units (~50 screen px): 12 steps of ~4.5 screen px (< 4 script units each!)
+        let pts: Vec<Pos2> = (0..=12)
+            .map(|k| {
+                let th = (k as f32 / 12.0) * std::f32::consts::PI;
+                Pos2::new(cx + th.cos() * 25.0, cy + th.sin() * 25.0)
+            })
+            .collect();
+        let mut f1 = fh_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(big_screen),
+                events: vec![
+                    egui::Event::PointerMoved(pts[0]),
+                    egui::Event::PointerButton {
+                        pos: pts[0],
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut fh, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        f1.textures_delta.clear();
+        for p in &pts[1..] {
+            let mut fm = fh_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(big_screen),
+                    events: vec![egui::Event::PointerMoved(*p)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_video_panel(ui, &mut fh, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                },
+            );
+            fm.textures_delta.clear();
+        }
+        let mut fend = fh_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(big_screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: pts[12],
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut fh, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        fend.textures_delta.clear();
+        assert!(
+            fh.vclip_path.vertices.len() >= 5,
+            "screen-space Freehand sampling must preserve curved arc on zoomed SD PlayRes, got {} vertices",
+            fh.vclip_path.vertices.len()
+        );
+    }
+
+    #[test]
+    fn h08_09_indexing_shimmer_tracks_palette_and_warms_in_eye_comfort() {
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let cat = Catalog::for_locale(Locale::En);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+
+        let sample_mesh_mean_rgb = |spec: ThemeSpec| -> (f64, f64, f64) {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(ui_theme::build_font_definitions(
+                &ui_theme::FontConfig::default(),
+            ));
+            let pal = theme::palette(spec);
+            let mut st = VideoPanelState::new(1280, 720);
+            st.indexing_progress = Some(0.6);
+            let mut pb =
+                PlaybackController::new(tc.clone(), 120, vec![0], PlaybackConfig::default());
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_video_panel(ui, &mut st, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                },
+            );
+            out.textures_delta.clear();
+            let mut shapes = Vec::new();
+            for cs in &out.shapes {
+                flatten_shapes(&cs.shape, &mut shapes);
+            }
+            let mesh = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::epaint::Shape::Mesh(m) if m.vertices.len() >= 20 => Some(m),
+                    _ => None,
+                })
+                .expect("indexing shimmer mesh");
+            let n = mesh.vertices.len() as f64;
+            let sr: f64 = mesh.vertices.iter().map(|v| f64::from(v.color.r())).sum();
+            let sg: f64 = mesh.vertices.iter().map(|v| f64::from(v.color.g())).sum();
+            let sb: f64 = mesh.vertices.iter().map(|v| f64::from(v.color.b())).sum();
+            (sr / n, sg / n, sb / n)
+        };
+
+        let dark = sample_mesh_mean_rgb(ThemeSpec::Dark);
+        let warm = sample_mesh_mean_rgb(ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 100,
+        });
+        assert!(
+            warm.2 < dark.2 - 10.0 && warm.0 >= dark.0 - 5.0,
+            "EyeComfort must warm shimmer blue relative to Dark: dark={dark:?} warm={warm:?}"
+        );
+    }
+
+    #[test]
+    fn vector_clip_handles_mesh_reuses_arc_in_place_and_is_cow_safe_when_retained() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.active_tool = ActiveVisualTool::VectorClip;
+        for i in 0..8u32 {
+            state
+                .vclip_path
+                .append_line(visual_tools::Vec2::new(f64::from(i) * 80.0, 200.0));
+        }
+        state.dragging_vertex = Some(3);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(640.0, 360.0));
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            ..Default::default()
+        };
+
+        let extract_handles_mesh = |out: &egui::FullOutput| -> std::sync::Arc<egui::Mesh> {
+            let mut shapes = Vec::new();
+            for cs in &out.shapes {
+                flatten_shapes(&cs.shape, &mut shapes);
+            }
+            shapes
+                .into_iter()
+                .find_map(|s| match s {
+                    egui::epaint::Shape::Mesh(m) if m.vertices.len() == 32 => {
+                        Some(std::sync::Arc::clone(m))
+                    }
+                    _ => None,
+                })
+                .expect("expected 8-handle vector clip mesh (32 vertices)")
+        };
+
+        // Frame 1 -> dropped before Frame 2: must reuse the exact same Arc allocation in-place.
+        let (ptr1, v3_before) = {
+            let mut out1 = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+                });
+            });
+            out1.textures_delta.clear();
+            let m1 = extract_handles_mesh(&out1);
+            (std::sync::Arc::as_ptr(&m1) as usize, m1.vertices[12].pos)
+        };
+
+        assert!(drag_vector_clip_vertex_step(
+            &mut state,
+            vr,
+            Pos2::new(vr.left() + 300.0, vr.top() + 260.0)
+        ));
+
+        let mut out2 = ctx.run_ui(raw_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let painter = ui.painter_at(vr);
+                paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+            });
+        });
+        out2.textures_delta.clear();
+        let m2 = extract_handles_mesh(&out2);
+        let ptr2 = std::sync::Arc::as_ptr(&m2) as usize;
+        let v3_after_drag1 = m2.vertices[12].pos;
+        assert_eq!(
+            ptr1, ptr2,
+            "dropped prior frame must reuse cached Arc<Mesh> allocation in place"
+        );
+        assert!(
+            v3_after_drag1.distance(v3_before) > 10.0,
+            "reused mesh must reflect updated vertex coordinates"
+        );
+
+        // Keep `out2` / `m2` alive while dragging again and rendering Frame 3:
+        // must COW-allocate a fresh Arc<Mesh> without mutating `m2`.
+        assert!(drag_vector_clip_vertex_step(
+            &mut state,
+            vr,
+            Pos2::new(vr.left() + 500.0, vr.top() + 80.0)
+        ));
+        let mut out3 = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let painter = ui.painter_at(vr);
+                paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+            });
+        });
+        out3.textures_delta.clear();
+        let m3 = extract_handles_mesh(&out3);
+        let ptr3 = std::sync::Arc::as_ptr(&m3) as usize;
+        assert_ne!(
+            ptr2, ptr3,
+            "retained prior frame mesh must trigger fresh Arc<Mesh> allocation"
+        );
+        assert_eq!(
+            m2.vertices[12].pos, v3_after_drag1,
+            "retained prior frame mesh must never be mutated by subsequent frames"
+        );
+        assert!(
+            m3.vertices[12].pos.distance(v3_after_drag1) > 10.0,
+            "new frame mesh must reflect second drag step"
         );
     }
 }

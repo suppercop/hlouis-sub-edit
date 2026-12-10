@@ -197,7 +197,7 @@ fn push_blur_glow_row(
     });
 
     let mut stacked: Vec<AssEvent> = Vec::with_capacity(4);
-    let glow_layer = orig_layer.saturating_sub(1).max(0);
+    let glow_layer = orig_layer.saturating_sub(1);
     if cfg.add_glow {
         if cfg.double_glow {
             let outer_alpha = cfg.glow_alpha.saturating_add((255 - cfg.glow_alpha) / 2);
@@ -384,5 +384,21 @@ mod tests {
             sec.get_event(sec.event_count() - 1).expect("core").layer(),
             i32::MAX
         );
+    }
+
+    #[test]
+    fn blur_glow_preserves_negative_layer_order() {
+        let mut s = ScriptFile::new_default();
+        let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "Neg layer");
+        ev.set_layer(-5);
+        s.ensure_events_section_mut().push_event(ev);
+
+        let cfg = BlurGlowConfig::default();
+        let (cmd, _) = apply_blur_and_glow(&s, &[0], &cfg)
+            .expect("ok")
+            .expect("some");
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(sec.get_event(0).expect("glow").layer(), -6);
     }
 }

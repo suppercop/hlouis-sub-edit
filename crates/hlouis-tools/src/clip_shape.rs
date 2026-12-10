@@ -272,7 +272,7 @@ fn apply_clip_to_shape(
         let shape_text = build_shape_text(&clip, cfg);
         if cfg.insert_below_layer {
             let mut shape_ev = ev.clone_with_new_id();
-            shape_ev.set_layer(ev.layer().saturating_sub(1).max(0));
+            shape_ev.set_layer(ev.layer().saturating_sub(1));
             shape_ev.set_text(shape_text);
             let stripped = strip_matching_tags(ev.text(), |t| t == "clip" || t == "iclip");
             let mut updated = ev.clone();
@@ -505,5 +505,26 @@ mod tests {
             r"{\clip(m 0 0 l 10 0 10 20)}"
         );
         assert!(extract_drawing_shape(r"{\p1}{\p0}").is_none());
+    }
+
+    #[test]
+    fn clip_shape_preserves_negative_layer_z_order() {
+        let mut s = ScriptFile::new_default();
+        let mut ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\clip(0,0,10,10)}Hi",
+        );
+        ev.set_layer(-3);
+        s.ensure_events_section_mut().push_event(ev);
+        let cfg = ClipShapeConfig {
+            direction: ClipShapeDirection::ClipToShape,
+            insert_below_layer: true,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd, _) = apply_clip_shape(&s, &[0], &cfg).expect("ok").expect("edit");
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(sec.get_event(0).expect("shape").layer(), -4);
     }
 }

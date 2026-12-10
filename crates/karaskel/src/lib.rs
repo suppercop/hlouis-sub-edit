@@ -328,6 +328,44 @@ impl PreprocessedLine {
             _ => "bottom",
         }
     }
+
+    /// Creates a synthetic line entry with empty text/syllable ranges (e.g., for `template once`).
+    #[inline]
+    #[must_use]
+    pub const fn synthetic_blank(
+        line_index: usize,
+        start_ms: i64,
+        end_ms: i64,
+        pos: LinePosLayout,
+    ) -> Self {
+        let duration_ms = if end_ms > start_ms {
+            end_ms - start_ms
+        } else {
+            0
+        };
+        Self {
+            line_index,
+            start_ms,
+            end_ms,
+            duration_ms,
+            style_range: CompactRange::EMPTY,
+            text_range: CompactRange::EMPTY,
+            width: 0.0,
+            height: 0.0,
+            descent: 0.0,
+            ext_lead: 0.0,
+            left: pos.left,
+            center: pos.center,
+            right: pos.right,
+            top: pos.top,
+            middle: pos.middle,
+            bottom: pos.bottom,
+            x: pos.x,
+            y: pos.y,
+            alignment: pos.alignment,
+            syllables_range: CompactRange::EMPTY,
+        }
+    }
 }
 
 /// `kara-templater.lua` template/code/mixin kind.
@@ -429,7 +467,7 @@ impl KaraskelOutput {
     /// internal arena buffers across calls.
     pub fn parse_line_text(&mut self, text: &str, generate_furigana: bool, has_furi_style: bool) {
         self.clear();
-        let contiguous = parse_syllables_into(text, generate_furigana, has_furi_style, self);
+        let (contiguous, _) = parse_syllables_into(text, generate_furigana, has_furi_style, self);
         let syl_end = self.syllables.len();
         let mut tmp = std::mem::take(&mut self.scratch_text);
         let line_text_range = assemble_line_text_range(0, syl_end, contiguous, &mut tmp, self);
@@ -959,6 +997,87 @@ fn assemble_line_text_range(
     }
 }
 
+#[inline]
+const fn parse_ssa_alignment(v: i32) -> Option<i32> {
+    match v {
+        1..=3 => Some(v),
+        5..=7 => Some(v + 2),
+        9..=11 => Some(v - 5),
+        _ => None,
+    }
+}
+
+/// Extracts the first inline `\an<1..=9>` or legacy SSA `\a<n>` alignment tag inside an
+/// override block (`bytes` strictly between `{` and `}`), skipping nested `\t(...)` transforms.
+#[cold]
+#[inline(never)]
+#[must_use]
+fn parse_alignment_in_override_block(bytes: &[u8]) -> Option<i32> {
+    let close = bytes.len();
+    let mut j = 0usize;
+    while j < close {
+        if bytes[j] != b'\\' {
+            j += 1;
+            continue;
+        }
+        j += 1;
+        while j < close && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j + 1 < close && bytes[j] == b'a' && bytes[j + 1] == b'n' {
+            j += 2;
+            let mut val: i32 = 0;
+            let mut digits = 0usize;
+            while j < close && bytes[j].is_ascii_digit() {
+                val = val
+                    .saturating_mul(10)
+                    .saturating_add(i32::from(bytes[j] - b'0'));
+                digits += 1;
+                j += 1;
+            }
+            if digits > 0 && (1..=9).contains(&val) {
+                return Some(val);
+            }
+        } else if j < close && bytes[j] == b'a' {
+            let k = j + 1;
+            if k < close && bytes[k].is_ascii_digit() {
+                j = k;
+                let mut val: i32 = 0;
+                while j < close && bytes[j].is_ascii_digit() {
+                    val = val
+                        .saturating_mul(10)
+                        .saturating_add(i32::from(bytes[j] - b'0'));
+                    j += 1;
+                }
+                if let Some(ass_an) = parse_ssa_alignment(val) {
+                    return Some(ass_an);
+                }
+            } else {
+                j += 1;
+            }
+        } else if j < close && bytes[j] == b't' {
+            // Skip `\t(...)` transform arguments so nested tags do not override static alignment.
+            j += 1;
+            while j < close && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < close && bytes[j] == b'(' {
+                j += 1;
+                let mut depth = 1usize;
+                while j < close && depth > 0 {
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn preprocess_line_into(
     line_index: usize,
@@ -985,7 +1104,7 @@ fn preprocess_line_into(
     };
 
     let syl_start = out.syllables.len();
-    let contiguous =
+    let (contiguous, inline_alignment) =
         parse_syllables_into(event.text(), generate_furigana, furi_style.is_some(), out);
     let syl_end = out.syllables.len();
 
@@ -1009,10 +1128,11 @@ fn preprocess_line_into(
     } else {
         style.margin_v()
     });
+    let eff_alignment = inline_alignment.unwrap_or_else(|| style.alignment());
     let pos = compute_line_pos(
         out.meta.res_x,
         out.meta.res_y,
-        style.alignment(),
+        eff_alignment,
         margin_left,
         margin_right,
         margin_vert,
@@ -1673,10 +1793,11 @@ fn parse_syllables_into(
     generate_furigana: bool,
     has_furi_style: bool,
     out: &mut KaraskelOutput,
-) -> bool {
+) -> (bool, Option<i32>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
+    let mut inline_alignment: Option<i32> = None;
     let mut cur_ms = 0i64;
     let mut cur_fx_range = CompactRange::EMPTY;
     let mut pending_fx: Option<&str> = None;
@@ -1777,6 +1898,10 @@ fn parse_syllables_into(
                 close += 1;
             }
             if close < len {
+                let block = &bytes[pos + 1..close];
+                if inline_alignment.is_none() && block.contains(&b'a') {
+                    inline_alignment = parse_alignment_in_override_block(block);
+                }
                 let mut i = pos + 1;
                 while i < close {
                     if bytes[i] == b'\\' {
@@ -1917,7 +2042,7 @@ fn parse_syllables_into(
             &mut cur_text_start,
         );
     }
-    contiguous
+    (contiguous, inline_alignment)
 }
 
 #[inline]
@@ -2422,6 +2547,47 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Hel{\\k50}lo
         let empty_meta = collect_head(&empty_script, None);
         assert_eq!(empty_meta.res_x, 384.0);
         assert_eq!(empty_meta.res_y, 288.0);
+    }
+
+    #[test]
+    fn inline_an_and_legacy_ssa_a_override_line_alignment() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,20,30,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7}{\\k50}TopLeft
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\k30}{\\a6}TopCenter
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\an9}{\\an1}FirstWins
+Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\t(0,500,\\an7)}{\\k20}IgnoredInsideT
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.lines.len(), 4);
+        assert_eq!(out.lines[0].alignment, 7);
+        assert_eq!(out.lines[0].halign(), "left");
+        assert_eq!(out.lines[0].valign(), "top");
+        assert_eq!(out.lines[0].x, 20.0);
+        assert_eq!(out.lines[0].y, 40.0);
+
+        assert_eq!(out.lines[1].alignment, 8);
+        assert_eq!(out.lines[1].halign(), "center");
+        assert_eq!(out.lines[1].valign(), "top");
+        assert_eq!(out.lines[1].y, 40.0);
+
+        assert_eq!(out.lines[2].alignment, 9);
+        assert_eq!(out.lines[2].halign(), "right");
+        assert_eq!(out.lines[2].valign(), "top");
+
+        assert_eq!(out.lines[3].alignment, 2);
+        assert_eq!(out.lines[3].valign(), "bottom");
     }
 
     #[test]

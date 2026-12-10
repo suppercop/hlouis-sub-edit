@@ -463,9 +463,10 @@ fn assemble_keyframes(
     });
 
     for raw_f in frames {
+        let rel_f = raw_f.saturating_sub(first_raw);
         #[allow(clippy::cast_possible_truncation)]
-        let time_offset = (f64::from(raw_f) * 1000.0 / effective_fps).round() as i64;
-        let frame = origin_frame.saturating_add(raw_f);
+        let time_offset = (f64::from(rel_f) * 1000.0 / effective_fps).round() as i64;
+        let frame = origin_frame.saturating_add(rel_f);
         let time_ms = start_time_ms.saturating_add(time_offset);
 
         let anchor =
@@ -1271,5 +1272,40 @@ End of Keyframe Data\n";
         assert!(pos.x.is_finite() && pos.y.is_finite());
         assert!((pos.x - 50.0).abs() < 1e-6);
         assert!((pos.y - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h08_05_nonzero_first_frame_does_not_double_shift_origin() {
+        let ae_abs = "\
+Adobe After Effects 6.0 Keyframe Data\n\
+\tUnits Per Second\t23.976\n\
+Transform\tPosition\n\
+\tFrame\tX pixels\tY pixels\n\
+\t120\t320\t240\n\
+\t121\t325\t244\n\
+End of Keyframe Data\n";
+        let parsed = parse_motion_data(ae_abs, 23.976, 120, 5005).expect("parse abs AE data");
+        assert_eq!(parsed.keyframes.len(), 2);
+        assert_eq!(parsed.keyframes[0].frame, 120);
+        assert_eq!(parsed.keyframes[0].time_ms, 5005);
+        assert!((parsed.keyframes[0].position.x - 320.0).abs() < 1e-6);
+        assert_eq!(parsed.keyframes[1].frame, 121);
+        assert!(parsed.keyframes[1].time_ms > 5005 && parsed.keyframes[1].time_ms < 5100);
+        assert!((parsed.keyframes[1].position.x - 325.0).abs() < 1e-6);
+
+        // Zero-based AE data stays unchanged relative to origin_frame.
+        let ae_zero = "\
+Adobe After Effects 6.0 Keyframe Data\n\
+\tUnits Per Second\t24\n\
+Transform\tPosition\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t100\t200\n\
+\t1\t104\t208\n\
+End of Keyframe Data\n";
+        let p0 = parse_motion_data(ae_zero, 24.0, 120, 5000).expect("parse zero-based AE data");
+        assert_eq!(p0.keyframes[0].frame, 120);
+        assert_eq!(p0.keyframes[0].time_ms, 5000);
+        assert_eq!(p0.keyframes[1].frame, 121);
+        assert_eq!(p0.keyframes[1].time_ms, 5042);
     }
 }

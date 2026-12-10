@@ -18,7 +18,7 @@
 
 use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
-    EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass_bytes,
+    EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass, serialize_ass_bytes,
 };
 use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
 use std::collections::VecDeque;
@@ -29,6 +29,10 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+use subtitle_formats::{
+    SubtitleFormatError, check_text_encoding_lossless as fmt_check_text_encoding_lossless,
+    encode_text_strict as fmt_encode_text_strict,
+};
 use thiserror::Error;
 
 static NEXT_DOC_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -90,6 +94,8 @@ pub enum DocumentError {
     Ass(#[from] AssError),
     #[error("atomic save error: {0}")]
     Autosave(#[from] AutosaveError),
+    #[error("encoding error: {0}")]
+    SubtitleFormat(#[from] SubtitleFormatError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -307,6 +313,7 @@ pub struct DocumentController {
     selection: Vec<usize>,
     path: Option<PathBuf>,
     encoding: String,
+    detected_encoding: String,
     has_bom: bool,
     last_disk_stamp: Option<DiskStamp>,
     saved_undo_depth: Option<usize>,
@@ -355,6 +362,7 @@ impl DocumentController {
             selection,
             path: None,
             encoding: "UTF-8".to_owned(),
+            detected_encoding: "UTF-8".to_owned(),
             has_bom,
             last_disk_stamp: None,
             saved_undo_depth: Some(0),
@@ -378,7 +386,9 @@ impl DocumentController {
         let mut ctrl = Self::new(outcome.value);
         ctrl.path = Some(path.to_path_buf());
         enc.name.clone_into(&mut ctrl.encoding);
+        enc.name.clone_into(&mut ctrl.detected_encoding);
         ctrl.has_bom = enc.has_bom;
+        ctrl.script.has_bom = enc.has_bom;
         ctrl.last_disk_stamp = stamp;
         ctrl.last_load_warnings = outcome.warnings;
         Ok(ctrl)
@@ -615,6 +625,21 @@ impl DocumentController {
         &self.encoding
     }
 
+    /// Original/most recently persisted file encoding detected or saved on disk.
+    #[inline]
+    #[must_use]
+    pub fn detected_encoding(&self) -> &str {
+        &self.detected_encoding
+    }
+
+    /// Updates encoding and BOM metadata synchronously on both the controller and underlying script.
+    pub fn set_encoding_metadata(&mut self, encoding: &str, has_bom: bool) {
+        encoding.clone_into(&mut self.encoding);
+        encoding.clone_into(&mut self.detected_encoding);
+        self.has_bom = has_bom;
+        self.script.has_bom = has_bom;
+    }
+
     /// Whether the file uses a UTF-8 BOM.
     #[inline]
     #[must_use]
@@ -840,6 +865,86 @@ impl DocumentController {
             self.dirty = self.saved_undo_depth != Some(new_len);
         } else {
             self.dirty = true;
+        }
+        if commit_type.contains(CommitType::ORDER) {
+            self.clamp_selection();
+        }
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
+        self.autosave_dirty = true;
+        self.notify(commit_type, false);
+        Ok(self.commit_id)
+    }
+
+    /// Closes any open typing-coalescing burst on the undo stack (e.g. when a field loses focus).
+    #[inline]
+    pub fn break_coalescing(&mut self) {
+        self.undo.break_coalescing();
+    }
+
+    /// Commits a coalescable [`EditCommand`] (such as continuous typing in `Actor` or `Effect`),
+    /// merging consecutive edits that share `description` and target indices into a single undo
+    /// step (`BUG-S2-3`).
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::Ass`] if the command fails to apply.
+    pub fn commit_coalesced(
+        &mut self,
+        description: impl AsRef<str>,
+        cmd: EditCommand,
+        commit_type: CommitType,
+    ) -> Result<u64, DocumentError> {
+        self.flush_amend()?;
+        if matches!(
+            &cmd,
+            EditCommand::Batch(cmds) if cmds.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::ModifyEventTimes(changes) if changes.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::InsertEvents(items) | EditCommand::DeleteEvents(items) if items.is_empty()
+        ) {
+            return Ok(self.commit_id);
+        }
+        let desc_str = description.as_ref();
+        let same_desc = self.desc_cursor > 0
+            && self
+                .descs
+                .get(self.desc_cursor - 1)
+                .is_some_and(|e| e.desc == desc_str);
+        if !same_desc {
+            self.undo.break_coalescing();
+        }
+        let prev_len = self.undo.undo_len();
+        let coalesced = self.undo.execute_coalescable(&mut self.script, cmd)?;
+        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+            self.saved_undo_depth = None;
+        }
+        let new_len = self.undo.undo_len();
+        if coalesced {
+            if new_len < prev_len {
+                self.trim_after_eviction(prev_len, new_len);
+            }
+            self.dirty = true;
+        } else {
+            if self.desc_cursor < self.descs.len() {
+                self.descs.truncate(self.desc_cursor);
+            }
+            self.descs.push_back(DescEntry {
+                desc: UndoDescription::from_str_slice(desc_str),
+                commit_type,
+            });
+            self.desc_cursor = self.descs.len();
+            if new_len <= prev_len {
+                self.trim_after_eviction(prev_len, new_len);
+                self.dirty = self.saved_undo_depth != Some(new_len);
+            } else {
+                self.dirty = true;
+            }
         }
         if commit_type.contains(CommitType::ORDER) {
             self.clamp_selection();
@@ -1188,12 +1293,82 @@ impl DocumentController {
         };
         self.path = Some(dest.to_path_buf());
         "UTF-8".clone_into(&mut self.encoding);
+        "UTF-8".clone_into(&mut self.detected_encoding);
         self.has_bom = self.script.has_bom;
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
         self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
         Ok(())
+    }
+
+    /// Verifies non-destructively (without touching disk or clearing dirty flags) whether `text`
+    /// can be represented losslessly in `encoding`.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::SubtitleFormat`] if `encoding` is unrecognized or any character
+    /// cannot be encoded cleanly.
+    pub fn check_text_encoding_lossless(text: &str, encoding: &str) -> Result<(), DocumentError> {
+        let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        fmt_check_text_encoding_lossless(stripped, encoding)?;
+        Ok(())
+    }
+
+    /// Non-destructive pre-save representability check for the effective document text (including
+    /// any pending un-flushed amend keystrokes) against `target_encoding` (defaults to current
+    /// `self.encoding()`). Never touches disk and never mutates `dirty` or undo history.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::SubtitleFormat`] (`UnmappableCharacters` / `InvalidEncoding`) when
+    /// saving in that charset would drop or corrupt characters.
+    pub fn check_save_encoding_lossless(
+        &self,
+        target_encoding: Option<&str>,
+    ) -> Result<(), DocumentError> {
+        let enc = target_encoding.unwrap_or(&self.encoding);
+        let text = if self.amend_text_idx == usize::MAX {
+            serialize_ass(&self.script)
+        } else {
+            serialize_ass(&self.snapshot_script_with_pending_amend())
+        };
+        Self::check_text_encoding_lossless(&text, enc)
+    }
+
+    /// Encodes the effective document strictly in `encoding` (respecting `has_bom`), failing
+    /// before touching disk if any character is unrepresentable.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::SubtitleFormat`] on invalid encoding or unmappable characters.
+    pub fn encode_script_strict(
+        &self,
+        encoding: &str,
+        has_bom: bool,
+    ) -> Result<Vec<u8>, DocumentError> {
+        let text = if self.amend_text_idx == usize::MAX {
+            serialize_ass(&self.script)
+        } else {
+            serialize_ass(&self.snapshot_script_with_pending_amend())
+        };
+        let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        Ok(fmt_encode_text_strict(stripped, encoding, has_bom)?)
+    }
+
+    /// Atomically saves the document under `encoding` and `has_bom` ONLY if every character is
+    /// strictly representable without lossy substitution; otherwise leaves `dest` untouched and
+    /// preserves `dirty`.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::SubtitleFormat`] if encoding fails, or [`DocumentError::Autosave`]
+    /// / [`DocumentError::Ass`] on write failures.
+    pub fn save_as_strict(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+    ) -> Result<(), DocumentError> {
+        let bytes = self.encode_script_strict(encoding, has_bom)?;
+        self.save_encoded_bytes_with_durability(dest, &bytes, encoding, has_bom, durability_sync)
     }
 
     /// Associates an already-decoded script with its backing file.
@@ -1215,6 +1390,7 @@ impl DocumentController {
         self.last_disk_stamp = Some(stamp);
         self.path = Some(path.to_path_buf());
         encoding.clone_into(&mut self.encoding);
+        encoding.clone_into(&mut self.detected_encoding);
         self.has_bom = has_bom;
         self.script.has_bom = has_bom;
         self.last_load_warnings = warnings;
@@ -1241,6 +1417,7 @@ impl DocumentController {
         };
         self.path = Some(dest.to_path_buf());
         encoding.clone_into(&mut self.encoding);
+        encoding.clone_into(&mut self.detected_encoding);
         self.has_bom = has_bom;
         self.script.has_bom = has_bom;
         self.saved_undo_depth = Some(self.undo.undo_len());
@@ -1252,9 +1429,23 @@ impl DocumentController {
 
     /// Marks an open script as saved to `dest` under `encoding`, clearing dirty flags (`I-06`).
     pub fn mark_saved_at(&mut self, dest: &Path, encoding: &str, stamp: Option<DiskStamp>) {
+        self.mark_saved_at_with_bom(dest, encoding, self.script.has_bom, stamp);
+    }
+
+    /// Marks an open script as saved to `dest` under `encoding` and explicit `has_bom`, updating
+    /// `detected_encoding` and `has_bom` metadata consistently across `.ass`/`.ssa`/format saves.
+    pub fn mark_saved_at_with_bom(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+        stamp: Option<DiskStamp>,
+    ) {
         self.path = Some(dest.to_path_buf());
         encoding.clone_into(&mut self.encoding);
-        self.has_bom = self.script.has_bom;
+        encoding.clone_into(&mut self.detected_encoding);
+        self.has_bom = has_bom;
+        self.script.has_bom = has_bom;
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
@@ -1305,8 +1496,10 @@ impl DocumentController {
         let stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
         let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
         enc.name.clone_into(&mut self.encoding);
+        enc.name.clone_into(&mut self.detected_encoding);
         self.has_bom = enc.has_bom;
         self.script = outcome.value;
+        self.script.has_bom = enc.has_bom;
         self.last_load_warnings = outcome.warnings;
         let max_bytes = self.undo.max_bytes();
         self.undo = UndoHistory::with_budget(max_bytes, self.undo_min_steps);
@@ -1953,5 +2146,172 @@ mod tests {
         doc.select_all_rows();
         assert_eq!(doc.active_line(), Some(3));
         assert_eq!(doc.selection(), &[0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn h02_02_opus_03_pre_save_encoding_check_is_non_destructive_and_preserves_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("cp1252.ass");
+        let original = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n";
+        fs::write(&dest, original).expect("seed");
+
+        let mut doc = DocumentController::open_file(&dest).expect("open");
+        doc.set_encoding_metadata("Windows-1252", false);
+        doc.amend_text(0, "typing", "日本語テスト")
+            .expect("amend jp");
+
+        // Pre-save lossless check must reject unmappable chars BEFORE touching disk or dirty state.
+        let check_err = doc.check_save_encoding_lossless(None);
+        assert!(matches!(
+            check_err,
+            Err(DocumentError::SubtitleFormat(
+                SubtitleFormatError::UnmappableCharacters { .. }
+            ))
+        ));
+        let strict_err = doc.save_as_strict(&dest, "Windows-1252", false, false);
+        assert!(matches!(
+            strict_err,
+            Err(DocumentError::SubtitleFormat(
+                SubtitleFormatError::UnmappableCharacters { .. }
+            ))
+        ));
+        assert!(
+            doc.is_dirty(),
+            "failed strict encoding save must keep dirty=true"
+        );
+        assert_eq!(
+            fs::read(&dest).expect("disk unchanged"),
+            original,
+            "destination file on disk must remain 100% untouched"
+        );
+
+        // Switching target encoding to UTF-8 succeeds strictly with BOM tracking.
+        doc.check_save_encoding_lossless(Some("Unicode (UTF-8)"))
+            .expect("utf-8 alias lossless");
+        doc.save_as_strict(&dest, "Unicode (UTF-8)", true, false)
+            .expect("strict save utf8");
+        assert!(!doc.is_dirty());
+        assert!(doc.has_bom());
+        assert!(doc.script().has_bom);
+        assert_eq!(doc.detected_encoding(), "Unicode (UTF-8)");
+    }
+
+    #[test]
+    fn h02_05_encoding_and_bom_metadata_preserved_across_load_reload_and_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("bom_test.ass");
+        let payload = "\u{FEFF}[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Test\n";
+        fs::write(&file, payload.as_bytes()).expect("write bom ass");
+
+        let mut doc = DocumentController::open_file(&file).expect("open");
+        assert!(doc.has_bom());
+        assert!(doc.script().has_bom);
+        assert_eq!(doc.encoding(), "UTF-8");
+        assert_eq!(doc.detected_encoding(), "UTF-8");
+
+        // mark_saved_at_with_bom updates encoding, detected_encoding, and both BOM flags.
+        doc.mark_saved_at_with_bom(&file, "UTF-16LE", true, None);
+        assert_eq!(doc.encoding(), "UTF-16LE");
+        assert_eq!(doc.detected_encoding(), "UTF-16LE");
+        assert!(doc.has_bom());
+        assert!(doc.script().has_bom);
+
+        // reload_from_disk refreshes encoding & has_bom from disk bytes.
+        fs::write(&file, b"[Script Info]\nScriptType: v4.00+\n").expect("write no-bom");
+        doc.reload_from_disk().expect("reload");
+        assert!(!doc.has_bom());
+        assert!(!doc.script().has_bom);
+        assert_eq!(doc.detected_encoding(), "UTF-8");
+    }
+
+    #[test]
+    fn bug_s2_3_commit_coalesced_merges_typing_burst_into_single_undo_step() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                "Line",
+            ));
+        let mut doc = DocumentController::new(script);
+
+        // Typing "karaoke" one character at a time into Effect must coalesce into 1 undo step.
+        for typed in ["k", "ka", "kar", "kara", "karao", "karaok", "karaoke"] {
+            let before = doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev0")
+                .clone();
+            let mut after = before.clone();
+            after.set_effect(typed.to_owned());
+            let _ = doc
+                .commit_coalesced(
+                    "change effect",
+                    EditCommand::ModifyEvent {
+                        index: 0,
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
+                    CommitType::TEXT,
+                )
+                .expect("commit_coalesced");
+        }
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(doc.undo_description(), Some("change effect"));
+
+        // Switching description ("change actor") starts a distinct 2nd undo step.
+        let before = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0")
+            .clone();
+        let mut after = before.clone();
+        after.set_name("Alice".to_owned());
+        let _ = doc
+            .commit_coalesced(
+                "change actor",
+                EditCommand::ModifyEvent {
+                    index: 0,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                },
+                CommitType::TEXT,
+            )
+            .expect("commit_coalesced actor");
+        assert_eq!(doc.undo_len(), 2);
+
+        // First undo clears Actor; second undo clears all of "karaoke" in one step.
+        assert!(doc.undo().expect("undo actor").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .name(),
+            ""
+        );
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .effect(),
+            "karaoke"
+        );
+        assert!(doc.undo().expect("undo effect").is_some());
+        assert_eq!(
+            doc.script()
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .effect(),
+            ""
+        );
     }
 }

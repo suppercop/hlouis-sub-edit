@@ -478,7 +478,7 @@ fn spell_last_visible_range_updates_without_one_frame_lag() {
 }
 
 #[test]
-fn classic_light_overlap_and_vis_frame_bars_painted_after_num_bg() {
+fn classic_light_has_no_left_bars_and_uses_clean_inframe_tint() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
     sec.insert_event(
@@ -502,7 +502,7 @@ fn classic_light_overlap_and_vis_frame_bars_painted_after_num_bg() {
         &ui_theme::FontConfig::default(),
     ));
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
-    // t = 250 cs is inside both overlapping rows (0 and 1).
+    // t = 250 cs is inside both rows 0 (selected) and 1 (unselected -> clean Inframe tint).
     let (out, _) = run_grid_frame(
         &ctx,
         screen,
@@ -518,27 +518,29 @@ fn classic_light_overlap_and_vis_frame_bars_painted_after_num_bg() {
     let focus_col = rgba(pal.focus_ring);
     let num_bg = Color32::from_rgb(196, 236, 201);
     let num_bg_sel = Color32::from_rgb(156, 226, 180);
+    let inframe_bg = Color32::from_rgb(255, 253, 234);
 
-    let mut first_num_bg_idx = None;
-    let mut first_overlap_idx = None;
-    let mut first_focus_idx = None;
-    for (i, cs) in out.shapes.iter().enumerate() {
+    let mut found_num_bg = false;
+    let mut found_inframe = false;
+    for cs in &out.shapes {
         if let egui::Shape::Rect(r) = &cs.shape {
             if r.fill == num_bg || r.fill == num_bg_sel {
-                first_num_bg_idx.get_or_insert(i);
-            } else if r.fill == overlap_col && (r.rect.width() - 2.5).abs() < 0.1 {
-                first_overlap_idx.get_or_insert(i);
-            } else if r.fill == focus_col && (r.rect.width() - 2.5).abs() < 0.1 {
-                first_focus_idx.get_or_insert(i);
+                found_num_bg = true;
             }
+            if r.fill == inframe_bg {
+                found_inframe = true;
+            }
+            assert!(
+                !((r.fill == overlap_col || r.fill == focus_col)
+                    && ((r.rect.width() - 2.5).abs() < 0.2 || (r.rect.width() - 5.0).abs() < 0.2)),
+                "unexpected left-edge indicator bar in LineNumber column (W17-05): {r:?}"
+            );
         }
     }
-    let num_idx = first_num_bg_idx.expect("Classic Light LineNumber bg must be painted");
-    let ov_idx = first_overlap_idx.expect("overlap indicator bar must be painted");
-    let vf_idx = first_focus_idx.expect("video-frame indicator bar must be painted");
+    assert!(found_num_bg, "Classic Light LineNumber bg must be painted");
     assert!(
-        ov_idx > num_idx && vf_idx > num_idx,
-        "indicator bars ({ov_idx}, {vf_idx}) must be painted after LineNumber bg ({num_idx})"
+        found_inframe,
+        "unselected in-frame row must use clean Inframe tint"
     );
 }
 
@@ -1197,7 +1199,7 @@ fn vi_locale_emits_localized_grid_a11y_label() {
 }
 
 #[test]
-fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
+fn last_visible_text_column_stretches_to_fill_avail_w() {
     let mut state = SubtitleGridState::default();
     let text_idx = SubtitleGridState::column_index(GridColumn::Text);
     state.column_widths[text_idx] = 463.0;
@@ -1207,7 +1209,10 @@ fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
         .iter()
         .find(|(c, _, _, _)| *c == GridColumn::Text)
         .expect("Text column visible");
-    assert!((text_col.3 - 463.0).abs() < 1e-3, "got {}", text_col.3);
+    assert!(
+        ((text_col.2 + text_col.3) - 1280.0).abs() < 1e-3,
+        "Text column must fill remaining grid width when Second is hidden: {text_col:?}"
+    );
 }
 
 #[test]
@@ -1372,7 +1377,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
                 AssTime::from_cs(i * 100),
                 AssTime::from_cs(i * 100 + 90),
                 format!(
-                    r"{{\an5}}Overflowing ASCII subtitle dialogue line number #{i} that easily exceeds 480 logical pixels wide across the grid"
+                    r"{{\an5}}Overflowing ASCII subtitle dialogue line number #{i} that easily exceeds full stretched 1280 logical pixel grid width when repeated for overflow verification across the viewport edge"
                 ),
             ),
         );
@@ -1488,7 +1493,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
                 AssTime::from_cs(i * 100),
                 AssTime::from_cs(i * 100 + 90),
                 format!(
-                    "Phụ đề tiếng Việt rất dài vượt quá bốn trăm tám mươi pixel chiều ngang ở dòng số #{i} (Ầ, ữ, ỗ)"
+                    "Phụ đề tiếng Việt rất dài vượt quá toàn bộ chiều rộng lưới một nghìn hai trăm tám mươi pixel ở dòng số #{i} (Ầ, ữ, ỗ) lặp lại nhiều lần để bảo đảm vượt xa mép phải của cột Text khi giãn toàn bộ chiều rộng bảng phụ đề"
                 ),
             ),
         );
@@ -2030,7 +2035,10 @@ fn selected_row_has_zero_gap_below_header_and_fills_edge_to_edge() {
             .rect;
         let row1 = rects
             .iter()
-            .find(|r| r.fill == Color32::WHITE)
+            .find(|r| {
+                r.rect.width() > 300.0
+                    && (r.fill == Color32::from_rgb(255, 253, 234) || r.fill == Color32::WHITE)
+            })
             .expect("row 1 bg")
             .rect;
         let num_sel = rects
@@ -2042,7 +2050,7 @@ fn selected_row_has_zero_gap_below_header_and_fills_edge_to_edge() {
             .iter()
             .find(|r| {
                 r.fill == Color32::TRANSPARENT
-                    && r.stroke.color == Color32::from_rgb(51, 130, 224)
+                    && r.stroke.color == rgba(pal.focus_ring)
                     && r.stroke.width > 0.0
             })
             .expect("active focus border");
@@ -3112,4 +3120,550 @@ fn w16_margin_columns_default_42px_and_center_align_values() {
         );
         assert!(min_x >= x0 + 1.0 && max_x <= x1 - 1.0);
     }
+}
+
+#[test]
+fn w17_06_row_dividers_painted_after_all_row_fills_and_no_trailing_col_divider() {
+    let script = sample_script(4);
+    let mut state = SubtitleGridState {
+        classic_light_colors: true,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 220.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut max_row_fill_idx = 0usize;
+    let mut min_body_h_div_idx = usize::MAX;
+    let body_top = 8.0 + state.row_height;
+    let mut has_trailing_right_v_div = false;
+    let mut col_div_color = None;
+
+    for (i, cs) in out.shapes.iter().enumerate() {
+        match &cs.shape {
+            egui::Shape::Rect(r)
+                if r.fill != Color32::TRANSPARENT
+                    && r.rect.top() >= body_top - 1.0
+                    && r.rect.width() > 400.0 =>
+            {
+                max_row_fill_idx = max_row_fill_idx.max(i);
+            }
+            egui::Shape::LineSegment { points, stroke } => {
+                let horizontal = (points[0].y - points[1].y).abs() < 0.05
+                    && (points[1].x - points[0].x).abs() > 400.0;
+                if horizontal && points[0].y > body_top + 1.0 {
+                    min_body_h_div_idx = min_body_h_div_idx.min(i);
+                }
+                let vertical = (points[0].x - points[1].x).abs() < 0.05
+                    && (points[1].y - points[0].y).abs() > 5.0;
+                if vertical {
+                    col_div_color.get_or_insert(stroke.color);
+                    if (points[0].x - (8.0 + (900.0 - 16.0))).abs() < 1.5 {
+                        has_trailing_right_v_div = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        min_body_h_div_idx > max_row_fill_idx && min_body_h_div_idx != usize::MAX,
+        "all body horizontal dividers ({min_body_h_div_idx}) must be emitted AFTER all row fills ({max_row_fill_idx})"
+    );
+    assert!(
+        !has_trailing_right_v_div,
+        "outer-right trailing vertical divider must not be drawn"
+    );
+    let col_stroke = col_div_color.expect("vertical divider painted");
+    let col_rgba = theme::Rgba8::rgb(col_stroke.r(), col_stroke.g(), col_stroke.b());
+    assert!(
+        theme::contrast(col_rgba, pal.grid_bg) > theme::contrast(pal.border, pal.grid_bg),
+        "W17-07 vertical column divider contrast must exceed base palette.border contrast"
+    );
+}
+
+#[test]
+fn w17_13_selected_comment_row_uses_distinct_fill() {
+    for (spec, classic) in [
+        (ThemeSpec::Light, true),
+        (ThemeSpec::Light, false),
+        (ThemeSpec::Dark, false),
+        (ThemeSpec::AquaSplash, false),
+    ] {
+        let mut script = sample_script(2);
+        let mut state = SubtitleGridState {
+            classic_light_colors: classic,
+            ..Default::default()
+        };
+        state.sync_from_script(&script);
+        let pal = theme::palette(spec);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0));
+        let (out_dial, _) =
+            run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let ev0 = script
+            .ensure_events_section_mut()
+            .get_event_mut(0)
+            .expect("ev0");
+        ev0.set_kind(EventKind::Comment);
+        let ev0_c = ev0.clone();
+        state.sync_row(0, &ev0_c);
+        let (out_comm, _) =
+            run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+        let expected_dial_fill = if classic {
+            Color32::from_rgb(206, 255, 231)
+        } else {
+            rgba(pal.grid_active_bg)
+        };
+        let expected_comm_fill = if classic {
+            Color32::from_rgb(211, 238, 238)
+        } else {
+            rgba(pal.grid_selected_comment_bg)
+        };
+        #[allow(clippy::items_after_statements)]
+        fn collect_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::epaint::RectShape> {
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+                match shape {
+                    egui::epaint::Shape::Rect(r) => out.push(r.clone()),
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+        assert_ne!(expected_dial_fill, expected_comm_fill);
+        assert!(
+            collect_rects(&out_dial.shapes)
+                .iter()
+                .any(|r| r.fill == expected_dial_fill),
+            "{spec:?}/classic={classic}: missing dialogue selected fill"
+        );
+        assert!(
+            collect_rects(&out_comm.shapes)
+                .iter()
+                .any(|r| r.fill == expected_comm_fill),
+            "{spec:?}/classic={classic}: missing selected-comment fill"
+        );
+    }
+}
+
+#[test]
+fn h01_03_grid_font_size_scales_default_row_height_and_preserves_custom_override() {
+    let script = sample_script(3);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::FontConfig {
+        grid_size: 18.0,
+        ..ui_theme::FontConfig::default()
+    };
+    let style = ui_theme::build_style(&pal, false, &fonts);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(&fonts));
+    ctx.set_global_style(style);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 260.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    assert!(
+        (state.row_height - 20.85 * 1.5).abs() < 0.05,
+        "expected row_height to scale with grid_font_size=18: got {}",
+        state.row_height
+    );
+
+    let mut custom_state = SubtitleGridState {
+        row_height: 24.0,
+        ..Default::default()
+    };
+    custom_state.sync_from_script(&script);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut custom_state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert!(
+        (custom_state.row_height - 24.0).abs() < 1e-4,
+        "explicit row_height must not be clobbered"
+    );
+}
+
+#[test]
+fn opus_9_and_h07_03_cps_honors_options_and_unclosed_braces() {
+    assert_eq!(
+        compute_text_cps_with_options(r"a\hb!", 0, 100, true, true),
+        2
+    );
+    assert_eq!(
+        compute_text_cps_with_options(r"a\hb!", 0, 100, false, false),
+        4
+    );
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "{unclosed hello",
+        ),
+    );
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    assert_eq!(state.cached_row(0).map(|r| r.cps), Some(6));
+    assert_eq!(state.cached_row(0).map(|r| r.cps_exempt), Some(false));
+
+    let mut prefs = InterfacePrefs {
+        hide_overrides_mode: 0,
+        ignore_whitespace: false,
+        ignore_punctuation: false,
+        ..InterfacePrefs::default()
+    };
+    state.apply_interface_prefs(&prefs, &script);
+    assert!(
+        state.cached_row(0).is_none(),
+        "prefs toggle must invalidate hydrated cache"
+    );
+    assert_eq!(
+        compute_text_cps_with_options("{unclosed hello", 0, 200, false, false),
+        7
+    );
+    prefs.hide_overrides_mode = 2;
+    state.apply_interface_prefs(&prefs, &script);
+}
+
+#[test]
+fn h07_01_over_256_visible_rows_do_not_collide_or_paint_stale_galleys() {
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..270u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("UniqueLine_{i}"),
+            ),
+        );
+    }
+    let mut state = SubtitleGridState {
+        row_height: 20.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 6000.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut painted = Vec::new();
+    for cs in &out.shapes {
+        collect_texts(&cs.shape, &mut painted);
+    }
+    assert!(
+        painted.iter().any(|t| t == "UniqueLine_0"),
+        "row 0 galley must not be overwritten by row 256"
+    );
+    assert!(
+        painted.iter().any(|t| t == "UniqueLine_256"),
+        "row 256 galley must also paint cleanly"
+    );
+}
+
+#[test]
+fn h07_04_drag_select_selects_multi_row_range() {
+    let script = sample_script(8);
+    let mut state = SubtitleGridState {
+        row_height: 20.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 260.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let p_row1 = Pos2::new(200.0, 8.0 + 20.0 + 20.0 * 1.5);
+    let p_row4 = Pos2::new(200.0, 8.0 + 20.0 + 20.0 * 4.5);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(p_row1),
+            egui::Event::PointerButton {
+                pos: p_row1,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerMoved(p_row4)],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerButton {
+            pos: p_row4,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(state.model.selected_indices(), vec![1, 2, 3, 4]);
+    assert_eq!(state.model.active_row(), Some(4));
+}
+
+#[test]
+fn h07_05_and_h07_12_manual_col_visibility_and_delta_quick_filter() {
+    let mut script = sample_script(4);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    assert!(!state.is_column_shown(GridColumn::Layer));
+    state.set_user_col_override(GridColumn::Layer, true);
+    assert!(
+        state.is_column_shown(GridColumn::Layer),
+        "user-enabled Layer column must remain visible even when all layers are 0"
+    );
+
+    let prev_lc_len = state.model.line_class_index().len();
+    state.filter.text = "match_me".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(state.model.visible_row_count(), 0);
+
+    let ev1 = script
+        .ensure_events_section_mut()
+        .get_event_mut(1)
+        .expect("ev1");
+    ev1.set_text("hello match_me world".to_owned());
+    let ev1_c = ev1.clone();
+    state.sync_row(1, &ev1_c);
+    assert!(state.update_quick_filter_row(&script, 1, None));
+    assert_eq!(state.model.visible_row_count(), 1);
+    assert_eq!(state.model.logical_row_at_visible(0), Some(1));
+    assert_eq!(state.model.line_class_index().len(), prev_lc_len);
+}
+
+#[test]
+fn h07_06_trailing_marker_overflow_moves_row_into_clipped_text_batch() {
+    let plain = "Hello trailing tag marker overflow width";
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            format!(r"{plain}{{\b0}}{{\i0}}"),
+        ),
+    );
+    let mut state = SubtitleGridState::default();
+    state.display_cfg.mode = TagDisplayMode::Simplify;
+    state.tag_marker = HiddenTagMarker::AegisubCircle;
+    state.sync_from_script(&script);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut warm = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 160.0))),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    warm.textures_delta.clear();
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 420.0, false, &mut vis);
+    let text_col_entry = vis[..n]
+        .iter()
+        .find(|c| c.0 == GridColumn::Text)
+        .expect("Text visible");
+    let text_x0 = 8.0 + text_col_entry.2;
+    let g_plain = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(plain.to_owned(), FontId::proportional(12.0), Color32::WHITE)
+    });
+    // Make Text column width > 120 px (above compute_vis_cols min) and equal to
+    // `CELL_LEFT_PAD + g_plain.size().x + 2.0` so `plain` fits alone while trailing markers overflow.
+    let target_col_w = (CELL_LEFT_PAD + g_plain.size().x + 2.0).max(124.0);
+    assert!(
+        CELL_LEFT_PAD + g_plain.size().x > 120.0,
+        "test string must exceed compute_vis_cols 120px minimum"
+    );
+    let screen_w = text_x0 + target_col_w + 8.0;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 160.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let expected_right = text_x0 + target_col_w;
+    let mut has_clipped_plain = false;
+    for cs in &out.shapes {
+        if (cs.clip_rect.max.x - expected_right).abs() < 1.5
+            && let egui::Shape::Text(ts) = &cs.shape
+            && ts.galley.text() == plain
+        {
+            has_clipped_plain = true;
+        }
+    }
+    assert!(
+        has_clipped_plain,
+        "row with trailing tag marker extending past Text col_w must use text_clip"
+    );
+}
+
+#[test]
+fn w17b_04_colliding_unselected_rows_render_red_text_and_cream_bg_even_without_video() {
+    let ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:03.71,0:00:07.30,Default,,0,0,0,,SelectedLine
+Dialogue: 0,0:00:07.20,0:00:08.30,Default,,0,0,0,,CollidingLine
+Comment: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,CommentOverlap
+Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,DisjointLine
+";
+    let script = ass_core::parse_ass(ass).value;
+
+    let mut state = SubtitleGridState {
+        classic_light_colors: true,
+        line_num_bg_override: Some(Color32::from_rgb(196, 236, 201)),
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.set_selection(Some(0), &[0]);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut found_cream_bg = false;
+    let mut selected_text_col = None;
+    let mut colliding_text_col = None;
+    let mut colliding_num_col = None;
+    let mut comment_text_col = None;
+    let mut disjoint_text_col = None;
+
+    for cs in &out.shapes {
+        match &cs.shape {
+            egui::Shape::Rect(r)
+                if r.fill == Color32::from_rgb(255, 253, 234) && r.rect.width() > 300.0 =>
+            {
+                found_cream_bg = true;
+            }
+            egui::Shape::Text(ts) => {
+                let txt = ts.galley.text();
+                let col = ts.override_text_color.unwrap_or(ts.fallback_color);
+                if txt == "SelectedLine" {
+                    selected_text_col = Some(col);
+                } else if txt == "CollidingLine" {
+                    colliding_text_col = Some(col);
+                } else if txt == "2" {
+                    colliding_num_col = Some(col);
+                } else if txt == "CommentOverlap" {
+                    comment_text_col = Some(col);
+                } else if txt == "DisjointLine" {
+                    disjoint_text_col = Some(col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        found_cream_bg,
+        "W17b-04: colliding row must paint Aegisub cream #FFFDEA bg even with video_time_cs=None"
+    );
+    assert_eq!(
+        selected_text_col,
+        Some(Color32::from_rgb(16, 16, 16)),
+        "W17b-04: selected row must keep normal dark text color"
+    );
+    let red = colliding_text_col.expect("CollidingLine text painted");
+    assert!(
+        red.r() >= 220 && red.g() <= 30 && red.b() <= 30,
+        "W17b-04: colliding unselected row must turn red, got {red:?}"
+    );
+    if let Some(num_red) = colliding_num_col {
+        assert!(
+            num_red.r() >= 190 && num_red.g() <= 30 && num_red.b() <= 30,
+            "W17b-04: colliding row `#` line number must also turn red over line_num_bg_override, got {num_red:?}"
+        );
+    }
+    let comm_col = comment_text_col.expect("CommentOverlap painted");
+    assert!(
+        comm_col.r() < 150,
+        "W17b-04: overlapping comment row must not turn collision red, got {comm_col:?}"
+    );
+    assert_eq!(disjoint_text_col, Some(Color32::from_rgb(16, 16, 16)));
 }

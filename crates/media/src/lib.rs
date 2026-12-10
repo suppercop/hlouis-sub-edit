@@ -548,16 +548,26 @@ mod ffi {
             let mut err_info = err.as_info();
 
             let track_idx = if track >= 0 {
+                if let Ok(tracks) = crate::list_video_tracks(path)
+                    && !tracks.iter().any(|t| t.stream_index == track)
+                {
+                    return Err(MediaError::InvalidMetadata);
+                }
                 c_int::from(track)
             } else if track < -1 {
-                let want = usize::try_from(-track - 1).map_err(|_| MediaError::InvalidMetadata)?;
-                let types = crate::track_types(path)?;
-                types
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &ty)| ty == 0)
-                    .nth(want)
-                    .and_then(|(idx, _)| c_int::try_from(idx).ok())
+                let want = track
+                    .checked_neg()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(MediaError::InvalidMetadata)?;
+                crate::list_video_tracks(path)?
+                    .get(want)
+                    .and_then(|t| c_int::try_from(t.stream_index).ok())
+                    .ok_or(MediaError::InvalidMetadata)?
+            } else if let Ok(tracks) = crate::list_video_tracks(path) {
+                tracks
+                    .first()
+                    .and_then(|t| c_int::try_from(t.stream_index).ok())
                     .ok_or(MediaError::InvalidMetadata)?
             } else {
                 // SAFETY: `index.0` is valid.
@@ -1167,5 +1177,142 @@ mod tests {
         let (num, den) = normalize_fps_pair(0, 0);
         assert!(sanitize_frame_pts_ms(&mut pts_ms, num, den));
         assert_eq!(pts_ms, vec![0, 42, 83, 125, 167]);
+    }
+
+    fn split_mp4_boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut boxes = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            let size = if raw_size == 0 {
+                buf.len() - pos
+            } else {
+                usize::try_from(raw_size).expect("box size")
+            };
+            assert!(size >= 8 && pos + size <= buf.len());
+            let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            boxes.push((kind, &buf[pos..pos + size]));
+            pos += size;
+        }
+        boxes
+    }
+
+    fn move_udta_before_trak_in_mp4(bytes: &[u8]) -> Vec<u8> {
+        let mut reordered = Vec::with_capacity(bytes.len());
+        for (kind, box_bytes) in split_mp4_boxes(bytes) {
+            if &kind == b"moov" {
+                let children = split_mp4_boxes(&box_bytes[8..]);
+                let mut body = Vec::with_capacity(box_bytes.len() - 8);
+                for (ck, cb) in &children {
+                    if ck == b"mvhd" || ck == b"udta" {
+                        body.extend_from_slice(cb);
+                    }
+                }
+                for (ck, cb) in &children {
+                    if ck != b"mvhd" && ck != b"udta" {
+                        body.extend_from_slice(cb);
+                    }
+                }
+                let total = u32::try_from(body.len() + 8).expect("moov size");
+                reordered.extend_from_slice(&total.to_be_bytes());
+                reordered.extend_from_slice(b"moov");
+                reordered.extend_from_slice(&body);
+            } else {
+                reordered.extend_from_slice(box_bytes);
+            }
+        }
+        reordered
+    }
+
+    #[test]
+    fn h13_07_raw_video_source_guards_i32_min_and_skips_attached_pics() {
+        let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+                    |_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    std::path::PathBuf::from,
+                );
+                let exe = native.join("tools").join("ffmpeg.exe");
+                exe.exists().then_some(exe)
+            });
+        let Some(ffmpeg) = ffmpeg else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis-w17-raw-track-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cover = dir.join("cover.png");
+        let raw_mp4 = dir.join("attached_raw.mp4");
+        let clip = dir.join("attached_first.mp4");
+        let s1 = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=32x32:d=0.04",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .status()
+            .expect("generate cover");
+        assert!(s1.success());
+        let s2 = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&cover)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x48:r=24:d=0.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-disposition:v:0",
+                "attached_pic",
+                "-c:v:0",
+                "png",
+                "-c:v:1",
+                "mpeg4",
+            ])
+            .arg(&raw_mp4)
+            .status()
+            .expect("mux clip with attached_pic");
+        assert!(s2.success());
+
+        // MP4 muxers place `udta` (`covr` attached_pic) after `trak`; move `udta` ahead of `trak`
+        // inside `moov` so stream 0 is truly `AV_DISPOSITION_ATTACHED_PIC` and stream 1 is 64x48.
+        let bytes = std::fs::read(&raw_mp4).expect("read raw mp4");
+        let reordered = move_udta_before_trak_in_mp4(&bytes);
+        std::fs::write(&clip, &reordered).expect("write reordered mp4");
+        let tracks = crate::list_video_tracks(&clip).expect("list tracks");
+        assert_eq!(tracks.len(), 1, "expected attached_pic skipped: {tracks:?}");
+        assert_eq!(tracks[0].stream_index, 1);
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            FfmsVideo::open_track_with_progress(&clip, i32::MIN, &cancel, |_, _| {}),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert!(matches!(
+            FfmsVideo::open_track_with_progress(&clip, 0, &cancel, |_, _| {}),
+            Err(MediaError::InvalidMetadata)
+        ));
+        let v = FfmsVideo::open_track_with_progress(&clip, -1, &cancel, |_, _| {})
+            .expect("open real video track skipping attached picture");
+        assert_eq!((v.info().width, v.info().height), (64, 48));
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
