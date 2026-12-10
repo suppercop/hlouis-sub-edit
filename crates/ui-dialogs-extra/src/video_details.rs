@@ -315,16 +315,20 @@ pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalo
     let field_w = (ui.available_width() - 165.0).max(180.0);
 
     let video_title = catalog.get("dlg-vdetails-group-video").unwrap_or("Video");
-    ui_theme::titled_group_box(ui, video_title, |ui| {
-        paint_video_details_core_group(ui, info, catalog, field_w);
+    crate::hud::cyber_card_visuals(ui, video_title, |ui| {
+        crate::hud::cyber_well_visuals(ui, |ui| {
+            paint_video_details_core_group(ui, info, catalog, field_w);
+        });
     });
 
     ui.add_space(6.0);
     let tech_title = catalog
         .get("dlg-vdetails-group-tech")
         .unwrap_or("Technical Details");
-    ui_theme::titled_group_box(ui, tech_title, |ui| {
-        paint_video_details_tech_group(ui, info, catalog, field_w);
+    crate::hud::cyber_card_visuals(ui, tech_title, |ui| {
+        crate::hud::cyber_well_visuals(ui, |ui| {
+            paint_video_details_tech_group(ui, info, catalog, field_w);
+        });
     });
 
     ui.add_space(6.0);

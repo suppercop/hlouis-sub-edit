@@ -783,13 +783,15 @@ pub fn show_fonts_check(
         };
 
         let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
         let group_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        let group_radius = ui.visuals().widgets.noninteractive.corner_radius;
 
-        // 1. Action radio group (flat painted frame, zero child Ui scopes)
+        // 1. Action radio group (Tier 2 raised Cyber-HUD card, zero child Ui scopes / allocs)
         let bg_action = ui.painter().add(Shape::Noop);
         let act_top = ui.cursor().min;
-        paint_galley_line(ui, &st.action_group);
+        ui.add_space(2.0);
+        let _ =
+            crate::hud::fast_paint_visuals_section_header(ui, &st.action_group, &hud_colors, a11y);
         let first_id = fast_radio(
             ui,
             &mut state.mode,
@@ -841,25 +843,20 @@ pub fn show_fonts_check(
             &st.mode_symlink,
             a11y,
         );
+        ui.add_space(2.0);
         let act_rect = egui::Rect::from_min_max(
-            act_top - Vec2::splat(2.0),
+            act_top - Vec2::new(2.0, 0.0),
             egui::pos2(act_top.x + avail_w, ui.cursor().min.y),
         );
-        ui.painter().set(
-            bg_action,
-            Shape::rect_stroke(
-                act_rect,
-                group_radius,
-                group_stroke,
-                egui::StrokeKind::Inside,
-            ),
-        );
+        crate::hud::finish_no_alloc_card_slot(ui, bg_action, act_rect, &hud_colors, 4.0);
         ui.add_space(4.0);
 
-        // 2. Destination group
+        // 2. Destination group (Tier 2 raised Cyber-HUD card)
         let bg_dest = ui.painter().add(Shape::Noop);
         let dest_top = ui.cursor().min;
-        paint_galley_line(ui, &st.dest_group);
+        ui.add_space(2.0);
+        let _ =
+            crate::hud::fast_paint_visuals_section_header(ui, &st.dest_group, &hud_colors, a11y);
         let dest_enabled = !state.running
             && matches!(
                 state.mode,
@@ -965,23 +962,16 @@ pub fn show_fonts_check(
             }
             ui.add(pb);
         }
+        ui.add_space(2.0);
         let dest_rect = egui::Rect::from_min_max(
-            dest_top - Vec2::splat(2.0),
+            dest_top - Vec2::new(2.0, 0.0),
             egui::pos2(dest_top.x + avail_w, ui.cursor().min.y),
         );
-        ui.painter().set(
-            bg_dest,
-            Shape::rect_stroke(
-                dest_rect,
-                group_radius,
-                group_stroke,
-                egui::StrokeKind::Inside,
-            ),
-        );
+        crate::hud::finish_no_alloc_card_slot(ui, bg_dest, dest_rect, &hud_colors, 4.0);
         ui.add_space(4.0);
 
-        // 3. Log box (tall sunken panel matching Aegisub 3.5.1; zero ScrollArea when <= 8 items)
-        paint_galley_line(ui, &st.log_group);
+        // 3. Log box (Tier 0 recessed well; zero ScrollArea when <= 8 items)
+        let _ = crate::hud::fast_paint_visuals_section_header(ui, &st.log_group, &hud_colors, a11y);
         let bg_log = ui.painter().add(Shape::Noop);
         let log_top = ui.cursor().min;
         let total_log_items = cache.log_galleys.len() + cache.jump_galleys.len();
@@ -1042,23 +1032,28 @@ pub fn show_fonts_check(
                     }
                 });
         }
-        let log_rect = egui::Rect::from_min_max(
-            log_top - Vec2::splat(2.0),
-            egui::pos2(
-                log_top.x + avail_w,
-                ui.cursor().min.y.max(log_top.y + 135.0),
+        let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+        let log_rect = ui_theme::snap_rect_px(
+            egui::Rect::from_min_max(
+                log_top - Vec2::splat(2.0),
+                egui::pos2(
+                    log_top.x + avail_w,
+                    ui.cursor().min.y.max(log_top.y + 135.0),
+                ),
             ),
+            ppp,
         );
         ui.painter().set(
             bg_log,
             Shape::Rect(RectShape::new(
                 log_rect,
-                group_radius,
-                ui.visuals().extreme_bg_color,
+                egui::CornerRadius::same(3),
+                hud_colors.well_bg,
                 group_stroke,
                 egui::StrokeKind::Inside,
             )),
         );
+        crate::hud::paint_visuals_elevation_edges(ui.painter(), log_rect, &hud_colors, 0, 3.0);
 
         let [start_clicked, cancel_clicked, help_clicked] =
             ui_theme::fast_dialog_footer_buttons_a11y(

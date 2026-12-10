@@ -212,6 +212,7 @@ fn attachments_dialog_selection_gates_extract_delete_and_emits_help_close() {
         AttachmentsAction::Delete {
             kind: AttachmentKind::Font,
             filename: "MyFont.ttf".to_owned(),
+            occurrence: 0,
         }
     );
 
@@ -515,5 +516,52 @@ fn vietnamese_locale_localizes_attachments_and_fonts_collector_without_english_l
         fonts_harness
             .query_by_label("Check fonts for availability")
             .is_none()
+    );
+}
+
+#[test]
+fn opus_20_ui_dialogs_extra_has_no_unparented_rfd_calls_and_routes_export_through_hook() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in [
+        "attachments.rs",
+        "export.rs",
+        "fonts_check.rs",
+        "encoding.rs",
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join("src").join(entry))
+            .expect("read ui-dialogs-extra source");
+        assert!(
+            !src.contains("rfd::FileDialog"),
+            "ui-dialogs-extra/src/{entry} must not construct unparented rfd::FileDialog (Opus #20)"
+        );
+    }
+
+    // Without hook & headless_no_rfd == false, clicking Export emits RequestSavePath.
+    let script = sample_script();
+    let cat = Catalog::for_locale(Locale::En);
+    let state = Rc::new(RefCell::new((
+        ExportDialogState::default(),
+        Vec::<ExportDialogAction>::new(),
+    )));
+    let state_ui = Rc::clone(&state);
+    let script_c = script.clone();
+    let cat_c = cat.clone();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(560.0, 480.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut st, ref mut acts) = *g;
+            let act = show_export_dialog(ui, st, &script_c, None, &cat_c);
+            if act != ExportDialogAction::None {
+                acts.push(act);
+            }
+        });
+    h.run();
+    h.get_by_label("Export...").click();
+    h.run();
+    assert_eq!(
+        state.borrow().1.last(),
+        Some(&ExportDialogAction::RequestSavePath)
     );
 }

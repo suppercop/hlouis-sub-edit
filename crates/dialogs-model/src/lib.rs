@@ -30,6 +30,7 @@ use script_props::{ScriptProperties, WrapStyle, YCbCrMatrix};
 use serde::{Deserialize, Serialize};
 use settings::AppSettings;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use thiserror::Error;
 
 const MAX_HISTORY_ITEMS: usize = 32;
@@ -937,6 +938,47 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Lossy Legacy-Encoding Save Prompt (`LossyEncodingPrompt`, Opus #1 / P0)
+// ---------------------------------------------------------------------------
+
+/// Target subtitle document whose save could not be represented in its legacy encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LossyEncodingTarget {
+    #[default]
+    Main,
+    Second,
+}
+
+/// Host-populated prompt state shown when strict encoding validation fails during Save / Save As.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LossyEncodingPromptState {
+    /// Which subtitle document (`Main` or `Second`) is being saved.
+    pub target: LossyEncodingTarget,
+    /// Display filename shown in the modal body (e.g. `"ep01.ass"`).
+    pub filename: String,
+    /// Legacy encoding name that cannot represent all characters (e.g. `"Windows-1252"`).
+    pub encoding: String,
+    /// Pending destination path on disk to write once the user confirms UTF-8 conversion.
+    pub dest_path: Option<PathBuf>,
+    /// Optional count of unrepresentable characters detected (`0` when unavailable).
+    pub unmappable_count: usize,
+    /// Optional short snippet/sample of offending characters (`""` when unavailable).
+    pub unmappable_preview: String,
+}
+
+impl LossyEncodingPromptState {
+    /// Clears all pending prompt fields back to their defaults.
+    pub fn clear(&mut self) {
+        self.target = LossyEncodingTarget::Main;
+        self.filename.clear();
+        self.encoding.clear();
+        self.dest_path = None;
+        self.unmappable_count = 0;
+        self.unmappable_preview.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Aggregate remembered dialog state + settings sync
 // ---------------------------------------------------------------------------
 
@@ -1219,5 +1261,27 @@ mod tests {
         assert_eq!(sl.validate(), Err(ValidationError::InvalidRegex));
         sl.pattern = "^[A-Z]+$".to_owned();
         assert!(sl.validate().is_ok());
+    }
+
+    #[test]
+    fn lossy_encoding_prompt_state_defaults_and_clear() {
+        let mut st = LossyEncodingPromptState {
+            target: LossyEncodingTarget::Second,
+            filename: "sub_second.ass".to_owned(),
+            encoding: "Shift_JIS".to_owned(),
+            dest_path: Some(PathBuf::from("sub_second.ass")),
+            unmappable_count: 3,
+            unmappable_preview: "à, ê, ô".to_owned(),
+        };
+        assert_eq!(st.target, LossyEncodingTarget::Second);
+        assert_eq!(st.unmappable_count, 3);
+        st.clear();
+        assert_eq!(st, LossyEncodingPromptState::default());
+        assert_eq!(st.target, LossyEncodingTarget::Main);
+        assert_eq!(st.filename, "");
+        assert_eq!(st.encoding, "");
+        assert!(st.dest_path.is_none());
+        assert_eq!(st.unmappable_count, 0);
+        assert_eq!(st.unmappable_preview, "");
     }
 }

@@ -53,6 +53,8 @@ pub struct AttachmentEntry {
     pub filename: String,
     pub encoded_bytes: usize,
     pub decoded_bytes: usize,
+    /// Zero-based occurrence index among attachments with the same `(kind, filename)` (`Opus #56`).
+    pub occurrence: usize,
 }
 
 /// Zero-allocation ASCII case-insensitive prefix strip.
@@ -225,11 +227,16 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
                 }
                 let name = rest.trim();
                 if !name.is_empty() {
+                    let occurrence = out
+                        .iter()
+                        .filter(|e| e.kind == kind && e.filename == name)
+                        .count();
                     current = Some(AttachmentEntry {
                         kind,
                         filename: name.to_owned(),
                         encoded_bytes: 0,
                         decoded_bytes: 0,
+                        occurrence,
                     });
                 }
             } else if let Some(ref mut entry) = current {
@@ -327,7 +334,7 @@ pub fn attach_bytes(script: &mut ScriptFile, kind: AttachmentKind, filename: &st
     });
 }
 
-/// Extracts and uudecodes the named attachment from `script`.
+/// Extracts and uudecodes the first matching named attachment from `script`.
 ///
 /// # Errors
 /// Returns an error if the attachment is not found or fails ASS uudecoding.
@@ -336,6 +343,21 @@ pub fn extract_attachment_bytes(
     kind: AttachmentKind,
     filename: &str,
 ) -> Result<Vec<u8>, String> {
+    extract_attachment_bytes_occurrence(script, kind, filename, 0)
+}
+
+/// Extracts and uudecodes the `occurrence`-th (0-based) matching attachment named `filename`
+/// from `script` (`Opus #56`).
+///
+/// # Errors
+/// Returns an error if that occurrence is not found or fails ASS uudecoding.
+pub fn extract_attachment_bytes_occurrence(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    filename: &str,
+    occurrence: usize,
+) -> Result<Vec<u8>, String> {
+    let mut matched_seen = 0usize;
     for sec in &script.sections {
         let ((AttachmentKind::Font, Section::Fonts(raw))
         | (AttachmentKind::Graphic, Section::Graphics(raw))) = (kind, sec)
@@ -344,8 +366,11 @@ pub fn extract_attachment_bytes(
         };
         for (name, data_lines) in parse_section_slices(raw, kind) {
             if name == filename {
-                let total: usize = data_lines.iter().map(|l| l.len()).sum();
-                return ass_uudecode_lines(data_lines, total);
+                if matched_seen == occurrence {
+                    let total: usize = data_lines.iter().map(|l| l.len()).sum();
+                    return ass_uudecode_lines(data_lines, total);
+                }
+                matched_seen += 1;
             }
         }
     }
@@ -496,12 +521,25 @@ pub fn build_attach_many_command(
     })
 }
 
-/// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] deleting `filename` from `script`.
+/// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] deleting the first
+/// `filename` entry from `script`.
 #[must_use]
 pub fn build_delete_attachment_command(
     script: &ScriptFile,
     kind: AttachmentKind,
     filename: &str,
+) -> Option<EditCommand> {
+    build_delete_attachment_occurrence_command(script, kind, filename, 0)
+}
+
+/// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] deleting the `occurrence`-th
+/// (0-based) `filename` entry from `script` (`Opus #56`).
+#[must_use]
+pub fn build_delete_attachment_occurrence_command(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    filename: &str,
+    occurrence: usize,
 ) -> Option<EditCommand> {
     let (before_fonts, before_graphics) = snapshot_attachment_sections(script);
     let mut tmp = ScriptFile::new_default();
@@ -511,7 +549,7 @@ pub fn build_delete_attachment_command(
     if let Some(ref g) = before_graphics {
         tmp.sections.push(Section::Graphics(g.clone()));
     }
-    if !delete_attachment(&mut tmp, kind, filename) {
+    if !delete_attachment_occurrence(&mut tmp, kind, filename, occurrence) {
         return None;
     }
     let (after_fonts, after_graphics) = snapshot_attachment_sections(&tmp);
@@ -532,9 +570,25 @@ pub enum AttachmentsAction {
         filename: String,
         bytes: Vec<u8>,
     },
+    /// Multi-file batch attach in a single command (`Opus #20`).
+    AttachFiles {
+        kind: AttachmentKind,
+        items: Vec<(String, Vec<u8>)>,
+    },
+    /// Host should open an owner-parented multi-file open picker when no global hook is set.
+    RequestAttachFiles {
+        kind: AttachmentKind,
+    },
+    /// Host should open an owner-parented save picker for `(kind, filename, occurrence)`.
+    RequestExtract {
+        kind: AttachmentKind,
+        filename: String,
+        occurrence: usize,
+    },
     Delete {
         kind: AttachmentKind,
         filename: String,
+        occurrence: usize,
     },
     Help,
     Close,
@@ -1058,23 +1112,29 @@ pub fn show_attachments_manager(
                 });
         }
 
-        let list_rect = egui::Rect::from_min_max(
-            list_top,
-            egui::pos2(
-                list_top.x + avail_w,
-                ui.cursor().min.y.max(list_top.y + 200.0),
+        let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+        let list_rect = ui_theme::snap_rect_px(
+            egui::Rect::from_min_max(
+                list_top,
+                egui::pos2(
+                    list_top.x + avail_w,
+                    ui.cursor().min.y.max(list_top.y + 200.0),
+                ),
             ),
+            ppp,
         );
+        let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
         ui.painter().set(
             list_bg_slot,
             Shape::Rect(RectShape::new(
                 list_rect,
-                CornerRadius::same(2),
-                ui.visuals().extreme_bg_color,
+                CornerRadius::same(3),
+                hud_colors.well_bg,
                 ui.visuals().widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             )),
         );
+        crate::hud::paint_visuals_elevation_edges(ui.painter(), list_rect, &hud_colors, 0, 3.0);
 
         ui.add_space(6.0);
         ui.separator();
@@ -1084,118 +1144,26 @@ pub fn show_attachments_manager(
         let left_w = sg.left_w;
         let right_w = sg.right_w;
         ui.horizontal(|ui| {
-            if fast_button(ui, true, &sg.btn_attach_font, false)
-                && !state.headless_no_rfd
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title(
-                        catalog
-                            .get("dlg-pick-attach-font")
-                            .or_else(|| catalog.get("dlg-attach-font"))
-                            .unwrap_or("Attach Font"),
-                    )
-                    .add_filter(
-                        catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
-                        FONT_EXTENSIONS,
-                    )
-                    .pick_file()
-            {
-                match read_attachment_file(&path, catalog) {
-                    Ok((filename, bytes)) => {
-                        let mut msg = String::new();
-                        if !catalog.format_into(
-                            "status-attached-font",
-                            &[("name", &filename)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Attached font '{filename}'.");
-                        }
-                        state.status_message = Some(msg);
-                        invalidate_fp = true;
-                        action = AttachmentsAction::AttachFile {
-                            kind: AttachmentKind::Font,
-                            filename,
-                            bytes,
-                        };
-                    }
-                    Err(err) => state.status_message = Some(err),
-                }
+            if fast_button(ui, true, &sg.btn_attach_font, false) {
+                action =
+                    trigger_attach_picker(AttachmentKind::Font, state, catalog, &mut invalidate_fp);
             }
 
-            if fast_button(ui, true, &sg.btn_attach_gfx, false)
-                && !state.headless_no_rfd
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title(
-                        catalog
-                            .get("dlg-pick-attach-graphics")
-                            .or_else(|| catalog.get("dlg-attach-graphics"))
-                            .unwrap_or("Attach Graphics"),
-                    )
-                    .add_filter(
-                        catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
-                        GRAPHIC_EXTENSIONS,
-                    )
-                    .pick_file()
-            {
-                match read_attachment_file(&path, catalog) {
-                    Ok((filename, bytes)) => {
-                        let mut msg = String::new();
-                        if !catalog.format_into(
-                            "status-attached-graphic",
-                            &[("name", &filename)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Attached graphic '{filename}'.");
-                        }
-                        state.status_message = Some(msg);
-                        invalidate_fp = true;
-                        action = AttachmentsAction::AttachFile {
-                            kind: AttachmentKind::Graphic,
-                            filename,
-                            bytes,
-                        };
-                    }
-                    Err(err) => state.status_message = Some(err),
-                }
+            if fast_button(ui, true, &sg.btn_attach_gfx, false) {
+                action = trigger_attach_picker(
+                    AttachmentKind::Graphic,
+                    state,
+                    catalog,
+                    &mut invalidate_fp,
+                );
             }
 
             let has_sel = state.selected.is_some_and(|i| i < entry_count);
             if fast_button(ui, has_sel, &sg.btn_extract, false)
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
-                && !state.headless_no_rfd
-                && let Some(dest) = rfd::FileDialog::new()
-                    .set_title(
-                        catalog
-                            .get("dlg-pick-extract-attachment")
-                            .unwrap_or("Extract Attachment"),
-                    )
-                    .set_file_name(sanitize_attachment_filename(&entry.filename))
-                    .save_file()
             {
-                match extract_attachment_bytes(script, entry.kind, &entry.filename)
-                    .and_then(|bytes| crate::write_bytes_atomic(&dest, &bytes))
-                {
-                    Ok(()) => {
-                        let dest_str = dest.display().to_string();
-                        let mut msg = String::new();
-                        if !catalog.format_into(
-                            "status-extracted-attachment",
-                            &[("name", &entry.filename), ("path", &dest_str)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Extracted '{}' to {dest_str}", entry.filename);
-                        }
-                        state.status_message = Some(msg);
-                    }
-                    Err(err) => {
-                        let mut msg = String::new();
-                        if !catalog.format_into("err-extract-failed", &[("error", &err)], &mut msg)
-                        {
-                            msg = format!("Extract failed: {err}");
-                        }
-                        state.status_message = Some(msg);
-                    }
-                }
+                action = trigger_extract_picker(entry, state, script, catalog);
             }
 
             if fast_button(ui, has_sel, &sg.btn_delete, false)
@@ -1213,10 +1181,12 @@ pub fn show_attachments_manager(
                 state.status_message = Some(msg);
                 let del_kind = entry.kind;
                 let del_name = entry.filename.clone();
+                let del_occ = entry.occurrence;
                 invalidate_fp = true;
                 action = AttachmentsAction::Delete {
                     kind: del_kind,
                     filename: del_name,
+                    occurrence: del_occ,
                 };
             }
 
@@ -1247,6 +1217,132 @@ pub fn show_attachments_manager(
 
         action
     })
+}
+
+fn trigger_attach_picker(
+    kind: AttachmentKind,
+    state: &mut AttachmentsDialogState,
+    catalog: &Catalog,
+    invalidate_fp: &mut bool,
+) -> AttachmentsAction {
+    if state.headless_no_rfd {
+        return AttachmentsAction::None;
+    }
+    let Some(hook) = crate::native_file_dialog_hook() else {
+        return AttachmentsAction::RequestAttachFiles { kind };
+    };
+    let (title, filter_label, exts, status_key, status_many_key, noun_one, noun_many) = match kind {
+        AttachmentKind::Font => (
+            catalog
+                .get("dlg-pick-attach-font")
+                .or_else(|| catalog.get("dlg-attach-font"))
+                .unwrap_or("Attach Font"),
+            catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
+            FONT_EXTENSIONS,
+            "status-attached-font",
+            "status-attached-fonts",
+            "font",
+            "fonts",
+        ),
+        AttachmentKind::Graphic => (
+            catalog
+                .get("dlg-pick-attach-graphics")
+                .or_else(|| catalog.get("dlg-attach-graphics"))
+                .unwrap_or("Attach Graphics"),
+            catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
+            GRAPHIC_EXTENSIONS,
+            "status-attached-graphic",
+            "status-attached-graphics",
+            "graphic",
+            "graphics",
+        ),
+    };
+    let paths = hook.pick_files(title, &[(filter_label, exts)]);
+    if paths.is_empty() {
+        return AttachmentsAction::None;
+    }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in &paths {
+        match read_attachment_file(path, catalog) {
+            Ok(pair) => items.push(pair),
+            Err(err) => {
+                state.status_message = Some(err);
+                return AttachmentsAction::None;
+            }
+        }
+    }
+    *invalidate_fp = true;
+    if items.len() == 1
+        && let Some((filename, bytes)) = items.pop()
+    {
+        let mut msg = String::new();
+        if !catalog.format_into(status_key, &[("name", &filename)], &mut msg) {
+            msg = format!("Attached {noun_one} '{filename}'.");
+        }
+        state.status_message = Some(msg);
+        AttachmentsAction::AttachFile {
+            kind,
+            filename,
+            bytes,
+        }
+    } else {
+        let count_s = items.len().to_string();
+        let mut msg = String::new();
+        if !catalog.format_into(status_many_key, &[("count", &count_s)], &mut msg) {
+            msg = format!("Attached {count_s} {noun_many}.");
+        }
+        state.status_message = Some(msg);
+        AttachmentsAction::AttachFiles { kind, items }
+    }
+}
+
+fn trigger_extract_picker(
+    entry: &AttachmentEntry,
+    state: &mut AttachmentsDialogState,
+    script: &ScriptFile,
+    catalog: &Catalog,
+) -> AttachmentsAction {
+    if state.headless_no_rfd {
+        return AttachmentsAction::None;
+    }
+    let Some(hook) = crate::native_file_dialog_hook() else {
+        return AttachmentsAction::RequestExtract {
+            kind: entry.kind,
+            filename: entry.filename.clone(),
+            occurrence: entry.occurrence,
+        };
+    };
+    let title = catalog
+        .get("dlg-pick-extract-attachment")
+        .unwrap_or("Extract Attachment");
+    let suggested = sanitize_attachment_filename(&entry.filename);
+    let Some(dest) = hook.save_file(title, Some(&suggested), &[]) else {
+        return AttachmentsAction::None;
+    };
+    match extract_attachment_bytes_occurrence(script, entry.kind, &entry.filename, entry.occurrence)
+        .and_then(|bytes| crate::write_bytes_atomic(&dest, &bytes))
+    {
+        Ok(()) => {
+            let dest_str = dest.display().to_string();
+            let mut msg = String::new();
+            if !catalog.format_into(
+                "status-extracted-attachment",
+                &[("name", &entry.filename), ("path", &dest_str)],
+                &mut msg,
+            ) {
+                msg = format!("Extracted '{}' to {dest_str}", entry.filename);
+            }
+            state.status_message = Some(msg);
+        }
+        Err(err) => {
+            let mut msg = String::new();
+            if !catalog.format_into("err-extract-failed", &[("error", &err)], &mut msg) {
+                msg = format!("Extract failed: {err}");
+            }
+            state.status_message = Some(msg);
+        }
+    }
+    AttachmentsAction::None
 }
 
 fn read_attachment_file(path: &Path, catalog: &Catalog) -> Result<(String, Vec<u8>), String> {
@@ -1552,5 +1648,201 @@ mod tests {
                 .expect("remaining attachment still valid"),
             b"alpha"
         );
+    }
+
+    struct TestDialogHook {
+        pick: Vec<std::path::PathBuf>,
+        save: Option<std::path::PathBuf>,
+    }
+
+    impl crate::NativeFileDialogHook for TestDialogHook {
+        fn pick_files(&self, _: &str, _: &[(&str, &[&str])]) -> Vec<std::path::PathBuf> {
+            self.pick.clone()
+        }
+        fn save_file(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &[(&str, &[&str])],
+        ) -> Option<std::path::PathBuf> {
+            self.save.clone()
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn opus_56_duplicate_filename_ui_targets_selected_occurrence_for_delete_and_extract() {
+        let mut script = ScriptFile::new_default();
+        let mut lines = vec!["fontname: Dup.ttf".to_owned()];
+        lines.extend(ass_uuencode(b"first-dup-bytes"));
+        lines.push("fontname: Dup.ttf".to_owned());
+        lines.extend(ass_uuencode(b"second-dup-bytes"));
+        script.sections.push(Section::Fonts(RawSection {
+            header: "[Fonts]".to_owned(),
+            lines,
+        }));
+
+        let list = list_attachments(&script);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].occurrence, 0);
+        assert_eq!(list[1].occurrence, 1);
+        assert_eq!(
+            extract_attachment_bytes_occurrence(&script, AttachmentKind::Font, "Dup.ttf", 0)
+                .expect("occ 0"),
+            b"first-dup-bytes"
+        );
+        assert_eq!(
+            extract_attachment_bytes_occurrence(&script, AttachmentKind::Font, "Dup.ttf", 1)
+                .expect("occ 1"),
+            b"second-dup-bytes"
+        );
+
+        let dir = std::env::temp_dir().join("hlouis_opus56_extract_test");
+        let _ = fs::create_dir_all(&dir);
+        let extract_dest = dir.join("Dup_occ1.ttf");
+        let _ = fs::remove_file(&extract_dest);
+
+        let hook: Arc<dyn crate::NativeFileDialogHook> = Arc::new(TestDialogHook {
+            pick: Vec::new(),
+            save: Some(extract_dest.clone()),
+        });
+        let cat = Catalog::for_locale(Locale::En);
+        let script_rc = Rc::new(RefCell::new(script));
+        let st_rc = Rc::new(RefCell::new((
+            AttachmentsDialogState::default(),
+            Vec::<AttachmentsAction>::new(),
+        )));
+
+        let script_ui = Rc::clone(&script_rc);
+        let state_ui = Rc::clone(&st_rc);
+        let cat_ui = cat.clone();
+        let hook_ui = Arc::clone(&hook);
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let s_ref = script_ui.borrow();
+                let mut g = state_ui.borrow_mut();
+                let (ref mut st, ref mut acts) = *g;
+                let act = crate::with_thread_native_file_dialog_hook(Arc::clone(&hook_ui), || {
+                    show_attachments_manager(ui, st, &s_ref, &cat_ui)
+                });
+                if act != AttachmentsAction::None {
+                    acts.push(act);
+                }
+            });
+        h.run();
+
+        // Click the 2nd row ("Dup.ttf", occurrence 1), extract it, then delete it.
+        let mut dup_rows: Vec<_> = h.get_all_by_label("Dup.ttf").collect();
+        assert_eq!(dup_rows.len(), 2);
+        dup_rows.pop().expect("second row").click();
+        h.run();
+        assert_eq!(st_rc.borrow().0.selected, Some(1));
+
+        h.get_by_label("Extract").click();
+        h.run();
+        assert_eq!(
+            fs::read(&extract_dest).expect("extracted occurrence 1"),
+            b"second-dup-bytes"
+        );
+
+        h.get_by_label("Delete").click();
+        h.run();
+        assert_eq!(
+            st_rc.borrow().1.last(),
+            Some(&AttachmentsAction::Delete {
+                kind: AttachmentKind::Font,
+                filename: "Dup.ttf".to_owned(),
+                occurrence: 1,
+            })
+        );
+
+        let cmd = build_delete_attachment_occurrence_command(
+            &script_rc.borrow(),
+            AttachmentKind::Font,
+            "Dup.ttf",
+            1,
+        )
+        .expect("delete occ 1 command");
+        cmd.apply(&mut script_rc.borrow_mut()).expect("apply");
+        assert_eq!(list_attachments(&script_rc.borrow()).len(), 1);
+        assert_eq!(
+            extract_attachment_bytes(&script_rc.borrow(), AttachmentKind::Font, "Dup.ttf")
+                .expect("occ 0 must remain untouched"),
+            b"first-dup-bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_20_multi_select_attach_hook_and_request_fallbacks_work() {
+        let dir = std::env::temp_dir().join("hlouis_opus20_attach_test");
+        let _ = fs::create_dir_all(&dir);
+        let f1 = dir.join("MultiA.ttf");
+        let f2 = dir.join("MultiB.otf");
+        fs::write(&f1, b"font-one").expect("write f1");
+        fs::write(&f2, b"font-two").expect("write f2");
+
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let hook: Option<Arc<dyn crate::NativeFileDialogHook>> = Some(Arc::new(TestDialogHook {
+            pick: vec![f1, f2],
+            save: None,
+        }));
+        let st_rc = Rc::new(RefCell::new((
+            AttachmentsDialogState::default(),
+            Vec::<AttachmentsAction>::new(),
+            hook,
+        )));
+
+        let st_ui = Rc::clone(&st_rc);
+        let cat_ui = cat.clone();
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let hook_opt = g.2.clone();
+                let (ref mut st, ref mut acts, _) = *g;
+                let act = if let Some(hk) = hook_opt {
+                    crate::with_thread_native_file_dialog_hook(hk, || {
+                        show_attachments_manager(ui, st, &script, &cat_ui)
+                    })
+                } else {
+                    show_attachments_manager(ui, st, &script, &cat_ui)
+                };
+                if act != AttachmentsAction::None {
+                    acts.push(act);
+                }
+            });
+        h.run();
+
+        h.get_by_label("Attach Font").click();
+        h.run();
+        assert_eq!(
+            st_rc.borrow().1.last(),
+            Some(&AttachmentsAction::AttachFiles {
+                kind: AttachmentKind::Font,
+                items: vec![
+                    ("MultiA.ttf".to_owned(), b"font-one".to_vec()),
+                    ("MultiB.otf".to_owned(), b"font-two".to_vec()),
+                ],
+            })
+        );
+
+        // Without hook registered (and headless_no_rfd == false), requests host owner picker.
+        st_rc.borrow_mut().2 = None;
+        h.get_by_label("Attach Graphics").click();
+        h.run();
+        assert_eq!(
+            st_rc.borrow().1.last(),
+            Some(&AttachmentsAction::RequestAttachFiles {
+                kind: AttachmentKind::Graphic,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

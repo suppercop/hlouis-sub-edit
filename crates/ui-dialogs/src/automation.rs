@@ -13,6 +13,7 @@ use i18n_catalog::Catalog;
 use theme::Palette;
 
 use crate::DialogAction;
+use crate::hud::{cyber_card, cyber_well, cyber_well_visuals};
 use crate::properties_help::HelpTopic;
 
 /// Host-mirrored UI state for `Automation -> Automation Manager` ([`crate::ActiveDialog::AutomationManager`]).
@@ -210,8 +211,9 @@ pub fn show_automation_manager(
         ui.set_min_width(CONTENT_W);
         ui.set_max_width(CONTENT_W);
 
-        ui_theme::titled_group_box(
+        cyber_card(
             ui,
+            palette,
             catalog
                 .get("dlg-auto-mgr-scripts")
                 .unwrap_or("Loaded Scripts"),
@@ -308,8 +310,9 @@ fn render_autoload_folder_group(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let mut action = None;
-    ui_theme::titled_group_box(
+    cyber_card(
         ui,
+        palette,
         catalog
             .get("dlg-auto-mgr-autoload")
             .unwrap_or("Autoload Folder"),
@@ -375,8 +378,8 @@ fn render_scripts_table(
         .get("dlg-auto-mgr-source-manual")
         .unwrap_or("Manual");
 
-    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-        ui.set_min_width((inner_w - 8.0).max(120.0));
+    cyber_well(ui, palette, |ui| {
+        ui.set_min_width((inner_w - 12.0).max(120.0));
         ScrollArea::vertical()
             .id_salt("automation_scripts_scroll")
             .max_height(135.0)
@@ -435,8 +438,9 @@ fn render_script_details(
     palette: &Palette,
     catalog: &Catalog,
 ) {
-    ui_theme::titled_group_box(
+    cyber_card(
         ui,
+        palette,
         catalog
             .get("dlg-auto-mgr-macros")
             .unwrap_or("Registered Macros"),
@@ -502,40 +506,43 @@ pub fn show_lua_dialog(
     let controls = &state.spec.controls;
     let inputs = &mut state.inputs;
 
-    ScrollArea::vertical()
-        .id_salt("automation_lua_dialog_scroll")
-        .max_height(380.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let needs_2d_grid = controls.iter().any(|c| c.height > 1);
-            if needs_2d_grid {
-                render_lua_2d_grid(ui, controls, avail_w, unit_w, item_gap, inputs, catalog);
-            } else {
-                for (row_idx, ctrl_indices) in state.rows.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let mut cursor_x = 0i32;
-                        for &idx in ctrl_indices {
-                            let Some(ctrl) = controls.get(idx) else {
-                                continue;
-                            };
-                            if ctrl.x > cursor_x {
-                                let gap_cols = f32::from(
-                                    u16::try_from((ctrl.x - cursor_x).clamp(0, 24)).unwrap_or(0),
+    cyber_well_visuals(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("automation_lua_dialog_scroll")
+            .max_height(380.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let needs_2d_grid = controls.iter().any(|c| c.height > 1);
+                if needs_2d_grid {
+                    render_lua_2d_grid(ui, controls, avail_w, unit_w, item_gap, inputs, catalog);
+                } else {
+                    for (row_idx, ctrl_indices) in state.rows.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let mut cursor_x = 0i32;
+                            for &idx in ctrl_indices {
+                                let Some(ctrl) = controls.get(idx) else {
+                                    continue;
+                                };
+                                if ctrl.x > cursor_x {
+                                    let gap_cols = f32::from(
+                                        u16::try_from((ctrl.x - cursor_x).clamp(0, 24))
+                                            .unwrap_or(0),
+                                    );
+                                    ui.add_space(gap_cols * (unit_w + item_gap));
+                                }
+                                let span =
+                                    f32::from(u16::try_from(ctrl.width.clamp(1, 24)).unwrap_or(1));
+                                let cell_w = span * unit_w + (span - 1.0) * item_gap;
+                                render_lua_control_cell(
+                                    ui, row_idx, idx, ctrl, cell_w, inputs, catalog,
                                 );
-                                ui.add_space(gap_cols * (unit_w + item_gap));
+                                cursor_x = ctrl.x.saturating_add(ctrl.width.max(1));
                             }
-                            let span =
-                                f32::from(u16::try_from(ctrl.width.clamp(1, 24)).unwrap_or(1));
-                            let cell_w = span * unit_w + (span - 1.0) * item_gap;
-                            render_lua_control_cell(
-                                ui, row_idx, idx, ctrl, cell_w, inputs, catalog,
-                            );
-                            cursor_x = ctrl.x.saturating_add(ctrl.width.max(1));
-                        }
-                    });
+                        });
+                    }
                 }
-            }
-        });
+            });
+    });
 
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");

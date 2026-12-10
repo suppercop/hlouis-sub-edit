@@ -995,7 +995,9 @@ fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let (raw_rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+    let rect = ui_theme::snap_rect_px(raw_rect, ppp);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     let visuals = if enabled {
         ui.style().interact(&resp)
@@ -1003,8 +1005,8 @@ fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -
         &ui.style().visuals.widgets.noninteractive
     };
     let p = ui.painter();
-    p.rect_filled(rect, 2.0, visuals.bg_fill);
-    p.rect_stroke(rect, 2.0, visuals.bg_stroke, egui::StrokeKind::Inside);
+    p.rect_filled(rect, 3.0, visuals.bg_fill);
+    p.rect_stroke(rect, 3.0, visuals.bg_stroke, egui::StrokeKind::Inside);
 
     let fg = if enabled {
         visuals.fg_stroke.color
@@ -1071,59 +1073,56 @@ fn create_catalog_from_input(state: &mut StyleManagerState, catalog: &Catalog) {
 
 fn render_new_catalog_prompt(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
     ui.add_space(4.0);
-    ui.group(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(
-            RichText::new(
+    crate::hud::cyber_card_visuals(
+        ui,
+        catalog
+            .get("dlg-styles-new-catalog-title")
+            .unwrap_or("New storage name"),
+        |ui| {
+            ui.small(
                 catalog
-                    .get("dlg-styles-new-catalog-title")
-                    .unwrap_or("New storage name"),
-            )
-            .strong(),
-        );
-        ui.small(
-            catalog
-                .get("dlg-styles-new-catalog-prompt")
-                .unwrap_or("Enter name for the new style storage:"),
-        );
-        ui.horizontal(|ui| {
-            let prompt_id = ui.make_persistent_id("hlouis_new_catalog_name_input");
-            let te_resp = ui.add(
-                egui::TextEdit::singleline(&mut state.new_catalog_name)
-                    .id(prompt_id)
-                    .hint_text(
-                        catalog
-                            .get("dlg-styles-new-catalog-hint")
-                            .unwrap_or("New catalog..."),
-                    )
-                    .desired_width(240.0),
+                    .get("dlg-styles-new-catalog-prompt")
+                    .unwrap_or("Enter name for the new style storage:"),
             );
-            if !te_resp.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
-                te_resp.request_focus();
-            }
-            let enter_ok =
-                te_resp.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            let esc_cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-            if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter_ok {
-                create_catalog_from_input(state, catalog);
-            }
-            if ui
-                .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                .clicked()
-                || esc_cancel
-            {
-                state.new_catalog_name.clear();
-                state.new_catalog_prompt_open = false;
-            }
-        });
-    });
+            ui.horizontal(|ui| {
+                let prompt_id = ui.make_persistent_id("hlouis_new_catalog_name_input");
+                let te_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.new_catalog_name)
+                        .id(prompt_id)
+                        .hint_text(
+                            catalog
+                                .get("dlg-styles-new-catalog-hint")
+                                .unwrap_or("New catalog..."),
+                        )
+                        .desired_width(240.0),
+                );
+                if !te_resp.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                    te_resp.request_focus();
+                }
+                let enter_ok = te_resp.has_focus()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                let esc_cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter_ok {
+                    create_catalog_from_input(state, catalog);
+                }
+                if ui
+                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                    .clicked()
+                    || esc_cancel
+                {
+                    state.new_catalog_name.clear();
+                    state.new_catalog_prompt_open = false;
+                }
+            });
+        },
+    );
 }
 
 fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
     let grp_title = catalog
         .get("dlg-styles-catalog-group")
         .unwrap_or("Catalog of available storages");
-    ui_theme::titled_group_box(ui, grp_title, |ui| {
+    crate::hud::cyber_card_visuals(ui, grp_title, |ui| {
         let avail_w = ui.available_width().max(260.0);
         ui.set_min_width(avail_w);
         let btn_w = 84.0_f32;
@@ -1230,7 +1229,7 @@ fn render_storage_group(
     action: &mut StyleManagerUiAction,
 ) {
     let storage_title = catalog.get("dlg-styles-storage-plain").unwrap_or("Storage");
-    ui_theme::titled_group_box(ui, storage_title, |ui| {
+    crate::hud::cyber_card_visuals(ui, storage_title, |ui| {
         let pane_w = ui.available_width().max(180.0);
         ui.set_min_width(pane_w);
         let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
@@ -1242,13 +1241,13 @@ fn render_storage_group(
         let mut double_clicked_storage: Option<usize> = None;
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(list_w, 220.0), |ui| {
-                ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 210.0));
+            ui.allocate_ui(Vec2::new(list_w, 200.0), |ui| {
+                crate::hud::cyber_well_visuals(ui, |ui| {
+                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 190.0));
                     ScrollArea::vertical()
                         .id_salt("hlouis_style_mgr_storage_scroll")
-                        .min_scrolled_height(210.0)
-                        .max_height(210.0)
+                        .min_scrolled_height(190.0)
+                        .max_height(190.0)
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 if let Some(cat) = state.active_catalog_ref() {
@@ -1516,11 +1515,16 @@ fn render_script_group(
     let script_title = catalog
         .get("dlg-styles-script-plain")
         .unwrap_or("Current script");
-    ui_theme::titled_group_box(ui, script_title, |ui| {
+    crate::hud::cyber_card_visuals(ui, script_title, |ui| {
         let pane_w = ui.available_width().max(180.0);
         ui.set_min_width(pane_w);
 
         if state.second_sub_available {
+            let _tog_t = ui_theme::eval_toggle_spring(
+                ui.ctx(),
+                ui.make_persistent_id("sm_second_sub_toggle"),
+                state.target_second_sub,
+            );
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -1551,9 +1555,9 @@ fn render_script_group(
         let gap = ui.spacing().item_spacing.x;
         let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
         let list_h = if state.second_sub_available {
-            196.0
+            176.0
         } else {
-            220.0
+            200.0
         };
         let mut tip_buf = String::new();
         let mut size_buf = String::new();
@@ -1565,7 +1569,7 @@ fn render_script_group(
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui(Vec2::new(list_w, list_h), |ui| {
-                ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                crate::hud::cyber_well_visuals(ui, |ui| {
                     ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), list_h - 10.0));
                     ScrollArea::vertical()
                         .id_salt("hlouis_style_mgr_script_scroll")
@@ -1986,7 +1990,7 @@ pub fn show_styles_manager(
                 pending.style_name, pending.in_use_count
             );
         }
-        ui.group(|ui| {
+        crate::hud::cyber_card_visuals(ui, "", |ui| {
             ui.colored_label(ui.visuals().warn_fg_color, warn_msg);
             ui.horizontal(|ui| {
                 if ui
@@ -2045,7 +2049,7 @@ pub fn show_styles_manager(
     // 3. Import-from-script checklist panel
     if state.import_panel.open {
         ui.add_space(4.0);
-        ui.group(|ui| {
+        crate::hud::cyber_card_visuals(ui, "", |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(

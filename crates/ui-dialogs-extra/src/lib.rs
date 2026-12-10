@@ -9,22 +9,81 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
 pub mod attachments;
 pub mod dummy_video;
 pub mod encoding;
 pub mod export;
 pub mod fonts_check;
+pub(crate) mod hud;
 pub mod paste_over;
 pub mod sort;
 pub mod split_cursor;
 pub mod video_details;
 pub mod ycbcr_mismatch;
 
+/// Host-supplied native file dialog hook (implemented by `app-native` with owner `HWND` parenting
+/// so file pickers stay modal to the main window and support multi-file selection).
+pub trait NativeFileDialogHook: Send + Sync {
+    /// Opens an OS file-open dialog supporting multiple file selection.
+    fn pick_files(&self, title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf>;
+
+    /// Opens an OS file-save dialog optionally seeded with `suggested_name`.
+    fn save_file(
+        &self,
+        title: &str,
+        suggested_name: Option<&str>,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf>;
+}
+
+static NATIVE_FILE_DIALOG_HOOK: RwLock<Option<Arc<dyn NativeFileDialogHook>>> = RwLock::new(None);
+
+thread_local! {
+    static THREAD_NATIVE_FILE_DIALOG_HOOK: RefCell<Option<Arc<dyn NativeFileDialogHook>>> =
+        const { RefCell::new(None) };
+}
+
+/// Registers (or clears with `None`) the process-wide owner-parented native file dialog hook.
+pub fn set_native_file_dialog_hook(hook: Option<Arc<dyn NativeFileDialogHook>>) {
+    if let Ok(mut guard) = NATIVE_FILE_DIALOG_HOOK.write() {
+        *guard = hook;
+    }
+}
+
+/// Returns the active thread-local override (if scoped) or global [`NativeFileDialogHook`].
+#[must_use]
+pub fn native_file_dialog_hook() -> Option<Arc<dyn NativeFileDialogHook>> {
+    if let Some(local) = THREAD_NATIVE_FILE_DIALOG_HOOK.with(|c| c.borrow().clone()) {
+        return Some(local);
+    }
+    NATIVE_FILE_DIALOG_HOOK
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Runs `f` with a thread-local [`NativeFileDialogHook`] override restored cleanly on exit.
+pub fn with_thread_native_file_dialog_hook<R>(
+    hook: Arc<dyn NativeFileDialogHook>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev = THREAD_NATIVE_FILE_DIALOG_HOOK.with(|c| c.replace(Some(hook)));
+    let res = f();
+    let _ = THREAD_NATIVE_FILE_DIALOG_HOOK.with(|c| c.replace(prev));
+    res
+}
+
 pub use attachments::{
     AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, FONT_EXTENSIONS,
     GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode, attach_bytes, build_attach_command,
-    build_attach_many_command, build_delete_attachment_command, delete_attachment,
-    extract_attachment_bytes, list_attachments, show_attachments_manager,
+    build_attach_many_command, build_delete_attachment_command,
+    build_delete_attachment_occurrence_command, delete_attachment, delete_attachment_occurrence,
+    extract_attachment_bytes, extract_attachment_bytes_occurrence, list_attachments,
+    show_attachments_manager,
 };
 pub use dummy_video::{
     DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, show_dummy_video_dialog,
@@ -39,7 +98,7 @@ pub use export::{
     ExportOptions, ExportSummary, FramerateTransformConfig, FramerateTransformMode,
     apply_export_filters, apply_export_filters_with_runners, build_exported_script,
     build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text,
-    encode_ass_for_save, encode_export_text, export_script_to_path,
+    complete_export_to_path, encode_ass_for_save, encode_export_text, export_script_to_path,
     export_script_to_path_with_timecodes, export_script_to_string,
     export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
     show_export_dialog_with_runners, try_encode_export_text,
@@ -263,6 +322,7 @@ mod tests {
         let themes = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 65,
@@ -389,6 +449,7 @@ mod tests {
             for spec in [
                 ThemeSpec::Light,
                 ThemeSpec::Dark,
+                ThemeSpec::AquaSplash,
                 ThemeSpec::EyeComfort {
                     base: BaseTheme::Dark,
                     strength: 65,

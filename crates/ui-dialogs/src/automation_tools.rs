@@ -1,11 +1,15 @@
 //! Built-in pure-Rust Automation tool dialogs (`FadeWorks`, `Blur & Glow`,
 //! `Sign & Motion Tracker`, `Clip <-> Shape`, and `SVG -> ASS Drawing`).
 
+use crate::hud::{
+    cyber_card, cyber_card_visuals, cyber_well, hud_colors_from_visuals,
+    paint_visuals_elevation_edges,
+};
 use crate::properties_help::HelpTopic;
 use crate::{DialogAction, labeled_drag_info};
 use egui::{
-    ColorImage, ComboBox, DragValue, ProgressBar, Rect, RichText, ScrollArea, Sense, TextEdit,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    ColorImage, ComboBox, CornerRadius, DragValue, Margin, ProgressBar, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use hlouis_tools::{
     BlurGlowConfig, ClipShapeConfig, ClipShapeDirection, FadeKind, FadeUnit, FadeWorksConfig,
@@ -13,7 +17,10 @@ use hlouis_tools::{
 };
 use i18n_catalog::Catalog;
 use theme::Palette;
-use ui_theme::{exact_color_edit_button_srgb_localized, rgba};
+use ui_theme::{
+    eval_modal_open_spring, eval_tab_transition_spring, exact_color_edit_button_srgb_localized,
+    rgba, snap_px,
+};
 
 /// Modal progress state for an asynchronous background Automation 4 macro (`#31-ui`).
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +31,7 @@ pub struct AutoMacroProgress {
     pub cancel_requested: bool,
 }
 
-/// Renders the modal progress window for a background Automation 4 macro.
+/// Renders the modal progress window for a background Automation 4 macro (`W18-UI-01`, `W18-UI-02`).
 ///
 /// Returns `true` if the user clicks Cancel, presses `Escape`, or closes the window via `[X]`.
 pub fn show_auto_macro_progress_modal(
@@ -38,22 +45,47 @@ pub fn show_auto_macro_progress_modal(
     let cancelling_lbl = catalog
         .get("dlg-auto-cancelling")
         .unwrap_or("Cancelling...");
-    egui::Window::new(&st.title)
-        .id(egui::Id::unique("hlouis_auto_macro_progress"))
+    let win_id = egui::Id::unique("hlouis_auto_macro_progress");
+    let open_t = eval_modal_open_spring(ctx, win_id, true);
+    let ppp = ctx.pixels_per_point();
+    let screen = ctx.content_rect();
+    let def_size = Vec2::new(350.0, 126.0);
+    let raw_pos = if screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
+        screen.center() - def_size * 0.5
+    } else {
+        egui::pos2(120.0, 120.0)
+    };
+    let clamped = ui_theme::clamp_window_pos(screen, raw_pos, def_size);
+    let win_pos = egui::pos2(snap_px(clamped.x, ppp), snap_px(clamped.y, ppp));
+    let colors = hud_colors_from_visuals(&ctx.global_style().visuals);
+    let frame = egui::Frame::window(ctx.global_style().as_ref())
+        .fill(colors.dialog_bg)
+        .stroke(Stroke::new(1.0, colors.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10));
+
+    let resp = egui::Window::new(&st.title)
+        .id(win_id)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(340.0)
+        .current_pos(win_pos)
+        .default_size(def_size)
+        .frame(frame)
         .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.label(&st.task);
-            ui.add_space(6.0);
-            let bar = match st.progress {
-                Some(p) => ProgressBar::new(p.clamp(0.0, 1.0)).show_percentage(),
-                None => ProgressBar::new(0.0).animate(true),
-            };
-            ui.add(bar);
+            if open_t < 0.999 {
+                ui.multiply_opacity(0.65 + 0.35 * open_t);
+            }
+            ui.set_min_width(326.0);
+            cyber_card_visuals(ui, "", |ui| {
+                ui.label(&st.task);
+                ui.add_space(6.0);
+                let bar = match st.progress {
+                    Some(p) => ProgressBar::new(p.clamp(0.0, 1.0)).show_percentage(),
+                    None => ProgressBar::new(0.0).animate(true),
+                };
+                ui.add(bar);
+            });
             ui.add_space(8.0);
             let label = if st.cancel_requested {
                 cancelling_lbl
@@ -75,6 +107,15 @@ pub fn show_auto_macro_progress_modal(
                 cancelled = true;
             }
         });
+    if let Some(ref inner_r) = resp {
+        paint_visuals_elevation_edges(
+            &ctx.layer_painter(inner_r.response.layer_id),
+            inner_r.response.rect,
+            &colors,
+            3,
+            6.0,
+        );
+    }
     if !open || cancelled {
         st.cancel_requested = true;
         true
@@ -314,9 +355,21 @@ pub fn show_fadeworks_dialog(
         ui.set_min_width(INNER_W);
         ui.set_max_width(INNER_W);
 
-        render_fadeworks_modes(ui, cfg, catalog);
+        cyber_card(
+            ui,
+            palette,
+            catalog.get("dlg-auto-fw-kind").unwrap_or("Fade Mode"),
+            |ui| render_fadeworks_modes(ui, cfg, catalog),
+        );
         ui.add_space(6.0);
-        render_fadeworks_params(ui, cfg, catalog);
+        cyber_card(
+            ui,
+            palette,
+            catalog
+                .get("dlg-auto-fw-params")
+                .unwrap_or("Fade Parameters"),
+            |ui| render_fadeworks_params(ui, cfg, catalog),
+        );
 
         let mut fps_hint = String::new();
         let fps_str = format!("{fps:.3}");
@@ -484,29 +537,36 @@ pub fn show_blur_glow_dialog(
         ui.set_min_width(INNER_W);
         ui.set_max_width(INNER_W);
 
-        render_blur_glow_grid(ui, cfg, catalog);
+        cyber_card(
+            ui,
+            palette,
+            catalog.get("dlg-auto-blur-title").unwrap_or("Blur & Glow"),
+            |ui| {
+                render_blur_glow_grid(ui, cfg, catalog);
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut cfg.split_border,
+                    catalog
+                        .get("dlg-auto-blur-split-border")
+                        .unwrap_or("Split outline into separate border layer"),
+                );
+                ui.checkbox(
+                    &mut cfg.add_glow,
+                    catalog
+                        .get("dlg-auto-blur-add-glow")
+                        .unwrap_or("Add outer glow layer(s)"),
+                );
+                if cfg.add_glow {
+                    ui.checkbox(
+                        &mut cfg.double_glow,
+                        catalog
+                            .get("dlg-auto-blur-double")
+                            .unwrap_or("Double glow pass (outer + inner halo)"),
+                    );
+                }
+            },
+        );
         ui.add_space(6.0);
-        ui.checkbox(
-            &mut cfg.split_border,
-            catalog
-                .get("dlg-auto-blur-split-border")
-                .unwrap_or("Split outline into separate border layer"),
-        );
-        ui.checkbox(
-            &mut cfg.add_glow,
-            catalog
-                .get("dlg-auto-blur-add-glow")
-                .unwrap_or("Add outer glow layer(s)"),
-        );
-        if cfg.add_glow {
-            ui.checkbox(
-                &mut cfg.double_glow,
-                catalog
-                    .get("dlg-auto-blur-double")
-                    .unwrap_or("Double glow pass (outer + inner halo)"),
-            );
-        }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let sample_lbl = catalog
                 .get("dlg-auto-blur-sample")
@@ -672,10 +732,36 @@ pub fn show_motion_tracker_dialog(
         let tab_data = catalog
             .get("dlg-auto-trk-tab-data")
             .unwrap_or("Mocha / After Effects Data");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut st.active_tab, TrackerTab::VideoTrack, tab_video);
-            ui.selectable_value(&mut st.active_tab, TrackerTab::ImportData, tab_data);
+        let active_idx = match st.active_tab {
+            TrackerTab::VideoTrack => 0,
+            TrackerTab::ImportData => 1,
+        };
+        let tab_spring_pos = eval_tab_transition_spring(
+            ui.ctx(),
+            ui.make_persistent_id("trk_tab_spring"),
+            active_idx,
+        );
+        let tab_row = ui.horizontal(|ui| {
+            let r0 = ui.selectable_value(&mut st.active_tab, TrackerTab::VideoTrack, tab_video);
+            let r1 = ui.selectable_value(&mut st.active_tab, TrackerTab::ImportData, tab_data);
+            (r0.rect, r1.rect)
         });
+        let (r0, r1) = tab_row.inner;
+        let t_tab = tab_spring_pos.clamp(0.0, 1.0);
+        let ind_x0 = egui::lerp(r0.min.x..=r1.min.x, t_tab);
+        let ind_x1 = egui::lerp(r0.max.x..=r1.max.x, t_tab);
+        let ppp = ui.ctx().pixels_per_point();
+        let ind_y = snap_px(r0.max.y.max(r1.max.y) + 2.0, ppp);
+        ui.painter().line_segment(
+            [
+                egui::pos2(snap_px(ind_x0, ppp), ind_y),
+                egui::pos2(snap_px(ind_x1, ppp), ind_y),
+            ],
+            Stroke::new(
+                2.0 / ppp.clamp(0.5, 16.0),
+                rgba(palette.cyber_header_accent),
+            ),
+        );
         ui.separator();
         ui.add_space(4.0);
 
@@ -733,13 +819,40 @@ fn render_tracker_video_tab(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let mut action = None;
-    render_tracker_settings_grid(ui, st, catalog);
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-auto-trk-tab-video")
+            .unwrap_or("Tracking Parameters"),
+        |ui| {
+            render_tracker_settings_grid(ui, st, catalog);
+        },
+    );
     ui.add_space(4.0);
-    if let Some(a) = render_tracker_quad_grid(ui, st, catalog) {
-        action = Some(a);
-    }
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-auto-trk-corners")
+            .unwrap_or("Region Quad [TL, TR, BR, BL]"),
+        |ui| {
+            if let Some(a) = render_tracker_quad_grid(ui, st, catalog) {
+                action = Some(a);
+            }
+        },
+    );
     ui.add_space(4.0);
-    render_tracker_export_mask(ui, st, catalog);
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-auto-trk-export-opts")
+            .unwrap_or("Output & Mask Options"),
+        |ui| {
+            render_tracker_export_mask(ui, st, catalog);
+        },
+    );
 
     if !video_loaded {
         ui.add_space(4.0);
@@ -1130,17 +1243,19 @@ fn render_tracker_import_tab(
             action = Some(DialogAction::PasteMotionFromClipboard);
         }
     });
-    ScrollArea::vertical()
-        .id_salt("tracker_paste_scroll")
-        .max_height(140.0)
-        .show(ui, |ui| {
-            ui.add(
-                TextEdit::multiline(&mut st.paste_text)
-                    .desired_width(ui.available_width())
-                    .desired_rows(6)
-                    .code_editor(),
-            );
-        });
+    cyber_well(ui, palette, |ui| {
+        ScrollArea::vertical()
+            .id_salt("tracker_paste_scroll")
+            .max_height(140.0)
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut st.paste_text)
+                        .desired_width(ui.available_width())
+                        .desired_rows(6)
+                        .code_editor(),
+                );
+            });
+    });
     if let Some(summary) = &st.parsed_summary {
         ui.label(
             RichText::new(summary)
@@ -1205,20 +1320,25 @@ pub fn show_clip_shape_dialog(
         ui.set_min_width(INNER_W);
         ui.set_max_width(INNER_W);
 
-        ui.label(catalog.get("dlg-auto-clip-dir").unwrap_or("Direction:"));
-        ui.radio_value(
-            &mut cfg.direction,
-            ClipShapeDirection::ClipToShape,
-            catalog
-                .get("dlg-auto-clip-to-shape")
-                .unwrap_or("Clip -> ASS Shape (\\p)"),
-        );
-        ui.radio_value(
-            &mut cfg.direction,
-            ClipShapeDirection::ShapeToClip,
-            catalog
-                .get("dlg-auto-clip-shape-to-clip")
-                .unwrap_or("ASS Shape (\\p) -> \\clip"),
+        cyber_card_visuals(
+            ui,
+            catalog.get("dlg-auto-clip-dir").unwrap_or("Direction"),
+            |ui| {
+                ui.radio_value(
+                    &mut cfg.direction,
+                    ClipShapeDirection::ClipToShape,
+                    catalog
+                        .get("dlg-auto-clip-to-shape")
+                        .unwrap_or("Clip -> ASS Shape (\\p)"),
+                );
+                ui.radio_value(
+                    &mut cfg.direction,
+                    ClipShapeDirection::ShapeToClip,
+                    catalog
+                        .get("dlg-auto-clip-shape-to-clip")
+                        .unwrap_or("ASS Shape (\\p) -> \\clip"),
+                );
+            },
         );
         ui.add_space(6.0);
 
@@ -1228,36 +1348,44 @@ pub fn show_clip_shape_dialog(
         let blur_lbl = catalog
             .get("dlg-auto-clip-blur")
             .unwrap_or("Shape blur (\\blur):");
-        egui::Grid::new("clip_shape_grid")
-            .num_columns(2)
-            .spacing([10.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(scale_lbl);
-                let rs = ui.add(DragValue::new(&mut cfg.scale).range(1..=8));
-                rs.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(cfg.scale), scale_lbl)
-                });
-                ui.end_row();
+        cyber_card_visuals(
+            ui,
+            catalog
+                .get("dlg-auto-clip-params")
+                .unwrap_or("Shape Parameters"),
+            |ui| {
+                egui::Grid::new("clip_shape_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(scale_lbl);
+                        let rs = ui.add(DragValue::new(&mut cfg.scale).range(1..=8));
+                        rs.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(cfg.scale), scale_lbl)
+                        });
+                        ui.end_row();
 
-                ui.label(blur_lbl);
-                let rb = ui.add(DragValue::new(&mut cfg.blur).range(0.0..=50.0).speed(0.1));
-                rb.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(cfg.blur), blur_lbl)
-                });
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        ui.checkbox(
-            &mut cfg.insert_below_layer,
-            catalog
-                .get("dlg-auto-clip-below")
-                .unwrap_or("Insert new shape layer below source line"),
-        );
-        ui.checkbox(
-            &mut cfg.invert_clip,
-            catalog
-                .get("dlg-auto-clip-invert")
-                .unwrap_or("Use \\iclip (inverted mask)"),
+                        ui.label(blur_lbl);
+                        let rb = ui.add(DragValue::new(&mut cfg.blur).range(0.0..=50.0).speed(0.1));
+                        rb.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(cfg.blur), blur_lbl)
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut cfg.insert_below_layer,
+                    catalog
+                        .get("dlg-auto-clip-below")
+                        .unwrap_or("Insert new shape layer below source line"),
+                );
+                ui.checkbox(
+                    &mut cfg.invert_clip,
+                    catalog
+                        .get("dlg-auto-clip-invert")
+                        .unwrap_or("Use \\iclip (inverted mask)"),
+                );
+            },
         );
 
         let apply_lbl = catalog.get("dlg-auto-apply").unwrap_or("Apply");
@@ -1297,46 +1425,62 @@ pub fn show_svg_import_dialog(
         ui.set_min_width(INNER_W);
         ui.set_max_width(INNER_W);
 
-        ui.horizontal(|ui| {
-            let browse_lbl = catalog
-                .get("dlg-auto-svg-browse")
-                .unwrap_or("Browse .svg...");
-            if ui_theme::dialog_button(ui, browse_lbl, false).clicked() {
-                action = Some(DialogAction::BrowseSvgFile);
-            }
-            if let Some(path) = &st.source_path {
-                ui.label(
-                    RichText::new(path)
-                        .small()
-                        .color(rgba(palette.text_secondary)),
-                );
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(
+        cyber_card(
+            ui,
+            palette,
             catalog
                 .get("dlg-auto-svg-source")
-                .unwrap_or("SVG XML markup:"),
+                .unwrap_or("SVG XML Source"),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let browse_lbl = catalog
+                        .get("dlg-auto-svg-browse")
+                        .unwrap_or("Browse .svg...");
+                    if ui_theme::dialog_button(ui, browse_lbl, false).clicked() {
+                        action = Some(DialogAction::BrowseSvgFile);
+                    }
+                    if let Some(path) = &st.source_path {
+                        ui.label(
+                            RichText::new(path)
+                                .small()
+                                .color(rgba(palette.text_secondary)),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                cyber_well(ui, palette, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("svg_xml_scroll")
+                        .max_height(126.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::multiline(&mut st.svg_xml)
+                                    .desired_width(ui.available_width())
+                                    .desired_rows(6)
+                                    .code_editor(),
+                            );
+                        });
+                });
+            },
         );
-        ScrollArea::vertical()
-            .id_salt("svg_xml_scroll")
-            .max_height(130.0)
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut st.svg_xml)
-                        .desired_width(ui.available_width())
-                        .desired_rows(6)
-                        .code_editor(),
-                );
-            });
         ui.add_space(6.0);
 
-        render_svg_import_grid(ui, st, catalog);
-        ui.checkbox(
-            &mut st.merge_same_color,
+        cyber_card(
+            ui,
+            palette,
             catalog
-                .get("dlg-auto-svg-merge")
-                .unwrap_or("Merge paths with matching fill/alpha"),
+                .get("dlg-auto-svg-transform")
+                .unwrap_or("Conversion Parameters"),
+            |ui| {
+                render_svg_import_grid(ui, st, catalog);
+                ui.add_space(3.0);
+                ui.checkbox(
+                    &mut st.merge_same_color,
+                    catalog
+                        .get("dlg-auto-svg-merge")
+                        .unwrap_or("Merge paths with matching fill/alpha"),
+                );
+            },
         );
 
         if let Some(ref msg) = st.status_msg {

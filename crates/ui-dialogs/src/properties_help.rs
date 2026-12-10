@@ -1,9 +1,12 @@
 //! Aegisub 3.5.1 Script Properties (`dialog_properties.cpp`), contextual Help dialog,
-//! and Unsaved Changes prompt.
+//! Unsaved Changes prompt, and Lossy Legacy-Encoding prompt (Opus `#1` / `P0`).
 
+use crate::hud::{cyber_card, cyber_card_visuals, cyber_well, cyber_well_visuals};
 use crate::{DialogAction, labeled_drag_info};
 use ass_core::ScriptFile;
-use dialogs_model::{PropertiesDialog, ValidationError};
+use dialogs_model::{
+    LossyEncodingPromptState, LossyEncodingTarget, PropertiesDialog, ValidationError,
+};
 use egui::{RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use script_props::ScriptProperties;
@@ -164,238 +167,263 @@ pub fn show_properties_dialog(
     let mut out = None;
 
     // 1. Script section (all 8 Aegisub Script Info fields)
-    ui.group(|ui| {
-        ui.label(
-            RichText::new(catalog.get("dlg-props-section-script").unwrap_or("Script")).strong(),
-        );
-        egui::Grid::new("props_script_fields_grid")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                let rows: [(&str, &str, &mut String); 8] = [
-                    ("dlg-props-script-title", "Title:", &mut d.title),
-                    (
-                        "dlg-props-original-script",
-                        "Original script:",
-                        &mut extra.original_script,
-                    ),
-                    (
-                        "dlg-props-translation",
-                        "Translation:",
-                        &mut extra.translation,
-                    ),
-                    ("dlg-props-editing", "Editing:", &mut extra.editing),
-                    ("dlg-props-timing", "Timing:", &mut extra.timing),
-                    (
-                        "dlg-props-synch-point",
-                        "Synch point:",
-                        &mut extra.synch_point,
-                    ),
-                    ("dlg-props-updated-by", "Updated by:", &mut extra.updated_by),
-                    (
-                        "dlg-props-update-details",
-                        "Update details:",
-                        &mut extra.update_details,
-                    ),
-                ];
-                for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
-                    let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
-                    let resp = ui
-                        .add(egui::TextEdit::singleline(value).desired_width(300.0))
-                        .labelled_by(lbl.id);
-                    if idx == 0 {
-                        crate::focus_first_on_open(ui, crate::ActiveDialog::Properties, &resp);
+    cyber_card(
+        ui,
+        palette,
+        catalog.get("dlg-props-section-script").unwrap_or("Script"),
+        |ui| {
+            let field_w = (ui.available_width() - 120.0).clamp(240.0, 340.0);
+            egui::Grid::new("props_script_fields_grid")
+                .num_columns(2)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    let rows: [(&str, &str, &mut String); 8] = [
+                        ("dlg-props-script-title", "Title:", &mut d.title),
+                        (
+                            "dlg-props-original-script",
+                            "Original script:",
+                            &mut extra.original_script,
+                        ),
+                        (
+                            "dlg-props-translation",
+                            "Translation:",
+                            &mut extra.translation,
+                        ),
+                        ("dlg-props-editing", "Editing:", &mut extra.editing),
+                        ("dlg-props-timing", "Timing:", &mut extra.timing),
+                        (
+                            "dlg-props-synch-point",
+                            "Synch point:",
+                            &mut extra.synch_point,
+                        ),
+                        ("dlg-props-updated-by", "Updated by:", &mut extra.updated_by),
+                        (
+                            "dlg-props-update-details",
+                            "Update details:",
+                            &mut extra.update_details,
+                        ),
+                    ];
+                    for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
+                        let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
+                        let resp = ui
+                            .add(egui::TextEdit::singleline(value).desired_width(field_w))
+                            .labelled_by(lbl.id);
+                        if idx == 0 {
+                            crate::focus_first_on_open(ui, crate::ActiveDialog::Properties, &resp);
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
-            });
-    });
+                });
+        },
+    );
+
+    ui.add_space(6.0);
 
     // 2. Resolution section (Script PlayRes, Layout LayoutRes, YCbCr Matrix + From video buttons)
-    ui.group(|ui| {
-        ui.label(
-            RichText::new(
-                catalog
-                    .get("dlg-props-resolution-group")
-                    .unwrap_or("Resolution"),
-            )
-            .strong(),
-        );
-        let from_video_lbl = catalog.get("dlg-props-from-video").unwrap_or("From video");
-        let vid_ready = extra.video_loaded;
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-props-resolution-group")
+            .unwrap_or("Resolution"),
+        |ui| {
+            let from_video_lbl = catalog.get("dlg-props-from-video").unwrap_or("From video");
+            let vid_ready = extra.video_loaded;
 
-        egui::Grid::new("props_resolution_grid")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label(catalog.get("dlg-props-script-res").unwrap_or("Script:"));
-                ui.horizontal(|ui| {
-                    let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(0..=16384));
-                    rx.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
+            egui::Grid::new("props_resolution_grid")
+                .num_columns(2)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(catalog.get("dlg-props-script-res").unwrap_or("Script:"));
+                    ui.horizontal(|ui| {
+                        let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(0..=16384));
+                        rx.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
+                        });
+                        ui.label("x");
+                        let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(0..=16384));
+                        ry.widget_info(|| {
+                            labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
+                        });
+                        if ui
+                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                            .clicked()
+                        {
+                            d.play_res_x = extra.video_width;
+                            d.play_res_y = extra.video_height;
+                        }
                     });
-                    ui.label("x");
-                    let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(0..=16384));
-                    ry.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
-                    });
-                    if ui
-                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                        .clicked()
-                    {
-                        d.play_res_x = extra.video_width;
-                        d.play_res_y = extra.video_height;
-                    }
-                });
-                ui.end_row();
+                    ui.end_row();
 
-                ui.label(catalog.get("dlg-props-layout-res").unwrap_or("Layout:"));
-                ui.horizontal(|ui| {
-                    let lx = ui.add(egui::DragValue::new(&mut extra.layout_res_x).range(0..=16384));
-                    lx.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(extra.layout_res_x),
-                            "LayoutResX",
-                        )
+                    ui.label(catalog.get("dlg-props-layout-res").unwrap_or("Layout:"));
+                    ui.horizontal(|ui| {
+                        let lx =
+                            ui.add(egui::DragValue::new(&mut extra.layout_res_x).range(0..=16384));
+                        lx.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(extra.layout_res_x),
+                                "LayoutResX",
+                            )
+                        });
+                        ui.label("x");
+                        let ly =
+                            ui.add(egui::DragValue::new(&mut extra.layout_res_y).range(0..=16384));
+                        ly.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(extra.layout_res_y),
+                                "LayoutResY",
+                            )
+                        });
+                        if ui
+                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                            .clicked()
+                        {
+                            extra.layout_res_x = extra.video_width;
+                            extra.layout_res_y = extra.video_height;
+                        }
                     });
-                    ui.label("x");
-                    let ly = ui.add(egui::DragValue::new(&mut extra.layout_res_y).range(0..=16384));
-                    ly.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(extra.layout_res_y),
-                            "LayoutResY",
-                        )
-                    });
-                    if ui
-                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                        .clicked()
-                    {
-                        extra.layout_res_x = extra.video_width;
-                        extra.layout_res_y = extra.video_height;
-                    }
-                });
-                ui.end_row();
+                    ui.end_row();
 
-                let ycbcr_lbl = ui.label(catalog.get("dlg-props-ycbcr").unwrap_or("YCbCr Matrix:"));
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("props_ycbcr_matrix")
-                        .selected_text(if d.ycbcr_matrix.is_empty() {
-                            "None"
-                        } else {
-                            d.ycbcr_matrix.as_str()
-                        })
-                        .show_ui(ui, |ui| {
-                            for m in YCBCR_MATRICES {
-                                ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
+                    let ycbcr_lbl =
+                        ui.label(catalog.get("dlg-props-ycbcr").unwrap_or("YCbCr Matrix:"));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("props_ycbcr_matrix")
+                            .selected_text(if d.ycbcr_matrix.is_empty() {
+                                "None"
+                            } else {
+                                d.ycbcr_matrix.as_str()
+                            })
+                            .show_ui(ui, |ui| {
+                                for m in YCBCR_MATRICES {
+                                    ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
+                                }
+                            })
+                            .response
+                            .labelled_by(ycbcr_lbl.id);
+                        if ui
+                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                            .clicked()
+                        {
+                            if extra.video_ycbcr_matrix.trim().is_empty() {
+                                "None".clone_into(&mut d.ycbcr_matrix);
+                            } else {
+                                d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
                             }
-                        })
-                        .response
-                        .labelled_by(ycbcr_lbl.id);
-                    if ui
-                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                        .clicked()
-                    {
-                        if extra.video_ycbcr_matrix.trim().is_empty() {
-                            "None".clone_into(&mut d.ycbcr_matrix);
-                        } else {
-                            d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
                         }
-                    }
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-            });
 
-        let res_mismatch = extra.has_resolution_mismatch(d);
-        let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
-        ScrollArea::vertical()
-            .id_salt("props_mismatch_warning_slot")
-            .min_scrolled_height(40.0)
-            .max_height(40.0)
-            .show(ui, |ui| {
-                ui.set_min_height(40.0);
-                if res_mismatch || ycbcr_mismatch {
-                    let mut parts = Vec::new();
-                    if res_mismatch {
-                        let script_res = format!("{}x{}", d.play_res_x, d.play_res_y);
-                        let video_res = format!("{}x{}", extra.video_width, extra.video_height);
-                        let mut part = String::new();
-                        if !catalog.format_into(
-                            "dlg-props-warn-res",
-                            &[("script", &script_res), ("video", &video_res)],
-                            &mut part,
-                        ) {
-                            part = format!(
-                                "Script resolution ({script_res}) does not match loaded video ({video_res})"
+            let res_mismatch = extra.has_resolution_mismatch(d);
+            let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
+            ui.add_space(4.0);
+            cyber_well(ui, palette, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("props_mismatch_warning_slot")
+                    .min_scrolled_height(36.0)
+                    .max_height(36.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height(36.0);
+                        if res_mismatch || ycbcr_mismatch {
+                            let mut parts = Vec::new();
+                            if res_mismatch {
+                                let script_res = format!("{}x{}", d.play_res_x, d.play_res_y);
+                                let video_res =
+                                    format!("{}x{}", extra.video_width, extra.video_height);
+                                let mut part = String::new();
+                                if !catalog.format_into(
+                                    "dlg-props-warn-res",
+                                    &[("script", &script_res), ("video", &video_res)],
+                                    &mut part,
+                                ) {
+                                    part = format!(
+                                        "Script resolution ({script_res}) does not match loaded video ({video_res})"
+                                    );
+                                }
+                                parts.push(part);
+                            }
+                            if ycbcr_mismatch {
+                                let mut part = String::new();
+                                if !catalog.format_into(
+                                    "dlg-props-warn-ycbcr",
+                                    &[
+                                        ("script", d.ycbcr_matrix.as_str()),
+                                        ("video", extra.video_ycbcr_matrix.as_str()),
+                                    ],
+                                    &mut part,
+                                ) {
+                                    part = format!(
+                                        "YCbCr Matrix ({}) does not match loaded video ({})",
+                                        d.ycbcr_matrix, extra.video_ycbcr_matrix
+                                    );
+                                }
+                                parts.push(part);
+                            }
+                            let prefix =
+                                catalog.get("dlg-props-warn-prefix").unwrap_or("Warning: ");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{prefix}{}", parts.join("; ")))
+                                        .color(rgba(palette.warning))
+                                        .small(),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    catalog
+                                        .get("dlg-props-status-ok")
+                                        .unwrap_or("Video & script resolution/matrix aligned."),
+                                )
+                                .small()
+                                .color(rgba(palette.text_secondary)),
                             );
                         }
-                        parts.push(part);
-                    }
-                    if ycbcr_mismatch {
-                        let mut part = String::new();
-                        if !catalog.format_into(
-                            "dlg-props-warn-ycbcr",
-                            &[
-                                ("script", d.ycbcr_matrix.as_str()),
-                                ("video", extra.video_ycbcr_matrix.as_str()),
-                            ],
-                            &mut part,
-                        ) {
-                            part = format!(
-                                "YCbCr Matrix ({}) does not match loaded video ({})",
-                                d.ycbcr_matrix, extra.video_ycbcr_matrix
-                            );
-                        }
-                        parts.push(part);
-                    }
-                    let prefix = catalog.get("dlg-props-warn-prefix").unwrap_or("Warning: ");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{prefix}{}", parts.join("; ")))
-                                .color(rgba(palette.warning))
-                                .small(),
-                        )
-                        .wrap(),
-                    );
-                }
+                    });
             });
-    });
+        },
+    );
+
+    ui.add_space(6.0);
 
     // 3. Options section (Wrap Style + Scale Border and Shadow)
-    ui.group(|ui| {
-        ui.label(
-            RichText::new(
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-props-section-options")
+            .unwrap_or("Options"),
+        |ui| {
+            ui.horizontal(|ui| {
+                let wrap_lbl =
+                    ui.label(catalog.get("dlg-props-wrap-style").unwrap_or("Wrap Style:"));
+                let selected_idx = usize::from(d.wrap_style.min(3));
+                let (_, sel_key, sel_fallback) = WRAP_STYLES[selected_idx];
+                let selected_text = catalog.get(sel_key).unwrap_or(sel_fallback);
+                egui::ComboBox::from_id_salt("props_wrap_style")
+                    .selected_text(selected_text)
+                    .width((ui.available_width() - 96.0).clamp(240.0, 320.0))
+                    .show_ui(ui, |ui| {
+                        for (code, key, fallback) in WRAP_STYLES {
+                            let text = catalog.get(key).unwrap_or(fallback);
+                            ui.selectable_value(&mut d.wrap_style, code, text);
+                        }
+                    })
+                    .response
+                    .labelled_by(wrap_lbl.id);
+            });
+            ui.add_space(3.0);
+            ui.checkbox(
+                &mut d.scaled_border_and_shadow,
                 catalog
-                    .get("dlg-props-section-options")
-                    .unwrap_or("Options"),
-            )
-            .strong(),
-        );
-        ui.horizontal(|ui| {
-            let wrap_lbl = ui.label(catalog.get("dlg-props-wrap-style").unwrap_or("Wrap Style:"));
-            let selected_idx = usize::from(d.wrap_style.min(3));
-            let (_, sel_key, sel_fallback) = WRAP_STYLES[selected_idx];
-            let selected_text = catalog.get(sel_key).unwrap_or(sel_fallback);
-            egui::ComboBox::from_id_salt("props_wrap_style")
-                .selected_text(selected_text)
-                .width(300.0)
-                .show_ui(ui, |ui| {
-                    for (code, key, fallback) in WRAP_STYLES {
-                        let text = catalog.get(key).unwrap_or(fallback);
-                        ui.selectable_value(&mut d.wrap_style, code, text);
-                    }
-                })
-                .response
-                .labelled_by(wrap_lbl.id);
-        });
-        ui.checkbox(
-            &mut d.scaled_border_and_shadow,
-            catalog
-                .get("dlg-props-scaled-border")
-                .unwrap_or("Scale Border and Shadow"),
-        );
-    });
+                    .get("dlg-props-scaled-border")
+                    .unwrap_or("Scale Border and Shadow"),
+            );
+        },
+    );
 
     let valid = d.validate().is_ok();
     crate::reserved_status_slot(ui, 18.0, |ui| {
@@ -862,17 +890,23 @@ pub(crate) fn show_help_dialog_with_focus(
     let mut out = None;
     let (heading_key, heading_fallback, sections) = help_topic_content(topic);
 
-    ui.label(RichText::new(catalog.get(heading_key).unwrap_or(heading_fallback)).strong());
-    ui.separator();
-    ScrollArea::vertical()
-        .id_salt("dialog_help_scroll")
-        .max_height(260.0)
-        .show(ui, |ui| {
-            for &(key, fallback) in sections {
-                ui.label(catalog.get(key).unwrap_or(fallback));
-                ui.add_space(6.0);
-            }
-        });
+    cyber_card_visuals(
+        ui,
+        catalog.get(heading_key).unwrap_or(heading_fallback),
+        |ui| {
+            cyber_well_visuals(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("dialog_help_scroll")
+                    .max_height(250.0)
+                    .show(ui, |ui| {
+                        for &(key, fallback) in sections {
+                            ui.add(egui::Label::new(catalog.get(key).unwrap_or(fallback)).wrap());
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+        },
+    );
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
     ui.add_space(6.0);
     ui.separator();
@@ -907,10 +941,21 @@ pub(crate) fn show_help_dialog_with_focus(
 pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<DialogAction> {
     let mut out = None;
 
-    ui.label(catalog.get("dlg-unsaved-message").unwrap_or(
-        "The current subtitle file has unsaved changes. Save changes before continuing?",
-    ));
-    ui.add_space(8.0);
+    cyber_card_visuals(
+        ui,
+        catalog
+            .get("dlg-unsaved-title")
+            .unwrap_or("Unsaved Changes"),
+        |ui| {
+            ui.add(
+                egui::Label::new(catalog.get("dlg-unsaved-message").unwrap_or(
+                    "The current subtitle file has unsaved changes. Save changes before continuing?",
+                ))
+                .wrap(),
+            );
+        },
+    );
+    ui.add_space(4.0);
     let save_lbl = catalog.get("btn-save").unwrap_or("Save");
     let dont_save_lbl = catalog.get("btn-dont-save").unwrap_or("Don't save");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
@@ -935,6 +980,177 @@ pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<Dia
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         out = Some(DialogAction::UnsavedCancel);
+    }
+
+    out
+}
+
+fn show_lossy_details_well(
+    ui: &mut Ui,
+    state: &LossyEncodingPromptState,
+    file_disp: &str,
+    encoding_disp: &str,
+    target_badge: &str,
+    palette: &Palette,
+    catalog: &Catalog,
+) {
+    cyber_well(ui, palette, |ui| {
+        egui::Grid::new("lossy_encoding_details_grid")
+            .num_columns(2)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(catalog.get("dlg-lossy-col-target").unwrap_or("Document:"))
+                        .small()
+                        .color(rgba(palette.text_secondary)),
+                );
+                ui.label(RichText::new(target_badge).small().strong());
+                ui.end_row();
+
+                ui.label(
+                    RichText::new(catalog.get("dlg-lossy-col-file").unwrap_or("File:"))
+                        .small()
+                        .color(rgba(palette.text_secondary)),
+                );
+                ui.label(RichText::new(file_disp).small().monospace());
+                ui.end_row();
+
+                ui.label(
+                    RichText::new(catalog.get("dlg-lossy-col-encoding").unwrap_or("Encoding:"))
+                        .small()
+                        .color(rgba(palette.text_secondary)),
+                );
+                ui.label(
+                    RichText::new(format!("{encoding_disp}  ->  UTF-8"))
+                        .small()
+                        .color(rgba(palette.focus_ring))
+                        .strong(),
+                );
+                ui.end_row();
+
+                if state.unmappable_count > 0 || !state.unmappable_preview.trim().is_empty() {
+                    ui.label(
+                        RichText::new(catalog.get("dlg-lossy-col-chars").unwrap_or("Unmappable:"))
+                            .small()
+                            .color(rgba(palette.text_secondary)),
+                    );
+                    let chars_text = if state.unmappable_count > 0
+                        && !state.unmappable_preview.trim().is_empty()
+                    {
+                        format!(
+                            "{} ({})",
+                            state.unmappable_count,
+                            state.unmappable_preview.trim()
+                        )
+                    } else if state.unmappable_count > 0 {
+                        state.unmappable_count.to_string()
+                    } else {
+                        state.unmappable_preview.trim().to_owned()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(chars_text).small().color(rgba(palette.error)),
+                        )
+                        .wrap(),
+                    );
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+/// Renders the Lossy Legacy-Encoding confirmation prompt (Opus `#1` / `P0`): warns which legacy
+/// encoding cannot represent characters in the script, displays file/character details in a
+/// recessed Tier 0 well, and offers crisp `[Save as UTF-8]` and `[Cancel]` actions.
+pub fn show_lossy_encoding_prompt(
+    ui: &mut Ui,
+    state: &LossyEncodingPromptState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<DialogAction> {
+    let mut out = None;
+    let encoding_disp = if state.encoding.trim().is_empty() {
+        catalog
+            .get("dlg-lossy-unknown-encoding")
+            .unwrap_or("the selected legacy encoding")
+    } else {
+        state.encoding.as_str()
+    };
+    let file_disp = if !state.filename.trim().is_empty() {
+        state.filename.as_str()
+    } else if let Some(name) = state.dest_path.as_ref().and_then(|p| p.file_name()) {
+        name.to_str().unwrap_or("(untitled)")
+    } else {
+        "(untitled)"
+    };
+    let target_badge = match state.target {
+        LossyEncodingTarget::Main => catalog
+            .get("dlg-lossy-target-main")
+            .unwrap_or("Main Subtitles"),
+        LossyEncodingTarget::Second => catalog
+            .get("dlg-lossy-target-second")
+            .unwrap_or("Second Subtitles"),
+    };
+
+    cyber_card(
+        ui,
+        palette,
+        catalog
+            .get("dlg-lossy-encoding-heading")
+            .unwrap_or("Cannot Save in Legacy Encoding"),
+        |ui| {
+            let mut body_msg = String::new();
+            if !catalog.format_into(
+                "dlg-lossy-encoding-body",
+                &[("encoding", encoding_disp), ("filename", file_disp)],
+                &mut body_msg,
+            ) {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    body_msg,
+                    "Some characters in \"{file_disp}\" cannot be represented in {encoding_disp}. Save as UTF-8 instead?"
+                );
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(body_msg)
+                        .color(rgba(palette.warning))
+                        .strong(),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            show_lossy_details_well(
+                ui,
+                state,
+                file_disp,
+                encoding_disp,
+                target_badge,
+                palette,
+                catalog,
+            );
+        },
+    );
+
+    let save_utf8_lbl = catalog
+        .get("dlg-lossy-save-utf8")
+        .unwrap_or("Save as UTF-8");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [save_c, cancel_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [(save_utf8_lbl, true, true), (cancel_lbl, true, false)],
+    );
+    if save_c {
+        out = Some(DialogAction::LossySaveAsUtf8);
+    } else if cancel_c {
+        out = Some(DialogAction::LossyCancel);
+    }
+
+    if out.is_none()
+        && ui.is_enabled()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        out = Some(DialogAction::LossyCancel);
     }
 
     out

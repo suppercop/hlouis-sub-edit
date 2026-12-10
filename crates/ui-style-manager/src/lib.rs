@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod editor;
+pub(crate) mod hud;
 pub mod manager;
 pub mod preview;
 
@@ -213,6 +214,7 @@ mod tests {
         let themes = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 65,

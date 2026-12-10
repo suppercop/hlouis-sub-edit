@@ -192,41 +192,45 @@ fn show_mismatch_prompt_inner(
 ) -> MismatchPromptAction {
     let mut action = MismatchPromptAction::None;
 
-    let res_differs = include_resolution_actions && info.has_resolution_mismatch();
-    if res_differs {
-        let mut res_msg = String::new();
-        if !catalog.format_into(
-            "prompt-res-mismatch-body",
-            &[
-                ("script_res", info.script_res.as_str()),
-                ("video_res", info.video_res.as_str()),
-            ],
-            &mut res_msg,
-        ) {
-            res_msg = format!(
-                "Script resolution ({}) differs from video ({}). Resample script?",
-                info.script_res, info.video_res
+    crate::hud::cyber_card_visuals(ui, "", |ui| {
+        let res_differs = include_resolution_actions && info.has_resolution_mismatch();
+        if res_differs {
+            let mut res_msg = String::new();
+            if !catalog.format_into(
+                "prompt-res-mismatch-body",
+                &[
+                    ("script_res", info.script_res.as_str()),
+                    ("video_res", info.video_res.as_str()),
+                ],
+                &mut res_msg,
+            ) {
+                res_msg = format!(
+                    "Script resolution ({}) differs from video ({}). Resample script?",
+                    info.script_res, info.video_res
+                );
+            }
+            ui.colored_label(ui.visuals().warn_fg_color, RichText::new(res_msg).strong());
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                RichText::new(
+                    catalog
+                        .get("prompt-ycbcr-mismatch-title")
+                        .unwrap_or("The script's YCbCr Matrix does not match the loaded video."),
+                )
+                .strong(),
             );
         }
-        ui.colored_label(ui.visuals().warn_fg_color, RichText::new(res_msg).strong());
-    } else {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            RichText::new(
-                catalog
-                    .get("prompt-ycbcr-mismatch-title")
-                    .unwrap_or("The script's YCbCr Matrix does not match the loaded video."),
-            )
-            .strong(),
-        );
-    }
-    ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
-        "Rendered subtitle colours may differ from expectations unless the header matches.",
-    ));
-    ui.separator();
+        ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
+            "Rendered subtitle colours may differ from expectations unless the header matches.",
+        ));
+        ui.add_space(4.0);
+        crate::hud::cyber_well_visuals(ui, |ui| {
+            show_mismatch_info_grid(ui, info, catalog);
+        });
+    });
 
-    show_mismatch_info_grid(ui, info, catalog);
-
+    let res_differs = include_resolution_actions && info.has_resolution_mismatch();
     if res_differs {
         ui.add_space(4.0);
         let resample_lbl = catalog

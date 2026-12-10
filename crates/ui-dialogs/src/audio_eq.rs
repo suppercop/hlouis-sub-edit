@@ -5,13 +5,15 @@ use crate::{DialogAction, HelpTopic};
 use dialogs_model::{
     AUDIO_EQ_FREQUENCIES_HZ, AudioEqCategory, AudioEqDialog, AudioEqPreset, ValidationError,
 };
-use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{
+    Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo,
+};
 use i18n_catalog::Catalog;
 use settings::{AUDIO_EQ_MAX_DB, AUDIO_EQ_MIN_DB, AppSettings};
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 use std::fmt::Write as _;
 use theme::Palette;
-use ui_theme::rgba;
+use ui_theme::{paint_cyber_elevation_edges, rgba, snap_px, snap_rect_px};
 
 /// Number of log-spaced samples along the 20 Hz .. 20 kHz frequency response curve.
 pub const CURVE_SAMPLES: usize = 64;
@@ -299,7 +301,8 @@ fn draw_response_curve(
     );
 
     let avail_w = ui.available_width().max(320.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 120.0), Sense::hover());
+    let (raw_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 120.0), Sense::hover());
+    let rect = snap_rect_px(raw_rect, ui.ctx().pixels_per_point());
     let painter = ui.painter_at(rect);
 
     painter.rect_filled(rect, 4.0, rgba(palette.audio_bg));
@@ -309,6 +312,7 @@ fn draw_response_curve(
         Stroke::new(1.0, rgba(palette.border)),
         egui::StrokeKind::Inside,
     );
+    paint_cyber_elevation_edges(&painter, rect, palette, 0, 4.0);
 
     // Graph background is always dark (`audio_bg`): derive grid & labels from bright acoustic ink
     // (`audio_play_cursor`) and keep top/bottom labels strictly inside `rect` (`BUG-S3-2`).
@@ -319,6 +323,7 @@ fn draw_response_curve(
     let small_font = FontId::proportional(10.0);
 
     // Horizontal dB gridlines: +12, +6, 0, -6, -12 dB
+    let ppp = ui.ctx().pixels_per_point();
     for &(db, lbl, is_zero) in &[
         (12.0_f32, "+12 dB", false),
         (6.0, "+6", false),
@@ -326,7 +331,7 @@ fn draw_response_curve(
         (-6.0, "-6", false),
         (-12.0, "-12 dB", false),
     ] {
-        let y = db_to_y(rect, db);
+        let y = snap_px(db_to_y(rect, db), ppp);
         let stroke = if is_zero {
             Stroke::new(1.0, zero_col)
         } else {
@@ -356,7 +361,7 @@ fn draw_response_curve(
         (1_000.0, "1 kHz"),
         (10_000.0, "10 kHz"),
     ] {
-        let x = rect.left() + freq_to_norm_x(hz) * rect.width();
+        let x = snap_px(rect.left() + freq_to_norm_x(hz) * rect.width(), ppp);
         painter.line_segment(
             [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
             Stroke::new(0.5, grid_col),
@@ -577,6 +582,10 @@ pub fn show_audio_eq_dialog(
     ui.add_space(6.0);
 
     // 3. 10 vertical band sliders (-12..+12 dB, 0.5 dB step, double-click resets to 0.0 dB)
+    // Zero-alloc Shape::Noop backdrop slot paints a Tier 2 Cyber-HUD card behind bands.
+    let eq_card_slot = ui.painter().add(egui::Shape::Noop);
+    let eq_top = ui.cursor().top();
+    ui.add_space(6.0);
     ui.columns(10, |cols| {
         for (i, col) in cols.iter_mut().enumerate() {
             col.vertical_centered(|ui| {
@@ -637,6 +646,31 @@ pub fn show_audio_eq_dialog(
             });
         }
     });
+    ui.add_space(6.0);
+    let eq_bot = ui.cursor().top();
+    let eq_rect = snap_rect_px(
+        Rect::from_min_max(
+            Pos2::new(ui.min_rect().left(), eq_top),
+            Pos2::new(ui.min_rect().right(), eq_bot),
+        ),
+        ui.ctx().pixels_per_point(),
+    );
+    ui.painter().set(
+        eq_card_slot,
+        egui::Shape::rect_filled(
+            eq_rect,
+            CornerRadius::same(4),
+            rgba(palette.elevated_card_bg),
+        ),
+    );
+    ui.painter().rect_stroke(
+        eq_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, rgba(palette.border)),
+        egui::StrokeKind::Inside,
+    );
+    paint_cyber_elevation_edges(ui.painter(), eq_rect, palette, 2, 4.0);
+    ui.add_space(4.0);
 
     let hint = catalog
         .get("dlg-eq-double-click-hint")
