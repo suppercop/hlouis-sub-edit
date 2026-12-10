@@ -378,7 +378,10 @@ fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Opt
     Some((raw_stem, stem_key, instance_pid, ts_secs))
 }
 
-fn parse_crash_recovery_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
+#[must_use]
+pub fn parse_crash_recovery_parts(
+    file_name: &str,
+) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
     if !is_crash_recovery_filename(file_name) {
         return None;
     }
@@ -965,6 +968,51 @@ mod tests {
             "stale/live pidless second_sub preserved"
         );
         assert!(crash_dump.exists(), "panic crash dump preserved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_07_crash_recovery_filename_places_second_before_truncation_and_parses_ts() {
+        let dir = temp_policy_dir("opus_07_crash_recovery");
+        let long_name = format!("{}.ass", "a".repeat(200));
+        let path_a = dir.join("ep_a").join(&long_name);
+        let path_b = dir.join("ep_b").join(&long_name);
+        let main_dump = crate::crash_recovery_filename(
+            Some(&path_a),
+            "untitled",
+            false,
+            4242,
+            1,
+            1_700_000_001_234,
+        );
+        let main_dump_b = crate::crash_recovery_filename(
+            Some(&path_b),
+            "untitled",
+            false,
+            4242,
+            2,
+            1_700_000_001_234,
+        );
+        let sec_dump = crate::crash_recovery_filename(
+            Some(&path_a),
+            "second_sub",
+            true,
+            4242,
+            3,
+            1_700_000_001_234,
+        );
+        assert_ne!(main_dump, main_dump_b);
+        assert!(main_dump.len() < 255);
+        assert!(sec_dump.len() < 255);
+        assert!(is_crash_recovery_filename(&main_dump));
+        assert!(is_crash_recovery_filename(&sec_dump));
+        assert!(!is_second_sub_autosave_filename(&main_dump));
+        assert!(is_second_sub_autosave_filename(&sec_dump));
+        let (raw, key, pid, ts) = parse_crash_recovery_parts(&sec_dump).expect("parse sec dump");
+        assert_eq!(pid, Some(4242));
+        assert_eq!(ts, Some(1_700_000_001));
+        assert!(key.ends_with(".second"), "key={key} raw={raw}");
+        assert!(!raw.contains("1700000001234"));
 
         let _ = fs::remove_dir_all(&dir);
     }

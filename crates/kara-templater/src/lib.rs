@@ -25,7 +25,7 @@ use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ass_core::{AssEvent, AssStyle, AssTime, EventKind, ScriptFile};
 use karaskel::{
@@ -70,6 +70,115 @@ pub struct VideoContext {
     pub frame_times_ms: Vec<i64>,
     /// Keyframe frame numbers.
     pub keyframes: Vec<u32>,
+}
+
+#[inline]
+pub(crate) const fn cfr_ms_from_frame(frame: i64, fps_num: u32, fps_den: u32) -> i64 {
+    let num = fps_num as i64;
+    let den = fps_den as i64;
+    (frame
+        .saturating_mul(den)
+        .saturating_mul(1000)
+        .saturating_add(num / 2))
+        / num
+}
+
+#[inline]
+pub(crate) fn cfr_frame_from_ms(ms: i64, fps_num: u32, fps_den: u32) -> i64 {
+    let num = i64::from(fps_num);
+    let den = i64::from(fps_den);
+    if ms < 0 {
+        return 0;
+    }
+    (ms.saturating_add(1)
+        .saturating_mul(num)
+        .saturating_sub(1)
+        .saturating_sub(num / 2))
+    .div_euclid(den.saturating_mul(1000))
+    .max(0)
+}
+
+/// Derives a nominal `(fps_num, fps_den)` rational framerate from sorted VFR frame timestamps,
+/// avoiding a hardcoded 23.976 fps fallback on VFR 25/29.97/59.94 fps streams.
+#[must_use]
+pub fn nominal_fps_from_frame_times(frame_times_ms: &[i64]) -> (u32, u32) {
+    if frame_times_ms.len() >= 2 {
+        let first = frame_times_ms[0];
+        let last = frame_times_ms[frame_times_ms.len() - 1];
+        let span_ms = (last - first).max(1);
+        let frames = u128::try_from(frame_times_ms.len() - 1).unwrap_or(1);
+        let num = u32::try_from(
+            (frames * 1_000_000 / u128::from(span_ms.cast_unsigned()))
+                .clamp(1, u128::from(u32::MAX)),
+        )
+        .unwrap_or(24_000);
+        (num, 1_000)
+    } else {
+        (24_000, 1_001)
+    }
+}
+
+impl VideoContext {
+    /// Effective `(fps_num, fps_den)`: uses explicit CFR rate if valid, otherwise derives nominal
+    /// average FPS from [`Self::frame_times_ms`] when at least 2 timestamps are present.
+    #[must_use]
+    pub fn effective_fps(&self) -> Option<(u32, u32)> {
+        if self.fps_num > 0 && self.fps_den > 0 {
+            Some((self.fps_num, self.fps_den))
+        } else if self.frame_times_ms.len() >= 2 {
+            Some(nominal_fps_from_frame_times(&self.frame_times_ms))
+        } else {
+            None
+        }
+    }
+
+    /// Maps a 0-based video frame index to its timestamp in milliseconds (Aegisub `ms_from_frame`).
+    #[must_use]
+    pub fn ms_from_frame(&self, frame: i64) -> Option<i64> {
+        if frame < 0 {
+            return None;
+        }
+        let f_idx = usize::try_from(frame).unwrap_or(usize::MAX);
+        if !self.frame_times_ms.is_empty() {
+            if let Some(&t) = self.frame_times_ms.get(f_idx) {
+                return Some(t);
+            }
+            if let Some((num, den)) = self.effective_fps() {
+                let last_idx = self.frame_times_ms.len() - 1;
+                let last_t = self.frame_times_ms[last_idx];
+                #[allow(clippy::cast_possible_wrap)]
+                let delta_frames = frame - (last_idx as i64);
+                return Some(last_t.saturating_add(cfr_ms_from_frame(delta_frames, num, den)));
+            }
+            return None;
+        }
+        let (num, den) = self.effective_fps()?;
+        Some(cfr_ms_from_frame(frame, num, den))
+    }
+
+    /// Maps a timestamp in milliseconds to its 0-based video frame index (`frame_from_ms`).
+    #[must_use]
+    pub fn frame_from_ms(&self, ms: i64) -> Option<i64> {
+        if !self.frame_times_ms.is_empty() {
+            let last_idx = self.frame_times_ms.len() - 1;
+            let last_t = self.frame_times_ms[last_idx];
+            if ms > last_t
+                && let Some((num, den)) = self.effective_fps()
+            {
+                let delta_frames = cfr_frame_from_ms(ms - last_t, num, den);
+                #[allow(clippy::cast_possible_wrap)]
+                return Some((last_idx as i64).saturating_add(delta_frames));
+            }
+            let f = self
+                .frame_times_ms
+                .partition_point(|&t| t <= ms)
+                .saturating_sub(1);
+            #[allow(clippy::cast_possible_wrap)]
+            return Some(f as i64);
+        }
+        let (num, den) = self.effective_fps()?;
+        Some(cfr_frame_from_ms(ms, num, den))
+    }
 }
 
 /// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, bold, italic)`).
@@ -134,12 +243,39 @@ impl Default for EngineConfig {
 struct CancelToken<'a> {
     lua: &'a Cell<bool>,
     ext: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 impl CancelToken<'_> {
     #[inline]
     fn is_cancelled(self) -> bool {
         self.lua.get() || self.ext.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn check(self, line_index: usize) -> Result<(), KaraError> {
+        if self.is_cancelled() {
+            return Err(KaraError::Cancelled);
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            return Err(KaraError::LuaError {
+                line_index,
+                message: "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_lightweight(self) -> Result<(), KaraError> {
+        if self.is_cancelled() {
+            Err(KaraError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1907,15 +2043,19 @@ impl KaraTemplater {
             }
         }
 
-        // When Lua runs or external cancellation is active, work on a staged clone so any abort
-        // leaves `script` intact. Pure-Rust zero-cancel runs mutate in place.
+        // When Lua runs, external cancellation is active, or a short timeout can abort mid-run,
+        // work on a staged clone so any abort leaves `script` intact. Pure-Rust zero-cancel runs
+        // with default timeouts mutate in place.
+        let deadline = (self.config.timeout < Duration::from_secs(3600))
+            .then(|| Instant::now() + self.config.timeout);
+        let short_timeout = self.config.timeout < Duration::from_secs(5);
         let mut staged: Option<ScriptFile> =
-            (needs_lua_vm || effective_cancel.is_some()).then(|| script.clone());
+            (needs_lua_vm || effective_cancel.is_some() || short_timeout).then(|| script.clone());
         let working: &mut ScriptFile = staged.as_mut().unwrap_or(script);
         let stripped_fx_lines = strip_fx_lines(working);
-        if self.config.generate_furigana {
-            ensure_furigana_styles_if_needed(working, &parsed_templates);
-        }
+        // W18-UI-16: Never synthesize or insert `<Style>-furigana` into `[V4+ Styles]`.
+        // Pre-existing user `-furigana` styles still resolve in `karaskel`, and missing ones
+        // already fall back cleanly to 0.5x base metrics without polluting Current script.
 
         // Case-insensitive style lookup (linear scan for small style tables avoids allocation;
         // zero-alloc ASCII case-insensitive map avoids per-line / per-text_extents String allocs).
@@ -2070,6 +2210,7 @@ impl KaraTemplater {
                 let cancel_tok = CancelToken {
                     lua: &sb.cancelled,
                     ext: ext_cancel_ref,
+                    deadline,
                 };
                 let run_once_and_lines =
                     || -> Result<(Vec<AssEvent>, Vec<usize>, usize), KaraError> {
@@ -2207,6 +2348,7 @@ impl KaraTemplater {
                 let cancel_tok = CancelToken {
                     lua: &no_cancel,
                     ext: ext_cancel_ref,
+                    deadline,
                 };
                 let (gen_events, src_idx, proc_lines) = run_line_loop::<FAST>(
                     working,
@@ -2265,96 +2407,7 @@ impl KaraTemplater {
     }
 }
 
-#[inline]
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    let sb = s.as_bytes();
-    let suf = suffix.as_bytes();
-    sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
-}
-
-/// Synthesizes `<Style>-furigana` styles (half fontsize/outline/shadow) before `karaskel`
-/// preprocessing when furigana syllables (`|`) or `template furi` rules exist and the style is
-/// missing, matching Aegisub's `karaskel.lua` behavior.
-fn ensure_furigana_styles_if_needed(script: &mut ScriptFile, parsed_templates: &[ParsedTemplate]) {
-    let has_furi_tpl = parsed_templates
-        .iter()
-        .any(|pt| pt.is_furi || pt.class == TemplateClass::Furi);
-    let has_furi_pipe = script.events_section().is_some_and(|es| {
-        es.events()
-            .any(|e| e.kind() == EventKind::Dialogue && e.text().contains('|'))
-    });
-    if !has_furi_tpl && !has_furi_pipe {
-        return;
-    }
-
-    let mut needed_bases: Vec<String> = Vec::new();
-    if let Some(ev_sec) = script.events_section() {
-        for ev in ev_sec.events() {
-            if ev.kind() == EventKind::Dialogue && ev.text().contains('|') {
-                let eff_trim = ev.effect().trim();
-                if (eff_trim.is_empty() || eff_trim.eq_ignore_ascii_case("karaoke"))
-                    && !needed_bases
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(ev.style()))
-                {
-                    needed_bases.push(ev.style().to_owned());
-                }
-            }
-        }
-    }
-    for pt in parsed_templates {
-        if (pt.is_furi || pt.class == TemplateClass::Furi)
-            && !pt.style.is_empty()
-            && !pt.all
-            && !needed_bases
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(&pt.style))
-        {
-            needed_bases.push(pt.style.clone());
-        }
-    }
-    if needed_bases.is_empty() {
-        return;
-    }
-
-    let existing_styles: Vec<AssStyle> = script.styles().cloned().collect();
-    let fallback = AssStyle::default();
-    let mut to_insert: Vec<AssStyle> = Vec::new();
-    for base_name in &needed_bases {
-        if ends_with_ascii_ci(base_name, "-furigana") {
-            continue;
-        }
-        let base_style = existing_styles
-            .iter()
-            .rev()
-            .find(|s| s.name().eq_ignore_ascii_case(base_name))
-            .or_else(|| existing_styles.first())
-            .unwrap_or(&fallback);
-        let canonical_base = base_style.name();
-        if ends_with_ascii_ci(canonical_base, "-furigana") {
-            continue;
-        }
-        let target_name = format!("{canonical_base}-furigana");
-        let already_exists = existing_styles
-            .iter()
-            .chain(to_insert.iter())
-            .any(|s| s.name().eq_ignore_ascii_case(&target_name));
-        if !already_exists {
-            let mut furi = base_style.clone();
-            furi.set_name(target_name);
-            furi.set_fontsize(base_style.fontsize() * 0.5);
-            furi.set_outline(base_style.outline() * 0.5);
-            furi.set_shadow(base_style.shadow() * 0.5);
-            to_insert.push(furi);
-        }
-    }
-    if !to_insert.is_empty() {
-        let styles_sec = script.ensure_styles_section_mut();
-        for furi_style in to_insert {
-            styles_sec.insert_style(styles_sec.style_count(), furi_style);
-        }
-    }
-}
+// Furigana style auto-synthesis removed per W18-UI-16.
 
 #[inline]
 fn lua_style_flag(val: &Value) -> i32 {
@@ -2527,10 +2580,8 @@ fn run_line_loop<const FAST: bool>(
 
     // Execute `template once` rules ONCE per script (outside the dialogue line loop).
     for &t_idx in tpl_once {
-        if cancelled.is_cancelled() {
-            return Err(KaraError::Cancelled);
-        }
         let pt = &parsed_templates[t_idx];
+        cancelled.check(pt.line_index)?;
         if !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref()) {
             continue;
         }
@@ -2612,8 +2663,10 @@ fn run_line_loop<const FAST: bool>(
     }
 
     for (li_zero, line) in karaskel_out.lines.iter().enumerate() {
-        if cancelled.is_cancelled() {
-            return Err(KaraError::Cancelled);
+        if li_zero.trailing_zeros() >= 7 {
+            cancelled.check(line.line_index)?;
+        } else {
+            cancelled.check_lightweight()?;
         }
         let li = li_zero + 1;
         let Some(orig_ev) = working
@@ -3738,8 +3791,10 @@ fn run_template_unit<const FAST: bool>(
         };
 
         while j <= maxj {
-            if cancelled.is_cancelled() {
-                return Err(KaraError::Cancelled);
+            if j.trailing_zeros() >= 9 {
+                cancelled.check(pt.line_index)?;
+            } else {
+                cancelled.check_lightweight()?;
             }
             if pt.notime {
                 ctl.start_ms = pt.start_ms;
@@ -3836,8 +3891,10 @@ fn run_template_unit<const FAST: bool>(
 
     let mut prev_ctl_changed = false;
     while j <= maxj {
-        if cancelled.is_cancelled() {
-            return Err(KaraError::Cancelled);
+        if iterations.trailing_zeros() >= 9 {
+            cancelled.check(pt.line_index)?;
+        } else {
+            cancelled.check_lightweight()?;
         }
         iterations += 1;
         if iterations > MAX_TEMPLATE_LOOPS {

@@ -202,6 +202,7 @@ pub struct SceneDetector {
     pending_age: u8,
     keyframes: Vec<u32>,
     has_prev: bool,
+    has_full_src: bool,
     last_frame_idx: Option<u32>,
     gap_seen: bool,
 }
@@ -231,6 +232,7 @@ impl SceneDetector {
             pending_age: 0,
             keyframes: Vec::with_capacity(INITIAL_KEYFRAME_CAP),
             has_prev: false,
+            has_full_src: false,
             last_frame_idx: None,
             gap_seen: false,
         }
@@ -273,6 +275,7 @@ impl SceneDetector {
         self.pending_age = 0;
         self.keyframes.clear();
         self.has_prev = false;
+        self.has_full_src = false;
         self.last_frame_idx = None;
         self.gap_seen = false;
     }
@@ -308,20 +311,11 @@ impl SceneDetector {
         validate_frame(y_plane.len(), width, height, stride)?;
         self.check_or_init_dimensions(width, height, self.config.quarter_res)?;
 
-        let is_first = !self.has_prev;
-        if self
-            .last_frame_idx
-            .is_some_and(|prev| frame_index != prev.saturating_add(1))
-        {
-            self.gap_seen = true;
-        }
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.has_prev = true;
-        self.last_frame_idx = Some(frame_index);
-
+        let (is_first, had_gap) = self.record_frame_position(frame_index);
+        let compute_sad = !is_first && !had_gap;
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u8(y_plane, width, height, stride, !is_first, true);
-        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
+            self.rotate_and_fill_u8(y_plane, width, height, stride, compute_sad, true);
+        Ok(self.finalize_frame(frame_index, is_first, had_gap, sad_norm, back_sad))
     }
 
     /// Pushes one pre-downscaled Y8 luma frame directly at working resolution (`width` × `height`,
@@ -366,20 +360,11 @@ impl SceneDetector {
             });
         }
 
-        let is_first = !self.has_prev;
-        if self
-            .last_frame_idx
-            .is_some_and(|prev| frame_index != prev.saturating_add(1))
-        {
-            self.gap_seen = true;
-        }
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.has_prev = true;
-        self.last_frame_idx = Some(frame_index);
-
+        let (is_first, had_gap) = self.record_frame_position(frame_index);
+        let compute_sad = !is_first && !had_gap;
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u8(y_plane, width, height, stride, !is_first, false);
-        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
+            self.rotate_and_fill_u8(y_plane, width, height, stride, compute_sad, false);
+        Ok(self.finalize_frame(frame_index, is_first, had_gap, sad_norm, back_sad))
     }
 
     /// Pushes one 8-bit to 16-bit (`u16`) luma frame (`width` × `height`, row stride `stride`
@@ -422,21 +407,12 @@ impl SceneDetector {
         validate_frame(y_plane.len(), width, height, stride)?;
         self.check_or_init_dimensions(width, height, self.config.quarter_res)?;
 
-        let is_first = !self.has_prev;
-        if self
-            .last_frame_idx
-            .is_some_and(|prev| frame_index != prev.saturating_add(1))
-        {
-            self.gap_seen = true;
-        }
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.has_prev = true;
-        self.last_frame_idx = Some(frame_index);
-
+        let (is_first, had_gap) = self.record_frame_position(frame_index);
+        let compute_sad = !is_first && !had_gap;
         let shift = bit_depth - 8;
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u16(y_plane, width, height, stride, shift, !is_first);
-        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
+            self.rotate_and_fill_u16(y_plane, width, height, stride, shift, compute_sad);
+        Ok(self.finalize_frame(frame_index, is_first, had_gap, sad_norm, back_sad))
     }
 
     /// Finalizes the stream, flushing any unconfirmed trailing candidate, and returns all
@@ -526,21 +502,59 @@ impl SceneDetector {
             .filter(|&cand| cand.saturating_sub(self.last_keyframe) >= self.config.min_scene_len)
     }
 
+    fn record_frame_position(&mut self, frame_index: u32) -> (bool, bool) {
+        let is_first = !self.has_prev;
+        let had_gap = self
+            .last_frame_idx
+            .is_some_and(|prev| frame_index != prev.saturating_add(1));
+        if had_gap {
+            self.gap_seen = true;
+            self.pending_candidate = None;
+            self.pending_age = 0;
+            if frame_index < self.last_keyframe {
+                self.last_keyframe = frame_index;
+                self.keyframes.retain(|&k| k < frame_index);
+            }
+            self.reset_rolling_sad();
+        }
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.has_prev = true;
+        self.last_frame_idx = Some(frame_index);
+        (is_first, had_gap)
+    }
+
     fn check_or_init_dimensions(
         &mut self,
         width: usize,
         height: usize,
         allow_quarter_res: bool,
     ) -> Result<(), SceneDetectError> {
-        if self.frame_count == 0 {
+        let (req_work_w, req_work_h) = if allow_quarter_res && width >= 8 && height >= 8 {
+            (width.div_ceil(4), height.div_ceil(4))
+        } else {
+            (width, height)
+        };
+        if !self.has_prev {
             self.init_dimensions(width, height, allow_quarter_res);
+            self.has_full_src = true;
             Ok(())
-        } else if width != self.src_w || height != self.src_h {
+        } else if self.has_full_src {
+            if width != self.src_w || height != self.src_h {
+                Err(SceneDetectError::DimensionMismatch {
+                    expected_w: self.src_w,
+                    expected_h: self.src_h,
+                    actual_w: width,
+                    actual_h: height,
+                })
+            } else {
+                Ok(())
+            }
+        } else if req_work_w != self.work_w || req_work_h != self.work_h {
             Err(SceneDetectError::DimensionMismatch {
-                expected_w: self.src_w,
-                expected_h: self.src_h,
-                actual_w: width,
-                actual_h: height,
+                expected_w: self.work_w,
+                expected_h: self.work_h,
+                actual_w: req_work_w,
+                actual_h: req_work_h,
             })
         } else {
             Ok(())
@@ -644,19 +658,26 @@ impl SceneDetector {
         &mut self,
         frame_idx: u32,
         is_first: bool,
+        had_gap: bool,
         sad_norm: f32,
         back_sad: f32,
     ) -> FrameMetrics {
-        // Frame 0 (or the first pushed frame after a dropped prefix) has no prior frame to diff.
-        if is_first {
-            let confirmed = (frame_idx == 0).then(|| {
-                self.keyframes.push(0);
-                self.last_keyframe = 0;
-                0
-            });
-            if confirmed.is_none() {
-                self.last_keyframe = frame_idx;
-            }
+        // Frame 0 (or the first pushed frame / first frame after a non-contiguous gap) has no
+        // reliable prior baseline to diff against.
+        if is_first || had_gap {
+            let confirmed = if is_first {
+                let c = (frame_idx == 0).then(|| {
+                    self.keyframes.push(0);
+                    self.last_keyframe = 0;
+                    0
+                });
+                if c.is_none() {
+                    self.last_keyframe = frame_idx;
+                }
+                c
+            } else {
+                None
+            };
             return FrameMetrics {
                 frame_index: frame_idx,
                 sad_norm: 0.0,
@@ -1302,5 +1323,41 @@ mod tests {
         assert_eq!(cut.frame_index, 7);
         assert_eq!(cut.confirmed_keyframe, Some(7));
         assert_eq!(det.finish(), &[0, 7]);
+    }
+
+    #[test]
+    fn opus_39_rejects_downscaled_mixed_with_full_res_and_avoids_false_cut_across_gaps() {
+        let w = 64;
+        let h = 36;
+        let a = solid_frame(w, h, w, 25);
+        let b = solid_frame(w, h, w, 220);
+
+        // 1. Mixing push_downscaled_frame(64, 36) with quarter_res=true push_frame(64, 36) errors cleanly.
+        let mut mix = SceneDetector::new(SceneDetectConfig {
+            quarter_res: true,
+            ..SceneDetectConfig::wwxd()
+        });
+        mix.push_downscaled_frame(&a, w, h, w).expect("downscaled");
+        let err = mix
+            .push_frame(&a, w, h, w)
+            .expect_err("must reject mismatch");
+        assert!(matches!(err, SceneDetectError::DimensionMismatch { .. }));
+
+        // 2. Non-contiguous gap 0 -> 50 onto a different scene reloads baseline with no false cut on 50.
+        let mut gap = SceneDetector::new(SceneDetectConfig {
+            suppress_flashes: false,
+            min_scene_len: 1,
+            ..SceneDetectConfig::wwxd()
+        });
+        gap.push_downscaled_frame_at(0, &a, w, h, w).expect("f0");
+        let m50 = gap.push_downscaled_frame_at(50, &b, w, h, w).expect("f50");
+        assert!(gap.gap_seen());
+        assert_eq!(m50.confirmed_keyframe, None);
+        assert_eq!(m50.sad_norm, 0.0);
+        // Contiguous frames 51..52 then a real cut at 53 still detect cleanly.
+        gap.push_downscaled_frame_at(51, &b, w, h, w).expect("f51");
+        let cut52 = gap.push_downscaled_frame_at(52, &a, w, h, w).expect("f52");
+        assert_eq!(cut52.confirmed_keyframe, Some(52));
+        assert_eq!(gap.finish(), &[0, 52]);
     }
 }

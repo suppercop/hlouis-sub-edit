@@ -2365,4 +2365,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn opus_40_custom_languages_produce_distinct_cache_keys_and_hashes() {
+        use std::hash::Hasher as _;
+
+        let fr = SpellLanguage::Custom("fr_FR".to_owned());
+        let de = SpellLanguage::Custom("de_DE".to_owned());
+        let mut h_fr = std::collections::hash_map::DefaultHasher::new();
+        let mut h_de = std::collections::hash_map::DefaultHasher::new();
+        fr.hash(&mut h_fr);
+        de.hash(&mut h_de);
+        assert_ne!(h_fr.finish(), h_de.finish());
+
+        let mut async_chk = AsyncSpellChecker::with_bundled();
+        let base = std::env::temp_dir().join(format!("hlouis-spell-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        std::fs::write(base.join("fr_FR.aff"), "").expect("fr aff");
+        std::fs::write(base.join("fr_FR.dic"), "1\nbonjour\n").expect("fr dic");
+        std::fs::write(base.join("de_DE.aff"), "").expect("de aff");
+        std::fs::write(base.join("de_DE.dic"), "1\ndanke\n").expect("de dic");
+        let _ = async_chk.sync_user_dir_if_needed(Some(&base), true);
+        let _ = async_chk.check_sync_cached(0, "bonjour", &fr, 0);
+        // Switching custom dictionary to `de_DE` misses cache cleanly instead of colliding with `fr_FR`.
+        assert!(async_chk.get_or_queue_ready(0, "bonjour", &de, 0).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

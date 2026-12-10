@@ -354,25 +354,33 @@ fn script_has_extradata_section(script: &ScriptFile) -> bool {
     })
 }
 
-/// Remaps `folds` across an event permutation `order` (`after[dst] = before[order[dst]]`) in
+fn inverse_permutation(order: &[usize]) -> Option<Vec<usize>> {
+    let n = order.len();
+    let mut new_pos = vec![usize::MAX; n];
+    for (dst, &src) in order.iter().enumerate() {
+        if src >= n || new_pos[src] != usize::MAX {
+            return None;
+        }
+        new_pos[src] = dst;
+    }
+    Some(new_pos)
+}
+
+/// Remaps `folds` across a general sort permutation `order` (`after[dst] = before[order[dst]]`) in
 /// `O(N + K log N)` time.
 ///
-/// A fold `start..=end` is preserved at `min_new..=max_new` only when all of its member rows
-/// stay in one contiguous block (`max_new - min_new == end - start`); any fold split apart by the
-/// permutation is dropped cleanly so fold boundaries never wrap unrelated rows.
+/// A fold `start..=end` is preserved at `min_new..=max_new` whenever all member rows stay in one
+/// contiguous block (`max_new - min_new == end - start`); any fold split apart by the sort is
+/// dropped cleanly so fold boundaries never wrap unrelated rows.
 #[must_use]
 pub fn remapped_folds_for_permutation(folds: &[FoldRange], order: &[usize]) -> Vec<FoldRange> {
     if folds.is_empty() || order.is_empty() {
         return Vec::new();
     }
-    let n = order.len();
-    let mut new_pos = vec![usize::MAX; n];
-    for (dst, &src) in order.iter().enumerate() {
-        if src >= n || new_pos[src] != usize::MAX {
-            return Vec::new();
-        }
-        new_pos[src] = dst;
-    }
+    let Some(new_pos) = inverse_permutation(order) else {
+        return Vec::new();
+    };
+    let n = new_pos.len();
 
     // Bottom-up iterative min/max segment tree over `new_pos` for O(log N) span queries.
     let mut seg_min = vec![usize::MAX; n * 2];
@@ -422,6 +430,47 @@ pub fn remapped_folds_for_permutation(folds: &[FoldRange], order: &[usize]) -> V
     out
 }
 
+/// Strictly order-preserving fold remapping for Move/Swap permutations (`O(N + K)`).
+///
+/// Unlike general `Sort`, Move/Swap operations must keep every row in `start..=end` contiguous in
+/// exact `+1` relative order (`new_pos[i] == new_pos[start] + (i - start)`). Cyclic permutations
+/// (e.g. moving a collapsed fold header row without its hidden body), reversals, and partial splits
+/// drop the broken fold instead of burying its header or inverting it.
+#[must_use]
+pub fn remapped_folds_preserving_order(folds: &[FoldRange], order: &[usize]) -> Vec<FoldRange> {
+    if folds.is_empty() || order.is_empty() {
+        return Vec::new();
+    }
+    let Some(new_pos) = inverse_permutation(order) else {
+        return Vec::new();
+    };
+    let n = new_pos.len();
+
+    let mut breaks = Vec::with_capacity(n);
+    breaks.push(0usize);
+    for i in 1..n {
+        let br = usize::from(new_pos[i] != new_pos[i - 1].saturating_add(1));
+        breaks.push(breaks[i - 1] + br);
+    }
+
+    let mut out = Vec::with_capacity(folds.len());
+    for &f in folds {
+        if f.start >= f.end || f.end >= n {
+            continue;
+        }
+        if breaks[f.end] == breaks[f.start] {
+            out.push(FoldRange {
+                id: f.id,
+                start: new_pos[f.start],
+                end: new_pos[f.end],
+                collapsed: f.collapsed,
+            });
+        }
+    }
+    out.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
+    out
+}
+
 fn contains_permute_events(cmd: &crate::history::EditCommand) -> bool {
     match cmd {
         crate::history::EditCommand::PermuteEvents(_) => true,
@@ -430,17 +479,30 @@ fn contains_permute_events(cmd: &crate::history::EditCommand) -> bool {
     }
 }
 
+fn contains_sync_folds(cmd: &crate::history::EditCommand) -> bool {
+    match cmd {
+        crate::history::EditCommand::SyncFolds { .. } => true,
+        crate::history::EditCommand::Batch(cmds) => cmds.iter().any(contains_sync_folds),
+        _ => false,
+    }
+}
+
 fn remap_folds_across_command(
     mut folds: Vec<FoldRange>,
     cmd: &crate::history::EditCommand,
+    strict_order: bool,
 ) -> Vec<FoldRange> {
     match cmd {
         crate::history::EditCommand::PermuteEvents(order) => {
-            remapped_folds_for_permutation(&folds, order)
+            if strict_order {
+                remapped_folds_preserving_order(&folds, order)
+            } else {
+                remapped_folds_for_permutation(&folds, order)
+            }
         }
         crate::history::EditCommand::Batch(cmds) => {
             for sub in cmds {
-                folds = remap_folds_across_command(folds, sub);
+                folds = remap_folds_across_command(folds, sub, strict_order);
                 if folds.is_empty() {
                     break;
                 }
@@ -451,25 +513,23 @@ fn remap_folds_across_command(
     }
 }
 
-/// Wraps an event-permutation command (`EditCommand::PermuteEvents` or `Batch` containing one)
-/// with [`EditCommand::SyncFolds`] steps before and after the permutation so `{=<id>}` fold markers
-/// never invert or linger as orphans after sorting lines, while keeping Undo/Redo 100% lossless.
-///
-/// Zero-allocation fast path when `script` has no `[Aegisub Extradata]` section or no folds.
-#[must_use]
-pub fn wrap_permute_command_preserving_folds(
+fn wrap_permute_command_with_mode(
     script: &ScriptFile,
     permute_cmd: crate::history::EditCommand,
+    strict_order: bool,
 ) -> crate::history::EditCommand {
     use crate::history::EditCommand;
-    if !script_has_extradata_section(script) || !contains_permute_events(&permute_cmd) {
+    if !script_has_extradata_section(script)
+        || !contains_permute_events(&permute_cmd)
+        || contains_sync_folds(&permute_cmd)
+    {
         return permute_cmd;
     }
     let before = extract_folds(script);
     if before.is_empty() {
         return permute_cmd;
     }
-    let after = remap_folds_across_command(before.clone(), &permute_cmd);
+    let after = remap_folds_across_command(before.clone(), &permute_cmd, strict_order);
     let mut cmds = Vec::with_capacity(if after.is_empty() { 2 } else { 3 });
     cmds.push(EditCommand::SyncFolds {
         before,
@@ -483,6 +543,29 @@ pub fn wrap_permute_command_preserving_folds(
         });
     }
     EditCommand::Batch(cmds)
+}
+
+/// Wraps a sort/reorder permutation command (`EditCommand::PermuteEvents` or `Batch` containing
+/// one) with [`EditCommand::SyncFolds`] steps before and after the permutation so `{=<id>}` fold
+/// markers stay attached cleanly after sorting while keeping Undo/Redo 100% lossless.
+///
+/// Zero-allocation fast path when `script` has no `[Aegisub Extradata]` section or no folds.
+#[must_use]
+pub fn wrap_permute_command_preserving_folds(
+    script: &ScriptFile,
+    permute_cmd: crate::history::EditCommand,
+) -> crate::history::EditCommand {
+    wrap_permute_command_with_mode(script, permute_cmd, false)
+}
+
+/// Like [`wrap_permute_command_preserving_folds`], but requires strict `+1` unit-stride ordering
+/// inside every preserved fold (`remapped_folds_preserving_order`), appropriate for Move/Swap edits.
+#[must_use]
+pub fn wrap_move_command_preserving_folds(
+    script: &ScriptFile,
+    move_cmd: crate::history::EditCommand,
+) -> crate::history::EditCommand {
+    wrap_permute_command_with_mode(script, move_cmd, true)
 }
 
 fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEntry]) {
@@ -796,5 +879,35 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Split End
         assert_eq!(undone_folds.len(), 1);
         assert_eq!(undone_folds[0].start, 0);
         assert_eq!(undone_folds[0].end, 1);
+    }
+
+    #[test]
+    fn opus_33_remapped_folds_preserving_order_rejects_cyclic_and_reversed_fold_permutations() {
+        let fold = FoldRange {
+            id: 1,
+            start: 1,
+            end: 3,
+            collapsed: true,
+        };
+        // Cyclic permutation of 1..=3 into slots [4, 2, 3] (buries row 1 header at end) -> dropped.
+        assert_eq!(
+            remapped_folds_preserving_order(&[fold], &[0, 4, 2, 3, 1]),
+            []
+        );
+        // Reversed fold rows -> dropped.
+        assert_eq!(
+            remapped_folds_preserving_order(&[fold], &[0, 3, 2, 1, 4]),
+            []
+        );
+        // Contiguous unit-stride translation [0, 4, 1, 2, 3] -> remapped cleanly to 2..=4.
+        assert_eq!(
+            remapped_folds_preserving_order(&[fold], &[0, 4, 1, 2, 3]),
+            vec![FoldRange {
+                id: 1,
+                start: 2,
+                end: 4,
+                collapsed: true,
+            }]
+        );
     }
 }

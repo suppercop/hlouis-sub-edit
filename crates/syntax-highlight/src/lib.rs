@@ -1075,6 +1075,28 @@ impl Default for GridDisplayConfig {
     }
 }
 
+#[inline]
+fn leading_extradata_prefix_len(text: &str) -> usize {
+    let Some(after_open) = text.strip_prefix("{=") else {
+        return 0;
+    };
+    let Some(close_idx) = after_open.find('}') else {
+        return 0;
+    };
+    let inner = &after_open[..close_idx];
+    let mut any_id = false;
+    for part in inner.split('=') {
+        if part.is_empty() {
+            continue;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        any_id = true;
+    }
+    if any_id { 2 + close_idx + 1 } else { 0 }
+}
+
 /// Formats `raw` ASS event text into `out` according to `cfg` (reusing `out`'s allocation).
 pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut String) {
     out.clear();
@@ -1082,26 +1104,31 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
     if max_chars == 0 {
         return;
     }
+    let body = if raw.as_bytes().starts_with(b"{=") {
+        &raw[leading_extradata_prefix_len(raw)..]
+    } else {
+        raw
+    };
 
     match cfg.mode {
         TagDisplayMode::Show => {
-            if raw.len() <= max_chars {
-                out.push_str(raw);
+            if body.len() <= max_chars {
+                out.push_str(body);
             } else {
-                append_truncated(raw, max_chars, cfg.ellipsis, out);
+                append_truncated(body, max_chars, cfg.ellipsis, out);
             }
         }
         TagDisplayMode::Simplify | TagDisplayMode::Hide => {
-            let bytes = raw.as_bytes();
+            let bytes = body.as_bytes();
             let len = bytes.len();
             let simplify = cfg.mode == TagDisplayMode::Simplify;
 
-            // Fast path: output char count can never exceed `raw.len()` (every char >= 1 byte,
+            // Fast path: output char count can never exceed `body.len()` (every char >= 1 byte,
             // and every `{...}` block is >= 2 bytes -> 0 or 1 char). Skip all truncation / ASCII
             // checks completely when `len <= max_chars`.
             if len <= max_chars {
                 let Some(first_open) = find_byte(bytes, b'{') else {
-                    out.push_str(raw);
+                    out.push_str(body);
                     return;
                 };
                 let mut marker_buf = [0u8; 4];
@@ -1111,7 +1138,7 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                     ""
                 };
                 if first_open > 0 {
-                    out.push_str(&raw[..first_open]);
+                    out.push_str(&body[..first_open]);
                 }
                 let mut pos = if let Some(rel_close) = find_byte(&bytes[first_open + 1..], b'}') {
                     if simplify {
@@ -1119,17 +1146,17 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                     }
                     first_open + rel_close + 2
                 } else {
-                    out.push_str(&raw[first_open..]);
+                    out.push_str(&body[first_open..]);
                     return;
                 };
                 while pos < len {
                     let Some(rel_open) = find_byte(&bytes[pos..], b'{') else {
-                        out.push_str(&raw[pos..]);
+                        out.push_str(&body[pos..]);
                         break;
                     };
                     let open_idx = pos + rel_open;
                     if open_idx > pos {
-                        out.push_str(&raw[pos..open_idx]);
+                        out.push_str(&body[pos..open_idx]);
                     }
                     if let Some(rel_close) = find_byte(&bytes[open_idx + 1..], b'}') {
                         if simplify {
@@ -1138,7 +1165,7 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                         pos = open_idx + rel_close + 2;
                     } else {
                         // Unclosed `{`: emit rest verbatim.
-                        out.push_str(&raw[open_idx..]);
+                        out.push_str(&body[open_idx..]);
                         break;
                     }
                 }
@@ -1151,7 +1178,7 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
             } else {
                 ""
             };
-            format_grid_text_truncated(raw, simplify, marker_str, max_chars, cfg.ellipsis, out);
+            format_grid_text_truncated(body, simplify, marker_str, max_chars, cfg.ellipsis, out);
         }
     }
 }
@@ -1537,5 +1564,38 @@ mod tests {
                 "mismatch for {before:?} -> {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn opus_59_format_grid_text_strips_extradata_prefix_in_all_modes() {
+        let mut out = String::new();
+        for mode in [
+            TagDisplayMode::Show,
+            TagDisplayMode::Simplify,
+            TagDisplayMode::Hide,
+        ] {
+            let cfg = GridDisplayConfig {
+                mode,
+                ..GridDisplayConfig::default()
+            };
+            format_grid_text_into("{=42}Hello", &cfg, &mut out);
+            assert_eq!(out, "Hello", "mode={mode:?}");
+        }
+
+        let show = GridDisplayConfig {
+            mode: TagDisplayMode::Show,
+            max_chars: Some(12),
+            ..GridDisplayConfig::default()
+        };
+        format_grid_text_into(r"{=1=23}{\b1}Hello world", &show, &mut out);
+        assert_eq!(out, r"{\b1}Hello w...");
+
+        let simp = GridDisplayConfig {
+            mode: TagDisplayMode::Simplify,
+            max_chars: Some(6),
+            ..GridDisplayConfig::default()
+        };
+        format_grid_text_into(r"{=1=23}{\b1}Hello world", &simp, &mut out);
+        assert_eq!(out, "★Hello...");
     }
 }

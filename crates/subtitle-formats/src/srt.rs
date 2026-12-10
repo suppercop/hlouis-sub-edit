@@ -618,112 +618,251 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
     let mut saw_nl = false;
     let mut line_has_non_ws = false;
     let mut needs_compact = false;
+    let mut in_drawing = false;
+
+    let emit_plain = |s: &str,
+                      state: &mut SrtWriteState,
+                      any_non_ws_emitted: &mut bool,
+                      pending_ws: &mut String,
+                      saw_nl: &mut bool,
+                      line_has_non_ws: &mut bool,
+                      needs_compact: &mut bool,
+                      out: &mut String| {
+        if s.is_empty() {
+            return;
+        }
+        if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            let bytes = s.as_bytes();
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i <= bytes.len() {
+                let is_end = i == bytes.len();
+                if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
+                    let seg = &s[start..i];
+                    let seg_blank = is_blank_srt_segment(seg.as_bytes());
+                    if *any_non_ws_emitted {
+                        state.sync_tags(out);
+                        out.push_str(seg);
+                        if seg_blank {
+                            *needs_compact = true;
+                        } else {
+                            *line_has_non_ws = true;
+                        }
+                    } else if seg_blank {
+                        pending_ws.clear();
+                    } else {
+                        state.sync_tags(out);
+                        if !pending_ws.is_empty() {
+                            out.push_str(pending_ws);
+                            pending_ws.clear();
+                        }
+                        out.push_str(seg);
+                        *any_non_ws_emitted = true;
+                        *line_has_non_ws = true;
+                    }
+                    if is_end {
+                        break;
+                    }
+                    if *any_non_ws_emitted {
+                        out.push_str(nl);
+                        *saw_nl = true;
+                        if !*line_has_non_ws {
+                            *needs_compact = true;
+                        }
+                        *line_has_non_ws = false;
+                    }
+                    if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if !*any_non_ws_emitted {
+            if is_blank_srt_segment(s.as_bytes()) {
+                pending_ws.push_str(s);
+            } else {
+                state.sync_tags(out);
+                if !pending_ws.is_empty() {
+                    out.push_str(pending_ws);
+                    pending_ws.clear();
+                }
+                out.push_str(s);
+                *any_non_ws_emitted = true;
+                *line_has_non_ws = true;
+            }
+        } else {
+            state.sync_tags(out);
+            if !*line_has_non_ws && !is_blank_srt_segment(s.as_bytes()) {
+                *line_has_non_ws = true;
+            }
+            out.push_str(s);
+        }
+    };
+
+    let emit_nl = |state: &mut SrtWriteState,
+                   any_non_ws_emitted: &mut bool,
+                   pending_ws: &mut String,
+                   saw_nl: &mut bool,
+                   line_has_non_ws: &mut bool,
+                   needs_compact: &mut bool,
+                   out: &mut String| {
+        if *any_non_ws_emitted {
+            state.sync_tags(out);
+            if !*line_has_non_ws {
+                *needs_compact = true;
+            }
+            *saw_nl = true;
+            *line_has_non_ws = false;
+            out.push_str(nl);
+        } else {
+            pending_ws.clear();
+        }
+    };
+
+    let emit_hard_space = |state: &mut SrtWriteState,
+                           any_non_ws_emitted: &mut bool,
+                           pending_ws: &mut String,
+                           out: &mut String| {
+        if *any_non_ws_emitted {
+            state.sync_tags(out);
+            out.push(' ');
+        } else {
+            pending_ws.push(' ');
+        }
+    };
 
     for block in parse_text_blocks(text) {
         match block {
-            TextBlock::Plain(s) => {
-                if !s.is_empty() {
-                    if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
-                        let bytes = s.as_bytes();
-                        let mut start = 0usize;
-                        let mut i = 0usize;
-                        while i <= bytes.len() {
-                            let is_end = i == bytes.len();
-                            if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
-                                let seg = &s[start..i];
-                                let seg_blank = is_blank_srt_segment(seg.as_bytes());
-                                if any_non_ws_emitted {
-                                    state.sync_tags(out);
-                                    out.push_str(seg);
-                                    if seg_blank {
-                                        needs_compact = true;
-                                    } else {
-                                        line_has_non_ws = true;
-                                    }
-                                } else if seg_blank {
-                                    pending_ws.clear();
-                                } else {
-                                    state.sync_tags(out);
-                                    if !pending_ws.is_empty() {
-                                        out.push_str(&pending_ws);
-                                        pending_ws.clear();
-                                    }
-                                    out.push_str(seg);
-                                    any_non_ws_emitted = true;
-                                    line_has_non_ws = true;
-                                }
-                                if is_end {
-                                    break;
-                                }
-                                if any_non_ws_emitted {
-                                    out.push_str(nl);
-                                    saw_nl = true;
-                                    if !line_has_non_ws {
-                                        needs_compact = true;
-                                    }
-                                    line_has_non_ws = false;
-                                }
-                                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                }
-                                start = i;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    } else if !any_non_ws_emitted {
-                        if is_blank_srt_segment(s.as_bytes()) {
-                            pending_ws.push_str(&s);
-                        } else {
-                            state.sync_tags(out);
-                            if !pending_ws.is_empty() {
-                                out.push_str(&pending_ws);
-                                pending_ws.clear();
-                            }
-                            out.push_str(&s);
-                            any_non_ws_emitted = true;
-                            line_has_non_ws = true;
-                        }
-                    } else {
-                        state.sync_tags(out);
-                        if !line_has_non_ws && !is_blank_srt_segment(s.as_bytes()) {
-                            line_has_non_ws = true;
-                        }
-                        out.push_str(&s);
-                    }
-                }
-            }
-            TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                if any_non_ws_emitted {
-                    state.sync_tags(out);
-                    if !line_has_non_ws {
-                        needs_compact = true;
-                    }
-                    saw_nl = true;
-                    line_has_non_ws = false;
-                    out.push_str(nl);
-                } else {
-                    pending_ws.clear();
-                }
-            }
+            TextBlock::Plain(s) => emit_plain(
+                &s,
+                &mut state,
+                &mut any_non_ws_emitted,
+                &mut pending_ws,
+                &mut saw_nl,
+                &mut line_has_non_ws,
+                &mut needs_compact,
+                out,
+            ),
+            TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => emit_nl(
+                &mut state,
+                &mut any_non_ws_emitted,
+                &mut pending_ws,
+                &mut saw_nl,
+                &mut line_has_non_ws,
+                &mut needs_compact,
+                out,
+            ),
             TextBlock::Escape(EscapeKind::HardSpace) => {
-                if any_non_ws_emitted {
-                    state.sync_tags(out);
-                    out.push(' ');
-                } else {
-                    pending_ws.push(' ');
+                emit_hard_space(&mut state, &mut any_non_ws_emitted, &mut pending_ws, out);
+            }
+            TextBlock::Drawing { .. } => {
+                in_drawing = true;
+            }
+            TextBlock::Override {
+                items,
+                closed: false,
+            } => {
+                if !in_drawing {
+                    // Unclosed `{` at end of line is literal text in ASS/libass (never tags).
+                    let mut lit = String::with_capacity(16);
+                    lit.push('{');
+                    for item in items {
+                        match item {
+                            OverrideItem::Comment(c) => lit.push_str(&c),
+                            OverrideItem::Tag(tag) => {
+                                lit.push('\\');
+                                lit.push_str(&tag.name);
+                                lit.push_str(&tag.raw_args);
+                            }
+                        }
+                    }
+                    // Process `\N`, `\n`, `\h` escapes inside the literal tail just like plain text.
+                    let b = lit.as_bytes();
+                    let mut seg_start = 0usize;
+                    let mut k = 0usize;
+                    while k < b.len() {
+                        if b[k] == b'\\' && k + 1 < b.len() {
+                            match b[k + 1] {
+                                b'N' | b'n' => {
+                                    emit_plain(
+                                        &lit[seg_start..k],
+                                        &mut state,
+                                        &mut any_non_ws_emitted,
+                                        &mut pending_ws,
+                                        &mut saw_nl,
+                                        &mut line_has_non_ws,
+                                        &mut needs_compact,
+                                        out,
+                                    );
+                                    emit_nl(
+                                        &mut state,
+                                        &mut any_non_ws_emitted,
+                                        &mut pending_ws,
+                                        &mut saw_nl,
+                                        &mut line_has_non_ws,
+                                        &mut needs_compact,
+                                        out,
+                                    );
+                                    k += 2;
+                                    seg_start = k;
+                                    continue;
+                                }
+                                b'h' => {
+                                    emit_plain(
+                                        &lit[seg_start..k],
+                                        &mut state,
+                                        &mut any_non_ws_emitted,
+                                        &mut pending_ws,
+                                        &mut saw_nl,
+                                        &mut line_has_non_ws,
+                                        &mut needs_compact,
+                                        out,
+                                    );
+                                    emit_hard_space(
+                                        &mut state,
+                                        &mut any_non_ws_emitted,
+                                        &mut pending_ws,
+                                        out,
+                                    );
+                                    k += 2;
+                                    seg_start = k;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    emit_plain(
+                        &lit[seg_start..],
+                        &mut state,
+                        &mut any_non_ws_emitted,
+                        &mut pending_ws,
+                        &mut saw_nl,
+                        &mut line_has_non_ws,
+                        &mut needs_compact,
+                        out,
+                    );
                 }
             }
-            TextBlock::Drawing { .. } => {}
-            TextBlock::Override { items, closed: _ } => {
+            TextBlock::Override {
+                items,
+                closed: true,
+            } => {
                 for item in items {
                     let OverrideItem::Tag(tag) = item else {
                         continue;
                     };
                     let raw_arg = tag.raw_args.trim();
                     match tag.name.as_str() {
+                        "p" => {
+                            in_drawing =
+                                !raw_arg.is_empty() && raw_arg.parse::<i32>().is_ok_and(|v| v > 0);
+                        }
                         "an" => {
                             if alignment_prefix.is_none()
                                 && let Ok(n) = raw_arg.parse::<u8>()
@@ -772,7 +911,10 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
                                 state.font_dirty = true;
                             }
                         }
-                        "r" => state.close_all(out),
+                        "r" => {
+                            in_drawing = false;
+                            state.close_all(out);
+                        }
                         _ => {}
                     }
                 }
@@ -948,5 +1090,20 @@ mod tests {
             min_br_ms < br_budget_ms,
             "preprocess_srt_br min-of-3 took {min_br_ms}ms (expected < {br_budget_ms}ms)"
         );
+    }
+
+    #[test]
+    fn opus_46_srt_export_preserves_unclosed_brace_as_literal() {
+        let mut script = ScriptFile::new_default();
+        script.line_ending = LineEnding::Lf;
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                r"Note: set {x\Nnext",
+            ));
+        let srt = write_srt(&script);
+        assert!(srt.contains("Note: set {x\nnext"), "got: {srt:?}");
     }
 }

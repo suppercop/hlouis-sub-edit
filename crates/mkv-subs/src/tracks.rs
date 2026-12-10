@@ -607,6 +607,32 @@ pub(crate) fn skip_unknown_size_element<R: Read + Seek>(
     Ok(())
 }
 
+fn checked_child_bounds(
+    hdr: &ElementHeader,
+    parent_end: u64,
+    parent_name: &str,
+) -> Result<(u64, u64), MkvError> {
+    let Some(sz) = hdr.size else {
+        return Err(MkvError::MalformedEbml(format!(
+            "unknown-size child element 0x{:X} inside {parent_name} at offset {}",
+            hdr.id, hdr.header_pos
+        )));
+    };
+    let Some(elem_end) = hdr.data_pos.checked_add(sz) else {
+        return Err(MkvError::MalformedEbml(format!(
+            "child element 0x{:X} inside {parent_name} at offset {} overflows u64 bounds",
+            hdr.id, hdr.header_pos
+        )));
+    };
+    if elem_end > parent_end {
+        return Err(MkvError::MalformedEbml(format!(
+            "child element 0x{:X} inside {parent_name} at offset {} (end {elem_end}) exceeds parent end {parent_end}",
+            hdr.id, hdr.header_pos
+        )));
+    }
+    Ok((sz, elem_end))
+}
+
 fn parse_seek_head<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     end: u64,
@@ -620,35 +646,21 @@ fn parse_seek_head<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
-            return Err(MkvError::MalformedEbml(format!(
-                "unknown-size child element 0x{:X} inside SeekHead at offset {}",
-                hdr.id, hdr.header_pos
-            )));
-        };
+        let (_, elem_end) = checked_child_bounds(&hdr, end, "SeekHead")?;
         if hdr.id == id::SEEK {
             let mut target_id: Option<u32> = None;
             let mut rel_pos: Option<u64> = None;
             while let Some(sub) = reader.read_header(elem_end)? {
-                let Some(sub_end) = sub.end_pos().map(|e| e.min(elem_end)) else {
-                    return Err(MkvError::MalformedEbml(format!(
-                        "unknown-size child element 0x{:X} inside Seek at offset {}",
-                        sub.id, sub.header_pos
-                    )));
-                };
+                let (sz, sub_end) = checked_child_bounds(&sub, elem_end, "Seek")?;
                 match sub.id {
                     id::SEEK_ID => {
-                        if let Some(sz) = sub.size
-                            && sz <= 4
-                        {
+                        if sz <= 4 {
                             let v = reader.read_uint(sz)?;
                             target_id = u32::try_from(v).ok();
                         }
                     }
                     id::SEEK_POSITION => {
-                        if let Some(sz) = sub.size {
-                            rel_pos = Some(reader.read_uint(sz)?);
-                        }
+                        rel_pos = Some(reader.read_uint(sz)?);
                     }
                     _ => {}
                 }
@@ -680,15 +692,8 @@ fn parse_info<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
-            return Err(MkvError::MalformedEbml(format!(
-                "unknown-size child element 0x{:X} inside Info at offset {}",
-                hdr.id, hdr.header_pos
-            )));
-        };
-        if hdr.id == id::TIMESTAMP_SCALE
-            && let Some(sz) = hdr.size
-        {
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, "Info")?;
+        if hdr.id == id::TIMESTAMP_SCALE {
             let v = reader.read_uint(sz)?;
             if v == 0 {
                 return Err(MkvError::InvalidFormat(
@@ -721,12 +726,7 @@ fn parse_tracks<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
-            return Err(MkvError::MalformedEbml(format!(
-                "unknown-size child element 0x{:X} inside Tracks at offset {}",
-                hdr.id, hdr.header_pos
-            )));
-        };
+        let (_, elem_end) = checked_child_bounds(&hdr, end, "Tracks")?;
         if hdr.id == id::TRACK_ENTRY
             && let Some((track, is_encrypted, default_dur)) = parse_track_entry(reader, elem_end)?
         {
@@ -762,68 +762,40 @@ fn parse_track_entry<R: Read + Seek>(
     let mut is_encrypted = false;
 
     while let Some(hdr) = reader.read_header(end)? {
-        if let Some(sz) = hdr.size
-            && hdr.data_pos.checked_add(sz).is_none_or(|e| e > end)
-        {
-            return Err(MkvError::MalformedEbml(format!(
-                "TrackEntry child 0x{:X} at offset {} exceeds TrackEntry end {}",
-                hdr.id, hdr.header_pos, end
-            )));
-        }
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, "TrackEntry")?;
         match hdr.id {
             id::TRACK_NUMBER => {
-                if let Some(sz) = hdr.size {
-                    number = Some(reader.read_uint(sz)?);
-                }
+                number = Some(reader.read_uint(sz)?);
             }
             id::TRACK_TYPE => {
-                if let Some(sz) = hdr.size {
-                    track_type = TrackType::from_raw(reader.read_uint(sz)?);
-                }
+                track_type = TrackType::from_raw(reader.read_uint(sz)?);
             }
             id::FLAG_DEFAULT => {
-                if let Some(sz) = hdr.size {
-                    is_default = reader.read_uint(sz)? != 0;
-                }
+                is_default = reader.read_uint(sz)? != 0;
             }
             id::FLAG_FORCED => {
-                if let Some(sz) = hdr.size {
-                    is_forced = reader.read_uint(sz)? != 0;
-                }
+                is_forced = reader.read_uint(sz)? != 0;
             }
             id::DEFAULT_DURATION => {
-                if let Some(sz) = hdr.size {
-                    let dur = reader.read_uint(sz)?;
-                    if dur > 0 {
-                        default_duration_ns = Some(dur);
-                    }
+                let dur = reader.read_uint(sz)?;
+                if dur > 0 {
+                    default_duration_ns = Some(dur);
                 }
             }
             id::NAME => {
-                if let Some(sz) = hdr.size {
-                    name = Some(reader.read_string(sz)?);
-                }
+                name = Some(reader.read_string(sz)?);
             }
             id::LANGUAGE => {
-                if let Some(sz) = hdr.size {
-                    language = Some(reader.read_string(sz)?);
-                }
+                language = Some(reader.read_string(sz)?);
             }
             id::LANGUAGE_BCP47 => {
-                if let Some(sz) = hdr.size {
-                    language_bcp47 = Some(reader.read_string(sz)?);
-                }
+                language_bcp47 = Some(reader.read_string(sz)?);
             }
             id::CODEC_ID => {
-                if let Some(sz) = hdr.size {
-                    codec_id = reader.read_string(sz)?;
-                }
+                codec_id = reader.read_string(sz)?;
             }
             id::CODEC_PRIVATE => {
-                if let Some(sz) = hdr.size {
-                    codec_private = Some(reader.read_bytes(sz)?);
-                }
+                codec_private = Some(reader.read_bytes(sz)?);
             }
             id::CONTENT_ENCODINGS if parse_content_encodings(reader, elem_end, &mut encodings)? => {
                 is_encrypted = true;
@@ -871,7 +843,7 @@ fn parse_content_encodings<R: Read + Seek>(
     const MAX_CONTENT_ENCODINGS: usize = 32;
     let mut is_encrypted = false;
     while let Some(hdr) = reader.read_header(end)? {
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let (_, elem_end) = checked_child_bounds(&hdr, end, "ContentEncodings")?;
         if hdr.id == id::CONTENT_ENCODING {
             if out.len() >= MAX_CONTENT_ENCODINGS {
                 return Err(MkvError::InvalidFormat(format!(
@@ -884,22 +856,16 @@ fn parse_content_encodings<R: Read + Seek>(
             let mut algo: Option<CompressionAlgo> = None;
 
             while let Some(sub) = reader.read_header(elem_end)? {
-                let sub_end = sub.end_pos().map_or(elem_end, |e| e.min(elem_end));
+                let (sz, sub_end) = checked_child_bounds(&sub, elem_end, "ContentEncoding")?;
                 match sub.id {
                     id::CONTENT_ENCODING_ORDER => {
-                        if let Some(sz) = sub.size {
-                            order = reader.read_uint(sz)?;
-                        }
+                        order = reader.read_uint(sz)?;
                     }
                     id::CONTENT_ENCODING_SCOPE => {
-                        if let Some(sz) = sub.size {
-                            scope = reader.read_uint(sz)?;
-                        }
+                        scope = reader.read_uint(sz)?;
                     }
                     id::CONTENT_ENCODING_TYPE => {
-                        if let Some(sz) = sub.size {
-                            enc_type = reader.read_uint(sz)?;
-                        }
+                        enc_type = reader.read_uint(sz)?;
                     }
                     id::CONTENT_COMPRESSION => {
                         algo = Some(parse_content_compression(reader, sub_end)?);
@@ -938,23 +904,19 @@ fn parse_content_compression<R: Read + Seek>(
     let mut algo_id = 0u64; // Matroska default ContentCompAlgo = 0 (zlib).
     let mut settings = Vec::new();
     while let Some(hdr) = reader.read_header(end)? {
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let (sz, elem_end) = checked_child_bounds(&hdr, end, "ContentCompression")?;
         match hdr.id {
             id::CONTENT_COMP_ALGO => {
-                if let Some(sz) = hdr.size {
-                    algo_id = reader.read_uint(sz)?;
-                }
+                algo_id = reader.read_uint(sz)?;
             }
             id::CONTENT_COMP_SETTINGS => {
-                if let Some(sz) = hdr.size {
-                    const MAX_COMP_SETTINGS_BYTES: u64 = 1024 * 1024;
-                    if sz > MAX_COMP_SETTINGS_BYTES {
-                        return Err(MkvError::InvalidFormat(format!(
-                            "ContentCompSettings size {sz} exceeds safety limit ({MAX_COMP_SETTINGS_BYTES})"
-                        )));
-                    }
-                    settings = reader.read_bytes(sz)?;
+                const MAX_COMP_SETTINGS_BYTES: u64 = 1024 * 1024;
+                if sz > MAX_COMP_SETTINGS_BYTES {
+                    return Err(MkvError::InvalidFormat(format!(
+                        "ContentCompSettings size {sz} exceeds safety limit ({MAX_COMP_SETTINGS_BYTES})"
+                    )));
                 }
+                settings = reader.read_bytes(sz)?;
             }
             _ => {}
         }
@@ -979,44 +941,26 @@ fn parse_cues<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
-            return Err(MkvError::MalformedEbml(format!(
-                "unknown-size child element 0x{:X} inside Cues at offset {}",
-                hdr.id, hdr.header_pos
-            )));
-        };
+        let (_, elem_end) = checked_child_bounds(&hdr, end, "Cues")?;
         if hdr.id == id::CUE_POINT {
             while let Some(sub) = reader.read_header(elem_end)? {
                 if sub.id == id::CUE_POINT || is_segment_top_level_id(sub.id) {
                     reader.seek_to(sub.header_pos)?;
                     break;
                 }
-                let Some(sub_end) = sub.end_pos().map(|e| e.min(elem_end)) else {
-                    return Err(MkvError::MalformedEbml(format!(
-                        "unknown-size child element 0x{:X} inside CuePoint at offset {}",
-                        sub.id, sub.header_pos
-                    )));
-                };
+                let (_, sub_end) = checked_child_bounds(&sub, elem_end, "CuePoint")?;
                 if sub.id == id::CUE_TRACK_POSITIONS {
                     let mut track: Option<u64> = None;
                     let mut cluster_rel: Option<u64> = None;
                     while let Some(pos_el) = reader.read_header(sub_end)? {
-                        let Some(pos_end) = pos_el.end_pos().map(|e| e.min(sub_end)) else {
-                            return Err(MkvError::MalformedEbml(format!(
-                                "unknown-size child element 0x{:X} inside CueTrackPositions at offset {}",
-                                pos_el.id, pos_el.header_pos
-                            )));
-                        };
+                        let (sz, pos_end) =
+                            checked_child_bounds(&pos_el, sub_end, "CueTrackPositions")?;
                         match pos_el.id {
                             id::CUE_TRACK => {
-                                if let Some(sz) = pos_el.size {
-                                    track = Some(reader.read_uint(sz)?);
-                                }
+                                track = Some(reader.read_uint(sz)?);
                             }
                             id::CUE_CLUSTER_POSITION => {
-                                if let Some(sz) = pos_el.size {
-                                    cluster_rel = Some(reader.read_uint(sz)?);
-                                }
+                                cluster_rel = Some(reader.read_uint(sz)?);
                             }
                             _ => {}
                         }
@@ -1034,4 +978,27 @@ fn parse_cues<R: Read + Seek>(
         reader.seek_to(elem_end)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn opus_43_rejects_oversized_and_unknown_size_metadata_children_against_parent_end() {
+        // ContentCompSettings (0x4255) declaring size 16 inside ContentCompression end=6,
+        // even though the backing buffer has trailing Cluster bytes.
+        let mut comp_payload = vec![0x42, 0x55, 0x90]; // ID 0x4255, size 16 (0x80 | 16)
+        comp_payload.extend_from_slice(&[0xAA; 32]);
+        let mut r1 = EbmlReader::new(Cursor::new(&comp_payload)).expect("reader");
+        let err1 = parse_content_compression(&mut r1, 6).expect_err("must reject overflow");
+        assert!(matches!(err1, MkvError::MalformedEbml(_)), "{err1:?}");
+
+        // Unknown-size child inside ContentCompression (size = 0xFF) -> MalformedEbml.
+        let unknown_child = vec![0x42, 0x55, 0xFF, 0x00, 0x00, 0x00];
+        let mut r2 = EbmlReader::new(Cursor::new(&unknown_child)).expect("reader");
+        let err2 = parse_content_compression(&mut r2, 6).expect_err("must reject unknown size");
+        assert!(matches!(err2, MkvError::MalformedEbml(_)), "{err2:?}");
+    }
 }

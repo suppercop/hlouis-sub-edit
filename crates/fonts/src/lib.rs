@@ -472,6 +472,7 @@ fn scan_override_line<'a>(
     let mut active_italic = base_spec.italic;
     let mut current_style: &'a FontSpec = base_spec;
     let mut drawing_level: u32 = 0;
+    let mut extra_specs: Vec<(&'a str, u16, bool)> = Vec::new();
 
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -491,21 +492,38 @@ fn scan_override_line<'a>(
                 &mut drawing_level,
                 line_idx,
                 warnings,
+                &mut extra_specs,
             );
         } else {
             let next_brace = find_byte(&bytes[pos..], b'{').map_or(len, |rel| pos + rel);
             if drawing_level == 0 {
-                record_plain_segment(
-                    &text[pos..next_brace],
+                let segment = &text[pos..next_brace];
+                let had_visible = record_plain_segment(
+                    segment,
                     active_family,
                     active_weight,
                     active_italic,
                     line_idx,
                     table,
                 );
+                if had_visible && !extra_specs.is_empty() {
+                    record_extra_plain_segments(segment, &extra_specs, line_idx, table);
+                }
             }
             pos = next_brace;
         }
+    }
+}
+
+#[cold]
+fn record_extra_plain_segments(
+    segment: &str,
+    extra_specs: &[(&str, u16, bool)],
+    line_idx: usize,
+    table: &mut UsageTable,
+) {
+    for &(fam, wt, it) in extra_specs {
+        let _ = record_plain_segment(segment, fam, wt, it, line_idx, table);
     }
 }
 
@@ -688,11 +706,11 @@ fn record_plain_segment(
     italic: bool,
     line_idx: usize,
     table: &mut UsageTable,
-) {
+) -> bool {
     let bytes = segment.as_bytes();
     let len = bytes.len();
     if len == 0 {
-        return;
+        return false;
     }
 
     let mut masks = [0u64; 2];
@@ -720,11 +738,12 @@ fn record_plain_segment(
             acc.ascii_masks[0] |= masks[0];
             acc.ascii_masks[1] |= masks[1];
             acc.record_line(line_idx);
+            return true;
         }
-        return;
+        return false;
     }
 
-    record_plain_segment_from(segment, i, masks, family, weight, italic, line_idx, table);
+    record_plain_segment_from(segment, i, masks, family, weight, italic, line_idx, table)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,7 +756,7 @@ fn record_plain_segment_from(
     italic: bool,
     line_idx: usize,
     table: &mut UsageTable,
-) {
+) -> bool {
     let bytes = segment.as_bytes();
     let len = bytes.len();
 
@@ -804,6 +823,7 @@ fn record_plain_segment_from(
         acc.ascii_masks[0] |= tail_masks[0];
         acc.ascii_masks[1] |= tail_masks[1];
     }
+    acc_idx.is_some()
 }
 
 #[inline]
@@ -879,6 +899,7 @@ fn scan_override_block<'a>(
     drawing_level: &mut u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
 ) -> usize {
     scan_override_block_depth(
         text,
@@ -892,6 +913,7 @@ fn scan_override_block<'a>(
         drawing_level,
         line_idx,
         warnings,
+        extra_specs,
         0,
     )
 }
@@ -909,6 +931,7 @@ fn scan_override_block_depth<'a>(
     drawing_level: &mut u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
     depth: u8,
 ) -> usize {
     let bytes = text.as_bytes();
@@ -955,6 +978,7 @@ fn scan_override_block_depth<'a>(
                 drawing_level,
                 line_idx,
                 warnings,
+                extra_specs,
                 depth,
             );
         }
@@ -967,15 +991,16 @@ fn scan_override_block_depth<'a>(
 #[allow(clippy::too_many_arguments)]
 fn apply_transform_override_tag_cold<'a>(
     raw_tag: &'a str,
-    active_family: &mut &'a str,
-    active_weight: &mut u16,
-    active_italic: &mut bool,
-    current_style: &mut &'a FontSpec,
+    active_family: &'a str,
+    active_weight: u16,
+    active_italic: bool,
+    current_style: &'a FontSpec,
     base_spec: &'a FontSpec,
     styles: &'a StyleIndex<'_>,
-    drawing_level: &mut u32,
+    drawing_level: u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
     depth: u8,
 ) {
     let after_t = raw_tag[1..].trim_start();
@@ -984,20 +1009,31 @@ fn apply_transform_override_tag_cold<'a>(
     {
         let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
         if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
+            let mut tx_fam = active_family;
+            let mut tx_wt = active_weight;
+            let mut tx_it = active_italic;
+            let mut tx_style = current_style;
+            let mut tx_draw = drawing_level;
             let _ = scan_override_block_depth(
                 inner,
                 rel,
-                active_family,
-                active_weight,
-                active_italic,
-                current_style,
+                &mut tx_fam,
+                &mut tx_wt,
+                &mut tx_it,
+                &mut tx_style,
                 base_spec,
                 styles,
-                drawing_level,
+                &mut tx_draw,
                 line_idx,
                 warnings,
+                extra_specs,
                 depth + 1,
             );
+            let spec = (tx_fam, tx_wt, tx_it);
+            if spec != (active_family, active_weight, active_italic) && !extra_specs.contains(&spec)
+            {
+                extra_specs.push(spec);
+            }
         }
     }
 }
@@ -1015,6 +1051,7 @@ fn apply_override_tag<'a>(
     drawing_level: &mut u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
     depth: u8,
 ) {
     let tb = raw_tag.as_bytes();
@@ -1062,6 +1099,9 @@ fn apply_override_tag<'a>(
             *active_family = &current_style.family;
             *active_weight = current_style.weight;
             *active_italic = current_style.italic;
+            if depth == 0 {
+                extra_specs.clear();
+            }
         }
         b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
             let val = raw_tag[1..].trim();
@@ -1075,14 +1115,15 @@ fn apply_override_tag<'a>(
             apply_transform_override_tag_cold(
                 raw_tag,
                 active_family,
-                active_weight,
-                active_italic,
+                *active_weight,
+                *active_italic,
                 current_style,
                 base_spec,
                 styles,
-                drawing_level,
+                *drawing_level,
                 line_idx,
                 warnings,
+                extra_specs,
                 depth,
             );
         }
@@ -1115,15 +1156,19 @@ fn skip_parenthesized_tag(bytes: &[u8], mut pos: usize) -> usize {
 #[inline]
 const fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
     let b = raw_tag.as_bytes();
-    b.len() >= 3
-        && (b[1] | 0x20) == b'n'
-        && (b[2] | 0x20) == b'd'
-        && (b.len() == 3
-            || matches!(
-                b[3],
-                b'x' | b'y' | b'z' | b's' | b'X' | b'Y' | b'Z' | b'S' | b'0'
-                    ..=b'9' | b'-' | b'+' | b'.' | b' ' | b'\t'
-            ))
+    if b.len() < 3 || (b[1] | 0x20) != b'n' || (b[2] | 0x20) != b'd' {
+        return false;
+    }
+    if b.len() == 3 {
+        return true;
+    }
+    match b[3] {
+        b'x' | b'y' | b'z' | b's' | b'X' | b'Y' | b'Z' | b'S' => {
+            b.len() == 4 || !b[4].is_ascii_alphabetic()
+        }
+        b'0'..=b'9' | b'-' | b'+' | b'.' | b' ' | b'\t' => true,
+        _ => false,
+    }
 }
 
 const fn ass_bold_to_weight(raw: i32) -> u16 {
@@ -1519,6 +1564,10 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\t(0,500,\\rAltStyle)}Two
             "no unknown style warning for \\rnds/\\rnd.: {warnings:?}"
         );
         assert!(
+            used.iter().any(|u| u.spec.family == "Arial"),
+            "base font Arial must be preserved alongside \\t: {used:?}"
+        );
+        assert!(
             used.iter().any(|u| u.spec.family == "TransformFont"),
             "{used:?}"
         );
@@ -1528,12 +1577,49 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\t(0,500,\\rAltStyle)}Two
         );
 
         let mut provider = MockFontProvider::default();
+        provider.add_full_font(FontSpec::new("Arial", WEIGHT_NORMAL, false));
         provider.add_full_font(FontSpec::new("TransformFont", WEIGHT_NORMAL, false));
         let report = check_fonts(&script, &provider);
         assert!(
             report.missing_fonts.is_empty(),
             "EmbeddedOnlyFont in [Fonts] must not be flagged missing: {:?}",
             report.missing_fonts
+        );
+    }
+
+    #[test]
+    fn opus_25_transform_preserves_base_font_and_rnd_style_boundary() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,BaseSans,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: ndStyle,ResetSans,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\t(0,500,\\fnTargetSerif)}Alpha
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\rndStyle}Beta
+";
+        let script = parse_ass(raw).value;
+        let (used, warnings) = collect_used_fonts_with_warnings(&script);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            used.iter()
+                .any(|u| u.spec.family == "BaseSans" && u.glyphs.contains(&'A')),
+            "base font must still be collected before \\t(\\fn...): {used:?}"
+        );
+        assert!(
+            used.iter()
+                .any(|u| u.spec.family == "TargetSerif" && u.glyphs.contains(&'A')),
+            "transform font must still be collected: {used:?}"
+        );
+        assert!(
+            used.iter()
+                .any(|u| u.spec.family == "ResetSans" && u.glyphs.contains(&'B')),
+            "\\rndStyle starting with `ndS` must resolve style `ndStyle`: {used:?}"
         );
     }
 }

@@ -287,12 +287,22 @@ fn apply_clip_to_shape(
                 event: shape_ev,
             });
         } else {
-            let before = ev.text().to_owned();
-            if shape_text != before {
+            let before = ev.text();
+            let pfx_len = if before.as_bytes().starts_with(b"{=") {
+                ass_core::extradata::event_extradata_prefix_len(before)
+            } else {
+                0
+            };
+            let after = if pfx_len > 0 {
+                format!("{}{shape_text}", &before[..pfx_len])
+            } else {
+                shape_text
+            };
+            if after != before {
                 cmds.push(EditCommand::ModifyEventText {
                     index: idx,
-                    before,
-                    after: shape_text,
+                    before: before.to_owned(),
+                    after,
                 });
             }
         }
@@ -340,7 +350,16 @@ fn apply_shape_to_clip(
         };
         let before = ev.text();
         let after = if non_shape_rows.is_empty() {
-            format!("{{{clip_tag}}}")
+            let pfx_len = if before.as_bytes().starts_with(b"{=") {
+                ass_core::extradata::event_extradata_prefix_len(before)
+            } else {
+                0
+            };
+            if pfx_len > 0 {
+                format!("{}{{{clip_tag}}}", &before[..pfx_len])
+            } else {
+                format!("{{{clip_tag}}}")
+            }
         } else {
             let cleaned = strip_matching_tags(before, |t| t == "clip" || t == "iclip");
             inject_leading_tags(&cleaned, &clip_tag)
@@ -526,5 +545,44 @@ mod tests {
         cmd.apply(&mut s).expect("apply");
         let sec = s.events_section().expect("sec");
         assert_eq!(sec.get_event(0).expect("shape").layer(), -4);
+    }
+
+    #[test]
+    fn opus_45_in_place_clip_and_shape_conversions_preserve_extradata_prefix() {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{=9}{\clip(0,0,10,10)}Hi",
+        ));
+        let to_shape = ClipShapeConfig {
+            direction: ClipShapeDirection::ClipToShape,
+            insert_below_layer: false,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd1, _) = apply_clip_shape(&s, &[0], &to_shape)
+            .expect("ok")
+            .expect("edit");
+        cmd1.apply(&mut s).expect("apply1");
+        let mid_text = s.events().next().expect("e0").text().to_owned();
+        assert!(
+            mid_text.starts_with("{=9}"),
+            "in-place ClipToShape lost prefix: {mid_text}"
+        );
+
+        let to_clip = ClipShapeConfig {
+            direction: ClipShapeDirection::ShapeToClip,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd2, _) = apply_clip_shape(&s, &[0], &to_clip)
+            .expect("ok")
+            .expect("edit2");
+        cmd2.apply(&mut s).expect("apply2");
+        let end_text = s.events().next().expect("e0").text();
+        assert!(
+            end_text.starts_with("{=9}{\\clip("),
+            "in-place ShapeToClip lost prefix: {end_text}"
+        );
     }
 }
