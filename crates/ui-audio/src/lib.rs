@@ -17,10 +17,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use audio_peaks::PeakBucket;
+pub use audio_view::{
+    AEGISUB_MAX_MS_PER_PX, AEGISUB_MIN_MS_PER_PX, h_zoom_to_ms_per_px, ms_per_px_to_h_zoom,
+};
 use audio_view::{
-    AEGISUB_MAX_MS_PER_PX, AEGISUB_MIN_MS_PER_PX, AudioFrameInput, AudioFrameLayout, AudioViewport,
-    ColorRole, HitTarget, SecondSubOverlay, TimelineMarkerIndex, build_frame_layout,
-    build_second_sub_overlay, hit_test_second_sub_handles,
+    AudioFrameInput, AudioFrameLayout, AudioViewport, ColorRole, HitTarget, SecondSubOverlay,
+    TimelineMarkerIndex, build_frame_layout, build_second_sub_overlay, hit_test_second_sub_handles,
 };
 use egui::{
     Align2, Color32, ColorImage, FontId, Galley, Pos2, Rect, Role, Sense, Shape, Stroke,
@@ -35,7 +37,7 @@ mod ruler;
 mod spectrum_worker;
 mod toolbar;
 pub use gpu_spectrum::{GpuTileDraw, SpectrumGpuCallback};
-use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumViewportSpec};
+use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumQuality, SpectrumViewportSpec};
 pub use spectrum::{SpectrumColorScheme, SpectrumFreqScale};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -45,7 +47,10 @@ use timing_controller::{
     DialogueTimingController, DragTarget, PlayRangeKind, SnapIndex, SnapResult, SnapSource,
     SpeechSegment, TimeRangeMs, VideoPositionMarker, threshold_ms_from_px,
 };
-use ui_theme::{one_px_stroke, paint_spring_pill_shapes, rgba, snap_px, step_spring_button};
+use ui_theme::{
+    eval_toggle_spring, one_px_stroke, paint_cyber_elevation_edges, paint_spring_pill_shapes, rgba,
+    snap_px, snap_rect_px, step_spring_button,
+};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
 use toolbar::{
@@ -148,6 +153,7 @@ struct TextureCacheKey {
     cutoff_hz_bits: u32,
     v_zoom_bits: u32,
     ms_per_px_bits: u64,
+    spectrum_quality: u8,
     palette_rev: u64,
 }
 
@@ -178,6 +184,8 @@ pub struct AudioPanelState {
     pub spectrum_freq_scale: SpectrumFreqScale,
     /// Optional upper frequency cutoff in Hz (`0.0` = full Nyquist).
     pub spectrum_cutoff_hz: f32,
+    /// Spectrum FFT resolution quality preset (`0=Regular 256`, `1=Better 512`, `2=High 1024`, `3=Insane 2048`).
+    pub spectrum_quality: u8,
     pub karaoke_mode: bool,
     pub auto_commit: bool,
     pub auto_next: bool,
@@ -190,6 +198,8 @@ pub struct AudioPanelState {
     pub volume: f32,
     pub link_zoom_volume: bool,
     prev_link_zoom_volume: bool,
+    link_spring_target: bool,
+    link_spring_active: bool,
     pub play_cursor_ms: Option<i64>,
     pub user_scrolled_during_playback: bool,
     pub video_marker_ms: Option<i64>,
@@ -240,6 +250,7 @@ pub struct AudioPanelState {
     partial_pixel_buf: Vec<Color32>,
     shapes_buf: Vec<Shape>,
     spectrum_renderer: Option<RealtimeSpectrumRenderer>,
+    spectrum_renderer_fft: usize,
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
     pub use_gpu_spectrum: bool,
@@ -288,8 +299,14 @@ pub struct AudioPanelState {
     kara_syl_rects: Vec<(usize, Rect)>,
     kara_syl_galleys: Vec<(String, Arc<Galley>)>,
     kara_btn_galleys: [Option<Arc<Galley>>; 2],
-    kara_join_btn_galley: Option<Arc<Galley>>,
     kara_galley_key: (Color32, Color32, Color32, u64),
+    karaoke_canvas_label_rects: Vec<(usize, Rect)>,
+    kara_canvas_syl_galleys: Vec<(String, Arc<Galley>)>,
+    kara_canvas_galley_key: (Color32, u64),
+    /// Last rendered screen-space rect of the bottom Audio icon toolbar strip.
+    pub toolbar_rect: Option<Rect>,
+    /// Last rendered screen-space rect of the Karaoke syllable bar (`[✕][✓] | ... |`).
+    pub karaoke_bar_rect: Option<Rect>,
     pub(crate) kara_hover_key: Option<(usize, u32, Color32, u64)>,
     kara_hover_buf: String,
     kara_hover_syl_text: String,
@@ -417,28 +434,6 @@ pub(crate) fn sync_v_zoom_volume(state: &mut AudioPanelState, volume_drives_v_zo
     } else {
         state.volume = slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
     }
-}
-
-/// Converts `ms_per_px` (`0.5..=120.0`) to UI horizontal zoom (`24.0..=0.1`, default `10.0 -> 1.2`).
-#[inline]
-#[must_use]
-pub fn ms_per_px_to_h_zoom(ms_per_px: f64) -> f32 {
-    if !ms_per_px.is_finite() || ms_per_px <= 0.0 {
-        return 1.2;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let hz = (12.0 / ms_per_px.clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX)) as f32;
-    hz.clamp(0.1, 24.0)
-}
-
-/// Converts UI horizontal zoom (`0.1..=24.0`) back to `ms_per_px` (`120.0..=0.5`).
-#[inline]
-#[must_use]
-pub fn h_zoom_to_ms_per_px(h_zoom: f32) -> f64 {
-    if !h_zoom.is_finite() || h_zoom <= 0.0 {
-        return 10.0;
-    }
-    (12.0 / f64::from(h_zoom.clamp(0.1, 24.0))).clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX)
 }
 
 /// Maps `ms_per_px` (`120.0..=0.5`, logarithmic) to slider position (`0.0..=1.0`, default `10.0`).
@@ -750,6 +745,7 @@ fn plan_gpu_tile_draws(
     {
         return None;
     }
+    let _ = state.sync_spectrum_quality();
     state.gpu_sample_rate = sr;
     let _ready = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
     let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
@@ -824,6 +820,28 @@ fn plan_gpu_tile_draws(
 }
 
 impl AudioPanelState {
+    #[inline]
+    fn sync_spectrum_quality(&mut self) -> SpectrumQuality {
+        let q = SpectrumQuality::from_u8(self.spectrum_quality);
+        self.spectrum_quality = q.as_u8();
+        let target_fft = q.fft_size();
+        let worker_changed = self.gpu_tile_worker.set_quality(q);
+        let fft_changed = self.spectrum_renderer_fft != target_fft;
+        if worker_changed || fft_changed {
+            self.spectrum_renderer = None;
+            self.spectrum_renderer_fft = target_fft;
+            self.invalidate_texture();
+        }
+        q
+    }
+
+    /// Updates the active spectrum FFT resolution preset (`0..=3`: `256/512/1024/2048`-pt) and
+    /// immediately clears stale GPU/CPU spectrum caches when changed.
+    pub fn set_spectrum_quality(&mut self, quality: u8) {
+        self.spectrum_quality = quality.min(3);
+        let _ = self.sync_spectrum_quality();
+    }
+
     /// Clears all cached GPU spectrum tiles and cancels any pending background tile jobs.
     pub fn clear_gpu_tiles(&mut self) {
         self.gpu_tile_worker.cancel_pending();
@@ -1092,6 +1110,7 @@ impl AudioPanelState {
             spec,
             reader: Arc::clone(reader),
             lut,
+            quality: SpectrumQuality::from_u8(self.spectrum_quality),
             cutoff_hz: self.spectrum_cutoff_hz,
             calibrate: self.needs_spectrum_calibration || self.texture.is_none(),
             coarse_first: self.texture.is_none()
@@ -1111,6 +1130,7 @@ impl AudioPanelState {
             spectrum_scheme: SpectrumColorScheme::IcyBlue,
             spectrum_freq_scale: SpectrumFreqScale::Linear,
             spectrum_cutoff_hz: 0.0,
+            spectrum_quality: SpectrumQuality::Better.as_u8(),
             karaoke_mode: false,
             auto_commit: true,
             auto_next: false,
@@ -1124,6 +1144,8 @@ impl AudioPanelState {
             volume: 1.0,
             link_zoom_volume: true,
             prev_link_zoom_volume: true,
+            link_spring_target: true,
+            link_spring_active: false,
             play_cursor_ms: None,
             user_scrolled_during_playback: false,
             video_marker_ms: None,
@@ -1165,6 +1187,7 @@ impl AudioPanelState {
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
             spectrum_renderer: None,
+            spectrum_renderer_fft: SpectrumQuality::Better.fft_size(),
             gpu_tile_lru: spectrum::TiledSpectrumLru::new(GPU_TILE_LRU_CAPACITY),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
             use_gpu_spectrum: false,
@@ -1210,13 +1233,17 @@ impl AudioPanelState {
             kara_syl_rects: Vec::new(),
             kara_syl_galleys: Vec::new(),
             kara_btn_galleys: [None, None],
-            kara_join_btn_galley: None,
             kara_galley_key: (
                 Color32::TRANSPARENT,
                 Color32::TRANSPARENT,
                 Color32::TRANSPARENT,
                 0,
             ),
+            karaoke_canvas_label_rects: Vec::new(),
+            kara_canvas_syl_galleys: Vec::new(),
+            kara_canvas_galley_key: (Color32::TRANSPARENT, 0),
+            toolbar_rect: None,
+            karaoke_bar_rect: None,
             kara_hover_key: None,
             kara_hover_buf: String::with_capacity(64),
             kara_hover_syl_text: String::with_capacity(32),
@@ -1669,9 +1696,9 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
         }
         ColorRole::InactiveFill => {
             let c = pal.audio_inactive;
-            Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a.max(44))
+            Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a.max(88))
         }
-        ColorRole::InactiveBoundary => rgba(pal.audio_inactive),
+        ColorRole::InactiveBoundary => rgba(pal.audio_inactive_border),
         ColorRole::SelectionStartMarker => {
             let c = rgba(pal.error);
             if c.r() < 200 {
@@ -1744,6 +1771,41 @@ fn push_second_sub_overlay(
     }
 }
 
+#[inline]
+pub(crate) fn audio_scrollbar_track_color(pal: &Palette) -> Color32 {
+    let base = if is_light_palette(pal) {
+        shade_color(rgba(pal.audio_bg), 10)
+    } else {
+        blend_color(rgba(pal.well_bg), rgba(pal.audio_bg), 0.35)
+    };
+    blend_color(base, rgba(pal.audio_line_boundary), 0.24)
+}
+
+#[inline]
+fn audio_canvas_separator_color(pal: &Palette) -> Color32 {
+    blend_color(rgba(pal.audio_bg), rgba(pal.audio_line_boundary), 0.52)
+}
+
+#[inline]
+pub(crate) fn karaoke_active_syllable_wash(pal: &Palette) -> Color32 {
+    let base = blend_color(rgba(pal.grid_overlap), rgba(pal.audio_keyframe), 0.22);
+    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 88)
+}
+
+#[inline]
+fn ensure_spectrum_renderer<'a>(
+    renderer: &'a mut Option<RealtimeSpectrumRenderer>,
+    cached_fft: &mut usize,
+    spectrum_quality: u8,
+) -> &'a mut RealtimeSpectrumRenderer {
+    let target_fft = SpectrumQuality::from_u8(spectrum_quality).fft_size();
+    if *cached_fft != target_fft || renderer.is_none() {
+        *renderer = Some(RealtimeSpectrumRenderer::new(target_fft));
+        *cached_fft = target_fft;
+    }
+    renderer.get_or_insert_with(|| RealtimeSpectrumRenderer::new(target_fft))
+}
+
 /// Renders the full Aegisub 3.5.1 audio panel (dark time ruler + waveform/spectrum canvas +
 /// dark horizontal scrollbar with blue thumb + 3 aligned vertical sliders with blue thumbs +
 /// pink/red Link toggle + ~20 coloured Aegisub audio toolbar icons) into `ui`.
@@ -1789,13 +1851,16 @@ pub fn show_audio_panel_with_snap(
     catalog: &Catalog,
 ) -> Option<AudioPanelAction> {
     state.play_selection_rect = None;
+    state.toolbar_rect = None;
+    state.karaoke_bar_rect = None;
     let mut action: Option<AudioPanelAction> = None;
+    let quality = state.sync_spectrum_quality();
     if !state.viewport.ms_per_px.is_finite() || state.viewport.ms_per_px <= 0.0 {
         state.viewport.ms_per_px = h_zoom_to_ms_per_px(state.h_zoom);
     }
-    if !state.h_zoom.is_finite() || state.h_zoom <= 0.0 {
-        state.h_zoom = ms_per_px_to_h_zoom(state.viewport.ms_per_px);
-    }
+    state.viewport.total_duration_ms = state.viewport.total_duration_ms.max(provider.duration_ms());
+    state.viewport.clamp_zoom();
+    state.h_zoom = ms_per_px_to_h_zoom(state.viewport.ms_per_px);
     if !state.v_zoom.is_finite() || state.v_zoom <= 0.0 {
         state.v_zoom = 1.0;
     }
@@ -1832,6 +1897,7 @@ pub fn show_audio_panel_with_snap(
     } else {
         0.0
     };
+    let kara_gap = if kara_bar_h > 0.0 { 2.0 } else { 0.0 };
     let scrollbar_h = 11.0;
     let scrollbar_gap = 3.0;
     let toolbar_h = if state.toolbar_height.is_finite() {
@@ -1841,9 +1907,15 @@ pub fn show_audio_panel_with_snap(
     };
     let tool_btn_side = (toolbar_h - 12.0).clamp(18.0, 24.0);
     let slider_strip_w = 78.0;
-    let total_canvas_h = (ui.available_height() - toolbar_h - scrollbar_gap).max(76.0);
-    let wave_h = (total_canvas_h - ruler_h - kara_bar_h - scrollbar_h).max(44.0);
+    let total_canvas_h =
+        (ui.available_height() - toolbar_h - scrollbar_gap - kara_bar_h - kara_gap).max(76.0);
+    let wave_h = (total_canvas_h - ruler_h - scrollbar_h).max(44.0);
     let canvas_w = (ui.available_width() - slider_strip_w - 6.0).max(100.0);
+
+    let mut canvas_hovered = false;
+    let mut canvas_has_focus = false;
+    let mut canvas_clicked = false;
+    let mut canvas_resp_id: Option<egui::Id> = None;
 
     ui.horizontal(|ui| {
         // Left: dark time ruler + waveform/spectrum canvas + dark horizontal scrollbar.
@@ -1913,6 +1985,7 @@ pub fn show_audio_panel_with_snap(
                 cutoff_hz_bits: state.spectrum_cutoff_hz.to_bits(),
                 v_zoom_bits: state.v_zoom.to_bits(),
                 ms_per_px_bits: state.viewport.ms_per_px.to_bits(),
+                spectrum_quality: quality.as_u8(),
                 palette_rev,
             };
 
@@ -1996,6 +2069,7 @@ pub fn show_audio_panel_with_snap(
                         && prev.cutoff_hz_bits == key.cutoff_hz_bits
                         && prev.v_zoom_bits == key.v_zoom_bits
                         && prev.ms_per_px_bits == key.ms_per_px_bits
+                        && prev.spectrum_quality == key.spectrum_quality
                         && prev.palette_rev == key.palette_rev
                         && prev.start_ms != key.start_ms
                     {
@@ -2084,9 +2158,11 @@ pub fn show_audio_panel_with_snap(
                             freq_scale: state.spectrum_freq_scale,
                         };
                         let cutoff_hz = state.spectrum_cutoff_hz;
-                        let renderer = state
-                            .spectrum_renderer
-                            .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
+                        let renderer = ensure_spectrum_renderer(
+                            &mut state.spectrum_renderer,
+                            &mut state.spectrum_renderer_fft,
+                            state.spectrum_quality,
+                        );
                         renderer.set_cutoff_hz(cutoff_hz);
                         if let Some((_, ref lut)) = state.spectrum_lut {
                             let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
@@ -2207,6 +2283,7 @@ pub fn show_audio_panel_with_snap(
                                         && pk.spectrum_mode
                                         && pk.freq_scale == key.freq_scale
                                         && pk.cutoff_hz_bits == key.cutoff_hz_bits
+                                        && pk.spectrum_quality == key.spectrum_quality
                                         && pk.ms_per_px_bits != key.ms_per_px_bits
                                         && state.pixel_buf.len() == total
                                         && pk.end_ms > key.start_ms
@@ -2298,9 +2375,11 @@ pub fn show_audio_panel_with_snap(
                                 freq_scale: state.spectrum_freq_scale,
                             };
                             let cutoff_hz = state.spectrum_cutoff_hz;
-                            let renderer = state
-                                .spectrum_renderer
-                                .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
+                            let renderer = ensure_spectrum_renderer(
+                                &mut state.spectrum_renderer,
+                                &mut state.spectrum_renderer_fft,
+                                state.spectrum_quality,
+                            );
                             renderer.set_cutoff_hz(cutoff_hz);
                             if let Some((_, ref lut)) = state.spectrum_lut {
                                 let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
@@ -2434,6 +2513,7 @@ pub fn show_audio_panel_with_snap(
                         && disp.spectrum_scheme == key.spectrum_scheme
                         && disp.freq_scale == key.freq_scale
                         && disp.cutoff_hz_bits == key.cutoff_hz_bits
+                        && disp.spectrum_quality == key.spectrum_quality
                         && disp.ms_per_px_bits == key.ms_per_px_bits
                         && disp.palette_rev == key.palette_rev
                 });
@@ -2646,23 +2726,16 @@ pub fn show_audio_panel_with_snap(
                     ctrl
                 };
                 if zoom_h && wheel_y.is_finite() && wheel_y.abs() > 0.1 {
-                    let factor = if wheel_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                    let base_ms_px =
-                        if state.viewport.ms_per_px.is_finite() && state.viewport.ms_per_px > 0.0 {
-                            state
-                                .viewport
-                                .ms_per_px
-                                .clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX)
-                        } else {
-                            h_zoom_to_ms_per_px(state.h_zoom)
-                        };
-                    let next_ms_px =
-                        (base_ms_px / factor).clamp(AEGISUB_MIN_MS_PER_PX, AEGISUB_MAX_MS_PER_PX);
+                    let scale_factor = if wheel_y > 0.0 { 1.0 / 1.15 } else { 1.15 };
                     let anchor_x = ui
                         .input(|i| i.pointer.hover_pos())
                         .map_or_else(|| rect.width() * 0.5, |p| p.x - rect.left())
                         .clamp(0.0, rect.width().max(1.0));
-                    state.viewport.set_ms_per_px_anchored(next_ms_px, anchor_x);
+                    state.viewport.total_duration_ms =
+                        state.viewport.total_duration_ms.max(provider.duration_ms());
+                    state
+                        .viewport
+                        .zoom_anchored_by_factor(scale_factor, anchor_x);
                     state.h_zoom = ms_per_px_to_h_zoom(state.viewport.ms_per_px);
                     clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
                     if state.play_cursor_ms.is_some() {
@@ -2728,10 +2801,15 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
+            let has_active_kara_syls =
+                state.karaoke_mode && karaoke.as_deref().is_some_and(|k| k.syllable_count() > 0);
             let timing_dirty = timing
                 .as_deref()
                 .is_some_and(DialogueTimingController::is_dirty);
             for span in &state.frame_layout.spans {
+                if has_active_kara_syls && span.role == ColorRole::SelectionFill {
+                    continue;
+                }
                 let sr = Rect::from_min_max(
                     Pos2::new(rect.left() + span.rect.x0, rect.top() + span.rect.y0),
                     Pos2::new(rect.left() + span.rect.x1, rect.top() + span.rect.y1),
@@ -2762,11 +2840,93 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Pass 1: subtle line boundaries and video cursor.
+            // Pass 0.6: Vivid translucent violet wash over the currently selected / playing syllable in Karaoke Mode.
+            if has_active_kara_syls && let Some(k) = karaoke.as_deref() {
+                let highlight_idx = state
+                    .play_cursor_ms
+                    .filter(|&pm| pm >= k.line_start_ms() && pm < k.line_end_ms())
+                    .and_then(|pm| {
+                        (0..k.syllable_count()).find(|&idx| {
+                            k.syllable(idx)
+                                .is_some_and(|s| pm >= s.start_ms && pm < s.end_ms)
+                        })
+                    })
+                    .unwrap_or_else(|| k.active_syllable());
+                if let Some(syl) = k.syllable(highlight_idx) {
+                    let sx0 = (rect.left() + state.viewport.ms_to_x(syl.start_ms))
+                        .clamp(rect.left(), rect.right());
+                    let sx1 =
+                        (rect.left() + state.viewport.ms_to_x(syl.end_ms)).clamp(sx0, rect.right());
+                    if sx1 > sx0 + 0.5 {
+                        let wash_rect = Rect::from_min_max(
+                            Pos2::new(sx0, rect.top()),
+                            Pos2::new(sx1, rect.bottom()),
+                        );
+                        state.shapes_buf.push(Shape::rect_filled(
+                            wash_rect,
+                            0.0,
+                            karaoke_active_syllable_wash(palette),
+                        ));
+                    }
+                }
+            }
+
+            // Pass 1: subtle line boundaries, inactive line boundary lines + tick caps, and video cursor.
             let thin_w = 1.0 / ppp.max(0.5);
             let rect_left = rect.left();
             let rect_top = rect.top();
             let rect_bottom = rect.bottom();
+            if state.inactive_lines_mode != 0 && !state.inactive_spans.is_empty() {
+                let inact_bd_col = role_color(ColorRole::InactiveBoundary, palette);
+                let inact_bd_stroke = Stroke::new(thin_w, inact_bd_col);
+                let sel_s = state.active_selection.start_ms;
+                let sel_e = state.active_selection.end_ms;
+                for &sp in &state.inactive_spans {
+                    let (s_ms, e_ms) = if sp.start_ms <= sp.end_ms {
+                        (sp.start_ms, sp.end_ms)
+                    } else {
+                        (sp.end_ms, sp.start_ms)
+                    };
+                    if e_ms < vis.start_ms || s_ms > vis.end_ms {
+                        continue;
+                    }
+                    let span_px =
+                        (state.viewport.ms_to_x(e_ms) - state.viewport.ms_to_x(s_ms)).abs();
+                    let draw_caps = span_px >= 8.0;
+                    for (is_start, ms) in [(true, s_ms), (false, e_ms)] {
+                        if !is_start && e_ms == s_ms {
+                            continue;
+                        }
+                        if ms == sel_s || ms == sel_e || ms < vis.start_ms || ms > vis.end_ms {
+                            continue;
+                        }
+                        let sx = snap_px(rect_left + state.viewport.ms_to_x(ms), ppp);
+                        if sx >= rect_left && sx <= rect.right() {
+                            state.shapes_buf.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                inact_bd_stroke,
+                            ));
+                            if draw_caps {
+                                let cap_x = if is_start {
+                                    (sx + 4.0).min(rect.right())
+                                } else {
+                                    (sx - 4.0).max(rect_left)
+                                };
+                                let top_y = snap_px(rect_top + 0.5, ppp);
+                                let bot_y = snap_px(rect_bottom - 0.5, ppp);
+                                state.shapes_buf.push(Shape::line_segment(
+                                    [Pos2::new(sx, top_y), Pos2::new(cap_x, top_y)],
+                                    inact_bd_stroke,
+                                ));
+                                state.shapes_buf.push(Shape::line_segment(
+                                    [Pos2::new(sx, bot_y), Pos2::new(cap_x, bot_y)],
+                                    inact_bd_stroke,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             for m in &state.frame_layout.markers {
                 if matches!(
                     m.role,
@@ -2806,25 +2966,23 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Pass 2b: prominent karaoke syllable boundaries (high-contrast divider + top notch).
+            // Pass 2b: Aegisub-style bright yellow `#FFE63B` dashed karaoke syllable boundaries.
             if state.karaoke_mode {
                 let kara_col = karaoke_stroke_color(palette, state.spectrum_mode);
-                let kara_w = (2.0 / ppp.max(0.5)).max(1.5);
+                let kara_w = (1.75 / ppp.max(0.5)).max(1.5);
                 let kara_stroke = Stroke::new(kara_w, kara_col);
                 for m in &state.frame_layout.markers {
                     if m.role != ColorRole::KaraokeBoundary {
                         continue;
                     }
                     let sx = snap_px(rect_left + m.x, ppp);
-                    state.shapes_buf.push(Shape::line_segment(
-                        [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                    push_dashed_vertical_line(
+                        &mut state.shapes_buf,
+                        sx,
+                        rect_top,
+                        rect_bottom,
                         kara_stroke,
-                    ));
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_center_size(Pos2::new(sx, rect_top + 3.0), Vec2::new(5.0, 6.0)),
-                        1.0,
-                        kara_col,
-                    ));
+                    );
                 }
             }
 
@@ -2912,6 +3070,87 @@ pub fn show_audio_panel_with_snap(
             }
             if !state.shapes_buf.is_empty() {
                 painter.extend(state.shapes_buf.drain(..));
+            }
+
+            // Pass 5: Crisp centered bold white syllable labels near top of each visible syllable span.
+            state.karaoke_canvas_label_rects.clear();
+            if state.karaoke_mode
+                && let Some(k) = karaoke.as_deref()
+            {
+                let syl_count = k.syllable_count();
+                let label_col = brighten_color(rgba(palette.audio_play_cursor), 18);
+                let shadow_col = with_alpha(rgba(palette.audio_bg), 210);
+                if state.kara_canvas_galley_key != (label_col, generation) {
+                    state.kara_canvas_syl_galleys.clear();
+                    state.kara_canvas_galley_key = (label_col, generation);
+                }
+                state.kara_canvas_syl_galleys.truncate(syl_count);
+                let label_font = FontId::proportional(11.5);
+                let label_y = snap_px(rect_top + 4.0, ppp);
+                for idx in 0..syl_count {
+                    let Some(syl) = k.syllable(idx) else {
+                        continue;
+                    };
+                    let galley = if let Some((cached_txt, cached_g)) =
+                        state.kara_canvas_syl_galleys.get(idx)
+                        && cached_txt == syl.text
+                    {
+                        Arc::clone(cached_g)
+                    } else {
+                        let g = ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                syl.text.to_owned(),
+                                label_font.clone(),
+                                Color32::PLACEHOLDER,
+                            )
+                        });
+                        if let Some((slot_txt, slot_g)) = state.kara_canvas_syl_galleys.get_mut(idx)
+                        {
+                            slot_txt.clear();
+                            slot_txt.push_str(syl.text);
+                            *slot_g = Arc::clone(&g);
+                        } else {
+                            state
+                                .kara_canvas_syl_galleys
+                                .push((syl.text.to_owned(), Arc::clone(&g)));
+                        }
+                        g
+                    };
+                    if syl.text.trim().is_empty() {
+                        continue;
+                    }
+                    let sx0 = rect_left + state.viewport.ms_to_x(syl.start_ms);
+                    let sx1 = rect_left + state.viewport.ms_to_x(syl.end_ms);
+                    let vis_x0 = sx0.max(rect_left);
+                    let vis_x1 = sx1.min(rect.right());
+                    if vis_x1 - vis_x0 < 4.0 {
+                        continue;
+                    }
+                    let clip = Rect::from_min_max(
+                        Pos2::new(vis_x0 + 1.0, rect_top + 1.0),
+                        Pos2::new(
+                            (vis_x1 - 1.0).max(vis_x0 + 1.0),
+                            (rect_top + galley.size().y + 10.0).min(rect_bottom),
+                        ),
+                    );
+                    if clip.width() < 2.0 {
+                        continue;
+                    }
+                    let text_x = snap_px(f32::midpoint(sx0, sx1) - galley.size().x * 0.5, ppp);
+                    state.karaoke_canvas_label_rects.push((idx, clip));
+                    let clipped_painter = painter.with_clip_rect(clip);
+                    clipped_painter.galley(
+                        Pos2::new(text_x + 1.0, label_y + 1.0),
+                        Arc::clone(&galley),
+                        shadow_col,
+                    );
+                    clipped_painter.galley(
+                        Pos2::new(text_x, label_y),
+                        Arc::clone(&galley),
+                        label_col,
+                    );
+                    clipped_painter.galley(Pos2::new(text_x + 0.5, label_y), galley, label_col);
+                }
             }
 
             // Aegisub-style hover vertical white hairline + `H:MM:SS.CC` readout (keep default arrow cursor,
@@ -3760,414 +3999,13 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // 2b. Karaoke syllable bar (Aegisub-style `[✕][✓] | ta | da | bou | tto |` under audio):
-            if kara_bar_h > 0.0
-                && let Some(k) = karaoke
-            {
-                let (kbar_rect, kbar_resp) =
-                    ui.allocate_exact_size(Vec2::new(canvas_w, kara_bar_h), Sense::click());
-                let kp = ui.painter_at(kbar_rect);
-                let bar_bg = rgba(palette.panel_bg);
-                let bar_border = rgba(palette.border);
-                kp.rect_filled(kbar_rect, 0.0, bar_bg);
-                kp.rect_stroke(
-                    kbar_rect,
-                    0.0,
-                    Stroke::new(1.0, bar_border),
-                    egui::StrokeKind::Inside,
-                );
-                let cancel_r = Rect::from_min_size(
-                    Pos2::new(kbar_rect.left() + 2.0, kbar_rect.top() + 2.0),
-                    Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
-                );
-                let accept_r = Rect::from_min_size(
-                    Pos2::new(cancel_r.right() + 2.0, kbar_rect.top() + 2.0),
-                    Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
-                );
-                kp.rect_stroke(
-                    cancel_r,
-                    2.0,
-                    Stroke::new(1.0, bar_border),
-                    egui::StrokeKind::Inside,
-                );
-                let err_col = rgba(palette.error);
-                let ok_col = rgba(palette.grid_cps_ok);
-                let text_col = rgba(palette.text_primary);
-                if state.kara_galley_key != (text_col, err_col, ok_col, generation) {
-                    state.kara_syl_galleys.clear();
-                    state.kara_btn_galleys = [None, None];
-                    state.kara_join_btn_galley = None;
-                    state.kara_hover_key = None;
-                    state.kara_hover_galley = None;
-                    state.kara_galley_key = (text_col, err_col, ok_col, generation);
-                }
-                let btn_font = FontId::proportional(11.0);
-                let cancel_galley = if let Some(ref g) = state.kara_btn_galleys[0] {
-                    Arc::clone(g)
-                } else {
-                    let g = ui
-                        .ctx()
-                        .fonts_mut(|f| f.layout_no_wrap("✕".to_owned(), btn_font.clone(), err_col));
-                    state.kara_btn_galleys[0] = Some(Arc::clone(&g));
-                    g
-                };
-                kp.galley(
-                    Align2::CENTER_CENTER
-                        .anchor_size(cancel_r.center(), cancel_galley.size())
-                        .min,
-                    cancel_galley,
-                    err_col,
-                );
-                kp.rect_stroke(
-                    accept_r,
-                    2.0,
-                    Stroke::new(1.0, bar_border),
-                    egui::StrokeKind::Inside,
-                );
-                let accept_galley = if let Some(ref g) = state.kara_btn_galleys[1] {
-                    Arc::clone(g)
-                } else {
-                    let g = ui
-                        .ctx()
-                        .fonts_mut(|f| f.layout_no_wrap("✓".to_owned(), btn_font.clone(), ok_col));
-                    state.kara_btn_galleys[1] = Some(Arc::clone(&g));
-                    g
-                };
-                kp.galley(
-                    Align2::CENTER_CENTER
-                        .anchor_size(accept_r.center(), accept_galley.size())
-                        .min,
-                    accept_galley,
-                    ok_col,
-                );
-                let active_syl = k.active_syllable();
-                let syl_count = k.syllable_count();
-                let join_r = (syl_count >= 2).then(|| {
-                    Rect::from_min_size(
-                        Pos2::new(accept_r.right() + 2.0, kbar_rect.top() + 2.0),
-                        Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
-                    )
-                });
-                if let Some(jr) = join_r {
-                    kp.rect_stroke(
-                        jr,
-                        2.0,
-                        Stroke::new(1.0, bar_border),
-                        egui::StrokeKind::Inside,
-                    );
-                    let join_galley = if let Some(ref g) = state.kara_join_btn_galley {
-                        Arc::clone(g)
-                    } else {
-                        let g = ui
-                            .ctx()
-                            .fonts_mut(|f| f.layout_no_wrap("⋈".to_owned(), btn_font, text_col));
-                        state.kara_join_btn_galley = Some(Arc::clone(&g));
-                        g
-                    };
-                    kp.galley(
-                        Align2::CENTER_CENTER
-                            .anchor_size(jr.center(), join_galley.size())
-                            .min,
-                        join_galley,
-                        text_col,
-                    );
-                }
-                let mut handled_btn_click = false;
-                if kbar_resp.clicked()
-                    && let Some(cp) = kbar_resp.interact_pointer_pos()
-                {
-                    if cancel_r.contains(cp) {
-                        state.pending_karaoke_play = None;
-                        action = Some(AudioPanelAction::KaraokeCancel);
-                        handled_btn_click = true;
-                    } else if accept_r.contains(cp) {
-                        state.pending_karaoke_play = None;
-                        action = Some(AudioPanelAction::KaraokeCommit);
-                        handled_btn_click = true;
-                    } else if let Some(jr) = join_r
-                        && jr.contains(cp)
-                        && syl_count >= 2
-                    {
-                        let left = active_syl.min(syl_count - 2);
-                        if k.join_range(left, left + 1).is_ok() && state.auto_commit {
-                            action = Some(AudioPanelAction::KaraokeCommit);
-                        }
-                        handled_btn_click = true;
-                    }
-                }
-                let text_area_left = join_r.map_or(accept_r.right(), |jr| jr.right()) + 4.0;
-                let text_area = Rect::from_min_max(
-                    Pos2::new(text_area_left, kbar_rect.top() + 1.0),
-                    Pos2::new(kbar_rect.right() - 2.0, kbar_rect.bottom() - 1.0),
-                );
-                let click_pos = if kbar_resp.clicked() && !handled_btn_click {
-                    kbar_resp.interact_pointer_pos()
-                } else {
-                    None
-                };
-                let divider_col = rgba(palette.focus_ring);
-                let active_fill = rgba(palette.selection_bg);
-                let font_id = FontId::monospace(12.5);
-                let kp_text = kp.with_clip_rect(text_area);
-                let mut cur_x = text_area.left() + 4.0;
-                state.kara_divider_xs.clear();
-                state.kara_syl_rects.clear();
-                state.kara_syl_galleys.truncate(syl_count);
-                let mut clicked_syl_char: Option<(usize, usize)> = None;
-
-                for idx in 0..syl_count {
-                    let Some(syl) = k.syllable(idx) else {
-                        continue;
-                    };
-                    let galley = if let Some((cached_txt, cached_g)) =
-                        state.kara_syl_galleys.get(idx)
-                        && cached_txt == syl.text
-                    {
-                        Arc::clone(cached_g)
-                    } else {
-                        let g = ui.ctx().fonts_mut(|f| {
-                            f.layout_no_wrap(syl.text.to_owned(), font_id.clone(), text_col)
-                        });
-                        if let Some((slot_txt, slot_g)) = state.kara_syl_galleys.get_mut(idx) {
-                            slot_txt.clear();
-                            slot_txt.push_str(syl.text);
-                            *slot_g = Arc::clone(&g);
-                        } else {
-                            state
-                                .kara_syl_galleys
-                                .push((syl.text.to_owned(), Arc::clone(&g)));
-                        }
-                        g
-                    };
-                    let gw = galley.size().x.max(10.0);
-                    let cell_w = gw + 8.0;
-                    let srect = Rect::from_min_max(
-                        Pos2::new(cur_x, text_area.top()),
-                        Pos2::new(cur_x + cell_w, text_area.bottom()),
-                    );
-                    if idx == active_syl {
-                        kp_text.rect_filled(srect, 0.0, active_fill);
-                    }
-                    if let Some(cp) = click_pos
-                        && text_area.contains(cp)
-                        && srect.contains(cp)
-                    {
-                        let rel_x = (cp.x - (srect.left() + 4.0)).max(0.0);
-                        let c_idx = galley
-                            .cursor_from_pos(Vec2::new(rel_x, galley.size().y * 0.5))
-                            .index;
-                        clicked_syl_char = Some((idx, c_idx.into()));
-                    }
-                    kp_text.galley(
-                        Pos2::new(srect.left() + 4.0, srect.center().y - galley.size().y * 0.5),
-                        galley,
-                        text_col,
-                    );
-                    state.kara_syl_rects.push((idx, srect));
-                    cur_x += cell_w;
-                    if idx + 1 < syl_count {
-                        let dx = snap_px(cur_x, ppp);
-                        kp_text.line_segment(
-                            [
-                                Pos2::new(dx, text_area.top()),
-                                Pos2::new(dx, text_area.bottom()),
-                            ],
-                            Stroke::new(1.5, divider_col),
-                        );
-                        state.kara_divider_xs.push((idx, dx));
-                    }
-                }
-
-                if let Some(cp) = click_pos
-                    && text_area.contains(cp)
-                {
-                    if let Some((join_idx, _)) = state
-                        .kara_divider_xs
-                        .iter()
-                        .copied()
-                        .find(|&(_, dx)| (cp.x - dx).abs() <= 4.5)
-                    {
-                        if k.join_range(join_idx, join_idx + 1).is_ok() && state.auto_commit {
-                            action = Some(AudioPanelAction::KaraokeCommit);
-                        }
-                    } else if let Some((idx, glyph_char)) = clicked_syl_char
-                        && let Some(syl) = k.syllable(idx)
-                    {
-                        let chars = syl.text.chars().count();
-                        if chars >= 2
-                            && glyph_char >= 1
-                            && glyph_char < chars
-                            && k.split_at(idx, glyph_char).is_ok()
-                        {
-                            if let Some((ns, ne)) = k.play_syllable_range(idx) {
-                                state.active_selection = TimeRangeMs {
-                                    start_ms: ns,
-                                    end_ms: ne,
-                                };
-                                state.pending_karaoke_play = Some(state.active_selection);
-                                ui.ctx().request_repaint();
-                            }
-                            if state.auto_commit {
-                                action = Some(AudioPanelAction::KaraokeCommit);
-                            }
-                        } else {
-                            k.set_active_syllable(idx);
-                            if let Some((ns, ne)) = k.play_syllable_range(idx) {
-                                state.active_selection = TimeRangeMs {
-                                    start_ms: ns,
-                                    end_ms: ne,
-                                };
-                                action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
-                                    start_ms: ns,
-                                    end_ms: ne,
-                                }));
-                            }
-                        }
-                    }
-                }
-
-                // Hover badge on karaoke syllable strip ("ka · 35 cs (350 ms)"), zero-alloc steady state.
-                if let Some(hp) = kbar_resp.hover_pos()
-                    && text_area.contains(hp)
-                    && let Some(&(hidx, hsrect)) =
-                        state.kara_syl_rects.iter().find(|&&(_, r)| r.contains(hp))
-                    && let Some(syl) = k.syllable(hidx)
-                {
-                    let span_ms = (syl.end_ms - syl.start_ms).max(0);
-                    let dur_cs = syl.duration_cs;
-                    let hkey = (hidx, dur_cs, text_col, generation);
-                    let galley = if state.kara_hover_key == Some(hkey)
-                        && state.kara_hover_syl_text == syl.text
-                        && let Some(ref g) = state.kara_hover_galley
-                    {
-                        Arc::clone(g)
-                    } else {
-                        state.kara_hover_buf.clear();
-                        let _ = write!(
-                            state.kara_hover_buf,
-                            "{} \u{00B7} {dur_cs} cs ({span_ms} ms)",
-                            syl.text
-                        );
-                        state.kara_hover_syl_text.clear();
-                        state.kara_hover_syl_text.push_str(syl.text);
-                        state
-                            .last_kara_hover_badge
-                            .clone_from(&state.kara_hover_buf);
-                        let g = ui.ctx().fonts_mut(|f| {
-                            f.layout_no_wrap(
-                                state.kara_hover_buf.clone(),
-                                FontId::proportional(10.5),
-                                text_col,
-                            )
-                        });
-                        state.kara_hover_key = Some(hkey);
-                        state.kara_hover_galley = Some(Arc::clone(&g));
-                        g
-                    };
-                    let tip_pad = Vec2::new(6.0, 2.0);
-                    let tip_size = galley.size() + tip_pad * 2.0;
-                    let tx = (hsrect.center().x - tip_size.x * 0.5).clamp(
-                        kbar_rect.left() + 2.0,
-                        (kbar_rect.right() - tip_size.x - 2.0).max(kbar_rect.left() + 2.0),
-                    );
-                    let ty = (kbar_rect.top() - tip_size.y - 3.0).max(2.0);
-                    let tip_rect = Rect::from_min_size(Pos2::new(tx, ty), tip_size);
-                    let tip_painter = ui.ctx().layer_painter(egui::LayerId::new(
-                        egui::Order::Tooltip,
-                        kbar_resp.id.with("kara_syl_hover"),
-                    ));
-                    tip_painter.rect_filled(
-                        tip_rect,
-                        3.0,
-                        with_alpha(rgba(palette.window_bg), 240),
-                    );
-                    tip_painter.rect_stroke(
-                        tip_rect,
-                        3.0,
-                        Stroke::new(1.0, divider_col),
-                        egui::StrokeKind::Inside,
-                    );
-                    tip_painter.galley(tip_rect.min + tip_pad, galley, text_col);
-                }
-
-                if kbar_resp.clicked() {
-                    kbar_resp.request_focus();
-                } else if resp.clicked() {
-                    resp.request_focus();
-                }
-                let kara_active = kbar_resp.hovered()
-                    || kbar_resp.has_focus()
-                    || kbar_resp.clicked()
-                    || resp.hovered()
-                    || resp.has_focus()
-                    || resp.clicked();
-                if kbar_resp.has_focus() || (kara_active && resp.has_focus()) {
-                    let focused_id = if kbar_resp.has_focus() {
-                        kbar_resp.id
-                    } else {
-                        resp.id
-                    };
-                    ui.memory_mut(|m| {
-                        m.set_focus_lock_filter(
-                            focused_id,
-                            egui::EventFilter {
-                                horizontal_arrows: true,
-                                ..Default::default()
-                            },
-                        );
-                    });
-                }
-                let other_wants_kb = ui.ctx().egui_wants_keyboard_input()
-                    && !kbar_resp.has_focus()
-                    && !resp.has_focus();
-                if kara_active && !other_wants_kb && syl_count > 0 {
-                    let (prev_k, next_k, join_k) = ui.input(|i| {
-                        let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
-                        (
-                            no_mod && i.key_pressed(egui::Key::ArrowLeft),
-                            no_mod && i.key_pressed(egui::Key::ArrowRight),
-                            no_mod && i.key_pressed(egui::Key::J),
-                        )
-                    });
-                    if join_k
-                        && syl_count >= 2
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J))
-                    {
-                        let left = active_syl.min(syl_count - 2);
-                        if k.join_range(left, left + 1).is_ok() && state.auto_commit {
-                            action = Some(AudioPanelAction::KaraokeCommit);
-                        }
-                    } else if prev_k
-                        && active_syl > 0
-                        && ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
-                        })
-                    {
-                        let nidx = active_syl - 1;
-                        k.set_active_syllable(nidx);
-                        if let Some((s, e)) = k.play_syllable_range(nidx) {
-                            action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
-                                start_ms: s,
-                                end_ms: e,
-                            }));
-                        }
-                    } else if next_k
-                        && active_syl + 1 < syl_count
-                        && ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
-                        })
-                    {
-                        let nidx = active_syl + 1;
-                        k.set_active_syllable(nidx);
-                        if let Some((s, e)) = k.play_syllable_range(nidx) {
-                            action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
-                                start_ms: s,
-                                end_ms: e,
-                            }));
-                        }
-                    }
-                }
+            canvas_resp_id = Some(resp.id);
+            canvas_hovered = resp.hovered();
+            canvas_clicked = resp.clicked();
+            if canvas_clicked {
+                resp.request_focus();
             }
+            canvas_has_focus = resp.has_focus() || canvas_clicked;
 
             // Magnetic snap accent glow + "KF #<idx>" pill ONLY while actively dragging.
             if (state.dragging.is_some() || state.karaoke_dragging_boundary.is_some())
@@ -4266,11 +4104,16 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // 3. Horizontal scrollbar under waveform/spectrum (always dark acoustic chrome + optional indexing sweep).
+            // 3. Horizontal scrollbar under waveform/spectrum (recessed slate-blue track + steel-blue separator + thumb rim).
             let (sb_rect, sb_resp) =
                 ui.allocate_exact_size(Vec2::new(canvas_w, scrollbar_h), Sense::click_and_drag());
-            let sb_track_bg = shade_color(rgba(palette.audio_bg), -8);
+            let sb_rect_snapped = snap_rect_px(sb_rect, ppp);
+            let sb_track_bg = audio_scrollbar_track_color(palette);
+            let sb_sep_col = audio_canvas_separator_color(palette);
+            let sb_inner_bd = rgba(palette.well_inner_shadow);
             let sb_thumb_col = rgba(palette.overlay_handle);
+            let sb_thumb_rim = brighten_color(sb_thumb_col, 64);
+            let sb_stroke_w = 1.0 / ppp.max(0.5);
             let total_dur = provider.duration_ms().max(1) as f64;
             let max_scroll = (total_dur - span_ms as f64).max(0.0);
             #[allow(clippy::cast_possible_truncation)]
@@ -4291,14 +4134,31 @@ pub fn show_audio_panel_with_snap(
             });
             let usable_w = (sb_rect.width() - thumb_w).max(0.0);
             let thumb_x = sb_rect.left() + scroll_frac * usable_w;
-            let thumb_rect = Rect::from_min_size(
-                Pos2::new(thumb_x, sb_rect.top() + 1.5),
-                Vec2::new(thumb_w, (scrollbar_h - 3.0).max(4.0)),
+            let thumb_rect = snap_rect_px(
+                Rect::from_min_size(
+                    Pos2::new(thumb_x, sb_rect.top() + 2.0),
+                    Vec2::new(thumb_w, (scrollbar_h - 4.0).max(4.0)),
+                ),
+                ppp,
             );
             state.shapes_buf.clear();
             state
                 .shapes_buf
-                .push(Shape::rect_filled(sb_rect, 0.0, sb_track_bg));
+                .push(Shape::rect_filled(sb_rect_snapped, 0.0, sb_track_bg));
+            state.shapes_buf.push(Shape::rect_stroke(
+                sb_rect_snapped,
+                0.0,
+                Stroke::new(sb_stroke_w, sb_inner_bd),
+                egui::StrokeKind::Inside,
+            ));
+            let sep_y = snap_px(sb_rect_snapped.top() + sb_stroke_w * 0.5, ppp);
+            state.shapes_buf.push(Shape::line_segment(
+                [
+                    Pos2::new(sb_rect_snapped.left(), sep_y),
+                    Pos2::new(sb_rect_snapped.right(), sep_y),
+                ],
+                Stroke::new(sb_stroke_w, sb_sep_col),
+            ));
             if let Some(raw_frac) = state.indexing_progress {
                 let frac = if raw_frac.is_finite() {
                     raw_frac.clamp(0.0, 1.0)
@@ -4321,6 +4181,12 @@ pub fn show_audio_panel_with_snap(
             state
                 .shapes_buf
                 .push(Shape::rect_filled(thumb_rect, 2.0, sb_thumb_col));
+            state.shapes_buf.push(Shape::rect_stroke(
+                thumb_rect,
+                2.0,
+                Stroke::new(sb_stroke_w, sb_thumb_rim),
+                egui::StrokeKind::Inside,
+            ));
             ui.painter().extend(state.shapes_buf.drain(..));
             if (sb_resp.clicked() || sb_resp.dragged())
                 && let Some(ppos) = sb_resp.interact_pointer_pos()
@@ -4348,7 +4214,19 @@ pub fn show_audio_panel_with_snap(
         // Uses a single allocated strip rect + direct `ui.interact` rects (zero nested `Ui` scopes).
         let (_, strip_rect) = ui.allocate_space(Vec2::new(slider_strip_w, total_canvas_h));
         {
+            let strip_snapped = snap_rect_px(strip_rect, ppp);
             state.shapes_buf.clear();
+            state.shapes_buf.push(Shape::rect_filled(
+                strip_snapped,
+                2.0,
+                rgba(palette.elevated_card_bg),
+            ));
+            state.shapes_buf.push(Shape::rect_stroke(
+                strip_snapped,
+                2.0,
+                Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
+                egui::StrokeKind::Inside,
+            ));
             let strip_enabled = ui.is_enabled();
             let strip_id = ui.scope_id().with("audio_slider_strip");
             let pad_top = 8.0_f32;
@@ -4393,6 +4271,7 @@ pub fn show_audio_panel_with_snap(
                 &mut state.shapes_buf,
                 h_rect,
                 strip_id.with(0u8),
+                ppp,
                 &mut h_norm,
                 0.0..=1.0,
                 &scols,
@@ -4404,8 +4283,11 @@ pub fn show_audio_panel_with_snap(
             ) && (h_norm - initial_horiz_norm).abs() > f32::EPSILON
             {
                 let next_ms_px = slider_norm_to_ms_per_px(h_norm);
+                let next_hz = ms_per_px_to_h_zoom(next_ms_px);
                 let anchor_x = (state.viewport.width_px * 0.5).max(0.0);
-                state.viewport.set_ms_per_px_anchored(next_ms_px, anchor_x);
+                state.viewport.total_duration_ms =
+                    state.viewport.total_duration_ms.max(provider.duration_ms());
+                state.viewport.set_h_zoom_anchored(next_hz, anchor_x);
                 state.h_zoom = ms_per_px_to_h_zoom(state.viewport.ms_per_px);
                 clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
                 if state.play_cursor_ms.is_some() {
@@ -4421,6 +4303,7 @@ pub fn show_audio_panel_with_snap(
                 &mut state.shapes_buf,
                 v_rect,
                 strip_id.with(1u8),
+                ppp,
                 &mut v_norm,
                 0.0..=1.0,
                 &scols,
@@ -4443,6 +4326,7 @@ pub fn show_audio_panel_with_snap(
                 &mut state.shapes_buf,
                 vol_rect,
                 strip_id.with(2u8),
+                ppp,
                 &mut vol_norm,
                 0.0..=1.0,
                 &scols,
@@ -4461,8 +4345,12 @@ pub fn show_audio_panel_with_snap(
             // bottom flush with the audio canvas + scrollbar frame (`W17b-06`), with V-Zoom and
             // Volume stretched downward to follow while Column 1 (`H-Zoom`) stays untouched.
             let link_w = slider_col_w * 2.0 + slider_col_gap;
-            let lr = Rect::from_min_size(Pos2::new(x1, link_btn_y), Vec2::new(link_w, link_btn_h));
-            let lresp = ui.interact(lr, strip_id.with(3u8), Sense::click());
+            let lr = snap_rect_px(
+                Rect::from_min_size(Pos2::new(x1, link_btn_y), Vec2::new(link_w, link_btn_h)),
+                ppp,
+            );
+            let link_id = strip_id.with(3u8);
+            let lresp = ui.interact(lr, link_id, Sense::click());
             lresp.widget_info(|| {
                 let link_tip = catalog
                     .get("audio-slider-link")
@@ -4474,19 +4362,47 @@ pub fn show_audio_panel_with_snap(
                     link_tip,
                 )
             });
+            let link_spring = step_spring_button(
+                ui,
+                link_id.with("btn"),
+                strip_enabled,
+                strip_enabled && lresp.hovered(),
+                strip_enabled && lresp.is_pointer_button_down_on(),
+            );
+            let link_toggle_t = if state.link_zoom_volume == state.link_spring_target
+                && !state.link_spring_active
+            {
+                if state.link_zoom_volume { 1.0 } else { 0.0 }
+            } else {
+                let toggle_id = link_id.with("toggle");
+                if !state.link_spring_active {
+                    let _ = eval_toggle_spring(ui.ctx(), toggle_id, state.link_spring_target);
+                    state.link_spring_target = state.link_zoom_volume;
+                    state.link_spring_active = true;
+                }
+                let t = eval_toggle_spring(ui.ctx(), toggle_id, state.link_zoom_volume);
+                let target_f = if state.link_zoom_volume { 1.0 } else { 0.0 };
+                if (t - target_f).abs() == 0.0 {
+                    state.link_spring_active = false;
+                }
+                t
+            };
             let is_light = is_light_palette(palette);
             let err_col = rgba(palette.error);
-            let lbg = if state.link_zoom_volume {
-                blend_color(
-                    rgba(palette.panel_bg),
-                    err_col,
-                    if is_light { 0.48 } else { 0.55 },
-                )
-            } else if is_light {
+            let off_bg = if is_light {
                 blend_color(rgba(palette.toolbar_bg), err_col, 0.14)
             } else {
                 rgba(palette.toolbar_bg)
             };
+            let on_bg = blend_color(
+                rgba(palette.panel_bg),
+                err_col,
+                if is_light { 0.48 } else { 0.55 },
+            );
+            let mut lbg = blend_color(off_bg, on_bg, link_toggle_t);
+            if link_spring.hover_t > 0.0 {
+                lbg = blend_color(lbg, rgba(palette.focus_ring), link_spring.hover_t * 0.18);
+            }
             let lbd = if is_light {
                 shade_color(err_col, -24)
             } else {
@@ -4496,11 +4412,11 @@ pub fn show_audio_panel_with_snap(
             state.shapes_buf.push(Shape::rect_stroke(
                 lr,
                 1.5,
-                Stroke::new(1.0, lbd),
+                Stroke::new(1.0 / ppp.max(0.5), lbd),
                 egui::StrokeKind::Inside,
             ));
 
-            let lc = lr.center();
+            let lc = Pos2::new(lr.center().x, lr.center().y + link_spring.press_sink_y);
             let outline = Stroke::new(3.0, rgba(palette.audio_bg));
             let core = Stroke::new(1.6, rgba(palette.focus_ring));
             let u_segs = [
@@ -4535,6 +4451,7 @@ pub fn show_audio_panel_with_snap(
                 let _ = lresp.on_hover_text(link_tip);
             }
             ui.painter().extend(state.shapes_buf.drain(..));
+            paint_cyber_elevation_edges(ui.painter(), strip_snapped, palette, 2, 2.0);
         }
     });
 
@@ -4543,7 +4460,9 @@ pub fn show_audio_panel_with_snap(
     // Airy 7-cluster (21 SDF icons + Lin/Log/Mel pill) bottom toolbar with 6 separators.
     // Single outer `allocate_space` + direct cursor slicing eliminates 28 per-button layout ops/frame.
     let (_, tb_rect) = ui.allocate_space(Vec2::new(ui.available_width().max(1.0), toolbar_h));
+    state.toolbar_rect = Some(tb_rect);
     {
+        let tb_snapped = snap_rect_px(tb_rect, ppp);
         let tb_id = ui.scope_id().with("audio_bottom_toolbar");
         let tb_enabled = ui.is_enabled();
         let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
@@ -4576,6 +4495,17 @@ pub fn show_audio_panel_with_snap(
         };
 
         state.shapes_buf.clear();
+        state.shapes_buf.push(Shape::rect_filled(
+            tb_snapped,
+            2.0,
+            rgba(palette.elevated_card_bg),
+        ));
+        state.shapes_buf.push(Shape::rect_stroke(
+            tb_snapped,
+            2.0,
+            Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
+            egui::StrokeKind::Inside,
+        ));
         let mut icon_mesh = egui::Mesh::with_texture(tool_atlas_id);
         icon_mesh.vertices.reserve(AUDIO_ICON_COUNT * 4);
         icon_mesh.indices.reserve(AUDIO_ICON_COUNT * 6);
@@ -5007,7 +4937,7 @@ pub fn show_audio_panel_with_snap(
                 4.0,
                 palette,
                 spring.hover_t,
-                true,
+                false,
                 tb_enabled,
             );
             let fg = rgba(palette.text_primary);
@@ -5088,8 +5018,455 @@ pub fn show_audio_panel_with_snap(
         }
         let painter = ui.painter();
         painter.extend(state.shapes_buf.drain(..));
+        paint_cyber_elevation_edges(painter, tb_snapped, palette, 2, 2.0);
         if !icon_mesh.is_empty() {
             painter.add(Shape::mesh(icon_mesh));
+        }
+    }
+
+    // Karaoke syllable bar (Aegisub-faithful `[✕][✓] | Ma | ne | ta | ... |` directly BELOW bottom toolbar):
+    if kara_bar_h > 0.0
+        && let Some(k) = karaoke
+    {
+        ui.add_space(kara_gap);
+        let kbar_w = ui.available_width().max(100.0);
+        let (kbar_rect, kbar_resp) =
+            ui.allocate_exact_size(Vec2::new(kbar_w, kara_bar_h), Sense::click());
+        let kbar_snapped = snap_rect_px(kbar_rect, ppp);
+        state.karaoke_bar_rect = Some(kbar_snapped);
+        let kp = ui.painter_at(kbar_snapped);
+        let bar_bg = rgba(palette.well_bg);
+        let bar_border = rgba(palette.border);
+        kp.rect_filled(kbar_snapped, 2.0, bar_bg);
+        kp.rect_stroke(
+            kbar_snapped,
+            2.0,
+            Stroke::new(1.0 / ppp.max(0.5), bar_border),
+            egui::StrokeKind::Inside,
+        );
+        paint_cyber_elevation_edges(&kp, kbar_snapped, palette, 0, 2.0);
+        let cancel_r = snap_rect_px(
+            Rect::from_min_size(
+                Pos2::new(kbar_rect.left() + 2.0, kbar_rect.top() + 2.0),
+                Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
+            ),
+            ppp,
+        );
+        let accept_r = snap_rect_px(
+            Rect::from_min_size(
+                Pos2::new(cancel_r.right() + 2.0, kbar_rect.top() + 2.0),
+                Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
+            ),
+            ppp,
+        );
+        let kb_id = kbar_resp.id;
+        let ptr_pos = kbar_resp.hover_pos();
+        let cancel_hov = ptr_pos.is_some_and(|p| cancel_r.contains(p));
+        let accept_hov = ptr_pos.is_some_and(|p| accept_r.contains(p));
+        let btn_down = kbar_resp.is_pointer_button_down_on();
+        let cancel_sp = step_spring_button(
+            ui,
+            kb_id.with("cancel"),
+            ui.is_enabled(),
+            cancel_hov,
+            btn_down && cancel_hov,
+        );
+        let accept_sp = step_spring_button(
+            ui,
+            kb_id.with("accept"),
+            ui.is_enabled(),
+            accept_hov,
+            btn_down && accept_hov,
+        );
+        let cancel_bg = if cancel_sp.hover_t > 0.0 {
+            blend_color(
+                rgba(palette.elevated_card_bg),
+                rgba(palette.error),
+                cancel_sp.hover_t * 0.25,
+            )
+        } else {
+            rgba(palette.elevated_card_bg)
+        };
+        let accept_bg = if accept_sp.hover_t > 0.0 {
+            blend_color(
+                rgba(palette.elevated_card_bg),
+                rgba(palette.grid_cps_ok),
+                accept_sp.hover_t * 0.25,
+            )
+        } else {
+            rgba(palette.elevated_card_bg)
+        };
+        kp.rect_filled(cancel_r, 2.0, cancel_bg);
+        kp.rect_stroke(
+            cancel_r,
+            2.0,
+            Stroke::new(1.0 / ppp.max(0.5), bar_border),
+            egui::StrokeKind::Inside,
+        );
+        let err_col = rgba(palette.error);
+        let ok_col = rgba(palette.grid_cps_ok);
+        let text_col = rgba(palette.text_primary);
+        let sel_text_col = rgba(palette.selection_text);
+        if state.kara_galley_key != (text_col, err_col, ok_col, generation) {
+            state.kara_syl_galleys.clear();
+            state.kara_btn_galleys = [None, None];
+            state.kara_hover_key = None;
+            state.kara_hover_galley = None;
+            state.kara_galley_key = (text_col, err_col, ok_col, generation);
+        }
+        let btn_font = FontId::proportional(11.0);
+        let cancel_galley = if let Some(ref g) = state.kara_btn_galleys[0] {
+            Arc::clone(g)
+        } else {
+            let g = ui
+                .ctx()
+                .fonts_mut(|f| f.layout_no_wrap("✕".to_owned(), btn_font.clone(), err_col));
+            state.kara_btn_galleys[0] = Some(Arc::clone(&g));
+            g
+        };
+        let c_gsize = cancel_galley.size();
+        kp.galley(
+            Align2::CENTER_CENTER
+                .anchor_size(
+                    cancel_r.center() + Vec2::new(0.0, cancel_sp.press_sink_y),
+                    c_gsize,
+                )
+                .min,
+            cancel_galley,
+            err_col,
+        );
+        kp.rect_filled(accept_r, 2.0, accept_bg);
+        kp.rect_stroke(
+            accept_r,
+            2.0,
+            Stroke::new(1.0 / ppp.max(0.5), bar_border),
+            egui::StrokeKind::Inside,
+        );
+        let accept_galley = if let Some(ref g) = state.kara_btn_galleys[1] {
+            Arc::clone(g)
+        } else {
+            let g = ui
+                .ctx()
+                .fonts_mut(|f| f.layout_no_wrap("✓".to_owned(), btn_font, ok_col));
+            state.kara_btn_galleys[1] = Some(Arc::clone(&g));
+            g
+        };
+        let a_gsize = accept_galley.size();
+        kp.galley(
+            Align2::CENTER_CENTER
+                .anchor_size(
+                    accept_r.center() + Vec2::new(0.0, accept_sp.press_sink_y),
+                    a_gsize,
+                )
+                .min,
+            accept_galley,
+            ok_col,
+        );
+        let active_syl = k.active_syllable();
+        let syl_count = k.syllable_count();
+        let mut handled_btn_click = false;
+        if kbar_resp.clicked()
+            && let Some(cp) = kbar_resp.interact_pointer_pos()
+        {
+            if cancel_r.contains(cp) {
+                state.pending_karaoke_play = None;
+                action = Some(AudioPanelAction::KaraokeCancel);
+                handled_btn_click = true;
+            } else if accept_r.contains(cp) {
+                state.pending_karaoke_play = None;
+                action = Some(AudioPanelAction::KaraokeCommit);
+                handled_btn_click = true;
+            }
+        }
+        let text_area_left = accept_r.right() + 4.0;
+        let text_area = Rect::from_min_max(
+            Pos2::new(text_area_left, kbar_rect.top() + 1.0),
+            Pos2::new(kbar_rect.right() - 2.0, kbar_rect.bottom() - 1.0),
+        );
+        let click_pos = if kbar_resp.clicked() && !handled_btn_click {
+            kbar_resp.interact_pointer_pos()
+        } else {
+            None
+        };
+        let divider_col = blend_color(
+            rgba(palette.grid_cps_ok),
+            rgba(palette.cyber_header_accent),
+            0.35,
+        );
+        let active_fill = rgba(palette.selection_bg);
+        let font_id = FontId::monospace(12.5);
+        let kp_text = kp.with_clip_rect(text_area);
+        let mut cur_x = text_area.left() + 4.0;
+        state.kara_divider_xs.clear();
+        state.kara_syl_rects.clear();
+        state.kara_syl_galleys.truncate(syl_count);
+        let mut clicked_syl_char: Option<(usize, usize)> = None;
+
+        for idx in 0..syl_count {
+            let Some(syl) = k.syllable(idx) else {
+                continue;
+            };
+            let galley = if let Some((cached_txt, cached_g)) = state.kara_syl_galleys.get(idx)
+                && cached_txt == syl.text
+            {
+                Arc::clone(cached_g)
+            } else {
+                let g = ui.ctx().fonts_mut(|f| {
+                    f.layout_no_wrap(syl.text.to_owned(), font_id.clone(), Color32::PLACEHOLDER)
+                });
+                if let Some((slot_txt, slot_g)) = state.kara_syl_galleys.get_mut(idx) {
+                    slot_txt.clear();
+                    slot_txt.push_str(syl.text);
+                    *slot_g = Arc::clone(&g);
+                } else {
+                    state
+                        .kara_syl_galleys
+                        .push((syl.text.to_owned(), Arc::clone(&g)));
+                }
+                g
+            };
+            let gw = galley.size().x.max(10.0);
+            let cell_w = gw + 8.0;
+            let srect = Rect::from_min_max(
+                Pos2::new(cur_x, text_area.top()),
+                Pos2::new(cur_x + cell_w, text_area.bottom()),
+            );
+            let cell_text_col = if idx == active_syl {
+                kp_text.rect_filled(srect, 0.0, active_fill);
+                sel_text_col
+            } else {
+                text_col
+            };
+            if let Some(cp) = click_pos
+                && text_area.contains(cp)
+                && srect.contains(cp)
+            {
+                let rel_x = (cp.x - (srect.left() + 4.0)).max(0.0);
+                let c_idx = galley
+                    .cursor_from_pos(Vec2::new(rel_x, galley.size().y * 0.5))
+                    .index;
+                clicked_syl_char = Some((idx, c_idx.into()));
+            }
+            kp_text.galley(
+                Pos2::new(srect.left() + 4.0, srect.center().y - galley.size().y * 0.5),
+                galley,
+                cell_text_col,
+            );
+            state.kara_syl_rects.push((idx, srect));
+            cur_x += cell_w;
+            if idx + 1 < syl_count {
+                let dx = snap_px(cur_x, ppp);
+                kp_text.line_segment(
+                    [
+                        Pos2::new(dx, text_area.top()),
+                        Pos2::new(dx, text_area.bottom()),
+                    ],
+                    Stroke::new(1.5, divider_col),
+                );
+                state.kara_divider_xs.push((idx, dx));
+            }
+        }
+
+        if let Some(cp) = click_pos
+            && text_area.contains(cp)
+        {
+            if let Some((join_idx, _)) = state
+                .kara_divider_xs
+                .iter()
+                .copied()
+                .find(|&(_, dx)| (cp.x - dx).abs() <= 4.5)
+            {
+                if k.join_range(join_idx, join_idx + 1).is_ok() && state.auto_commit {
+                    action = Some(AudioPanelAction::KaraokeCommit);
+                }
+            } else if let Some((idx, glyph_char)) = clicked_syl_char
+                && let Some(syl) = k.syllable(idx)
+            {
+                let chars = syl.text.chars().count();
+                if chars >= 2
+                    && glyph_char >= 1
+                    && glyph_char < chars
+                    && k.split_at(idx, glyph_char).is_ok()
+                {
+                    if let Some((ns, ne)) = k.play_syllable_range(idx) {
+                        state.active_selection = TimeRangeMs {
+                            start_ms: ns,
+                            end_ms: ne,
+                        };
+                        state.pending_karaoke_play = Some(state.active_selection);
+                        ui.ctx().request_repaint();
+                    }
+                    if state.auto_commit {
+                        action = Some(AudioPanelAction::KaraokeCommit);
+                    }
+                } else {
+                    k.set_active_syllable(idx);
+                    if let Some((ns, ne)) = k.play_syllable_range(idx) {
+                        state.active_selection = TimeRangeMs {
+                            start_ms: ns,
+                            end_ms: ne,
+                        };
+                        action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                            start_ms: ns,
+                            end_ms: ne,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Instant tooltip for [✕] / [✓] karaoke buttons + hover duration badge over syllable cells.
+        let kbar_resp = if cancel_hov {
+            let cancel_tip = catalog
+                .get("audio-karaoke-cancel")
+                .unwrap_or("Discard karaoke changes (Esc)");
+            kbar_resp.on_hover_text(cancel_tip)
+        } else if accept_hov {
+            let accept_tip = catalog
+                .get("audio-karaoke-accept")
+                .unwrap_or("Accept karaoke changes (Enter)");
+            kbar_resp.on_hover_text(accept_tip)
+        } else {
+            kbar_resp
+        };
+        if !cancel_hov
+            && !accept_hov
+            && let Some(hp) = ptr_pos
+            && text_area.contains(hp)
+            && let Some(&(hidx, hsrect)) =
+                state.kara_syl_rects.iter().find(|&&(_, r)| r.contains(hp))
+            && let Some(syl) = k.syllable(hidx)
+        {
+            let span_ms = (syl.end_ms - syl.start_ms).max(0);
+            let dur_cs = syl.duration_cs;
+            let hkey = (hidx, dur_cs, text_col, generation);
+            let galley = if state.kara_hover_key == Some(hkey)
+                && state.kara_hover_syl_text == syl.text
+                && let Some(ref g) = state.kara_hover_galley
+            {
+                Arc::clone(g)
+            } else {
+                state.kara_hover_buf.clear();
+                let _ = write!(
+                    state.kara_hover_buf,
+                    "{} \u{00B7} {dur_cs} cs ({span_ms} ms)",
+                    syl.text
+                );
+                state.kara_hover_syl_text.clear();
+                state.kara_hover_syl_text.push_str(syl.text);
+                state
+                    .last_kara_hover_badge
+                    .clone_from(&state.kara_hover_buf);
+                let g = ui.ctx().fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        state.kara_hover_buf.clone(),
+                        FontId::proportional(10.5),
+                        text_col,
+                    )
+                });
+                state.kara_hover_key = Some(hkey);
+                state.kara_hover_galley = Some(Arc::clone(&g));
+                g
+            };
+            let tip_pad = Vec2::new(6.0, 2.0);
+            let tip_size = galley.size() + tip_pad * 2.0;
+            let tx = (hsrect.center().x - tip_size.x * 0.5).clamp(
+                kbar_rect.left() + 2.0,
+                (kbar_rect.right() - tip_size.x - 2.0).max(kbar_rect.left() + 2.0),
+            );
+            let ty = (kbar_rect.top() - tip_size.y - 3.0).max(2.0);
+            let tip_rect = Rect::from_min_size(Pos2::new(tx, ty), tip_size);
+            let tip_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                kbar_resp.id.with("kara_syl_hover"),
+            ));
+            tip_painter.rect_filled(tip_rect, 3.0, with_alpha(rgba(palette.window_bg), 240));
+            tip_painter.rect_stroke(
+                tip_rect,
+                3.0,
+                Stroke::new(1.0, divider_col),
+                egui::StrokeKind::Inside,
+            );
+            tip_painter.galley(tip_rect.min + tip_pad, galley, text_col);
+        }
+
+        if kbar_resp.clicked() {
+            kbar_resp.request_focus();
+        }
+        let kara_active = kbar_resp.hovered()
+            || kbar_resp.has_focus()
+            || kbar_resp.clicked()
+            || canvas_hovered
+            || canvas_has_focus
+            || canvas_clicked;
+        if kbar_resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    kbar_resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        } else if kara_active
+            && canvas_has_focus
+            && let Some(cid) = canvas_resp_id
+        {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    cid,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        let other_wants_kb =
+            ui.ctx().egui_wants_keyboard_input() && !kbar_resp.has_focus() && !canvas_has_focus;
+        if kara_active && !other_wants_kb && syl_count > 0 {
+            let (prev_k, next_k, join_k) = ui.input(|i| {
+                let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+                (
+                    no_mod && i.key_pressed(egui::Key::ArrowLeft),
+                    no_mod && i.key_pressed(egui::Key::ArrowRight),
+                    no_mod && i.key_pressed(egui::Key::J),
+                )
+            });
+            if join_k
+                && syl_count >= 2
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J))
+            {
+                let left = active_syl.min(syl_count - 2);
+                if k.join_range(left, left + 1).is_ok() && state.auto_commit {
+                    action = Some(AudioPanelAction::KaraokeCommit);
+                }
+            } else if prev_k
+                && active_syl > 0
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+            {
+                let nidx = active_syl - 1;
+                k.set_active_syllable(nidx);
+                if let Some((s, e)) = k.play_syllable_range(nidx) {
+                    action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                        start_ms: s,
+                        end_ms: e,
+                    }));
+                }
+            } else if next_k
+                && active_syl + 1 < syl_count
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+            {
+                let nidx = active_syl + 1;
+                k.set_active_syllable(nidx);
+                if let Some((s, e)) = k.play_syllable_range(nidx) {
+                    action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                        start_ms: s,
+                        end_ms: e,
+                    }));
+                }
+            }
         }
     }
 
@@ -5275,39 +5652,12 @@ fn update_active_audio_drag(
     Some(AudioPanelAction::SelectionChanged(state.active_selection))
 }
 
-fn karaoke_boundary_rgba(pal: &Palette) -> Rgba8 {
-    let dark_floor = Rgba8::rgb(14, 18, 24);
-    let gold = Rgba8::rgb(250, 198, 72);
-    if theme::contrast(pal.audio_bg, pal.audio_waveform_selected) >= 4.5
-        && theme::contrast(dark_floor, pal.audio_waveform_selected) >= 4.5
-    {
-        return pal.audio_waveform_selected;
-    }
-    if theme::contrast(pal.audio_bg, pal.warning) >= 4.5
-        && theme::contrast(dark_floor, pal.warning) >= 4.5
-    {
-        return pal.warning;
-    }
-    if theme::contrast(pal.audio_bg, gold) >= 4.5 {
-        return gold;
-    }
-    let ink = Rgba8::rgb(20, 24, 34);
-    if theme::contrast(pal.audio_bg, ink) >= theme::contrast(pal.audio_bg, gold) {
-        ink
-    } else {
-        gold
-    }
+fn karaoke_boundary_rgba(_pal: &Palette) -> Rgba8 {
+    // Aegisub 3.5.1 bright yellow `#FFE63B` syllable divider (`> 12:1` contrast over dark audio canvas).
+    Rgba8::rgb(255, 230, 59)
 }
 
-fn karaoke_stroke_color(pal: &Palette, spectrum_mode: bool) -> Color32 {
-    if spectrum_mode {
-        let dark_floor = Rgba8::rgb(14, 18, 24);
-        let gold = Rgba8::rgb(250, 198, 72);
-        if theme::contrast(dark_floor, pal.audio_waveform_selected) >= 4.5 {
-            return rgba(pal.audio_waveform_selected);
-        }
-        return rgba(gold);
-    }
+fn karaoke_stroke_color(pal: &Palette, _spectrum_mode: bool) -> Color32 {
     rgba(karaoke_boundary_rgba(pal))
 }
 
@@ -5591,9 +5941,11 @@ fn refine_cpu_spectrum_step(
         freq_scale: state.spectrum_freq_scale,
     };
     let cutoff_hz = state.spectrum_cutoff_hz;
-    let renderer = state
-        .spectrum_renderer
-        .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
+    let renderer = ensure_spectrum_renderer(
+        &mut state.spectrum_renderer,
+        &mut state.spectrum_renderer_fft,
+        state.spectrum_quality,
+    );
     renderer.set_cutoff_hz(cutoff_hz);
     if let Some((_, ref lut)) = state.spectrum_lut {
         let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
