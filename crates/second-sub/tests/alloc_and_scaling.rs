@@ -7,12 +7,15 @@ use second_sub::{
     SecondSubPanelCache,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Per thread: the test harness allocates on its own threads while a test runs.
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -20,7 +23,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -30,7 +33,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    THREAD_ALLOC_COUNT.with(Cell::get)
 }
 
 fn make_script(n: u32) -> ScriptFile {

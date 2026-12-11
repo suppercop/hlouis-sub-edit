@@ -2,10 +2,14 @@
 
 use log_window::{LogLevel, LogRecord, RingLogBuffer};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct CountingAlloc;
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+// Per thread: the test harness allocates on its own threads while a test runs.
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -13,7 +17,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -32,7 +36,7 @@ fn ring_buffer_push_zero_alloc_when_pre_allocated() {
             message: String::new(),
         });
     }
-    let before = ALLOC_COUNT.load(Ordering::Relaxed);
+    let before = THREAD_ALLOC_COUNT.with(Cell::get);
     for i in 16..200u64 {
         buf.push(LogRecord {
             timestamp_ms: i,
@@ -41,7 +45,7 @@ fn ring_buffer_push_zero_alloc_when_pre_allocated() {
             message: String::new(),
         });
     }
-    let after = ALLOC_COUNT.load(Ordering::Relaxed);
+    let after = THREAD_ALLOC_COUNT.with(Cell::get);
     assert_eq!(after - before, 0);
     assert_eq!(buf.len(), 16);
 }
