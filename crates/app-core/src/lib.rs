@@ -449,6 +449,16 @@ pub fn classify_aux_subtitle_path(path: &Path) -> Option<AuxFileKind> {
     None
 }
 
+/// Returns `true` when `a` and `b` name the same video file (equal paths, or the same file after
+/// resolving case, separators and links).
+fn same_video_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 fn sync_folds_to_grid_if_extradata(shell: &mut ui_shell::AppShell) {
     let has_extradata = shell.doc.script().sections.iter().any(|s| {
         matches!(s, Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(ass_core::EXTRADATA_HEADER))
@@ -923,6 +933,9 @@ impl EditorApp {
         if let Some(ref mut sec) = self.second_sub {
             sec.set_active_line_filter(self.shell.grid.model.line_filter());
         }
+        // Last: the saved video view goes to the video linked to this subtitle, which the
+        // remembered-video check above has just opened, queued or kept.
+        dialogs_extra_bridge::apply_pending_project_video_view(self);
     }
 
     /// Completes any post-open indexing / session-lock / hook work that was deferred past the
@@ -994,11 +1007,48 @@ impl EditorApp {
         ) {
             return;
         }
-        let mut candidate: Option<PathBuf> = None;
         let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
         for w in warnings {
             self.notify_status(format!("Project metadata: {w}"));
         }
+        let (candidate, skipped_remote) = self.linked_video_candidate(sub_path, &links);
+        if let Some(resolved) = skipped_remote {
+            self.notify_log_only(format!(
+                "Skipped remote linked video outside subtitle root: {}",
+                resolved.display()
+            ));
+        }
+        if let Some(cand) = candidate
+            && self.video_path.as_ref() != Some(&cand)
+        {
+            if matches!(
+                self.shell.settings.general.autoload_linked_files,
+                LinkedFilesMode::Always
+            ) && self.factory.is_some()
+            {
+                let ctx = self.wake_ctx.clone().unwrap_or_default();
+                if let Err(err) = self.open_video(&cand, &ctx) {
+                    self.notify_error(format!("Auto-load linked video failed: {err}"));
+                } else {
+                    self.pending_remembered_video = None;
+                }
+            } else {
+                self.pending_remembered_video = Some(cand);
+            }
+        }
+    }
+
+    /// Resolves the video linked to `sub_path` (`[Aegisub Project Garbage] Video File` first, then
+    /// `recent_video_for_sub`), without side effects. Returns `(candidate, skipped_remote)` where
+    /// `skipped_remote` is a linked video rejected for being a remote/device path outside the
+    /// subtitle's root.
+    fn linked_video_candidate(
+        &self,
+        sub_path: &Path,
+        links: &project::ProjectLinks,
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
+        let mut candidate: Option<PathBuf> = None;
+        let mut skipped_remote: Option<PathBuf> = None;
         if let Some(ref vf) = links.video_file
             && !vf.is_empty()
             && !project::is_aegisub_marker(vf)
@@ -1019,10 +1069,7 @@ impl EditorApp {
             if allowed_remote && resolved.exists() {
                 candidate = Some(resolved);
             } else if !allowed_remote {
-                self.notify_log_only(format!(
-                    "Skipped remote linked video outside subtitle root: {}",
-                    resolved.display()
-                ));
+                skipped_remote = Some(resolved);
             }
         }
         if candidate.is_none() {
@@ -1036,23 +1083,29 @@ impl EditorApp {
                 }
             }
         }
-        if let Some(cand) = candidate
-            && self.video_path.as_ref() != Some(&cand)
-        {
-            if matches!(
-                self.shell.settings.general.autoload_linked_files,
-                LinkedFilesMode::Always
-            ) && self.factory.is_some()
-            {
-                let ctx = self.wake_ctx.clone().unwrap_or_default();
-                if let Err(err) = self.open_video(&cand, &ctx) {
-                    self.notify_error(format!("Auto-load linked video failed: {err}"));
-                } else {
-                    self.pending_remembered_video = None;
-                }
-            } else {
-                self.pending_remembered_video = Some(cand);
-            }
+        (candidate, skipped_remote)
+    }
+
+    /// Returns the video the saved `Video Position` / `Video Zoom Percent` of `sub_path` belong to:
+    /// the video linked to that subtitle, regardless of the Linked Files mode.
+    pub(crate) fn linked_video_for_view_restore(
+        &self,
+        sub_path: &Path,
+        links: &project::ProjectLinks,
+    ) -> Option<PathBuf> {
+        self.linked_video_candidate(sub_path, links).0
+    }
+
+    /// Takes the saved project video view (`Video Position`, `Video Zoom Percent`) and returns it only
+    /// when it was saved for the video that is open now; a view saved for another video is dropped,
+    /// never applied.
+    pub(crate) fn take_pending_project_video_view(&mut self) -> (Option<u32>, Option<f64>) {
+        let pos = self.transport.pending_project_video_pos.take();
+        let zoom = self.transport.pending_project_video_zoom.take();
+        let target = self.transport.pending_project_video_target.take();
+        match (target.as_deref(), self.video_path.as_deref()) {
+            (Some(t), Some(v)) if same_video_file(t, v) => (pos, zoom),
+            _ => (None, None),
         }
     }
 
@@ -2767,11 +2820,17 @@ impl EditorApp {
         let time_dirty = self.shell.editbox.has_pending_time_edit();
         let target_is_second = second_sub_bridge::edit_target_is_second(self);
         let main_time_dirty = time_dirty && !target_is_second;
-        let tc = self
-            .shell
-            .playback
-            .as_ref()
-            .map(|pb| pb.timecodes().clone());
+        // Same timecodes the live commit uses: loaded external timecodes first, then the video's.
+        let tc = if time_dirty {
+            self.shell.loaded_timecodes.as_ref().or_else(|| {
+                self.shell
+                    .playback
+                    .as_ref()
+                    .map(playback::PlaybackController::timecodes)
+            })
+        } else {
+            None
+        };
 
         let main_dirty = self.shell.doc.is_dirty()
             || self.shell.doc.amended_text_line().is_some()
@@ -2784,7 +2843,7 @@ impl EditorApp {
             tmp_doc.set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
             if main_time_dirty {
                 let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc.as_ref());
+                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
             }
             if kara_dirty
                 && let Some(ref kara) = self.shell.karaoke
@@ -2818,7 +2877,7 @@ impl EditorApp {
                 let mut tmp_doc = document::DocumentController::new(snap);
                 tmp_doc.set_selection(sec.doc.active_line(), sec.doc.selection());
                 let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc.as_ref());
+                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
                 tmp_doc.snapshot_script_with_pending_amend()
             })
         });
@@ -2833,18 +2892,21 @@ impl EditorApp {
         if !self.shell.editbox.has_pending_time_edit() {
             return false;
         }
-        let tc = self
-            .shell
-            .playback
-            .as_ref()
-            .map(|pb| pb.timecodes().clone());
+        // Same source as every other frame/time conversion: loaded external timecodes first, then
+        // the video's own (field borrows stay disjoint from `editbox` / the documents).
+        let tc = self.shell.loaded_timecodes.as_ref().or_else(|| {
+            self.shell
+                .playback
+                .as_ref()
+                .map(playback::PlaybackController::timecodes)
+        });
         if second_sub_bridge::edit_target_is_second(self)
             && let Some(ref mut sec) = self.second_sub
         {
             let committed = self
                 .shell
                 .editbox
-                .commit_pending_time_field(&mut sec.doc, tc.as_ref());
+                .commit_pending_time_field(&mut sec.doc, tc);
             let _ = self.shell.editbox.last_committed_time_edit.take();
             if committed {
                 sec.sync_index();
@@ -2859,7 +2921,7 @@ impl EditorApp {
         let committed = self
             .shell
             .editbox
-            .commit_pending_time_field(&mut self.shell.doc, tc.as_ref());
+            .commit_pending_time_field(&mut self.shell.doc, tc);
         if committed {
             self.shell.sync_after_editbox_timing_change();
             self.shell

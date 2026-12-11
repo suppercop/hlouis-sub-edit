@@ -127,6 +127,35 @@ impl PropertiesExtraState {
     }
 }
 
+/// Status line shown when the script resolution and matrix do not conflict with the video: "aligned"
+/// only when a video is loaded to compare against, otherwise a note that there is nothing to compare.
+fn properties_status_message(video_loaded: bool, catalog: &Catalog) -> &str {
+    if video_loaded {
+        catalog
+            .get("dlg-props-status-ok")
+            .unwrap_or("Video & script resolution/matrix aligned.")
+    } else {
+        catalog
+            .get("dlg-props-status-no-video")
+            .unwrap_or("No video loaded: resolution and matrix are not compared.")
+    }
+}
+
+/// Localised text of a Script Properties validation error.
+fn localized_properties_error(
+    err: ValidationError,
+    catalog: &Catalog,
+) -> std::borrow::Cow<'_, str> {
+    match err {
+        ValidationError::InvalidResolution => std::borrow::Cow::Borrowed(
+            catalog
+                .get("dlg-props-err-invalid-resolution")
+                .unwrap_or("Resolution width and height must be between 1 and 16384."),
+        ),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
 pub(crate) const YCBCR_MATRICES: [&str; 11] = [
     "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.2020", "PC.2020", "TV.FCC", "PC.FCC",
     "TV.240M", "PC.240M",
@@ -373,13 +402,9 @@ pub fn show_properties_dialog(
                             );
                         } else {
                             ui.label(
-                                RichText::new(
-                                    catalog
-                                        .get("dlg-props-status-ok")
-                                        .unwrap_or("Video & script resolution/matrix aligned."),
-                                )
-                                .small()
-                                .color(rgba(palette.text_secondary)),
+                                RichText::new(properties_status_message(extra.video_loaded, catalog))
+                                    .small()
+                                    .color(rgba(palette.text_secondary)),
                             );
                         }
                     });
@@ -428,7 +453,10 @@ pub fn show_properties_dialog(
     let valid = d.validate().is_ok();
     crate::reserved_status_slot(ui, 18.0, |ui| {
         if let Err(err) = d.validate() {
-            ui.colored_label(rgba(palette.error), err.to_string());
+            ui.colored_label(
+                rgba(palette.error),
+                localized_properties_error(err, catalog),
+            );
         }
     });
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
@@ -1154,4 +1182,33 @@ pub fn show_lossy_encoding_prompt(
     }
 
     out
+}
+
+#[cfg(test)]
+mod s2_tests {
+    use super::*;
+    use i18n_catalog::Locale;
+
+    #[test]
+    fn r21_no_video_is_not_reported_as_aligned() {
+        for loc in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(loc);
+            let aligned = cat.get("dlg-props-status-ok").expect("ok key");
+            let none = properties_status_message(false, &cat);
+            assert_ne!(none, aligned, "{loc:?}: no video must not say aligned");
+            assert_ne!(none, "");
+            assert_eq!(properties_status_message(true, &cat), aligned);
+        }
+    }
+
+    #[test]
+    fn r21_validation_error_is_localised() {
+        let en = Catalog::for_locale(Locale::En);
+        let vi = Catalog::for_locale(Locale::Vi);
+        let raw = ValidationError::InvalidResolution.to_string();
+        let e = localized_properties_error(ValidationError::InvalidResolution, &en);
+        let v = localized_properties_error(ValidationError::InvalidResolution, &vi);
+        assert_ne!(v, e);
+        assert_ne!(v, raw, "Vietnamese UI must not show the raw English error");
+    }
 }

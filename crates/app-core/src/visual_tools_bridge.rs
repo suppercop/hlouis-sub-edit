@@ -91,6 +91,16 @@ impl VisualDragSession {
         self.drag_target_second
     }
 
+    /// Test hook: starts a drag on the main (`second = false`) or second subtitle with an uncommitted
+    /// multi-line preview, as the visual tools do while dragging.
+    #[cfg(test)]
+    pub(crate) fn test_begin_preview(&mut self, second: bool, preview: Vec<(usize, String)>) {
+        self.active_drag = true;
+        self.drag_target_second = second;
+        self.multi_preview = preview;
+        self.multi_preview_rev = self.multi_preview_rev.wrapping_add(1);
+    }
+
     /// Returns the cumulative number of full visual-overlay evaluations performed.
     #[inline]
     #[must_use]
