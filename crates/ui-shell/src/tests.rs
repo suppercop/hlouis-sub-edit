@@ -2637,6 +2637,51 @@ fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
     }
 }
 
+#[test]
+fn w19_n2_automation_lua_dialog_blocks_chrome_palette_and_drops() {
+    let mut shell = make_w14_test_shell(2);
+    shell.dialogs.open = Some(ui_dialogs::ActiveDialog::AutomationLuaDialog);
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    // Try opening Command Palette and Preferences via execute_command while Lua dialog is open.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.execute_command("app/command_palette");
+        s.execute_command("app/options");
+    }
+    h.run();
+    {
+        let s = shell_rc.borrow();
+        assert!(
+            !s.command_palette_open,
+            "Command Palette must be blocked while AutomationLuaDialog is open"
+        );
+        assert_eq!(
+            s.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::AutomationLuaDialog),
+            "Preferences must not replace AutomationLuaDialog"
+        );
+    }
+
+    // Try dropping a file while AutomationLuaDialog is open.
+    let dropped: egui::DroppedFileHandle =
+        std::sync::Arc::new(TestDroppedFile(std::path::PathBuf::from("blocked.ass")));
+    h.input_mut().dropped_files.push(dropped);
+    h.run();
+    assert!(
+        shell_rc.borrow().dropped_files.is_empty(),
+        "Dropped files must be blocked while AutomationLuaDialog is open"
+    );
+}
+
 fn build_w12_harness(
     shell: AppShell,
 ) -> (std::rc::Rc<std::cell::RefCell<AppShell>>, Harness<'static>) {
@@ -3794,6 +3839,7 @@ fn w14_ui_shell_modal_drop_and_editbox_slot() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn w14_ui_shell_bulk_selection_auto_macro_and_mkv_status() {
     // #131-ui & #28: select_all + EditBox >64 row bulk sync fallback.
     let mut shell = make_w14_test_shell(80);
@@ -3863,6 +3909,79 @@ fn w14_ui_shell_bulk_selection_auto_macro_and_mkv_status() {
             .contains(&"automation/cancel_running".to_owned())
     );
     shell.auto_running_macro = None;
+
+    // W19-N2: auto_running_macro must block top chrome, command palette, prefs, and dropped files,
+    // while keeping Cancel working and stopping idle repaints once cleared.
+    shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+        title: "Karaoke FX".to_owned(),
+        task: "Working...".to_owned(),
+        progress: Some(0.5),
+        cancel_requested: false,
+    });
+    shell.pending_commands.clear();
+    shell.dropped_files.clear();
+    let shell_rc2 = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui2 = std::rc::Rc::clone(&shell_rc2);
+    let mut h2 = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui2.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h2.run();
+
+    // Clicking "File" menu must not open menu items behind the modal.
+    h2.get_by_label("File").click();
+    h2.run();
+    assert!(
+        h2.query_by_label("New subtitles").is_none(),
+        "Top chrome menu must be blocked while auto_running_macro is open"
+    );
+
+    {
+        let mut s = shell_rc2.borrow_mut();
+        s.execute_command("app/command_palette");
+        s.execute_command("app/options");
+    }
+    h2.run();
+    {
+        let s = shell_rc2.borrow();
+        assert!(!s.command_palette_open, "Command Palette must be blocked");
+        assert_eq!(s.dialogs.open, None, "Preferences must be blocked");
+    }
+
+    let dropped2: egui::DroppedFileHandle =
+        std::sync::Arc::new(TestDroppedFile(std::path::PathBuf::from("blocked.ass")));
+    h2.input_mut().dropped_files.push(dropped2);
+    h2.run();
+    assert_eq!(
+        shell_rc2.borrow().dropped_files.len(),
+        0,
+        "dropped files must be blocked during auto_running_macro"
+    );
+
+    // Cancel still works.
+    h2.get_by_label("Cancel").click();
+    h2.run();
+    assert!(
+        shell_rc2
+            .borrow()
+            .auto_running_macro
+            .as_ref()
+            .is_some_and(|p| p.cancel_requested)
+    );
+
+    // Clearing auto_running_macro leaves no idle repaints.
+    shell_rc2.borrow_mut().auto_running_macro = None;
+    h2.run_steps(2);
+    assert!(
+        !h2.ctx.has_requested_repaint(),
+        "no idle repaints after macro ends"
+    );
+    drop(h2);
+    let mut shell = std::rc::Rc::try_unwrap(shell_rc2)
+        .unwrap_or_else(|_| panic!("unwrap"))
+        .into_inner();
 
     // #50-ui: MKV ImportSelected queues pending_mkv_import without premature "Imported N" status.
     shell.status_message = "Ready".to_owned();
@@ -6607,5 +6726,75 @@ fn w18_ui_20_light_toolbar_glass_keycaps_keep_dark_and_aqua_untouched() {
         (aqua_verts, aqua_cached),
         (0, 0),
         "W18-UI-20: AquaSplash toolbar must remain 100% untouched"
+    );
+}
+
+#[test]
+fn w19_n1_colour_preview_discarded_and_grid_refreshed() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut shell = make_w14_test_shell(2);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.grid.sync_from_script(shell.doc.script());
+    let orig_text = shell
+        .doc
+        .effective_event_text(0)
+        .expect("line 0")
+        .to_owned();
+
+    shell.editbox.open_color_dialog_for_doc(&mut shell.doc, 1);
+    assert!(
+        shell
+            .editbox
+            .apply_color_dialog_eyedropper_rgba([0x11, 0x22, 0x33], &mut shell.doc)
+    );
+    // Simulate a command (e.g. Undo or Delete) while live preview is active.
+    shell.execute_command("edit/undo");
+    assert!(!shell.doc.is_dirty(), "clean doc must stay clean");
+    assert!(!shell.doc.can_undo(), "colour preview must not push undo");
+    assert!(!shell.doc.can_redo(), "colour preview must not leave redo");
+    assert_eq!(shell.doc.effective_event_text(0), Some(orig_text.as_str()));
+
+    // Render shell once and verify grid shows reverted "Row zero" without preview tag.
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut sh = shell_ui.borrow_mut();
+            sh.show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(
+        h.query_by_label_contains(r"\1c&H332211&").is_none(),
+        "Grid must not retain stale colour preview text after rollback"
+    );
+    assert!(
+        h.query_by_label_contains(&orig_text).is_some(),
+        "Grid must display reverted Row zero text"
+    );
+}
+
+#[test]
+fn w19_n1_playback_command_keeps_colour_dialog_open() {
+    let mut shell = make_w14_test_shell(2);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.grid.sync_from_script(shell.doc.script());
+    shell.editbox.open_color_dialog_for_doc(&mut shell.doc, 1);
+    assert!(
+        shell
+            .editbox
+            .apply_color_dialog_eyedropper_rgba([0x11, 0x22, 0x33], &mut shell.doc)
+    );
+    let preview = shell.doc.effective_event_text(0).map(str::to_owned);
+    shell.execute_command("video/frame/next");
+    assert!(
+        shell.editbox.has_open_helper_dialog(),
+        "stepping a frame must not close Select Color"
+    );
+    assert_eq!(
+        shell.doc.effective_event_text(0).map(str::to_owned),
+        preview
     );
 }

@@ -64,8 +64,26 @@ pub fn show_auto_macro_progress_modal(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(10));
 
+    if screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
+        let is_light = !ctx.global_style().visuals.dark_mode;
+        egui::Area::new(win_id.with("backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let dim = if is_light {
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 48)
+                };
+                ui.painter().rect_filled(screen, 0.0, dim);
+            });
+    }
+
     let resp = egui::Window::new(&st.title)
         .id(win_id)
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -73,6 +91,7 @@ pub fn show_auto_macro_progress_modal(
         .default_size(def_size)
         .frame(frame)
         .show(ctx, |ui| {
+            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
             if open_t < 0.999 {
                 ui.multiply_opacity(0.65 + 0.35 * open_t);
             }

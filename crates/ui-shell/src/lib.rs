@@ -425,6 +425,15 @@ struct ShellInitParts {
     export_dialog: ExportDialogState,
 }
 
+/// Playback, seeking and view commands never edit the document, so `Select Color` stays open.
+#[must_use]
+pub fn command_keeps_colour_preview(cmd_id: &str) -> bool {
+    ["video/", "playback/", "view/", "audio/play/"]
+        .iter()
+        .any(|p| cmd_id.starts_with(p))
+        || matches!(cmd_id, "audio/stop" | "audio/go_to")
+}
+
 impl AppShell {
     /// Initializes grid, dialogs, theme, and localized menu labels from `script`.
     fn init_parts(script: &ScriptFile) -> ShellInitParts {
@@ -2106,6 +2115,20 @@ impl AppShell {
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) {
         let cmd_id = commands::canonicalize_command_id(cmd_id);
+        if (self.auto_running_macro.is_some()
+            || self.dialogs.open == Some(ActiveDialog::AutomationLuaDialog))
+            && !matches!(
+                cmd_id,
+                "automation/cancel_running"
+                    | "dialog/automation_lua/submit"
+                    | "dialog/automation_lua/cancel"
+            )
+        {
+            return;
+        }
+        if !command_keeps_colour_preview(cmd_id) {
+            self.rollback_main_colour_preview();
+        }
         if self.video.is_approximate()
             && (cmd_id.starts_with("time/snap/")
                 || cmd_id.starts_with("video/frame/")
@@ -4295,6 +4318,7 @@ impl AppShell {
                         self.editbox.commit_create_next_requested = false;
                     } else {
                         let prev_active_main = self.doc.active_line();
+                        let color_dlg_row = self.editbox.open_color_dialog_line_for(&self.doc, 0);
                         if show_edit_box(
                             &mut child,
                             &mut self.doc,
@@ -4383,6 +4407,21 @@ impl AppShell {
                                     if Some(row) != prev_active_main {
                                         sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
                                     }
+                                }
+                                if let Some(old_row) = color_dlg_row
+                                    && self
+                                        .editbox
+                                        .open_color_dialog_line_for(&self.doc, 0)
+                                        .is_none()
+                                    && Some(old_row) != prev_active_main
+                                    && !sel_snapshot.contains(&old_row)
+                                {
+                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, old_row);
+                                    let _ = self.grid.update_quick_filter_row(
+                                        self.doc.script(),
+                                        old_row,
+                                        None,
+                                    );
                                 }
                                 if cur_active_main != prev_active_main
                                     || self.editbox.commit_advance_requested
@@ -4504,6 +4543,15 @@ impl AppShell {
                                         self.pending_commands.push("audio/stop".to_owned());
                                     }
                                 }
+                                if let Some(old_row) =
+                                    self.editbox.open_color_dialog_line_for(&self.doc, 0)
+                                    && self.editbox.rollback_color_dialog_on(&mut self.doc)
+                                {
+                                    self.refresh_main_grid_row_after_color_rollback(
+                                        old_row,
+                                        &mut second_sub,
+                                    );
+                                }
                                 if let Some(row) = self.grid.model.single_selected_active() {
                                     self.doc.set_selection(Some(row), &[row]);
                                 } else if self.grid.model.selected_count()
@@ -4536,6 +4584,15 @@ impl AppShell {
                                         || format!("Fold sync failed: {err_s}"),
                                     );
                                     self.record_dialog_error(msg);
+                                }
+                                if let Some(old_row) =
+                                    self.editbox.open_color_dialog_line_for(&self.doc, 0)
+                                    && self.editbox.rollback_color_dialog_on(&mut self.doc)
+                                {
+                                    self.refresh_main_grid_row_after_color_rollback(
+                                        old_row,
+                                        &mut second_sub,
+                                    );
                                 }
                                 let sel = self.grid.model.selected_indices();
                                 let act_row = self
@@ -5719,7 +5776,11 @@ impl AppShell {
         }
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
-        if self.command_palette_open && !self.external_modal_open {
+        if self.command_palette_open
+            && !self.external_modal_open
+            && self.auto_running_macro.is_none()
+            && self.dialogs.open != Some(ActiveDialog::AutomationLuaDialog)
+        {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let mut palette_open = true;
             let mut chosen: Option<&'static str> = None;
@@ -5856,6 +5917,45 @@ impl AppShell {
             || self.command_palette_open
             || self.external_modal_open
             || self.auto_running_macro.is_some()
+    }
+
+    /// Closes `Select Color` on the main document, drops its live preview and refreshes the grid row.
+    pub fn rollback_main_colour_preview(&mut self) {
+        if let Some(old_row) = self.editbox.open_color_dialog_line_for(&self.doc, 0)
+            && self.editbox.rollback_color_dialog_on(&mut self.doc)
+        {
+            self.refresh_main_grid_row_after_color_rollback(old_row, &mut None);
+        }
+    }
+
+    fn refresh_main_grid_row_after_color_rollback(
+        &mut self,
+        row: usize,
+        second_sub: &mut Option<&mut second_sub::SecondSubController>,
+    ) {
+        if let Some(ev) = self
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(row))
+        {
+            let txt = self
+                .doc
+                .effective_event_text(row)
+                .unwrap_or_else(|| ev.text());
+            self.grid.sync_row_with_text(row, ev, txt);
+            if let Some(sec) = second_sub.as_deref_mut() {
+                self.grid.ensure_line_class_fresh(self.doc.script());
+                if let Some(cls) = self.grid.model.line_class_index().class_of(row) {
+                    sec.update_main_row_class(row, cls);
+                }
+            }
+            if self.grid.filter.is_active() {
+                let _ = self
+                    .grid
+                    .update_quick_filter_row(self.doc.script(), row, None);
+            }
+        }
     }
 
     pub(crate) fn handle_mkv_import_action(&mut self, action: MkvImportAction) {

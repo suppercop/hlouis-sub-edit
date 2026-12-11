@@ -408,6 +408,14 @@ pub fn request_cancel_running_macro(app: &mut EditorApp) {
     if let Some(ref mut prog) = app.shell.auto_running_macro {
         prog.cancel_requested = true;
     }
+    if app.shell.auto_running_macro.is_none()
+        && app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog)
+        && let Some(ref runner) = app.automation.active_runner
+    {
+        let _ = runner.send_dialog_result(None);
+        app.shell.dialogs.open = None;
+        app.last_open_dialog = None;
+    }
 }
 
 /// Cancels and detaches any running background macro (including any stalled Lua dialog, Opus #26).
@@ -503,7 +511,13 @@ pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppE
 fn resume_lua_dialog(app: &mut EditorApp, submit: bool) -> Result<(), AppError> {
     let pressed = app.shell.pending_automation_lua_submit.take();
     let reply = submit.then(|| app.shell.dialogs.lua_dialog.to_result(pressed));
-    if let Some(ref runner) = app.automation.active_runner {
+    if app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog) {
+        app.shell.dialogs.open = None;
+        app.last_open_dialog = None;
+    }
+    if app.shell.auto_running_macro.is_none()
+        && let Some(ref runner) = app.automation.active_runner
+    {
         runner
             .send_dialog_result(reply)
             .map_err(|e| AppError::Edit(e.to_string()))?;
@@ -584,10 +598,17 @@ pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
     };
 
     sync_auto_macro_progress_overlay(app, &snap);
+    if matches!(outcome, PollOutcome::Pending)
+        && app.shell.auto_running_macro.is_none()
+        && app.shell.dialogs.open != Some(ActiveDialog::AutomationLuaDialog)
+    {
+        return resume_lua_dialog(app, false);
+    }
 
     match outcome {
         PollOutcome::Pending => Ok(()),
         PollOutcome::ShowDialog(spec) => {
+            app.shell.pending_automation_lua_submit = None;
             app.shell.auto_running_macro = None;
             app.shell.dialogs.lua_dialog.open(spec);
             app.shell.dialogs.open = Some(ActiveDialog::AutomationLuaDialog);

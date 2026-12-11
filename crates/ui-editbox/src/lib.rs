@@ -955,8 +955,16 @@ impl EditBoxState {
             let rollback = self.color_dialog.rollback_text.clone();
             reverted = doc.effective_event_text(line_idx) != Some(rollback.as_str());
             let sel = self.color_dialog.rollback_sel;
-            let _ = doc.amend_text(line_idx, "colour_pick", &rollback);
-            let _ = doc.flush_amend();
+            if doc
+                .amended_text_line()
+                .is_some_and(|(idx, _)| idx == line_idx)
+                && doc.undo_description() == Some("colour_pick")
+            {
+                let _ = doc.discard_amend();
+            } else if reverted {
+                let _ = doc.amend_text(line_idx, "colour_pick", &rollback);
+                let _ = doc.commit_colour_preview();
+            }
             if self.active_line == Some(line_idx) {
                 self.text_buf = rollback;
                 self.last_sel_start_byte = sel.start;
@@ -974,6 +982,20 @@ impl EditBoxState {
     /// Rolls back an open `Select Color` dialog's uncommitted live preview cleanly and closes it.
     pub fn rollback_color_dialog(&mut self, doc: &mut DocumentController) {
         let _ = self.rollback_color_dialog_on(doc);
+    }
+
+    /// Returns the line index if `Select Color` is currently open for `doc` and `doc_slot`.
+    #[must_use]
+    pub fn open_color_dialog_line_for(
+        &self,
+        doc: &DocumentController,
+        doc_slot: u8,
+    ) -> Option<usize> {
+        (self.color_dialog.open
+            && self.color_dialog.doc_instance_id == doc.instance_id()
+            && self.color_dialog.doc_slot == doc_slot)
+            .then_some(self.color_dialog.line_idx)
+            .flatten()
     }
 
     /// Closes an open `Font` dialog bound to `doc` cleanly without mutating `doc`.
@@ -1003,7 +1025,6 @@ impl EditBoxState {
         let Some(line_idx) = self.active_line else {
             return;
         };
-        let _ = doc.flush_amend();
         self.open_font_dialog_internal(doc, line_idx);
     }
 
@@ -1014,7 +1035,6 @@ impl EditBoxState {
         let Some(line_idx) = self.active_line else {
             return;
         };
-        let _ = doc.flush_amend();
         self.open_color_dialog_internal(doc, line_idx, channel);
     }
 
@@ -4019,19 +4039,20 @@ fn commit_pending_editbox_buffers(
     }
     state.reset_numeric_focus_flags();
 
+    if state.font_dialog.open {
+        state.font_dialog.close();
+    }
+    if state.color_dialog.open {
+        state.color_dialog.close();
+    }
+
     if !state.show_original && doc.effective_event_text(line_idx) != Some(state.text_buf.as_str()) {
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
         changed = true;
     }
 
-    if state.font_dialog.open {
-        state.font_dialog.close();
-    }
-    if state.color_dialog.open {
-        let _ = doc.flush_amend();
-        state.color_dialog.close();
-    }
-    let _ = doc.flush_amend();
+    // Shift+Enter / [✓] accept the shown text, including an open `Select Color` preview.
+    let _ = doc.commit_colour_preview();
     changed
 }
 
@@ -4079,6 +4100,26 @@ pub fn show_edit_box(
     state.commit_advance_requested = false;
     state.text_has_focus = false;
     let mut rolled_back_color = false;
+    if state.color_dialog.open
+        && state.color_dialog.doc_instance_id == doc.instance_id()
+        && state.color_dialog.doc_slot == state.target_doc_slot
+        && state.color_dialog.line_idx != doc.active_line()
+    {
+        let expected = state
+            .color_dialog
+            .last_preview_commit_id
+            .unwrap_or(state.color_dialog.base_commit_id);
+        if doc.commit_id() == expected {
+            rolled_back_color = state.rollback_color_dialog_on(doc);
+        } else if state.color_dialog.last_preview_commit_id.is_some()
+            && state.color_dialog.line_idx.is_some_and(|idx| {
+                doc.effective_event_text(idx) == Some(state.color_dialog.rollback_text.as_str())
+            })
+        {
+            state.color_dialog.close();
+            rolled_back_color = true;
+        }
+    }
     if !state.invalidate_if_external_commit(doc) {
         if state.font_dialog.open
             && (state.font_dialog.doc_instance_id != doc.instance_id()
