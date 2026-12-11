@@ -719,6 +719,8 @@ pub struct AudioFrameLayout {
     pub spans: Vec<SpanRect>,
     pub markers: Vec<MarkerLine>,
     pub karaoke_labels: Vec<SyllableLabelRect>,
+    /// Karaoke editing, as opposed to displaying passive syllable guides.
+    pub karaoke_active: bool,
     pub waveform_columns: Vec<PeakBucket>,
 }
 
@@ -746,6 +748,7 @@ impl AudioFrameLayout {
             spans: Vec::with_capacity(32),
             markers: Vec::with_capacity(512),
             karaoke_labels: Vec::with_capacity(64),
+            karaoke_active: false,
             waveform_columns: Vec::with_capacity(width_px),
         }
     }
@@ -792,32 +795,42 @@ impl AudioFrameLayout {
             }
         }
 
-        // 2. Active start/end markers (closest wins; StartMarker wins exact ties)
-        let sx = viewport.ms_to_x(selection.start_ms);
-        let ex = viewport.ms_to_x(selection.end_ms);
-        let ds = (x - sx).abs();
-        let de = (x - ex).abs();
-        if ds <= radius && ds <= de {
-            return HitTarget::StartMarker;
-        }
-        if de <= radius {
-            return HitTarget::EndMarker;
+        // In karaoke mode the dashed syllable boundaries are painted over the
+        // full-line markers. A passive guide must not steal a dialogue drag.
+        let scroll = viewport.safe_scroll_ms();
+        let inv = 1.0 / viewport.safe_ms_per_px();
+        let ds = (x - ms_to_x_fast(selection.start_ms, scroll, inv)).abs();
+        let de = (x - ms_to_x_fast(selection.end_ms, scroll, inv)).abs();
+        let line_marker = if ds <= radius && ds <= de {
+            Some(HitTarget::StartMarker)
+        } else if de <= radius {
+            Some(HitTarget::EndMarker)
+        } else {
+            None
+        };
+        if !self.karaoke_active
+            && let Some(hit) = line_marker
+        {
+            return hit;
         }
 
-        // 3. Internal and trailing karaoke boundaries (closest within radius wins)
-        if karaoke_boundaries_ms.len() >= 2 {
-            let mut best_d = radius;
-            let mut best_idx = None;
-            for (b_idx, &t_ms) in karaoke_boundaries_ms.iter().enumerate().skip(1) {
-                let dist = (x - viewport.ms_to_x(t_ms)).abs();
-                if dist <= best_d {
-                    best_d = dist;
-                    best_idx = Some(b_idx);
-                }
+        // Boundary zero is the line start. At a pile of zero-duration
+        // syllables, grab the leftmost from the left, rightmost from the right.
+        let mut best_d = radius;
+        let mut best_idx = None;
+        for (idx, &ms) in karaoke_boundaries_ms.iter().enumerate().skip(1) {
+            let bx = ms_to_x_fast(ms, scroll, inv);
+            let d = (x - bx).abs();
+            if d <= best_d && (best_idx.is_none() || d < best_d || x >= bx) {
+                best_d = d;
+                best_idx = Some(idx);
             }
-            if let Some(idx) = best_idx {
-                return HitTarget::SyllableBoundary(idx);
-            }
+        }
+        if let Some(idx) = best_idx {
+            return HitTarget::SyllableBoundary(idx);
+        }
+        if let Some(hit) = line_marker {
+            return hit;
         }
 
         // 4. Selection body vs timeline background
@@ -854,6 +867,7 @@ pub fn build_frame_layout(
     out: &mut AudioFrameLayout,
 ) {
     let vp = input.viewport;
+    out.karaoke_active = input.active_karaoke_syllable.is_some();
     let max_w = if vp.width_px.is_finite() {
         vp.width_px.max(0.0)
     } else {
@@ -1123,6 +1137,38 @@ fn push_karaoke_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w19_g4_t02_karaoke_handles_win_marker_ties_and_separate_collapsed_syllables() {
+        let vp = AudioViewport::new(1000.0, 100.0, 10_000);
+        let sel = TimeRangeMs {
+            start_ms: 1000,
+            end_ms: 3000,
+        };
+        let bounds = [1000, 1000, 2000, 2000, 3000];
+        let input = AudioFrameInput {
+            viewport: vp,
+            selection: sel,
+            play_cursor_ms: None,
+            video_marker: None,
+            inactive_spans: &[],
+            karaoke_boundaries_ms: &bounds,
+            active_karaoke_syllable: Some(0),
+            markers: &TimelineMarkerIndex::default(),
+        };
+        let mut layout = AudioFrameLayout::default();
+        build_frame_layout(&input, None, &mut layout);
+        for (x, index) in [(100.0, 1), (199.0, 2), (201.0, 3), (300.0, 4)] {
+            assert_eq!(
+                layout.hit_test(x, 50.0, 6.0, &vp, sel, &bounds),
+                HitTarget::SyllableBoundary(index)
+            );
+        }
+        assert_eq!(
+            layout.hit_test(300.0, 50.0, 6.0, &vp, sel, &[]),
+            HitTarget::EndMarker
+        );
+    }
 
     #[test]
     fn viewport_conversions_zoom_scroll_and_hit_test() {

@@ -545,6 +545,9 @@ impl KaraokeTimingController {
         } else {
             self.rebuild_boundaries();
         }
+        if self.active_syllable > index {
+            self.active_syllable += 1;
+        }
         self.dirty = true;
         Ok(())
     }
@@ -648,8 +651,10 @@ impl KaraokeTimingController {
         }
         self.dragging_boundary = None;
         self.last_snap_idx = 0;
-        if self.active_syllable >= self.syllables.len() {
-            self.active_syllable = self.syllables.len().saturating_sub(1);
+        if self.active_syllable > end_index {
+            self.active_syllable -= end_index - start_index;
+        } else if self.active_syllable >= start_index {
+            self.active_syllable = start_index;
         }
         if all_non_kt
             && self.syllables[start_index].kind != Some(KaraokeKind::Kt)
@@ -929,6 +934,29 @@ mod tests {
             rebuilt.boundaries_ms(),
             "incremental boundaries diverged from full rebuild"
         );
+    }
+
+    #[test]
+    fn w19_g4_t04_split_join_preserve_active_text_and_follow_a_merged_range() {
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(400),
+            r"{\k100}first{\k100}second{\k100}third{\k100}last",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        ctrl.set_active_syllable(2);
+        ctrl.split_at(0, 2).expect("split before active");
+        assert_eq!(ctrl.active_syllable(), 3);
+        ctrl.join_range(0, 1).expect("join before active");
+        assert_eq!(ctrl.active_syllable(), 2);
+        assert_eq!(
+            ctrl.syllable(ctrl.active_syllable()).expect("active").text,
+            "third"
+        );
+        ctrl.join_range(1, 2).expect("merge active");
+        assert_eq!(ctrl.active_syllable(), 1);
+        assert_eq!(ctrl.syllable(1).expect("merged").text, "secondthird");
+        assert_matches_full_rebuild(&ctrl);
     }
 
     #[test]

@@ -2188,6 +2188,7 @@ status-audio-scroll-right = Scrolled audio view right
 status-audio-zoom-in = Zoomed audio view in
 status-audio-zoom-out = Zoomed audio view out
 status-audio-karaoke-enabled = Karaoke mode enabled
+status-audio-karaoke-dirty = Accept or discard karaoke changes before leaving karaoke mode.
 status-audio-karaoke-disabled = Karaoke mode disabled
 status-audio-autocommit-enabled = Audio auto-commit enabled
 status-audio-autocommit-disabled = Audio auto-commit disabled

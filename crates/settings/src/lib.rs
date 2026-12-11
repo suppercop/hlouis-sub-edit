@@ -821,7 +821,7 @@ pub struct UiStatePrefs {
     pub recent_video_for_sub: std::collections::BTreeMap<String, String>,
     /// Map of subtitle file path -> last grid line filter (`"all"` / `"dialogue"` / `"karaoke"`).
     pub recent_line_filter_for_sub: std::collections::BTreeMap<String, String>,
-    /// Persisted audio horizontal zoom slider value (`0.25..=8.0`); `None` migrates from `audio_h_zoom_ms_per_px`.
+    /// Persisted audio horizontal zoom slider value (`0.1..=24.0`); `None` migrates from `audio_h_zoom_ms_per_px`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_h_zoom: Option<f32>,
     /// Persisted audio link vertical-zoom-to-volume toggle (defaults to `true`, matching Aegisub and `AudioPanelState::default`).
@@ -959,7 +959,7 @@ impl UiStatePrefs {
     fn clamp_view_prefs_with_limit(&mut self, cap_recent_maps: bool, max_recent_files: usize) {
         if let Some(hz) = self.audio_h_zoom {
             self.audio_h_zoom = if hz.is_finite() {
-                Some(hz.clamp(0.25, 8.0))
+                Some(hz.clamp(0.1, 24.0))
             } else {
                 None
             };
@@ -2380,6 +2380,20 @@ mod tests {
         s.audio.snap_distance_px = 500;
         s.validate_and_clamp();
         assert_eq!(s.audio.snap_distance_px, 64);
+    }
+
+    #[test]
+    fn w19_g4_t06_horizontal_audio_zoom_roundtrips_entire_viewport_range() {
+        for (input, expected) in [(0.1, 0.1), (24.0, 24.0), (-1.0, 0.1), (40.0, 24.0)] {
+            let mut settings = AppSettings::default();
+            settings.ui_state.audio_h_zoom = Some(input);
+            let json = settings.save_json().expect("save horizontal zoom");
+            let back = AppSettings::load_json(&json).expect("load horizontal zoom");
+            assert_eq!(back.ui_state.audio_h_zoom, Some(expected));
+            let mut serde_back: AppSettings = serde_json::from_str(&json).expect("serde load");
+            serde_back.validate_and_clamp();
+            assert_eq!(serde_back.ui_state.audio_h_zoom, Some(expected));
+        }
     }
 
     #[test]

@@ -2188,6 +2188,7 @@ status-audio-scroll-right = Đã cuộn khung âm thanh sang phải
 status-audio-zoom-in = Đã phóng to khung âm thanh
 status-audio-zoom-out = Đã thu nhỏ khung âm thanh
 status-audio-karaoke-enabled = Đã bật chế độ Karaoke
+status-audio-karaoke-dirty = Hãy xác nhận hoặc hủy các thay đổi trước khi thoát chế độ Karaoke.
 status-audio-karaoke-disabled = Đã tắt chế độ Karaoke
 status-audio-autocommit-enabled = Đã bật tự động lưu vùng chọn âm thanh
 status-audio-autocommit-disabled = Đã tắt tự động lưu vùng chọn âm thanh

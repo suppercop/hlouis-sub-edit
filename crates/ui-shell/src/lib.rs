@@ -9,6 +9,7 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod audio_commands;
 mod dialogs_dispatch;
 pub mod file_menu_state;
 pub mod layout_presets;
@@ -4188,6 +4189,10 @@ impl AppShell {
                             self.audio.spectrum_freq_scale.as_u8();
                         if !self.hosted_by_app_core {
                             match self.last_audio_action {
+                                Some(ui_audio::AudioPanelAction::TransportCommand(cmd)) => {
+                                    self.handle_standalone_audio_toolbar(cmd);
+                                    self.last_audio_action = None;
+                                }
                                 Some(ui_audio::AudioPanelAction::OpenEqualizer) => {
                                     self.dialogs.reset_audio_eq_on_open(&self.settings);
                                     self.dialogs.open = Some(ActiveDialog::AudioEqualizer);

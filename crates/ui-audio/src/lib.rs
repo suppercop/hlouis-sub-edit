@@ -116,6 +116,8 @@ pub enum AudioPanelAction {
     Stop,
     Commit,
     CommitAndNext,
+    /// Toolbar commands that share the host's keyboard command path.
+    TransportCommand(&'static str),
     AddLeadIn,
     AddLeadOut,
     OpenTimingOptions,
@@ -295,6 +297,8 @@ pub struct AudioPanelState {
     snap_kf_key: Option<(Option<usize>, bool, Color32, u64)>,
     snap_kf_buf: String,
     pub last_snap_badge_text: String,
+    kara_bar_scroll_x: f32,
+    kara_bar_focus: Option<(usize, usize, u32, u32)>,
     kara_divider_xs: Vec<(usize, f32)>,
     kara_syl_rects: Vec<(usize, Rect)>,
     kara_syl_galleys: Vec<(String, Arc<Galley>)>,
@@ -1229,6 +1233,8 @@ impl AudioPanelState {
             snap_kf_key: None,
             snap_kf_buf: String::with_capacity(24),
             last_snap_badge_text: String::with_capacity(24),
+            kara_bar_scroll_x: 0.0,
+            kara_bar_focus: None,
             kara_divider_xs: Vec::new(),
             kara_syl_rects: Vec::new(),
             kara_syl_galleys: Vec::new(),
@@ -3385,6 +3391,23 @@ pub fn show_audio_panel_with_snap(
                                               py: f32|
                      -> HitTarget {
                         let hit = layout.hit_test(px, py, 6.0, vp, sel, k_bounds);
+                        if let HitTarget::SyllableBoundary(mut idx) = hit {
+                            // At a coincident press, the first movement disambiguates
+                            // which side of the zero-duration syllable to pull apart.
+                            let bx = vp.ms_to_x(k_bounds[idx]);
+                            if local_x < px {
+                                while idx > 1 && (vp.ms_to_x(k_bounds[idx - 1]) - bx).abs() <= 0.5 {
+                                    idx -= 1;
+                                }
+                            } else if local_x > px {
+                                while idx + 1 < k_bounds.len()
+                                    && (vp.ms_to_x(k_bounds[idx + 1]) - bx).abs() <= 0.5
+                                {
+                                    idx += 1;
+                                }
+                            }
+                            return HitTarget::SyllableBoundary(idx);
+                        }
                         if hit == HitTarget::StartMarker
                             && sel.start_ms == sel.end_ms
                             && px > vp.ms_to_x(sel.end_ms)
@@ -3515,7 +3538,9 @@ pub fn show_audio_panel_with_snap(
                             );
                             if !matches!(
                                 press_target,
-                                HitTarget::StartMarker | HitTarget::EndMarker
+                                HitTarget::StartMarker
+                                    | HitTarget::EndMarker
+                                    | HitTarget::SyllableBoundary(_)
                             ) {
                                 let (hint, crossed) = if let (Some(tc), Some(si)) =
                                     (timing.as_deref_mut(), snap_index)
@@ -3614,7 +3639,9 @@ pub fn show_audio_panel_with_snap(
                             );
                             if !matches!(
                                 press_target,
-                                HitTarget::StartMarker | HitTarget::EndMarker
+                                HitTarget::StartMarker
+                                    | HitTarget::EndMarker
+                                    | HitTarget::SyllableBoundary(_)
                             ) {
                                 let (hint, crossed) = if let (Some(tc), Some(si)) =
                                     (timing.as_deref_mut(), snap_index)
@@ -3989,11 +4016,9 @@ pub fn show_audio_panel_with_snap(
                             d.insert_temp(grab_off_id, 0.0_f32);
                             d.remove_temp::<Pos2>(press_origin_id);
                         });
-                        if let Some(act) = finalize_audio_drag(
-                            state,
-                            timing.as_deref_mut(),
-                            karaoke.as_deref_mut(),
-                        ) {
+                        if let Some(act) =
+                            finalize_audio_drag(state, timing, karaoke.as_deref_mut())
+                        {
                             action = Some(act);
                         }
                     } else {
@@ -4749,12 +4774,7 @@ pub fn show_audio_panel_with_snap(
             "tb-audio-lead-in",
             "Add lead-in (C)",
         ) {
-            if let Some(tc) = timing.as_deref_mut() {
-                tc.add_lead_in();
-                state.active_selection = tc.selection_ms();
-                state.start_snapped_keyframe_ms = None;
-            }
-            action = Some(AudioPanelAction::AddLeadIn);
+            action = Some(AudioPanelAction::TransportCommand("audio/lead_in/add"));
         }
         let r = next_btn_rect(&mut cursor_x, side);
         if audio_tool_button_in_rect(
@@ -4773,12 +4793,7 @@ pub fn show_audio_panel_with_snap(
             "tb-audio-lead-out",
             "Add lead-out (V)",
         ) {
-            if let Some(tc) = timing {
-                tc.add_lead_out();
-                state.active_selection = tc.selection_ms();
-                state.end_snapped_keyframe_ms = None;
-            }
-            action = Some(AudioPanelAction::AddLeadOut);
+            action = Some(AudioPanelAction::TransportCommand("audio/lead_out/add"));
         }
         push_sep(&mut cursor_x, &mut state.shapes_buf);
 
@@ -5032,7 +5047,7 @@ pub fn show_audio_panel_with_snap(
             "tb-audio-karaoke",
             "Toggle Karaoke timing mode",
         ) {
-            state.karaoke_mode = !state.karaoke_mode;
+            action = Some(AudioPanelAction::TransportCommand("audio/karaoke/toggle"));
         }
         ui_theme::push_cyber_elevation_edges_ppp(
             &mut state.shapes_buf,
@@ -5231,31 +5246,73 @@ pub fn show_audio_panel_with_snap(
             let Some(syl) = k.syllable(idx) else {
                 continue;
             };
-            let galley = if let Some((cached_txt, cached_g)) = state.kara_syl_galleys.get(idx)
-                && cached_txt == syl.text
+            if state
+                .kara_syl_galleys
+                .get(idx)
+                .is_none_or(|(txt, _)| txt != syl.text)
             {
-                Arc::clone(cached_g)
-            } else {
                 let g = ui.ctx().fonts_mut(|f| {
                     f.layout_no_wrap(syl.text.to_owned(), font_id.clone(), Color32::PLACEHOLDER)
                 });
                 if let Some((slot_txt, slot_g)) = state.kara_syl_galleys.get_mut(idx) {
                     slot_txt.clear();
                     slot_txt.push_str(syl.text);
-                    *slot_g = Arc::clone(&g);
+                    *slot_g = g;
                 } else {
-                    state
-                        .kara_syl_galleys
-                        .push((syl.text.to_owned(), Arc::clone(&g)));
+                    state.kara_syl_galleys.push((syl.text.to_owned(), g));
                 }
-                g
-            };
-            let gw = galley.size().x.max(10.0);
-            let cell_w = gw + 8.0;
+            }
+            let cell_w = state.kara_syl_galleys[idx].1.size().x.max(10.0) + 8.0;
             let srect = Rect::from_min_max(
                 Pos2::new(cur_x, text_area.top()),
                 Pos2::new(cur_x + cell_w, text_area.bottom()),
             );
+            state.kara_syl_rects.push((idx, srect));
+            cur_x += cell_w;
+        }
+
+        // Keep the selected syllable in view when navigating or resizing, but do
+        // not undo a deliberate wheel scroll while the selection stays put.
+        let max_scroll = (cur_x + 4.0 - text_area.right()).max(0.0);
+        let focus = (
+            k.line_index(),
+            active_syl,
+            text_area.width().to_bits(),
+            max_scroll.to_bits(),
+        );
+        if state.kara_bar_focus != Some(focus) {
+            if state
+                .kara_bar_focus
+                .is_none_or(|old| old.0 != k.line_index())
+            {
+                state.kara_bar_scroll_x = 0.0;
+            }
+            if let Some((_, active)) = state.kara_syl_rects.get(active_syl) {
+                let left = active.left() - text_area.left() - 4.0;
+                let right = active.right() - text_area.right() + 4.0;
+                state.kara_bar_scroll_x = state.kara_bar_scroll_x.max(right).min(left);
+            }
+            state.kara_bar_focus = Some(focus);
+        } else if max_scroll > 0.0 && kbar_resp.hovered() {
+            state.kara_bar_scroll_x -= ui.input_mut(|i| {
+                let delta = std::mem::take(&mut i.smooth_scroll_delta);
+                if delta.x.abs() > delta.y.abs() {
+                    delta.x
+                } else {
+                    delta.y
+                }
+            });
+        }
+        state.kara_bar_scroll_x = state.kara_bar_scroll_x.clamp(0.0, max_scroll);
+
+        for (idx, cell) in &mut state.kara_syl_rects {
+            let idx = *idx;
+            *cell = cell.translate(Vec2::new(-state.kara_bar_scroll_x, 0.0));
+            let srect = *cell;
+            if !text_area.intersects(srect) {
+                continue;
+            }
+            let galley = Arc::clone(&state.kara_syl_galleys[idx].1);
             let cell_text_col = if idx == active_syl {
                 kp_text.rect_filled(srect, 0.0, active_fill);
                 sel_text_col
@@ -5277,10 +5334,8 @@ pub fn show_audio_panel_with_snap(
                 galley,
                 cell_text_col,
             );
-            state.kara_syl_rects.push((idx, srect));
-            cur_x += cell_w;
-            if idx + 1 < syl_count {
-                let dx = snap_px(cur_x, ppp);
+            if idx + 1 < syl_count && text_area.x_range().contains(srect.right()) {
+                let dx = snap_px(srect.right(), ppp);
                 kp_text.line_segment(
                     [
                         Pos2::new(dx, text_area.top()),
@@ -5495,6 +5550,7 @@ pub fn show_audio_panel_with_snap(
     }
 
     if !state.karaoke_mode {
+        state.kara_bar_focus = None;
         state.pending_karaoke_play = None;
     } else if action.is_none()
         && let Some(range) = state.pending_karaoke_play.take()
@@ -5531,6 +5587,8 @@ fn start_marker_or_boundary_drag(
             {
                 let snap = k.clone();
                 if k.begin_drag_boundary(b_idx).is_ok() {
+                    let bx = state.viewport.ms_to_x(k.boundaries_ms()[b_idx]);
+                    ui.data_mut(|d| d.insert_temp(grab_off_id, origin_x - bx));
                     state.karaoke_drag_snapshot = Some(snap);
                     state.karaoke_dragging_boundary = Some(b_idx);
                     true
@@ -5599,20 +5657,20 @@ fn update_active_audio_drag(
     if state.karaoke_dragging_boundary.is_some()
         && let Some(k) = karaoke
     {
-        let thresh = if state.auto_snap_keyframes {
-            sample.threshold_ms
-        } else {
-            0
-        };
+        let grab_off = ui
+            .data(|d| d.get_temp::<f32>(sample.grab_off_id))
+            .unwrap_or(0.0);
+        let drag_ms = state.viewport.x_to_ms(sample.local_x - grab_off).max(0);
+        let snap = state.auto_snap_keyframes && state.draw_keyframes_karaoke && !sample.alt_held;
+        let thresh = sample.threshold_ms;
         let snapped_ms = k.update_drag_boundary_shift(
-            sample.raw_ms,
-            &markers.keyframes_ms,
+            drag_ms,
+            if snap { &markers.keyframes_ms } else { &[] },
             thresh,
-            sample.alt_held,
+            !snap,
             sample.shift_held,
         );
-        state.active_snap_hint = if !sample.alt_held
-            && state.auto_snap_keyframes
+        state.active_snap_hint = if snap
             && let Some(ms) = snapped_ms
             && markers
                 .snap_target(ms, thresh.max(1), true, false)

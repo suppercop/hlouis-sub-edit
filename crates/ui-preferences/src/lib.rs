@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui_theme::{
-    GalleyEpoch, ThemeController, exact_color_edit_button_srgb_localized, resolve_theme_spec, rgba,
+    GalleyEpoch, ThemeController, resolve_theme_spec, rgba, show_exact_color_picker_srgb_contents,
     snap_px, snap_rect_px,
 };
 
@@ -3974,7 +3974,7 @@ pub(crate) fn show_cached_tint_row(
         .show(|ui| {
             let mut cur = color_opt.unwrap_or(default_rgba);
             let mut srgb = [cur[0], cur[1], cur[2]];
-            if exact_color_edit_button_srgb_localized(ui, id_salt, &mut srgb, catalog).changed() {
+            if show_exact_color_picker_srgb_contents(ui, popup_id, &mut srgb, Some(catalog)) {
                 cur[0] = srgb[0];
                 cur[1] = srgb[1];
                 cur[2] = srgb[2];
@@ -5861,11 +5861,36 @@ mod tests {
             let hdr_lbl_rect =
                 find_text_rect(&i_hdr, "Grid header tint:").expect("Grid header tint label");
             let swatch_pos = Pos2::new(hdr_lbl_rect.max.x + 20.0, hdr_lbl_rect.center().y);
-            let popup_probe = Pos2::new(swatch_pos.x, hdr_lbl_rect.max.y + 18.0);
             let i_hdr_open = run_step(&mut state, &mut settings, click_at(swatch_pos), true);
+            // The full editor can open above or beside the swatch on a short screen.
+            // Probe its real text input, not a fixed pixel below the swatch.
+            let hex = find_text_rect(&i_hdr_open, "#A5CFE7").expect("direct tint hex editor");
             assert!(
-                Popup::is_any_open(&ctx) && has_rect_at(&i_hdr_open, popup_probe),
-                "tint popup must stay open and render swatch content after first click (a11y={enable_a11y})"
+                Popup::is_any_open(&ctx) && has_rect_at(&i_hdr_open, hex.center()),
+                "tint popup must stay open and render the editor on first click (a11y={enable_a11y})"
+            );
+            let edit = run_step(&mut state, &mut settings, click_at(hex.center()), true);
+            assert!(find_text_rect(&edit, "Hex:").is_some());
+            let typed = run_step(
+                &mut state,
+                &mut settings,
+                vec![
+                    Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("#123456".to_owned()),
+                ],
+                true,
+            );
+            assert!(Popup::is_any_open(&ctx));
+            assert!(find_text_rect(&typed, "#123456").is_some());
+            assert_eq!(
+                settings.interface.grid_header_color,
+                Some([0x12, 0x34, 0x56, 255])
             );
             // Click swatch again to close on first click!
             let _ = run_step(&mut state, &mut settings, click_at(swatch_pos), false);

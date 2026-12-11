@@ -776,6 +776,9 @@ impl EditorApp {
         self.shell
             .audio
             .set_spectrum_quality(self.shell.settings.audio.spectrum_quality);
+        if let Some(mode) = self.shell.settings.unknown_bool("audio_karaoke_mode") {
+            self.shell.audio.karaoke_mode = mode;
+        }
         if let Some(auto_next) = self.shell.settings.unknown_bool("audio_auto_next") {
             self.shell.audio.auto_next = auto_next;
             self.shell.dialogue_timing.config.go_to_next_on_commit = auto_next;

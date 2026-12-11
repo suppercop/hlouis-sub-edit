@@ -2268,6 +2268,13 @@ impl EditorApp {
         });
     }
 
+    fn apply_audio_lead(&mut self, action: AudioPanelAction) -> Result<(), AppError> {
+        if self.shell.apply_audio_lead(action) && self.shell.audio.auto_commit {
+            self.execute_command("audio/commit")?;
+        }
+        Ok(())
+    }
+
     // One dispatch match over every audio-panel action; splitting it would scatter the routing.
     #[allow(clippy::too_many_lines)]
     fn handle_audio_action(&mut self, act: AudioPanelAction, clock: &dyn Clock) {
@@ -2320,22 +2327,15 @@ impl EditorApp {
                     self.select_line(next_idx);
                 }
             }
-            AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut => {
-                self.shell.dialogue_timing.config.lead_in_ms = self.shell.settings.audio.lead_in_ms;
-                self.shell.dialogue_timing.config.lead_out_ms =
-                    self.shell.settings.audio.lead_out_ms;
-                let cur = self.shell.audio.active_selection;
-                self.shell
-                    .dialogue_timing
-                    .set_uncommitted_selection(cur.start_ms, cur.end_ms);
-                if act == AudioPanelAction::AddLeadIn {
-                    self.shell.dialogue_timing.add_lead_in();
-                    self.shell.audio.start_snapped_keyframe_ms = None;
-                } else {
-                    self.shell.dialogue_timing.add_lead_out();
-                    self.shell.audio.end_snapped_keyframe_ms = None;
+            AudioPanelAction::TransportCommand(cmd) => {
+                if let Err(e) = self.execute_transport_command(cmd, clock) {
+                    self.notify_error(format!("Audio command failed: {e}"));
                 }
-                self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
+            }
+            AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut => {
+                if let Err(e) = self.apply_audio_lead(act) {
+                    self.notify_error(format!("Audio lead failed: {e}"));
+                }
             }
             AudioPanelAction::OpenTimingOptions => {
                 self.shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Audio;
@@ -2760,71 +2760,11 @@ impl EditorApp {
                 self.handle_audio_action(AudioPanelAction::Stop, clock);
             }
             "audio/lead_in/add" | "time/add/lead_in" => {
-                self.handle_audio_action(AudioPanelAction::AddLeadIn, clock);
-                let s_ms = self.shell.audio.active_selection.start_ms;
-                let e_ms = self.shell.audio.active_selection.end_ms;
-                if let Some(active) = self.shell.doc.active_line() {
-                    let ns =
-                        ass_core::AssTime::from_ms_rounded(u64::try_from(s_ms.max(0)).unwrap_or(0));
-                    let ne = ass_core::AssTime::from_ms_rounded(
-                        u64::try_from(e_ms.max(s_ms)).unwrap_or(0),
-                    );
-                    if let Some(ev) = self
-                        .shell
-                        .doc
-                        .script()
-                        .events_section()
-                        .and_then(|sec| sec.get_event(active))
-                        && ev.start() != ns
-                    {
-                        let change = ass_core::EventTimeChange {
-                            index: active,
-                            before_start: ev.start(),
-                            before_end: ev.end(),
-                            after_start: ns,
-                            after_end: ne,
-                        };
-                        self.commit_and_sync(
-                            "add lead-in",
-                            ass_core::EditCommand::ModifyEventTimes(vec![change]),
-                            document::CommitType::TIMES,
-                        )?;
-                    }
-                }
+                self.apply_audio_lead(AudioPanelAction::AddLeadIn)?;
                 self.notify_cat("status-audio-lead-in-added", "Added audio lead-in");
             }
             "audio/lead_out/add" | "time/add/lead_out" => {
-                self.handle_audio_action(AudioPanelAction::AddLeadOut, clock);
-                let s_ms = self.shell.audio.active_selection.start_ms;
-                let e_ms = self.shell.audio.active_selection.end_ms;
-                if let Some(active) = self.shell.doc.active_line() {
-                    let ns =
-                        ass_core::AssTime::from_ms_rounded(u64::try_from(s_ms.max(0)).unwrap_or(0));
-                    let ne = ass_core::AssTime::from_ms_rounded(
-                        u64::try_from(e_ms.max(s_ms)).unwrap_or(0),
-                    );
-                    if let Some(ev) = self
-                        .shell
-                        .doc
-                        .script()
-                        .events_section()
-                        .and_then(|sec| sec.get_event(active))
-                        && ev.end() != ne
-                    {
-                        let change = ass_core::EventTimeChange {
-                            index: active,
-                            before_start: ev.start(),
-                            before_end: ev.end(),
-                            after_start: ns,
-                            after_end: ne,
-                        };
-                        self.commit_and_sync(
-                            "add lead-out",
-                            ass_core::EditCommand::ModifyEventTimes(vec![change]),
-                            document::CommitType::TIMES,
-                        )?;
-                    }
-                }
+                self.apply_audio_lead(AudioPanelAction::AddLeadOut)?;
                 self.notify_cat("status-audio-lead-out-added", "Added audio lead-out");
             }
             "audio/go_to" => {
@@ -2872,29 +2812,17 @@ impl EditorApp {
                 }
             }
             "audio/karaoke/toggle" => {
-                self.shell.audio.karaoke_mode = !self.shell.audio.karaoke_mode;
+                if !self.shell.toggle_karaoke_mode() {
+                    self.notify_cat(
+                        "status-audio-karaoke-dirty",
+                        "Accept or discard karaoke changes before leaving karaoke mode.",
+                    );
+                    return Ok(true);
+                }
+                self.ui_state_persist.mark_dirty_for_persist();
                 if self.shell.audio.karaoke_mode {
-                    if let Some(idx) = self.shell.doc.active_line()
-                        && let Some(ev) = self
-                            .shell
-                            .doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(idx))
-                    {
-                        let eff_txt = self
-                            .shell
-                            .doc
-                            .effective_event_text(idx)
-                            .unwrap_or_else(|| ev.text());
-                        self.shell.karaoke =
-                            Some(ui_audio::KaraokeTimingController::from_event_with_text(
-                                idx, ev, eff_txt,
-                            ));
-                    }
                     self.notify_cat("status-audio-karaoke-enabled", "Karaoke mode enabled");
                 } else {
-                    self.shell.karaoke = None;
                     self.notify_cat("status-audio-karaoke-disabled", "Karaoke mode disabled");
                 }
             }
@@ -3404,6 +3332,8 @@ impl EditorApp {
             self.handle_video_action(act, clock);
         }
         if let Some(act) = self.shell.last_audio_action.take() {
+            // Legacy hosts can still forward a pre-applied lead; current toolbar
+            // commands use TransportCommand, which always applies exactly one delta.
             let already_applied = matches!(
                 act,
                 AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut
@@ -6566,6 +6496,72 @@ mod w14_6b_transport_tests {
         }
         app.sync_active_line_play_end(&clk);
         assert!(!end_spy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn w19_g4_t03_lead_commands_use_one_delta_and_honor_auto_commit() {
+        for (auto_commit, toolbar) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut app = EditorApp::new_without_demo_media(build_demo_script(6));
+            app.select_line(5);
+            app.media_post_show(&egui::Context::default(), &DummyClock(0));
+            app.shell.audio.auto_commit = auto_commit;
+            app.shell.dialogue_timing.set_audio_duration_ms(30_000);
+            app.shell.settings.audio.lead_in_ms = 100;
+            app.shell.settings.audio.lead_out_ms = 300;
+            let initial = app.shell.audio.active_selection;
+            if toolbar {
+                for cmd in ["audio/lead_in/add", "audio/lead_out/add"] {
+                    app.shell.last_audio_action = Some(AudioPanelAction::TransportCommand(cmd));
+                    app.media_post_show(&egui::Context::default(), &DummyClock(0));
+                }
+            } else {
+                app.execute_command("audio/lead_in/add").expect("lead in");
+                app.execute_command("time/add/lead_out").expect("lead out");
+            }
+            let selected = app.shell.audio.active_selection;
+            assert_eq!(selected.start_ms, initial.start_ms - 100);
+            assert_eq!(selected.end_ms, initial.end_ms + 300);
+            let (_, _, start, end) = app.active_event_times().expect("active line");
+            let expected = if auto_commit { selected } else { initial };
+            assert_eq!((start, end), (expected.start_ms, expected.end_ms));
+        }
+    }
+
+    #[test]
+    fn w19_g4_t03_toggle_keeps_manual_karaoke_draft_until_resolved() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(6));
+        app.select_line(5);
+        app.shell.audio.auto_commit = false;
+        app.execute_command("audio/karaoke/toggle").expect("enable");
+        app.shell
+            .karaoke
+            .as_mut()
+            .expect("controller")
+            .split_at(0, 1)
+            .expect("split");
+        app.execute_command("audio/karaoke/toggle").expect("guard");
+        assert!(app.shell.audio.karaoke_mode);
+        assert!(
+            app.shell
+                .karaoke
+                .as_ref()
+                .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+        );
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_karaoke_mode"),
+            Some(true)
+        );
+        app.handle_audio_action(AudioPanelAction::KaraokeCancel, &DummyClock(0));
+        app.execute_command("audio/karaoke/toggle")
+            .expect("disable");
+        assert!(!app.shell.audio.karaoke_mode);
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_karaoke_mode"),
+            Some(false)
+        );
+        app.shell.audio.karaoke_mode = true;
+        app.restore_ui_state_from_settings();
+        assert!(!app.shell.audio.karaoke_mode);
     }
 
     #[test]
