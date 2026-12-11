@@ -579,6 +579,7 @@ pub(crate) fn apply_opened_subtitle_script(
         }
         app.sync_ui_from_doc();
         app.acquire_session_lock_for_current_doc();
+        crate::dialogs_extra_bridge::restore_ui_state_links_on_open(app, event_count, path);
         app.finish_subtitle_open_hooks(path);
     } else {
         app.current_path = None;
@@ -591,8 +592,9 @@ pub(crate) fn apply_opened_subtitle_script(
         app.sync_ui_from_doc();
         app.shell.record_recent_file(path.to_path_buf());
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
+        crate::dialogs_extra_bridge::restore_ui_state_links_on_open(app, event_count, path);
+        crate::dialogs_extra_bridge::apply_pending_project_video_view(app);
     }
-    crate::dialogs_extra_bridge::restore_ui_state_links_on_open(app, event_count);
     let mut opened_msg = String::new();
     if !app.shell.catalog.format_into(
         "status-opened-with-encoding",

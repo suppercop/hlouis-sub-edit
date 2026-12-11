@@ -587,23 +587,28 @@ fn load_with_stamp_meta(
         app.acquire_session_lock_for_current_doc();
         app.sync_ui_from_doc();
     }
-    restore_ui_state_links_on_open(app, event_count);
+    restore_ui_state_links_on_open(app, event_count, path);
     Ok(())
 }
 
-pub(crate) fn apply_pending_project_video_view(app: &mut EditorApp) {
-    if !app.shell.settings.general.save_ui_state_in_script {
-        return;
+/// Applies a saved project video view (`Video Position` frame, `Video Zoom Percent`) to the video that
+/// is open now. `total_frames` bounds the frame; the caller has already checked that the view was
+/// saved for this video (see `EditorApp::take_pending_project_video_view`).
+pub(crate) fn apply_project_video_view(
+    app: &mut EditorApp,
+    pos: Option<u32>,
+    zoom: Option<f64>,
+    total_frames: u32,
+) {
+    if let Some(frame) = pos
+        && let Some(pb) = app.shell.playback.as_mut()
+    {
+        pb.seek_frame(frame.min(total_frames.saturating_sub(1)));
+        let ms = pb.current_time_ms();
+        app.shell.set_video_marker_for_current_frame(ms);
+        app.arm_keep_restored_video_pos();
     }
-    if let Some(frame) = app.transport.pending_project_video_pos.take() {
-        let total = app.video.frame_count().max(app.shell.loaded_video_frames());
-        if let Some(pb) = app.shell.playback.as_mut() {
-            pb.seek_frame(frame.min(total.saturating_sub(1)));
-            let ms = pb.current_time_ms();
-            app.shell.set_video_marker_for_current_frame(ms);
-        }
-    }
-    if let Some(pct) = app.transport.pending_project_video_zoom.take()
+    if let Some(pct) = zoom
         && pct.is_finite()
         && pct > 0.0
     {
@@ -618,7 +623,52 @@ pub(crate) fn apply_pending_project_video_view(app: &mut EditorApp) {
     }
 }
 
-pub(crate) fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: usize) {
+/// Delivers the pending project video view once the subtitle's linked-video hooks have run
+/// (`finish_subtitle_open_hooks`): applies it now when the video it was saved for is already open,
+/// and leaves it for that video's attach when the video is queued, being opened, or not open yet.
+/// A view saved for a different video than the open one is dropped.
+pub(crate) fn apply_pending_project_video_view(app: &mut EditorApp) {
+    if app.transport.pending_project_video_pos.is_none()
+        && app.transport.pending_project_video_zoom.is_none()
+    {
+        return;
+    }
+    if !app.shell.settings.general.save_ui_state_in_script {
+        app.transport.pending_project_video_pos = None;
+        app.transport.pending_project_video_zoom = None;
+        app.transport.pending_project_video_target = None;
+        return;
+    }
+    // No video declared by the file and one is already open (or opening): it is not that video's view.
+    if app.transport.pending_project_video_target.is_none() && app.video_path.is_some() {
+        app.transport.pending_project_video_pos = None;
+        app.transport.pending_project_video_zoom = None;
+        return;
+    }
+    // The "Open the linked video?" prompt is up: its Yes opens the target video, which takes the view.
+    if app.pending_remembered_video.is_some() {
+        return;
+    }
+    if app.shell.playback.is_none() {
+        // Linked video still opening (its attach takes the view), or no video open yet.
+        return;
+    }
+    let total = app.video.frame_count().max(app.shell.loaded_video_frames());
+    let (pos, zoom) = app.take_pending_project_video_view();
+    apply_project_video_view(app, pos, zoom, total);
+}
+
+/// Restores the saved UI state of a freshly opened subtitle `sub_path`: the active line now, and the
+/// video view as pending for the video linked to `sub_path` (applied by `finish_subtitle_open_hooks`
+/// or by that video's attach, never to another video).
+pub(crate) fn restore_ui_state_links_on_open(
+    app: &mut EditorApp,
+    event_count: usize,
+    sub_path: &Path,
+) {
+    app.transport.pending_project_video_pos = None;
+    app.transport.pending_project_video_zoom = None;
+    app.transport.pending_project_video_target = None;
     if !app.shell.settings.general.save_ui_state_in_script {
         return;
     }
@@ -631,13 +681,11 @@ pub(crate) fn restore_ui_state_links_on_open(app: &mut EditorApp, event_count: u
         app.shell.grid.scroll_to_active();
         app.shell.editbox.invalidate_cache();
     }
-    app.transport.pending_project_video_pos = links.video_position;
-    app.transport.pending_project_video_zoom = links.video_zoom_percent;
-    if app.video_path.is_some()
-        && app.shell.playback.is_some()
-        && app.pending_remembered_video.is_none()
-    {
-        apply_pending_project_video_view(app);
+    if links.video_position.is_some() || links.video_zoom_percent.is_some() {
+        app.transport.pending_project_video_pos = links.video_position;
+        app.transport.pending_project_video_zoom = links.video_zoom_percent;
+        app.transport.pending_project_video_target =
+            app.linked_video_for_view_restore(sub_path, &links);
     }
 }
 

@@ -145,6 +145,12 @@ pub struct TransportState {
     pub(crate) pending_project_video_pos: Option<u32>,
     /// Pending `[Aegisub Project Garbage]` `Video Zoom Percent` scale restored when `save_ui_state_in_script` is enabled.
     pub(crate) pending_project_video_zoom: Option<f64>,
+    /// Video the pending `Video Position` / `Video Zoom Percent` were saved for (the video linked
+    /// to the subtitle they came from); the view is applied only to that video.
+    pub(crate) pending_project_video_target: Option<std::path::PathBuf>,
+    /// Set when a saved video position was just applied while the active line is still unsynced:
+    /// the next active-line sync must not seek the video back to that line.
+    pub(crate) keep_restored_video_pos: bool,
     /// Tracked launcher threads for `File -> New Window` (`I-11`).
     pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
 }
@@ -211,6 +217,8 @@ impl Default for TransportState {
             seek_drag_resume: false,
             pending_project_video_pos: None,
             pending_project_video_zoom: None,
+            pending_project_video_target: None,
+            keep_restored_video_pos: false,
             new_window_launchers: Vec::new(),
         }
     }
@@ -767,6 +775,23 @@ impl EditorApp {
         }
     }
 
+    /// Whether the uncommitted multi-line visual-drag preview belongs to the document the video shows:
+    /// always for the main document, and for the second subtitle only while the drag targets it.
+    #[inline]
+    fn visual_preview_allowed(&self, using_second: bool) -> bool {
+        !using_second || self.visual_drag.is_dragging_second()
+    }
+
+    /// Revision of the drag preview the renderer must reflect (`0` when it belongs to the other document).
+    #[inline]
+    fn visual_preview_rev_for_video(&self, using_second: bool) -> u64 {
+        if self.visual_preview_allowed(using_second) {
+            self.visual_drag.multi_preview_rev()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn composite_dummy_video_if_needed(&mut self) -> bool {
         if !self.video.needs_host_subtitle_compositing() {
             return false;
@@ -778,12 +803,8 @@ impl EditorApp {
             .map_or(0, playback::PlaybackController::current_frame);
         let epoch = self.video.last_subtitle_epoch();
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
-        let preview_rev = if allow_preview {
-            self.visual_drag.multi_preview_rev()
-        } else {
-            0
-        };
+        let allow_preview = self.visual_preview_allowed(using_second);
+        let preview_rev = self.visual_preview_rev_for_video(using_second);
         let key = (frame, epoch, using_second, preview_rev);
         if self.transport.last_composited_key == Some(key) {
             return false;
@@ -1032,7 +1053,7 @@ impl EditorApp {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let doc = self.active_video_doc();
         let script = doc.script();
-        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
+        let allow_preview = self.visual_preview_allowed(using_second);
         if allow_preview && self.visual_drag.is_active() && self.visual_drag.multi_preview_rev() > 0
         {
             return serialize_ass_with_override(script, |idx, base| {
@@ -1290,26 +1311,13 @@ impl EditorApp {
         if !refined && restored_track.is_none() {
             crate::file_menu::on_video_attached(self);
             if self.shell.settings.general.save_ui_state_in_script {
-                if let Some(frame) = self.transport.pending_project_video_pos.take()
-                    && let Some(pb) = self.shell.playback.as_mut()
-                {
-                    pb.seek_frame(frame.min(meta.frame_count.saturating_sub(1)));
-                    let ms = pb.current_time_ms();
-                    self.shell.set_video_marker_for_current_frame(ms);
-                }
-                if let Some(pct) = self.transport.pending_project_video_zoom.take()
-                    && pct.is_finite()
-                    && pct > 0.0
-                {
-                    let raw_tenths = (pct * 1000.0).round();
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let tenths = (raw_tenths as u16).clamp(
-                        video_geometry::MIN_ZOOM_TENTHS,
-                        video_geometry::MAX_ZOOM_TENTHS,
-                    );
-                    self.shell.video.zoom_mode = ZoomMode::Fixed;
-                    self.shell.video.zoom_tenths = tenths;
-                }
+                let (pos, zoom) = self.take_pending_project_video_view();
+                crate::dialogs_extra_bridge::apply_project_video_view(
+                    self,
+                    pos,
+                    zoom,
+                    meta.frame_count,
+                );
             }
         }
         if self.shell.settings.video.scene_detection {
@@ -2228,6 +2236,22 @@ impl EditorApp {
             self.shell.grid.model.set_selection(Some(idx), &[idx]);
             self.shell.grid.scroll_to_active();
         }
+    }
+
+    /// Called right after a saved project video position was applied: when the active line has not
+    /// been synced to the transport yet, the next sync must not seek the video away from that position.
+    pub(crate) fn arm_keep_restored_video_pos(&mut self) {
+        let active_idx = self.shell.doc.active_line();
+        let active_sid = active_idx.and_then(|idx| {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .map(ass_core::AssEvent::stable_id)
+        });
+        self.transport.keep_restored_video_pos = active_idx != self.transport.last_active_line
+            || active_sid != self.transport.last_active_line_id;
     }
 
     /// Synchronizes both `transport.last_active_line` and `transport.last_active_line_id` so
@@ -3404,6 +3428,8 @@ impl EditorApp {
         {
             self.transport.last_active_line = active_idx;
             self.transport.last_active_line_id = active_sid;
+            // A just-restored project video position wins over this one auto-seek.
+            let keep_restored_pos = std::mem::take(&mut self.transport.keep_restored_video_pos);
             if let Some(idx) = active_idx
                 && let Some(ev) = self
                     .shell
@@ -3427,6 +3453,7 @@ impl EditorApp {
                 }
                 if self.shell.video.auto_scroll_video
                     && !playing
+                    && !keep_restored_pos
                     && let Some((frame, ms)) = self.shell.playback.as_mut().map(|pb| {
                         pb.seek_line_start(s);
                         (pb.current_frame(), pb.current_time_ms())
@@ -3932,12 +3959,8 @@ impl EditorApp {
         let marker_rev = video_doc.non_text_revision();
         let commit = video_doc.commit_id();
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let allow_preview = !using_second || self.visual_drag.is_dragging_second();
-        let preview_rev = if allow_preview {
-            self.visual_drag.multi_preview_rev()
-        } else {
-            0
-        };
+        let allow_preview = self.visual_preview_allowed(using_second);
+        let preview_rev = self.visual_preview_rev_for_video(using_second);
         let frame_cs = self
             .shell
             .playback
@@ -4027,11 +4050,8 @@ impl EditorApp {
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
         let commit = self.active_video_doc().commit_id();
-        let preview_rev = if crate::second_sub_bridge::video_target_is_second(self) {
-            0
-        } else {
-            self.visual_drag.multi_preview_rev()
-        };
+        let preview_rev = self
+            .visual_preview_rev_for_video(crate::second_sub_bridge::video_target_is_second(self));
         let playing = self
             .shell
             .playback
@@ -6614,3 +6634,7 @@ mod w14_6b_transport_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "s2_regressions.rs"]
+mod s2_regressions;

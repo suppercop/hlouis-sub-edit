@@ -1606,6 +1606,8 @@ impl AppShell {
         self.dialogue_timing.clear_video_marker();
         self.playback = None;
         self.video = VideoPanelState::new(0, 0);
+        // The old video's details must not outlive it (the next attach re-syncs them).
+        self.video_details = VideoDetailsInfo::default();
         self.sync_video_prefs();
         self.audio.video_marker_ms = None;
         self.video_tracks.clear();

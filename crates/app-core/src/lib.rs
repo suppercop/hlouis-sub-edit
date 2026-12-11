@@ -449,6 +449,27 @@ pub fn classify_aux_subtitle_path(path: &Path) -> Option<AuxFileKind> {
     None
 }
 
+/// Safe rule for a declared video that no longer exists: the opened video counts as that video only if
+/// it has the same file name (case-insensitive), i.e. the file was moved to another folder. An existing
+/// declared video is only ever matched by its own path.
+fn moved_missing_video(declared: &Path, opened: &Path) -> bool {
+    !declared.exists()
+        && declared
+            .file_name()
+            .zip(opened.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Returns `true` when `a` and `b` name the same video file (equal paths, or the same file after
+/// resolving case, separators and links).
+fn same_video_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 fn sync_folds_to_grid_if_extradata(shell: &mut ui_shell::AppShell) {
     let has_extradata = shell.doc.script().sections.iter().any(|s| {
         matches!(s, Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(ass_core::EXTRADATA_HEADER))
@@ -923,6 +944,9 @@ impl EditorApp {
         if let Some(ref mut sec) = self.second_sub {
             sec.set_active_line_filter(self.shell.grid.model.line_filter());
         }
+        // Last: the saved video view goes to the video linked to this subtitle, which the
+        // remembered-video check above has just opened, queued or kept.
+        dialogs_extra_bridge::apply_pending_project_video_view(self);
     }
 
     /// Completes any post-open indexing / session-lock / hook work that was deferred past the
@@ -994,47 +1018,16 @@ impl EditorApp {
         ) {
             return;
         }
-        let mut candidate: Option<PathBuf> = None;
         let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
         for w in warnings {
             self.notify_status(format!("Project metadata: {w}"));
         }
-        if let Some(ref vf) = links.video_file
-            && !vf.is_empty()
-            && !project::is_aegisub_marker(vf)
-        {
-            let script_dir = sub_path
-                .parent()
-                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
-            let resolved = PathBuf::from(project::resolve_project_path(&script_dir, vf));
-            let resolved = if resolved.is_absolute() {
-                resolved
-            } else if let Some(dir) = sub_path.parent() {
-                dir.join(resolved)
-            } else {
-                resolved
-            };
-            let allowed_remote = !project::is_remote_or_device_path(&resolved)
-                || project::shares_same_unc_root(sub_path, &resolved);
-            if allowed_remote && resolved.exists() {
-                candidate = Some(resolved);
-            } else if !allowed_remote {
-                self.notify_log_only(format!(
-                    "Skipped remote linked video outside subtitle root: {}",
-                    resolved.display()
-                ));
-            }
-        }
-        if candidate.is_none() {
-            let key = sub_path.to_string_lossy().to_string();
-            if let Some(vp) = self.shell.settings.ui_state.recent_video_for_sub.get(&key) {
-                let p = PathBuf::from(vp);
-                let allowed_remote = !project::is_remote_or_device_path(&p)
-                    || project::shares_same_unc_root(sub_path, &p);
-                if allowed_remote && p.exists() {
-                    candidate = Some(p);
-                }
-            }
+        let (candidate, skipped_remote, _) = self.linked_video_candidate(sub_path, &links);
+        if let Some(resolved) = skipped_remote {
+            self.notify_log_only(format!(
+                "Skipped remote linked video outside subtitle root: {}",
+                resolved.display()
+            ));
         }
         if let Some(cand) = candidate
             && self.video_path.as_ref() != Some(&cand)
@@ -1053,6 +1046,88 @@ impl EditorApp {
             } else {
                 self.pending_remembered_video = Some(cand);
             }
+        }
+    }
+
+    /// Resolves the video linked to `sub_path` (`[Aegisub Project Garbage] Video File` first, then
+    /// `recent_video_for_sub`), without side effects. Returns `(candidate, skipped_remote)` where
+    /// `skipped_remote` is a linked video rejected for being a remote/device path outside the
+    /// subtitle's root. The third value is the video the subtitle declares (its `Video File` link, else
+    /// the remembered video), even when that file is missing or was skipped.
+    fn linked_video_candidate(
+        &self,
+        sub_path: &Path,
+        links: &project::ProjectLinks,
+    ) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+        let mut candidate: Option<PathBuf> = None;
+        let mut skipped_remote: Option<PathBuf> = None;
+        let mut declared: Option<PathBuf> = None;
+        if let Some(ref vf) = links.video_file
+            && !vf.is_empty()
+            && !project::is_aegisub_marker(vf)
+        {
+            let script_dir = sub_path
+                .parent()
+                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+            let resolved = PathBuf::from(project::resolve_project_path(&script_dir, vf));
+            let resolved = if resolved.is_absolute() {
+                resolved
+            } else if let Some(dir) = sub_path.parent() {
+                dir.join(resolved)
+            } else {
+                resolved
+            };
+            let allowed_remote = !project::is_remote_or_device_path(&resolved)
+                || project::shares_same_unc_root(sub_path, &resolved);
+            declared = Some(resolved.clone());
+            if allowed_remote && resolved.exists() {
+                candidate = Some(resolved);
+            } else if !allowed_remote {
+                skipped_remote = Some(resolved);
+            }
+        }
+        if candidate.is_none() {
+            let key = sub_path.to_string_lossy().to_string();
+            if let Some(vp) = self.shell.settings.ui_state.recent_video_for_sub.get(&key) {
+                let p = PathBuf::from(vp);
+                let allowed_remote = !project::is_remote_or_device_path(&p)
+                    || project::shares_same_unc_root(sub_path, &p);
+                if declared.is_none() {
+                    declared = Some(p.clone());
+                }
+                if allowed_remote && p.exists() {
+                    candidate = Some(p);
+                }
+            }
+        }
+        (candidate, skipped_remote, declared)
+    }
+
+    /// Returns the video the saved `Video Position` / `Video Zoom Percent` of `sub_path` belong to:
+    /// the video the subtitle declares (even if that file is missing), regardless of the Linked Files
+    /// mode. `None` when the subtitle names no video at all.
+    pub(crate) fn linked_video_for_view_restore(
+        &self,
+        sub_path: &Path,
+        links: &project::ProjectLinks,
+    ) -> Option<PathBuf> {
+        let (candidate, _, declared) = self.linked_video_candidate(sub_path, links);
+        declared.or(candidate)
+    }
+
+    /// Takes the saved project video view (`Video Position`, `Video Zoom Percent`) and returns it only
+    /// when it was saved for the video that is open now; a view saved for another video is dropped,
+    /// never applied.
+    pub(crate) fn take_pending_project_video_view(&mut self) -> (Option<u32>, Option<f64>) {
+        let pos = self.transport.pending_project_video_pos.take();
+        let zoom = self.transport.pending_project_video_zoom.take();
+        let target = self.transport.pending_project_video_target.take();
+        match (target.as_deref(), self.video_path.as_deref()) {
+            // No video is declared (e.g. a file saved by an older build): the first video attached
+            // keeps the view, as before.
+            (None, Some(_)) => (pos, zoom),
+            (Some(t), Some(v)) if same_video_file(t, v) || moved_missing_video(t, v) => (pos, zoom),
+            _ => (None, None),
         }
     }
 
@@ -1342,21 +1417,43 @@ impl EditorApp {
         let mut links = project::read_project_links(self.shell.doc.script());
         links.active_line = self.shell.doc.active_line();
         links.scroll_position = self.shell.doc.active_line();
-        if self.video_path.is_some()
-            && let Some(pb) = self.shell.playback.as_ref()
-        {
-            links.video_position = Some(pb.current_frame());
-            if self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed {
-                links.video_zoom_percent = Some(f64::from(self.shell.video.zoom_tenths) / 1000.0);
-            }
-        }
-        if let Some(new_dir) = dest.and_then(Path::parent).and_then(|p| p.to_str()) {
+        let new_dir = dest.and_then(Path::parent).and_then(|p| p.to_str());
+        if let Some(new_dir) = new_dir {
             let old_dir = self
                 .current_path
                 .as_deref()
                 .and_then(Path::parent)
                 .and_then(|p| p.to_str());
             project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
+        }
+        // The open video's view and its file are written together (after the rebase, so the new link
+        // is not rebased twice); with no video open the existing link/position/zoom stay untouched.
+        if let Some(video) = self.video_path.as_deref()
+            && video.is_absolute()
+            && let Some(pb) = self.shell.playback.as_ref()
+        {
+            links.video_position = Some(pb.current_frame());
+            links.video_zoom_percent = (self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed)
+                .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
+            let script_dir = new_dir.or_else(|| {
+                self.current_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(|p| p.to_str())
+            });
+            let keep_existing = match (links.video_file.as_deref(), script_dir) {
+                (Some(stored), Some(dir)) => same_video_file(
+                    Path::new(&project::resolve_project_path(dir, stored)),
+                    video,
+                ),
+                _ => false,
+            };
+            if !keep_existing && let Some(vs) = video.to_str() {
+                links.video_file = Some(script_dir.map_or_else(
+                    || vs.to_owned(),
+                    |dir| project::make_relative_to_script(dir, vs),
+                ));
+            }
         }
         project::patch_project_garbage(self.shell.doc.script(), &links)
     }
@@ -2767,11 +2864,17 @@ impl EditorApp {
         let time_dirty = self.shell.editbox.has_pending_time_edit();
         let target_is_second = second_sub_bridge::edit_target_is_second(self);
         let main_time_dirty = time_dirty && !target_is_second;
-        let tc = self
-            .shell
-            .playback
-            .as_ref()
-            .map(|pb| pb.timecodes().clone());
+        // Same timecodes the live commit uses: loaded external timecodes first, then the video's.
+        let tc = if time_dirty {
+            self.shell.loaded_timecodes.as_ref().or_else(|| {
+                self.shell
+                    .playback
+                    .as_ref()
+                    .map(playback::PlaybackController::timecodes)
+            })
+        } else {
+            None
+        };
 
         let main_dirty = self.shell.doc.is_dirty()
             || self.shell.doc.amended_text_line().is_some()
@@ -2784,7 +2887,7 @@ impl EditorApp {
             tmp_doc.set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
             if main_time_dirty {
                 let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc.as_ref());
+                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
             }
             if kara_dirty
                 && let Some(ref kara) = self.shell.karaoke
@@ -2818,7 +2921,7 @@ impl EditorApp {
                 let mut tmp_doc = document::DocumentController::new(snap);
                 tmp_doc.set_selection(sec.doc.active_line(), sec.doc.selection());
                 let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc.as_ref());
+                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
                 tmp_doc.snapshot_script_with_pending_amend()
             })
         });
@@ -2833,18 +2936,21 @@ impl EditorApp {
         if !self.shell.editbox.has_pending_time_edit() {
             return false;
         }
-        let tc = self
-            .shell
-            .playback
-            .as_ref()
-            .map(|pb| pb.timecodes().clone());
+        // Same source as every other frame/time conversion: loaded external timecodes first, then
+        // the video's own (field borrows stay disjoint from `editbox` / the documents).
+        let tc = self.shell.loaded_timecodes.as_ref().or_else(|| {
+            self.shell
+                .playback
+                .as_ref()
+                .map(playback::PlaybackController::timecodes)
+        });
         if second_sub_bridge::edit_target_is_second(self)
             && let Some(ref mut sec) = self.second_sub
         {
             let committed = self
                 .shell
                 .editbox
-                .commit_pending_time_field(&mut sec.doc, tc.as_ref());
+                .commit_pending_time_field(&mut sec.doc, tc);
             let _ = self.shell.editbox.last_committed_time_edit.take();
             if committed {
                 sec.sync_index();
@@ -2859,7 +2965,7 @@ impl EditorApp {
         let committed = self
             .shell
             .editbox
-            .commit_pending_time_field(&mut self.shell.doc, tc.as_ref());
+            .commit_pending_time_field(&mut self.shell.doc, tc);
         if committed {
             self.shell.sync_after_editbox_timing_change();
             self.shell

@@ -636,6 +636,9 @@ pub(crate) fn capture_video_frame_rgba(
     if let Some(snap) = app.video.capture_snapshot_rgba(frame, raw) {
         return Ok(snap);
     }
+    // The fallback pixels are in the video's coded orientation, like the buffer length below; the
+    // provider snapshot above is already upright. Rotate to upright, then draw the subtitles and
+    // report the size at that same upright size.
     let w = app.video.width();
     let h = app.video.height();
     let expected_bytes = usize::try_from(w)
@@ -643,22 +646,29 @@ pub(crate) fn capture_video_frame_rgba(
         .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| AppError::Media("video frame dimensions overflow".to_owned()))?;
-    let (mut rgba, needs_compositing) =
+    let (coded_rgba, needs_compositing) =
         read_fallback_frame_rgba(app, frame, w, h, expected_bytes, raw).ok_or_else(|| {
             AppError::Media("current video frame RGBA pixels are unavailable".to_owned())
         })?;
+    let rot_deg = app.effective_display_rotation_deg();
+    let (w, h, mut rgba) = if rot_deg == 0 {
+        (w, h, coded_rgba)
+    } else {
+        crate::sign_tracker_host::rotate_rgba_cw_u8(w, h, coded_rgba, rot_deg)
+    };
     if needs_compositing {
         let tc = app.active_video_timecodes();
         let time_ms = tc.frame_to_time_ms(frame, TimeType::Exact);
+        // Include text still being typed in the edit box, like the live preview does.
         let script = if crate::second_sub_bridge::video_target_is_second(app)
             && let Some(sec) = app.second_sub.as_ref()
         {
-            sec.doc.script()
+            sec.doc.snapshot_script_with_pending_amend()
         } else {
-            app.shell.doc.script()
+            app.shell.doc.snapshot_script_with_pending_amend()
         };
         app.renderer
-            .try_render_over_frame(script, time_ms, w, h, &mut rgba)
+            .try_render_over_frame(&script, time_ms, w, h, &mut rgba)
             .map_err(AppError::Media)?;
     }
     Ok((w, h, rgba))
@@ -1117,6 +1127,17 @@ pub fn report_to_frame_check_rows(report: &FrameCheckReport) -> Vec<FrameCheckRo
     rows
 }
 
+/// Canvas size and script the frame check runs on: the upright video size (what the viewer sees and
+/// the renderer lays out against) and the main script including text still being typed.
+pub(crate) fn frame_check_inputs(app: &EditorApp) -> (u32, u32, ass_core::ScriptFile) {
+    let (uw, uh) = app.upright_video_dimensions();
+    (
+        uw.max(1),
+        uh.max(1),
+        app.shell.doc.snapshot_script_with_pending_amend(),
+    )
+}
+
 pub(crate) fn start_background_frame_check(app: &mut EditorApp, wake: Option<egui::Context>) {
     if app.shell.playback.is_none() {
         app.shell.dialogs.frame_check.video_loaded = false;
@@ -1125,12 +1146,10 @@ pub(crate) fn start_background_frame_check(app: &mut EditorApp, wake: Option<egu
     }
     let tc = app.active_video_timecodes();
     let fc = app.video.frame_count().max(1);
-    let w = app.video.width().max(1);
-    let h = app.video.height().max(1);
+    let (w, h, script) = frame_check_inputs(app);
     let pts_ms: Vec<i64> = (0..fc)
         .map(|f| tc.frame_to_time_ms(f, TimeType::Exact))
         .collect();
-    let script = app.shell.doc.script().clone();
     let doc_inst = app.shell.doc.instance_id();
     let doc_rev = app.shell.doc.revision();
     let video_gen = app.transport.video_gen;

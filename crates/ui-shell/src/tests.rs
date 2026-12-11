@@ -6798,3 +6798,16 @@ fn w19_n1_playback_command_keeps_colour_dialog_open() {
         preview
     );
 }
+
+#[test]
+fn r21_detach_video_clears_the_old_video_details() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.video_details.source_name = "old_episode.mkv".to_owned();
+    shell.video_details.width = 1920;
+    shell.video_details.height = 1080;
+    shell.detach_video();
+    assert_eq!(
+        shell.video_details,
+        ui_dialogs_extra::VideoDetailsInfo::default()
+    );
+}
