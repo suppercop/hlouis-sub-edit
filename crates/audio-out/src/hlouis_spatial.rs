@@ -48,7 +48,9 @@ const FDN_WET_GAIN: f32 = 0.105_925_4; // -19.5 dB
 
 #[inline]
 fn flush_denormal(x: f32) -> f32 {
-    if x.is_finite() && x.abs() >= DENORMAL_FLOOR {
+    // IEEE-754 magnitudes preserve ordering as unsigned bits. A single range
+    // check rejects tiny values and non-finite samples without touching DSP state.
+    if (DENORMAL_FLOOR.to_bits()..f32::INFINITY.to_bits()).contains(&x.abs().to_bits()) {
         x
     } else {
         0.0
@@ -58,8 +60,10 @@ fn flush_denormal(x: f32) -> f32 {
 #[inline]
 fn sanitize_sample(x: f32) -> f32 {
     // Keep 36 dB of headroom, but never feed a corrupt finite spike into delay lines.
-    if x.is_finite() {
-        x.clamp(-64.0, 64.0)
+    if x.abs() <= 64.0 {
+        x
+    } else if x.is_finite() {
+        64.0_f32.copysign(x)
     } else {
         0.0
     }
@@ -1789,6 +1793,37 @@ mod tests {
         assert_eq!(direct_mono.read_f32(0, &mut out_mono), 4);
         assert!(out_mono.iter().all(|&s| s.is_finite() && s.abs() <= 0.999));
         assert_eq!(out_mono[0], out_mono[1]);
+    }
+
+    #[test]
+    fn w19_pcm_guards_match_scalar_reference_bit_for_bit() {
+        let check = |x: f32| {
+            let clean = if x.is_finite() && x.abs() >= DENORMAL_FLOOR {
+                x
+            } else {
+                0.0
+            };
+            let bounded = if x.is_finite() {
+                x.clamp(-64.0, 64.0)
+            } else {
+                0.0
+            };
+            assert_eq!(flush_denormal(x).to_bits(), clean.to_bits());
+            assert_eq!(sanitize_sample(x).to_bits(), bounded.to_bits());
+        };
+        check(f32::NAN);
+        check(-f32::NAN);
+        let mut state = 0x52a3_e18b_u32;
+        for _ in 0..16_384 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            check(f32::from_bits(state));
+        }
+        for limit in [DENORMAL_FLOOR, 64.0, f32::INFINITY, 0.0] {
+            for x in [limit.next_down(), limit, limit.next_up()] {
+                check(x);
+                check(-x);
+            }
+        }
     }
 
     #[test]
