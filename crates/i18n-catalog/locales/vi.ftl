@@ -719,6 +719,7 @@ err-invalid-ass = Không phải tệp phụ đề ASS hợp lệ.
 err-invalid-ass-ssa = Không phải tệp phụ đề ASS/SSA hợp lệ.
 err-microdvd-no-fps = Tệp MicroDVD không có tiêu đề FPS; vui lòng chọn tốc độ khung hình
 err-no-second-subtitle = chưa mở tệp phụ đề thứ hai
+err-second-sub-not-editable = phụ đề thứ hai đang chỉ để tham khảo; hãy chuyển sang chế độ chỉnh sửa trước
 err-write-file = không thể ghi tệp { $path }: { $error }
 err-read-file = không thể đọc tệp { $path }: { $error }
 err-extract-failed = Giải nén thất bại: { $error }

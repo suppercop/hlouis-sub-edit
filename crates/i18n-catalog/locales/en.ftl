@@ -719,6 +719,7 @@ err-invalid-ass = Not a valid ASS subtitle file.
 err-invalid-ass-ssa = Not a valid ASS/SSA subtitle file.
 err-microdvd-no-fps = MicroDVD file has no FPS header; please choose a framerate
 err-no-second-subtitle = no second subtitle is open
+err-second-sub-not-editable = the second subtitle is open for reference only; switch it to edit mode first
 err-write-file = failed to write { $path }: { $error }
 err-read-file = failed to read { $path }: { $error }
 err-extract-failed = Extract failed: { $error }

@@ -697,19 +697,35 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
 }
 
 /// Discovers crash-recovery candidates for the second subtitle using its namespaced `.second` stem.
+///
+/// Only offered after a real unclean end: the lock of this second subtitle was stale, or the
+/// previous session ended uncleanly. A `.second` autosave kept after a clean exit is not a crash.
+/// Only second-subtitle autosave files are returned, never the autosaves of the same file edited
+/// as the main document.
 pub(crate) fn discover_second_sub_recoveries(
     app: &EditorApp,
 ) -> Result<Vec<autosave::RecoveryCandidate>, AppError> {
+    if !(app.second_sub_lock_had_stale || app.previous_session_unclean == Some(true)) {
+        return Ok(Vec::new());
+    }
     let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
     let stem = second_sub_autosave_stem(sec_path, app.second_sub_untitled_seq);
-    discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
+    let mut candidates = discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
         .map(|r| r.candidates)
-        .map_err(|e| AppError::Autosave(e.to_string()))
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
+    candidates.retain(|c| {
+        c.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(autosave::is_second_sub_autosave_filename)
+    });
+    Ok(candidates)
 }
 
 impl EditorApp {
     pub(crate) fn acquire_second_sub_session_lock(&mut self) {
         self.second_sub_session_lock = None;
+        self.second_sub_lock_had_stale = false;
         let Some(sec_path) = self
             .second_sub
             .as_ref()
@@ -719,14 +735,14 @@ impl EditorApp {
             return;
         };
         let stem = namespaced_second_sub_stem(Some(&sec_path), "second_sub");
-        let (lock, _) = match autosave::SessionLock::acquire(&self.autosave_cfg.autosave_dir, &stem)
-        {
-            Ok(acquired) => acquired,
-            Err(err) => {
-                self.push_log_line(format!("ERROR second sub session lock: {err}"));
-                return;
-            }
-        };
+        let (lock, had_stale) =
+            match autosave::SessionLock::acquire(&self.autosave_cfg.autosave_dir, &stem) {
+                Ok(acquired) => acquired,
+                Err(err) => {
+                    self.push_log_line(format!("ERROR second sub session lock: {err}"));
+                    return;
+                }
+            };
         if let Some(other_pid) = lock.other_live_pid() {
             let fname = sec_path
                 .file_name()
@@ -742,6 +758,15 @@ impl EditorApp {
             }
         }
         self.second_sub_session_lock = Some(lock);
+        if had_stale {
+            // The stale lock is consumed by this acquire, so offer the crashed session's autosave
+            // now whatever opened the second subtitle (manual open, per-file prefs, Save As).
+            self.second_sub_lock_had_stale = true;
+            match discover_second_sub_recoveries(self) {
+                Ok(cands) => self.append_unique_recovery_candidates(cands),
+                Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
+            }
+        }
     }
 
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
@@ -1163,6 +1188,20 @@ impl EditorApp {
         self.save_second_subtitle_as_inner(dest, Some((encoding, has_bom)))
     }
 
+    /// Steps every successful second-subtitle save must run once the file is written and the
+    /// controller already records the new path: forget the autosave marker, move the session lock
+    /// when the path changed, remember the per-file prefs and refresh the dirty menu flags.
+    pub(crate) fn finish_second_sub_save(&mut self, path_changed: bool) {
+        if let Some(ref mut sec) = self.second_sub {
+            sec.autosave_enqueued_commit = None;
+        }
+        if path_changed || self.second_sub_session_lock.is_none() {
+            self.acquire_second_sub_session_lock();
+        }
+        save_per_file_prefs(self);
+        update_second_sub_dirty_menu_flags(self);
+    }
+
     fn save_second_subtitle_as_inner(
         &mut self,
         dest: &Path,
@@ -1216,13 +1255,10 @@ impl EditorApp {
             let Some(ref mut sec) = self.second_sub else {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));
             };
-            let res = match encoding_override {
+            match encoding_override {
                 Some((enc, bom)) => sec.save_as_strict(dest, enc, bom),
                 None => sec.save_as(dest),
-            };
-            res.map(|()| {
-                sec.autosave_enqueued_commit = None;
-            })
+            }
         };
         if let Err(e) = save_res {
             if let Some(msg) = autobackup_err {
@@ -1252,11 +1288,7 @@ impl EditorApp {
             }
             return Err(AppError::Document(e.to_string()));
         }
-        if path_changed || self.second_sub_session_lock.is_none() {
-            self.acquire_second_sub_session_lock();
-        }
-        save_per_file_prefs(self);
-        update_second_sub_dirty_menu_flags(self);
+        self.finish_second_sub_save(path_changed);
         let dest_s = dest.display().to_string();
         let saved_msg = self.fmt_msg(
             "status-saved-second-sub",
@@ -1323,6 +1355,7 @@ impl EditorApp {
             let _ = self.shell.editbox.rollback_font_dialog_on(&mut old_sec.doc);
         }
         self.second_sub_session_lock = None;
+        self.second_sub_lock_had_stale = false;
         self.second_sub_last_autosave_ns = 0;
         self.second_sub_close_prompt_open = false;
         self.pending_second_sub_action = None;
@@ -1467,6 +1500,114 @@ mod tests {
                 .is_empty(),
             "recovery from folder A must not collide with same-named second sub in folder B"
         );
+    }
+
+    const H06_ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Invented\n";
+
+    /// Writes `sec.ass`, then a newer autosave named `stem`; returns the second path.
+    fn h06_setup(dir: &Path, stem: &str, stale_lock: Option<&str>) -> (PathBuf, PathBuf) {
+        let autosave_dir = dir.join("autosave");
+        std::fs::create_dir_all(&autosave_dir).expect("mkdir");
+        let sec_path = dir.join("sec.ass");
+        std::fs::write(&sec_path, H06_ASS).expect("write second");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let snap = autosave_dir.join(format!("{stem}.AUTOSAVE.1000-1.ass"));
+        std::fs::write(&snap, H06_ASS).expect("write autosave");
+        if let Some(lock_stem) = stale_lock {
+            std::fs::write(
+                autosave_dir.join(format!("{lock_stem}.session.lock")),
+                "pid=999999999\nstart_time=1\nts=1\n",
+            )
+            .expect("stale lock");
+        }
+        (sec_path, snap)
+    }
+
+    fn h06_app(dir: &Path) -> EditorApp {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.autosave_cfg.autosave_dir = dir.join("autosave");
+        app
+    }
+
+    #[test]
+    fn h06a_clean_exit_leftover_second_autosave_is_not_offered() {
+        let dir = tempdir().expect("tempdir");
+        let sec_probe = dir.path().join("sec.ass");
+        let stem = namespaced_second_sub_stem(Some(&sec_probe), "second_sub");
+        let (sec_path, snap) = h06_setup(dir.path(), &stem, None);
+        let mut app = h06_app(dir.path());
+        app.open_second_subtitle(&sec_path).expect("open second");
+        app.finish_subtitle_open_hooks(&dir.path().join("main.ass"));
+        assert!(
+            app.recovery_candidates.iter().all(|c| c.path != snap),
+            "no crash happened, so no recovery dialog: {:?}",
+            app.recovery_candidates
+        );
+        assert_ne!(
+            app.shell.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::CrashRecovery)
+        );
+    }
+
+    #[test]
+    fn h06a_real_crash_is_offered_whatever_the_order_of_events() {
+        // Stale lock: the second subtitle is opened first (manual open), then the hooks run.
+        let dir = tempdir().expect("tempdir");
+        let sec_probe = dir.path().join("sec.ass");
+        let stem = namespaced_second_sub_stem(Some(&sec_probe), "second_sub");
+        let (sec_path, snap) = h06_setup(dir.path(), &stem, Some(&stem));
+        let mut app = h06_app(dir.path());
+        app.open_second_subtitle(&sec_path).expect("open second");
+        assert!(
+            app.recovery_candidates.iter().any(|c| c.path == snap),
+            "the stale lock is consumed by the open, so it must be offered right away"
+        );
+        app.finish_subtitle_open_hooks(&dir.path().join("main.ass"));
+        assert_eq!(
+            app.recovery_candidates
+                .iter()
+                .filter(|c| c.path == snap)
+                .count(),
+            1,
+            "never offered twice"
+        );
+
+        // Unclean previous session, no stale lock for this file.
+        let dir2 = tempdir().expect("tempdir");
+        let probe2 = dir2.path().join("sec.ass");
+        let stem2 = namespaced_second_sub_stem(Some(&probe2), "second_sub");
+        let (sec2, snap2) = h06_setup(dir2.path(), &stem2, None);
+        let mut app2 = h06_app(dir2.path());
+        app2.previous_session_unclean = Some(true);
+        app2.open_second_subtitle(&sec2).expect("open second");
+        app2.finish_subtitle_open_hooks(&dir2.path().join("main.ass"));
+        assert!(app2.recovery_candidates.iter().any(|c| c.path == snap2));
+    }
+
+    #[test]
+    fn h06b_second_discovery_never_returns_main_autosaves_of_the_same_file() {
+        let dir = tempdir().expect("tempdir");
+        let sec_probe = dir.path().join("sec.ass");
+        let main_stem = autosave::namespaced_doc_stem(Some(&sec_probe), "sec");
+        let (sec_path, main_snap) = h06_setup(dir.path(), &main_stem, None);
+        let second_stem = namespaced_second_sub_stem(Some(&sec_path), "second_sub");
+        let second_snap = dir
+            .path()
+            .join("autosave")
+            .join(format!("{second_stem}.AUTOSAVE.1000-2.ass"));
+        std::fs::write(&second_snap, H06_ASS).expect("write second autosave");
+        let mut app = h06_app(dir.path());
+        app.previous_session_unclean = Some(true);
+        app.open_second_subtitle(&sec_path).expect("open second");
+        let found = discover_second_sub_recoveries(&app).expect("discover");
+        assert!(found.iter().all(|c| c.path != main_snap), "{found:?}");
+        assert!(found.iter().any(|c| c.path == second_snap), "{found:?}");
+        assert!(found.iter().all(|c| {
+            c.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(autosave::is_second_sub_autosave_filename)
+        }));
     }
 
     #[test]

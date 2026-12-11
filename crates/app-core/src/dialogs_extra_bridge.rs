@@ -482,90 +482,40 @@ fn load_with_stamp_meta(
     has_bom: bool,
 ) -> Result<(), AppError> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("srt") {
-            let script = if decoded_text.trim().is_empty() {
-                ScriptFile::new_default()
+        let is_srt = ext.eq_ignore_ascii_case("srt");
+        if is_srt || ext.eq_ignore_ascii_case("ssa") {
+            let (mut script, warnings, format) = if is_srt {
+                if decoded_text.trim().is_empty() {
+                    (
+                        ScriptFile::new_default(),
+                        Vec::new(),
+                        subtitle_formats::SubtitleFormat::Srt,
+                    )
+                } else {
+                    let (parsed, warns) = subtitle_formats::srt::open_srt(decoded_text)
+                        .map_err(|e| AppError::Document(e.to_string()))?;
+                    if parsed.events().count() == 0 {
+                        return Err(AppError::Document(
+                            app.shell
+                                .catalog
+                                .get("err-invalid-srt")
+                                .unwrap_or(
+                                    "Not a valid SubRip (.srt) file: no subtitle timestamps found.",
+                                )
+                                .to_owned(),
+                        ));
+                    }
+                    (parsed, warns, subtitle_formats::SubtitleFormat::Srt)
+                }
             } else {
-                let (parsed, _) = subtitle_formats::srt::open_srt(decoded_text)
+                let (script, warns) = subtitle_formats::ssa::open_ssa(decoded_text)
                     .map_err(|e| AppError::Document(e.to_string()))?;
-                if parsed.events().count() == 0 {
-                    return Err(AppError::Document(
-                        app.shell
-                            .catalog
-                            .get("err-invalid-srt")
-                            .unwrap_or(
-                                "Not a valid SubRip (.srt) file: no subtitle timestamps found.",
-                            )
-                            .to_owned(),
-                    ));
-                }
-                parsed
+                (script, warns, subtitle_formats::SubtitleFormat::Ssa)
             };
-            let mut document = DocumentController::new(script);
-            document.set_encoding_metadata(normalize_encoding_label(encoding), has_bom);
-            app.shell
-                .editbox
-                .rollback_color_dialog_on(&mut app.shell.doc);
-            app.shell
-                .editbox
-                .rollback_font_dialog_on(&mut app.shell.doc);
-            app.clear_second_subtitle_state();
-            app.shell.doc = document;
-            app.on_new_subtitle_doc_loaded();
-            app.transport.invalidate();
-            app.visual_drag.invalidate();
-            app.shell.video.overlay.pending_events.clear();
-            app.spell_sync.reset_keys();
-            app.close_confirmed = false;
-            app.stage1_tracker.reset_lines();
-            app.pending_reconcile = None;
-            app.pending_post_open = None;
-            app.current_path = None;
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("imported");
-            app.shell.script_name = format!("{stem}.ass");
-            app.acquire_session_lock_inner(false);
-            app.sync_ui_from_doc();
-            return Ok(());
-        }
-        if ext.eq_ignore_ascii_case("ssa") {
-            let (script, warns) = subtitle_formats::ssa::open_ssa(decoded_text)
-                .map_err(|e| AppError::Document(e.to_string()))?;
-            for w in warns {
-                let trimmed = w.trim();
-                if !trimmed.is_empty() {
-                    app.push_log_line(format!("WARN  {trimmed}"));
-                }
-            }
-            let mut document = DocumentController::new(script);
-            document.set_encoding_metadata(normalize_encoding_label(encoding), has_bom);
-            app.shell
-                .editbox
-                .rollback_color_dialog_on(&mut app.shell.doc);
-            app.shell
-                .editbox
-                .rollback_font_dialog_on(&mut app.shell.doc);
-            app.clear_second_subtitle_state();
-            app.shell.doc = document;
-            app.on_new_subtitle_doc_loaded();
-            app.transport.invalidate();
-            app.visual_drag.invalidate();
-            app.shell.video.overlay.pending_events.clear();
-            app.spell_sync.reset_keys();
-            app.close_confirmed = false;
-            app.stage1_tracker.reset_lines();
-            app.pending_reconcile = None;
-            app.pending_post_open = None;
-            app.current_path = None;
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("imported");
-            app.shell.script_name = format!("{stem}.ass");
-            app.acquire_session_lock_inner(false);
-            app.sync_ui_from_doc();
+            script.has_bom = has_bom;
+            crate::file_menu::apply_opened_subtitle_script(
+                app, path, stamp, script, format, encoding, warnings,
+            );
             return Ok(());
         }
     }
