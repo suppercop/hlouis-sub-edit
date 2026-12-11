@@ -17,7 +17,7 @@ const MAX_SHAPE_VERTICES: usize = 500_000;
 #[derive(Default)]
 struct SystemFontIndex {
     /// `(family_lower, bold, italic)` -> `Some((path, face_index))` or `None` negative cache hit.
-    faces: HashMap<(String, bool, bool), Option<(PathBuf, u32)>>,
+    faces: HashMap<(String, u16, bool), Option<(PathBuf, u32)>>,
     loaded: HashMap<PathBuf, Arc<Vec<u8>>>,
 }
 
@@ -93,7 +93,7 @@ fn known_font_candidates(family_lower: &str, bold: bool, italic: bool) -> &'stat
 }
 
 #[cfg(windows)]
-fn resolve_via_directwrite(clean: &str, bold: bool, italic: bool) -> Option<(PathBuf, u32)> {
+fn resolve_via_directwrite(clean: &str, weight: u16, italic: bool) -> Option<(PathBuf, u32)> {
     thread_local! {
         static DWRITE_PROVIDER: std::cell::RefCell<Option<fonts_dwrite::DWriteFontProvider>> =
             const { std::cell::RefCell::new(None) };
@@ -104,11 +104,6 @@ fn resolve_via_directwrite(clean: &str, bold: bool, italic: bool) -> Option<(Pat
             *slot = fonts_dwrite::DWriteFontProvider::new().ok();
         }
         let provider = slot.as_ref()?;
-        let weight = if bold {
-            fonts::WEIGHT_BOLD
-        } else {
-            fonts::WEIGHT_NORMAL
-        };
         let spec = fonts::FontSpec::new(clean, weight, italic);
         provider.matched_face(&spec)?.file
     })
@@ -160,10 +155,106 @@ fn read_font_within_dir(
     Some((canon_p, raw))
 }
 
-fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u8>>, u32)> {
+const fn effective_font_weight(bold: bool, bold_weight: Option<i32>) -> u16 {
+    match bold_weight {
+        Some(w) if w >= 100 => {
+            if w > 1000 {
+                1000
+            } else {
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                {
+                    w as u16
+                }
+            }
+        }
+        _ if bold => 700,
+        _ => 400,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemFontProbeOrder {
+    FilenameShortcutsFirst,
+    DirectWriteFirst,
+}
+
+#[inline]
+const fn system_font_probe_order(weight: u16) -> SystemFontProbeOrder {
+    if weight == 400 || weight == 700 {
+        SystemFontProbeOrder::FilenameShortcutsFirst
+    } else {
+        SystemFontProbeOrder::DirectWriteFirst
+    }
+}
+
+fn probe_system_font_shortcuts(
+    lock: &Mutex<SystemFontIndex>,
+    clean: &str,
+    fam_lower: &str,
+    bold: bool,
+    italic: bool,
+    key: &(String, u16, bool),
+) -> Option<(Arc<Vec<u8>>, u32)> {
+    let dirs = system_font_dirs();
+    for dir in &dirs {
+        for cand in known_font_candidates(fam_lower, bold, italic) {
+            let p = dir.join(cand);
+            if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
+                let arc = Arc::new(raw);
+                if let Ok(mut guard) = lock.lock() {
+                    guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
+                    guard.faces.insert(key.clone(), Some((canon_p, 0)));
+                }
+                return Some((arc, 0));
+            }
+        }
+        if !bold && !italic {
+            for ext in ["ttf", "otf", "ttc"] {
+                let p = dir.join(format!("{clean}.{ext}"));
+                if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
+                    let arc = Arc::new(raw);
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
+                        guard.faces.insert(key.clone(), Some((canon_p, 0)));
+                    }
+                    return Some((arc, 0));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn probe_system_font_directwrite(
+    lock: &Mutex<SystemFontIndex>,
+    clean: &str,
+    weight: u16,
+    italic: bool,
+    key: &(String, u16, bool),
+) -> Option<(Arc<Vec<u8>>, u32)> {
+    if let Some((path, face_idx)) = resolve_via_directwrite(clean, weight, italic)
+        && path.is_file()
+        && let Some((arc, idx)) = load_cached_path_uncontended(lock, path.clone(), face_idx)
+    {
+        if let Ok(mut guard) = lock.lock() {
+            guard.faces.insert(key.clone(), Some((path, face_idx)));
+        }
+        return Some((arc, idx));
+    }
+    None
+}
+
+fn load_system_font(
+    family: &str,
+    bold: bool,
+    bold_weight: Option<i32>,
+    italic: bool,
+) -> Option<(Arc<Vec<u8>>, u32)> {
     let clean = safe_font_family(family)?;
     let fam_lower = clean.to_ascii_lowercase();
-    let key = (fam_lower.clone(), bold, italic);
+    let weight = effective_font_weight(bold, bold_weight);
+    let key = (fam_lower.clone(), weight, italic);
     let lock = SYSTEM_FONT_INDEX.get_or_init(|| Mutex::new(SystemFontIndex::default()));
 
     // Phase 1: fast in-memory lookup under brief lock; perform any disk I/O outside lock.
@@ -180,45 +271,29 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
         }
     }
 
-    // Phase 2: uncontended candidate path probing (zero Mutex held during filesystem checks/reads).
-    let dirs = system_font_dirs();
-    for dir in &dirs {
-        for cand in known_font_candidates(&fam_lower, bold, italic) {
-            let p = dir.join(cand);
-            if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
-                let arc = Arc::new(raw);
-                if let Ok(mut guard) = lock.lock() {
-                    guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
-                    guard.faces.insert(key, Some((canon_p, 0)));
-                }
-                return Some((arc, 0));
+    match system_font_probe_order(weight) {
+        SystemFontProbeOrder::FilenameShortcutsFirst => {
+            if let Some(hit) =
+                probe_system_font_shortcuts(lock, clean, &fam_lower, bold, italic, &key)
+            {
+                return Some(hit);
+            }
+            #[cfg(windows)]
+            if let Some(hit) = probe_system_font_directwrite(lock, clean, weight, italic, &key) {
+                return Some(hit);
             }
         }
-        if !bold && !italic {
-            for ext in ["ttf", "otf", "ttc"] {
-                let p = dir.join(format!("{clean}.{ext}"));
-                if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
-                    let arc = Arc::new(raw);
-                    if let Ok(mut guard) = lock.lock() {
-                        guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
-                        guard.faces.insert(key, Some((canon_p, 0)));
-                    }
-                    return Some((arc, 0));
-                }
+        SystemFontProbeOrder::DirectWriteFirst => {
+            #[cfg(windows)]
+            if let Some(hit) = probe_system_font_directwrite(lock, clean, weight, italic, &key) {
+                return Some(hit);
+            }
+            if let Some(hit) =
+                probe_system_font_shortcuts(lock, clean, &fam_lower, bold, italic, &key)
+            {
+                return Some(hit);
             }
         }
-    }
-
-    // Phase 3: DirectWrite targeted lookup (Windows) — zero recursive directory/byte scan.
-    #[cfg(windows)]
-    if let Some((path, face_idx)) = resolve_via_directwrite(clean, bold, italic)
-        && path.is_file()
-        && let Some((arc, idx)) = load_cached_path_uncontended(lock, path.clone(), face_idx)
-    {
-        if let Ok(mut guard) = lock.lock() {
-            guard.faces.insert(key, Some((path, face_idx)));
-        }
-        return Some((arc, idx));
     }
 
     if let Ok(mut guard) = lock.lock() {
@@ -226,7 +301,6 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
     }
     None
 }
-
 type LazyFontCache = Mutex<HashMap<(String, bool, bool), Option<Arc<Vec<u8>>>>>;
 
 #[derive(Clone)]
@@ -271,6 +345,7 @@ impl YutilsFontStore {
         &self,
         font_name: &str,
         bold: bool,
+        bold_weight: Option<i32>,
         italic: bool,
         f: impl FnOnce(&Face<'_>) -> R,
     ) -> Option<R> {
@@ -284,7 +359,7 @@ impl YutilsFontStore {
         {
             return Some(f(&face));
         }
-        if let Some((bytes, face_idx)) = load_system_font(font_name, bold, italic)
+        if let Some((bytes, face_idx)) = load_system_font(font_name, bold, bold_weight, italic)
             && let Ok(face) = Face::parse(&bytes, face_idx)
         {
             return Some(f(&face));
@@ -489,6 +564,7 @@ fn append_rect(out: &mut String, x0: f64, y0: f64, x1: f64, y1: f64) {
 #[allow(clippy::struct_excessive_bools)]
 struct FontSpec {
     bold: bool,
+    bold_weight: Option<i32>,
     italic: bool,
     underline: bool,
     strikeout: bool,
@@ -661,9 +737,13 @@ fn generate_text_shape(
     if text.is_empty() {
         return Ok(String::new());
     }
-    if let Some(res) = fonts.with_face(font_name, spec.bold, spec.italic, |face| {
-        text_to_shape_with_face(face, text, spec)
-    }) {
+    if let Some(res) = fonts.with_face(
+        font_name,
+        spec.bold,
+        spec.bold_weight,
+        spec.italic,
+        |face| text_to_shape_with_face(face, text, spec),
+    ) {
         return res;
     }
     text_to_shape_fallback(text, spec)
@@ -1224,6 +1304,46 @@ fn shape_to_outline(
     Ok(format_cmds(&out))
 }
 
+#[inline]
+const fn ass_bold_is_on(weight: i32) -> bool {
+    weight < 0 || weight == 1 || weight >= 700
+}
+
+fn parse_bold_weight_val(val: &Value) -> Option<i32> {
+    match *val {
+        Value::Boolean(b) => Some(if b { -1 } else { 0 }),
+        Value::Integer(n) =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        }
+        Value::Number(f) if f.is_finite() =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        }
+        _ => None,
+    }
+}
+
+fn read_bold_from_table(tbl: &Table) -> (bool, Option<i32>) {
+    let Ok(v) = tbl.get::<Value>("bold") else {
+        return (false, None);
+    };
+    if let Value::Boolean(b) = v {
+        if let Ok(rw) = tbl.get::<Value>("__bold_weight")
+            && let Some(w) = parse_bold_weight_val(&rw)
+            && b == ass_bold_is_on(w)
+        {
+            return (b, Some(w));
+        }
+        (b, Some(if b { -1 } else { 0 }))
+    } else {
+        let w = parse_bold_weight_val(&v);
+        (w.is_some_and(ass_bold_is_on), w)
+    }
+}
+
 fn parse_bool_or_num(val: &Value) -> bool {
     match *val {
         Value::Boolean(b) => b,
@@ -1249,9 +1369,7 @@ fn parse_font_spec_and_name(
         let name = tbl
             .raw_get::<String>("fontname")
             .unwrap_or_else(|_| "Arial".to_owned());
-        let tbl_bold = tbl
-            .raw_get::<Value>("bold")
-            .is_ok_and(|v| parse_bool_or_num(&v));
+        let (tbl_bold, tbl_bold_weight) = read_bold_from_table(tbl);
         let tbl_italic = tbl
             .raw_get::<Value>("italic")
             .is_ok_and(|v| parse_bool_or_num(&v));
@@ -1268,7 +1386,10 @@ fn parse_font_spec_and_name(
         return (
             name,
             FontSpec {
-                bold: bold.map_or(tbl_bold, parse_bool_or_num),
+                bold: bold
+                    .and_then(parse_bold_weight_val)
+                    .map_or(tbl_bold, ass_bold_is_on),
+                bold_weight: bold.and_then(parse_bold_weight_val).or(tbl_bold_weight),
                 italic: italic.map_or(tbl_italic, parse_bool_or_num),
                 underline: underline.map_or(tbl_ul, parse_bool_or_num),
                 strikeout: strikeout.map_or(tbl_so, parse_bool_or_num),
@@ -1289,7 +1410,10 @@ fn parse_font_spec_and_name(
     (
         name,
         FontSpec {
-            bold: bold.is_some_and(parse_bool_or_num),
+            bold: bold
+                .and_then(parse_bold_weight_val)
+                .is_some_and(ass_bold_is_on),
+            bold_weight: bold.and_then(parse_bold_weight_val),
             italic: italic.is_some_and(parse_bool_or_num),
             underline: underline.is_some_and(parse_bool_or_num),
             strikeout: strikeout.is_some_and(parse_bool_or_num),
@@ -1866,9 +1990,13 @@ pub(crate) fn install_yutils(
             let store_ext = store_for_decode.clone();
             let text_extents = lua.create_function(move |_, text: String| {
                 let (w, h, d, el) = store_ext
-                    .with_face(&fn_name_ext, spec.bold, spec.italic, |face| {
-                        measure_with_face(face, &text, spec)
-                    })
+                    .with_face(
+                        &fn_name_ext,
+                        spec.bold,
+                        spec.bold_weight,
+                        spec.italic,
+                        |face| measure_with_face(face, &text, spec),
+                    )
                     .unwrap_or_else(|| {
                         let s = spec.size.max(1.0);
                         let sx = spec.xscale / 100.0;
@@ -1941,5 +2069,28 @@ mod w14_tests {
         let hit = read_font_within_dir(&allowed, &inside).expect("inside font");
         assert_eq!(hit.1, b"OKFONT");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn system_font_probe_order_uses_shortcuts_only_for_400_and_700() {
+        assert_eq!(
+            system_font_probe_order(400),
+            SystemFontProbeOrder::FilenameShortcutsFirst
+        );
+        assert_eq!(
+            system_font_probe_order(700),
+            SystemFontProbeOrder::FilenameShortcutsFirst
+        );
+        for weight in [100, 200, 300, 350, 500, 600, 800, 900, 1000] {
+            assert_eq!(
+                system_font_probe_order(weight),
+                SystemFontProbeOrder::DirectWriteFirst,
+                "weight {weight} must ask DirectWrite before filename shortcuts"
+            );
+        }
+        assert_eq!(effective_font_weight(false, None), 400);
+        assert_eq!(effective_font_weight(true, None), 700);
+        assert_eq!(effective_font_weight(false, Some(300)), 300);
+        assert_eq!(effective_font_weight(true, Some(900)), 900);
     }
 }

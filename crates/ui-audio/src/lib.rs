@@ -3479,8 +3479,9 @@ pub fn show_audio_panel_with_snap(
                                     let chars = syl.text.chars().count();
                                     k.set_active_syllable(idx);
                                     if ctrl_held {
-                                        if chars >= 2
-                                            && k.split_at(idx, chars / 2).is_ok()
+                                        if let Some(split_off) =
+                                            k.snap_split_char_offset(idx, chars / 2)
+                                            && k.split_at(idx, split_off).is_ok()
                                             && state.auto_commit
                                         {
                                             action = Some(AudioPanelAction::KaraokeCommit);
@@ -5310,7 +5311,8 @@ pub fn show_audio_panel_with_snap(
                 if chars >= 2
                     && glyph_char >= 1
                     && glyph_char < chars
-                    && k.split_at(idx, glyph_char).is_ok()
+                    && let Some(split_off) = k.snap_split_char_offset(idx, glyph_char)
+                    && k.split_at(idx, split_off).is_ok()
                 {
                     if let Some((ns, ne)) = k.play_syllable_range(idx) {
                         state.pending_karaoke_play = Some(TimeRangeMs {

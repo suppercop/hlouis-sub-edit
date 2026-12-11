@@ -1725,7 +1725,11 @@ fn create_style_lua_table(lua: &Lua, style: &AssStyle) -> Result<Table, KaraErro
     let _ = tbl.raw_set("color2", normalize_style_color(style.secondary_colour()));
     let _ = tbl.raw_set("color3", normalize_style_color(style.outline_colour()));
     let _ = tbl.raw_set("color4", normalize_style_color(style.back_colour()));
-    let _ = tbl.raw_set("bold", style.bold() != 0);
+    let bold_w = style.bold();
+    let _ = tbl.raw_set("bold", bold_w < 0 || bold_w == 1 || bold_w >= 700);
+    if bold_w != 0 && bold_w != -1 {
+        let _ = tbl.raw_set("__bold_weight", bold_w);
+    }
     let _ = tbl.raw_set("italic", style.italic() != 0);
     let _ = tbl.raw_set("underline", style.underline() != 0);
     let _ = tbl.raw_set("strikeout", style.strike_out() != 0);

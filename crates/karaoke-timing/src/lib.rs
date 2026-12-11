@@ -507,6 +507,14 @@ impl KaraokeTimingController {
                 || (byte_offset >= 3
                     && bytes[byte_offset - 1] == 0x8D
                     && bytes[byte_offset - 3..byte_offset] == [0xE2, 0x80, 0x8D])
+                || (is_regional_indicator(next_ch)
+                    && syl.text[..byte_offset]
+                        .chars()
+                        .rev()
+                        .take_while(|c| is_regional_indicator(*c))
+                        .count()
+                        % 2
+                        == 1)
             {
                 return Err(split_at_offset_err(index, char_offset, true));
             }
@@ -539,6 +547,82 @@ impl KaraokeTimingController {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// Returns the nearest valid character split offset strictly inside syllable `index`
+    /// around `target_char`, treating base + combining marks, ZWJ sequences,
+    /// regional-indicator pairs, skin tones, and `\N`/`\n`/`\h` escapes as single units.
+    /// Ties go to the left; returns `None` if the syllable has no inner boundary.
+    #[must_use]
+    pub fn snap_split_char_offset(&self, index: usize, target_char: usize) -> Option<usize> {
+        let syl = self.syllables.get(index)?;
+        let text = &syl.text;
+        if text.is_ascii() {
+            let len = text.len();
+            if len < 2 {
+                return None;
+            }
+            let bytes = text.as_bytes();
+            let target = target_char.clamp(1, len - 1);
+            let is_valid = |off: usize| -> bool {
+                off > 0
+                    && off < len
+                    && !(bytes[off - 1] == b'\\' && matches!(bytes[off], b'N' | b'n' | b'h'))
+            };
+            if is_valid(target) {
+                return Some(target);
+            }
+            if is_valid(target - 1) {
+                return Some(target - 1);
+            }
+            if is_valid(target + 1) {
+                return Some(target + 1);
+            }
+            return None;
+        }
+
+        let mut best_left: Option<usize> = None;
+        let mut best_right: Option<usize> = None;
+        let mut prev_was_backslash = false;
+        let mut prev_was_zwj = false;
+        let mut ri_run: usize = 0;
+
+        for (char_idx, ch) in text.chars().enumerate() {
+            if char_idx > 0 {
+                let invalid = (prev_was_backslash && matches!(ch, 'N' | 'n' | 'h'))
+                    || is_combining_mark(ch)
+                    || prev_was_zwj
+                    || (is_regional_indicator(ch) && ri_run % 2 == 1);
+                if !invalid {
+                    if char_idx <= target_char {
+                        best_left = Some(char_idx);
+                    } else {
+                        best_right = Some(char_idx);
+                        break;
+                    }
+                }
+            }
+            prev_was_backslash = ch == '\\';
+            prev_was_zwj = ch == '\u{200D}';
+            if is_regional_indicator(ch) {
+                ri_run += 1;
+            } else {
+                ri_run = 0;
+            }
+        }
+
+        match (best_left, best_right) {
+            (Some(l), Some(r)) => {
+                if target_char - l <= r - target_char {
+                    Some(l)
+                } else {
+                    Some(r)
+                }
+            }
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
     }
 
     /// Joins syllables `start_index..=end_index` into one syllable (delegates to
@@ -751,6 +835,10 @@ impl KaraokeTimingController {
         }
     }
 }
+#[inline]
+const fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
 
 #[inline]
 const fn is_combining_mark(ch: char) -> bool {
@@ -769,6 +857,62 @@ const fn is_combining_mark(ch: char) -> bool {
             | '\u{1F3FB}'..='\u{1F3FF}'
             | '\u{E0100}'..='\u{E01EF}'
             | '\u{200D}'
+            | '\u{1160}'..='\u{11FF}'
+            | '\u{D7B0}'..='\u{D7FF}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{0EB1}'
+            | '\u{0EB4}'..='\u{0EBC}'
+            | '\u{0EC8}'..='\u{0ECD}'
+            | '\u{17B4}'..='\u{17D3}'
+            | '\u{17DD}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0981}'..='\u{0983}'
+            | '\u{09BC}'
+            | '\u{09BE}'..='\u{09C4}'
+            | '\u{09C7}'..='\u{09C8}'
+            | '\u{09CB}'..='\u{09CD}'
+            | '\u{09D7}'
+            | '\u{09E2}'..='\u{09E3}'
+            | '\u{0A01}'..='\u{0A03}'
+            | '\u{0A3C}'
+            | '\u{0A3E}'..='\u{0A4D}'
+            | '\u{0A51}'
+            | '\u{0A70}'..='\u{0A71}'
+            | '\u{0A75}'
+            | '\u{0A81}'..='\u{0A83}'
+            | '\u{0ABC}'
+            | '\u{0ABE}'..='\u{0ACD}'
+            | '\u{0AE2}'..='\u{0AE3}'
+            | '\u{0B01}'..='\u{0B03}'
+            | '\u{0B3C}'
+            | '\u{0B3E}'..='\u{0B4D}'
+            | '\u{0B55}'..='\u{0B57}'
+            | '\u{0B62}'..='\u{0B63}'
+            | '\u{0B82}'
+            | '\u{0BBE}'..='\u{0BCD}'
+            | '\u{0BD7}'
+            | '\u{0C00}'..='\u{0C04}'
+            | '\u{0C3C}'
+            | '\u{0C3E}'..='\u{0C56}'
+            | '\u{0C62}'..='\u{0C63}'
+            | '\u{0C81}'..='\u{0C83}'
+            | '\u{0CBC}'
+            | '\u{0CBE}'..='\u{0CD6}'
+            | '\u{0CE2}'..='\u{0CE3}'
+            | '\u{0D00}'..='\u{0D03}'
+            | '\u{0D3B}'..='\u{0D4E}'
+            | '\u{0D57}'
+            | '\u{0D62}'..='\u{0D63}'
+            | '\u{0D81}'..='\u{0D83}'
+            | '\u{0DCA}'
+            | '\u{0DCF}'..='\u{0DDF}'
+            | '\u{0DF2}'..='\u{0DF3}'
+            | '\u{102B}'..='\u{103E}'
     )
 }
 
@@ -1211,5 +1355,72 @@ mod tests {
         assert_matches_full_rebuild(&ctrl_conv);
         assert_eq!(ctrl_conv.boundaries_ms(), &[0, 300, 800]);
         assert_eq!(ctrl_conv.rebuild_text(), r"{\kt30}A{\kt80}B");
+    }
+    #[test]
+    fn t05_split_at_rejects_flag_emoji_jamo_sea_indic_and_marks() {
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(600),
+            "{\\k100}\u{1F1EF}\u{1F1F5}\u{1F1FA}\u{1F1F8}{\\k100}\u{1100}\u{1161}\u{11A8}{\\k100}\u{0E01}\u{0E49}{\\k100}\u{0EA5}\u{0EC8}{\\k100}\u{1780}\u{17B6}{\\k100}\u{0915}\u{093E}",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        assert!(
+            ctrl.split_at(0, 1).is_err(),
+            "must not split inside flag emoji pair"
+        );
+        assert!(
+            ctrl.split_at(0, 3).is_err(),
+            "must not split inside second flag emoji pair"
+        );
+        assert!(ctrl.split_at(1, 1).is_err(), "must not split Hangul L|V");
+        assert!(ctrl.split_at(1, 2).is_err(), "must not split Hangul LV|T");
+        assert!(
+            ctrl.split_at(2, 1).is_err(),
+            "must not split Thai base|tone"
+        );
+        assert!(ctrl.split_at(3, 1).is_err(), "must not split Lao base|tone");
+        assert!(
+            ctrl.split_at(4, 1).is_err(),
+            "must not split Khmer base|vowel"
+        );
+        assert!(
+            ctrl.split_at(5, 1).is_err(),
+            "must not split Indic base|vowel"
+        );
+        ctrl.split_at(0, 2)
+            .expect("split between two flag emojis must succeed");
+        assert_eq!(ctrl.syllable(0).expect("s0").text, "\u{1F1EF}\u{1F1F5}");
+        assert_eq!(ctrl.syllable(1).expect("s1").text, "\u{1F1FA}\u{1F1F8}");
+    }
+    #[test]
+    fn t05_snap_split_char_offset_handles_clusters_ties_and_single_units() {
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(800),
+            "{\\k100}a\u{0301}b{\\k100}a\u{0301}{\\k100}x\\Ny{\\k100}\\N{\\k100}\u{1F469}\u{200D}\u{1F52C}z{\\k100}\u{1F44D}\u{1F3FD}w{\\k100}\u{1F1EF}\u{1F1F5}\u{1F1FA}\u{1F1F8}{\\k100}ab\\Ncd",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        // 0: "a\\u{0301}b" -> valid inner boundary is only 2
+        assert_eq!(ctrl.snap_split_char_offset(0, 1), Some(2));
+        // 1: "a\\u{0301}" -> single grapheme, no inner boundary
+        assert_eq!(ctrl.snap_split_char_offset(1, 1), None);
+        // 2: "x\\Ny" (x, \, N, y): valid boundaries are 1 (x|\Ny) and 3 (x\N|y). Target 2 ties -> left = 1!
+        assert_eq!(ctrl.snap_split_char_offset(2, 2), Some(1));
+        // 3: "\\N" -> single unit, no inner boundary
+        assert_eq!(ctrl.snap_split_char_offset(3, 1), None);
+        // 4: ZWJ sequence (3 chars) + "z" -> valid boundary is 3
+        assert_eq!(ctrl.snap_split_char_offset(4, 1), Some(3));
+        assert_eq!(ctrl.snap_split_char_offset(4, 2), Some(3));
+        // 5: Skin tone (2 chars) + "w" -> valid boundary is 2
+        assert_eq!(ctrl.snap_split_char_offset(5, 1), Some(2));
+        // 6: Two flag emojis -> valid boundary is 2; target 1 ties between none on left and 2 on right -> 2; target 3 ties between 2 on left and none on right -> 2
+        assert_eq!(ctrl.snap_split_char_offset(6, 1), Some(2));
+        assert_eq!(ctrl.snap_split_char_offset(6, 3), Some(2));
+        // 7: ASCII "ab\\Ncd" (a, b, \, N, c, d): target 3 is inside \N, ties between 2 (ab|\Ncd) and 4 (ab\N|cd) -> left = 2
+        assert_eq!(ctrl.snap_split_char_offset(7, 3), Some(2));
+        let off = ctrl.snap_split_char_offset(0, 1).expect("snap");
+        ctrl.split_at(0, off).expect("split at snapped offset");
+        assert_eq!(ctrl.syllable(0).expect("s0").text, "a\u{0301}");
+        assert_eq!(ctrl.syllable(1).expect("s1").text, "b");
     }
 }

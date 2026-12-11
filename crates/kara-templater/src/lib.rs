@@ -2296,8 +2296,9 @@ impl KaraTemplater {
                                             if let Ok(fs) = tbl.raw_get::<f64>("fontsize") {
                                                 tmp.set_fontsize(fs);
                                             }
-                                            if let Ok(v) = tbl.raw_get::<Value>("bold") {
-                                                tmp.set_bold(lua_style_flag(&v));
+                                            if let Ok(v) = tbl.get::<Value>("bold") {
+                                                let raw = tbl.get::<Value>("__bold_weight").ok();
+                                                tmp.set_bold(lua_style_bold(&v, raw.as_ref()));
                                             }
                                             if let Ok(v) = tbl.raw_get::<Value>("italic") {
                                                 tmp.set_italic(lua_style_flag(&v));
@@ -2408,6 +2409,49 @@ impl KaraTemplater {
 }
 
 // Furigana style auto-synthesis removed per W18-UI-16.
+
+#[inline]
+const fn ass_bold_is_on(weight: i32) -> bool {
+    weight < 0 || weight == 1 || weight >= 700
+}
+
+#[inline]
+fn lua_style_bold(val: &Value, raw_weight: Option<&Value>) -> i32 {
+    match *val {
+        Value::Boolean(b) => {
+            if let Some(rw) = raw_weight {
+                let raw = match *rw {
+                    Value::Integer(i) => i32::try_from(i).ok(),
+                    Value::Number(f) if f.is_finite() =>
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        Some(f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+                    }
+                    _ => None,
+                };
+                if let Some(w) = raw
+                    && b == ass_bold_is_on(w)
+                {
+                    return w;
+                }
+            }
+            if b { -1 } else { 0 }
+        }
+        Value::Integer(n) => {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+        }
+        Value::Number(f) if f.is_finite() => {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+            }
+        }
+        _ => 0,
+    }
+}
 
 #[inline]
 fn lua_style_flag(val: &Value) -> i32 {
@@ -4119,8 +4163,30 @@ fn append_without_linebreaks(s: &str, out: &mut String) {
 
 /// Preserves non-karaoke override tags belonging to syllable `target_syl_i` when `keeptags` is set,
 /// syncing multi-highlight `#`/`＃` segments with `karaskel` and stripping `|furigana` suffixes.
+#[inline]
+fn append_extracted_tag_blocks(src: &str, dst: &mut String) {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(rel) = bytes[i + 1..].iter().position(|&c| c == b'}')
+        {
+            dst.push_str(&src[i..=i + 1 + rel]);
+            i += rel + 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out: &mut String) {
+    #[derive(Clone, Copy)]
+    enum TagTarget {
+        PendingFirst,
+        Prev,
+        Cur,
+    }
     if target_syl_i == 0 {
         out.push_str(stripped);
         return;
@@ -4128,115 +4194,189 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
     let bytes = raw_line.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
-    let mut logical_syl = 0usize;
-    let mut in_k_seg = false;
-    let mut seg_buf = String::with_capacity(32);
-    let mut seg_plain = String::with_capacity(32);
+    let mut syl_counter = 1usize;
+    let mut have_started = true;
+    let mut cur_has_k = false;
+    let mut prev_syl_num: Option<usize> = None;
+    let mut prev_buf = String::with_capacity(32);
+    let mut pending_first_tags = String::new();
+    let mut cur_buf = String::with_capacity(32);
+    let mut cur_plain = String::with_capacity(32);
     let mut saw_pipe = false;
 
-    let mut finalize_seg =
-        |logical_syl: &mut usize, seg_buf: &mut String, seg_plain: &mut String| -> bool {
-            let trimmed = seg_plain.trim();
-            let is_hash = *logical_syl > 0 && (trimmed == "#" || trimmed == "＃");
-            if !is_hash {
-                *logical_syl += 1;
-                if *logical_syl == target_syl_i {
-                    out.push_str(seg_buf);
-                    return true;
-                }
+    let mut flush_cur = |syl_counter: &mut usize,
+                         cur_has_k: &mut bool,
+                         prev_syl_num: &mut Option<usize>,
+                         prev_buf: &mut String,
+                         pending_first_tags: &mut String,
+                         cur_buf: &mut String,
+                         cur_plain: &mut String,
+                         saw_pipe: &mut bool|
+     -> bool {
+        if !*cur_has_k {
+            cur_buf.clear();
+            cur_plain.clear();
+            *saw_pipe = false;
+            return false;
+        }
+        let trimmed = cur_plain.trim();
+        if prev_syl_num.is_some() && (trimmed == "#" || trimmed == "＃") {
+            if prev_syl_num.is_some() {
+                append_extracted_tag_blocks(cur_buf, prev_buf);
+            } else {
+                append_extracted_tag_blocks(cur_buf, pending_first_tags);
             }
-            seg_buf.clear();
-            seg_plain.clear();
-            false
-        };
+            cur_buf.clear();
+            cur_plain.clear();
+            *saw_pipe = false;
+            *cur_has_k = false;
+            return false;
+        }
+        if *prev_syl_num == Some(target_syl_i) {
+            out.push_str(prev_buf);
+            return true;
+        }
+        prev_buf.clear();
+        if *syl_counter == 1 && !pending_first_tags.is_empty() {
+            prev_buf.push_str(pending_first_tags);
+            pending_first_tags.clear();
+        }
+        prev_buf.push_str(cur_buf);
+        *prev_syl_num = Some(*syl_counter);
+        *syl_counter += 1;
+        cur_buf.clear();
+        cur_plain.clear();
+        *saw_pipe = false;
+        *cur_has_k = false;
+        false
+    };
 
     while pos < len {
         if bytes[pos] == b'{' {
             if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
                 let block = &raw_line[pos + 1..pos + 1 + rel_close];
-                let block_has_k = block.split('\\').skip(1).any(is_k_tag_prefix);
-                let mut wrote_brace = false;
+                let mut wrote_target: Option<TagTarget> = None;
                 for part in block.split('\\').skip(1) {
                     if is_k_tag_prefix(part) {
-                        if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain)
+                        if let Some(t) = wrote_target.take() {
+                            match t {
+                                TagTarget::PendingFirst => pending_first_tags.push('}'),
+                                TagTarget::Prev => prev_buf.push('}'),
+                                TagTarget::Cur => cur_buf.push('}'),
+                            }
+                        }
+                        if have_started
+                            && flush_cur(
+                                &mut syl_counter,
+                                &mut cur_has_k,
+                                &mut prev_syl_num,
+                                &mut prev_buf,
+                                &mut pending_first_tags,
+                                &mut cur_buf,
+                                &mut cur_plain,
+                                &mut saw_pipe,
+                            )
                         {
                             return;
                         }
-                        if wrote_brace {
-                            seg_buf.push('}');
-                            wrote_brace = false;
+                        if part.starts_with("kt") {
+                            have_started = false;
+                            cur_has_k = false;
+                        } else {
+                            have_started = true;
+                            cur_has_k = true;
+                            saw_pipe = false;
                         }
-                        if in_k_seg {
-                            seg_buf.clear();
-                            seg_plain.clear();
-                        }
-                        in_k_seg = true;
-                        saw_pipe = false;
                         continue;
                     }
                     if part.starts_with('-') {
                         continue;
                     }
-                    if in_k_seg || (logical_syl == 0 && target_syl_i == 1 && block_has_k) {
-                        if !wrote_brace {
-                            seg_buf.push('{');
-                            wrote_brace = true;
-                        }
-                        seg_buf.push('\\');
-                        seg_buf.push_str(part);
+                    let target = if cur_has_k {
+                        TagTarget::Cur
+                    } else if prev_syl_num.is_some() {
+                        TagTarget::Prev
+                    } else {
+                        TagTarget::PendingFirst
+                    };
+                    let dst = match target {
+                        TagTarget::PendingFirst => &mut pending_first_tags,
+                        TagTarget::Prev => &mut prev_buf,
+                        TagTarget::Cur => &mut cur_buf,
+                    };
+                    if wrote_target.is_none() {
+                        dst.push('{');
+                        wrote_target = Some(target);
                     }
+                    dst.push('\\');
+                    dst.push_str(part);
                 }
-                if wrote_brace {
-                    seg_buf.push('}');
+                if let Some(t) = wrote_target {
+                    match t {
+                        TagTarget::PendingFirst => pending_first_tags.push('}'),
+                        TagTarget::Prev => prev_buf.push('}'),
+                        TagTarget::Cur => cur_buf.push('}'),
+                    }
                 }
                 pos += rel_close + 2;
                 continue;
             }
-            // Unclosed `{`: treat the remainder as literal text instead of looping forever.
-            if in_k_seg {
-                let rem = &raw_line[pos..];
-                seg_plain.push_str(rem);
-                if !saw_pipe {
-                    if let Some(pipe_idx) = rem.find('|') {
-                        seg_buf.push_str(&rem[..pipe_idx]);
-                    } else {
-                        seg_buf.push_str(rem);
-                    }
+            let rem = &raw_line[pos..];
+            cur_plain.push_str(rem);
+            if !saw_pipe {
+                if let Some(pipe_idx) = rem.find('|') {
+                    cur_buf.push_str(&rem[..pipe_idx]);
+                } else {
+                    cur_buf.push_str(rem);
                 }
             }
+            have_started = true;
             break;
         }
         let next_open = bytes[pos..]
             .iter()
             .position(|&c| c == b'{')
             .map_or(len, |r| pos + r);
-        if in_k_seg {
-            let chunk = &raw_line[pos..next_open];
-            seg_plain.push_str(chunk);
-            if !saw_pipe {
-                if let Some(pipe_idx) = chunk.find('|') {
-                    seg_buf.push_str(&chunk[..pipe_idx]);
-                    saw_pipe = true;
-                } else {
-                    seg_buf.push_str(chunk);
-                }
+        let chunk = &raw_line[pos..next_open];
+        cur_plain.push_str(chunk);
+        if !saw_pipe {
+            if let Some(pipe_idx) = chunk.find('|') {
+                cur_buf.push_str(&chunk[..pipe_idx]);
+                saw_pipe = true;
+            } else {
+                cur_buf.push_str(chunk);
             }
         }
+        have_started = true;
         pos = next_open;
     }
 
-    if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain) {
+    if have_started
+        && flush_cur(
+            &mut syl_counter,
+            &mut cur_has_k,
+            &mut prev_syl_num,
+            &mut prev_buf,
+            &mut pending_first_tags,
+            &mut cur_buf,
+            &mut cur_plain,
+            &mut saw_pipe,
+        )
+    {
         return;
     }
-    out.push_str(stripped);
+    if prev_syl_num == Some(target_syl_i) {
+        out.push_str(&prev_buf);
+    } else {
+        out.push_str(stripped);
+    }
 }
-
 #[inline]
 fn is_k_tag_prefix(part: &str) -> bool {
     let b = part.as_bytes();
     let mut i = match b.first() {
         Some(b'k') => match b.get(1) {
-            Some(b'f' | b'o') => 2,
+            Some(b'f' | b'o' | b't') => 2,
             _ => 1,
         },
         Some(b'K') => 1,

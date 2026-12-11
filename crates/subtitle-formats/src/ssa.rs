@@ -906,7 +906,12 @@ pub fn write_ssa(script: &ScriptFile) -> String {
         let sec = ass_color_to_ssa(st.secondary_colour());
         let tert = ass_color_to_ssa(st.outline_colour());
         let back = ass_color_to_ssa(st.back_colour());
-        let bold = if st.bold() != 0 { -1 } else { 0 };
+        let bold_w = st.bold();
+        let bold = if bold_w < 0 || bold_w == 1 || bold_w >= 700 {
+            -1
+        } else {
+            0
+        };
         let italic = if st.italic() != 0 { -1 } else { 0 };
         let align = ass_to_ssa_alignment(st.alignment());
         let _ = write!(

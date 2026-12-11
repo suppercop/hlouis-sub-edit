@@ -1859,6 +1859,51 @@ fn read_opt_finite_f64(tbl: &Table, key: &str) -> mlua::Result<Option<f64>> {
     }
 }
 
+fn read_bold_from_lua_table(tbl: &Table) -> i32 {
+    let Ok(v) = tbl.get::<Value>("bold") else {
+        return 0;
+    };
+    match v {
+        Value::Boolean(b) => {
+            let raw = tbl
+                .get::<Value>("__bold_weight")
+                .ok()
+                .and_then(|rw| match rw {
+                    Value::Integer(i) => i32::try_from(i).ok(),
+                    Value::Number(f) if f.is_finite() =>
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        Some(f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+                    }
+                    _ => None,
+                });
+            match raw {
+                Some(w) if b == (w < 0 || w == 1 || w >= 700) => w,
+                _ => {
+                    if b {
+                        -1
+                    } else {
+                        0
+                    }
+                }
+            }
+        }
+        Value::Integer(i) => {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+        }
+        Value::Number(f) if f.is_finite() => {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn style_table_to_ass_style(tbl: &Table) -> mlua::Result<AssStyle> {
     let mut st = AssStyle::default();
     if let Ok(Value::String(s)) = tbl.get::<Value>("name") {
@@ -1870,12 +1915,7 @@ fn style_table_to_ass_style(tbl: &Table) -> mlua::Result<AssStyle> {
     if let Some(v) = read_opt_finite_f64(tbl, "fontsize")? {
         st.set_fontsize(v);
     }
-    if let Ok(v) = tbl.get::<Value>("bold") {
-        let on = matches!(v, Value::Boolean(true))
-            || matches!(v, Value::Integer(i) if i != 0)
-            || matches!(v, Value::Number(f) if f != 0.0);
-        st.set_bold(if on { -1 } else { 0 });
-    }
+    st.set_bold(read_bold_from_lua_table(tbl));
     if let Ok(v) = tbl.get::<Value>("italic") {
         let on = matches!(v, Value::Boolean(true))
             || matches!(v, Value::Integer(i) if i != 0)

@@ -1679,15 +1679,19 @@ fn flush_syl(
         prev.kdur = prev.duration / 10;
         prev.highlights_range.end = u32::try_from(hl_end).unwrap_or(u32::MAX);
         out.text_arena.truncate(*cur_text_start);
+        let mut contiguous = true;
         if let Some(fx) = pending_fx.take() {
             resolve_pending_fx(out, fx, cur_fx_range);
+            if !fx.is_empty() {
+                contiguous = false;
+            }
         }
         *cur_ms = end_time;
         *cur_dur_ms = 0;
         *cur_has_k = false;
         *cur_hl_start = hl_end;
         *cur_text_start = out.text_arena.len();
-        return true;
+        return contiguous;
     }
 
     let mut contiguous = true;
