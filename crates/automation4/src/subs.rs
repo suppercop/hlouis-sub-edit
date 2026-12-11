@@ -812,7 +812,11 @@ pub(crate) fn style_to_lua(lua: &Lua, st: &AssStyle) -> mlua::Result<Value> {
     tbl.raw_set("color2", st.secondary_colour())?;
     tbl.raw_set("color3", st.outline_colour())?;
     tbl.raw_set("color4", st.back_colour())?;
-    tbl.raw_set("bold", st.bold() != 0)?;
+    let bold_w = st.bold();
+    tbl.raw_set("bold", ass_bold_is_on(bold_w))?;
+    if bold_w != 0 && bold_w != -1 {
+        tbl.raw_set("__bold_weight", bold_w)?;
+    }
     tbl.raw_set("italic", st.italic() != 0)?;
     tbl.raw_set("underline", st.underline() != 0)?;
     tbl.raw_set("strikeout", st.strike_out() != 0)?;
@@ -1001,6 +1005,42 @@ fn val_to_usize(v: &Value, min_val: usize) -> Option<usize> {
     }
 }
 
+#[inline]
+const fn ass_bold_is_on(weight: i32) -> bool {
+    weight < 0 || weight == 1 || weight >= 700
+}
+
+fn read_bold_i32<const USE_GET: bool>(tbl: &Table, default: i32) -> mlua::Result<i32> {
+    match tbl_field::<USE_GET>(tbl, "bold")? {
+        Value::Boolean(b) => {
+            if let Ok(raw_val) = tbl_field::<USE_GET>(tbl, "__bold_weight") {
+                let raw = match raw_val {
+                    Value::Integer(i) => Some(clamp_i32(i)),
+                    Value::Number(f) if f.is_finite() =>
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        Some(f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+                    }
+                    _ => None,
+                };
+                if let Some(w) = raw
+                    && b == ass_bold_is_on(w)
+                {
+                    return Ok(w);
+                }
+            }
+            Ok(if b { -1 } else { 0 })
+        }
+        Value::Integer(i) => Ok(clamp_i32(i)),
+        Value::Number(f) if f.is_finite() =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Ok(f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        }
+        _ => Ok(default),
+    }
+}
+
 fn read_flag_i32<const USE_GET: bool>(tbl: &Table, key: &str, default: i32) -> mlua::Result<i32> {
     match tbl_field::<USE_GET>(tbl, key)? {
         Value::Boolean(b) => Ok(if b { -1 } else { 0 }),
@@ -1082,7 +1122,7 @@ fn parse_lua_line_table_inner<const USE_GET: bool>(
             st.set_secondary_colour(read_str::<USE_GET>(tbl, "color2", "&H000000FF")?);
             st.set_outline_colour(read_str::<USE_GET>(tbl, "color3", "&H00000000")?);
             st.set_back_colour(read_str::<USE_GET>(tbl, "color4", "&H00000000")?);
-            st.set_bold(read_flag_i32::<USE_GET>(tbl, "bold", 0)?);
+            st.set_bold(read_bold_i32::<USE_GET>(tbl, 0)?);
             st.set_italic(read_flag_i32::<USE_GET>(tbl, "italic", 0)?);
             st.set_underline(read_flag_i32::<USE_GET>(tbl, "underline", 0)?);
             st.set_strike_out(read_flag_i32::<USE_GET>(tbl, "strikeout", 0)?);

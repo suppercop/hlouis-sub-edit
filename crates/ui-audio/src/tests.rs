@@ -6544,3 +6544,125 @@ fn w18_ui_11_karaoke_click_and_arrows_preserve_full_line_markers_and_trailing_bo
         .expect("active violet wash after ArrowRight");
     assert!((ta_wash.left() - 180.0).abs() <= 2.0 && (ta_wash.width() - 120.0).abs() <= 2.0);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn t05_ctrl_click_split_respects_auto_commit() {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_cs(0));
+    ev.set_end(AssTime::from_cs(200));
+    ev.set_text(r"{\k100}tada{\k100}boutto");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(10_000);
+    state.karaoke_mode = true;
+    state.auto_commit = false;
+    state.viewport.scroll_to_ms(0.0, true);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    for _ in 0..2 {
+        let _ = run_karaoke_panel_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut state,
+            &mut karaoke,
+            &markers,
+            &pal,
+            &cat,
+        );
+    }
+
+    let ctrl_click = |x: f32, pressed: bool| egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(Pos2::new(x, 80.0)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(x, 80.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Default::default()
+    };
+
+    // 1) auto_commit=false: Ctrl+click on syllable 0 splits locally WITHOUT KaraokeCommit.
+    let x0 = state.viewport.ms_to_x(500);
+    let act_off_press = run_karaoke_panel_frame(
+        &ctx,
+        ctrl_click(x0, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let act_off_rel = run_karaoke_panel_frame(
+        &ctx,
+        ctrl_click(x0, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(
+        karaoke.syllable_count(),
+        3,
+        "Ctrl+click must split syllable"
+    );
+    assert_ne!(
+        act_off_press,
+        Some(AudioPanelAction::KaraokeCommit),
+        "auto_commit=false must NOT emit KaraokeCommit on press"
+    );
+    assert_ne!(
+        act_off_rel,
+        Some(AudioPanelAction::KaraokeCommit),
+        "auto_commit=false must NOT emit KaraokeCommit on release"
+    );
+
+    // 2) auto_commit=true: Ctrl+click on syllable 2 ("boutto") splits AND emits KaraokeCommit.
+    state.auto_commit = true;
+    let x2 = state.viewport.ms_to_x(1_500);
+    let act_on_press = run_karaoke_panel_frame(
+        &ctx,
+        ctrl_click(x2, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let act_on_rel = run_karaoke_panel_frame(
+        &ctx,
+        ctrl_click(x2, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(
+        karaoke.syllable_count(),
+        4,
+        "Ctrl+click must split syllable 2"
+    );
+    assert!(
+        act_on_press == Some(AudioPanelAction::KaraokeCommit)
+            || act_on_rel == Some(AudioPanelAction::KaraokeCommit),
+        "auto_commit=true must emit KaraokeCommit"
+    );
+}

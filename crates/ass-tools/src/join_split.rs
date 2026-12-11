@@ -497,7 +497,18 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             leading_tags = syl.tags;
             continue;
         }
-        let text = if leading_tags.is_empty() && syl.tags.is_empty() {
+        let text = if syl.has_inline_tags() {
+            let mut t = String::with_capacity(
+                leading_tags.len() + syl.tags.len() + syl.text.len() + syl.inline_tags_byte_len(),
+            );
+            if !leading_tags.is_empty() {
+                t.push_str(&leading_tags);
+                leading_tags.clear();
+            }
+            t.push_str(&syl.tags);
+            syl.write_text_into(&mut t);
+            t
+        } else if leading_tags.is_empty() && syl.tags.is_empty() {
             syl.text
         } else {
             let mut t = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
@@ -1057,5 +1068,41 @@ mod tests {
         assert!(evs[0].text().starts_with("{=7}"));
         assert!(!evs[1].text().starts_with("{=7}"));
         assert_ne!(evs[0].stable_id(), evs[1].stable_id());
+    }
+
+    #[test]
+    fn h15_split_by_karaoke_preserves_mid_syllable_inline_tags() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(80),
+                r"{\k40}ab{\b1}cd{\k40}ef",
+            ));
+        let cmd = split_line(&script, 0, SplitMode::ByKaraoke).expect("split");
+        cmd.apply(&mut script).expect("apply");
+        let texts: Vec<_> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec![r"ab{\b1}cd", "ef"]);
+
+        // Leading tags + multiple inline tags + UTF-8 multibyte text via split_selected_by_karaoke.
+        let mut multi = ScriptFile::new_default();
+        multi
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(90),
+                r"{\an8}{\k40}Thử{\b1}nghiệm{\i1}{\k50}{\c&H00FF00&}nhanh",
+            ));
+        let sel = BTreeSet::from([0]);
+        split_selected_by_karaoke(&multi, &sel)
+            .expect("split multi")
+            .apply(&mut multi)
+            .expect("apply multi");
+        let multi_texts: Vec<_> = multi.events().map(AssEvent::text).collect();
+        assert_eq!(
+            multi_texts,
+            vec![r"{\an8}Thử{\b1}nghiệm{\i1}", r"{\c&H00FF00&}nhanh"]
+        );
     }
 }

@@ -1863,3 +1863,244 @@ fn template_char_preserves_syl_and_template_once_runs_once() {
     assert_eq!(sc_fx[0].text(), "a:ab:a-a");
     assert_eq!(sc_fx[1].text(), "b:ab:b-b");
 }
+
+#[test]
+fn h14a_keeptags_pre_k_tag_balanced_braces_and_kt() {
+    // 1) Aegisub 3.5.1 karaskel/kara-templater: tags placed before `\k` in `{\b1\k20}` belong to
+    //    the preceding syllable (`a{\b1}`) when a syllable is already open, with balanced braces.
+    let ass1 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags noblank,\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k30}}a{{\\b1\\k20}}b\n",
+        base_header()
+    );
+    let (s1, r1) = run_ass_both(&ass1);
+    assert_eq!(r1.generated_fx_lines, 2);
+    let fx1 = fx_lines(&s1);
+    assert_eq!(fx1[0].text(), r"a{\b1}");
+    assert_eq!(fx1[1].text(), "b");
+
+    // 2) `\k` first, `\k` middle, `\k` last in one block, targeting syl 1, middle, and last.
+    let ass2 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags,\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\b1\\k20\\i1\\k30\\u1\\k40\\s1}}x{{\\k20}}y\n",
+        base_header()
+    );
+    let (s2, r2) = run_ass_both(&ass2);
+    let fx2 = fx_lines(&s2);
+    assert_eq!(r2.generated_fx_lines, 5);
+    assert_eq!(fx2[0].text(), "");
+    assert_eq!(fx2[1].text(), r"{\b1}{\i1}");
+    assert_eq!(fx2[2].text(), r"{\u1}");
+    assert_eq!(fx2[3].text(), r"{\s1}x");
+    assert_eq!(fx2[4].text(), "y");
+
+    // 3) `\kt` recognized as a karaoke tag in keeptags mode.
+    let ass3 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags noblank,\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k30}}a{{\\b1\\kt100\\k20}}b\n",
+        base_header()
+    );
+    let (s3, r3) = run_ass_both(&ass3);
+    assert_eq!(r3.generated_fx_lines, 2);
+    let fx3 = fx_lines(&s3);
+    assert_eq!(fx3[0].text(), r"a{\b1}");
+    assert_eq!(fx3[1].text(), "b");
+}
+
+#[test]
+fn h16_kara_templater_bold_weight_threshold_and_text_extents() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    struct BoldRecordingExtents(Rc<RefCell<Vec<i32>>>);
+    impl TextExtents for BoldRecordingExtents {
+        fn extents(&self, style: &AssStyle, text: &str) -> TextMetric {
+            self.0.borrow_mut().push(style.bold());
+            MonoExtents.extents(style, text)
+        }
+    }
+
+    let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Light300,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,300,-1,-1,-1,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Bold700,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,700,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Light300,,0,0,0,code once,assert(type(styles[\"Light300\"].bold) == \"boolean\" and styles[\"Light300\"].bold == false, \"300 must be false\"); assert(styles[\"Bold700\"].bold == true, \"700 must be true\"); assert(styles[\"Light300\"].italic and styles[\"Light300\"].underline and styles[\"Light300\"].strikeout); Yutils.decode.create_font(styles[\"Light300\"]).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontA\", 300).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontB\", 700).text_extents(\"Hi\")
+Comment: 0,0:00:00.00,0:00:00.00,Light300,,0,0,0,template line,!aegisub.text_extents(line.styleref, \"Hi\")!
+Dialogue: 0,0:00:01.00,0:00:02.00,Light300,,0,0,0,karaoke,{\\k50}ab
+";
+
+    let mut script = parse_ass(ass).value;
+    let seen_bold = Rc::new(RefCell::new(Vec::new()));
+    let extents = BoldRecordingExtents(Rc::clone(&seen_bold));
+    let seen_yutils_bold = Arc::new(Mutex::new(Vec::new()));
+    let seen_yutils_bold_cb = Arc::clone(&seen_yutils_bold);
+
+    let engine = KaraTemplater::new(EngineConfig {
+        font_loader: Some(Arc::new(move |_fam, bold, _italic| {
+            seen_yutils_bold_cb.lock().expect("lock").push(bold);
+            None
+        })),
+        ..EngineConfig::default()
+    });
+    let report = engine.apply(&mut script, &extents).expect("apply");
+
+    assert_eq!(report.generated_fx_lines, 1);
+    assert!(
+        seen_bold.borrow().iter().all(|&b| b == 300),
+        "all text_extents calls must receive bold=300, got {:?}",
+        *seen_bold.borrow()
+    );
+    assert_eq!(
+        seen_yutils_bold.lock().expect("lock").as_slice(),
+        &[false, false, true]
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn h14a_kt_matches_karaskel_and_preserves_all_tags_property() {
+    let fixed_cases = [
+        r"{\k30}a{\kt100\b1\k20}b",
+        r"{\k30}a{\kt100}{\b1}{\k20}b",
+        r"{\k30}a{\kt100}b{\k20}c",
+    ];
+
+    let strip_braces_and_furi = |s: &str| -> String {
+        let mut out = String::new();
+        let mut i = 0usize;
+        let bytes = s.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'{'
+                && let Some(rel) = bytes[i + 1..].iter().position(|&c| c == b'}')
+            {
+                i += rel + 2;
+                continue;
+            }
+            let ch = s[i..].chars().next().expect("char");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    };
+
+    let check_balanced_braces = |s: &str| {
+        let mut depth = 0i32;
+        for ch in s.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "unmatched '}}' in {s:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unclosed '{{' in {s:?}");
+    };
+
+    let verify_line = |raw_line: &str| {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                raw_line,
+            ));
+        let ks = karaskel::preprocess_script(&script, &MonoExtents, true);
+        let line = &ks.lines[0];
+        let syls = ks.line_syllables(line);
+        let mut all_out = Vec::with_capacity(syls.len());
+        for syl in syls {
+            let mut out = String::new();
+            let stripped = ks.syllable_text(syl);
+            append_syl_with_tags(raw_line, syl.i, stripped, &mut out);
+            check_balanced_braces(&out);
+            assert!(
+                !out.contains(r"\kt"),
+                "\\kt leaked into {out:?} from {raw_line:?}"
+            );
+            assert_eq!(
+                strip_braces_and_furi(&out),
+                stripped,
+                "stripped text mismatch for syl {} on {raw_line:?}: out={out:?}",
+                syl.i
+            );
+            all_out.push(out);
+        }
+        // Check non-karaoke override tags (\b1, \i1) appear the exact same total number of times
+        let count_tag = |src: &str, needle: &str| src.matches(needle).count();
+        if syls.iter().any(|s| s.i > 0) {
+            let joined = all_out.join("");
+            assert_eq!(
+                count_tag(&joined, r"\b1"),
+                count_tag(raw_line, r"\b1"),
+                "\\b1 count mismatch for {raw_line:?}: {all_out:?}"
+            );
+            assert_eq!(
+                count_tag(&joined, r"\i1"),
+                count_tag(raw_line, r"\i1"),
+                "\\i1 count mismatch for {raw_line:?}: {all_out:?}"
+            );
+        }
+    };
+
+    for case in fixed_cases {
+        verify_line(case);
+    }
+
+    // Seeded property test (LCG) across random orders of \k, \kf, \K, \ko, \kt, \b1, \i1, text, #, |furigana
+    let mut seed: u64 = 0x5EED_14A0_CAFE_BABEu64;
+    let mut next_u32 = || -> u32 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+    let k_tags = [r"\k20", r"\kf30", r"\K25", r"\ko15", r"\kt120"];
+    let style_tags = [r"\b1", r"\i1"];
+    let texts = ["a", "bc", "d|fu", "#", "e|ri", ""];
+
+    for _case in 0..200 {
+        let mut line = String::new();
+        let n_tokens = 2 + (next_u32() % 8) as usize;
+        for _ in 0..n_tokens {
+            match next_u32() % 4 {
+                0 => {
+                    // Override block with 1..=3 tags
+                    line.push('{');
+                    let n_inner = 1 + (next_u32() % 3) as usize;
+                    for _ in 0..n_inner {
+                        if next_u32().is_multiple_of(2) {
+                            let kt = k_tags[(next_u32() as usize) % k_tags.len()];
+                            line.push_str(kt);
+                        } else {
+                            let st = style_tags[(next_u32() as usize) % style_tags.len()];
+                            line.push_str(st);
+                        }
+                    }
+                    line.push('}');
+                }
+                1 | 2 => {
+                    let t = texts[(next_u32() as usize) % texts.len()];
+                    line.push_str(t);
+                }
+                _ => {
+                    let kt = k_tags[(next_u32() as usize) % k_tags.len()];
+                    line.push('{');
+                    line.push_str(kt);
+                    line.push('}');
+                }
+            }
+        }
+        verify_line(&line);
+    }
+}

@@ -94,6 +94,31 @@ impl KaraokeSyllable {
         self.text = text.into();
         self.extra = None;
     }
+
+    #[inline]
+    pub(crate) fn has_inline_tags(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|e| !e.inline_tags.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn inline_tags_byte_len(&self) -> usize {
+        self.extra
+            .as_ref()
+            .map_or(0, |e| e.inline_tags.iter().map(|(_, t)| t.len()).sum())
+    }
+
+    #[inline]
+    pub(crate) fn write_text_into(&self, out: &mut String) {
+        if let Some(ref ext) = self.extra
+            && !ext.inline_tags.is_empty()
+        {
+            write_text_with_inline_tags(out, &self.text, &ext.inline_tags);
+        } else if !self.text.is_empty() {
+            out.push_str(&self.text);
+        }
+    }
 }
 
 /// Parses an ASS event `Text` into karaoke syllables.
@@ -563,7 +588,7 @@ fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: 
             continue;
         }
         let est_len = 16 + syl.tags.len() + syl.text.len();
-        if est_len <= buf.len() && syl.extra.as_ref().is_none_or(|e| e.inline_tags.is_empty()) {
+        if est_len <= buf.len() && !syl.has_inline_tags() {
             if bpos + est_len > buf.len() {
                 if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
                     out.push_str(s);
@@ -596,13 +621,7 @@ fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: 
             if !syl.tags.is_empty() {
                 out.push_str(&syl.tags);
             }
-            if let Some(ref ext) = syl.extra
-                && !ext.inline_tags.is_empty()
-            {
-                write_text_with_inline_tags(out, &syl.text, &ext.inline_tags);
-            } else if !syl.text.is_empty() {
-                out.push_str(&syl.text);
-            }
+            syl.write_text_into(out);
         }
     }
     if bpos > 0
