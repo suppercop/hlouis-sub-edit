@@ -163,7 +163,8 @@ jobs:
           fi
           TARGET_NAME="${{ matrix.target }}"
           TITLE="[fuzz] Crash in ${TARGET_NAME} (${CRASH_HASH})"
-          EXISTING=$(gh issue list --state open --label fuzz --limit 200 --json title --jq --arg title "${TITLE}" --arg prefix "[fuzz] Crash in ${TARGET_NAME} (${CRASH_HASH})" '[.[] | select(.title == $title or (.title | startswith($prefix)))] | length')
+          ISSUES_JSON=$(gh issue list --state open --label fuzz --limit 200 --json title)
+          EXISTING=$(printf '%s\n' "${ISSUES_JSON}" | jq --arg title "${TITLE}" --arg prefix "[fuzz] Crash in ${TARGET_NAME} (${CRASH_HASH})" '[.[] | select(.title == $title or (.title | startswith($prefix)))] | length')
           if [ "${EXISTING}" = "0" ]; then
             gh label create fuzz --description "Fuzzer crash" --color d73a4a --force >/dev/null 2>&1 || true
             BODY=$(printf 'Nightly fuzzing found a crash in `%s` (crash artifact hash `%s`).\n\nWorkflow run: %s/%s/actions/runs/%s\n\nDownload the `fuzz-crash-%s-%s` artifact to reproduce locally with:\n```bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer %s <crash-file>\n```\n' \
