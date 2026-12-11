@@ -109,6 +109,12 @@ fn populate_seeds(root: &Path) {
         "tpl.ass",
         b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,x = 1 + 2\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!{\\pos($x,$y)}\n",
     );
+    write_seed(
+        root,
+        "fuzz_template_doctor",
+        "backtick.ass",
+        b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,x = `a`\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,`\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,return (`)\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,a.`b`\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!(`)!\n",
+    );
 
     write_seed(
         root,

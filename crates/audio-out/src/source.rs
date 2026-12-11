@@ -373,6 +373,19 @@ impl PrefetchState {
         }
     }
 
+    /// Drops an unserved hint when priming gives up but `start_frame` already lies inside the ring.
+    ///
+    /// Playback can then start from the buffered frames and the worker keeps extending them, so a
+    /// leftover hint would later rewind the ring behind the playback position. A hint outside the
+    /// ring is kept: the worker still has to seek there. Call only while `priming` blocks RT reads.
+    fn drop_hint_inside_window(&self, start_frame: u64) {
+        let r = self.stream_read_pos.load(Ordering::Acquire);
+        let w = self.stream_write_pos.load(Ordering::Acquire);
+        if start_frame >= r && start_frame < w {
+            self.clear_stale_hint();
+        }
+    }
+
     fn reset_ring_to(&self, target_frame: u64) {
         let cur = self.active_gen.load(Ordering::Relaxed);
         let odd = (cur + 1) | 1;
@@ -533,18 +546,22 @@ impl PrefetchingPcmSource {
                     *guard = Some(thread::current());
                 }
                 let _ = ready_tx.send(());
+                let mut active_hint: Option<(u64, u64)> = None;
                 while !st.stop.load(Ordering::Acquire) {
                     let filled = {
                         let Ok(_wguard) = st.writer_lock.lock() else {
                             break;
                         };
-                        let mut processed_hint_seq: Option<u64> = None;
                         let rt_gen = st.rt_seek_gen.load(Ordering::Acquire);
-                        let hint = st
-                            .hint_state
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.frame.take().map(|target| (target, g.seq)));
+                        let hint = st.hint_state.lock().ok().and_then(|mut g| {
+                            let target = g.frame.take()?;
+                            let seq = g.seq;
+                            if let Some((_, prev_seq)) = active_hint.take() {
+                                g.done_seq = g.done_seq.max(prev_seq);
+                                st.hint_cv.notify_all();
+                            }
+                            Some((target, seq))
+                        });
                         if let Some((target, seq)) = hint {
                             if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
                                 st.rt_ack_gen.store(rt_gen, Ordering::Release);
@@ -556,19 +573,35 @@ impl PrefetchingPcmSource {
                             } else if target > r {
                                 st.advance_read_pos_to(target);
                             }
-                            processed_hint_seq = Some(seq);
+                            active_hint = Some((target, seq));
                         } else if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
+                            if let Some((_, prev_seq)) = active_hint.take()
+                                && let Ok(mut guard) = st.hint_state.lock()
+                            {
+                                guard.done_seq = guard.done_seq.max(prev_seq);
+                                st.hint_cv.notify_all();
+                            }
                             let target = st.rt_seek_frame.load(Ordering::Acquire);
                             st.reset_ring_to(target);
                             st.rt_ack_gen.store(rt_gen, Ordering::Release);
                         }
 
                         let filled = st.fill_ahead(&mut scratch);
-                        if let Some(seq) = processed_hint_seq
-                            && let Ok(mut guard) = st.hint_state.lock()
-                        {
-                            guard.done_seq = guard.done_seq.max(seq);
-                            st.hint_cv.notify_all();
+                        if let Some((target, seq)) = active_hint {
+                            let total = st.inner.total_frames();
+                            let min_ready = st.min_ready_frames(target, total);
+                            let r = st.stream_read_pos.load(Ordering::Acquire);
+                            let w = st.stream_write_pos.load(Ordering::Acquire);
+                            let target_met = target >= total
+                                || r > target
+                                || w >= target.saturating_add(min_ready);
+                            if target_met || !filled || st.stop.load(Ordering::Acquire) {
+                                if let Ok(mut guard) = st.hint_state.lock() {
+                                    guard.done_seq = guard.done_seq.max(seq);
+                                    st.hint_cv.notify_all();
+                                }
+                                active_hint = None;
+                            }
                         }
                         filled
                     };
@@ -595,6 +628,12 @@ impl PrefetchingPcmSource {
                     } else {
                         thread::park();
                     }
+                }
+                if let Some((_, seq)) = active_hint
+                    && let Ok(mut guard) = st.hint_state.lock()
+                {
+                    guard.done_seq = guard.done_seq.max(seq);
+                    st.hint_cv.notify_all();
                 }
             })
             .ok();
@@ -750,8 +789,11 @@ impl PcmSource for PrefetchingPcmSource {
 
     fn prefetch_hint(&self, start_frame: u64) {
         if let Ok(mut guard) = self.state.hint_state.try_lock() {
+            let prev_seq = guard.seq;
             guard.frame = Some(start_frame);
-            guard.seq = guard.seq.wrapping_add(1);
+            guard.seq = prev_seq.wrapping_add(1);
+            guard.done_seq = guard.done_seq.max(prev_seq);
+            self.state.hint_cv.notify_all();
         }
         self.state.unpark_worker();
     }
@@ -779,13 +821,16 @@ impl PcmSource for PrefetchingPcmSource {
                 self.state.unpark_worker_blocking();
                 return false;
             };
+            let prev_seq = guard.seq;
             guard.frame = Some(start_frame);
-            guard.seq = guard.seq.wrapping_add(1);
+            guard.seq = prev_seq.wrapping_add(1);
+            guard.done_seq = guard.done_seq.max(prev_seq);
+            self.state.hint_cv.notify_all();
             guard.seq
         };
         self.state.unpark_worker_blocking();
         if max_wait.is_zero() {
-            self.state.clear_stale_hint();
+            self.state.drop_hint_inside_window(start_frame);
             return self.has_buffered_frame(start_frame);
         }
         let deadline = Instant::now() + max_wait;
@@ -804,7 +849,7 @@ impl PcmSource for PrefetchingPcmSource {
             }
         }
         drop(guard);
-        self.state.clear_stale_hint();
+        self.state.drop_hint_inside_window(start_frame);
         if !self.has_buffered_frame(start_frame) && self.state.try_prime_chunk_sync(start_frame) {
             self.state.unpark_worker_blocking();
         }
@@ -1181,5 +1226,238 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         reader.join().expect("reader join");
+    }
+
+    #[test]
+    fn t4_prime_for_play_zero_wait_does_not_drop_seek_while_worker_busy() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GatedSource {
+            gate_hit: Mutex<bool>,
+            gate_open: Mutex<bool>,
+            gate_cv: Condvar,
+            saw_target: Mutex<bool>,
+            saw_target_cv: Condvar,
+            calls_after_release: AtomicUsize,
+        }
+        impl PcmSource for GatedSource {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn total_frames(&self) -> u64 {
+                200_000
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                if start_frame == 4096 {
+                    {
+                        let mut hit = self.gate_hit.lock().expect("gate_hit");
+                        *hit = true;
+                        self.gate_cv.notify_all();
+                    }
+                    let mut open = self.gate_open.lock().expect("gate_open");
+                    while !*open {
+                        open = self.gate_cv.wait(open).expect("gate_wait");
+                    }
+                }
+                if start_frame == 100_000 {
+                    let mut saw = self.saw_target.lock().expect("saw_target");
+                    *saw = true;
+                    self.saw_target_cv.notify_all();
+                } else if start_frame > 4096 && *self.gate_open.lock().expect("gate_open2") {
+                    self.calls_after_release.fetch_add(1, Ordering::Relaxed);
+                }
+                let req = out.len() / 2;
+                out[..req * 2].fill(0.25);
+                req
+            }
+        }
+
+        let src = Arc::new(GatedSource {
+            gate_hit: Mutex::new(false),
+            gate_open: Mutex::new(false),
+            gate_cv: Condvar::new(),
+            saw_target: Mutex::new(false),
+            saw_target_cv: Condvar::new(),
+            calls_after_release: AtomicUsize::new(0),
+        });
+        let pf = PrefetchingPcmSource::new(Arc::clone(&src) as Arc<dyn PcmSource>);
+
+        // Wait deterministically until worker is inside read_f32(4096, ...) holding writer_lock.
+        {
+            let mut hit = src.gate_hit.lock().expect("gate_hit");
+            while !*hit {
+                hit = src.gate_cv.wait(hit).expect("wait hit");
+            }
+        }
+
+        // Issue prime_for_play with max_wait = 0 while worker is busy.
+        let primed = pf.prime_for_play(100_000, Duration::ZERO);
+        assert!(!primed, "cannot be primed while worker holds writer_lock");
+
+        // Release the worker; it must pick up the pending 100_000 seek instead of dropping it.
+        {
+            let mut open = src.gate_open.lock().expect("gate_open");
+            *open = true;
+            src.gate_cv.notify_all();
+        }
+
+        let mut saw = src.saw_target.lock().expect("saw_target");
+        let res = src
+            .saw_target_cv
+            .wait_timeout_while(saw, Duration::from_secs(2), |s| !*s)
+            .expect("wait target");
+        saw = res.0;
+        assert!(
+            *saw,
+            "worker must process pending seek to 100_000 (calls_after_release={})",
+            src.calls_after_release.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn t4_worker_waits_until_min_ready_frames_buffered_before_waking_prime_for_play() {
+        struct SmallChunkGatedSource {
+            hit: Mutex<bool>,
+            open_flag: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl PcmSource for SmallChunkGatedSource {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn total_frames(&self) -> u64 {
+                200_000
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                if start_frame == 4096 {
+                    {
+                        let mut hit = self.hit.lock().expect("hit");
+                        *hit = true;
+                        self.cv.notify_all();
+                    }
+                    let mut open = self.open_flag.lock().expect("open_flag");
+                    while !*open {
+                        open = self.cv.wait(open).expect("gate_wait");
+                    }
+                }
+                // Return only 512 frames per call (< min_ready_frames = 4096).
+                let req = (out.len() / 2).min(512);
+                out[..req * 2].fill(0.5);
+                req
+            }
+        }
+
+        let src = Arc::new(SmallChunkGatedSource {
+            hit: Mutex::new(false),
+            open_flag: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let pf = Arc::new(PrefetchingPcmSource::new(
+            Arc::clone(&src) as Arc<dyn PcmSource>
+        ));
+
+        {
+            let mut hit = src.hit.lock().expect("hit");
+            while !*hit {
+                hit = src.cv.wait(hit).expect("wait hit");
+            }
+        }
+
+        let pf_waiter = Arc::clone(&pf);
+        let waiter =
+            std::thread::spawn(move || pf_waiter.prime_for_play(100_000, Duration::from_secs(2)));
+
+        // Wait until prime_for_play has posted its hint before opening the gate.
+        loop {
+            let g = pf.state.hint_state.lock().expect("hint");
+            if g.frame == Some(100_000) {
+                break;
+            }
+            drop(g);
+            std::thread::yield_now();
+        }
+        {
+            let mut open = src.open_flag.lock().expect("open_flag");
+            *open = true;
+            src.cv.notify_all();
+        }
+
+        assert!(
+            waiter.join().expect("waiter join"),
+            "prime_for_play must not wake before min_ready_frames (4096) are buffered"
+        );
+    }
+
+    #[test]
+    fn t4_timed_out_hint_inside_buffered_window_never_rewinds_playback() {
+        struct Gated {
+            hit: Mutex<bool>,
+            open: Mutex<bool>,
+            cv: Condvar,
+            rereads: std::sync::atomic::AtomicUsize,
+        }
+        impl PcmSource for Gated {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn total_frames(&self) -> u64 {
+                200_000
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                if start_frame == 4096 {
+                    *self.hit.lock().expect("hit") = true;
+                    self.cv.notify_all();
+                    let mut open = self.open.lock().expect("open");
+                    while !*open {
+                        open = self.cv.wait(open).expect("wait open");
+                    }
+                }
+                if start_frame == 2048 {
+                    self.rereads.fetch_add(1, Ordering::Relaxed);
+                }
+                out.fill(0.25);
+                out.len() / 2
+            }
+        }
+        let src = Arc::new(Gated {
+            hit: Mutex::new(false),
+            open: Mutex::new(false),
+            cv: Condvar::new(),
+            rereads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let pf = PrefetchingPcmSource::new(Arc::clone(&src) as Arc<dyn PcmSource>);
+        {
+            let mut hit = src.hit.lock().expect("hit");
+            while !*hit {
+                hit = src.cv.wait(hit).expect("wait hit");
+            }
+        }
+        // Frames 0..4096 are buffered and the worker is decoding 4096.. : frame 2048 is playable now
+        // although fewer than `min_ready_frames` are buffered, so priming times out.
+        assert!(!pf.prime_for_play(2048, Duration::ZERO));
+        let mut out = [0.0f32; 960];
+        assert_eq!(pf.read_f32(2048, &mut out), 480);
+        *src.open.lock().expect("open") = true;
+        src.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pf.state.stream_write_pos.load(Ordering::Acquire) < 30_000 {
+            assert!(Instant::now() < deadline, "worker stalled");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            src.rereads.load(Ordering::Relaxed),
+            0,
+            "leftover hint rewound the ring behind the playback position"
+        );
+        assert_eq!(pf.read_f32(2528, &mut out), 480);
     }
 }
