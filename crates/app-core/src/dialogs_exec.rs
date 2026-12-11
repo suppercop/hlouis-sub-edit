@@ -1394,7 +1394,26 @@ fn style_draft_from_dialog(d: &ui_dialogs::StyleEditorDraft) -> StyleDraft {
 
 fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let mut draft = style_draft_from_dialog(&app.shell.dialogs.style_editor);
-    let script = app.shell.doc.script();
+    let targets_second = app.shell.second_sub_ui.style_editor_targets_second;
+    let script = if targets_second {
+        match app.second_sub.as_ref() {
+            None => {
+                let key = "err-no-second-subtitle";
+                return Err(AppError::Edit(
+                    app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+                ));
+            }
+            Some(sec) if sec.mode != second_sub::SecondSubMode::Editable => {
+                let key = "err-second-sub-not-editable";
+                return Err(AppError::Edit(
+                    app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+                ));
+            }
+            Some(sec) => sec.doc.script(),
+        }
+    } else {
+        app.shell.doc.script()
+    };
     let orig_candidate = match &app.shell.style_editor.target {
         ui_style_manager::StyleEditTarget::Script { original_name } => original_name.as_str(),
         ui_style_manager::StyleEditTarget::Storage { .. } => "",
@@ -1446,7 +1465,22 @@ fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         );
         (cmd, CommitType::STYLES, msg)
     };
-    app.commit_and_sync("apply style editor", cmd, commit_type)?;
+    if targets_second {
+        if let Some(ref mut sec) = app.second_sub {
+            sec.commit_edit(cmd, commit_type, "apply style editor")
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+        }
+        app.second_sub_range_sync_key = None;
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+        if crate::second_sub_bridge::edit_target_is_second(app) {
+            app.shell.editbox.invalidate_cache();
+        }
+        if crate::second_sub_bridge::video_target_is_second(app) {
+            app.transport.invalidate();
+        }
+    } else {
+        app.commit_and_sync("apply style editor", cmd, commit_type)?;
+    }
     app.shell.status_message = msg;
     Ok(())
 }

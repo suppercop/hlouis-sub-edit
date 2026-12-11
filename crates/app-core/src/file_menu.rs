@@ -432,22 +432,33 @@ fn open_subtitle_any_format_inner(
                     && let Some((enc_name, decoded)) =
                         validate_or_decode_zero_event_ass(app, &bytes)?
                 {
-                    let mut parsed = ass_core::parse_ass(&decoded);
-                    parsed.value.has_bom = decoded.starts_with('\u{FEFF}');
                     let mut all_warns = opened.warnings;
-                    all_warns.extend(parsed.warnings.into_iter().map(|w| {
-                        if w.line > 0 {
-                            format!("line {}: {}", w.line, w.message)
-                        } else {
-                            w.message
+                    let mut script = if opened.format == SubtitleFormat::Ssa {
+                        match subtitle_formats::ssa::open_ssa(&decoded) {
+                            Ok((script, warns)) => {
+                                all_warns.extend(warns);
+                                script
+                            }
+                            Err(e) => return Err(AppError::Document(e.to_string())),
                         }
-                    }));
+                    } else {
+                        let parsed = ass_core::parse_ass(&decoded);
+                        all_warns.extend(parsed.warnings.into_iter().map(|w| {
+                            if w.line > 0 {
+                                format!("line {}: {}", w.line, w.message)
+                            } else {
+                                w.message
+                            }
+                        }));
+                        parsed.value
+                    };
+                    script.has_bom = decoded.starts_with('\u{FEFF}');
                     apply_opened_subtitle_script(
                         app,
                         path,
                         stamp,
-                        parsed.value,
-                        SubtitleFormat::Ass,
+                        script,
+                        opened.format,
                         enc_name,
                         all_warns,
                     );
@@ -494,7 +505,7 @@ fn open_subtitle_any_format_inner(
     Ok(true)
 }
 
-fn apply_opened_subtitle_script(
+pub(crate) fn apply_opened_subtitle_script(
     app: &mut EditorApp,
     path: &Path,
     stamp: DiskStamp,
@@ -658,7 +669,9 @@ pub fn save_subtitle_any_format_for(
             .as_ref()
             .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable)
     {
-        app.save_second_subtitle_as(dest)?;
+        // Same BOM rule as the main document path: keep the document's own BOM flag.
+        let has_bom = app.second_sub.as_ref().is_some_and(|s| s.doc.has_bom());
+        app.save_second_subtitle_as_with_encoding(dest, norm_enc, has_bom)?;
         crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         app.shell.record_recent_file(dest.to_path_buf());
         return Ok(());
@@ -773,13 +786,19 @@ pub fn save_subtitle_any_format_for(
         app.notify_error(msg);
     }
     let stamp = Some(DiskStamp::from_metadata(&fs::metadata(dest)?));
+    let second_path_changed = is_second
+        && app
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
                 sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, norm_enc, stamp);
                 sec.doc.set_encoding_metadata(norm_enc, has_bom);
             }
-            crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+            app.finish_second_sub_save(second_path_changed);
         } else {
             app.shell
                 .doc
@@ -801,7 +820,7 @@ pub fn save_subtitle_any_format_for(
     {
         sec.mark_saved_at_path(dest, sec_fmt, norm_enc, stamp);
         sec.doc.set_encoding_metadata(norm_enc, has_bom);
-        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+        app.finish_second_sub_save(second_path_changed);
     }
     app.shell.record_recent_file(dest.to_path_buf());
     Ok(())

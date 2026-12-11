@@ -335,6 +335,8 @@ pub struct EditorApp {
     pub(crate) second_sub_untitled_seq: u64,
     untitled_seq: u64,
     pub(crate) second_sub_session_lock: Option<autosave::SessionLock>,
+    /// `true` when the lock for the open second subtitle replaced a stale lock (a real crash).
+    pub(crate) second_sub_lock_had_stale: bool,
     pub(crate) autosave_consecutive_errors: u32,
     pub(crate) autosave_backoff_until_ns: u64,
     last_autosave_error_notice: Option<(u64, String)>,
@@ -560,6 +562,7 @@ impl EditorApp {
             second_sub_untitled_seq: 0,
             untitled_seq: 0,
             second_sub_session_lock: None,
+            second_sub_lock_had_stale: false,
             autosave_consecutive_errors: 0,
             autosave_backoff_until_ns: 0,
             last_autosave_error_notice: None,
@@ -666,6 +669,7 @@ impl EditorApp {
             second_sub_untitled_seq: 0,
             untitled_seq: 0,
             second_sub_session_lock: None,
+            second_sub_lock_had_stale: false,
             autosave_consecutive_errors: 0,
             autosave_backoff_until_ns: 0,
             last_autosave_error_notice: None,
@@ -2431,6 +2435,7 @@ impl EditorApp {
             let was_video_second = second_sub_bridge::video_target_is_second(self);
             self.cancel_pending_second_autosaves();
             self.second_sub_session_lock = None;
+            self.second_sub_lock_had_stale = false;
             let mut ctrl = second_sub::SecondSubController::from_script_classified(
                 parsed,
                 None,
