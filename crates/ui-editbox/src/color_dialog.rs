@@ -1947,8 +1947,16 @@ impl ColorDialogState {
             let doc_slot = self.doc_slot;
             let can_rollback = !self.stale_rollback && doc.instance_id() == self.doc_instance_id;
             if can_rollback {
-                let _ = doc.amend_text(line_idx, "colour_pick", &rollback_text);
-                let _ = doc.flush_amend();
+                if doc
+                    .amended_text_line()
+                    .is_some_and(|(idx, _)| idx == line_idx)
+                    && doc.undo_description() == Some("colour_pick")
+                {
+                    let _ = doc.discard_amend();
+                } else if doc.effective_event_text(line_idx) != Some(rollback_text.as_str()) {
+                    let _ = doc.amend_text(line_idx, "colour_pick", &rollback_text);
+                    let _ = doc.commit_colour_preview();
+                }
             }
             self.close();
             if can_rollback {
@@ -1985,7 +1993,7 @@ impl ColorDialogState {
             if let Some((preview_text, _)) = self.build_preview_text(styles) {
                 let _ = doc.amend_text(line_idx, "colour_pick", &preview_text);
             }
-            let _ = doc.flush_amend();
+            let _ = doc.commit_colour_preview();
 
             let rgb = self.rgb_u8;
             let alpha = self.alpha;

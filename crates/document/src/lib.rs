@@ -305,6 +305,7 @@ pub struct DocumentController {
     instance_id: u64,
     commit_seed: u64,
     amend_state: Option<ActiveAmend>,
+    amend_prev_autosave_dirty: Option<bool>,
     amend_orig_text: String,
     script: ScriptFile,
     undo: UndoHistory,
@@ -354,6 +355,7 @@ impl DocumentController {
             instance_id,
             commit_seed,
             amend_state: None,
+            amend_prev_autosave_dirty: None,
             amend_orig_text: String::with_capacity(512),
             script,
             undo: UndoHistory::with_budget(DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS),
@@ -476,13 +478,19 @@ impl DocumentController {
         }
     }
 
+    #[inline]
+    #[must_use]
+    fn is_colour_pick_amend(&self) -> bool {
+        self.amend_state.is_some() && self.amend_desc == "colour_pick"
+    }
+
     fn flush_amend_for_selection(&mut self, active: Option<usize>) -> Result<(), DocumentError> {
         if let Some(ref a) = self.amend_state {
             let amend_line = match a.field {
                 AmendField::Text(i) | AmendField::StartTime(i) | AmendField::EndTime(i) => i,
             };
             if active != Some(amend_line) {
-                self.flush_amend()?;
+                self.settle_amend()?;
             }
         }
         Ok(())
@@ -849,7 +857,7 @@ impl DocumentController {
         cmd: EditCommand,
         commit_type: CommitType,
     ) -> Result<u64, DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         if matches!(
             &cmd,
             EditCommand::Batch(cmds) if cmds.is_empty()
@@ -914,7 +922,7 @@ impl DocumentController {
         cmd: EditCommand,
         commit_type: CommitType,
     ) -> Result<u64, DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         if matches!(
             &cmd,
             EditCommand::Batch(cmds) if cmds.is_empty()
@@ -1009,7 +1017,8 @@ impl DocumentController {
     #[cold]
     #[inline(never)]
     fn begin_amend_text(&mut self, index: usize, description: &str) -> Result<(), DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
+        self.amend_prev_autosave_dirty = Some(self.autosave_dirty);
         let orig = self
             .script
             .events_section()
@@ -1064,7 +1073,8 @@ impl DocumentController {
                 }
             }
         } else {
-            self.flush_amend()?;
+            self.settle_amend()?;
+            self.amend_prev_autosave_dirty = Some(self.autosave_dirty);
             let ev = self
                 .script
                 .events_section_mut()
@@ -1101,14 +1111,82 @@ impl DocumentController {
 
     /// Flushes any active amend buffer into the [`UndoHistory`] as a single reversible command.
     ///
+    /// An unaccepted `Select Color` live preview is not a document edit, so it is left untouched
+    /// (see [`Self::commit_colour_preview`] and [`Self::discard_amend`]).
+    ///
     /// # Errors
     /// Returns [`DocumentError::Ass`] if applying the flushed command fails.
     #[inline]
     pub fn flush_amend(&mut self) -> Result<(), DocumentError> {
-        if self.amend_state.is_none() {
+        if self.amend_state.is_none() || self.is_colour_pick_amend() {
             return Ok(());
         }
         self.flush_amend_slow()
+    }
+
+    /// Commits an accepted `Select Color` preview as one undo step (also flushes any other amend).
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::Ass`] if applying the flushed command fails.
+    pub fn commit_colour_preview(&mut self) -> Result<(), DocumentError> {
+        self.flush_amend_slow()
+    }
+
+    /// Clears the amend buffer before another change: real edits are flushed into the history, an
+    /// unaccepted `Select Color` preview is discarded.
+    #[inline]
+    fn settle_amend(&mut self) -> Result<(), DocumentError> {
+        if self.is_colour_pick_amend() {
+            let _ = self.discard_amend();
+            return Ok(());
+        }
+        self.flush_amend()
+    }
+
+    /// Atomically discards any active uncommitted amend buffer without pushing an undo entry,
+    /// restoring pre-amend text/timing and dirty flags.
+    ///
+    /// Returns `Some(line_idx)` if an amend was active and discarded, or `None` otherwise.
+    pub fn discard_amend(&mut self) -> Option<usize> {
+        let active = self.amend_state.take()?;
+        self.amend_text_idx = usize::MAX;
+        self.amend_desc.clear();
+        let (line_idx, commit_type) = match active.field {
+            AmendField::Text(index) => {
+                self.amend_cur_text.clear();
+                self.amend_orig_text.clear();
+                (index, CommitType::TEXT)
+            }
+            AmendField::StartTime(index) => {
+                if let Some(ev) = self
+                    .script
+                    .events_section_mut()
+                    .and_then(|s| s.get_event_mut(index))
+                {
+                    ev.set_start(active.orig_time);
+                }
+                self.non_text_revision = self.non_text_revision.wrapping_add(1);
+                (index, CommitType::TIMES)
+            }
+            AmendField::EndTime(index) => {
+                if let Some(ev) = self
+                    .script
+                    .events_section_mut()
+                    .and_then(|s| s.get_event_mut(index))
+                {
+                    ev.set_end(active.orig_time);
+                }
+                self.non_text_revision = self.non_text_revision.wrapping_add(1);
+                (index, CommitType::TIMES)
+            }
+        };
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
+        if let Some(prev) = self.amend_prev_autosave_dirty.take() {
+            self.autosave_dirty = prev;
+        }
+        self.notify(commit_type, false);
+        Some(line_idx)
     }
 
     #[cold]
@@ -1222,7 +1300,7 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Ass`] if reverting fails.
     pub fn undo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         if !self.undo.undo(&mut self.script)? {
             return Ok(None);
         }
@@ -1252,7 +1330,7 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Ass`] if re-applying fails.
     pub fn redo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         if !self.undo.redo(&mut self.script)? {
             return Ok(None);
         }
@@ -1308,7 +1386,7 @@ impl DocumentController {
         dest: &Path,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         self.undo.break_coalescing();
         let bytes = serialize_ass_bytes(&self.script);
         let meta = if durability_sync {
@@ -1434,7 +1512,7 @@ impl DocumentController {
         has_bom: bool,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
-        self.flush_amend()?;
+        self.settle_amend()?;
         self.undo.break_coalescing();
         let meta = if durability_sync {
             write_atomic_with_durability(dest, bytes, true)?
@@ -2440,5 +2518,83 @@ mod tests {
         assert!(doc.can_redo());
         assert!(doc.has_redo_entries());
         assert!(doc.disk_stamp().is_some());
+    }
+
+    #[test]
+    fn w19_n1_colour_pick_preview_discarded_on_selection_undo_redo_commit() {
+        let mut script = ScriptFile::new_default();
+        let evs = script.ensure_events_section_mut();
+        evs.push_event(ass_core::AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            "Line 0".to_owned(),
+        ));
+        evs.push_event(ass_core::AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Line 1".to_owned(),
+        ));
+        let mut doc = DocumentController::new(script);
+        doc.set_selection(Some(0), &[0]);
+        assert!(!doc.is_dirty());
+
+        // Live preview on clean file, then switch selection to line 1.
+        doc.amend_text(0, "colour_pick", r"{\c&H112233&}Line 0")
+            .expect("amend");
+        doc.set_selection(Some(1), &[1]);
+        assert!(!doc.is_dirty(), "clean file must stay clean");
+        assert_eq!(doc.undo_len(), 0, "preview must not push undo");
+        assert_eq!(doc.effective_event_text(0), Some("Line 0"));
+
+        // Commit real edit, undo it (so redo is available), preview colour, then redo.
+        doc.commit(
+            "real edit",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line 0".to_owned(),
+                after: "Real edit".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit");
+        assert!(doc.undo().expect("undo").is_some());
+        assert!(doc.can_redo());
+        assert!(!doc.is_dirty());
+
+        doc.amend_text(0, "colour_pick", r"{\c&H445566&}Line 0")
+            .expect("amend");
+        assert!(
+            doc.redo().expect("redo").is_some(),
+            "redo must not be cleared"
+        );
+        assert_eq!(doc.effective_event_text(0), Some("Real edit"));
+        assert_eq!(doc.undo_len(), 1);
+    }
+
+    #[test]
+    fn w19_n1_flush_never_commits_preview_and_accept_is_one_undo_step() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "Line 0".to_owned(),
+            ));
+        let mut doc = DocumentController::new(script);
+        let preview = r"{\c&H112233&}Line 0";
+        let cid = doc.amend_text(0, "colour_pick", preview).expect("amend");
+
+        doc.flush_amend().expect("flush");
+        assert_eq!(doc.undo_len(), 0, "a flush must not commit the preview");
+        assert_eq!(doc.commit_id(), cid, "the dialog must stay valid");
+        assert_eq!(doc.effective_event_text(0), Some(preview));
+
+        doc.commit_colour_preview().expect("accept");
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(doc.effective_event_text(0), Some(preview));
+        assert!(doc.undo().expect("undo").is_some());
+        assert_eq!(doc.effective_event_text(0), Some("Line 0"));
+        assert!(!doc.is_dirty());
     }
 }

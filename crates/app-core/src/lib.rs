@@ -2998,6 +2998,14 @@ impl EditorApp {
             );
             return Ok(());
         }
+        if !ui_shell::command_keeps_colour_preview(cmd_id) {
+            self.shell.rollback_main_colour_preview();
+            if let Some(ref mut sec) = self.second_sub
+                && self.shell.editbox.rollback_color_dialog_on(&mut sec.doc)
+            {
+                self.second_sub_range_sync_key = None;
+            }
+        }
         if cmd_id != "edit/undo" && cmd_id != "edit/redo" {
             self.commit_pending_editbox_time_if_needed();
             let _ = self.shell.doc.flush_amend();
