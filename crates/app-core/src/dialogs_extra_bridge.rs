@@ -639,6 +639,12 @@ pub(crate) fn apply_pending_project_video_view(app: &mut EditorApp) {
         app.transport.pending_project_video_target = None;
         return;
     }
+    // No video declared by the file and one is already open (or opening): it is not that video's view.
+    if app.transport.pending_project_video_target.is_none() && app.video_path.is_some() {
+        app.transport.pending_project_video_pos = None;
+        app.transport.pending_project_video_zoom = None;
+        return;
+    }
     // The "Open the linked video?" prompt is up: its Yes opens the target video, which takes the view.
     if app.pending_remembered_video.is_some() {
         return;

@@ -144,7 +144,10 @@ struct Setup {
 }
 
 fn setup(mode: settings::LinkedFilesMode) -> Setup {
-    let dir = tempfile::tempdir().expect("tempdir");
+    setup_in(tempfile::tempdir().expect("tempdir"), mode)
+}
+
+fn setup_in(dir: tempfile::TempDir, mode: settings::LinkedFilesMode) -> Setup {
     for v in ["ep01.mkv", "ep02.mkv", "ep03.mkv"] {
         std::fs::write(dir.path().join(v), b"x").expect("write video");
     }
@@ -169,6 +172,13 @@ impl Setup {
         self.app.apply_meta(&meta(), None, false);
         assert_eq!(self.app.video_path.as_deref(), Some(path.as_path()));
         assert_eq!(self.frame(), 0);
+    }
+
+    /// Like `open_and_attach` but without asserting a zero starting frame.
+    fn open_and_attach_apply(&mut self, name: &str) {
+        let path = self.dir.path().join(name);
+        self.app.open_video(&path, &self.ctx).expect("open video");
+        self.app.apply_meta(&meta(), None, false);
     }
 
     fn frame(&self) -> u32 {
@@ -352,6 +362,193 @@ fn h11_non_ass_import_clears_a_stale_pending_view() {
     t.app.open_file(&srt).expect("open srt");
     assert!(t.app.transport.pending_project_video_pos.is_none());
     assert!(t.app.transport.pending_project_video_zoom.is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// H-11 round trip: the save writes the video link together with the view.
+// ---------------------------------------------------------------------------------------------
+
+impl Setup {
+    /// Seeks the open video to `frame` and fixes the zoom at 50 %.
+    fn set_view(&mut self, frame: u32) {
+        self.app
+            .shell
+            .playback
+            .as_mut()
+            .expect("playback")
+            .seek_frame(frame);
+        self.app.shell.video.zoom_mode = ui_video::ZoomMode::Fixed;
+        self.app.shell.video.zoom_tenths = 500;
+    }
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p)
+        .expect("read")
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn h11_new_script_save_as_reopen_restores_the_view_on_its_video() {
+    let mut t = setup(settings::LinkedFilesMode::Ask);
+    t.open_and_attach("ep01.mkv");
+    t.set_view(9);
+    let dest = t.dir.path().join("typed.ass");
+    t.app.save_as(&dest).expect("save");
+    assert!(
+        read(&dest).contains("Video File: ep01.mkv"),
+        "{}",
+        read(&dest)
+    );
+    let mut again = setup_in(
+        tempfile::tempdir_in(t.dir.path()).expect("sub"),
+        settings::LinkedFilesMode::Ask,
+    );
+    again.app.open_file(&dest).expect("reopen");
+    let vid = again.app.pending_remembered_video.take().expect("prompt");
+    assert_eq!(vid, t.dir.path().join("ep01.mkv"));
+    again.app.open_video(&vid, &again.ctx).expect("open");
+    again.app.apply_meta(&meta(), None, false);
+    assert_eq!(again.frame(), 9);
+    assert_eq!(again.zoom_tenths(), 500);
+}
+
+#[test]
+fn h11_save_as_new_name_and_sibling_folder_keep_a_resolving_link() {
+    let mut t = setup(settings::LinkedFilesMode::Always);
+    t.open_and_attach("ep01.mkv");
+    t.set_view(4);
+    let first = t.dir.path().join("a.ass");
+    t.app.save_as(&first).expect("save a");
+    t.app.current_path = Some(first.clone());
+    std::fs::create_dir(t.dir.path().join("sibling")).expect("mkdir");
+    let moved = t.dir.path().join("sibling").join("b.ass");
+    t.app.save_as(&moved).expect("save b");
+    assert!(
+        read(&moved).contains("Video File: ../ep01.mkv"),
+        "{}",
+        read(&moved)
+    );
+    // Reopen from the sibling folder with a fresh app (no remembered video).
+    let mut fresh = setup_in(
+        tempfile::tempdir().expect("tempdir"),
+        settings::LinkedFilesMode::Always,
+    );
+    fresh.app.open_file(&moved).expect("reopen");
+    assert_eq!(
+        fresh
+            .app
+            .video_path
+            .as_deref()
+            .map(|p| p.file_name().map(std::ffi::OsStr::to_owned)),
+        Some(Some("ep01.mkv".into()))
+    );
+    fresh.app.apply_meta(&meta(), None, false);
+    assert_eq!(fresh.frame(), 4);
+}
+
+#[test]
+fn h11_stale_link_is_replaced_together_with_the_position() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    let sub = write_linked_sub(t.dir.path(), "x.ass", Some("ep02.mkv"), 3, 0);
+    t.app.open_file(&sub).expect("open");
+    t.open_and_attach("ep01.mkv");
+    t.set_view(9);
+    t.app.save_as(&sub).expect("save");
+    let text = read(&sub);
+    assert!(text.contains("Video File: ep01.mkv"), "{text}");
+    assert!(!text.contains("ep02.mkv"), "{text}");
+    assert!(text.contains("Video Position: 9"), "{text}");
+}
+
+#[test]
+fn h11_save_without_video_keeps_link_position_and_zoom() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    let sub = write_linked_sub(t.dir.path(), "x.ass", Some("ep02.mkv"), 3, 0);
+    t.app.open_file(&sub).expect("open");
+    let dest = t.dir.path().join("y.ass");
+    t.app.save_as(&dest).expect("save");
+    let text = read(&dest);
+    assert!(text.contains("Video File: ep02.mkv"), "{text}");
+    assert!(text.contains("Video Position: 3"), "{text}");
+    assert!(text.contains("Video Zoom Percent: 0.5"), "{text}");
+}
+
+#[test]
+fn h11_save_is_byte_stable_and_never_writes_a_temporary_or_marker_path() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    t.open_and_attach("ep01.mkv");
+    t.set_view(5);
+    let dest = t.dir.path().join("s.ass");
+    t.app.save_as(&dest).expect("save 1");
+    let one = std::fs::read(&dest).expect("read");
+    t.app.save_as(&dest).expect("save 2");
+    assert_eq!(one, std::fs::read(&dest).expect("read"));
+    assert!(!t.app.shell.doc.is_dirty());
+    // Dummy / non-absolute video paths are never written as a link.
+    let mut d = setup(settings::LinkedFilesMode::Never);
+    d.open_and_attach("ep01.mkv");
+    d.app.video_path = Some(PathBuf::from("?dummy:24:100:640:360"));
+    let out = d.dir.path().join("d.ass");
+    d.app.save_as(&out).expect("save dummy");
+    assert!(!read(&out).contains("Video File"), "{}", read(&out));
+}
+
+#[test]
+fn h11_other_drive_video_is_stored_absolute_and_resolves_back() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    t.open_and_attach("ep01.mkv");
+    let other = PathBuf::from(r"Z:\invented\ep01.mkv");
+    t.app.video_path = Some(other.clone());
+    let dest = t.dir.path().join("o.ass");
+    t.app.save_as(&dest).expect("save");
+    let links = project::read_project_links(&ass_core::parse_ass(&read(&dest)).value);
+    let stored = links.video_file.expect("link");
+    let dir = t.dir.path().to_string_lossy().into_owned();
+    assert_eq!(
+        PathBuf::from(project::resolve_project_path(&dir, &stored)),
+        other
+    );
+}
+
+#[test]
+fn h11_file_without_declared_video_keeps_view_for_the_first_video_only() {
+    // No video open: the first attached video gets the view.
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    let sub = write_linked_sub(t.dir.path(), "old.ass", None, 6, 0);
+    t.app.open_file(&sub).expect("open");
+    t.open_and_attach_apply("ep01.mkv");
+    assert_eq!(t.frame(), 6);
+    // A video already open: not applied to it.
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    t.open_and_attach("ep01.mkv");
+    let sub = write_linked_sub(t.dir.path(), "old.ass", None, 6, 0);
+    t.app.open_file(&sub).expect("open");
+    assert_eq!(t.frame(), 0);
+}
+
+#[test]
+fn h11_missing_declared_video_only_matches_the_same_file_name() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    let sub = write_linked_sub(t.dir.path(), "m.ass", Some("gone.mkv"), 6, 0);
+    t.app.open_file(&sub).expect("open");
+    t.open_and_attach_apply("ep01.mkv");
+    assert_eq!(
+        t.frame(),
+        0,
+        "another video must not take a missing video's view"
+    );
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    std::fs::create_dir(t.dir.path().join("moved")).expect("mkdir");
+    std::fs::write(t.dir.path().join("moved").join("gone.mkv"), b"x").expect("write");
+    let sub = write_linked_sub(t.dir.path(), "m.ass", Some("gone.mkv"), 6, 0);
+    t.app.open_file(&sub).expect("open");
+    t.open_and_attach_apply("moved/gone.mkv");
+    assert_eq!(
+        t.frame(),
+        6,
+        "the same file name in another folder is the same video"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

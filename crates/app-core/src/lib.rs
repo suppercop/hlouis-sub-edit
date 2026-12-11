@@ -449,6 +449,17 @@ pub fn classify_aux_subtitle_path(path: &Path) -> Option<AuxFileKind> {
     None
 }
 
+/// Safe rule for a declared video that no longer exists: the opened video counts as that video only if
+/// it has the same file name (case-insensitive), i.e. the file was moved to another folder. An existing
+/// declared video is only ever matched by its own path.
+fn moved_missing_video(declared: &Path, opened: &Path) -> bool {
+    !declared.exists()
+        && declared
+            .file_name()
+            .zip(opened.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 /// Returns `true` when `a` and `b` name the same video file (equal paths, or the same file after
 /// resolving case, separators and links).
 fn same_video_file(a: &Path, b: &Path) -> bool {
@@ -1011,7 +1022,7 @@ impl EditorApp {
         for w in warnings {
             self.notify_status(format!("Project metadata: {w}"));
         }
-        let (candidate, skipped_remote) = self.linked_video_candidate(sub_path, &links);
+        let (candidate, skipped_remote, _) = self.linked_video_candidate(sub_path, &links);
         if let Some(resolved) = skipped_remote {
             self.notify_log_only(format!(
                 "Skipped remote linked video outside subtitle root: {}",
@@ -1041,14 +1052,16 @@ impl EditorApp {
     /// Resolves the video linked to `sub_path` (`[Aegisub Project Garbage] Video File` first, then
     /// `recent_video_for_sub`), without side effects. Returns `(candidate, skipped_remote)` where
     /// `skipped_remote` is a linked video rejected for being a remote/device path outside the
-    /// subtitle's root.
+    /// subtitle's root. The third value is the video the subtitle declares (its `Video File` link, else
+    /// the remembered video), even when that file is missing or was skipped.
     fn linked_video_candidate(
         &self,
         sub_path: &Path,
         links: &project::ProjectLinks,
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
+    ) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
         let mut candidate: Option<PathBuf> = None;
         let mut skipped_remote: Option<PathBuf> = None;
+        let mut declared: Option<PathBuf> = None;
         if let Some(ref vf) = links.video_file
             && !vf.is_empty()
             && !project::is_aegisub_marker(vf)
@@ -1066,6 +1079,7 @@ impl EditorApp {
             };
             let allowed_remote = !project::is_remote_or_device_path(&resolved)
                 || project::shares_same_unc_root(sub_path, &resolved);
+            declared = Some(resolved.clone());
             if allowed_remote && resolved.exists() {
                 candidate = Some(resolved);
             } else if !allowed_remote {
@@ -1078,22 +1092,27 @@ impl EditorApp {
                 let p = PathBuf::from(vp);
                 let allowed_remote = !project::is_remote_or_device_path(&p)
                     || project::shares_same_unc_root(sub_path, &p);
+                if declared.is_none() {
+                    declared = Some(p.clone());
+                }
                 if allowed_remote && p.exists() {
                     candidate = Some(p);
                 }
             }
         }
-        (candidate, skipped_remote)
+        (candidate, skipped_remote, declared)
     }
 
     /// Returns the video the saved `Video Position` / `Video Zoom Percent` of `sub_path` belong to:
-    /// the video linked to that subtitle, regardless of the Linked Files mode.
+    /// the video the subtitle declares (even if that file is missing), regardless of the Linked Files
+    /// mode. `None` when the subtitle names no video at all.
     pub(crate) fn linked_video_for_view_restore(
         &self,
         sub_path: &Path,
         links: &project::ProjectLinks,
     ) -> Option<PathBuf> {
-        self.linked_video_candidate(sub_path, links).0
+        let (candidate, _, declared) = self.linked_video_candidate(sub_path, links);
+        declared.or(candidate)
     }
 
     /// Takes the saved project video view (`Video Position`, `Video Zoom Percent`) and returns it only
@@ -1104,7 +1123,10 @@ impl EditorApp {
         let zoom = self.transport.pending_project_video_zoom.take();
         let target = self.transport.pending_project_video_target.take();
         match (target.as_deref(), self.video_path.as_deref()) {
-            (Some(t), Some(v)) if same_video_file(t, v) => (pos, zoom),
+            // No video is declared (e.g. a file saved by an older build): the first video attached
+            // keeps the view, as before.
+            (None, Some(_)) => (pos, zoom),
+            (Some(t), Some(v)) if same_video_file(t, v) || moved_missing_video(t, v) => (pos, zoom),
             _ => (None, None),
         }
     }
@@ -1395,21 +1417,43 @@ impl EditorApp {
         let mut links = project::read_project_links(self.shell.doc.script());
         links.active_line = self.shell.doc.active_line();
         links.scroll_position = self.shell.doc.active_line();
-        if self.video_path.is_some()
-            && let Some(pb) = self.shell.playback.as_ref()
-        {
-            links.video_position = Some(pb.current_frame());
-            if self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed {
-                links.video_zoom_percent = Some(f64::from(self.shell.video.zoom_tenths) / 1000.0);
-            }
-        }
-        if let Some(new_dir) = dest.and_then(Path::parent).and_then(|p| p.to_str()) {
+        let new_dir = dest.and_then(Path::parent).and_then(|p| p.to_str());
+        if let Some(new_dir) = new_dir {
             let old_dir = self
                 .current_path
                 .as_deref()
                 .and_then(Path::parent)
                 .and_then(|p| p.to_str());
             project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
+        }
+        // The open video's view and its file are written together (after the rebase, so the new link
+        // is not rebased twice); with no video open the existing link/position/zoom stay untouched.
+        if let Some(video) = self.video_path.as_deref()
+            && video.is_absolute()
+            && let Some(pb) = self.shell.playback.as_ref()
+        {
+            links.video_position = Some(pb.current_frame());
+            links.video_zoom_percent = (self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed)
+                .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
+            let script_dir = new_dir.or_else(|| {
+                self.current_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(|p| p.to_str())
+            });
+            let keep_existing = match (links.video_file.as_deref(), script_dir) {
+                (Some(stored), Some(dir)) => same_video_file(
+                    Path::new(&project::resolve_project_path(dir, stored)),
+                    video,
+                ),
+                _ => false,
+            };
+            if !keep_existing && let Some(vs) = video.to_str() {
+                links.video_file = Some(script_dir.map_or_else(
+                    || vs.to_owned(),
+                    |dir| project::make_relative_to_script(dir, vs),
+                ));
+            }
         }
         project::patch_project_garbage(self.shell.doc.script(), &links)
     }
