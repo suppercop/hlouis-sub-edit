@@ -3,13 +3,16 @@
 use ass_core::{AssStyle, parse_ass};
 use karaskel::{KaraskelOutput, TextExtents, TextMetric, collect_head, preprocess_script_into};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Per thread: the test harness allocates on its own threads while a test runs.
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -17,7 +20,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -27,7 +30,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    THREAD_ALLOC_COUNT.with(Cell::get)
 }
 
 struct MockExtents;

@@ -1460,18 +1460,33 @@ pub fn discover_recoveries(
 /// Background worker running autosave I/O off the UI thread.
 pub struct AutosaveWorker {
     shared: Arc<WorkerShared>,
-    rx: mpsc::Receiver<Result<PathBuf, AutosaveError>>,
+    rx: mpsc::Receiver<AutosaveJobResult>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// Identity and superseding outcome of an enqueued [`AutosaveWorker`] job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnqueuedAutosaveJob {
+    pub job_id: u64,
+    pub superseded_job_id: Option<u64>,
+}
+
+/// Outcome of a single [`AutosaveWorker`] job, tagged with its unique `job_id`.
+#[derive(Debug)]
+pub struct AutosaveJobResult {
+    pub job_id: u64,
+    pub result: Result<PathBuf, AutosaveError>,
 }
 
 #[repr(align(64))]
 struct CacheAligned<T>(T);
 
 struct WorkerShared {
+    /// Kept out of `queue` so enqueueing never touches it: only cancelling and the worker do.
+    cancels: Mutex<WorkerCancels>,
     config: Mutex<AutosaveConfig>,
     queue: Mutex<WorkerQueue>,
     cvar: Condvar,
-    cancel_gen: CacheAligned<AtomicU64>,
     results_ready: CacheAligned<AtomicBool>,
 }
 
@@ -1481,8 +1496,15 @@ enum PendingPayload {
 }
 
 struct PendingJob {
-    enqueued_gen: u64,
+    job_id: u64,
     payload: PendingPayload,
+}
+
+struct WorkerCancels {
+    /// Jobs with a lower id are cancelled, whatever their stem.
+    first_valid_job: u64,
+    /// Per stem: jobs with a lower id are cancelled.
+    stems: HashMap<String, u64>,
 }
 
 struct WorkerQueue {
@@ -1492,6 +1514,7 @@ struct WorkerQueue {
     active_job: Option<PendingJob>,
     order: VecDeque<String>,
     pending: HashMap<String, PendingJob>,
+    next_job_id: u64,
     waiting: bool,
     shutdown: bool,
     worker_exited: bool,
@@ -1509,6 +1532,18 @@ impl Drop for WorkerExitGuard<'_> {
     }
 }
 
+fn is_job_cancelled(shared: &WorkerShared, stem: &str, job_id: u64) -> bool {
+    let cancels = shared
+        .cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    job_id < cancels.first_valid_job
+        || cancels
+            .stems
+            .get(stem)
+            .is_some_and(|&first_valid| job_id < first_valid)
+}
+
 fn execute_worker_job(
     config: &AutosaveConfig,
     shared: &WorkerShared,
@@ -1516,7 +1551,7 @@ fn execute_worker_job(
     job: PendingJob,
     run_age_prune: bool,
 ) -> Result<PathBuf, AutosaveError> {
-    if shared.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
+    if is_job_cancelled(shared, stem, job.job_id) {
         return Err(AutosaveError::Cancelled);
     }
     let path = match job.payload {
@@ -1525,7 +1560,7 @@ fn execute_worker_job(
         }
         PendingPayload::Closure(produce) => {
             let bytes = produce();
-            if shared.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
+            if is_job_cancelled(shared, stem, job.job_id) {
                 return Err(AutosaveError::Cancelled);
             }
             write_autosave_now(&config.autosave_dir, stem, &bytes, config.max_keep, None)?
@@ -1541,7 +1576,7 @@ fn execute_worker_job(
     Ok(path)
 }
 
-fn run_worker_thread(shared: &WorkerShared, res_tx: &mpsc::Sender<Result<PathBuf, AutosaveError>>) {
+fn run_worker_thread(shared: &WorkerShared, res_tx: &mpsc::Sender<AutosaveJobResult>) {
     let _exit_guard = WorkerExitGuard(&shared.queue);
     let initial_cfg = shared
         .config
@@ -1597,8 +1632,15 @@ fn run_worker_thread(shared: &WorkerShared, res_tx: &mpsc::Sender<Result<PathBuf
         if run_age_prune {
             last_age_prune = Instant::now();
         }
+        let job_id = job.job_id;
         let res = execute_worker_job(&config, shared, &stem_buf, job, run_age_prune);
-        if res_tx.send(res).is_ok() {
+        if res_tx
+            .send(AutosaveJobResult {
+                job_id,
+                result: res,
+            })
+            .is_ok()
+        {
             shared.results_ready.0.store(true, Ordering::SeqCst);
         }
     }
@@ -1611,18 +1653,22 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn spawn(config: AutosaveConfig) -> Result<Self, AutosaveError> {
         let shared = Arc::new(WorkerShared {
+            cancels: Mutex::new(WorkerCancels {
+                first_valid_job: 0,
+                stems: HashMap::new(),
+            }),
             config: Mutex::new(config),
             queue: Mutex::new(WorkerQueue {
                 active_stem: String::new(),
                 active_job: None,
                 order: VecDeque::new(),
                 pending: HashMap::new(),
+                next_job_id: 1,
                 waiting: false,
                 shutdown: false,
                 worker_exited: false,
             }),
             cvar: Condvar::new(),
-            cancel_gen: CacheAligned(AtomicU64::new(0)),
             results_ready: CacheAligned(AtomicBool::new(false)),
         });
         let shared_clone = Arc::clone(&shared);
@@ -1651,12 +1697,13 @@ impl AutosaveWorker {
         *guard = config;
     }
 
-    fn enqueue_job(&self, doc_stem: &str, payload: PendingPayload) -> Result<(), AutosaveError> {
-        let job = PendingJob {
-            enqueued_gen: self.shared.cancel_gen.0.load(Ordering::Acquire),
-            payload,
-        };
-        let superseded = {
+    #[inline]
+    fn enqueue_job(
+        &self,
+        doc_stem: &str,
+        payload: PendingPayload,
+    ) -> Result<EnqueuedAutosaveJob, AutosaveError> {
+        let (job_id, superseded) = {
             let mut q = self
                 .shared
                 .queue
@@ -1665,32 +1712,46 @@ impl AutosaveWorker {
             if q.shutdown || q.worker_exited {
                 return Err(AutosaveError::WorkerDisconnected);
             }
-            if q.active_job.is_some() && q.active_stem == doc_stem {
-                q.active_job.replace(job)
-            } else if q.active_job.is_none() && q.order.is_empty() {
-                if q.active_stem != doc_stem {
-                    q.active_stem.clear();
-                    q.active_stem.push_str(doc_stem);
-                }
-                q.active_job = Some(job);
-                if q.waiting {
-                    self.shared.cvar.notify_one();
-                }
-                None
-            } else if let Some(slot) = q.pending.get_mut(doc_stem) {
-                Some(std::mem::replace(slot, job))
+            let job_id = q.next_job_id;
+            q.next_job_id += 1;
+            if q.active_stem == doc_stem
+                && let Some(active) = q.active_job.as_mut()
+            {
+                // Hot path: swap the waiting snapshot in place instead of moving a whole job.
+                let old_id = std::mem::replace(&mut active.job_id, job_id);
+                let old = std::mem::replace(&mut active.payload, payload);
+                (job_id, Some((old_id, old)))
             } else {
-                let owned = doc_stem.to_owned();
-                q.order.push_back(owned.clone());
-                q.pending.insert(owned, job);
-                if q.waiting {
-                    self.shared.cvar.notify_one();
-                }
-                None
+                let job = PendingJob { job_id, payload };
+                let old = if q.active_job.is_none() && q.order.is_empty() {
+                    if q.active_stem != doc_stem {
+                        q.active_stem.clear();
+                        q.active_stem.push_str(doc_stem);
+                    }
+                    q.active_job = Some(job);
+                    if q.waiting {
+                        self.shared.cvar.notify_one();
+                    }
+                    None
+                } else if let Some(slot) = q.pending.get_mut(doc_stem) {
+                    Some(std::mem::replace(slot, job))
+                } else {
+                    let owned = doc_stem.to_owned();
+                    q.order.push_back(owned.clone());
+                    q.pending.insert(owned, job);
+                    if q.waiting {
+                        self.shared.cvar.notify_one();
+                    }
+                    None
+                };
+                (job_id, old.map(|j| (j.job_id, j.payload)))
             }
         };
-        drop(superseded);
-        Ok(())
+        // The replaced snapshot is dropped here, after the queue is unlocked.
+        Ok(EnqueuedAutosaveJob {
+            job_id,
+            superseded_job_id: superseded.map(|(old_id, _snapshot)| old_id),
+        })
     }
 
     /// Hands off a serialized byte snapshot to the background worker (non-blocking, < 1 ms).
@@ -1702,6 +1763,19 @@ impl AutosaveWorker {
         doc_stem: impl AsRef<str>,
         bytes: Vec<u8>,
     ) -> Result<(), AutosaveError> {
+        self.enqueue_job(doc_stem.as_ref(), PendingPayload::Bytes(bytes))?;
+        Ok(())
+    }
+
+    /// Hands off a serialized byte snapshot and returns its unique job ID (and any superseded ID).
+    ///
+    /// # Errors
+    /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
+    pub fn enqueue_bytes_tracked(
+        &self,
+        doc_stem: impl AsRef<str>,
+        bytes: Vec<u8>,
+    ) -> Result<EnqueuedAutosaveJob, AutosaveError> {
         self.enqueue_job(doc_stem.as_ref(), PendingPayload::Bytes(bytes))
     }
 
@@ -1720,17 +1794,73 @@ impl AutosaveWorker {
         self.enqueue_job(
             doc_stem.as_ref(),
             PendingPayload::Closure(Box::new(produce)),
+        )?;
+        Ok(())
+    }
+
+    /// Hands off a snapshot-producing closure and returns its unique job ID (and any superseded ID).
+    ///
+    /// # Errors
+    /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
+    pub fn enqueue_snapshot_tracked<F>(
+        &self,
+        doc_stem: impl AsRef<str>,
+        produce: F,
+    ) -> Result<EnqueuedAutosaveJob, AutosaveError>
+    where
+        F: FnOnce() -> Vec<u8> + Send + 'static,
+    {
+        self.enqueue_job(
+            doc_stem.as_ref(),
+            PendingPayload::Closure(Box::new(produce)),
         )
     }
 
     /// Signals cancellation of pending/in-flight autosave jobs enqueued prior to this call.
     pub fn cancel(&self) {
-        self.shared.cancel_gen.0.fetch_add(1, Ordering::Release);
+        let first_valid = self.next_job_id();
+        let mut cancels = self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cancels.first_valid_job = cancels.first_valid_job.max(first_valid);
+    }
+
+    fn next_job_id(&self) -> u64 {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_job_id
+    }
+
+    /// Signals cancellation only for prior jobs targeting `doc_stem`.
+    pub fn cancel_stem(&self, doc_stem: &str) {
+        let first_valid = self.next_job_id();
+        let mut cancels = self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cancels.stems.insert(doc_stem.to_owned(), first_valid);
     }
 
     /// Non-blocking drain of completed autosave results.
     #[must_use]
     pub fn drain_results(&self) -> Vec<Result<PathBuf, AutosaveError>> {
+        if !self.shared.results_ready.0.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.drain_job_results()
+            .into_iter()
+            .map(|r| r.result)
+            .collect()
+    }
+
+    /// Non-blocking drain of completed autosave job results with job IDs.
+    #[must_use]
+    pub fn drain_job_results(&self) -> Vec<AutosaveJobResult> {
         if !self.shared.results_ready.0.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -1747,9 +1877,24 @@ impl AutosaveWorker {
     /// # Errors
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn recv_result(&self) -> Result<PathBuf, AutosaveError> {
+        self.recv_job_result()?.result
+    }
+
+    /// Returns `true` once the worker thread has ended (e.g. a snapshot closure panicked), so no
+    /// further result will ever arrive.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Blocks until the next autosave job result arrives, returning its job ID and outcome.
+    ///
+    /// # Errors
+    /// Returns [`AutosaveError::WorkerDisconnected`] if the worker channel closed.
+    pub fn recv_job_result(&self) -> Result<AutosaveJobResult, AutosaveError> {
         self.rx
             .recv()
-            .map_err(|_| AutosaveError::WorkerDisconnected)?
+            .map_err(|_| AutosaveError::WorkerDisconnected)
     }
     fn signal_and_join(&mut self) {
         // Signal shutdown without cancelling the coalesced latest pending snapshot per document
@@ -1773,6 +1918,15 @@ impl AutosaveWorker {
     /// sentinel/untitled cleanup so flushed snapshots are never orphaned on exit).
     #[must_use]
     pub fn shutdown_and_flush(&mut self) -> Vec<Result<PathBuf, AutosaveError>> {
+        self.shutdown_and_flush_tracked()
+            .into_iter()
+            .map(|r| r.result)
+            .collect()
+    }
+
+    /// Synchronously flushes all pending queued writes, joins the worker, and returns tracked results.
+    #[must_use]
+    pub fn shutdown_and_flush_tracked(&mut self) -> Vec<AutosaveJobResult> {
         self.signal_and_join();
         self.shared.results_ready.0.store(false, Ordering::SeqCst);
         let mut out = Vec::new();
@@ -2553,7 +2707,7 @@ mod tests {
                 &shared,
                 "ep",
                 PendingJob {
-                    enqueued_gen: 0,
+                    job_id: 0,
                     payload: PendingPayload::Bytes(b"with-age-prune".to_vec()),
                 },
                 true,

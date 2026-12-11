@@ -631,7 +631,7 @@ pub(crate) fn try_run_second_sub_command(
 }
 
 #[inline]
-fn second_sub_autosave_stem(sec_path: Option<&Path>, untitled_seq: u64) -> String {
+pub(crate) fn second_sub_autosave_stem(sec_path: Option<&Path>, untitled_seq: u64) -> String {
     if sec_path.is_some() {
         namespaced_second_sub_stem(sec_path, "second_sub")
     } else {
@@ -660,7 +660,7 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
     if !due {
         return Ok(false);
     }
-    if app.autosave_queue.iter().any(|&(is_sec, _)| is_sec) {
+    if app.has_active_second_autosave_job() {
         return Ok(false);
     }
     let untitled_seq = app.second_sub_untitled_seq;
@@ -684,11 +684,11 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         let snap = sec.doc.snapshot_script_with_pending_amend();
         (cid, stem, snap)
     };
-    app.ensure_autosave_worker()?
-        .enqueue_snapshot(stem, move || ass_core::serialize_ass_bytes(&snap))
+    let enq = app
+        .ensure_autosave_worker()?
+        .enqueue_snapshot_tracked(stem, move || ass_core::serialize_ass_bytes(&snap))
         .map_err(|e| AppError::Autosave(e.to_string()))?;
-    app.autosave_in_flight = app.autosave_in_flight.saturating_add(1);
-    app.autosave_queue.push_back((true, cid));
+    app.record_enqueued_autosave_job(enq, true, cid);
     app.second_sub_last_autosave_ns = now_ns;
     if let Some(ref mut sec) = app.second_sub {
         sec.autosave_enqueued_commit = Some(cid);
@@ -775,6 +775,10 @@ impl EditorApp {
         if ctrl.path.is_none() {
             self.second_sub_untitled_seq = self.second_sub_untitled_seq.saturating_add(1);
         }
+        if std::mem::take(&mut self.second_sub_editable_by_recovery) {
+            // Mode B was forced for recovered content, not chosen by the user.
+            self.shell.second_sub_ui.editable = false;
+        }
         if self.shell.second_sub_ui.editable {
             ctrl.set_mode(SecondSubMode::Editable);
         }
@@ -853,6 +857,7 @@ impl EditorApp {
     /// Updates `shell.second_sub_ui.editable` even before a second subtitle file is opened.
     pub fn set_second_subtitle_mode(&mut self, mode: SecondSubMode) {
         self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
+        self.second_sub_editable_by_recovery = false;
         let was_video_second = video_target_is_second(self);
         if mode == SecondSubMode::ReferenceOnly
             && let Some(ref sec) = self.second_sub
@@ -1146,6 +1151,23 @@ impl EditorApp {
 
     /// Saves the second subtitle to `dest` (Mode B only).
     pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        self.save_second_subtitle_as_inner(dest, None)
+    }
+
+    pub(crate) fn save_second_subtitle_as_with_encoding(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+    ) -> Result<(), AppError> {
+        self.save_second_subtitle_as_inner(dest, Some((encoding, has_bom)))
+    }
+
+    fn save_second_subtitle_as_inner(
+        &mut self,
+        dest: &Path,
+        encoding_override: Option<(&str, bool)>,
+    ) -> Result<(), AppError> {
         self.commit_pending_editbox_time_if_needed();
         let Some(_save_guard) =
             autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
@@ -1194,7 +1216,11 @@ impl EditorApp {
             let Some(ref mut sec) = self.second_sub else {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));
             };
-            sec.save_as(dest).map(|()| {
+            let res = match encoding_override {
+                Some((enc, bom)) => sec.save_as_strict(dest, enc, bom),
+                None => sec.save_as(dest),
+            };
+            res.map(|()| {
                 sec.autosave_enqueued_commit = None;
             })
         };
@@ -1258,16 +1284,12 @@ impl EditorApp {
         if self.second_sub.is_none() {
             return Err(AppError::Document("no second subtitle is open".to_owned()));
         }
-        let Some(dialogs) = self.file_dialogs.as_mut() else {
+        if self.file_dialogs.is_none() {
             return Err(AppError::Document(
                 "second subtitle has no file path; use Save As".to_owned(),
             ));
-        };
-        let Some(dest) = dialogs.pick_save("second_subtitle.ass") else {
-            return Ok(false);
-        };
-        self.save_second_subtitle_as(&dest)?;
-        Ok(true)
+        }
+        crate::file_menu::save_as_interactive(self, true)
     }
 
     /// Closes the second subtitle; returns `false` and opens `second_sub_close_prompt_open` if

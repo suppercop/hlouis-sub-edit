@@ -186,8 +186,8 @@ fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
 
-    let main_dirty = app.shell.doc.is_dirty() || app.shell.doc.amended_text_line().is_some();
-    if main_dirty {
+    let (main_snap, second_snap) = app.crash_recovery_snapshots();
+    if let Some(snapshot) = main_snap {
         let fallback_stem = Path::new(&app.shell.script_name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -199,24 +199,16 @@ fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
             unix_ms,
         );
         let dest = dir.join(name);
-        let snapshot = app.shell.doc.snapshot_script_with_pending_amend();
         let serialized = ass_core::serialize_ass(&snapshot);
         if write_recovery_ass_file(&dest, &serialized).is_ok() {
             saved.push(dest);
         }
     }
 
-    if let Some(ref sec) = app.second_sub
-        && (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some())
-    {
-        let name = autosave::next_crash_recovery_filename(
-            sec.path.as_deref(),
-            "second_sub",
-            true,
-            unix_ms,
-        );
+    if let Some(snapshot) = second_snap {
+        let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
+        let name = autosave::next_crash_recovery_filename(sec_path, "second_sub", true, unix_ms);
         let dest = dir.join(name);
-        let snapshot = sec.doc.snapshot_script_with_pending_amend();
         let serialized = ass_core::serialize_ass(&snapshot);
         if write_recovery_ass_file(&dest, &serialized).is_ok() {
             saved.push(dest);
