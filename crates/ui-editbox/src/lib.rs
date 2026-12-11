@@ -21,12 +21,12 @@ pub mod font_dialog;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ScriptFile};
 use document::{CommitType, DocumentController};
-pub use edit_box_ops::ShiftEnterMode;
 use edit_box_ops::{
     ShiftEnterAction, TextSelection, default_fallback_timecodes, handle_shift_enter,
     insert_hard_space, parse_time_or_frame, set_color_with_styles, toggle_bold, toggle_italic,
     toggle_strikeout, toggle_underline,
 };
+pub use edit_box_ops::{ShiftEnterMode, effective_biu_flags_at};
 use egui::text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat};
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Galley, Key, Modifiers, Pos2, Rect, RichText, Sense,
@@ -619,7 +619,7 @@ pub struct EditBoxState {
     pub needs_host_clipboard: bool,
     /// Granularity of the mutation emitted during the most recent `show_edit_box` call (`E-15`).
     pub last_edit_kind: EditBoxChangeKind,
-    /// If an uncommitted time field on a previous active line was auto-committed on row switch
+    /// If a buffered time or numeric field on a previous active line was auto-committed on row switch
     /// (`E-04`), holds that row index so `ui-shell` syncs its grid row too.
     pub pending_dirty_time_commit_idx: Option<usize>,
     /// When `true`, `Shift+Enter` (`CommitAndAdvance`) uses `next_visible_row_hint` from host grid.
@@ -1105,28 +1105,72 @@ impl EditBoxState {
         self.styles_cache = cache;
     }
 
-    /// Returns `true` when Start, End, or Duration has an uncommitted edit in the `EditBox` buffer.
+    /// Whether a time edit or an explicitly cleared Layer/Margin still needs committing.
+    /// Merely focusing a zero-valued field also blanks it, but is not an edit.
     #[inline]
     #[must_use]
     pub const fn has_pending_time_edit(&self) -> bool {
         self.dirty_time_field.is_some()
+            || pending_zero(self.layer_buf.as_str(), self.layer_edited_since_focus)
+            || pending_zero(self.margin_l_buf.as_str(), self.margin_l_edited_since_focus)
+            || pending_zero(self.margin_r_buf.as_str(), self.margin_r_edited_since_focus)
+            || pending_zero(self.margin_v_buf.as_str(), self.margin_v_edited_since_focus)
     }
 
-    /// Flushes any uncommitted Start/End/Duration edit buffered in [`EditBoxState`] to `doc`,
-    /// clearing `dirty_time_field` and updating `last_committed_time_edit` so Audio and Grid stay
-    /// synchronized. Returns `true` if a timing change was committed to `doc`.
+    fn commit_pending_numeric_clears(&mut self, doc: &mut DocumentController, idx: usize) -> bool {
+        let rev = doc.revision();
+        for ((desc, set), buf, edited) in [
+            (
+                LAYER,
+                &mut self.layer_buf,
+                &mut self.layer_edited_since_focus,
+            ),
+            (
+                MARGIN_L,
+                &mut self.margin_l_buf,
+                &mut self.margin_l_edited_since_focus,
+            ),
+            (
+                MARGIN_R,
+                &mut self.margin_r_buf,
+                &mut self.margin_r_edited_since_focus,
+            ),
+            (
+                MARGIN_V,
+                &mut self.margin_v_buf,
+                &mut self.margin_v_edited_since_focus,
+            ),
+        ] {
+            if pending_zero(buf, *edited)
+                && commit_field_for_selection_impl(doc, idx, desc, true, |row| set(row, 0))
+            {
+                doc.break_coalescing();
+                sync_numeric_buf(buf, 0);
+                *edited = false;
+            }
+        }
+        doc.revision() != rev
+    }
+
+    /// Flushes buffered numeric and timing fields for save, recovery or a target change.
+    /// Only timing changes update the audio timing provenance.
     pub fn commit_pending_time_field(
         &mut self,
         doc: &mut DocumentController,
         timecodes: Option<&Timecodes>,
     ) -> bool {
-        let Some(field) = self.dirty_time_field else {
+        if !self.has_pending_time_edit() {
             return false;
-        };
+        }
         let Some(line_idx) = self.active_line.or_else(|| doc.active_line()) else {
             self.dirty_time_field = None;
             self.focus_baseline_times = None;
+            self.reset_numeric_focus_flags();
             return false;
+        };
+        let cleared = self.commit_pending_numeric_clears(doc, line_idx);
+        let Some(field) = self.dirty_time_field else {
+            return cleared;
         };
         let Some(ev_snapshot) = doc
             .script()
@@ -1137,7 +1181,7 @@ impl EditBoxState {
         else {
             self.dirty_time_field = None;
             self.focus_baseline_times = None;
-            return false;
+            return cleared;
         };
         let active_line_only = self.active_line.is_some()
             && doc.active_line().is_some()
@@ -1154,7 +1198,7 @@ impl EditBoxState {
         let _ = doc.flush_amend();
         self.dirty_time_field = None;
         self.focus_baseline_times = None;
-        committed
+        committed || cleared
     }
 
     /// Invalidates cached revision/event keys so the next [`Self::sync_active_line`] refreshes
@@ -2649,7 +2693,7 @@ fn commit_time_field_inner(
     }
 }
 
-/// Flushes an uncommitted Start/End/Duration edit for the previous active line when selection moves
+/// Flushes deferred time and numeric edits for the previous active line when selection moves
 /// away without pressing Enter or Tab (`E-04`).
 fn commit_dirty_time_on_line_switch(
     doc: &mut DocumentController,
@@ -2723,15 +2767,15 @@ fn commit_dirty_time_on_line_switch(
         }
     };
 
-    if let Some(kind) = kind_opt
-        && commit_single_line_time_field(doc, state, prev_idx, &prev_ev, kind, timecodes)
-    {
-        state.focus_baseline_times = None;
-        state.pending_dirty_time_commit_idx = Some(prev_idx);
-        return true;
-    }
+    let timed = kind_opt.is_some_and(|kind| {
+        commit_single_line_time_field(doc, state, prev_idx, &prev_ev, kind, timecodes)
+    });
+    let cleared = state.commit_pending_numeric_clears(doc, prev_idx);
     state.focus_baseline_times = None;
-    false
+    if timed || cleared {
+        state.pending_dirty_time_commit_idx = Some(prev_idx);
+    }
+    timed || cleared
 }
 
 /// Which of the three edit-box timing fields is being committed.
@@ -3449,9 +3493,38 @@ fn parse_sanitized_nonneg_digits(buf: &mut String) -> i32 {
     }
 }
 
+// Keep each field's undo key and setter paired for both live typing and deferred clears.
+// Setters invalidate the original ASS line, so don't call them for unchanged values.
+type NumericField = (&'static str, fn(&mut AssEvent, i32));
+const LAYER: NumericField = ("change layer", |row, value| {
+    if row.layer() != value {
+        row.set_layer(value);
+    }
+});
+const MARGIN_L: NumericField = ("change margin L", |row, value| {
+    if row.margin_l() != value {
+        row.set_margin_l(value);
+    }
+});
+const MARGIN_R: NumericField = ("change margin R", |row, value| {
+    if row.margin_r() != value {
+        row.set_margin_r(value);
+    }
+});
+const MARGIN_V: NumericField = ("change margin V", |row, value| {
+    if row.margin_v() != value {
+        row.set_margin_v(value);
+    }
+});
+
+const fn pending_zero(buf: &str, edited: bool) -> bool {
+    edited && buf.trim_ascii().is_empty()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct NumericBoxEvent {
     commit: Option<i32>,
+    gained_focus: bool,
     coalesce: bool,
     break_coalescing: bool,
 }
@@ -3467,7 +3540,8 @@ fn handle_zero_box_focus_and_restore(
     edited_since_focus: &mut bool,
     ev: &mut NumericBoxEvent,
 ) {
-    if resp.gained_focus() {
+    ev.gained_focus = resp.gained_focus();
+    if ev.gained_focus && !resp.changed() {
         *edited_since_focus = false;
         if buf.trim() == "0" {
             buf.clear();
@@ -3668,10 +3742,12 @@ fn apply_numeric_box_event(
     doc: &mut DocumentController,
     state: &mut EditBoxState,
     line_idx: usize,
-    desc: &str,
+    (desc, mutate): NumericField,
     ev: NumericBoxEvent,
-    mut mutate: impl FnMut(&mut AssEvent, i32),
 ) -> bool {
+    if ev.gained_focus {
+        doc.break_coalescing();
+    }
     let mut changed = false;
     if ev.coalesce {
         if let Some(val) = ev.commit {
@@ -3777,7 +3853,7 @@ impl ComboSuggestionCache {
 
 /// Renders an editable combo (`TextEdit` + compact dropdown arrow whose suggestions are cached
 /// by `non_text_revision`, avoiding 200k-line script scans & `to_lowercase()` allocations per frame).
-/// Returns `(changed, break_coalescing)` so typing bursts coalesce cleanly into one undo step.
+/// Returns `(changed, gained_focus, break_coalescing)` so typing bursts coalesce cleanly into one undo step.
 #[allow(clippy::too_many_arguments)]
 fn editable_combo(
     ui: &mut Ui,
@@ -3792,8 +3868,9 @@ fn editable_combo(
     is_actor: bool,
     cache: &mut ComboSuggestionCache,
     a11y_enabled: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut changed = false;
+    let mut gained_focus = false;
     let mut break_coalescing = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -3809,6 +3886,7 @@ fn editable_combo(
         if a11y_enabled {
             a11y::set_label_and_value(ui.ctx(), resp.id, hint, buf.as_str());
         }
+        gained_focus = resp.gained_focus();
         if resp.changed() {
             changed = true;
         }
@@ -3833,7 +3911,7 @@ fn editable_combo(
                 }
             });
     });
-    (changed, break_coalescing)
+    (changed, gained_focus, break_coalescing)
 }
 
 /// Commits a field mutation across all currently selected events (or `fallback_line` if
@@ -3847,48 +3925,82 @@ fn commit_field_for_selection(
     commit_field_for_selection_impl(doc, fallback_line, desc, false, mutate);
 }
 
+/// Returns whether the field was accepted (including a no-op). A failed
+/// commit must not consume a pending clear.
 fn commit_field_for_selection_impl(
     doc: &mut DocumentController,
     fallback_line: usize,
     desc: &str,
     coalesce: bool,
     mut mutate: impl FnMut(&mut AssEvent),
-) {
-    let mut indices: Vec<usize> = doc.selection().to_vec();
-    if indices.is_empty() {
-        indices.push(fallback_line);
+) -> bool {
+    // A full-row ModifyEvent must include text that commit() would otherwise
+    // settle only *after* the before/after copies were built.
+    if doc.amended_text_line().is_some()
+        && let Err(err) = doc.flush_amend()
+    {
+        eprintln!("edit box: could not flush text before {desc}: {err}");
+        return false;
     }
-    indices.sort_unstable();
-    indices.dedup();
-    let mut cmds = Vec::with_capacity(indices.len());
-    if let Some(sec) = doc.script().events_section() {
-        for idx in indices {
-            if let Some(before) = sec.get_event(idx) {
-                let mut after = before.clone();
-                mutate(&mut after);
-                if after != *before {
+    // Selection is already sorted and deduplicated by DocumentController. After a
+    // row switch it belongs to the *new* line, not to our buffered edit.
+    let indices = if doc.active_line() == Some(fallback_line) && !doc.selection().is_empty() {
+        doc.selection()
+    } else {
+        std::slice::from_ref(&fallback_line)
+    };
+    let Some(sec) = doc.script().events_section() else {
+        return false;
+    };
+    let keep_batch = coalesce && indices.len() > 1;
+    let mut cmds = Vec::new();
+    for (pos, &idx) in indices.iter().enumerate() {
+        let Some(before) = sec.get_event(idx) else {
+            continue;
+        };
+        let mut after = before.clone();
+        mutate(&mut after);
+        if (cmds.is_empty() || !keep_batch) && after == *before {
+            continue;
+        }
+        // Coalescing matches the exact row list. Backfill unchanged prefixes
+        // only once we know this keystroke is not a no-op for the whole selection.
+        if keep_batch && cmds.is_empty() {
+            cmds.reserve(indices.len());
+            for &index in &indices[..pos] {
+                if let Some(row) = sec.get_event(index) {
                     cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before.clone()),
-                        after: Box::new(after),
+                        index,
+                        before: Box::new(row.clone()),
+                        after: Box::new(row.clone()),
                     });
                 }
             }
         }
+        cmds.push(EditCommand::ModifyEvent {
+            index: idx,
+            before: Box::new(before.clone()),
+            after: Box::new(after),
+        });
     }
     if cmds.is_empty() {
-        return;
+        return true;
     }
     let cmd = if cmds.len() == 1 {
         cmds.remove(0)
     } else {
         EditCommand::Batch(cmds)
     };
-    if coalesce {
-        let _ = doc.commit_coalesced(desc, cmd, CommitType::TEXT);
+    let result = if coalesce {
+        doc.commit_coalesced(desc, cmd, CommitType::TEXT)
     } else {
-        let _ = doc.commit(desc, cmd, CommitType::TEXT);
+        doc.commit(desc, cmd, CommitType::TEXT)
+    };
+    if let Err(err) = result {
+        eprintln!("edit box: could not commit {desc}: {err}");
+        return false;
     }
+    true
 }
 
 fn commit_field_and_refresh_state(
@@ -4378,7 +4490,7 @@ pub fn show_edit_box(
 
                             let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
                             let non_text_rev = doc.non_text_revision();
-                            let (actor_changed, actor_done) = editable_combo(
+                            let (actor_changed, actor_focused, actor_done) = editable_combo(
                                 ui,
                                 ("edit_actor", state.target_doc_slot),
                                 &mut state.actor_buf,
@@ -4392,6 +4504,9 @@ pub fn show_edit_box(
                                 &mut state.actor_suggestions,
                                 a11y_enabled,
                             );
+                            if actor_focused {
+                                doc.break_coalescing();
+                            }
                             if actor_changed {
                                 let new_actor = state.actor_buf.clone();
                                 commit_field_coalesced_and_refresh_state(
@@ -4400,7 +4515,9 @@ pub fn show_edit_box(
                                     line_idx,
                                     "change actor",
                                     |ev| {
-                                        ev.set_name(new_actor.clone());
+                                        if ev.name() != new_actor {
+                                            ev.set_name(new_actor.clone());
+                                        }
                                     },
                                 );
                                 non_text_or_multi_changed = true;
@@ -4409,7 +4526,7 @@ pub fn show_edit_box(
                                 doc.break_coalescing();
                             }
 
-                            let (effect_changed, effect_done) = editable_combo(
+                            let (effect_changed, effect_focused, effect_done) = editable_combo(
                                 ui,
                                 ("edit_effect", state.target_doc_slot),
                                 &mut state.effect_buf,
@@ -4423,6 +4540,9 @@ pub fn show_edit_box(
                                 &mut state.effect_suggestions,
                                 a11y_enabled,
                             );
+                            if effect_focused {
+                                doc.break_coalescing();
+                            }
                             if effect_changed {
                                 let new_effect = state.effect_buf.clone();
                                 commit_field_coalesced_and_refresh_state(
@@ -4431,7 +4551,9 @@ pub fn show_edit_box(
                                     line_idx,
                                     "change effect",
                                     |ev| {
-                                        ev.set_effect(new_effect.clone());
+                                        if ev.effect() != new_effect {
+                                            ev.set_effect(new_effect.clone());
+                                        }
                                     },
                                 );
                                 non_text_or_multi_changed = true;
@@ -4548,14 +4670,7 @@ pub fn show_edit_box(
                                 a11y_enabled,
                                 catalog,
                             );
-                            if apply_numeric_box_event(
-                                doc,
-                                state,
-                                line_idx,
-                                "change layer",
-                                layer_ev,
-                                ass_core::AssEvent::set_layer,
-                            ) {
+                            if apply_numeric_box_event(doc, state, line_idx, LAYER, layer_ev) {
                                 non_text_or_multi_changed = true;
                             }
                             let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
@@ -4786,34 +4901,13 @@ pub fn show_edit_box(
                                 enter_pressed,
                                 a11y_enabled,
                             );
-                            if apply_numeric_box_event(
-                                doc,
-                                state,
-                                line_idx,
-                                "change margins",
-                                left_ev,
-                                ass_core::AssEvent::set_margin_l,
-                            ) {
+                            if apply_numeric_box_event(doc, state, line_idx, MARGIN_L, left_ev) {
                                 non_text_or_multi_changed = true;
                             }
-                            if apply_numeric_box_event(
-                                doc,
-                                state,
-                                line_idx,
-                                "change margins",
-                                right_ev,
-                                ass_core::AssEvent::set_margin_r,
-                            ) {
+                            if apply_numeric_box_event(doc, state, line_idx, MARGIN_R, right_ev) {
                                 non_text_or_multi_changed = true;
                             }
-                            if apply_numeric_box_event(
-                                doc,
-                                state,
-                                line_idx,
-                                "change margins",
-                                vert_ev,
-                                ass_core::AssEvent::set_margin_v,
-                            ) {
+                            if apply_numeric_box_event(doc, state, line_idx, MARGIN_V, vert_ev) {
                                 non_text_or_multi_changed = true;
                             }
                         },
@@ -6122,120 +6216,6 @@ fn show_overwrite_time_edit(
     output.response.response
 }
 
-#[inline]
-fn style_biu_flags(style: Option<&ass_core::AssStyle>) -> [bool; 4] {
-    style.map_or([false; 4], |s| {
-        [
-            s.bold() != 0,
-            s.italic() != 0,
-            s.underline() != 0,
-            s.strike_out() != 0,
-        ]
-    })
-}
-
-fn apply_biu_block_flags(
-    block_text: &str,
-    base: Option<&ass_core::AssStyle>,
-    script: &ScriptFile,
-    flags: &mut [bool; 4],
-) {
-    let blk = block_text.as_bytes();
-    let mut i = 0usize;
-    while i < blk.len() {
-        if blk[i] != b'\\' {
-            i += 1;
-            continue;
-        }
-        let ts = i + 1;
-        let mut j = ts;
-        let mut parens = 0usize;
-        while j < blk.len() {
-            match blk[j] {
-                b'(' => parens += 1,
-                b')' if parens > 0 => parens -= 1,
-                b'\\' if parens == 0 => break,
-                _ => {}
-            }
-            j += 1;
-        }
-        if ts < j && matches!(blk[ts], b'b' | b'i' | b'u' | b's' | b'r') {
-            let first = blk[ts];
-            let rest = &block_text[ts + 1..j];
-            match first {
-                b'b' | b'i' | b'u' | b's'
-                    if rest.is_empty()
-                        || rest.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
-                {
-                    let idx = match first {
-                        b'b' => 0,
-                        b'i' => 1,
-                        b'u' => 2,
-                        _ => 3,
-                    };
-                    if rest.is_empty() {
-                        flags[idx] = style_biu_flags(base)[idx];
-                    } else if let Ok(v) = rest.trim().parse::<i32>() {
-                        flags[idx] = v != 0;
-                    }
-                }
-                b'r' => {
-                    let matched_style = if rest.is_empty() {
-                        Some(base)
-                    } else {
-                        script
-                            .styles()
-                            .find(|s| s.name().eq_ignore_ascii_case(rest))
-                            .map(Some)
-                    };
-                    let is_rnd_tag = rest.len() >= 2
-                        && rest.as_bytes()[..2].eq_ignore_ascii_case(b"nd")
-                        && matched_style.is_none();
-                    if !is_rnd_tag {
-                        *flags = style_biu_flags(matched_style.unwrap_or(base));
-                    }
-                }
-                _ => {}
-            }
-        }
-        i = j;
-    }
-}
-
-/// Zero-allocation lookup of effective `[bold, italic, underline, strikeout]` at `byte_pos`.
-#[must_use]
-pub fn effective_biu_flags_at(
-    text: &str,
-    style_name: &str,
-    script: &ScriptFile,
-    byte_pos: usize,
-) -> [bool; 4] {
-    let base = script
-        .styles()
-        .find(|s| s.name().eq_ignore_ascii_case(style_name));
-    let mut flags = style_biu_flags(base);
-    let mut limit = byte_pos.min(text.len());
-    while limit > 0 && !text.is_char_boundary(limit) {
-        limit -= 1;
-    }
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    while pos < limit {
-        let Some(rel_open) = bytes[pos..limit].iter().position(|&b| b == b'{') else {
-            break;
-        };
-        let block_start = pos + rel_open + 1;
-        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
-            break;
-        };
-        let block_end = block_start + rel_close;
-        let scan_end = limit.min(block_end);
-        apply_biu_block_flags(&text[block_start..scan_end], base, script, &mut flags);
-        pos = block_end + 1;
-    }
-    flags
-}
-
 #[allow(clippy::too_many_arguments)]
 fn tag_toggle_button(
     ui: &mut Ui,
@@ -6304,6 +6284,8 @@ fn diff_edit_span(old: &str, new: &str) -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod w19_g7;
 
 mod second_sub_panel;
 pub use second_sub_panel::{

@@ -263,11 +263,38 @@ pub fn effective_state_at(
     styles: &[AssStyle],
     byte_pos: usize,
 ) -> EffectiveStyleState {
+    borrowed_state_at(text, active_style_name, byte_pos, |name| {
+        styles.iter().find(|s| s.name().eq_ignore_ascii_case(name))
+    })
+    .into_owned()
+}
+
+/// Effective toolbar `[bold, italic, underline, strikeout]` without cloning the style
+/// table or materializing the owned font and color strings of [`EffectiveStyleState`].
+#[must_use]
+pub fn effective_biu_flags_at(
+    text: &str,
+    style_name: &str,
+    script: &ScriptFile,
+    byte_pos: usize,
+) -> [bool; 4] {
+    let state = borrowed_state_at(text, style_name, byte_pos, |name| {
+        script
+            .styles()
+            .find(|s| s.name().eq_ignore_ascii_case(name))
+    });
+    [state.bold, state.italic, state.underline, state.strikeout]
+}
+
+fn borrowed_state_at<'a>(
+    text: &'a str,
+    active_style_name: &str,
+    byte_pos: usize,
+    find_style: impl Fn(&str) -> Option<&'a AssStyle> + Copy,
+) -> BorrowedStyleState<'a> {
     let (_, body, prefix_len) = split_extradata_prefix(text);
     let body_pos = byte_pos.saturating_sub(prefix_len);
-    let base_style = styles
-        .iter()
-        .find(|s| s.name().eq_ignore_ascii_case(active_style_name));
+    let base_style = find_style(active_style_name);
     let mut cur_style = base_style;
     let mut state = BorrowedStyleState::from_style(base_style);
     let limit = snap_char_boundary(body, body_pos.min(body.len()));
@@ -288,14 +315,14 @@ pub fn effective_state_at(
             &body[block_start..scan_end],
             base_style,
             &mut cur_style,
-            styles,
+            find_style,
             &mut state,
             0,
         );
         pos = block_end + 1;
     }
 
-    state.into_owned()
+    state
 }
 
 /// Scans forward from `start` (the first byte after `\`) to the next top-level `\` in `bytes`.
@@ -379,7 +406,7 @@ fn apply_override_block_to_state<'a>(
     block: &'a str,
     base_style: Option<&'a AssStyle>,
     cur_style: &mut Option<&'a AssStyle>,
-    styles: &'a [AssStyle],
+    find_style: impl Fn(&str) -> Option<&'a AssStyle> + Copy,
     state: &mut BorrowedStyleState<'a>,
     depth: u8,
 ) {
@@ -516,7 +543,7 @@ fn apply_override_block_to_state<'a>(
                 }
             }
             b'b' => {
-                let rest = &bytes[tag_start + 1..j];
+                let rest = bytes[tag_start + 1..j].trim_ascii_start();
                 if rest.is_empty() {
                     state.bold = cur_style.is_some_and(|s| ass_bold_is_on(s.bold()));
                 } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
@@ -526,7 +553,7 @@ fn apply_override_block_to_state<'a>(
                 }
             }
             b'i' => {
-                let rest = &bytes[tag_start + 1..j];
+                let rest = bytes[tag_start + 1..j].trim_ascii_start();
                 if rest.is_empty() {
                     state.italic = cur_style.is_some_and(|s| s.italic() != 0);
                 } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
@@ -536,7 +563,7 @@ fn apply_override_block_to_state<'a>(
                 }
             }
             b'u' => {
-                let rest = &bytes[tag_start + 1..j];
+                let rest = bytes[tag_start + 1..j].trim_ascii_start();
                 if rest.is_empty() {
                     state.underline = cur_style.is_some_and(|s| s.underline() != 0);
                 } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
@@ -546,7 +573,7 @@ fn apply_override_block_to_state<'a>(
                 }
             }
             b's' => {
-                let rest = &bytes[tag_start + 1..j];
+                let rest = bytes[tag_start + 1..j].trim_ascii_start();
                 if rest.is_empty() {
                     state.strikeout = cur_style.is_some_and(|s| s.strike_out() != 0);
                 } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
@@ -563,22 +590,25 @@ fn apply_override_block_to_state<'a>(
                         inner_tags,
                         base_style,
                         cur_style,
-                        styles,
+                        find_style,
                         state,
                         depth + 1,
                     );
                 }
             }
-            b'r' if is_r_reset_tag(tag.as_bytes(), styles) => {
-                let rest = &tag[1..];
-                let target = if rest.is_empty() {
-                    base_style
+            b'r' => {
+                let name = &tag[1..];
+                let named = if name.is_empty() {
+                    None
                 } else {
-                    styles
-                        .iter()
-                        .find(|s| s.name().eq_ignore_ascii_case(rest))
-                        .or(base_style)
+                    find_style(name)
                 };
+                // A literal style named "nd..." takes precedence over VSFilterMod \rnd.
+                if named.is_none() && is_vsfiltermod_rnd(tag.as_bytes()) {
+                    i = j;
+                    continue;
+                }
+                let target = named.or(base_style);
                 if state.seen_alignment {
                     let saved_align = state.alignment;
                     *cur_style = target;
@@ -2180,7 +2210,7 @@ fn apply_block_binary_flag_depth(
         let first = bytes[tag_start];
         let j = find_tag_end(bytes, tag_start);
         if !ignore_target_tag && first == tag_byte {
-            let rest = &bytes[tag_start + 1..j];
+            let rest = bytes[tag_start + 1..j].trim_ascii_start();
             if rest.is_empty() {
                 *flag = *cur_base_flag;
             } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
@@ -2257,7 +2287,7 @@ fn apply_block_binary_dual(
         let first = bytes[tag_start];
         let j = find_tag_end(bytes, tag_start);
         if first == tag_byte {
-            let rest = &bytes[tag_start + 1..j];
+            let rest = bytes[tag_start + 1..j].trim_ascii_start();
             if rest.is_empty() {
                 *flag_with = *cur_base_flag;
             } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
