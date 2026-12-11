@@ -46,6 +46,7 @@ pub struct KaraokeTimingController {
     line_index: usize,
     line_start_ms: i64,
     line_end_ms: i64,
+    extradata_prefix: String,
     syllables: Vec<KaraokeSyllable>,
     /// Cumulative timestamps in ms: `len == syllables.len() + 1`, with `boundaries_ms[0] == line_start_ms`.
     boundaries_ms: Vec<i64>,
@@ -151,7 +152,10 @@ impl KaraokeTimingController {
     pub fn from_event_with_text(line_index: usize, event: &AssEvent, effective_text: &str) -> Self {
         let line_start_ms = event.start().as_ms().cast_signed();
         let line_end_ms = event.end().as_ms().cast_signed().max(line_start_ms);
-        let mut syllables = parse_karaoke_syllables(effective_text);
+        let prefix_len = ass_core::extradata::event_extradata_prefix_len(effective_text);
+        let (extradata_prefix, body) =
+            (&effective_text[..prefix_len], &effective_text[prefix_len..]);
+        let mut syllables = parse_karaoke_syllables(body);
         if syllables.is_empty() {
             let dur_cs =
                 u32::try_from((line_end_ms - line_start_ms).saturating_add(5) / 10).unwrap_or(0);
@@ -164,7 +168,7 @@ impl KaraokeTimingController {
         } else if syllables.len() == 1 && syllables[0].kind.is_none() {
             let dur_cs =
                 u32::try_from((line_end_ms - line_start_ms).saturating_add(5) / 10).unwrap_or(0);
-            let prefixed = format!("{{\\k{dur_cs}}}{effective_text}");
+            let prefixed = format!("{{\\k{dur_cs}}}{body}");
             let reparsed = parse_karaoke_syllables(&prefixed);
             if reparsed.len() == 1 && reparsed[0].kind == Some(KaraokeKind::K) {
                 syllables = reparsed;
@@ -178,6 +182,7 @@ impl KaraokeTimingController {
             line_index,
             line_start_ms,
             line_end_ms,
+            extradata_prefix: extradata_prefix.to_owned(),
             syllables,
             boundaries_ms: Vec::new(),
             active_syllable: 0,
@@ -649,6 +654,9 @@ impl KaraokeTimingController {
                 .max(self.syllables.len().saturating_mul(12)),
         );
         rebuild_karaoke_line_into(&self.syllables, &mut new_text);
+        if !self.extradata_prefix.is_empty() {
+            new_text.insert_str(0, &self.extradata_prefix);
+        }
         self.dirty = false;
 
         let final_end_ms = self
@@ -714,8 +722,15 @@ impl KaraokeTimingController {
     /// Rebuilds the current syllable state into ASS `Text` without clearing `dirty`.
     #[must_use]
     pub fn rebuild_text(&self) -> String {
-        let mut out = String::with_capacity(self.syllables.len().saturating_mul(12));
+        let mut out = String::with_capacity(
+            self.extradata_prefix
+                .len()
+                .saturating_add(self.syllables.len().saturating_mul(12)),
+        );
         rebuild_karaoke_line_into(&self.syllables, &mut out);
+        if !self.extradata_prefix.is_empty() {
+            out.insert_str(0, &self.extradata_prefix);
+        }
         out
     }
 

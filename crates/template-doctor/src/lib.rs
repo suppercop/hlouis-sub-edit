@@ -20,6 +20,8 @@ use ass_core::{AssEvent, EditCommand, EventKind, ScriptFile};
 use karaskel::{TemplateKind, classify_template_effect};
 use std::collections::HashSet;
 
+mod lua_guard;
+
 /// Diagnostic severity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -496,7 +498,7 @@ fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Di
     } else if !all_chunks_balanced {
         false
     } else {
-        full_moon::parse(&batch_lua).is_ok()
+        lua_guard::safe_full_moon_parse(&batch_lua, 0).is_ok()
     };
 
     let mut lua_parse_cache: std::collections::HashMap<(&str, bool), Vec<(usize, String)>> =
@@ -2016,7 +2018,8 @@ fn parse_lua_errors(
     is_inline_expr: bool,
     wrapped_buf: &mut String,
 ) -> Vec<(usize, String)> {
-    let parse_res = if is_inline_expr {
+    let prefix_len = if is_inline_expr { 8 } else { 0 };
+    let input = if is_inline_expr {
         wrapped_buf.clear();
         wrapped_buf.push_str("return (");
         if code.as_bytes().contains(&b'$') {
@@ -2025,27 +2028,14 @@ fn parse_lua_errors(
             wrapped_buf.push_str(code);
         }
         wrapped_buf.push(')');
-        full_moon::parse(wrapped_buf).err()
+        wrapped_buf.as_str()
     } else {
-        full_moon::parse(code).err()
+        code
     };
-    let Some(errors) = parse_res else {
-        return Vec::new();
-    };
-    let prefix_len = if is_inline_expr { 8 } else { 0 };
-    errors
-        .iter()
-        .take(2)
-        .map(|err| {
-            let err_msg = err.to_string();
-            let raw_col = match err {
-                full_moon::Error::AstError(ae) => ae.token().start_position().character(),
-                full_moon::Error::TokenizerError(te) => te.position().character(),
-            };
-            let adj_col = raw_col.saturating_sub(prefix_len).max(1);
-            (adj_col, err_msg)
-        })
-        .collect()
+    match lua_guard::safe_full_moon_parse(input, prefix_len) {
+        Ok(()) => Vec::new(),
+        Err(errs) => errs,
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3478,5 +3468,51 @@ mod tests {
             !uv_diags.iter().any(|d| d.code == "W_LUA_TOP_LOCAL"),
             "upvalue & local function must not trigger W_LUA_TOP_LOCAL: {uv_diags:?}"
         );
+    }
+
+    #[test]
+    fn t1_backtick_fast_batch_matches_per_line_path() {
+        let s = script_from_events(&[
+            ("Comment", "code once", "x = 1"),
+            ("Comment", "code once", "y = `a`"),
+            ("Comment", "code once", "z = \"`\""),
+            ("Comment", "template syl", r"{\pos(!`!,10)}hi"),
+        ]);
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        lint_script_into_impl::<true>(&s, &mut fast);
+        lint_script_into_impl::<false>(&s, &mut slow);
+        assert_eq!(fast, slow, "FAST batch path and per-line path must match");
+        assert!(
+            fast.iter()
+                .any(|d| d.line_index == 1 && d.code == "E_LUA_SYNTAX" && d.column == 5)
+        );
+        assert!(
+            fast.iter()
+                .any(|d| d.line_index == 3 && d.code == "E_LUA_SYNTAX")
+        );
+    }
+
+    #[test]
+    fn t1_unclosed_multiline_string_with_newline_and_backtick() {
+        let mut wrapped = String::new();
+        let errs = parse_lua_errors("x = \"unclosed\ny = `a`", false, &mut wrapped);
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].0, 5);
+        // Escaped newline keeps backtick inside the string
+        let errs_esc = parse_lua_errors("x = \"escaped\\\n`\"", false, &mut wrapped);
+        assert!(
+            errs_esc.is_empty(),
+            "escaped newline keeps backtick inside string: {errs_esc:?}"
+        );
+    }
+
+    #[test]
+    fn t1_escaped_crlf_ends_string_before_backtick_without_panic() {
+        let mut wrapped = String::new();
+        for code in ["x = \"\\\r\n`", "x = '\\\r\n`"] {
+            let errs = parse_lua_errors(code, false, &mut wrapped);
+            assert_eq!(errs.first().map(|e| e.0), Some(1), "{code:?}: {errs:?}");
+        }
     }
 }

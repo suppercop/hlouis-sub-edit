@@ -88,13 +88,11 @@ impl KaraokeSyllable {
         }
     }
 
-    /// Updates the syllable's text and invalidates cached raw text.
+    /// Updates the syllable's text and drops cached raw text and inline tag offsets.
     #[inline]
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
-        if self.extra.is_some() {
-            self.clear_raw_original_slow();
-        }
+        self.extra = None;
     }
 }
 
@@ -517,7 +515,10 @@ impl<'a> ParseAccum<'a> {
 fn write_text_with_inline_tags(out: &mut String, text: &str, inline_tags: &[(usize, String)]) {
     let mut prev = 0usize;
     for (off, tag) in inline_tags {
-        let clamped = (*off).min(text.len());
+        let mut clamped = (*off).min(text.len());
+        while !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         if clamped > prev {
             out.push_str(&text[prev..clamped]);
             prev = clamped;
