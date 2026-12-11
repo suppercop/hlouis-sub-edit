@@ -511,10 +511,7 @@ impl LayoutState {
         } else {
             mins.grid_h
         };
-        let max_top_h = (h - sp - eff_grid_min_h)
-            .max(min_top_h.min(h * 0.8))
-            .clamp(0.0, h);
-        let lo_top_h = min_top_h.min(max_top_h);
+        let (lo_top_h, max_top_h) = scaled_split_bounds(h, sp, min_top_h, eff_grid_min_h);
         let base_top_h = clamp_fast(h * self.top_height_ratio, lo_top_h, max_top_h);
         let top_h = match pref_size {
             Some((_, pref_h)) => clamp_fast(pref_h, lo_top_h, max_top_h),
@@ -549,9 +546,6 @@ impl LayoutState {
             } else {
                 200.0
             };
-            let max_vid_w = (w - sp - right_min_w)
-                .max(mins.video_w.min(w * 0.7))
-                .clamp(0.0, w);
             let (wanted_w, eff_min_vid_w) = match pref_size {
                 Some((pref_w, _)) => {
                     // Allow shrinking below `mins.video_w` down to a compact chrome floor (160 pt)
@@ -574,7 +568,8 @@ impl LayoutState {
                     _ => (w * self.video_width_ratio, mins.video_w),
                 },
             };
-            let vid_w = clamp_fast(wanted_w, eff_min_vid_w.min(max_vid_w), max_vid_w);
+            let (lo_vid_w, max_vid_w) = scaled_split_bounds(w, sp, eff_min_vid_w, right_min_w);
+            let vid_w = clamp_fast(wanted_w, lo_vid_w, max_vid_w);
             let video = Rect {
                 x: 0.0,
                 y: 0.0,
@@ -699,6 +694,23 @@ fn sanitize_mins(mins: MinPanelSizes) -> MinPanelSizes {
 }
 
 #[inline]
+fn scaled_split_bounds(total: f32, sp: f32, min_a: f32, min_b: f32) -> (f32, f32) {
+    let usable = (total - sp).max(0.0);
+    let sum = min_a + min_b;
+    if sum <= 0.0 {
+        return (0.0, usable);
+    }
+    if usable >= sum {
+        return (min_a, usable - min_b);
+    }
+    let t = (usable / sum).clamp(0.0, 1.0);
+    let k = t * (0.5 + 0.5 * t);
+    let lo = min_a * k;
+    let hi = (usable - min_b * k).max(lo);
+    (lo, hi)
+}
+
+#[inline]
 fn split_audio_and_edit(
     x: f32,
     w: f32,
@@ -708,10 +720,8 @@ fn split_audio_and_edit(
 ) -> (Rect, Rect, Rect) {
     let mins = sanitize_mins(mins);
     let sp = mins.splitter;
-    let max_aud_h = (top_h - sp - mins.edit_h)
-        .max(mins.audio_h.min(top_h * 0.7))
-        .clamp(0.0, top_h);
-    let aud_h = clamp_fast(top_h * audio_ratio, mins.audio_h.min(max_aud_h), max_aud_h);
+    let (lo_aud_h, max_aud_h) = scaled_split_bounds(top_h, sp, mins.audio_h, mins.edit_h);
+    let aud_h = clamp_fast(top_h * audio_ratio, lo_aud_h, max_aud_h);
     let audio = Rect {
         x,
         y: 0.0,

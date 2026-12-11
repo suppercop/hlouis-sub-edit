@@ -602,6 +602,8 @@ pub struct GridModel {
     filter_mask: Option<Vec<u8>>,
     visible_map: Option<Vec<usize>>,
     line_class: LineClassIndex,
+    selection_rev: u64,
+    timing_rev: u64,
 }
 
 impl GridModel {
@@ -609,6 +611,30 @@ impl GridModel {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic revision bumped whenever `selected_bits`, `selected_count`, or `active_row` changes.
+    #[inline]
+    #[must_use]
+    pub const fn selection_rev(&self) -> u64 {
+        self.selection_rev
+    }
+
+    /// Monotonic revision bumped whenever row timings or comment flags change.
+    #[inline]
+    #[must_use]
+    pub const fn timing_rev(&self) -> u64 {
+        self.timing_rev
+    }
+
+    #[inline]
+    fn bump_selection_rev(&mut self) {
+        self.selection_rev = self.selection_rev.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_timing_rev(&mut self) {
+        self.timing_rev = self.timing_rev.wrapping_add(1);
     }
 
     /// Syncs the model with a slice of [`RowTiming`] entries and rebuilds the overlap index.
@@ -643,6 +669,8 @@ impl GridModel {
         }
         self.rebuild_visible_map();
         self.sync_visible_subset_flag();
+        self.bump_selection_rev();
+        self.bump_timing_rev();
     }
 
     /// Syncs timings together with a pre-built [`LineClassIndex`], preserving `line_filter`.
@@ -669,6 +697,7 @@ impl GridModel {
         if !self.overlap.try_uniform_shift(rows) {
             self.overlap.rebuild(rows);
         }
+        self.bump_timing_rev();
     }
 
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
@@ -732,6 +761,7 @@ impl GridModel {
     /// overlap index.
     pub fn update_row_timing(&mut self, row: usize, timing: RowTiming) {
         self.overlap.update_row(row, timing);
+        self.bump_timing_rev();
     }
 
     /// Incrementally reclassifies a single edited row (zero heap allocations in steady state).
@@ -854,6 +884,7 @@ impl GridModel {
                 self.clear_selection();
                 self.active_row = None;
                 self.anchor_row = None;
+                self.bump_selection_rev();
                 return;
             }
             if let Some(active) = self.active_row {
@@ -914,6 +945,7 @@ impl GridModel {
             self.clear_selection();
             self.active_row = None;
             self.anchor_row = None;
+            self.bump_selection_rev();
             return;
         }
 
@@ -948,6 +980,7 @@ impl GridModel {
     }
 
     fn prune_hidden_selections(&mut self) {
+        let mut any_cleared = false;
         let n = self.row_count();
         for wi in 0..self.selected_bits.len() {
             let mut w = self.selected_bits[wi];
@@ -966,11 +999,15 @@ impl GridModel {
             }
             if cleared != 0 {
                 self.selected_bits[wi] &= !cleared;
+                any_cleared = true;
             }
         }
         self.single_is_active =
             self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
         self.all_rows_selected = false;
+        if any_cleared {
+            self.bump_selection_rev();
+        }
     }
 
     /// Prunes any newly hidden selections after fold collapse and snaps `active_row` to the
@@ -993,6 +1030,7 @@ impl GridModel {
                 self.clear_selection();
                 self.active_row = None;
                 self.anchor_row = None;
+                self.bump_selection_rev();
             }
         }
     }
@@ -1490,11 +1528,13 @@ impl GridModel {
                 self.clear_selection();
                 self.active_row = None;
                 self.anchor_row = None;
+                self.bump_selection_rev();
             }
         } else if self.visible_row_count() == 0 {
             self.clear_selection();
             self.active_row = None;
             self.anchor_row = None;
+            self.bump_selection_rev();
         }
     }
 
@@ -1558,9 +1598,11 @@ impl GridModel {
             self.clear_selection();
             self.active_row = None;
             self.anchor_row = None;
+            self.bump_selection_rev();
         } else {
             self.single_is_active =
                 self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
+            self.bump_selection_rev();
         }
         true
     }
@@ -1720,6 +1762,7 @@ impl GridModel {
         self.anchor_row = clamped_active;
         self.single_is_active =
             self.selected_count == 1 && clamped_active.is_some_and(|a| self.is_selected(a));
+        self.bump_selection_rev();
     }
 
     /// Plain click: selects only `row` and sets both active & anchor.
@@ -1740,6 +1783,7 @@ impl GridModel {
                 self.active_row = Some(row);
                 self.anchor_row = Some(row);
                 self.single_is_active = true;
+                self.bump_selection_rev();
                 return;
             }
         }
@@ -1756,6 +1800,7 @@ impl GridModel {
             self.active_row = Some(row);
             self.anchor_row = Some(row);
             self.single_is_active = true;
+            self.bump_selection_rev();
         }
     }
 
@@ -1800,6 +1845,7 @@ impl GridModel {
         self.active_row = Some(row);
         self.anchor_row = Some(anchor);
         self.single_is_active = self.selected_count == 1 && self.is_selected(row);
+        self.bump_selection_rev();
     }
 
     /// Ctrl+click: toggles `row`, NEVER leaving zero rows selected.
@@ -1814,6 +1860,7 @@ impl GridModel {
             if self.selected_count <= 1 {
                 self.active_row = Some(row);
                 self.single_is_active = true;
+                self.bump_selection_rev();
                 return;
             }
             self.set_bit(row, false);
@@ -1830,6 +1877,7 @@ impl GridModel {
         }
         self.single_is_active =
             self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
+        self.bump_selection_rev();
     }
 
     /// Selects all visible rows in O(N/64) (~1 µs for 200,000 rows), or O(V) when filtered.
@@ -1855,6 +1903,7 @@ impl GridModel {
         if self.selected_count == n {
             if self.active_row.is_none() {
                 self.active_row = Some(0);
+                self.bump_selection_rev();
             }
             self.single_is_active = n == 1;
             self.all_rows_selected = true;
@@ -1872,6 +1921,7 @@ impl GridModel {
             self.active_row = Some(0);
         }
         self.all_rows_selected = true;
+        self.bump_selection_rev();
     }
 
     #[cold]
@@ -1895,6 +1945,7 @@ impl GridModel {
                 self.active_row = vis.first().copied();
             }
             self.single_is_active = vis.len() == 1 && self.active_row == vis.first().copied();
+            self.bump_selection_rev();
         }
     }
 
