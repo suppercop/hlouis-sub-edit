@@ -526,6 +526,17 @@ impl GridSpell {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedFoldTriMesh {
+    mx_bits: u32,
+    my_bits: u32,
+    collapsed: bool,
+    color: Color32,
+    ppp_bits: u32,
+    feathering: bool,
+    mesh: Arc<egui::Mesh>,
+}
+
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -626,9 +637,16 @@ pub struct SubtitleGridState {
     second_header_galley: Option<CachedHeaderGalley>,
     second_row_galley_cache: Vec<CachedSecondRowGalley>,
     second_unmatched_galley: Option<(u32, u64, Arc<Galley>)>,
+    /// Cached merged, sorted `(start_cs, end_cs)` ranges of selected non-comment rows (`N08`).
+    sel_collide_ranges: Vec<(u32, u32)>,
+    /// Cached tessellated fold-header triangle meshes (`N08`).
+    fold_tri_cache: Vec<CachedFoldTriMesh>,
+    /// Cache key `(selection_rev, timing_rev)` from `GridModel` (`N08`).
+    sel_collide_key: Option<(u64, u64)>,
 }
 
 impl Default for SubtitleGridState {
+    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         let mut model = GridModel::new();
         // Layer, Actor, Effect, L, R, V, CPS on by default; Layer/Actor auto-hide when empty/zero,
@@ -731,10 +749,12 @@ impl Default for SubtitleGridState {
             second_header_galley: None,
             second_row_galley_cache: Vec::new(),
             second_unmatched_galley: None,
+            sel_collide_ranges: Vec::new(),
+            fold_tri_cache: Vec::new(),
+            sel_collide_key: None,
         }
     }
 }
-
 impl SubtitleGridState {
     #[inline]
     fn intern_style(interner: &mut Vec<Arc<str>>, s: &str) -> Arc<str> {
@@ -1390,7 +1410,6 @@ impl SubtitleGridState {
     pub fn apply_quick_filter(&mut self, script: &ScriptFile) {
         self.apply_quick_filter_with_text_override(script, None);
     }
-
     /// Variant of [`Self::apply_quick_filter`] that evaluates `text_override` (`(row_idx, text)`)
     /// in place of `ev.text()` for an active un-flushed `EditBox` `amend_text` without breaking
     /// undo coalescing or adding any per-row branch inside the full-script scan loop.
@@ -1972,7 +1991,6 @@ fn count_segment_cps_chars_with_options(
     }
     count
 }
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn hydrate_row_text(

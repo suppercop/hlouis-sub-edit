@@ -37,7 +37,55 @@ const GRID_CTX_ICON_GAP: f32 = 11.0;
 const GRID_CTX_TEXT_LEFT: f32 = GRID_CTX_LEFT_PAD + GRID_CTX_ICON_SIZE + GRID_CTX_ICON_GAP;
 const GRID_CTX_SHORTCUT_GAP: f32 = 12.0;
 const GRID_CTX_RIGHT_PAD: f32 = 8.0;
+const GRID_CTX_MAIN_ROW_COUNT: usize = 21;
+const GRID_CTX_MAIN_SEP_COUNT: usize = 6;
+const GRID_CTX_SEP_HEIGHT: f32 = 6.0;
 const MENU_ICON_PAD_PX: usize = 2;
+
+#[cold]
+#[inline(never)]
+fn build_fold_tri_mesh(
+    mx: f32,
+    my: f32,
+    collapsed: bool,
+    color: Color32,
+    ppp: f32,
+    feathering: bool,
+) -> Arc<egui::Mesh> {
+    let pts = if collapsed {
+        vec![
+            Pos2::new(mx - 2.5, my - 3.5),
+            Pos2::new(mx + 3.0, my),
+            Pos2::new(mx - 2.5, my + 3.5),
+        ]
+    } else {
+        vec![
+            Pos2::new(mx - 3.5, my - 2.0),
+            Pos2::new(mx + 3.5, my - 2.0),
+            Pos2::new(mx, my + 3.0),
+        ]
+    };
+    let opts = egui::epaint::TessellationOptions {
+        feathering,
+        ..Default::default()
+    };
+    let mut tess = egui::epaint::Tessellator::new(ppp, opts, [1, 1], Vec::new());
+    let mut clipped = Vec::new();
+    tess.tessellate_clipped_shape(
+        egui::epaint::ClippedShape::new(
+            Rect::EVERYTHING,
+            Shape::convex_polygon(pts, color, Stroke::NONE),
+        ),
+        &mut clipped,
+    );
+    let mut mesh = egui::Mesh::default();
+    for prim in clipped {
+        if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+            mesh.append(m);
+        }
+    }
+    Arc::new(mesh)
+}
 
 #[inline]
 fn grid_menu_icon_uv(icon: MenuIcon, ppp: f32) -> Rect {
@@ -309,6 +357,7 @@ fn show_grid_ctx_submenu(
     icon: Option<MenuIcon>,
     label: &str,
     fixed_w: f32,
+    submenu_contains_ptr: &mut bool,
     content: impl FnOnce(&mut Ui),
 ) {
     let next_id = ui.next_auto_id();
@@ -384,6 +433,15 @@ fn show_grid_ctx_submenu(
         });
 
     if let Some(popup_response) = &popup_response {
+        if let Some(pos) = ui.ctx().input(|i| {
+            i.pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos())
+                .or_else(|| i.pointer.latest_pos())
+        }) && popup_response.response.interact_rect.contains(pos)
+        {
+            *submenu_contains_ptr = true;
+        }
         handle_submenu_popup_events(
             ui,
             id,
@@ -1783,10 +1841,16 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut body_left = 0.0_f32;
         let mut digit_buf = [0u8; 16];
         let active_row = state.model.active_row();
+        let mut fold_tri_cursor = 0usize;
+        let fold_feathering = if state.model.folds().is_empty() {
+            true
+        } else {
+            ui.ctx().options(|o| o.tessellation_options.feathering)
+        };
         // Precompute selected non-comment timing ranges for Aegisub-style time-collision
-        // highlighting (`W17b-04`): 0 heap allocations in the common single-row case.
+        // highlighting (`W17b-04`): 0 heap allocations in the common single-row case, and
+        // cached merged-sorted ranges for multi-row selection (`N08`).
         let mut single_sel_range: Option<(u32, u32)> = None;
-        let mut multi_sel_ranges: Vec<(u32, u32)> = Vec::new();
         let sel_count_for_collide = state.model.selected_count();
         if sel_count_for_collide <= 1 {
             if let Some(ar) = active_row {
@@ -1796,21 +1860,44 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
             }
         } else {
-            let sel_rows = state.model.selected_indices();
-            multi_sel_ranges.reserve(sel_rows.len());
-            for sr in sel_rows {
-                let t = state.model.row_timing(sr);
-                if !t.is_comment && t.start_cs < t.end_cs {
-                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+            let key = (state.model.selection_rev(), state.model.timing_rev());
+            if state.sel_collide_key != Some(key) {
+                state.sel_collide_ranges.clear();
+                for sr in state.model.selected_indices() {
+                    let t = state.model.row_timing(sr);
+                    if !t.is_comment && t.start_cs < t.end_cs {
+                        state.sel_collide_ranges.push((t.start_cs, t.end_cs));
+                    }
                 }
-            }
-            if let Some(ar) = active_row
-                && !state.model.is_selected(ar)
-            {
-                let t = state.model.row_timing(ar);
-                if !t.is_comment && t.start_cs < t.end_cs {
-                    multi_sel_ranges.push((t.start_cs, t.end_cs));
+                if let Some(ar) = active_row
+                    && !state.model.is_selected(ar)
+                {
+                    let t = state.model.row_timing(ar);
+                    if !t.is_comment && t.start_cs < t.end_cs {
+                        state.sel_collide_ranges.push((t.start_cs, t.end_cs));
+                    }
                 }
+                state.sel_collide_ranges.sort_unstable();
+                let mut write = 0usize;
+                for read in 0..state.sel_collide_ranges.len() {
+                    let (s, e) = state.sel_collide_ranges[read];
+                    if write == 0 {
+                        state.sel_collide_ranges[0] = (s, e);
+                        write = 1;
+                    } else {
+                        let prev = &mut state.sel_collide_ranges[write - 1];
+                        if s <= prev.1 {
+                            if e > prev.1 {
+                                prev.1 = e;
+                            }
+                        } else {
+                            state.sel_collide_ranges[write] = (s, e);
+                            write += 1;
+                        }
+                    }
+                }
+                state.sel_collide_ranges.truncate(write);
+                state.sel_collide_key = Some(key);
             }
         }
         let batch_body_resp = if !a11y_enabled && !vis_rows.is_empty() {
@@ -1836,12 +1923,12 @@ pub fn show_subtitle_grid_with_second_sub(
             let is_active = active_row == Some(row_idx);
             let collides_with_sel = !(is_active || is_selected || is_comment)
                 && row.start_cs < row.end_cs
-                && if let Some((s0, e0)) = single_sel_range {
-                    row.start_cs < e0 && s0 < row.end_cs
+                && if sel_count_for_collide <= 1 {
+                    single_sel_range.is_some_and(|(s0, e0)| row.start_cs < e0 && s0 < row.end_cs)
                 } else {
-                    multi_sel_ranges
-                        .iter()
-                        .any(|&(s0, e0)| row.start_cs < e0 && s0 < row.end_cs)
+                    let ranges = &state.sel_collide_ranges;
+                    let idx = ranges.partition_point(|&(_, e0)| e0 <= row.start_cs);
+                    idx < ranges.len() && ranges[idx].0 < row.end_cs
                 };
             let is_vis_frame = state.highlight_visible_subtitles
                 && video_time_cs
@@ -2088,20 +2175,50 @@ pub fn show_subtitle_grid_with_second_sub(
                             }
                             let mx = cell_rect.left() + if collapsed { 8.5 } else { 7.5 };
                             let my = cell_rect.center().y;
-                            let tri = if collapsed {
-                                vec![
-                                    Pos2::new(mx - 2.5, my - 3.5),
-                                    Pos2::new(mx + 3.0, my),
-                                    Pos2::new(mx - 2.5, my + 3.5),
-                                ]
+                            let mx_bits = mx.to_bits();
+                            let center_y_bits = my.to_bits();
+                            let ppp_bits = ppp.to_bits();
+                            let cached_mesh = state
+                                .fold_tri_cache
+                                .get(fold_tri_cursor)
+                                .filter(|c| {
+                                    c.mx_bits == mx_bits
+                                        && c.my_bits == center_y_bits
+                                        && c.collapsed == collapsed
+                                        && c.color == cell_text_col
+                                        && c.ppp_bits == ppp_bits
+                                        && c.feathering == fold_feathering
+                                })
+                                .map(|c| Arc::clone(&c.mesh));
+                            let mesh = if let Some(m) = cached_mesh {
+                                m
                             } else {
-                                vec![
-                                    Pos2::new(mx - 3.5, my - 2.0),
-                                    Pos2::new(mx + 3.5, my - 2.0),
-                                    Pos2::new(mx, my + 3.0),
-                                ]
+                                let m = build_fold_tri_mesh(
+                                    mx,
+                                    my,
+                                    collapsed,
+                                    cell_text_col,
+                                    ppp,
+                                    fold_feathering,
+                                );
+                                let entry = crate::CachedFoldTriMesh {
+                                    mx_bits,
+                                    my_bits: center_y_bits,
+                                    collapsed,
+                                    color: cell_text_col,
+                                    ppp_bits,
+                                    feathering: fold_feathering,
+                                    mesh: Arc::clone(&m),
+                                };
+                                if fold_tri_cursor < state.fold_tri_cache.len() {
+                                    state.fold_tri_cache[fold_tri_cursor] = entry;
+                                } else {
+                                    state.fold_tri_cache.push(entry);
+                                }
+                                m
                             };
-                            shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
+                            fold_tri_cursor += 1;
+                            shapes.push(Shape::Mesh(mesh));
                         }
                         if let Some(cell_galley) = valid_slot.and_then(|s| s.cols[col_idx].as_ref())
                         {
@@ -2683,8 +2800,15 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
                 let first_pos = lo;
                 let last_pos = hi - 1;
-                let top_visible = vis_rows[first_pos].1 == f.start;
-                let bot_visible = vis_rows[last_pos].1 == f.end;
+                let top_visible = !(vis_rows[first_pos].0 > 0
+                    && state
+                        .model
+                        .logical_row_at_visible(vis_rows[first_pos].0 - 1)
+                        .is_some_and(|r| r >= f.start));
+                let bot_visible = state
+                    .model
+                    .logical_row_at_visible(vis_rows[last_pos].0 + 1)
+                    .is_none_or(|r| r > f.end);
                 let depth = folds[..fi]
                     .iter()
                     .filter(|g| {
@@ -2905,6 +3029,16 @@ pub fn show_subtitle_grid_with_second_sub(
                 250.0
             };
         let menu_cfg = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        let menu_frame_margin = Frame::menu(ui.style()).total_margin().sum();
+        #[allow(clippy::cast_precision_loss)]
+        let est_content_h = (GRID_CTX_MAIN_ROW_COUNT as f32) * GRID_CTX_ROW_HEIGHT
+            + (GRID_CTX_MAIN_SEP_COUNT as f32) * GRID_CTX_SEP_HEIGHT;
+        let content_rect = ctx.content_rect();
+        let max_menu_h = (content_rect.height() - 8.0).max(GRID_CTX_ROW_HEIGHT * 2.0);
+        let max_inner_h = (max_menu_h - menu_frame_margin.y).max(GRID_CTX_ROW_HEIGHT);
+        let needs_scroll = est_content_h > max_inner_h;
+        let est_menu_h = (est_content_h + menu_frame_margin.y).min(max_menu_h);
+        let est_menu_w = menu_w + menu_frame_margin.x;
         let anchor = if let Some(ptr) = state.context_menu_anchor_pos {
             let est = Popup::new(
                 popup_id,
@@ -2913,20 +3047,21 @@ pub fn show_subtitle_grid_with_second_sub(
                 ui.layer_id(),
             )
             .get_expected_size()
-            .unwrap_or(Vec2::new(menu_w + 16.0, 500.0));
-            let content_rect = ctx.content_rect();
+            .unwrap_or(Vec2::new(est_menu_w, est_menu_h));
+            let est_h = est.y.min(max_menu_h);
             let x0 = if ptr.x + est.x + 6.0 <= content_rect.right() {
                 ptr.x + 2.0
             } else {
                 (ptr.x - est.x - 2.0).max(content_rect.left() + 4.0)
             };
-            let max_y0 = (content_rect.bottom() - est.y - 4.0).max(content_rect.top() + 4.0);
-            let y0 = (ptr.y - est.y * 0.5).clamp(content_rect.top() + 4.0, max_y0);
+            let max_y0 = (content_rect.bottom() - est_h - 4.0).max(content_rect.top() + 4.0);
+            let y0 = (ptr.y - est_h * 0.5).clamp(content_rect.top() + 4.0, max_y0);
             PopupAnchor::Position(Pos2::new(snap_px(x0, ppp), snap_px(y0, ppp)))
         } else {
             PopupAnchor::PointerFixed
         };
-        Popup::new(popup_id, ctx, anchor, ui.layer_id())
+        let mut submenu_contains_ptr = false;
+        let popup_resp = Popup::new(popup_id, ctx.clone(), anchor, ui.layer_id())
             .align(egui::RectAlign::BOTTOM_START)
             .align_alternatives(&[])
             .kind(PopupKind::Menu)
@@ -2948,494 +3083,530 @@ pub fn show_subtitle_grid_with_second_sub(
                 ui.set_max_width(menu_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                // ── Cluster 1: Insert (before / after / smart-timing — ALWAYS VISIBLE) ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-insert-before")
-                        .unwrap_or("Insert (before)"),
-                    "",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("subtitle/insert/before"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-insert-after")
-                        .unwrap_or("Insert (after)"),
-                    "",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("subtitle/insert/after"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::InsertSmartTiming),
-                    catalog
-                        .get("grid-ctx-insert-smart")
-                        .unwrap_or("Insert (smart-timing)"),
-                    "",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::InsertAfterSmart);
-                    ui.close();
-                }
+                let mut render_clusters = |ui: &mut Ui| {
+                    ui.set_min_width(menu_w);
+                    ui.set_max_width(menu_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
 
-                ui.separator();
+                    // ── Cluster 1: Insert (before / after / smart-timing — ALWAYS VISIBLE) ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-insert-before")
+                            .unwrap_or("Insert (before)"),
+                        "",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("subtitle/insert/before"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-insert-after")
+                            .unwrap_or("Insert (after)"),
+                        "",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("subtitle/insert/after"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::InsertSmartTiming),
+                        catalog
+                            .get("grid-ctx-insert-smart")
+                            .unwrap_or("Insert (smart-timing)"),
+                        "",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::InsertAfterSmart);
+                        ui.close();
+                    }
 
-                // ── Cluster 2: Duplicate Lines, Split before/after current frame ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::DuplicateLines),
-                    catalog
-                        .get("grid-ctx-duplicate")
-                        .unwrap_or("Duplicate Lines"),
-                    "",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/duplicate"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-split-before")
-                        .unwrap_or("Split lines before current frame"),
-                    "Ctrl+D",
-                    state.has_video,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/split/before"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-split-after")
-                        .unwrap_or("Split lines after current frame"),
-                    "Ctrl+Shift+D",
-                    state.has_video,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/split/after"));
-                    ui.close();
-                }
+                    ui.separator();
 
-                ui.separator();
+                    // ── Cluster 2: Duplicate Lines, Split before/after current frame ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::DuplicateLines),
+                        catalog
+                            .get("grid-ctx-duplicate")
+                            .unwrap_or("Duplicate Lines"),
+                        "",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/duplicate"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-split-before")
+                            .unwrap_or("Split lines before current frame"),
+                        "Ctrl+D",
+                        state.has_video,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/split/before"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-split-after")
+                            .unwrap_or("Split lines after current frame"),
+                        "Ctrl+Shift+D",
+                        state.has_video,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/split/after"));
+                        ui.close();
+                    }
 
-                // ── Cluster 3: Swap Lines, Join (concatenate / keep first / as Karaoke) ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::SwapLines),
-                    catalog.get("grid-ctx-swap").unwrap_or("Swap Lines"),
-                    "",
-                    sel_count == 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("grid/swap"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-join-concat")
-                        .unwrap_or("Join (concatenate)"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/join/concatenate"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-join-first")
-                        .unwrap_or("Join (keep first)"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/join/keep_first"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-join-kara")
-                        .unwrap_or("Join (as Karaoke)"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/join/as_karaoke"));
-                    ui.close();
-                }
+                    ui.separator();
 
-                ui.separator();
+                    // ── Cluster 3: Swap Lines, Join (concatenate / keep first / as Karaoke) ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SwapLines),
+                        catalog.get("grid-ctx-swap").unwrap_or("Swap Lines"),
+                        "",
+                        sel_count == 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("grid/swap"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-join-concat")
+                            .unwrap_or("Join (concatenate)"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/concatenate"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-join-first")
+                            .unwrap_or("Join (keep first)"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/keep_first"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-join-kara")
+                            .unwrap_or("Join (as Karaoke)"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/as_karaoke"));
+                        ui.close();
+                    }
 
-                // ── Cluster 4: Continuous Start / End, Recombine Lines ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-cont-start")
-                        .unwrap_or("Make times continuous (change start)"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("time/continuous/start"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-cont-end")
-                        .unwrap_or("Make times continuous (change end)"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("time/continuous/end"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-recombine")
-                        .unwrap_or("Recombine Lines"),
-                    "",
-                    sel_count >= 2,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/recombine"));
-                    ui.close();
-                }
+                    ui.separator();
 
-                ui.separator();
+                    // ── Cluster 4: Continuous Start / End, Recombine Lines ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-cont-start")
+                            .unwrap_or("Make times continuous (change start)"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("time/continuous/start"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-cont-end")
+                            .unwrap_or("Make times continuous (change end)"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("time/continuous/end"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-recombine")
+                            .unwrap_or("Recombine Lines"),
+                        "",
+                        sel_count >= 2,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/recombine"));
+                        ui.close();
+                    }
 
-                // ── Cluster 5: Folding >, Quick Filter..., Create audio clip ──
-                let fold_sub_w = 216.0_f32;
-                let mut fold_sub_clicked = false;
-                show_grid_ctx_submenu(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::Folding),
-                    catalog.get("grid-ctx-folding").unwrap_or("Folding"),
-                    menu_w,
-                    |ui| {
-                        ui.set_min_width(fold_sub_w);
-                        ui.set_max_width(fold_sub_w);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if paint_grid_ctx_row(
-                            ui,
-                            tex_id,
-                            None,
-                            catalog
-                                .get("grid-ctx-fold-create")
-                                .unwrap_or("Create Fold from Selection"),
-                            "",
-                            sel_count >= 2,
-                            false,
-                            false,
-                            fold_sub_w,
-                        )
-                        .clicked()
-                        {
-                            action = Some(GridAction::Command("grid/fold/create"));
-                            fold_sub_clicked = true;
-                            ui.close();
-                        }
-                        if paint_grid_ctx_row(
-                            ui,
-                            tex_id,
-                            None,
-                            catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"),
-                            "",
-                            true,
-                            false,
-                            false,
-                            fold_sub_w,
-                        )
-                        .clicked()
-                        {
-                            action = Some(GridAction::Command("grid/fold/toggle"));
-                            fold_sub_clicked = true;
-                            ui.close();
-                        }
-                        if paint_grid_ctx_row(
-                            ui,
-                            tex_id,
-                            None,
-                            catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"),
-                            "",
-                            true,
-                            false,
-                            false,
-                            fold_sub_w,
-                        )
-                        .clicked()
-                        {
-                            action = Some(GridAction::Command("grid/fold/remove"));
-                            fold_sub_clicked = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if paint_grid_ctx_row(
-                            ui,
-                            tex_id,
-                            None,
-                            catalog
-                                .get("grid-ctx-fold-expand-all")
-                                .unwrap_or("Expand All Folds"),
-                            "",
-                            true,
-                            false,
-                            false,
-                            fold_sub_w,
-                        )
-                        .clicked()
-                        {
-                            action = Some(GridAction::Command("grid/fold/expand_all"));
-                            fold_sub_clicked = true;
-                            ui.close();
-                        }
-                        if paint_grid_ctx_row(
-                            ui,
-                            tex_id,
-                            None,
-                            catalog
-                                .get("grid-ctx-fold-collapse-all")
-                                .unwrap_or("Collapse All Folds"),
-                            "",
-                            true,
-                            false,
-                            false,
-                            fold_sub_w,
-                        )
-                        .clicked()
-                        {
-                            action = Some(GridAction::Command("grid/fold/collapse_all"));
-                            fold_sub_clicked = true;
-                            ui.close();
-                        }
-                    },
-                );
-                if fold_sub_clicked {
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::QuickFilter),
-                    catalog
-                        .get("grid-ctx-quick-filter")
-                        .unwrap_or("Quick Filter..."),
-                    "",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("grid/filter/toggle"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-create-audio-clip")
-                        .unwrap_or("Create audio clip"),
-                    "",
-                    state.has_audio && sel_count >= 1 && !state.is_second_sub,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("audio/save/clip"));
-                    ui.close();
-                }
+                    ui.separator();
 
-                ui.separator();
+                    // ── Cluster 5: Folding >, Quick Filter..., Create audio clip ──
+                    let fold_sub_w = 216.0_f32;
+                    let mut fold_sub_clicked = false;
+                    show_grid_ctx_submenu(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::Folding),
+                        catalog.get("grid-ctx-folding").unwrap_or("Folding"),
+                        menu_w,
+                        &mut submenu_contains_ptr,
+                        |ui| {
+                            ui.set_min_width(fold_sub_w);
+                            ui.set_max_width(fold_sub_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if paint_grid_ctx_row(
+                                ui,
+                                tex_id,
+                                None,
+                                catalog
+                                    .get("grid-ctx-fold-create")
+                                    .unwrap_or("Create Fold from Selection"),
+                                "",
+                                sel_count >= 2,
+                                false,
+                                false,
+                                fold_sub_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(GridAction::Command("grid/fold/create"));
+                                fold_sub_clicked = true;
+                                ui.close();
+                            }
+                            if paint_grid_ctx_row(
+                                ui,
+                                tex_id,
+                                None,
+                                catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"),
+                                "",
+                                true,
+                                false,
+                                false,
+                                fold_sub_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(GridAction::Command("grid/fold/toggle"));
+                                fold_sub_clicked = true;
+                                ui.close();
+                            }
+                            if paint_grid_ctx_row(
+                                ui,
+                                tex_id,
+                                None,
+                                catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"),
+                                "",
+                                true,
+                                false,
+                                false,
+                                fold_sub_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(GridAction::Command("grid/fold/remove"));
+                                fold_sub_clicked = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if paint_grid_ctx_row(
+                                ui,
+                                tex_id,
+                                None,
+                                catalog
+                                    .get("grid-ctx-fold-expand-all")
+                                    .unwrap_or("Expand All Folds"),
+                                "",
+                                true,
+                                false,
+                                false,
+                                fold_sub_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(GridAction::Command("grid/fold/expand_all"));
+                                fold_sub_clicked = true;
+                                ui.close();
+                            }
+                            if paint_grid_ctx_row(
+                                ui,
+                                tex_id,
+                                None,
+                                catalog
+                                    .get("grid-ctx-fold-collapse-all")
+                                    .unwrap_or("Collapse All Folds"),
+                                "",
+                                true,
+                                false,
+                                false,
+                                fold_sub_w,
+                            )
+                            .clicked()
+                            {
+                                action = Some(GridAction::Command("grid/fold/collapse_all"));
+                                fold_sub_clicked = true;
+                                ui.close();
+                            }
+                        },
+                    );
+                    if fold_sub_clicked {
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::QuickFilter),
+                        catalog
+                            .get("grid-ctx-quick-filter")
+                            .unwrap_or("Quick Filter..."),
+                        "",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("grid/filter/toggle"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-create-audio-clip")
+                            .unwrap_or("Create audio clip"),
+                        "",
+                        state.has_audio && sel_count >= 1 && !state.is_second_sub,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("audio/save/clip"));
+                        ui.close();
+                    }
 
-                // ── Cluster 6: Cut / Copy / Paste / Paste Over... ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::CutLines),
-                    catalog.get("grid-ctx-cut").unwrap_or("Cut Lines"),
-                    "Ctrl+X",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/cut"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::CopyLines),
-                    catalog.get("grid-ctx-copy").unwrap_or("Copy Lines"),
-                    "Ctrl+C",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/copy"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::PasteLines),
-                    catalog.get("grid-ctx-paste").unwrap_or("Paste Lines"),
-                    "Ctrl+V",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/paste"));
-                    ui.close();
-                }
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    None,
-                    catalog
-                        .get("grid-ctx-paste-over")
-                        .unwrap_or("Paste Lines Over..."),
-                    "Ctrl+Shift+V",
-                    true,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/paste/over"));
-                    ui.close();
-                }
+                    ui.separator();
 
-                ui.separator();
+                    // ── Cluster 6: Cut / Copy / Paste / Paste Over... ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CutLines),
+                        catalog.get("grid-ctx-cut").unwrap_or("Cut Lines"),
+                        "Ctrl+X",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/cut"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CopyLines),
+                        catalog.get("grid-ctx-copy").unwrap_or("Copy Lines"),
+                        "Ctrl+C",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/copy"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::PasteLines),
+                        catalog.get("grid-ctx-paste").unwrap_or("Paste Lines"),
+                        "Ctrl+V",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/paste"));
+                        ui.close();
+                    }
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        None,
+                        catalog
+                            .get("grid-ctx-paste-over")
+                            .unwrap_or("Paste Lines Over..."),
+                        "Ctrl+Shift+V",
+                        true,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/paste/over"));
+                        ui.close();
+                    }
 
-                // ── Cluster 7: Delete Lines ──
-                if paint_grid_ctx_row(
-                    ui,
-                    tex_id,
-                    Some(MenuIcon::DeleteLines),
-                    catalog.get("grid-ctx-delete").unwrap_or("Delete Lines"),
-                    "Ctrl+Delete",
-                    sel_count >= 1,
-                    false,
-                    false,
-                    menu_w,
-                )
-                .clicked()
-                {
-                    action = Some(GridAction::Command("edit/line/delete"));
-                    ui.close();
+                    ui.separator();
+
+                    // ── Cluster 7: Delete Lines ──
+                    if paint_grid_ctx_row(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::DeleteLines),
+                        catalog.get("grid-ctx-delete").unwrap_or("Delete Lines"),
+                        "Ctrl+Delete",
+                        sel_count >= 1,
+                        false,
+                        false,
+                        menu_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/delete"));
+                        ui.close();
+                    }
+                };
+
+                if needs_scroll {
+                    egui::ScrollArea::vertical()
+                        .id_salt("hlouis_subtitle_grid_ctx_menu_scroll")
+                        .max_height(max_inner_h)
+                        .auto_shrink([false, true])
+                        .show(ui, render_clusters);
+                } else {
+                    render_clusters(ui);
                 }
 
                 let menu_rect = snap_rect_px(ui.min_rect(), ppp);
                 ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, palette, 3, 4.0);
             });
+        if ctx_menu_opened_row.is_none()
+            && let Some(inner) = &popup_resp
+            && let Some(press_pos) = ctx.input(|i| {
+                if i.pointer.any_pressed() {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                } else {
+                    None
+                }
+            })
+        {
+            let in_main = inner.response.interact_rect.contains(press_pos);
+            if !in_main && !submenu_contains_ptr {
+                Popup::close_id(&ctx, popup_id);
+                state.context_menu_row = None;
+                state.context_menu_anchor_pos = None;
+            }
+        }
     } else if state.context_menu_row.is_some() {
         state.context_menu_row = None;
         state.context_menu_anchor_pos = None;
