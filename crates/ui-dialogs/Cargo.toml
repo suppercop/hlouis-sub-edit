@@ -15,6 +15,7 @@ dialogs-model = { path = "../dialogs-model" }
 egui = { workspace = true, features = ["default_fonts"] }
 hlouis-tools = { path = "../hlouis-tools" }
 i18n-catalog = { path = "../i18n-catalog" }
+keyframes = { path = "../keyframes" }
 mkv-import = { path = "../mkv-import" }
 script-props = { path = "../script-props" }
 settings = { path = "../settings" }

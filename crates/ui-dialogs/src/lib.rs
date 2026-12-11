@@ -65,6 +65,7 @@ use hlouis_tools::{
     BlurGlowConfig, CleanOptions, CleanPreview, ClipShapeConfig, FadeWorksConfig, StyleCountEntry,
 };
 use i18n_catalog::{Catalog, Locale};
+use keyframes::{TimeType, Timecodes};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use settings::AppSettings;
 use std::cell::RefCell;
@@ -447,7 +448,7 @@ fn show_ass_time_overwrite_edit(
 }
 
 fn format_ass_time_ms(ms: i64) -> String {
-    let cs_total = ((ms.max(0) + 5) / 10).cast_unsigned();
+    let cs_total = (ms.max(0).saturating_add(5) / 10).cast_unsigned();
     let cs = cs_total % 100;
     let total_secs = cs_total / 100;
     let secs = total_secs % 60;
@@ -506,7 +507,10 @@ fn parse_ass_time_ms(raw: &str) -> Option<i64> {
         .checked_add(centis_ms)
 }
 
-fn frame_to_ms_fps(frame: u32, fps: f64) -> i64 {
+fn jump_to_ms(frame: u32, tc: Option<&Timecodes>, fps: f64) -> i64 {
+    if let Some(tc) = tc {
+        return tc.frame_to_time_ms(frame, TimeType::Exact).max(0);
+    }
     let rate = if fps.is_finite() && fps > 0.0 {
         fps
     } else {
@@ -517,7 +521,15 @@ fn frame_to_ms_fps(frame: u32, fps: f64) -> i64 {
     ms
 }
 
-fn ms_to_frame_fps(ms: i64, fps: f64) -> u32 {
+fn jump_to_frame(ms: i64, tc: Option<&Timecodes>, fps: f64, total_frames: u32) -> u32 {
+    if let Some(tc) = tc {
+        let frame = tc.time_ms_to_frame(ms, TimeType::Exact);
+        return if total_frames == 0 {
+            frame
+        } else {
+            frame.min(total_frames - 1)
+        };
+    }
     let rate = if fps.is_finite() && fps > 0.0 {
         fps
     } else {
@@ -1333,12 +1345,16 @@ impl DialogHostState {
 
     /// Resets `JumpTo` input buffers back to `models.jump_to` values.
     pub fn reset_jump_to_buffers(&mut self) {
+        self.reset_jump_to_buffers_for(None);
+    }
+
+    fn reset_jump_to_buffers_for(&mut self, tc: Option<&Timecodes>) {
         let d = &self.models.jump_to;
         self.jump_to_frame_text = d.frame.to_string();
         let sync_ms = if d.mode == JumpToMode::Time || d.time_ms > 0 {
             d.time_ms
         } else {
-            frame_to_ms_fps(d.frame, self.jump_to_fps)
+            jump_to_ms(d.frame, tc, self.jump_to_fps)
         };
         self.jump_to_time_text = format_ass_time_ms(sync_ms);
         self.jump_to_synced_frame = d.frame;
@@ -2962,6 +2978,31 @@ pub fn show_active_dialog(
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
+    show_active_dialog_with_timecodes(
+        ui,
+        host,
+        settings,
+        commands,
+        style_preview,
+        palette,
+        catalog,
+        None,
+    )
+}
+
+/// Like [`show_active_dialog`], borrowing the active timeline for Jump To. Indexed
+/// video can have unequal millisecond intervals even at a constant nominal rate.
+#[allow(clippy::too_many_arguments)]
+pub fn show_active_dialog_with_timecodes(
+    ui: &mut Ui,
+    host: &mut DialogHostState,
+    settings: &mut AppSettings,
+    commands: &CommandRegistry,
+    style_preview: Option<&dyn StylePreviewRenderer>,
+    palette: &Palette,
+    catalog: &Catalog,
+    timecodes: Option<&Timecodes>,
+) -> Option<DialogAction> {
     if host.last_skip_ws_setting != Some(settings.interface.skip_whitespace_translation) {
         host.translation_assistant.skip_whitespace = settings.interface.skip_whitespace_translation;
         host.last_skip_ws_setting = Some(settings.interface.skip_whitespace_translation);
@@ -2987,6 +3028,7 @@ pub fn show_active_dialog(
                 style_preview,
                 palette,
                 catalog,
+                timecodes,
             )
         })
         .inner
@@ -3000,6 +3042,7 @@ pub fn show_active_dialog(
             style_preview,
             palette,
             catalog,
+            timecodes,
         )
     };
 
@@ -3022,6 +3065,7 @@ fn show_active_dialog_inner(
     style_preview: Option<&dyn StylePreviewRenderer>,
     palette: &Palette,
     catalog: &Catalog,
+    timecodes: Option<&Timecodes>,
 ) -> Option<DialogAction> {
     let enabled = ui.is_enabled();
     let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
@@ -4301,22 +4345,14 @@ fn show_active_dialog_inner(
         }
         ActiveDialog::JumpTo => {
             ui.set_min_width(310.0);
-            if !host.jump_to_was_open {
-                host.reset_jump_to_buffers();
+            if !host.jump_to_was_open
+                || host.models.jump_to.frame != host.jump_to_synced_frame
+                || host.models.jump_to.time_ms != host.jump_to_synced_ms
+            {
+                host.reset_jump_to_buffers_for(timecodes);
                 host.jump_to_was_open = true;
             }
             let d = &mut host.models.jump_to;
-            if d.frame != host.jump_to_synced_frame || d.time_ms != host.jump_to_synced_ms {
-                host.jump_to_frame_text = d.frame.to_string();
-                let sync_ms = if d.mode == JumpToMode::Time || d.time_ms > 0 {
-                    d.time_ms
-                } else {
-                    frame_to_ms_fps(d.frame, host.jump_to_fps)
-                };
-                host.jump_to_time_text = format_ass_time_ms(sync_ms);
-                host.jump_to_synced_frame = d.frame;
-                host.jump_to_synced_ms = d.time_ms;
-            }
 
             let mut parse_invalid = false;
             hud::cyber_card(
@@ -4342,7 +4378,8 @@ fn show_active_dialog_inner(
                                 if fr_resp.changed() {
                                     d.mode = JumpToMode::Frame;
                                     d.frame = parsed_frame;
-                                    d.time_ms = frame_to_ms_fps(parsed_frame, host.jump_to_fps);
+                                    d.time_ms =
+                                        jump_to_ms(parsed_frame, timecodes, host.jump_to_fps);
                                     host.jump_to_time_text = format_ass_time_ms(d.time_ms);
                                     host.jump_to_synced_frame = d.frame;
                                     host.jump_to_synced_ms = d.time_ms;
@@ -4366,7 +4403,12 @@ fn show_active_dialog_inner(
                                 if tm_resp.changed() {
                                     d.mode = JumpToMode::Time;
                                     d.time_ms = parsed_ms;
-                                    d.frame = ms_to_frame_fps(parsed_ms, host.jump_to_fps);
+                                    d.frame = jump_to_frame(
+                                        parsed_ms,
+                                        timecodes,
+                                        host.jump_to_fps,
+                                        d.total_frames,
+                                    );
                                     host.jump_to_frame_text = d.frame.to_string();
                                     host.jump_to_synced_frame = d.frame;
                                     host.jump_to_synced_ms = d.time_ms;
@@ -5494,7 +5536,7 @@ fn show_active_dialog_inner(
             host.resample_snapshot = None;
         }
         (ActiveDialog::JumpTo, Some(DialogAction::Close | DialogAction::ApplyJumpTo)) => {
-            host.reset_jump_to_buffers();
+            host.reset_jump_to_buffers_for(timecodes);
             host.jump_to_was_open = false;
         }
         (ActiveDialog::AudioEqualizer, Some(DialogAction::Close)) => {

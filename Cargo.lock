@@ -5211,6 +5211,7 @@ dependencies = [
  "egui_kittest",
  "hlouis-tools",
  "i18n-catalog",
+ "keyframes",
  "mkv-import",
  "script-props",
  "settings",

@@ -63,7 +63,7 @@ use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap}
 use ui_dialogs::kanji_timer::KanjiTimerInputLine;
 use ui_dialogs::{
     ActiveDialog, AutoMacroProgress, DialogAction, DialogHostState, HelpTopic, TrackerTab,
-    show_active_dialog, show_auto_macro_progress_modal, show_help_overlay_modal,
+    show_active_dialog_with_timecodes, show_auto_macro_progress_modal, show_help_overlay_modal,
 };
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
@@ -2827,9 +2827,7 @@ impl AppShell {
                 } else if let Some(ms) = self.audio.video_marker_ms {
                     self.dialogs.models.jump_to.time_ms = ms;
                 }
-                let fps = (self.playback.is_some() || self.loaded_timecodes.is_some())
-                    .then(|| self.effective_video_fps());
-                self.dialogs.sync_jump_to_open(fps);
+                self.dialogs.reset_jump_to_buffers();
                 self.dialogs.open = Some(ActiveDialog::JumpTo);
             }
             "app/options" => {
@@ -5293,7 +5291,7 @@ impl AppShell {
                             }
                             _ => {
                                 help_overlay_handled = true;
-                                dialog_action = show_active_dialog(
+                                dialog_action = show_active_dialog_with_timecodes(
                                     ui,
                                     &mut self.dialogs,
                                     &mut self.settings,
@@ -5301,6 +5299,9 @@ impl AppShell {
                                     None,
                                     &pal,
                                     &self.catalog,
+                                    self.loaded_timecodes.as_ref().or_else(|| {
+                                        self.playback.as_ref().map(PlaybackController::timecodes)
+                                    }),
                                 );
                             }
                         }
