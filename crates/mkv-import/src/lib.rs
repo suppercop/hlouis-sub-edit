@@ -1104,6 +1104,8 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
         out.push_str(&input[..first]);
     }
 
+    let out_start = out.len();
+    let mut literal_braces: Vec<usize> = Vec::new();
     let mut styles = StyleStack::default();
     let mut font_stack: Option<FontStack<'_>> = None;
     // Monotonic next-`>` cache (`usize::MAX` = no more `>` in `input`) keeps `<` handling O(N).
@@ -1156,6 +1158,14 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
                         continue;
                     }
                 }
+                if bytes.get(i + 1) == Some(&b'\\')
+                    && let Some(end) = find_closed_ass_override(bytes, i + 2)
+                {
+                    out.push_str(&input[i..=end]);
+                    i = end + 1;
+                    continue;
+                }
+                literal_braces.push(out.len());
                 out.push('{');
                 i += 1;
             }
@@ -1179,6 +1189,49 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
             }
         }
     }
+    if !literal_braces.is_empty() {
+        escape_closed_literal_braces(out, out_start, &literal_braces);
+    }
+}
+
+#[inline]
+fn find_closed_ass_override(bytes: &[u8], mut k: usize) -> Option<usize> {
+    let len = bytes.len();
+    while k < len {
+        match bytes[k] {
+            b'}' => return Some(k),
+            b'{' | b'\n' | b'\r' => return None,
+            _ => k += 1,
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn escape_closed_literal_braces(out: &mut String, out_start: usize, literal_braces: &[usize]) {
+    let Some(rel_close) = out.as_bytes()[out_start..].iter().rposition(|&b| b == b'}') else {
+        return;
+    };
+    let last_close = out_start + rel_close;
+    let to_replace = literal_braces
+        .iter()
+        .take_while(|&&pos| pos < last_close)
+        .count();
+    if to_replace == 0 {
+        return;
+    }
+    let first = literal_braces[0];
+    let mut rebuilt = String::with_capacity(out.len() - first + to_replace * 2);
+    let mut cursor = first;
+    for &pos in &literal_braces[..to_replace] {
+        rebuilt.push_str(&out[cursor..pos]);
+        rebuilt.push('\u{FF5B}');
+        cursor = pos + 1;
+    }
+    rebuilt.push_str(&out[cursor..]);
+    out.truncate(first);
+    out.push_str(&rebuilt);
 }
 
 #[inline]

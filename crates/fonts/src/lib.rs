@@ -1007,7 +1007,9 @@ fn apply_transform_override_tag_cold<'a>(
     if depth < 8
         && let Some(paren_body) = after_t.strip_prefix('(')
     {
-        let inner = paren_body.strip_suffix(')').unwrap_or(paren_body);
+        let end = skip_parenthesized_tag(paren_body.as_bytes(), 0);
+        let bounded = &paren_body[..end];
+        let inner = bounded.strip_suffix(')').unwrap_or(bounded);
         if let Some(rel) = find_byte(inner.as_bytes(), b'\\') {
             let mut tx_fam = active_family;
             let mut tx_wt = active_weight;
@@ -1038,7 +1040,11 @@ fn apply_transform_override_tag_cold<'a>(
     }
 }
 
-#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[allow(
+    clippy::inline_always,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 #[inline(always)]
 fn apply_override_tag<'a>(
     raw_tag: &'a str,
@@ -1058,10 +1064,19 @@ fn apply_override_tag<'a>(
     match tb[0] {
         b'f' if tb.len() >= 2 && tb[1] == b'n' => {
             let val = raw_tag[2..].trim();
-            if val.is_empty() {
+            let fam = val.strip_prefix('@').unwrap_or(val);
+            if fam.is_empty() {
                 *active_family = &current_style.family;
             } else {
-                *active_family = val.strip_prefix('@').unwrap_or(val);
+                *active_family = fam;
+            }
+            if depth == 0 && !extra_specs.is_empty() {
+                update_extra_specs_family(
+                    extra_specs,
+                    active_family,
+                    *active_weight,
+                    *active_italic,
+                );
             }
         }
         b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
@@ -1071,6 +1086,14 @@ fn apply_override_tag<'a>(
             } else if let Some(v) = parse_ascii_i32(val) {
                 *active_weight = ass_bold_to_weight(v);
             }
+            if depth == 0 && !extra_specs.is_empty() {
+                update_extra_specs_weight(
+                    extra_specs,
+                    active_family,
+                    *active_weight,
+                    *active_italic,
+                );
+            }
         }
         b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
             let val = raw_tag[1..].trim();
@@ -1079,8 +1102,16 @@ fn apply_override_tag<'a>(
             } else if let Some(v) = parse_ascii_i32(val) {
                 *active_italic = v != 0;
             }
+            if depth == 0 && !extra_specs.is_empty() {
+                update_extra_specs_italic(
+                    extra_specs,
+                    active_family,
+                    *active_weight,
+                    *active_italic,
+                );
+            }
         }
-        b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
+        b'r' => {
             let val = raw_tag[1..].trim();
             if val.is_empty() {
                 *current_style = base_spec;
@@ -1088,6 +1119,8 @@ fn apply_override_tag<'a>(
                 let clean_name = val.strip_prefix('*').unwrap_or(val);
                 if let Some(idx) = styles.lookup(clean_name) {
                     *current_style = &styles.specs[idx];
+                } else if is_vsfiltermod_rnd_tag(raw_tag) {
+                    return;
                 } else {
                     warnings.push(FontCheckWarning::UnknownStyle {
                         line: line_idx,
@@ -1132,6 +1165,63 @@ fn apply_override_tag<'a>(
 }
 
 #[cold]
+#[inline(never)]
+fn update_extra_specs_family<'a>(
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
+    active_family: &'a str,
+    active_weight: u16,
+    active_italic: bool,
+) {
+    for spec in extra_specs.iter_mut() {
+        spec.0 = active_family;
+    }
+    dedup_extra_specs(extra_specs, (active_family, active_weight, active_italic));
+}
+
+#[cold]
+#[inline(never)]
+fn update_extra_specs_weight<'a>(
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
+    active_family: &'a str,
+    active_weight: u16,
+    active_italic: bool,
+) {
+    for spec in extra_specs.iter_mut() {
+        spec.1 = active_weight;
+    }
+    dedup_extra_specs(extra_specs, (active_family, active_weight, active_italic));
+}
+
+#[cold]
+#[inline(never)]
+fn update_extra_specs_italic<'a>(
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
+    active_family: &'a str,
+    active_weight: u16,
+    active_italic: bool,
+) {
+    for spec in extra_specs.iter_mut() {
+        spec.2 = active_italic;
+    }
+    dedup_extra_specs(extra_specs, (active_family, active_weight, active_italic));
+}
+
+fn dedup_extra_specs<'a>(
+    extra_specs: &mut Vec<(&'a str, u16, bool)>,
+    active: (&'a str, u16, bool),
+) {
+    let mut write = 0usize;
+    for read in 0..extra_specs.len() {
+        let item = extra_specs[read];
+        if item != active && !extra_specs[..write].contains(&item) {
+            extra_specs[write] = item;
+            write += 1;
+        }
+    }
+    extra_specs.truncate(write);
+}
+
+#[cold]
 fn skip_parenthesized_tag(bytes: &[u8], mut pos: usize) -> usize {
     let len = bytes.len();
     let mut paren_depth = 1u32;
@@ -1154,21 +1244,35 @@ fn skip_parenthesized_tag(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 #[inline]
-const fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
+fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
     let b = raw_tag.as_bytes();
     if b.len() < 3 || (b[1] | 0x20) != b'n' || (b[2] | 0x20) != b'd' {
         return false;
     }
-    if b.len() == 3 {
+    let mut idx = 3usize;
+    if idx < b.len() && matches!(b[idx] | 0x20, b'x' | b'y' | b'z' | b's') {
+        idx += 1;
+    }
+    let rest = raw_tag[idx..].trim_ascii();
+    if rest.is_empty() {
         return true;
     }
-    match b[3] {
-        b'x' | b'y' | b'z' | b's' | b'X' | b'Y' | b'Z' | b'S' => {
-            b.len() == 4 || !b[4].is_ascii_alphabetic()
-        }
-        b'0'..=b'9' | b'-' | b'+' | b'.' | b' ' | b'\t' => true,
-        _ => false,
+    let rb = rest.as_bytes();
+    let mut j = usize::from(rb[0] == b'+' || rb[0] == b'-');
+    if j >= rb.len() {
+        return false;
     }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while j < rb.len() {
+        match rb[j] {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return false,
+        }
+        j += 1;
+    }
+    saw_digit
 }
 
 const fn ass_bold_to_weight(raw: i32) -> u16 {
