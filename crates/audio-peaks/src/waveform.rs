@@ -1372,6 +1372,7 @@ impl WaveformPyramid {
         let has_partial = self.partial_count > 0;
         if num_columns == 0
             || end_frame <= start_frame
+            || self.total_frames == 0
             || (self.levels[0].is_empty() && !has_partial)
         {
             out.clear();
@@ -1391,10 +1392,12 @@ impl WaveformPyramid {
         for (lvl, level_buckets) in self.levels.iter().enumerate().skip(1) {
             let next_shift = bucket_shift + 2;
             let next_stride = 1u64 << next_shift;
-            let level_covers = (level_buckets.len() as u64)
-                .checked_mul(next_stride)
+            let folded_children = self.folded_counts[lvl - 1];
+            let folded_buckets = folded_children.div_ceil(MIP_RATIO).min(level_buckets.len());
+            let level_covers = (folded_children as u64)
+                .checked_mul(1u64 << bucket_shift)
                 .is_some_and(|cov| cov >= needed_end);
-            if next_stride <= frames_per_col && !level_buckets.is_empty() && level_covers {
+            if next_stride <= frames_per_col && folded_buckets > 0 && level_covers {
                 level_idx = lvl;
                 bucket_shift = next_shift;
             } else {
@@ -1414,18 +1417,20 @@ impl WaveformPyramid {
             PeakBucket::default()
         };
         let full_bucket_frames = 1u64 << bucket_shift;
-        let stored_len = if !include_partial
-            && buckets
-                .len()
-                .checked_sub(1)
-                .and_then(|n| (n as u64).checked_shl(bucket_shift))
-                .is_some_and(|cov| cov >= self.total_frames)
-        {
-            usize::try_from(self.total_frames.div_ceil(full_bucket_frames))
+        let stored_len = if level_idx == 0 {
+            let full_l0 = if include_partial {
+                self.total_frames / full_bucket_frames
+            } else {
+                self.total_frames.div_ceil(full_bucket_frames)
+            };
+            usize::try_from(full_l0)
                 .unwrap_or(buckets.len())
                 .min(buckets.len())
         } else {
-            buckets.len()
+            let folded_buckets = self.folded_counts[level_idx - 1].div_ceil(MIP_RATIO);
+            let total_buckets = usize::try_from(self.total_frames.div_ceil(full_bucket_frames))
+                .unwrap_or(buckets.len());
+            folded_buckets.min(total_buckets).min(buckets.len())
         };
         let max_b = stored_len + usize::from(include_partial);
         let last_stored_frames = if !include_partial
@@ -1571,11 +1576,7 @@ impl WaveformPyramid {
             let done = self.folded_counts[lvl - 1];
             let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
             let src = &prev_levels[lvl - 1];
-            let populated = if lvl == 1 && self.partial_count == 0 {
-                self.total_frames.div_ceil(child_stride)
-            } else {
-                self.total_frames / child_stride
-            };
+            let populated = self.total_frames / child_stride;
             let valid_src = usize::try_from(populated)
                 .unwrap_or(src.len())
                 .min(src.len());

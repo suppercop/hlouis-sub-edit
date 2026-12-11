@@ -114,20 +114,20 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     })
 }
 
-fn find_first_clip(text: &str, default_scale: u8) -> Option<ExtractedClip> {
+fn find_last_clip(text: &str, default_scale: u8) -> Option<ExtractedClip> {
     let mut i = 0usize;
     let mut found = None;
-    while i < text.len() && found.is_none() {
+    while i < text.len() {
         let Some(rel_open) = text[i..].find('{') else {
             break;
         };
         let brace_pos = i + rel_open;
         let (after, _) = scan_override_block(text, brace_pos + 1, |item| {
-            if found.is_none()
-                && let RawOverrideItem::Tag { name, raw_args } = item
+            if let RawOverrideItem::Tag { name, raw_args } = item
                 && (name == "clip" || name == "iclip")
+                && let Some(parsed) = parse_clip_args(raw_args, default_scale)
             {
-                found = parse_clip_args(raw_args, default_scale);
+                found = Some(parsed);
             }
         });
         i = after;
@@ -187,6 +187,7 @@ fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
 fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
     let mut pos_x = 0.0_f32;
     let mut pos_y = 0.0_f32;
+    let mut has_pos_or_move = false;
     let mut active_scale: Option<u8> = None;
     let mut drawing_scale: Option<u8> = None;
     let mut body = String::new();
@@ -214,18 +215,26 @@ fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
         let brace_pos = i + rel_open;
         let (after, _) = scan_override_block(text, brace_pos + 1, |item| {
             if let RawOverrideItem::Tag { name, raw_args } = item {
-                if name == "pos" {
+                if !has_pos_or_move && (name == "pos" || name == "move") {
                     let inner = strip_outer_parens(raw_args);
                     if let Some((x, rest)) = parse_leading_f32(inner)
                         && let Some((y, _)) = parse_leading_f32(rest)
                     {
                         pos_x = x;
                         pos_y = y;
+                        has_pos_or_move = true;
                     }
-                } else if name == "p"
-                    && let Ok(sc) = raw_args.trim().parse::<u8>()
-                {
-                    active_scale = Some(sc);
+                } else if name == "p" {
+                    let trimmed_p = raw_args.trim();
+                    if trimmed_p.is_empty() {
+                        active_scale = Some(0);
+                    } else if let Ok(sc) = trimmed_p.parse::<i32>() {
+                        active_scale = Some(if sc <= 0 {
+                            0
+                        } else {
+                            u8::try_from(sc).unwrap_or(8).clamp(1, 8)
+                        });
+                    }
                 }
             }
         });
@@ -266,7 +275,7 @@ fn apply_clip_to_shape(
         let Some(ev) = sec.get_event(idx) else {
             continue;
         };
-        let Some(clip) = find_first_clip(ev.text(), cfg.scale) else {
+        let Some(clip) = find_last_clip(ev.text(), cfg.scale) else {
             continue;
         };
         let shape_text = build_shape_text(&clip, cfg);

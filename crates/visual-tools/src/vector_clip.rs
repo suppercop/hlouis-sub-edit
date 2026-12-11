@@ -411,7 +411,12 @@ impl VectorClipPath {
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return;
         }
-        let kind = if self.vertices.is_empty() {
+        let kind = if self.vertices.is_empty()
+            || self
+                .vertices
+                .last()
+                .is_some_and(|v| v.kind == VectorVertexKind::SplineClose)
+        {
             VectorVertexKind::Move
         } else {
             VectorVertexKind::Line
@@ -424,6 +429,18 @@ impl VectorClipPath {
     /// default control handles (matching Aegisub's Bicubic tool).
     pub fn append_bicubic(&mut self, end_pos: Vec2) {
         if !end_pos.x.is_finite() || !end_pos.y.is_finite() {
+            return;
+        }
+        if self
+            .vertices
+            .last()
+            .is_some_and(|v| v.kind == VectorVertexKind::SplineClose)
+        {
+            self.vertices.push(VectorVertex {
+                kind: VectorVertexKind::Move,
+                pos: end_pos,
+            });
+            self.raw_original = None;
             return;
         }
         let Some(prev) = self
@@ -658,16 +675,8 @@ impl VectorClipPath {
 
         if self.vertices[run_start - 1].kind == VectorVertexKind::Move {
             self.vertices[run_start - 1].pos = b0;
-            self.vertices.splice(run_start..splice_end, replacement);
-        } else {
-            let mut with_move = Vec::with_capacity(replacement.len() + 1);
-            with_move.push(VectorVertex {
-                kind: VectorVertexKind::Move,
-                pos: b0,
-            });
-            with_move.extend(replacement);
-            self.vertices.splice(run_start..splice_end, with_move);
         }
+        self.vertices.splice(run_start..splice_end, replacement);
         self.raw_original = None;
         true
     }
@@ -823,11 +832,6 @@ impl VectorClipPath {
                     contour_closed_by_spline = true;
                     i += 1;
                 }
-                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => {
-                    last_contour_end = Some(i);
-                    contour_closed_by_spline = false;
-                    i += 1;
-                }
                 VectorVertexKind::BezierEnd
                     if i >= 3
                         && self.vertices[i - 1].kind == VectorVertexKind::BezierCtrl2
@@ -850,7 +854,14 @@ impl VectorClipPath {
                     contour_closed_by_spline = false;
                     i += 1;
                 }
-                _ => {
+                VectorVertexKind::BezierCtrl1
+                | VectorVertexKind::BezierCtrl2
+                | VectorVertexKind::BezierEnd => {
+                    last_contour_end = Some(i);
+                    contour_closed_by_spline = false;
+                    i += 1;
+                }
+                VectorVertexKind::Line => {
                     if self.vertices[i - 1].kind != VectorVertexKind::SplineClose {
                         let a = self.vertices[i - 1].pos;
                         let b = self.vertices[i].pos;
@@ -950,6 +961,14 @@ impl VectorClipPath {
                     self.raw_original = None;
                 }
                 InsertKind::Line | InsertKind::BezierSplit { .. } => {
+                    if idx < self.vertices.len()
+                        && matches!(
+                            self.vertices[idx].kind,
+                            VectorVertexKind::BezierCtrl2 | VectorVertexKind::BezierEnd
+                        )
+                    {
+                        return None;
+                    }
                     self.vertices.insert(
                         idx,
                         VectorVertex {
@@ -1009,8 +1028,70 @@ impl VectorClipPath {
                 {
                     self.vertices.remove(0);
                 }
+                self.normalize_spline_runs_near(index);
                 self.raw_original = None;
                 true
+            }
+        }
+    }
+
+    fn normalize_spline_runs_near(&mut self, index: usize) {
+        let probe = [index.saturating_sub(1), index, index + 1]
+            .into_iter()
+            .find(|&p| {
+                p < self.vertices.len()
+                    && matches!(
+                        self.vertices[p].kind,
+                        VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+                    )
+            });
+        let Some(pos) = probe else {
+            return;
+        };
+        let mut run_start = pos;
+        while run_start > 0
+            && matches!(
+                self.vertices[run_start - 1].kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            )
+        {
+            run_start -= 1;
+        }
+        let mut run_end = pos + 1;
+        while run_end < self.vertices.len()
+            && matches!(
+                self.vertices[run_end].kind,
+                VectorVertexKind::Spline | VectorVertexKind::SplineExtend
+            )
+        {
+            run_end += 1;
+        }
+        let has_anchor =
+            run_start > 0 && self.vertices[run_start - 1].kind != VectorVertexKind::SplineClose;
+        if !has_anchor || run_end - run_start < 3 {
+            for (k, v) in self
+                .vertices
+                .iter_mut()
+                .enumerate()
+                .take(run_end)
+                .skip(run_start)
+            {
+                v.kind = if k == 0 && !has_anchor {
+                    VectorVertexKind::Move
+                } else {
+                    VectorVertexKind::Line
+                };
+            }
+            if self
+                .vertices
+                .get(run_end)
+                .is_some_and(|v| v.kind == VectorVertexKind::SplineClose)
+            {
+                self.vertices.remove(run_end);
+            }
+        } else {
+            for v in self.vertices.iter_mut().skip(run_start).take(3) {
+                v.kind = VectorVertexKind::Spline;
             }
         }
     }

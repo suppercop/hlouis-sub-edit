@@ -287,15 +287,20 @@ pub struct EffectiveVisualState {
 /// Parses visual tags across all leading contiguous `{...}` blocks of `text`.
 #[must_use]
 pub fn parse_visual_tags(text: &str) -> ParsedVisualTags {
+    parse_visual_tags_with_reset(text).0
+}
+
+fn parse_visual_tags_with_reset<'a>(text: &'a str) -> (ParsedVisualTags, Option<&'a str>) {
     let mut out = ParsedVisualTags::default();
+    let mut reset_style: Option<&'a str> = None;
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
     let after_extradata = &text[prefix_len..];
     let Some(blocks_end) = leading_blocks_span_end(after_extradata) else {
-        return out;
+        return (out, reset_style);
     };
     for_each_leading_block(after_extradata, blocks_end, |bs, body| {
         let t_start = out.transforms.len();
-        parse_tags_in_body(body, &mut out, true);
+        parse_tags_in_body(body, &mut out, &mut reset_style, true);
         for tb in &mut out.transforms[t_start..] {
             tb.span.0 += bs;
             tb.span.1 += bs;
@@ -303,7 +308,7 @@ pub fn parse_visual_tags(text: &str) -> ParsedVisualTags {
             tb.tags_span.1 += bs;
         }
     });
-    out
+    (out, reset_style)
 }
 
 /// Computes the default alignment anchor position in script coordinates when neither `\pos`
@@ -399,12 +404,23 @@ fn evaluate_visual_state_core(
     coords: &ScriptCoords,
     video_time_ms: i64,
 ) -> (EffectiveVisualState, ActiveTagTransforms) {
-    let tags = parse_visual_tags(text);
+    let (tags, reset_style_name) = parse_visual_tags_with_reset(text);
     // Match Aegisub / libass style resolution: ASCII case-insensitive with leading `*` stripped.
     let style = script.styles_section().and_then(|s| {
         s.styles()
             .find(|st| event.style_matches_ignore_ascii_case(st.name().trim_start_matches('*')))
     });
+    let active_style = reset_style_name
+        .and_then(|rname| {
+            script.styles_section().and_then(|s| {
+                s.styles().find(|st| {
+                    st.name()
+                        .trim_start_matches('*')
+                        .eq_ignore_ascii_case(rname)
+                })
+            })
+        })
+        .or(style);
     let an = tags
         .an
         .unwrap_or_else(|| style.map_or(2, |s| u8::try_from(s.alignment()).unwrap_or(2)));
@@ -440,15 +456,15 @@ fn evaluate_visual_state_core(
 
     let frz = tags
         .frz
-        .unwrap_or_else(|| style.map_or(0.0, ass_core::AssStyle::angle));
+        .unwrap_or_else(|| active_style.map_or(0.0, ass_core::AssStyle::angle));
     let frx = tags.frx.unwrap_or(0.0);
     let fry = tags.fry.unwrap_or(0.0);
     let fscx = tags
         .fscx
-        .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_x));
+        .unwrap_or_else(|| active_style.map_or(100.0, ass_core::AssStyle::scale_x));
     let fscy = tags
         .fscy
-        .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_y));
+        .unwrap_or_else(|| active_style.map_or(100.0, ass_core::AssStyle::scale_y));
     let rect_clip = tags.rect_clip.unwrap_or(RectClipSpec {
         x1: 0.0,
         y1: 0.0,
@@ -495,7 +511,8 @@ fn apply_active_transforms(
             continue;
         };
         let mut sub = ParsedVisualTags::default();
-        parse_tags_in_body(inner, &mut sub, false);
+        let mut ignored_reset = None;
+        parse_tags_in_body(inner, &mut sub, &mut ignored_reset, false);
         if let Some(target) = sub.frz {
             active_transforms.frz = Some((state.frz, f));
             state.frz += (target - state.frz) * f;
@@ -965,6 +982,7 @@ fn find_top_level_target_span(
     also_remove: Option<&str>,
 ) -> (Option<(usize, usize)>, bool, usize) {
     let keep_first = matches!(tag_name, "pos" | "move" | "org" | "an");
+    let respect_reset = !keep_first && !matches!(tag_name, "clip" | "iclip");
     let mut target_abs: Option<(usize, usize)> = None;
     let mut has_dup = false;
     let mut last_block_start = 0usize;
@@ -991,16 +1009,21 @@ fn find_top_level_target_span(
         } else {
             let mut local_last: Option<(usize, usize)> = None;
             let mut local_dup = false;
-            scan_last_two_top_level_spans(
+            let saw_reset = scan_last_two_top_level_spans(
                 body,
                 tag_name,
                 also_remove,
                 None,
+                respect_reset,
                 &mut local_last,
                 &mut local_dup,
                 &mut None,
                 &mut false,
             );
+            if saw_reset {
+                target_abs = None;
+                has_dup = false;
+            }
             if let Some((ls, le)) = local_last {
                 if target_abs.is_some() || local_dup {
                     has_dup = true;
@@ -1139,16 +1162,21 @@ fn upsert_two_tags_replacing_into(
             let mut d1 = false;
             let mut l2 = None;
             let mut d2 = false;
-            scan_last_two_top_level_spans(
+            let saw_reset = scan_last_two_top_level_spans(
                 body,
                 tag1,
                 None,
                 Some(tag2),
+                true,
                 &mut l1,
                 &mut d1,
                 &mut l2,
                 &mut d2,
             );
+            if saw_reset {
+                last1_abs = None;
+                last2_abs = None;
+            }
             if let Some((s, e)) = l1 {
                 last1_abs = Some((bs + s, bs + e));
             }
@@ -1301,16 +1329,18 @@ fn scan_last_two_top_level_spans(
     tag1: &str,
     also1: Option<&str>,
     tag2: Option<&str>,
+    respect_reset: bool,
     last1: &mut Option<(usize, usize)>,
     dup1: &mut bool,
     last2: &mut Option<(usize, usize)>,
     dup2: &mut bool,
-) {
+) -> bool {
     let bytes = body.as_bytes();
     let t1 = tag1.as_bytes();
     let a1 = also1.map(str::as_bytes);
     let t2 = tag2.map(str::as_bytes);
     let len = bytes.len();
+    let mut saw_reset = false;
     let mut i = 0usize;
     while i < len {
         if bytes[i] != b'\\' {
@@ -1320,6 +1350,13 @@ fn scan_last_two_top_level_spans(
         let start = i;
         let j = scan_tag_end(bytes, start);
         let raw = &bytes[start + 1..j];
+        if respect_reset && raw.starts_with(b"r") && !is_vsfiltermod_rnd_tag(raw) {
+            *last1 = None;
+            *dup1 = false;
+            *last2 = None;
+            *dup2 = false;
+            saw_reset = true;
+        }
         if tag_raw_matches(raw, t1) || a1.is_some_and(|alt| tag_raw_matches(raw, alt)) {
             if last1.is_some() {
                 *dup1 = true;
@@ -1333,6 +1370,7 @@ fn scan_last_two_top_level_spans(
         }
         i = j;
     }
+    saw_reset
 }
 
 #[inline]
@@ -1432,10 +1470,10 @@ fn leading_blocks_span_end(after_extradata: &str) -> Option<usize> {
 }
 
 #[inline]
-fn for_each_leading_block(
-    after_extradata: &str,
+fn for_each_leading_block<'a>(
+    after_extradata: &'a str,
     blocks_end: usize,
-    mut f: impl FnMut(usize, &str),
+    mut f: impl FnMut(usize, &'a str),
 ) {
     let mut pos = 0usize;
     while pos < blocks_end {
@@ -1457,7 +1495,8 @@ fn find_active_transform_tag_span(
     rel_ms: i64,
 ) -> Option<(usize, usize)> {
     let mut parsed = ParsedVisualTags::default();
-    parse_tags_in_body(body, &mut parsed, true);
+    let mut ignored_reset = None;
+    parse_tags_in_body(body, &mut parsed, &mut ignored_reset, true);
     let mut best: Option<(usize, usize)> = None;
     for tb in &parsed.transforms {
         let t1 = tb.t1.unwrap_or(0);
@@ -1552,7 +1591,12 @@ fn find_last_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms: bool) {
+fn parse_tags_in_body<'a>(
+    body: &'a str,
+    out: &mut ParsedVisualTags,
+    reset_style: &mut Option<&'a str>,
+    collect_transforms: bool,
+) {
     let bytes = body.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -1668,6 +1712,12 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
             out.fry = None;
             out.fscx = None;
             out.fscy = None;
+            let val = raw[1..].trim();
+            *reset_style = if val.is_empty() {
+                None
+            } else {
+                Some(val.strip_prefix('*').unwrap_or(val))
+            };
         } else if let Some(inner) = strip_tag_parens(raw, "clip") {
             parse_clip_payload(inner, false, out);
         } else if let Some(inner) = strip_tag_parens(raw, "iclip") {

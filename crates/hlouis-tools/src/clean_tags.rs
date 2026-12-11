@@ -5,8 +5,6 @@ use ass_core::{EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
 
 use crate::tag_util::sorted_unique_valid_rows;
 
-const FIRST_WINS_TAGS: &[&str] = &["pos", "move", "org", "fad", "fade", "an", "a"];
-
 const LAST_WINS_TAGS: &[&str] = &[
     "fn", "fs", "b", "i", "u", "s", "bord", "xbord", "ybord", "shad", "xshad", "yshad", "be",
     "blur", "fscx", "fscy", "fsp", "frz", "frx", "fry", "fax", "fay", "q", "fe", "c", "1c", "2c",
@@ -23,10 +21,16 @@ fn is_last_wins(name: &str) -> bool {
 }
 
 fn first_wins_slot(name: &str) -> Option<usize> {
-    FIRST_WINS_TAGS.iter().position(|&k| k == name)
+    match name {
+        "pos" | "move" => Some(0),
+        "org" => Some(1),
+        "fad" | "fade" => Some(2),
+        "an" | "a" => Some(3),
+        _ => None,
+    }
 }
 
-fn flush_merged_block(tokens: &[BlockToken<'_>], seen_first: &mut [bool; 7], out: &mut String) {
+fn flush_merged_block(tokens: &[BlockToken<'_>], seen_first: &mut [bool; 4], out: &mut String) {
     if tokens.is_empty() {
         return;
     }
@@ -102,7 +106,7 @@ pub fn clean_override_text(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut tokens: Vec<BlockToken<'_>> = Vec::with_capacity(16);
-    let mut seen_first = [false; 7];
+    let mut seen_first = [false; 4];
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
