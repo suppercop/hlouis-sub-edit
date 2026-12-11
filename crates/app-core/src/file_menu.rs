@@ -610,6 +610,7 @@ fn map_write_subtitle_error(
     app: &mut EditorApp,
     target: dialogs_model::LossyEncodingTarget,
     dest: &Path,
+    microdvd_fps: Option<f64>,
     err: &SubtitleFormatError,
 ) -> AppError {
     match err {
@@ -621,6 +622,7 @@ fn map_write_subtitle_error(
             } else {
                 ass_core::serialize_ass(app.shell.doc.script())
             };
+            app.pending_lossy_microdvd_fps = microdvd_fps;
             let message = app.open_lossy_encoding_prompt(target, dest, encoding, &preview_text);
             AppError::UnmappableEncoding {
                 encoding: encoding.clone(),
@@ -709,7 +711,7 @@ pub fn save_subtitle_any_format_for(
         autobackup_err = Some(msg);
     }
     if !is_second && fmt == SubtitleFormat::Ass {
-        app.cancel_pending_autosaves();
+        app.cancel_pending_main_autosaves();
     }
     let (bytes, has_bom) = if is_second {
         let write_res = {
@@ -730,7 +732,13 @@ pub fn save_subtitle_any_format_for(
                 .map(|written| (written, bom))
         };
         write_res.map_err(|e| {
-            map_write_subtitle_error(app, dialogs_model::LossyEncodingTarget::Second, dest, &e)
+            map_write_subtitle_error(
+                app,
+                dialogs_model::LossyEncodingTarget::Second,
+                dest,
+                microdvd_fps,
+                &e,
+            )
         })?
     } else {
         app.shell
@@ -745,7 +753,13 @@ pub fn save_subtitle_any_format_for(
             bom,
         );
         let written = write_res.map_err(|e| {
-            map_write_subtitle_error(app, dialogs_model::LossyEncodingTarget::Main, dest, &e)
+            map_write_subtitle_error(
+                app,
+                dialogs_model::LossyEncodingTarget::Main,
+                dest,
+                microdvd_fps,
+                &e,
+            )
         })?;
         (written, bom)
     };
@@ -1592,7 +1606,7 @@ pub(crate) fn run_file_menu_host_command(
         }
         "subtitle/open/recent" => {
             if let Some(path) = app.shell.file_menu.pending_recent_open.take() {
-                open_subtitle_interactive(app, &path, None)?;
+                open_recent_or_drop_batch(app, &path, ctx)?;
             }
         }
         "file/open_autosave_selected" => {
@@ -1619,93 +1633,7 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         "file/unsaved/save_and_continue" => {
-            app.commit_pending_editbox_time_if_needed();
-            let _ = app.commit_pending_karaoke_if_dirty()?;
-            let pending_action = app.shell.file_menu.pending_unsaved_action.take();
-            if app.shell.doc.is_dirty() {
-                match app.save_or_save_as() {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(e @ AppError::UnmappableEncoding { .. }) => {
-                        app.shell.file_menu.pending_unsaved_action = pending_action;
-                        app.pending_lossy_continuation =
-                            Some(crate::LossySaveContinuation::PendingUnsavedAction);
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if app
-                .second_sub
-                .as_ref()
-                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
-            {
-                match app.save_second_subtitle_or_save_as() {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(e @ AppError::UnmappableEncoding { .. }) => {
-                        app.shell.file_menu.pending_unsaved_action = pending_action;
-                        app.pending_lossy_continuation =
-                            Some(crate::LossySaveContinuation::PendingUnsavedAction);
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(next) = pending_action {
-                match next {
-                    UnsavedPendingAction::NewSubtitles => {
-                        app.execute_command("subtitle/new")?;
-                    }
-                    UnsavedPendingAction::OpenSubtitles => {
-                        if let Some(p) = pick_file_localized_filtered(
-                            app,
-                            PickKind::Subtitles,
-                            "dlg-pick-open-subtitles",
-                            "Open subtitles",
-                        ) {
-                            open_subtitle_interactive(app, &p, None)?;
-                        }
-                    }
-                    UnsavedPendingAction::OpenCharset => {
-                        run_file_menu_host_command(app, "subtitle/open/charset", ctx)?;
-                    }
-                    UnsavedPendingAction::OpenAutosaved => {
-                        if let Some(dir) = app.shell.file_menu.autosave_dir.clone() {
-                            app.shell.file_menu.open_autosave.open_for_dir(dir);
-                        }
-                        app.shell.dialogs.open = Some(ActiveDialog::OpenAutosave);
-                    }
-                    UnsavedPendingAction::OpenFromVideo => {
-                        let src = app
-                            .video_path
-                            .clone()
-                            .filter(|p| {
-                                p.extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(SubtitleFormat::is_matroska_extension)
-                            })
-                            .or_else(|| {
-                                pick_file_localized_filtered(
-                                    app,
-                                    PickKind::Mkv,
-                                    "dlg-pick-open-mkv",
-                                    "Open subtitles from video",
-                                )
-                            });
-                        if let Some(p) = src {
-                            crate::mkv_host::start_mkv_scan_job(app, &p);
-                        }
-                    }
-                    UnsavedPendingAction::OpenRecent(path) => {
-                        open_subtitle_interactive(app, &path, None)?;
-                    }
-                    UnsavedPendingAction::Exit => {
-                        app.close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
-            }
+            run_unsaved_save_and_continue(app, ctx, false, false)?;
         }
         "file/microdvd_fps_confirmed" => {
             if let Some((path, enc, fps, is_save, is_second)) =
@@ -1718,8 +1646,9 @@ pub(crate) fn run_file_menu_host_command(
                 });
                 if is_save {
                     if app.shell.file_menu.suppress_non_ass_save_notice {
-                        save_subtitle_any_format_for(
+                        finish_non_ass_save_and_continue(
                             app,
+                            ctx,
                             &path,
                             enc.as_deref().unwrap_or("UTF-8"),
                             is_second,
@@ -1761,7 +1690,14 @@ pub(crate) fn run_file_menu_host_command(
             if let Some((dest, encoding, is_second, microdvd_fps)) =
                 app.shell.file_menu.confirmed_non_ass_save.take()
             {
-                save_subtitle_any_format_for(app, &dest, &encoding, is_second, microdvd_fps)?;
+                finish_non_ass_save_and_continue(
+                    app,
+                    ctx,
+                    &dest,
+                    &encoding,
+                    is_second,
+                    microdvd_fps,
+                )?;
             }
         }
         "app/new_window" => {
@@ -1838,6 +1774,172 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Opens `path`; when it belongs to a drop that waited for the unsaved-changes prompt, the media
+/// dropped with it opens first and the keyframes/timecodes last.
+fn open_recent_or_drop_batch(
+    app: &mut EditorApp,
+    path: &Path,
+    ctx: &egui::Context,
+) -> Result<(), AppError> {
+    match app.pending_drop_batch.take() {
+        Some(batch) if batch.subs.first().is_some_and(|p| p == path) => {
+            app.open_drop_batch(batch, ctx);
+            Ok(())
+        }
+        _ => open_subtitle_interactive(app, path, None),
+    }
+}
+
+fn finish_non_ass_save_and_continue(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    dest: &Path,
+    encoding: &str,
+    is_second: bool,
+    microdvd_fps: Option<f64>,
+) -> Result<(), AppError> {
+    match save_subtitle_any_format_for(app, dest, encoding, is_second, microdvd_fps) {
+        Ok(()) => {
+            if let Some(cont) = app.pending_non_ass_continuation.take() {
+                app.continue_after_non_ass_save(cont, is_second, Some(ctx))?;
+            }
+            Ok(())
+        }
+        Err(e @ AppError::UnmappableEncoding { .. }) => {
+            if let Some(cont) = app.pending_non_ass_continuation.take() {
+                app.pending_lossy_continuation = Some(cont);
+            }
+            Err(e)
+        }
+        Err(e) => {
+            app.pending_non_ass_continuation = None;
+            app.shell.file_menu.pending_unsaved_action = None;
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn run_unsaved_save_and_continue(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    skip_main_save: bool,
+    skip_second_save: bool,
+) -> Result<(), AppError> {
+    app.commit_pending_editbox_time_if_needed();
+    let _ = app.commit_pending_karaoke_if_dirty()?;
+    let pending_action = app.shell.file_menu.pending_unsaved_action.take();
+    if !skip_main_save && app.shell.doc.is_dirty() {
+        match app.save_or_save_as() {
+            Ok(true) => {}
+            Ok(false) => {
+                if app.shell.file_menu.modal.is_some() {
+                    app.shell.file_menu.pending_unsaved_action = pending_action;
+                    app.pending_non_ass_continuation =
+                        Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                }
+                return Ok(());
+            }
+            Err(e @ AppError::UnmappableEncoding { .. }) => {
+                app.shell.file_menu.pending_unsaved_action = pending_action;
+                app.pending_lossy_continuation =
+                    Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !skip_second_save
+        && app
+            .second_sub
+            .as_ref()
+            .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
+    {
+        match app.save_second_subtitle_or_save_as() {
+            Ok(true) => {}
+            Ok(false) => {
+                if app.shell.file_menu.modal.is_some() {
+                    app.shell.file_menu.pending_unsaved_action = pending_action;
+                    app.pending_non_ass_continuation =
+                        Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                }
+                return Ok(());
+            }
+            Err(e @ AppError::UnmappableEncoding { .. }) => {
+                app.shell.file_menu.pending_unsaved_action = pending_action;
+                app.pending_lossy_continuation =
+                    Some(crate::LossySaveContinuation::PendingUnsavedAction);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match pending_action {
+        Some(next) => run_pending_unsaved_action(app, ctx, next),
+        None => Ok(()),
+    }
+}
+
+/// Runs the action that was waiting for the unsaved-changes prompt.
+fn run_pending_unsaved_action(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    next: UnsavedPendingAction,
+) -> Result<(), AppError> {
+    match next {
+        UnsavedPendingAction::NewSubtitles => {
+            app.execute_command("subtitle/new")?;
+        }
+        UnsavedPendingAction::OpenSubtitles => {
+            if let Some(p) = pick_file_localized_filtered(
+                app,
+                PickKind::Subtitles,
+                "dlg-pick-open-subtitles",
+                "Open subtitles",
+            ) {
+                open_subtitle_interactive(app, &p, None)?;
+            }
+        }
+        UnsavedPendingAction::OpenCharset => {
+            run_file_menu_host_command(app, "subtitle/open/charset", ctx)?;
+        }
+        UnsavedPendingAction::OpenAutosaved => {
+            if let Some(dir) = app.shell.file_menu.autosave_dir.clone() {
+                app.shell.file_menu.open_autosave.open_for_dir(dir);
+            }
+            app.shell.dialogs.open = Some(ActiveDialog::OpenAutosave);
+        }
+        UnsavedPendingAction::OpenFromVideo => {
+            let src = app
+                .video_path
+                .clone()
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(SubtitleFormat::is_matroska_extension)
+                })
+                .or_else(|| {
+                    pick_file_localized_filtered(
+                        app,
+                        PickKind::Mkv,
+                        "dlg-pick-open-mkv",
+                        "Open subtitles from video",
+                    )
+                });
+            if let Some(p) = src {
+                crate::mkv_host::start_mkv_scan_job(app, &p);
+            }
+        }
+        UnsavedPendingAction::OpenRecent(path) => {
+            open_recent_or_drop_batch(app, &path, ctx)?;
+        }
+        UnsavedPendingAction::Exit => {
+            app.close_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
     Ok(())
 }
