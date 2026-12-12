@@ -247,6 +247,18 @@ impl VideoDisplayState {
         (rect, vp_w, vp_h, vw, vh, scale)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn override_aspect_dimensions(&self, vh: f64) -> (f64, f64, bool) {
+        match self.aspect_mode {
+            AspectRatioMode::Default => (self.video_w * self.sar, vh, true),
+            AspectRatioMode::Fullscreen4x3 => (vh * (4.0 / 3.0), vh, true),
+            AspectRatioMode::Widescreen16x9 => (vh * (16.0 / 9.0), vh, true),
+            AspectRatioMode::Cinematic235 => (vh * 2.35, vh, true),
+            AspectRatioMode::Custom(r) => (vh * r.max(0.1), vh, r > 0.0 && r.is_finite()),
+        }
+    }
+
     /// Branch-free fast path returning `(video_rect, vp_w, vp_h, video_w, video_h, scale)`.
     /// Falls back to [`Self::video_rect_sanitized`] only when any input is non-finite or invalid.
     #[inline(always)]
@@ -254,16 +266,15 @@ impl VideoDisplayState {
     fn video_rect_fast(&self) -> (DisplayRect, f64, f64, f64, f64, f64) {
         let vw = self.video_w;
         let vh = self.video_h;
-        let (uw, uh, custom_ok) = match self.aspect_mode {
-            AspectRatioMode::Default => (vw * self.sar, vh, true),
-            AspectRatioMode::Fullscreen4x3 => (vh * (4.0 / 3.0), vh, true),
-            AspectRatioMode::Widescreen16x9 => (vh * (16.0 / 9.0), vh, true),
-            AspectRatioMode::Cinematic235 => (vh * 2.35, vh, true),
-            AspectRatioMode::Custom(r) => (vh * r.max(0.1), vh, r > 0.0 && r.is_finite()),
+        let (uw, uh, custom_ok) = if matches!(self.aspect_mode, AspectRatioMode::Default) {
+            (vw * self.sar, vh, true)
+        } else {
+            self.override_aspect_dimensions(vh)
         };
-        let (base_w, base_h) = match self.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => (uw, uh),
-            Rotation::Deg90 | Rotation::Deg270 => (uh, uw),
+        let (base_w, base_h) = if matches!(self.rotation, Rotation::Deg90 | Rotation::Deg270) {
+            (uh, uw)
+        } else {
+            (uw, uh)
         };
         let scale = self.zoom;
         let draw_w = base_w * scale;
@@ -503,21 +514,41 @@ impl VideoDisplayState {
         Vec2::new(rect.x + u * rect.w, rect.y + v * rect.h)
     }
 
-    /// Builds a [`visual_tools::CoordTransform`] directly usable by all `visual-tools` handles.
-    #[inline]
-    #[must_use]
-    pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
-        let (rect, _, _, vw, vh, scale) = self.video_rect_fast();
-        let (video_w, video_h, zoom, zoom_y) = match (self.aspect_mode, self.rotation) {
+    #[cold]
+    #[inline(never)]
+    fn visual_coord_transform_non_default(
+        &self,
+        rect_w: f64,
+        rect_h: f64,
+        vw: f64,
+        vh: f64,
+        scale: f64,
+    ) -> (f64, f64, f64, f64) {
+        match (self.aspect_mode, self.rotation) {
             (AspectRatioMode::Default, Rotation::Deg0 | Rotation::Deg180) => {
                 (vw, vh, self.sar * scale, scale)
             }
             (AspectRatioMode::Default, Rotation::Deg90 | Rotation::Deg270) => {
                 (vh, vw, scale, self.sar * scale)
             }
-            (_, Rotation::Deg0 | Rotation::Deg180) => (vw, vh, rect.w / vw, rect.h / vh),
-            (_, Rotation::Deg90 | Rotation::Deg270) => (vh, vw, rect.w / vh, rect.h / vw),
-        };
+            (_, Rotation::Deg0 | Rotation::Deg180) => (vw, vh, rect_w / vw, rect_h / vh),
+            (_, Rotation::Deg90 | Rotation::Deg270) => (vh, vw, rect_w / vh, rect_h / vw),
+        }
+    }
+
+    /// Builds a [`visual_tools::CoordTransform`] directly usable by all `visual-tools` handles.
+    #[inline]
+    #[must_use]
+    pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
+        let (rect, _, _, vw, vh, scale) = self.video_rect_fast();
+        let (video_w, video_h, zoom, zoom_y) =
+            if matches!(self.aspect_mode, AspectRatioMode::Default)
+                && matches!(self.rotation, Rotation::Deg0 | Rotation::Deg180)
+            {
+                (vw, vh, self.sar * scale, scale)
+            } else {
+                self.visual_coord_transform_non_default(rect.w, rect.h, vw, vh, scale)
+            };
         CoordTransform {
             play_res_x,
             play_res_y,

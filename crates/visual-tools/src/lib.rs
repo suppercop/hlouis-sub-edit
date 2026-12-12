@@ -102,6 +102,15 @@ pub struct CoordTransform {
     pub flip_v: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn apply_flip_axes(v: Vec2, max_x: f64, max_y: f64, flip_h: bool, flip_v: bool) -> Vec2 {
+    Vec2::new(
+        if flip_h { max_x - v.x } else { v.x },
+        if flip_v { max_y - v.y } else { v.y },
+    )
+}
+
 impl CoordTransform {
     /// Creates an isotropic coordinate transform with `play_res == (w, h)` and zero offset.
     #[inline]
@@ -142,15 +151,19 @@ impl CoordTransform {
     /// Converts a script-space coordinate to screen pixels.
     #[inline]
     #[must_use]
+    #[allow(clippy::needless_bitwise_bool)]
     pub fn script_to_screen(&self, p: Vec2) -> Vec2 {
         let zx = self.zoom.max(1e-6);
         let zy = self.zoom_y.max(1e-6);
         let rx = self.play_res_x.max(1.0);
         let ry = self.play_res_y.max(1.0);
-        let px = if self.flip_h { rx - p.x } else { p.x };
-        let py = if self.flip_v { ry - p.y } else { p.y };
-        let sx = self.viewport_offset.x + px * (self.video_w.max(1.0) * zx / rx);
-        let sy = self.viewport_offset.y + py * (self.video_h.max(1.0) * zy / ry);
+        let p_eff = if self.flip_h | self.flip_v {
+            apply_flip_axes(p, rx, ry, self.flip_h, self.flip_v)
+        } else {
+            p
+        };
+        let sx = self.viewport_offset.x + p_eff.x * (self.video_w.max(1.0) * zx / rx);
+        let sy = self.viewport_offset.y + p_eff.y * (self.video_h.max(1.0) * zy / ry);
         if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
@@ -212,15 +225,19 @@ impl CoordTransform {
     /// Converts a screen pixel coordinate to script coordinates.
     #[inline]
     #[must_use]
+    #[allow(clippy::needless_bitwise_bool)]
     pub fn screen_to_script(&self, p: Vec2) -> Vec2 {
         let zx = self.zoom.max(1e-6);
         let zy = self.zoom_y.max(1e-6);
         let rx = self.play_res_x.max(1.0);
         let ry = self.play_res_y.max(1.0);
-        let raw_x = (p.x - self.viewport_offset.x) * (rx / (self.video_w.max(1.0) * zx));
-        let raw_y = (p.y - self.viewport_offset.y) * (ry / (self.video_h.max(1.0) * zy));
-        let sx = if self.flip_h { rx - raw_x } else { raw_x };
-        let sy = if self.flip_v { ry - raw_y } else { raw_y };
+        let mut sx = (p.x - self.viewport_offset.x) * (rx / (self.video_w.max(1.0) * zx));
+        let mut sy = (p.y - self.viewport_offset.y) * (ry / (self.video_h.max(1.0) * zy));
+        if self.flip_h | self.flip_v {
+            let flipped = apply_flip_axes(Vec2::new(sx, sy), rx, ry, self.flip_h, self.flip_v);
+            sx = flipped.x;
+            sy = flipped.y;
+        }
         if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
@@ -284,21 +301,23 @@ impl CoordTransform {
     /// Converts a screen pixel coordinate to video pixels (for Cross tool readout).
     #[inline]
     #[must_use]
+    #[allow(clippy::needless_bitwise_bool)]
     pub fn screen_to_video(&self, p: Vec2) -> Vec2 {
         let izx = 1.0 / self.zoom.max(1e-6);
         let izy = 1.0 / self.zoom_y.max(1e-6);
-        let unflipped_x = (p.x - self.viewport_offset.x) * izx;
-        let unflipped_y = (p.y - self.viewport_offset.y) * izy;
-        let vx = if self.flip_h {
-            self.video_w.max(1.0) - unflipped_x
-        } else {
-            unflipped_x
-        };
-        let vy = if self.flip_v {
-            self.video_h.max(1.0) - unflipped_y
-        } else {
-            unflipped_y
-        };
+        let mut vx = (p.x - self.viewport_offset.x) * izx;
+        let mut vy = (p.y - self.viewport_offset.y) * izy;
+        if self.flip_h | self.flip_v {
+            let flipped = apply_flip_axes(
+                Vec2::new(vx, vy),
+                self.video_w.max(1.0),
+                self.video_h.max(1.0),
+                self.flip_h,
+                self.flip_v,
+            );
+            vx = flipped.x;
+            vy = flipped.y;
+        }
         if (vx + vy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(vx, vy)
         } else {
