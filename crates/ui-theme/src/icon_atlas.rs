@@ -81,7 +81,7 @@ impl IconColors {
         let fg_rgba = if is_dark_surface {
             mix_rgba_u8(palette.text_primary, palette.focus_ring, 1, 10)
         } else {
-            mix_rgba_u8(palette.text_primary, Rgba8::rgb(18, 24, 34), 4, 10)
+            palette.text_primary
         };
         let fill_a = if is_dark_surface { 58 } else { 78 };
 
@@ -915,5 +915,35 @@ mod tests {
         assert_eq!(dc.panel_fill.a(), 26);
         assert_eq!(dc.warn_fill.a(), 56);
         assert_eq!(dc.err_fill.a(), 54);
+    }
+
+    #[test]
+    fn n17_icon_colors_eye_comfort_no_cold_bypass_and_dark_unchanged() {
+        for base in [
+            theme::BaseTheme::Light,
+            theme::BaseTheme::AquaSplash,
+            theme::BaseTheme::Dark,
+        ] {
+            for strength in 1..=100u8 {
+                let pal = theme::palette(theme::ThemeSpec::EyeComfort { base, strength });
+                let ic = IconColors::from_palette(&pal);
+                let sources_warm = pal.text_primary.b <= pal.text_primary.r
+                    && (base != theme::BaseTheme::Dark || pal.focus_ring.b <= pal.focus_ring.r);
+                if sources_warm {
+                    assert!(
+                        ic.fg.b() <= ic.fg.r(),
+                        "{base:?}@{strength}: IconColors::fg {:?} has blue > red (text_primary={:?})",
+                        ic.fg,
+                        pal.text_primary
+                    );
+                }
+            }
+        }
+        let dark = theme::palette(theme::ThemeSpec::Dark);
+        let dc = IconColors::from_palette(&dark);
+        let expected_dark_fg = mix_rgba_u8(dark.text_primary, dark.focus_ring, 1, 10);
+        assert_eq!(dc.fg.r(), expected_dark_fg.r);
+        assert_eq!(dc.fg.g(), expected_dark_fg.g);
+        assert_eq!(dc.fg.b(), expected_dark_fg.b);
     }
 }

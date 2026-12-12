@@ -2437,20 +2437,10 @@ pub(crate) fn contrast_ink_for_fill(fill: Color32, palette: &Palette) -> Color32
     );
     let c_pri = theme::contrast(fill_rgba, pri_rgba);
     let c_inv = theme::contrast(fill_rgba, inv_rgba);
-    let (best_pal, best_pal_c) = if c_pri >= c_inv {
-        (rgba(palette.text_primary), c_pri)
+    if c_pri >= c_inv {
+        rgba(palette.text_primary)
     } else {
-        (rgba(palette.text_inverse), c_inv)
-    };
-    if best_pal_c >= 4.5 {
-        return best_pal;
-    }
-    let dark = theme::Rgba8::rgb(16, 18, 22);
-    let light = theme::Rgba8::rgb(248, 250, 252);
-    if theme::contrast(fill_rgba, dark) >= theme::contrast(fill_rgba, light) {
-        rgba(dark)
-    } else {
-        rgba(light)
+        rgba(palette.text_inverse)
     }
 }
 
@@ -2507,3 +2497,45 @@ pub(crate) fn contrast_second_sub_col(bg: Color32, matched: bool, palette: &Pale
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod contrast_ink_tests {
+    use super::{contrast_ink_for_fill, rgba};
+    use egui::Color32;
+    use theme::{BaseTheme, ThemeSpec, palette};
+
+    #[test]
+    fn n16_contrast_ink_for_fill_uses_only_palette_tokens_never_hardcoded_cold_rgb() {
+        let pal = palette(ThemeSpec::EyeComfort {
+            base: BaseTheme::AquaSplash,
+            strength: 100,
+        });
+        let mid = Color32::from_rgb(130, 118, 98);
+        let ink = contrast_ink_for_fill(mid, &pal);
+        assert!(
+            ink == rgba(pal.text_primary) || ink == rgba(pal.text_inverse),
+            "expected a Palette ink token, got {ink:?}"
+        );
+        assert!(
+            ink.b() <= ink.r(),
+            "EyeComfort ink must not be cold: {ink:?}"
+        );
+
+        for base in [BaseTheme::Light, BaseTheme::Dark, BaseTheme::AquaSplash] {
+            for strength in [0u8, 40, 80, 100] {
+                let p = palette(ThemeSpec::EyeComfort { base, strength });
+                let fill = rgba(p.grid_fold_frame_border);
+                let fold_ink = contrast_ink_for_fill(fill, &p);
+                assert!(fold_ink == rgba(p.text_primary) || fold_ink == rgba(p.text_inverse));
+                let c = theme::contrast(
+                    p.grid_fold_frame_border,
+                    theme::Rgba8::rgb(fold_ink.r(), fold_ink.g(), fold_ink.b()),
+                );
+                assert!(
+                    c >= 4.5,
+                    "{base:?}@{strength}: fold pill contrast {c:.2} < 4.5"
+                );
+            }
+        }
+    }
+}

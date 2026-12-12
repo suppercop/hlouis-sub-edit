@@ -37,11 +37,23 @@ pub fn clamp_window_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
         return Pos2::new(60.0, 60.0);
     }
     let max_x = (screen.max.x - size.x.min(screen.width())).max(screen.min.x);
-    let max_y = (screen.max.y - 60.0).max(screen.min.y);
-    Pos2::new(
-        pos.x.clamp(screen.min.x, max_x),
-        pos.y.clamp(screen.min.y, max_y),
-    )
+    let clamped_h = if size.y.is_finite() {
+        size.y.max(60.0).min(screen.height())
+    } else {
+        screen.height()
+    };
+    let max_y = (screen.max.y - clamped_h).max(screen.min.y);
+    let x = if pos.x.is_finite() {
+        pos.x.clamp(screen.min.x, max_x)
+    } else {
+        screen.min.x
+    };
+    let y = if pos.y.is_finite() {
+        pos.y.clamp(screen.min.y, max_y)
+    } else {
+        screen.min.y
+    };
+    Pos2::new(x, y)
 }
 
 /// Renders a reusable centered modal dialog window with:
@@ -1028,5 +1040,62 @@ mod tests {
             r.width() <= 708.0 && r.width() >= 680.0,
             "resizable modal stretched past default width: rect={r:?}"
         );
+    }
+
+    #[test]
+    fn n19_clamp_window_pos_keeps_modal_and_footer_inside_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+
+        // Modal smaller than screen, previously positioned near bottom on a larger display:
+        let p = clamp_window_pos(screen, Pos2::new(100.0, 420.0), Vec2::new(400.0, 320.0));
+        assert_eq!(p.x, 100.0, "x behaviour must remain unchanged");
+        assert!(
+            p.y >= screen.min.y && p.y + 320.0 <= screen.max.y,
+            "whole modal must stay inside screen, got y={} (bottom={})",
+            p.y,
+            p.y + 320.0
+        );
+
+        // Modal taller than screen: top must stay visible at screen.min.y.
+        let tall = clamp_window_pos(screen, Pos2::new(50.0, 300.0), Vec2::new(400.0, 700.0));
+        assert_eq!(tall, Pos2::new(50.0, 0.0));
+
+        // Modal wider than screen, shorter than screen: x clamped to min.x, y keeps bottom inside.
+        let wide = clamp_window_pos(screen, Pos2::new(200.0, 250.0), Vec2::new(900.0, 300.0));
+        assert_eq!(wide, Pos2::new(0.0, 180.0));
+
+        // Non-zero origin screen:
+        let shifted = Rect::from_min_max(Pos2::new(100.0, 50.0), Pos2::new(740.0, 530.0));
+        let s = clamp_window_pos(shifted, Pos2::new(900.0, 900.0), Vec2::new(300.0, 200.0));
+        assert_eq!(s, Pos2::new(440.0, 330.0));
+
+        // Tiny screen smaller than modal:
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(30.0, 30.0));
+        assert_eq!(
+            clamp_window_pos(tiny, Pos2::new(50.0, 50.0), Vec2::new(200.0, 150.0)),
+            Pos2::ZERO
+        );
+
+        // NaN / empty screens fall back cleanly:
+        let nan_screen = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(800.0, 600.0));
+        assert_eq!(
+            clamp_window_pos(nan_screen, Pos2::new(10.0, 10.0), Vec2::new(200.0, 200.0)),
+            Pos2::new(60.0, 60.0)
+        );
+        let empty_screen = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+        assert_eq!(
+            clamp_window_pos(empty_screen, Pos2::new(10.0, 10.0), Vec2::new(200.0, 200.0)),
+            Pos2::new(60.0, 60.0)
+        );
+
+        // Non-finite pos/size on valid screen stay finite and inside screen:
+        let nf = clamp_window_pos(
+            screen,
+            Pos2::new(f32::NAN, f32::INFINITY),
+            Vec2::new(200.0, f32::NAN),
+        );
+        assert!(nf.is_finite());
+        assert!(nf.x >= screen.min.x && nf.x <= screen.max.x);
+        assert!(nf.y >= screen.min.y && nf.y <= screen.max.y);
     }
 }

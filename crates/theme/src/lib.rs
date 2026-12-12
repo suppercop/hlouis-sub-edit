@@ -218,7 +218,7 @@ pub struct Palette {
     pub warning: Rgba8,
     pub error: Rgba8,
 
-    // Lossless 58-byte packed snapshot cache for O(1) verified `mean_linear_blue()` fast path.
+    // Lossless 63-byte packed snapshot cache for O(1) verified `mean_linear_blue()` fast path.
     blue_snapshot_words: [u64; 8],
     cached_mean_blue_bits: u64,
 }
@@ -291,7 +291,7 @@ impl Eq for Palette {}
 
 impl Palette {
     #[inline]
-    const fn token_blue_channels(&self) -> [u8; 58] {
+    const fn token_blue_channels(&self) -> [u8; 63] {
         [
             self.window_bg.b,
             self.panel_bg.b,
@@ -346,6 +346,11 @@ impl Palette {
             self.audio_play_cursor.b,
             self.audio_video_marker.b,
             self.audio_karaoke_label.b,
+            self.spectrum_stops[0].b,
+            self.spectrum_stops[1].b,
+            self.spectrum_stops[2].b,
+            self.spectrum_stops[3].b,
+            self.spectrum_stops[4].b,
             self.overlay_handle.b,
             self.overlay_cross.b,
             self.overlay_clip_outline.b,
@@ -417,17 +422,18 @@ impl Palette {
             ("overlay_clip_outline", self.overlay_clip_outline),
             ("warning", self.warning),
             ("error", self.error),
+            ("spectrum_stops[0]", self.spectrum_stops[0]),
+            ("spectrum_stops[1]", self.spectrum_stops[1]),
+            ("spectrum_stops[2]", self.spectrum_stops[2]),
+            ("spectrum_stops[3]", self.spectrum_stops[3]),
+            ("spectrum_stops[4]", self.spectrum_stops[4]),
         ]
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn pack_blue_8(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u64 {
-        let lo =
-            u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16) | (u32::from(b3) << 24);
-        let hi =
-            u32::from(b4) | (u32::from(b5) << 8) | (u32::from(b6) << 16) | (u32::from(b7) << 24);
-        u64::from(lo) | (u64::from(hi) << 32)
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
     }
 
     #[inline]
@@ -499,11 +505,20 @@ impl Palette {
                 self.audio_play_cursor.b,
                 self.audio_video_marker.b,
                 self.audio_karaoke_label.b,
+                self.spectrum_stops[0].b,
+                self.spectrum_stops[1].b,
+                self.spectrum_stops[2].b,
+            ),
+            Self::pack_blue_8(
+                self.spectrum_stops[3].b,
+                self.spectrum_stops[4].b,
                 self.overlay_handle.b,
                 self.overlay_cross.b,
                 self.overlay_clip_outline.b,
+                self.warning.b,
+                self.error.b,
+                0,
             ),
-            u64::from(self.warning.b) | (u64::from(self.error.b) << 8),
         ]
     }
 
@@ -529,13 +544,13 @@ impl Palette {
     }
 
     #[inline]
-    fn compute_mean_linear_blue_from_bytes(blues: &[u8; 58]) -> f64 {
+    fn compute_mean_linear_blue_from_bytes(blues: &[u8; 63]) -> f64 {
         let lut = &SRGB_TO_LINEAR;
         let (chunks, rem) = blues.as_chunks::<6>();
         let mut s0 = lut[usize::from(rem[0])];
         let mut s1 = lut[usize::from(rem[1])];
         let mut s2 = lut[usize::from(rem[2])];
-        let mut s3 = lut[usize::from(rem[3])];
+        let mut s3 = 0.0_f64;
         let mut s4 = 0.0_f64;
         let mut s5 = 0.0_f64;
         for &[b0, b1, b2, b3, b4, b5] in chunks {
@@ -546,7 +561,7 @@ impl Palette {
             s4 += lut[usize::from(b4)];
             s5 += lut[usize::from(b5)];
         }
-        (((s0 + s1) + (s2 + s3)) + (s4 + s5)) * (1.0 / 58.0)
+        (((s0 + s1) + (s2 + s3)) + (s4 + s5)) * (1.0 / 63.0)
     }
 
     #[cold]
@@ -558,8 +573,39 @@ impl Palette {
 
     #[inline]
     fn refresh_mean_blue_cache(&mut self) {
-        self.blue_snapshot_words = self.token_blue_words();
         let blues = self.token_blue_channels();
+        self.blue_snapshot_words = [
+            u64::from_le_bytes([
+                blues[0], blues[1], blues[2], blues[3], blues[4], blues[5], blues[6], blues[7],
+            ]),
+            u64::from_le_bytes([
+                blues[8], blues[9], blues[10], blues[11], blues[12], blues[13], blues[14],
+                blues[15],
+            ]),
+            u64::from_le_bytes([
+                blues[16], blues[17], blues[18], blues[19], blues[20], blues[21], blues[22],
+                blues[23],
+            ]),
+            u64::from_le_bytes([
+                blues[24], blues[25], blues[26], blues[27], blues[28], blues[29], blues[30],
+                blues[31],
+            ]),
+            u64::from_le_bytes([
+                blues[32], blues[33], blues[34], blues[35], blues[36], blues[37], blues[38],
+                blues[39],
+            ]),
+            u64::from_le_bytes([
+                blues[40], blues[41], blues[42], blues[43], blues[44], blues[45], blues[46],
+                blues[47],
+            ]),
+            u64::from_le_bytes([
+                blues[48], blues[49], blues[50], blues[51], blues[52], blues[53], blues[54],
+                blues[55],
+            ]),
+            u64::from_le_bytes([
+                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62], 0,
+            ]),
+        ];
         self.cached_mean_blue_bits = Self::compute_mean_linear_blue_from_bytes(&blues).to_bits();
     }
 }
@@ -623,7 +669,7 @@ const fn base_light() -> Palette {
         grid_active_bg: Rgba8::rgb(222, 236, 246),
         grid_fold_collapsed_bg: Rgba8::rgb(240, 228, 200),
         grid_fold_expanded_tint: Rgba8::rgba(46, 118, 196, 24),
-        grid_fold_frame_border: Rgba8::rgb(24, 96, 166),
+        grid_fold_frame_border: Rgba8::rgb(22, 90, 158),
 
         // Distinct L* steps for deuteranopia/protanopia ΔE >= 20
         grid_cps_ok: Rgba8::rgb(16, 118, 92),    // L* ~44
@@ -1122,13 +1168,30 @@ fn enforce_rules(
         p.cyber_header_accent =
             nudge_contrast_with_bg_lum(p.cyber_header_accent, dialog_lum, 3.1, 12.0, luts);
     }
-    if contrast_from_luminance(
-        relative_luminance_with_lut(p.grid_fold_frame_border, luts),
-        grid_lum,
-    ) < 3.1
-    {
+    let mut fold_lum = relative_luminance_with_lut(p.grid_fold_frame_border, luts);
+    if contrast_from_luminance(fold_lum, grid_lum) < 3.1 {
         p.grid_fold_frame_border =
             nudge_contrast_with_bg_lum(p.grid_fold_frame_border, grid_lum, 3.1, 12.0, luts);
+        fold_lum = relative_luminance_with_lut(p.grid_fold_frame_border, luts);
+    }
+    let inv_lum = relative_luminance_with_lut(p.text_inverse, luts);
+    let fold_inv_c = contrast_from_luminance(fold_lum, inv_lum);
+    if fold_inv_c < 4.55 {
+        let fold_pri_c = contrast_from_luminance(fold_lum, text_lum);
+        if fold_pri_c < 4.55 {
+            let target_ink_lum = if fold_inv_c >= fold_pri_c {
+                inv_lum
+            } else {
+                text_lum
+            };
+            p.grid_fold_frame_border = nudge_contrast_with_bg_lum(
+                p.grid_fold_frame_border,
+                target_ink_lum,
+                4.6,
+                12.0,
+                luts,
+            );
+        }
     }
     let resolved_well_lum =
         well_lum.unwrap_or_else(|| relative_luminance_with_lut(p.well_bg, luts));
@@ -1760,8 +1823,59 @@ mod tests {
             u64::from_le_bytes(blues[32..40].try_into().unwrap_or([0; 8])),
             u64::from_le_bytes(blues[40..48].try_into().unwrap_or([0; 8])),
             u64::from_le_bytes(blues[48..56].try_into().unwrap_or([0; 8])),
-            u64::from(blues[56]) | (u64::from(blues[57]) << 8),
+            u64::from_le_bytes([
+                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62], 0,
+            ]),
         ];
         assert_eq!(p.token_blue_words(), expected_words);
+    }
+
+    #[test]
+    fn n15_spectrum_stops_included_in_all_tokens_snapshot_and_mean_linear_blue() {
+        let base = palette(ThemeSpec::Light);
+        assert_eq!(
+            base.all_tokens().len(),
+            63,
+            "all_tokens must include 58 single tokens + 5 spectrum_stops"
+        );
+        let base_words = base.token_blue_words();
+        let base_mean = base.mean_linear_blue();
+        for i in 0..5 {
+            let mut p = base.clone();
+            p.spectrum_stops[i].b = p.spectrum_stops[i].b.wrapping_add(73);
+            assert_ne!(
+                p.token_blue_words(),
+                base_words,
+                "spectrum_stops[{i}].b mutation must change token_blue_words"
+            );
+            assert!(
+                (p.mean_linear_blue() - base_mean).abs() > 1e-9,
+                "spectrum_stops[{i}].b mutation must change mean_linear_blue"
+            );
+        }
+    }
+
+    #[test]
+    fn n16_grid_fold_frame_border_has_wcag_aa_contrast_with_ink_across_all_themes() {
+        let mut specs = vec![ThemeSpec::Light, ThemeSpec::Dark, ThemeSpec::AquaSplash];
+        for base in [BaseTheme::Light, BaseTheme::Dark, BaseTheme::AquaSplash] {
+            for strength in 0..=100 {
+                specs.push(ThemeSpec::EyeComfort { base, strength });
+            }
+        }
+        for spec in specs {
+            let p = palette(spec);
+            let bg_c = contrast(p.grid_fold_frame_border, p.grid_bg);
+            assert!(
+                bg_c >= 3.0,
+                "{spec:?}: grid_fold_frame_border vs grid_bg = {bg_c:.2} < 3.0"
+            );
+            let best_ink_c = contrast(p.grid_fold_frame_border, p.text_primary)
+                .max(contrast(p.grid_fold_frame_border, p.text_inverse));
+            assert!(
+                best_ink_c >= 4.5,
+                "{spec:?}: grid_fold_frame_border vs ink = {best_ink_c:.2} < 4.5"
+            );
+        }
     }
 }
