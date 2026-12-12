@@ -3124,6 +3124,68 @@ fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
     assert_eq!(shell_rc.borrow().pending_audio_track_select, Some(2));
 }
 
+// [UPGRADE] The Automation menu must not inherit the old 51-event scan limit.
+#[test]
+fn w19_bottom_template_menu_rechecks_edits_and_dispatches_apply() {
+    let filler = "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,note,filler\n".repeat(64);
+    let script = ass_core::parse_ass(&format!(
+        "[Script Info]\nScriptType: v4.00+\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!label!:$si:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,label = 'ok'\n\
+         {filler}Dialogue: 0,0:00:20.00,0:00:21.00,Default,,0,0,0,,{{\\k20}}a{{\\k30}}b\n"
+    ))
+    .value;
+    let mut shell = AppShell::new(script);
+    shell.hosted_by_app_core = true;
+    assert!(shell.has_karaoke_templates());
+
+    // Move both rules below the lyrics without changing their relative order.
+    let mut order: Vec<_> = (0..67).collect();
+    order.rotate_left(2);
+    shell
+        .doc
+        .commit(
+            "move rules",
+            ass_core::EditCommand::PermuteEvents(order),
+            document::CommitType::ORDER,
+        )
+        .expect("move");
+    assert!(shell.has_karaoke_templates());
+
+    // A non-comment template and a code-only comment must not keep the cached gate open.
+    let toggle = edit_ops::toggle_comment_selected(shell.doc.script(), &[65]).expect("toggle");
+    shell
+        .doc
+        .commit("uncomment", toggle, document::CommitType::ORDER)
+        .expect("replace");
+    assert!(!shell.has_karaoke_templates());
+    shell.doc.undo().expect("restore comment");
+    shell.doc.set_selection(Some(64), &[64]);
+
+    let (state, mut harness) = build_w12_harness(shell);
+    harness.get_by_label("Automation").click();
+    harness.run();
+    harness.get_by_label("Apply Karaoke Template...").click();
+    harness.run();
+    {
+        let shell = state.borrow();
+        assert_eq!(shell.dialogs.open, Some(ActiveDialog::KaraokeTemplater));
+        assert_eq!(shell.dialogs.kara_template_count, 1);
+        assert_eq!(shell.dialogs.kara_code_count, 1);
+    }
+    harness
+        .get_all_by_role_and_label(egui::accesskit::Role::Button, "Apply Karaoke Template")
+        .last()
+        .expect("Apply button")
+        .click();
+    harness.run();
+    assert_eq!(
+        state.borrow().pending_commands,
+        ["automation/kara_templater/apply"]
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {

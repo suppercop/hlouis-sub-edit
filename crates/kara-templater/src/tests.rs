@@ -70,6 +70,24 @@ fn base_header() -> &'static str {
      [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
 }
 
+// [UPGRADE] Templates need not be near the top of the Events section.
+#[test]
+fn bottom_template_and_code_once_apply_to_earlier_dialogue() {
+    let rules = "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!label!:$si:\n\
+                 Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,label = 'ok'\n";
+    let rows = "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,note,filler\n".repeat(64)
+        + "Dialogue: 0,0:00:20.00,0:00:21.00,Default,,0,0,0,,{\\k20}a{\\k30}b\n\
+           Dialogue: 0,0:00:20.00,0:00:21.00,Default,,0,0,0,fx,stale\n";
+    let (top, _) = run_ass_both(&format!("{}{rules}{rows}", base_header()));
+    let (bottom, report) = run_ass_both(&format!("{}{rows}{rules}", base_header()));
+    assert_eq!(report.stripped_fx_lines, 1);
+    assert_eq!(report.generated_fx_lines, 2);
+    let fx = fx_lines(&bottom);
+    assert_eq!(fx, fx_lines(&top));
+    assert_eq!(fx[0].text(), "ok:1:a");
+    assert_eq!(fx[1].text(), "ok:2:b");
+}
+
 #[test]
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn corpus_of_16_classic_karaoke_templates() {
