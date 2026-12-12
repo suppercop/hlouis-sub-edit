@@ -9,6 +9,18 @@ use egui::{
 use std::sync::Arc;
 use theme::Palette;
 
+/// Guard dialog shortcuts against stacked Help and child popups. Capture the popup
+/// state *before* drawing the dialog: egui may close it without consuming Escape.
+/// A disabled dialog must leave input untouched for the overlay above it.
+#[must_use]
+pub fn consume_dialog_key(ui: &Ui, popup_was_open: bool, key: egui::Key) -> bool {
+    if !ui.is_enabled() || egui::Popup::is_any_open(ui.ctx()) {
+        return false;
+    }
+    let pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    pressed && !popup_was_open
+}
+
 #[derive(Clone, Copy)]
 struct ModalPosState {
     last_pass: u64,
@@ -686,43 +698,45 @@ pub fn dialog_footer_buttons<const N: usize>(
     let gap = ui.spacing().item_spacing.x;
     let sig = footer_buttons_sig(&buttons, ui.ctx().pixels_per_point(), &font, pad_x, gap);
     let cache_id = ui.scope_id().with("dlg_footer_btn_w");
-    let strip_w =
-        if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedFooterStrip>(cache_id))
-            && cached.sig == sig
-        {
-            cached.strip_w
-        } else {
-            let mut measured = 0.0_f32;
-            ui.fonts_mut(|f| {
-                for (idx, (label, _, _)) in buttons.iter().enumerate() {
-                    if idx > 0 {
-                        measured += gap;
-                    }
-                    let text_w = f
-                        .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x;
-                    measured += (text_w + pad_x).max(78.0);
+    let strip_w = if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedFooterStrip>(cache_id))
+        && cached.sig == sig
+    {
+        cached.strip_w
+    } else {
+        let mut measured = 0.0_f32;
+        ui.fonts_mut(|f| {
+            for (idx, (label, _, _)) in buttons.iter().enumerate() {
+                if idx > 0 {
+                    measured += gap;
                 }
-            });
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(
-                    cache_id,
-                    CachedFooterStrip {
-                        sig,
-                        strip_w: measured,
-                    },
-                );
-            });
-            measured
-        }
-        .min(avail);
+                let text_w = f
+                    .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                measured += (text_w + pad_x).max(78.0);
+            }
+        });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                CachedFooterStrip {
+                    sig,
+                    strip_w: measured,
+                },
+            );
+        });
+        measured
+    };
+    // Keep a single right-aligned row when it fits, otherwise wrap instead of
+    // letting trailing actions (notably VI mismatch) spill outside the dialog.
+    let wrap = strip_w > avail;
+    let strip_w = strip_w.min(avail);
     let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
     let mut clicked = [false; N];
     ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(strip_w, 27.0),
-            Layout::left_to_right(Align::Center),
+            Layout::left_to_right(Align::Center).with_main_wrap(wrap),
             |ui| {
                 for (idx, (label, enabled, is_primary)) in buttons.iter().enumerate() {
                     clicked[idx] =

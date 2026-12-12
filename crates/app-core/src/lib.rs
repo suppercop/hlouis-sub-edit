@@ -3582,6 +3582,46 @@ impl EditorApp {
                 self.second_sub_range_sync_key = None;
             }
         }
+        if matches!(
+            cmd_id,
+            "tool/style_editor"
+                | "edit/normalize_tone_marks"
+                | "edit/normalize_tone_marks_selection"
+        ) {
+            if self.shell.auto_running_macro.is_some()
+                || self.shell.dialogs.open == Some(ui_dialogs::ActiveDialog::AutomationLuaDialog)
+            {
+                return Ok(());
+            }
+            self.commit_pending_editbox_time_if_needed();
+            let targets_second = second_sub_bridge::edit_target_is_second(self);
+            let mut second = self.second_sub.as_mut().filter(|_| targets_second);
+            if cmd_id == "tool/style_editor" {
+                second
+                    .as_deref_mut()
+                    .map_or(&mut self.shell.doc, |sec| &mut sec.doc)
+                    .flush_amend()
+                    .map_err(|e| AppError::Document(e.to_string()))?;
+                self.shell.open_active_style_editor(second.as_deref());
+                dialogs_exec::sync_dialog_on_open(self);
+            } else {
+                let count = self
+                    .shell
+                    .normalize_tone_marks_on(
+                        cmd_id == "edit/normalize_tone_marks_selection",
+                        second,
+                    )
+                    .map_err(|e| AppError::Document(e.to_string()))?;
+                if targets_second && count > 0 {
+                    self.second_sub_range_sync_key = None;
+                    second_sub_bridge::update_second_sub_dirty_menu_flags(self);
+                    if second_sub_bridge::video_target_is_second(self) {
+                        self.transport.invalidate();
+                    }
+                }
+            }
+            return Ok(());
+        }
         if cmd_id != "edit/undo" && cmd_id != "edit/redo" {
             self.commit_pending_editbox_time_if_needed();
             let _ = self.shell.doc.flush_amend();

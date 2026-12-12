@@ -554,7 +554,7 @@ fn show_font_group(
                         .unwrap_or("Font not installed on this system (name preserved)."),
                 );
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(
                     &mut state.draft.bold,
                     catalog.get("dlg-style-ed-bold").unwrap_or("Bold"),
@@ -830,7 +830,8 @@ fn show_outline_group(
                     )
                 });
                 shadow_r.labelled_by(shadow_lbl.id);
-
+            });
+            ui.horizontal(|ui| {
                 let border_lbl = ui.label(
                     catalog
                         .get("dlg-style-ed-border-style-lbl")
@@ -1065,6 +1066,7 @@ pub fn show_style_editor(
     palette: &Palette,
     catalog: &Catalog,
 ) -> StyleEditorAction {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = StyleEditorAction::None;
     let border = rgba(palette.border);
     let warning_color = rgba(palette.warning);
@@ -1135,9 +1137,7 @@ pub fn show_style_editor(
     );
     if ok_c {
         action = state.build_commit_action(script, true);
-    } else if cancel_c
-        || (!egui::Popup::is_any_open(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+    } else if cancel_c || ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Escape)
     {
         action = StyleEditorAction::Cancel;
     } else if apply_c {

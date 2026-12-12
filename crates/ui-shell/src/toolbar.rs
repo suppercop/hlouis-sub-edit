@@ -332,26 +332,74 @@ pub(crate) const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
     },
 ];
 
-fn compute_strip_positions(
-    btn_side: f32,
-) -> ([f32; TOOLBAR_ICON_COUNT], [f32; CLUSTER_DIVIDER_COUNT], f32) {
-    let mut btn_x = [0.0f32; TOOLBAR_ICON_COUNT];
-    let mut sep_x = [0.0f32; CLUSTER_DIVIDER_COUNT];
-    let mut x = 0.0f32;
-    let mut s = 0usize;
+struct StripLayout {
+    buttons: [f32; TOOLBAR_ICON_COUNT],
+    dividers: [f32; CLUSTER_DIVIDER_COUNT],
+    visible: usize,
+    divider_count: usize,
+    side: f32,
+    width: f32,
+    overflow_w: f32,
+}
+
+fn compute_strip_positions(preferred: f32, available: f32) -> StripLayout {
+    const BUTTONS: f32 = TOOLBAR_ICON_COUNT as f32;
+    const DIVIDERS: f32 = CLUSTER_DIVIDER_COUNT as f32;
+    const GAPS: f32 = BUTTONS - DIVIDERS - 1.0;
+    const FULL_SPACE: f32 = GAPS * BTN_GAP + DIVIDERS * DIVIDER_SLOT_W;
+    const MIN_SPACE: f32 = GAPS + DIVIDERS * 5.0;
+    const MIN_SIDE: f32 = 20.0;
+
+    // Reduce spacers first, then the buttons, never the click targets below 20 dp.
+    let (side, gap, divider) = if available >= BUTTONS * preferred + FULL_SPACE {
+        (preferred, BTN_GAP, DIVIDER_SLOT_W)
+    } else {
+        let spare = (available - BUTTONS * preferred - MIN_SPACE).max(0.0);
+        let fraction = spare / (FULL_SPACE - MIN_SPACE);
+        let side = ((available - MIN_SPACE) / BUTTONS).clamp(MIN_SIDE, preferred);
+        (
+            side,
+            1.0 + fraction * (BTN_GAP - 1.0),
+            5.0 + fraction * (DIVIDER_SLOT_W - 5.0),
+        )
+    };
+    let overflow_w = if available < BUTTONS * MIN_SIDE + MIN_SPACE {
+        MIN_SIDE.min(available)
+    } else {
+        0.0
+    };
+    let mut layout = StripLayout {
+        buttons: [0.0; TOOLBAR_ICON_COUNT],
+        dividers: [0.0; CLUSTER_DIVIDER_COUNT],
+        visible: 0,
+        divider_count: 0,
+        side,
+        width: 0.0,
+        overflow_w,
+    };
+    let mut x = 0.0;
     for (i, def) in TOOLBAR_BUTTONS.iter().enumerate() {
-        if def.sep_before {
-            // `x` already includes a trailing `BTN_GAP` from previous button; place rule with
-            // clean `6 px` horizontal margin on each side.
-            x -= BTN_GAP;
-            sep_x[s] = x + DIVIDER_SLOT_W * 0.5 - 0.5;
-            s += 1;
-            x += DIVIDER_SLOT_W;
+        if i != 0 {
+            x += if def.sep_before { divider } else { gap };
         }
-        btn_x[i] = x;
-        x += btn_side + BTN_GAP;
+        if overflow_w > 0.0 && x + side + gap > available - overflow_w {
+            break;
+        }
+        if def.sep_before {
+            layout.dividers[layout.divider_count] = x - divider * 0.5 - 0.5;
+            layout.divider_count += 1;
+        }
+        // Repeated float additions at fractional DPI can overshoot the last edge by an ulp.
+        layout.buttons[i] = x.min(available - side);
+        layout.visible += 1;
+        x += side;
     }
-    (btn_x, sep_x, (x - BTN_GAP).max(0.0))
+    layout.width = if overflow_w > 0.0 {
+        available - overflow_w
+    } else {
+        x.min(available)
+    };
+    layout
 }
 
 #[inline]
@@ -384,7 +432,9 @@ fn opt_str_sig(s: Option<&str>) -> u64 {
     h ^ ((s.len() as u64).rotate_left(32)) | 1
 }
 
-type KeycapMeshKey = (u32, u32, u32, u32, u32, u32, u32);
+type KeycapMeshKey = (u32, u32, u32, u32, u32, u32, u32, u32);
+
+type IconMeshKey = (u32, u32, u32, u32, u32, u32, u8, TextureId);
 
 pub(crate) struct ToolbarStripCache {
     tooltip_key: Option<(Locale, u64, u8, bool, u64, u64)>,
@@ -393,7 +443,7 @@ pub(crate) struct ToolbarStripCache {
     atlas_key: Option<(usize, bool, [u32; 9])>,
     atlas_cell_px: usize,
     mesh: Option<Arc<Mesh>>,
-    mesh_key: Option<(u32, u32, u32, u32, u32, u8, TextureId)>,
+    mesh_key: Option<IconMeshKey>,
     pub(crate) light_keycap_mesh: Option<Arc<Mesh>>,
     light_keycap_key: Option<KeycapMeshKey>,
     anim_mesh: Mesh,
@@ -524,7 +574,7 @@ impl ToolbarStripCache {
         strip_rect: Rect,
         btn_top: f32,
         btn_side: f32,
-        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        btn_xs: &[f32],
         disabled_mask: u32,
     ) -> (Option<&'static str>, Option<usize>, bool) {
         let mut clicked_cmd = None;
@@ -643,7 +693,7 @@ impl ToolbarStripCache {
         btn_top: f32,
         btn_side: f32,
         ppp: f32,
-        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        btn_xs: &[f32],
         disabled_mask: u32,
         pal: &Palette,
     ) {
@@ -656,6 +706,7 @@ impl ToolbarStripCache {
         let hi_c = pal.elevated_top_highlight;
         let key: KeycapMeshKey = (
             strip_rect.left().to_bits(),
+            strip_rect.width().to_bits(),
             btn_top.to_bits(),
             btn_side.to_bits(),
             safe_ppp.to_bits(),
@@ -675,8 +726,8 @@ impl ToolbarStripCache {
         let stroke_col = Color32::from_rgba_unmultiplied(border_c.r, border_c.g, border_c.b, 115);
         let sheen_col = Color32::from_rgba_unmultiplied(hi_c.r, hi_c.g, hi_c.b, hi_c.a);
         let one_px = 1.0 / safe_ppp;
-        let enabled_count =
-            TOOLBAR_ICON_COUNT - (disabled_mask.count_ones() as usize).min(TOOLBAR_ICON_COUNT);
+        let visible_mask = (1_u32 << btn_xs.len()) - 1;
+        let enabled_count = btn_xs.len() - (disabled_mask & visible_mask).count_ones() as usize;
         let mut mesh = Mesh::default();
         mesh.vertices.reserve(enabled_count * 24);
         mesh.indices.reserve(enabled_count * 36);
@@ -705,12 +756,13 @@ impl ToolbarStripCache {
         icon_side: f32,
         ppp: f32,
         atlas_id: TextureId,
-        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+        btn_xs: &[f32],
         disabled_mask: u32,
         hide_overrides_mode: u8,
     ) {
         let mesh_key = (
             strip_rect.left().to_bits(),
+            strip_rect.width().to_bits(),
             center_y.to_bits(),
             btn_side.to_bits(),
             ppp.to_bits(),
@@ -788,9 +840,16 @@ impl ToolbarStripCache {
         );
         self.atlas_cell_px = cell_px;
 
-        let btn_side = (strip_h - 7.0).clamp(22.0, 26.0);
+        let available = ui
+            .available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .width()
+            .max(0.0);
+        let layout = compute_strip_positions((strip_h - 7.0).clamp(22.0, 26.0), available);
+        let btn_xs = &layout.buttons[..layout.visible];
+        let total_w = layout.width;
+        let btn_side = layout.side;
         let icon_side = (btn_side - 6.0).clamp(16.5, 20.0);
-        let (btn_xs, sep_xs, total_w) = compute_strip_positions(btn_side);
         let eff_h = strip_h.max(btn_side + 2.0);
         let (strip_rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, eff_h), Sense::click());
         let btn_top = snap_px(strip_rect.center().y - btn_side * 0.5, ppp);
@@ -807,14 +866,14 @@ impl ToolbarStripCache {
                     strip_rect,
                     btn_top,
                     btn_side,
-                    &btn_xs,
+                    btn_xs,
                     disabled_mask,
                 )
             } else {
                 (None, None, false)
             };
 
-        // Hit-test pointer against the 25 button boxes only when hovered or pressed.
+        // Keep hit testing, accessibility and both mesh paths on the same visible prefix.
         let mut strip_hovered_idx: Option<usize> = None;
         let pointer_pos = resp.hover_pos().or_else(|| {
             resp.is_pointer_button_down_on()
@@ -825,9 +884,7 @@ impl ToolbarStripCache {
             let local_x = pos.x - strip_rect.left();
             if local_x >= 0.0 && local_x <= total_w {
                 let idx = btn_xs.partition_point(|&bx| bx + btn_side < local_x);
-                if idx < TOOLBAR_ICON_COUNT
-                    && local_x >= btn_xs[idx]
-                    && local_x <= btn_xs[idx] + btn_side
+                if idx < btn_xs.len() && local_x >= btn_xs[idx] && local_x <= btn_xs[idx] + btn_side
                 {
                     strip_hovered_idx = Some(idx);
                 }
@@ -836,13 +893,13 @@ impl ToolbarStripCache {
         let hovered_idx = a11y_hovered.or(strip_hovered_idx);
         let pointer_down = resp.is_pointer_button_down_on() || a11y_pointer_down;
 
-        // Paint 6 subtle 1 px cluster dividers with 6 px horizontal margin.
+        // Draw a divider only if its following button is visible.
         {
             let p = ui.painter();
             let sep_col = rgba(pal.border);
             let sep_y0 = btn_top + 4.0;
             let sep_y1 = btn_top + btn_side - 4.0;
-            for sx in sep_xs {
+            for &sx in &layout.dividers[..layout.divider_count] {
                 let x = snap_px(strip_rect.left() + sx, ppp);
                 p.rect_filled(
                     Rect::from_min_max(Pos2::new(x, sep_y0), Pos2::new(x + 1.0, sep_y1)),
@@ -858,7 +915,7 @@ impl ToolbarStripCache {
                 btn_top,
                 btn_side,
                 ppp,
-                &btn_xs,
+                btn_xs,
                 disabled_mask,
                 pal,
             );
@@ -944,7 +1001,7 @@ impl ToolbarStripCache {
                 icon_side,
                 ppp,
                 atlas_id,
-                &btn_xs,
+                btn_xs,
                 disabled_mask,
                 flags.hide_overrides_mode,
             );
@@ -959,7 +1016,7 @@ impl ToolbarStripCache {
                     let pos = resp.interact_pointer_pos()?;
                     let local_x = pos.x - strip_rect.left();
                     let idx = btn_xs.partition_point(|&bx| bx + btn_side < local_x);
-                    (idx < TOOLBAR_ICON_COUNT
+                    (idx < btn_xs.len()
                         && local_x >= btn_xs[idx]
                         && local_x <= btn_xs[idx] + btn_side)
                         .then_some(idx)
@@ -977,7 +1034,79 @@ impl ToolbarStripCache {
         {
             let _ = resp.on_hover_text(self.tooltip(idx));
         }
-        (clicked, strip_rect)
+        if layout.overflow_w > 0.0 {
+            let (more_clicked, rect) = self.show_overflow(
+                ui,
+                catalog,
+                Vec2::new(layout.overflow_w, btn_side),
+                layout.visible,
+                disabled_mask,
+                active_mask,
+            );
+            clicked = more_clicked.or(clicked);
+            (clicked, strip_rect.union(rect))
+        } else {
+            (clicked, strip_rect)
+        }
+    }
+
+    fn show_overflow(
+        &self,
+        ui: &mut Ui,
+        catalog: &Catalog,
+        size: Vec2,
+        first: usize,
+        disabled_mask: u32,
+        active_mask: u32,
+    ) -> (Option<&'static str>, Rect) {
+        let (rect, more) = ui.allocate_exact_size(size, Sense::click());
+        let label = catalog.get("tb-main-more").unwrap_or("More tools");
+        more.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+        let visuals = ui.style().interact(&more);
+        if more.hovered() || more.has_focus() {
+            ui.painter().rect_filled(rect, 4.0, visuals.bg_fill);
+        }
+        for offset in [-4.0, 1.0] {
+            let start = rect.center() + Vec2::new(offset, 0.0);
+            let tip = start + Vec2::new(3.0, 0.0);
+            for dy in [-3.5, 3.5] {
+                ui.painter()
+                    .line_segment([start + Vec2::new(0.0, dy), tip], visuals.fg_stroke);
+            }
+        }
+        let more = if more.hovered() {
+            more.on_hover_text(label)
+        } else {
+            more
+        };
+        let mut clicked = None;
+        if more.clicked()
+            || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more))
+        {
+            egui::Popup::menu(&more)
+                .align(egui::RectAlign::BOTTOM_END)
+                .show(|ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(ui.ctx().content_rect().height() * 0.75)
+                        .show(ui, |ui| {
+                            for (i, def) in TOOLBAR_BUTTONS.iter().enumerate().skip(first) {
+                                if i > first && def.sep_before {
+                                    ui.separator();
+                                }
+                                let button = egui::Button::new(self.tooltip(i))
+                                    .selected(active_mask & (1 << i) != 0);
+                                if ui
+                                    .add_enabled(disabled_mask & (1 << i) == 0, button)
+                                    .clicked()
+                                {
+                                    clicked = Some(def.cmd_id);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+        }
+        (clicked, rect)
     }
 }
 

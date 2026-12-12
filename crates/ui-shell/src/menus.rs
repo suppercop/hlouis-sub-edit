@@ -817,7 +817,8 @@ fn paint_menu_row_constrained(
         }
     }
 
-    if was_elided {
+    // Middle-elided MRU rows supply the full path instead of the numbered basename.
+    if was_elided && !middle_elide {
         resp.on_hover_text(label)
     } else {
         resp
@@ -919,13 +920,23 @@ fn styled_menu_checkbox_w(
     (changed, resp)
 }
 
+/// Dynamic lists need a live side budget: their previous width can be stale after a resize.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideMenu {
+    Standard,
+    Interactive,
+    FitSide,
+}
+
+const RECENT_MAX_INNER_W: f32 = 460.0;
+
 /// Horizontal-only submenu popup (`RIGHT_START` / `LEFT_START`) so submenus never fall back
 /// vertically on top of sibling menu items below or above.
 #[allow(clippy::too_many_lines)]
 fn show_side_submenu<R>(
     ui: &Ui,
     button_response: &Response,
-    close_on_click_outside: bool,
+    mode: SideMenu,
     pal: &theme::Palette,
     content: impl FnOnce(&mut Ui) -> R,
 ) {
@@ -937,7 +948,7 @@ fn show_side_submenu<R>(
 
     let parent_config = MenuConfig::find(ui);
     let menu_config = MenuConfig::new()
-        .close_behavior(if close_on_click_outside {
+        .close_behavior(if mode == SideMenu::Interactive {
             PopupCloseBehavior::CloseOnClickOutside
         } else {
             parent_config.close_behavior
@@ -1013,39 +1024,50 @@ fn show_side_submenu<R>(
         .ctx()
         .layer_transform_to_global(response.layer_id)
         .map_or(response.interact_rect, |t| t * response.interact_rect);
-    let est_sub_w = Popup::from_response(&response)
-        .id(id)
-        .get_expected_size()
-        .map_or(210.0, |sz| sz.x);
+    let margin = measurement_frame.total_margin().sum().x;
+    let est_sub_w = if mode == SideMenu::FitSide {
+        RECENT_MAX_INNER_W + margin
+    } else {
+        Popup::from_response(&response)
+            .id(id)
+            .get_expected_size()
+            .map_or(210.0, |sz| sz.x)
+    };
     let right_space = content_rect.right() - btn_global.right() - gap;
     let left_space = btn_global.left() - content_rect.left() - gap;
-    let (primary_align, horiz_alts): (RectAlign, &[RectAlign]) =
-        if right_space >= est_sub_w || right_space >= left_space {
-            (
-                RectAlign::RIGHT_START,
-                &[
-                    RectAlign::LEFT_START,
-                    RectAlign::RIGHT_END,
-                    RectAlign::LEFT_END,
-                ],
-            )
-        } else {
-            (
+    let open_right = right_space >= est_sub_w || right_space >= left_space;
+    let side_w = if open_right { right_space } else { left_space };
+    let (primary_align, horiz_alts): (RectAlign, &[RectAlign]) = if open_right {
+        (
+            RectAlign::RIGHT_START,
+            &[
                 RectAlign::LEFT_START,
-                &[
-                    RectAlign::RIGHT_START,
-                    RectAlign::LEFT_END,
-                    RectAlign::RIGHT_END,
-                ],
-            )
-        };
+                RectAlign::RIGHT_END,
+                RectAlign::LEFT_END,
+            ],
+        )
+    } else {
+        (
+            RectAlign::LEFT_START,
+            &[
+                RectAlign::RIGHT_START,
+                RectAlign::LEFT_END,
+                RectAlign::RIGHT_END,
+            ],
+        )
+    };
 
     let popup_response = Popup::from_response(&response)
         .id(id)
         .kind(PopupKind::Menu)
         .open(is_open)
         .align(primary_align)
-        .align_alternatives(horiz_alts)
+        // Keep the chosen horizontal side even when egui has a stale size from a wider viewport.
+        .align_alternatives(match (mode, open_right) {
+            (SideMenu::FitSide, true) => &[RectAlign::RIGHT_END],
+            (SideMenu::FitSide, false) => &[RectAlign::LEFT_END],
+            _ => horiz_alts,
+        })
         .layout(Layout::top_down_justified(Align::Min))
         .gap(gap)
         .style(menu_config.style.clone())
@@ -1062,6 +1084,10 @@ fn show_side_submenu<R>(
             }
             if button_response.clicked() || button_response.is_pointer_button_down_on() {
                 ui.ctx().move_to_top(ui.layer_id());
+            }
+            if mode == SideMenu::FitSide {
+                // Reserve a point for pixel snapping at fractional DPI.
+                ui.set_max_width((side_w - margin - 1.0).max(0.0));
             }
             let out = content(ui);
             let menu_rect = ui_theme::snap_rect_px(ui.min_rect(), ui.ctx().pixels_per_point());
@@ -1131,7 +1157,7 @@ fn styled_submenu_button_impl(
     label: &str,
     enabled: bool,
     max_width: Option<f32>,
-    close_on_click_outside: bool,
+    mode: SideMenu,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let next_id = ui.next_auto_id();
@@ -1143,7 +1169,7 @@ fn styled_submenu_button_impl(
         ui, tex_id, icon, label, "", enabled, None, is_open, true, max_width, false,
     );
     if enabled {
-        show_side_submenu(ui, &resp, close_on_click_outside, pal, add_contents);
+        show_side_submenu(ui, &resp, mode, pal, add_contents);
     }
 }
 
@@ -1166,7 +1192,7 @@ fn styled_submenu_button_w(
         label,
         enabled,
         max_width,
-        false,
+        SideMenu::Standard,
         add_contents,
     );
 }
@@ -1190,7 +1216,7 @@ fn styled_submenu_button_interactive_w(
         label,
         enabled,
         Some(max_width),
-        true,
+        SideMenu::Interactive,
         add_contents,
     );
 }
@@ -1223,7 +1249,9 @@ fn flush_submenu_inner_w(ui: &Ui, target_right_x: f32, min_outer_w: f32) -> f32 
     let ml = f32::from(ui.style().spacing.menu_margin.left);
     let mr = f32::from(ui.style().spacing.menu_margin.right);
     let sub_left = ui.available_rect_before_wrap().left() - ml;
-    (target_right_x - sub_left - ml - mr).max((min_outer_w - ml - mr).max(120.0))
+    (target_right_x - sub_left - ml - mr)
+        .max((min_outer_w - ml - mr).max(120.0))
+        .min(ui.available_width())
 }
 
 /// Tight content-fit submenu inner width with symmetric left/right margins (`pad_right == pad_left`).
@@ -1293,14 +1321,14 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
     width
 }
 
-/// Computes dynamic inner width (`320.0..=460.0 dp`, bounded inside the viewport) for
+/// Computes dynamic inner width (`320.0..=460.0 dp`, bounded by the current side) for
 /// `Video -> Recent` and `Audio -> Recent` submenus (`W18-UI-08`), cached with 0 steady allocs.
 fn recent_submenu_inner_w(
     ui: &Ui,
     entries: &[crate::file_menu_state::RecentMenuEntry],
     empty_lbl: &str,
 ) -> f32 {
-    let viewport_cap = (ui.ctx().content_rect().width() - 32.0).max(200.0);
+    let side_cap = ui.available_width();
     let font_id = TextStyle::Button.resolve(ui.style());
     let (font_size_bits, font_fam) = font_sig(&font_id);
     let len = if entries.is_empty() { 1 } else { entries.len() };
@@ -1329,7 +1357,7 @@ fn recent_submenu_inner_w(
         };
         cache.submenu_widths.get(&key).copied()
     }) {
-        return hit.min(viewport_cap);
+        return hit.min(side_cap);
     }
 
     let color = ui.visuals().widgets.inactive.text_color();
@@ -1354,7 +1382,7 @@ fn recent_submenu_inner_w(
     });
     let width = (MENU_TEXT_LEFT + max_label_w + MENU_RIGHT_PAD * 2.0)
         .ceil()
-        .clamp(320.0, 460.0);
+        .clamp(320.0, RECENT_MAX_INNER_W);
     with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
         if cache.submenu_widths.len() >= 256 {
             cache.submenu_widths.clear();
@@ -1373,7 +1401,7 @@ fn recent_submenu_inner_w(
             cache.misses += 1;
         }
     });
-    width.min(viewport_cap)
+    width.min(side_cap)
 }
 
 #[cfg(test)]
@@ -1778,7 +1806,7 @@ impl AppShell {
                     }
 
                     let lbl_recent = self.catalog.get("menu-file-recent").unwrap_or("Recent");
-                    styled_submenu_button_w(
+                    styled_submenu_button_impl(
                         ui,
                         &pal,
                         tex_id,
@@ -1786,6 +1814,7 @@ impl AppShell {
                         lbl_recent,
                         true,
                         Some(file_inner_w),
+                        SideMenu::FitSide,
                         |ui| {
                             recent_submenu_open = true;
                             let def_right_x = self
@@ -2561,7 +2590,7 @@ impl AppShell {
                         .catalog
                         .get("menu-sub-second-tools")
                         .unwrap_or("Second Subtitles Tools");
-                    styled_submenu_button_w(
+                    styled_submenu_button_impl(
                         ui,
                         &pal,
                         tex_id,
@@ -2569,6 +2598,7 @@ impl AppShell {
                         sec_tools_lbl,
                         true,
                         Some(sub_inner_w),
+                        SideMenu::FitSide,
                         |ui| {
                             let def_right_x =
                                 self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
@@ -2981,7 +3011,7 @@ impl AppShell {
                         ui.close();
                     }
                     let vrecent_lbl = self.catalog.get("menu-vid-recent").unwrap_or("Recent");
-                    styled_submenu_button_w(
+                    styled_submenu_button_impl(
                         ui,
                         &pal,
                         tex_id,
@@ -2989,6 +3019,7 @@ impl AppShell {
                         vrecent_lbl,
                         true,
                         Some(video_inner_w),
+                        SideMenu::FitSide,
                         |ui| {
                             recent_submenu_open = true;
                             if let Some(hit) = self.file_menu.with_recent_kind(1, |entries| {
@@ -3216,7 +3247,7 @@ impl AppShell {
                                 cmd_to_run = Some("video/timecodes/close");
                                 ui.close();
                             }
-                            styled_submenu_button_w(
+                            styled_submenu_button_impl(
                                 ui,
                                 &pal,
                                 tex_id,
@@ -3224,6 +3255,7 @@ impl AppShell {
                                 vrecent_lbl,
                                 true,
                                 Some(sub_w),
+                                SideMenu::FitSide,
                                 |ui| {
                                     recent_submenu_open = true;
                                     let tc_rec_w =
@@ -3319,7 +3351,7 @@ impl AppShell {
                                 cmd_to_run = Some("video/keyframes/close");
                                 ui.close();
                             }
-                            styled_submenu_button_w(
+                            styled_submenu_button_impl(
                                 ui,
                                 &pal,
                                 tex_id,
@@ -3327,6 +3359,7 @@ impl AppShell {
                                 vrecent_lbl,
                                 true,
                                 Some(sub_w),
+                                SideMenu::FitSide,
                                 |ui| {
                                     recent_submenu_open = true;
                                     let kf_rec_w =
@@ -3773,7 +3806,7 @@ impl AppShell {
                         ui.close();
                     }
                     let arecent_lbl = self.catalog.get("menu-aud-recent").unwrap_or("Recent");
-                    styled_submenu_button_w(
+                    styled_submenu_button_impl(
                         ui,
                         &pal,
                         tex_id,
@@ -3781,6 +3814,7 @@ impl AppShell {
                         arecent_lbl,
                         true,
                         Some(audio_inner_w),
+                        SideMenu::FitSide,
                         |ui| {
                             recent_submenu_open = true;
                             if let Some(hit) = self.file_menu.with_recent_kind(4, |entries| {
@@ -3801,7 +3835,7 @@ impl AppShell {
                     );
                     let track_menu_lbl =
                         self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
-                    styled_submenu_button_w(
+                    styled_submenu_button_impl(
                         ui,
                         &pal,
                         tex_id,
@@ -3809,6 +3843,7 @@ impl AppShell {
                         track_menu_lbl,
                         self.audio_tracks.len() > 1,
                         Some(audio_inner_w),
+                        SideMenu::FitSide,
                         |ui| {
                             let sub_w = flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
                             ui.set_min_width(sub_w);

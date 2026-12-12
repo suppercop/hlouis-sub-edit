@@ -1050,6 +1050,7 @@ pub fn show_attachments_manager(
     script: &ScriptFile,
     catalog: &Catalog,
 ) -> AttachmentsAction {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     ATTACHMENTS_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.sync(ui, script, catalog);
@@ -1207,7 +1208,9 @@ pub fn show_attachments_manager(
             cache.fp = None;
         }
 
-        if action == AttachmentsAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if action == AttachmentsAction::None
+            && ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Escape)
+        {
             action = AttachmentsAction::Close;
         }
 

@@ -4,9 +4,9 @@
 //! [`style_editor`] (duplicate, delete with in-use warning, sort, reorder top/up/down/bottom).
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use egui::{
-    Color32, Key, Modifiers, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo,
-};
+#[cfg(test)]
+use egui::Modifiers;
+use egui::{Color32, Key, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 use std::fs;
@@ -1071,7 +1071,12 @@ fn create_catalog_from_input(state: &mut StyleManagerState, catalog: &Catalog) {
     }
 }
 
-fn render_new_catalog_prompt(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
+fn render_new_catalog_prompt(
+    ui: &mut Ui,
+    state: &mut StyleManagerState,
+    catalog: &Catalog,
+    popup_was_open: bool,
+) {
     ui.add_space(4.0);
     crate::hud::cyber_card_visuals(
         ui,
@@ -1096,12 +1101,17 @@ fn render_new_catalog_prompt(ui: &mut Ui, state: &mut StyleManagerState, catalog
                         )
                         .desired_width(240.0),
                 );
-                if !te_resp.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                if ui.is_enabled()
+                    && !popup_was_open
+                    && !te_resp.has_focus()
+                    && ui.ctx().memory(|m| m.focused().is_none())
+                {
                     te_resp.request_focus();
                 }
                 let enter_ok = te_resp.has_focus()
-                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-                let esc_cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                    && ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Enter);
+                let esc_cancel =
+                    ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Escape);
                 if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter_ok {
                     create_catalog_from_input(state, catalog);
                 }
@@ -1118,7 +1128,12 @@ fn render_new_catalog_prompt(ui: &mut Ui, state: &mut StyleManagerState, catalog
     );
 }
 
-fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
+fn render_catalog_group(
+    ui: &mut Ui,
+    state: &mut StyleManagerState,
+    catalog: &Catalog,
+    popup_was_open: bool,
+) {
     let grp_title = catalog
         .get("dlg-styles-catalog-group")
         .unwrap_or("Catalog of available storages");
@@ -1174,7 +1189,7 @@ fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Ca
         });
 
         if state.new_catalog_prompt_open {
-            render_new_catalog_prompt(ui, state, catalog);
+            render_new_catalog_prompt(ui, state, catalog, popup_was_open);
         }
 
         ui.add_space(3.0);
@@ -1964,6 +1979,7 @@ pub fn show_styles_manager(
     script: &ScriptFile,
     catalog: &Catalog,
 ) -> StyleManagerUiAction {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = StyleManagerUiAction::None;
 
     if !state.second_sub_available {
@@ -1971,7 +1987,7 @@ pub fn show_styles_manager(
     }
 
     // 1. Catalog of available storages top bar
-    render_catalog_group(ui, state, catalog);
+    render_catalog_group(ui, state, catalog, popup_was_open);
 
     // 2. Pending in-use delete warning banner
     if let Some(pending) = state.pending_delete.clone() {
@@ -2037,8 +2053,7 @@ pub fn show_styles_manager(
                 if ui
                     .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
                     .clicked()
-                    || (ui.is_enabled()
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+                    || ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Escape)
                 {
                     state.pending_delete = None;
                 }
@@ -2062,8 +2077,7 @@ pub fn show_styles_manager(
                 if ui
                     .button(catalog.get("btn-close").unwrap_or("Close"))
                     .clicked()
-                    || (ui.is_enabled()
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+                    || ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Escape)
                 {
                     state.import_panel.open = false;
                 }

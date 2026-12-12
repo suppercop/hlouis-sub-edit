@@ -214,3 +214,80 @@ fn identical_row_resync_keeps_underline_but_changed_text_drops_it() {
     app.shell.grid.sync_row(0, &edited);
     assert_eq!(app.shell.grid.spell.row_spans(0), []);
 }
+
+fn w19_g5_editing_second() -> EditorApp {
+    use second_sub::{EditTarget, SecondSubFormat, SecondSubMode};
+
+    let mut app = EditorApp::new(parse_ass(&script("", &["Hoà", "Toà"])).value);
+    app.shell.doc.set_selection(Some(0), &[0]);
+    let sub =
+        script("Spellcheck Tone Style: modern", &["Hòa", "Tòa"]).replace("Default,", "Secondary,");
+    app.open_second_subtitle_script(parse_ass(&sub).value, None, SecondSubFormat::Ass);
+    app.set_second_subtitle_mode(SecondSubMode::Editable);
+    app.set_second_subtitle_edit_target(EditTarget::Second);
+    app.second_sub
+        .as_mut()
+        .expect("second")
+        .doc
+        .set_selection(Some(1), &[1]);
+    app
+}
+
+#[test]
+fn w19_g5_hosted_tones_use_second_selection_override_and_undo_stack() {
+    let mut app = w19_g5_editing_second();
+    let main_before = texts(&app);
+    app.second_sub
+        .as_mut()
+        .expect("second")
+        .doc
+        .amend_text(1, "typing", "Tòa án")
+        .expect("amend");
+    let cmd = "edit/normalize_tone_marks_selection";
+    app.shell.execute_command(cmd);
+    assert_eq!(texts(&app), main_before);
+    assert_eq!(app.shell.pending_commands.pop().as_deref(), Some(cmd));
+    app.execute_command(cmd).expect("normalize selection");
+    let doc = &app.second_sub.as_ref().expect("second").doc;
+    assert_eq!(doc.effective_event_text(0), Some("Hòa"));
+    assert_eq!(doc.effective_event_text(1), Some("Toà án"));
+    assert_eq!(doc.selection(), &[1]);
+    assert!(app.shell.file_menu.second_sub_dirty);
+    app.execute_command("edit/undo")
+        .expect("undo normalization");
+    assert_eq!(
+        app.second_sub
+            .as_ref()
+            .expect("second")
+            .doc
+            .effective_event_text(1),
+        Some("Tòa án")
+    );
+    app.execute_command("edit/normalize_tone_marks")
+        .expect("normalize all");
+    let doc = &app.second_sub.as_ref().expect("second").doc;
+    assert_eq!(doc.effective_event_text(0), Some("Hoà"));
+    assert_eq!(doc.effective_event_text(1), Some("Toà án"));
+    assert_eq!(texts(&app), main_before);
+    assert!(!app.shell.doc.is_dirty());
+    app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
+    app.execute_command("edit/normalize_tone_marks_selection")
+        .expect("normalize main");
+    assert_eq!(texts(&app), ["Hòa", "Toà"]);
+}
+
+#[test]
+fn w19_g5_style_shortcut_loads_the_active_document_not_the_video_target() {
+    let mut app = w19_g5_editing_second();
+    app.execute_command("tool/style_editor")
+        .expect("edit second style");
+    assert!(app.shell.second_sub_ui.style_editor_targets_second);
+    assert_eq!(app.shell.style_editor.draft.name, "Secondary");
+    assert!(!app.shell.style_editor.return_to_manager);
+    app.shell.dialogs.open = None;
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::ReferenceOnly);
+    app.execute_command("tool/style_editor")
+        .expect("edit main style");
+    assert!(!app.shell.second_sub_ui.style_editor_targets_second);
+    assert_eq!(app.shell.style_editor.draft.name, "Default");
+}

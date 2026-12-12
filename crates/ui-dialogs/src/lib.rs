@@ -5060,11 +5060,11 @@ fn show_active_dialog_inner(
                                                     d.code
                                                 ),
                                             );
-                                            let diag_msg = if catalog.locale() == Locale::En {
-                                                d.message_en.as_str()
-                                            } else {
-                                                let key = format!("doc-diag-{}", d.code);
-                                                catalog.get(&key).unwrap_or(d.message_en.as_str())
+                                            // The linter already localizes dynamic tag names, arguments
+                                            // and suggestions; static code keys would discard them.
+                                            let diag_msg = match catalog.locale() {
+                                                Locale::En => d.message_en.as_str(),
+                                                Locale::Vi => d.message_vi.as_str(),
                                             };
                                             ui.label(diag_msg);
                                             if d.fix.is_some() && ui.button(fix_lbl).clicked() {
