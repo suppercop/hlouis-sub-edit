@@ -423,11 +423,12 @@ pub struct CleanReport {
     pub message_vi: String,
 }
 
-/// Updates drawing mode (`\p<N>`, bare `\p`, or `\p<=0`) by scanning an override block `{...}`
+/// Updates drawing mode (`\p<N>`, bare `\p`, `\p<=0`, or `\r`) by scanning an override block `{...}`
 /// via `ass_core::scan_override_block` (ignoring `\p` inside `\t(...)`) without allocating.
 #[inline]
 fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
-    if !tag_block.as_bytes().contains(&b'p') {
+    let bytes = tag_block.as_bytes();
+    if !bytes.contains(&b'p') && (*drawing_scale == 0 || !bytes.contains(&b'r')) {
         return;
     }
     update_drawing_mode_slow(tag_block, drawing_scale);
@@ -438,12 +439,16 @@ fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
 fn update_drawing_mode_slow(tag_block: &str, drawing_scale: &mut u32) {
     let start = usize::from(tag_block.starts_with('{'));
     let _ = scan_override_block(tag_block, start, |item| {
-        let RawOverrideItem::Tag {
-            name: "p",
-            raw_args,
-        } = item
-        else {
-            return;
+        let raw_args = match item {
+            RawOverrideItem::Tag { name: "r", .. } => {
+                *drawing_scale = 0;
+                return;
+            }
+            RawOverrideItem::Tag {
+                name: "p",
+                raw_args,
+            } => raw_args,
+            _ => return,
         };
         let trimmed = raw_args.trim();
         if trimmed.is_empty() {

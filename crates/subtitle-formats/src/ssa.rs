@@ -139,11 +139,18 @@ fn push_no_commas(s: &str, out: &mut String) {
     if s.is_empty() {
         return;
     }
-    if !s.as_bytes().contains(&b',') {
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| b == b',' || b == b'\r' || b == b'\n')
+    {
         out.push_str(s);
         return;
     }
     for ch in s.chars() {
+        if ch == '\r' || ch == '\n' {
+            continue;
+        }
         out.push(if ch == ',' { ';' } else { ch });
     }
 }
@@ -201,8 +208,8 @@ fn push_ssa_event_text(s: &str, out: &mut String) {
     while i < bytes.len() {
         if bytes[i] == b'\r' {
             out.push_str(&s[chunk_start..i]);
+            out.push_str(r"\N");
             if bytes.get(i + 1) == Some(&b'\n') {
-                out.push_str(r"\N");
                 i += 2;
             } else {
                 i += 1;

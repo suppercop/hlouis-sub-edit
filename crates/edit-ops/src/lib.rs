@@ -584,7 +584,10 @@ pub fn stable_sort(
             let Some(order) = compute_sorted_all_direct(sec, key, descending) else {
                 return Ok(EditCommand::Batch(Vec::new()));
             };
-            Ok(EditCommand::PermuteEvents(order))
+            Ok(ass_core::wrap_permute_command_preserving_folds(
+                script,
+                EditCommand::PermuteEvents(order),
+            ))
         }
         Some(sel) => {
             let slots = normalize_selection(sel, count);
@@ -598,7 +601,10 @@ pub fn stable_sort(
             for (&dst_idx, &src_idx) in slots.iter().zip(sorted.iter()) {
                 full_order[dst_idx] = src_idx;
             }
-            Ok(EditCommand::PermuteEvents(full_order))
+            Ok(ass_core::wrap_permute_command_preserving_folds(
+                script,
+                EditCommand::PermuteEvents(full_order),
+            ))
         }
     }
 }
@@ -662,6 +668,17 @@ fn numeric_sort_key(ev: &AssEvent, key: SortKey, descending: bool) -> u32 {
         _ => 0,
     };
     if descending { !raw } else { raw }
+}
+
+#[inline]
+fn event_text_sort_bytes(ev: &AssEvent) -> &[u8] {
+    let text = ev.text();
+    let bytes = text.as_bytes();
+    if bytes.starts_with(b"{=") {
+        &bytes[ass_core::extradata::event_extradata_prefix_len(text)..]
+    } else {
+        bytes
+    }
 }
 
 /// Stable LSD radix sort on `(key_u32 << 32) | idx_u32` packed `u64` entries.
@@ -769,7 +786,7 @@ fn compute_sorted_all_direct(
                     SortKey::Style => ev.style_bytes(),
                     SortKey::Actor => ev.name_bytes(),
                     SortKey::Effect => ev.effect_bytes(),
-                    SortKey::Text => ev.text().as_bytes(),
+                    SortKey::Text => event_text_sort_bytes(ev),
                     _ => &[],
                 };
                 keyed.push((k, idx));
@@ -837,7 +854,7 @@ fn compute_sorted_slots(
                         SortKey::Style => ev.style_bytes(),
                         SortKey::Actor => ev.name_bytes(),
                         SortKey::Effect => ev.effect_bytes(),
-                        SortKey::Text => ev.text().as_bytes(),
+                        SortKey::Text => event_text_sort_bytes(ev),
                         _ => &[],
                     };
                     keyed.push((k, idx));

@@ -2820,6 +2820,40 @@ const fn is_ass_punctuation(ch: char) -> bool {
 /// Computes the maximum visible character length of any `\N`-separated line plus CPS (0 allocs)
 /// while honouring `ignore_whitespace` and `ignore_punctuation`.
 #[inline]
+fn try_consume_override_block(
+    text: &str,
+    open_brace: usize,
+    drawing_level: &mut u32,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // An unclosed `{` (no later `}`) is plain text in ASS/libass, not an override block.
+    bytes
+        .get(open_brace + 1..)?
+        .iter()
+        .position(|&b| b == b'}')?;
+    let (next_i, _closed) = ass_core::tags::scan_override_block(text, open_brace + 1, |item| {
+        let ass_core::tags::RawOverrideItem::Tag { name, raw_args } = item else {
+            return;
+        };
+        if name == "p" {
+            let arg = raw_args.trim();
+            if arg.is_empty() {
+                *drawing_level = 0;
+            } else if let Ok(v) = arg.parse::<i64>() {
+                *drawing_level = if v <= 0 {
+                    0
+                } else {
+                    u32::try_from(v).unwrap_or(u32::MAX)
+                };
+            }
+        } else if name == "r" {
+            *drawing_level = 0;
+        }
+    });
+    Some(next_i)
+}
+
+#[inline]
 #[must_use]
 pub fn count_visible_chars_and_cps_with_options(
     text: &str,
@@ -2827,18 +2861,41 @@ pub fn count_visible_chars_and_cps_with_options(
     ignore_whitespace: bool,
     ignore_punctuation: bool,
 ) -> (usize, u32) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
     let mut total_chars = 0usize;
     let mut cur_line_chars = 0usize;
     let mut max_line_chars = 0usize;
-    let mut in_tag = false;
+    let mut drawing_level = 0u32;
     let mut prev_bs = false;
-    for ch in text.chars() {
-        if in_tag {
-            if ch == '}' {
-                in_tag = false;
+    while i < len {
+        if drawing_level > 0 {
+            if bytes[i] == b'{' {
+                if let Some(next_i) = try_consume_override_block(text, i, &mut drawing_level) {
+                    i = next_i;
+                    continue;
+                }
+                break;
+            }
+            if let Some(rel) = bytes[i..].iter().position(|&b| b == b'{') {
+                i += rel;
+            } else {
+                break;
             }
             continue;
         }
+        let ch = if bytes[i] < 0x80 {
+            let c = bytes[i] as char;
+            i += 1;
+            c
+        } else {
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
+            i += c.len_utf8();
+            c
+        };
         if prev_bs {
             prev_bs = false;
             if matches!(ch, 'N' | 'n') {
@@ -2858,8 +2915,10 @@ pub fn count_visible_chars_and_cps_with_options(
                 total_chars += 1;
             }
         }
-        if ch == '{' {
-            in_tag = true;
+        if ch == '{'
+            && let Some(next_i) = try_consume_override_block(text, i - 1, &mut drawing_level)
+        {
+            i = next_i;
             continue;
         }
         if ch == '\\' {
@@ -2892,18 +2951,41 @@ pub fn count_visible_chars_and_cps_with_options(
 #[inline]
 #[must_use]
 pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
     let mut total_chars = 0usize;
     let mut cur_line_chars = 0usize;
     let mut max_line_chars = 0usize;
-    let mut in_tag = false;
+    let mut drawing_level = 0u32;
     let mut prev_bs = false;
-    for ch in text.chars() {
-        if in_tag {
-            if ch == '}' {
-                in_tag = false;
+    while i < len {
+        if drawing_level > 0 {
+            if bytes[i] == b'{' {
+                if let Some(next_i) = try_consume_override_block(text, i, &mut drawing_level) {
+                    i = next_i;
+                    continue;
+                }
+                break;
+            }
+            if let Some(rel) = bytes[i..].iter().position(|&b| b == b'{') {
+                i += rel;
+            } else {
+                break;
             }
             continue;
         }
+        let ch = if bytes[i] < 0x80 {
+            let c = bytes[i] as char;
+            i += 1;
+            c
+        } else {
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
+            i += c.len_utf8();
+            c
+        };
         if prev_bs {
             prev_bs = false;
             if matches!(ch, 'N' | 'n') {
@@ -2919,8 +3001,10 @@ pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
             cur_line_chars += 1;
             total_chars += 1;
         }
-        if ch == '{' {
-            in_tag = true;
+        if ch == '{'
+            && let Some(next_i) = try_consume_override_block(text, i - 1, &mut drawing_level)
+        {
+            i = next_i;
             continue;
         }
         if ch == '\\' {

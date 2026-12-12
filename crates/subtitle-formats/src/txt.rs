@@ -187,6 +187,18 @@ fn is_plain_single_line_ass(bytes: &[u8]) -> bool {
 
 #[inline]
 fn push_txt_row(out: &mut String, is_comment: bool, write_actors: bool, actor: &str, text: &str) {
+    if is_comment && text.as_bytes().contains(&b'\n') {
+        for (idx, part) in text.split('\n').enumerate() {
+            out.push_str("# ");
+            if idx == 0 && write_actors {
+                out.push_str(actor);
+                out.push_str(": ");
+            }
+            out.push_str(part);
+            out.push('\n');
+        }
+        return;
+    }
     let extra = (usize::from(is_comment) * 2)
         + if write_actors { actor.len() + 2 } else { 0 }
         + text.len()

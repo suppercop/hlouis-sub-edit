@@ -195,8 +195,8 @@ fn parse_microdvd_fps_header(f1: u64, f2: u64, payload: &str) -> Option<f64> {
 #[must_use]
 pub fn has_fps_header(text: &str) -> bool {
     let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    for raw_line in body.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+    for raw_line in crate::split_lines_any(body) {
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
