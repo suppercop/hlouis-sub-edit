@@ -1638,7 +1638,7 @@ enum ActiveSpatialBackend {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpatialFallbackPollAction {
     Stopped,
     PromoteToPrimary,
@@ -1851,6 +1851,136 @@ fn classify_spatial_wait(wait_res: u32, consecutive_timeouts: &mut u32) -> Spati
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SpatialPrimaryPollAction {
+    Stopped,
+    Pump,
+    Wake,
+    Continue,
+    SwitchToFallback,
+    RecoverPrimary,
+}
+
+fn step_spatial_primary_poll(
+    stop: &AtomicBool,
+    spatial_reprobe: &AtomicBool,
+    default_changed: &AtomicBool,
+    wait_res: u32,
+    consecutive_timeouts: &mut u32,
+    mut is_primary_available: impl FnMut() -> bool,
+) -> SpatialPrimaryPollAction {
+    if stop.load(Ordering::Acquire) {
+        return SpatialPrimaryPollAction::Stopped;
+    }
+    // Check with cheap Acquire loads first so steady-state 10 ms audio passes execute zero RMW ops.
+    let dev_changed =
+        default_changed.load(Ordering::Acquire) && default_changed.swap(false, Ordering::AcqRel);
+    let reprobe =
+        spatial_reprobe.load(Ordering::Acquire) && spatial_reprobe.swap(false, Ordering::AcqRel);
+    if reprobe || dev_changed {
+        if !is_primary_available() {
+            *consecutive_timeouts = 0;
+            return SpatialPrimaryPollAction::SwitchToFallback;
+        }
+        if dev_changed {
+            *consecutive_timeouts = 0;
+            return SpatialPrimaryPollAction::RecoverPrimary;
+        }
+    }
+    match classify_spatial_wait(wait_res, consecutive_timeouts) {
+        SpatialWaitAction::Pump => SpatialPrimaryPollAction::Pump,
+        SpatialWaitAction::Wake => SpatialPrimaryPollAction::Wake,
+        SpatialWaitAction::Timeout { lost: false } => SpatialPrimaryPollAction::Continue,
+        SpatialWaitAction::Timeout { lost: true } => {
+            *consecutive_timeouts = 0;
+            if is_primary_available() {
+                SpatialPrimaryPollAction::RecoverPrimary
+            } else {
+                SpatialPrimaryPollAction::SwitchToFallback
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_spatial_primary_loss<C, P, F, B>(
+    ctx: &mut C,
+    direct_fallback: bool,
+    stop: &AtomicBool,
+    shared: &Shared,
+    backend: &mut Option<B>,
+    release_primary: impl FnOnce(&mut C, B),
+    open_fallback: impl FnOnce(&mut C) -> Option<F>,
+    recover_primary: impl FnOnce(&mut C) -> Option<P>,
+    wrap_primary: impl FnOnce(P) -> B,
+    wrap_fallback: impl FnOnce(F) -> B,
+) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+    shared.set_offline(true);
+    if let Some(old) = backend.take() {
+        release_primary(ctx, old);
+    }
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+    if direct_fallback && let Some(fb) = open_fallback(ctx) {
+        *backend = Some(wrap_fallback(fb));
+        return true;
+    }
+    if let Some(reopened) = recover_primary(ctx) {
+        *backend = Some(wrap_primary(reopened));
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_spatial_fallback_transition<C, P, F, B>(
+    ctx: &mut C,
+    action: SpatialFallbackPollAction,
+    shared: &Shared,
+    backend: &mut Option<B>,
+    open_primary: impl FnOnce(&mut C) -> Option<P>,
+    open_fallback: impl FnOnce(&mut C) -> Option<F>,
+    recover_primary: impl FnOnce(&mut C) -> Option<P>,
+    wrap_primary: impl FnOnce(P) -> B,
+    wrap_fallback: impl FnOnce(F) -> B,
+) -> bool {
+    match action {
+        SpatialFallbackPollAction::Stopped => false,
+        SpatialFallbackPollAction::Continue => true,
+        SpatialFallbackPollAction::PromoteToPrimary => {
+            // Mark offline BEFORE dropping the outgoing stream so position/health readers never
+            // see an online stream while no hardware backend is attached, and drop strictly before
+            // activating `ISpatialAudioClient` so two streams never contend on the same endpoint.
+            shared.set_offline(true);
+            drop(backend.take());
+            if let Some(reopened) = open_primary(ctx).or_else(|| recover_primary(ctx)) {
+                *backend = Some(wrap_primary(reopened));
+                true
+            } else {
+                false
+            }
+        }
+        SpatialFallbackPollAction::ReopenFallback => {
+            shared.set_offline(true);
+            drop(backend.take());
+            if let Some(new_fallback) = open_fallback(ctx) {
+                *backend = Some(wrap_fallback(new_fallback));
+                true
+            } else if let Some(reopened) = recover_primary(ctx) {
+                *backend = Some(wrap_primary(reopened));
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 // Only raise priority for the actual render loop. Device discovery, COM recovery
 // and the (sleeping) fallback supervisor always run at normal priority.
 fn set_pump_active(active: bool) {
@@ -1898,42 +2028,91 @@ impl SpatialLoopEnv<'_> {
         .map(Box::new)
     }
 
-    fn step_primary(&mut self, act: &mut ActivatedSpatialStream) -> bool {
-        let handles = [act.event, act.wake_event];
+    fn step_primary(&mut self, backend: &mut Option<ActiveSpatialBackend>) -> bool {
+        let handles = match backend.as_ref() {
+            Some(ActiveSpatialBackend::Primary(act)) => [act.event, act.wake_event],
+            _ => return false,
+        };
         // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit / release.
         let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
-        if self.stop.load(Ordering::Acquire) {
-            return false;
-        }
-        // Treat consecutive WAIT_TIMEOUTs (~500 ms silent stall) or a default-endpoint change as
-        // stream loss so disconnected / hung Spatial endpoints immediately fall back / recover.
-        let invalidated = if self.default_changed.swap(false, Ordering::AcqRel) {
-            true
-        } else {
-            match classify_spatial_wait(wait_res, self.consecutive_timeouts) {
-                SpatialWaitAction::Pump => {
+        let src_layout = self.src_layout;
+        // Check `spatial_reprobe` / `default_changed` immediately so toggling Spatial Sound
+        // ON -> OFF switches directly to WASAPI fallback without waiting ~500 ms for timeouts
+        // or burning ~550 ms in `recover_primary` retries.
+        let direct_fallback = match step_spatial_primary_poll(
+            self.stop,
+            self.spatial_reprobe,
+            self.default_changed,
+            wait_res,
+            self.consecutive_timeouts,
+            || is_spatial_primary_available(src_layout),
+        ) {
+            SpatialPrimaryPollAction::Stopped => return false,
+            SpatialPrimaryPollAction::Wake | SpatialPrimaryPollAction::Continue => return true,
+            SpatialPrimaryPollAction::Pump => {
+                let invalidated = if let Some(ActiveSpatialBackend::Primary(act)) = backend.as_mut()
+                {
                     pump_spatial_pass(act, self.active_objects, self.interleaved, self.shared)
+                } else {
+                    return false;
+                };
+                if !invalidated {
+                    return true;
                 }
-                SpatialWaitAction::Wake => return true,
-                SpatialWaitAction::Timeout { lost } => lost,
+                if self.stop.load(Ordering::Acquire) {
+                    return false;
+                }
+                !is_spatial_primary_available(self.src_layout)
             }
+            SpatialPrimaryPollAction::SwitchToFallback => true,
+            SpatialPrimaryPollAction::RecoverPrimary => false,
         };
-        if !invalidated || self.stop.load(Ordering::Acquire) {
-            return true;
-        }
         set_pump_active(false);
-        // SAFETY: owns all COM/Win32 resources released here before offline recovery.
-        unsafe {
-            release_spatial_resources(act, self.active_objects, self.event_raw, self.shared);
-        }
-        if let Some(reopened) = self.recover_primary() {
-            *act = *reopened;
+        let stop = self.stop;
+        let shared = self.shared;
+        let alive = apply_spatial_primary_loss(
+            self,
+            direct_fallback,
+            stop,
+            shared,
+            backend,
+            |env, old| {
+                if let ActiveSpatialBackend::Primary(mut act) = old {
+                    // SAFETY: owns all COM/Win32 resources released here before fallback/recovery.
+                    unsafe {
+                        release_spatial_resources(
+                            &mut act,
+                            env.active_objects,
+                            env.event_raw,
+                            env.shared,
+                        );
+                    }
+                }
+            },
+            |env| {
+                let next_err = Arc::new(AtomicBool::new(false));
+                let (new_stream, _) = open_spatial_fallback_stream(
+                    env.raw_source,
+                    env.options,
+                    env.shared,
+                    Arc::clone(&next_err),
+                )
+                .ok()?;
+                *env.consecutive_timeouts = 0;
+                Some((new_stream, next_err))
+            },
+            |env| {
+                let reopened = env.recover_primary()?;
+                *env.consecutive_timeouts = 0;
+                Some(reopened)
+            },
+            ActiveSpatialBackend::Primary,
+            |(stream, err_flag)| ActiveSpatialBackend::Fallback { stream, err_flag },
+        );
+        if alive && matches!(backend, Some(ActiveSpatialBackend::Primary(_))) {
             set_pump_active(true);
-            *self.consecutive_timeouts = 0;
-            true
-        } else {
-            false
         }
+        alive
     }
 
     fn step_fallback(
@@ -1952,55 +2131,43 @@ impl SpatialLoopEnv<'_> {
             || is_spatial_primary_available(self.src_layout),
             || matches!(backend, Some(ActiveSpatialBackend::Fallback { stream, .. }) if stream.needs_reopen(self.options)),
         );
-        match action {
-            SpatialFallbackPollAction::Stopped => false,
-            SpatialFallbackPollAction::Continue => true,
-            SpatialFallbackPollAction::PromoteToPrimary => {
-                // Drop the fallback stream strictly BEFORE activating `ISpatialAudioClient`
-                // so no two output streams ever contend on the same endpoint.
-                drop(backend.take());
-                if let Some(reopened) = try_activate_spatial_client(self.source, self.bed_gain) {
-                    let _ = publish_primary_spatial_info(
-                        self.shared,
-                        self.event_raw,
-                        &reopened,
-                        self.src_rate,
-                        self.interleaved,
-                    );
-                    *self.consecutive_timeouts = 0;
-                    *backend = Some(ActiveSpatialBackend::Primary(Box::new(reopened)));
-                    true
-                } else if let Some(reopened) = self.recover_primary() {
-                    *self.consecutive_timeouts = 0;
-                    *backend = Some(ActiveSpatialBackend::Primary(reopened));
-                    true
-                } else {
-                    false
-                }
-            }
-            SpatialFallbackPollAction::ReopenFallback => {
-                drop(backend.take());
+        let shared = self.shared;
+        apply_spatial_fallback_transition(
+            self,
+            action,
+            shared,
+            backend,
+            |env| {
+                let reopened = try_activate_spatial_client(env.source, env.bed_gain)?;
+                let _ = publish_primary_spatial_info(
+                    env.shared,
+                    env.event_raw,
+                    &reopened,
+                    env.src_rate,
+                    env.interleaved,
+                );
+                *env.consecutive_timeouts = 0;
+                Some(Box::new(reopened))
+            },
+            |env| {
                 let next_err = Arc::new(AtomicBool::new(false));
-                if let Ok((new_stream, _)) = open_spatial_fallback_stream(
-                    self.raw_source,
-                    self.options,
-                    self.shared,
+                let (new_stream, _) = open_spatial_fallback_stream(
+                    env.raw_source,
+                    env.options,
+                    env.shared,
                     Arc::clone(&next_err),
-                ) {
-                    *backend = Some(ActiveSpatialBackend::Fallback {
-                        stream: new_stream,
-                        err_flag: next_err,
-                    });
-                    true
-                } else if let Some(reopened) = self.recover_primary() {
-                    *self.consecutive_timeouts = 0;
-                    *backend = Some(ActiveSpatialBackend::Primary(reopened));
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+                )
+                .ok()?;
+                Some((new_stream, next_err))
+            },
+            |env| {
+                let reopened = env.recover_primary()?;
+                *env.consecutive_timeouts = 0;
+                Some(reopened)
+            },
+            ActiveSpatialBackend::Primary,
+            |(stream, err_flag)| ActiveSpatialBackend::Fallback { stream, err_flag },
+        )
     }
 }
 
@@ -2086,9 +2253,9 @@ fn run_spatial_thread(
     };
 
     while !stop.load(Ordering::Acquire) {
-        match backend.as_mut() {
-            Some(ActiveSpatialBackend::Primary(act)) => {
-                if !env.step_primary(act) {
+        match backend.as_ref() {
+            Some(ActiveSpatialBackend::Primary(_)) => {
+                if !env.step_primary(&mut backend) {
                     break;
                 }
             }
@@ -3827,5 +3994,233 @@ mod tests {
             ),
             SpatialFallbackPollAction::Stopped
         );
+    }
+
+    #[test]
+    fn w19_t20_primary_reprobe_switches_directly_to_fallback_without_timeout() {
+        let stop = AtomicBool::new(false);
+        let spatial_reprobe = AtomicBool::new(false);
+        let default_changed = AtomicBool::new(false);
+        let mut timeouts = 0u32;
+        let mut probe_calls = 0usize;
+
+        // 1) Steady-state audio pump never probes COM.
+        assert_eq!(
+            step_spatial_primary_poll(
+                &stop,
+                &spatial_reprobe,
+                &default_changed,
+                WAIT_OBJECT_0,
+                &mut timeouts,
+                || {
+                    probe_calls += 1;
+                    true
+                },
+            ),
+            SpatialPrimaryPollAction::Pump
+        );
+        assert_eq!(probe_calls, 0);
+
+        // 2) Unrelated endpoint notification while Spatial Sound stays ON keeps pumping.
+        spatial_reprobe.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_primary_poll(
+                &stop,
+                &spatial_reprobe,
+                &default_changed,
+                WAIT_OBJECT_0,
+                &mut timeouts,
+                || {
+                    probe_calls += 1;
+                    true
+                },
+            ),
+            SpatialPrimaryPollAction::Pump
+        );
+        assert_eq!(probe_calls, 1);
+        assert!(!spatial_reprobe.load(Ordering::Acquire));
+
+        // 3) Spatial Sound toggled ON -> OFF: immediate SwitchToFallback on the very first
+        //    WAIT_TIMEOUT (zero 500 ms consecutive-timeout stall!).
+        spatial_reprobe.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_primary_poll(
+                &stop,
+                &spatial_reprobe,
+                &default_changed,
+                WAIT_TIMEOUT,
+                &mut timeouts,
+                || {
+                    probe_calls += 1;
+                    false
+                },
+            ),
+            SpatialPrimaryPollAction::SwitchToFallback
+        );
+        assert_eq!(probe_calls, 2);
+        assert_eq!(timeouts, 0);
+        assert!(!spatial_reprobe.load(Ordering::Acquire));
+
+        // 4) Default device change to a non-Spatial device switches directly to fallback,
+        //    whereas a Spatial-capable new default triggers RecoverPrimary.
+        default_changed.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_primary_poll(
+                &stop,
+                &spatial_reprobe,
+                &default_changed,
+                WAIT_OBJECT_0,
+                &mut timeouts,
+                || false,
+            ),
+            SpatialPrimaryPollAction::SwitchToFallback
+        );
+        default_changed.store(true, Ordering::Release);
+        assert_eq!(
+            step_spatial_primary_poll(
+                &stop,
+                &spatial_reprobe,
+                &default_changed,
+                WAIT_OBJECT_0,
+                &mut timeouts,
+                || true,
+            ),
+            SpatialPrimaryPollAction::RecoverPrimary
+        );
+    }
+
+    #[test]
+    fn w19_t20_primary_direct_fallback_skips_recover_backoff_and_falls_back_on_error() {
+        let stop = AtomicBool::new(false);
+        let shared = Shared::new();
+        let mut backend: Option<&'static str> = Some("primary");
+        let mut log: Vec<&'static str> = Vec::new();
+        let mut recover_calls = 0usize;
+        let alive = apply_spatial_primary_loss(
+            &mut log,
+            true,
+            &stop,
+            &shared,
+            &mut backend,
+            |events, old| {
+                assert_eq!(old, "primary");
+                assert!(
+                    shared.is_offline(),
+                    "shared must be offline before releasing primary"
+                );
+                events.push("release_primary");
+            },
+            |events| {
+                events.push("open_fallback");
+                shared.set_offline(false);
+                Some("fallback")
+            },
+            |events| {
+                recover_calls += 1;
+                events.push("recover_primary");
+                Some("primary_reopened")
+            },
+            std::convert::identity,
+            std::convert::identity,
+        );
+        assert!(alive);
+        assert_eq!(backend, Some("fallback"));
+        assert_eq!(recover_calls, 0);
+        assert!(!shared.is_offline());
+        assert_eq!(log, vec!["release_primary", "open_fallback"]);
+
+        // If direct fallback open fails (e.g. no audio device), falls back to recover_primary.
+        let mut backend2: Option<&'static str> = Some("primary");
+        let mut log2: Vec<&'static str> = Vec::new();
+        let alive2 = apply_spatial_primary_loss(
+            &mut log2,
+            true,
+            &stop,
+            &shared,
+            &mut backend2,
+            |events, _| events.push("release_primary"),
+            |events| {
+                events.push("open_fallback_err");
+                None::<&'static str>
+            },
+            |events| {
+                events.push("recover_primary");
+                Some("primary_reopened")
+            },
+            std::convert::identity,
+            std::convert::identity,
+        );
+        assert!(alive2);
+        assert_eq!(backend2, Some("primary_reopened"));
+        assert_eq!(
+            log2,
+            vec!["release_primary", "open_fallback_err", "recover_primary"]
+        );
+    }
+
+    #[test]
+    fn w19_t20_promote_and_reopen_fallback_mark_shared_offline_before_dropping_stream() {
+        struct DropObserver {
+            shared: Arc<Shared>,
+            was_offline_on_drop: Arc<AtomicBool>,
+        }
+        impl Drop for DropObserver {
+            fn drop(&mut self) {
+                self.was_offline_on_drop
+                    .store(self.shared.is_offline(), Ordering::Release);
+            }
+        }
+
+        for action in [
+            SpatialFallbackPollAction::PromoteToPrimary,
+            SpatialFallbackPollAction::ReopenFallback,
+        ] {
+            let shared = Arc::new(Shared::new());
+            shared.set_offline(false);
+            let offline_on_drop = Arc::new(AtomicBool::new(false));
+            let mut backend = Some(DropObserver {
+                shared: Arc::clone(&shared),
+                was_offline_on_drop: Arc::clone(&offline_on_drop),
+            });
+            let mut ctx = ();
+            let alive = apply_spatial_fallback_transition(
+                &mut ctx,
+                action,
+                &shared,
+                &mut backend,
+                |()| {
+                    assert!(
+                        shared.is_offline(),
+                        "shared must remain offline while activating primary"
+                    );
+                    shared.set_offline(false);
+                    Some(DropObserver {
+                        shared: Arc::clone(&shared),
+                        was_offline_on_drop: Arc::new(AtomicBool::new(false)),
+                    })
+                },
+                |()| {
+                    assert!(
+                        shared.is_offline(),
+                        "shared must remain offline while reopening fallback"
+                    );
+                    shared.set_offline(false);
+                    Some(DropObserver {
+                        shared: Arc::clone(&shared),
+                        was_offline_on_drop: Arc::new(AtomicBool::new(false)),
+                    })
+                },
+                |()| None,
+                std::convert::identity,
+                std::convert::identity,
+            );
+            assert!(alive);
+            assert!(
+                offline_on_drop.load(Ordering::Acquire),
+                "shared.set_offline(true) must happen strictly BEFORE dropping old stream"
+            );
+            assert!(!shared.is_offline());
+            assert!(backend.is_some());
+        }
     }
 }

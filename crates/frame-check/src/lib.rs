@@ -297,7 +297,9 @@ fn write_opaque_probe_line(buf: &mut String, ev: &AssEvent) {
         ev.end().to_ass_string(),
     );
     push_clean_csv(buf, ev.style());
-    buf.push_str(r",,1,1,1,,{\an5\alpha&H00&\1a&H00&\3a&H00&\4a&H00&\fscx100\fscy100}X");
+    buf.push_str(
+        r",,1,1,1,,{\r\fnArial\fs40\bord0\shad0\frz0\fsp0\an5\alpha&H00&\1a&H00&\3a&H00&\4a&H00&\fscx100\fscy100}X",
+    );
     buf.push('\n');
 }
 
@@ -362,12 +364,10 @@ fn check_single_event(
     let before_first = first > 0 && present(renderer, first - 1)?;
     let after_last = last < last_index && present(renderer, last + 1)?;
     if !on_first && !on_last && !before_first && !after_last {
-        let on_mid = if last > first + 1 {
-            present(renderer, first + (last - first) / 2)?
-        } else {
-            let mid_ms = (i64::from(start_cs) + i64::from(end_cs)) * 5;
-            mid_ms >= 0 && renderer.has_bitmaps_at(mid_ms)
-        };
+        // Probe ONLY actual frame `pts_ms` timestamps in `first..=last`: when `last - first <= 1`,
+        // every frame in `first..=last` was already checked above, so never synthesize a
+        // between-frame `mid_ms` timestamp that no video frame actually displays.
+        let on_mid = last - first > 1 && present(renderer, first + (last - first) / 2)?;
         if !on_mid {
             result.verdict = Verdict::NoBitmap;
             return Ok(result);

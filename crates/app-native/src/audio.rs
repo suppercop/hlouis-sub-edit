@@ -622,6 +622,7 @@ pub struct NativeAudio {
     out: Option<AudioOutput>,
     channels: u16,
     spectrum_quality: SpectrumQuality,
+    audio_provider: crate::ProviderPreference,
     scratch: RefCell<Scratch>,
     volume: f32,
     control: NativeAudioControl,
@@ -830,6 +831,16 @@ impl AudioBlocks {
         self.write_with_cache_hook(block, pcm, state, || {})
     }
 
+    fn set_exact_total_frames(&self, exact_frames: u64) -> Result<(), String> {
+        let _writer = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.cache
+            .set_exact_total_frames(exact_frames)
+            .map_err(|e| format!("audio cache: {e}"))
+    }
+
     fn write_with_cache_hook(
         &self,
         block: usize,
@@ -996,31 +1007,57 @@ fn probe_audio_tracks_early(path: &Path, decode: &DecodeProgress<'_>) -> Option<
     active_stream_index
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioBackendStep {
+    /// Open an already-cached `BestSource` audio index immediately (zero indexing wait).
+    BestSourceCached,
+    /// Open `FFmpeg` direct streaming (`StreamingAudio`) with instant waveform + priority scrub.
+    Streaming,
+    /// Open `BestSourceAudio` (indexing on demand with progress).
+    BestSourceFull,
+}
+
+#[must_use]
+pub(crate) const fn audio_backend_order(
+    provider: crate::ProviderPreference,
+    stream: bool,
+) -> &'static [AudioBackendStep] {
+    if !stream {
+        return &[AudioBackendStep::BestSourceFull];
+    }
+    match provider {
+        crate::ProviderPreference::BestSource => &[
+            AudioBackendStep::BestSourceCached,
+            AudioBackendStep::Streaming,
+            AudioBackendStep::BestSourceFull,
+        ],
+        crate::ProviderPreference::FfmpegSource => &[
+            AudioBackendStep::Streaming,
+            AudioBackendStep::BestSourceFull,
+        ],
+    }
+}
+
+#[must_use]
+const fn clip_reader_prefers_cached_bestsource(provider: crate::ProviderPreference) -> bool {
+    matches!(provider, crate::ProviderPreference::BestSource)
+}
+
 enum StreamingDecodeAttempt {
     Done,
-    Fallback(Option<i32>),
+    Fallback,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn decode_streaming_or_fallback(
     path: &Path,
-    track: i32,
+    effective_track: i32,
+    early_active_track: Option<i32>,
     resolved_track_slot: Option<&AtomicI32>,
     priority: Option<&Arc<PriorityDecode>>,
     cache_ram_bytes: usize,
     decode: &DecodeProgress<'_>,
 ) -> Result<StreamingDecodeAttempt, String> {
-    let early_active_track = if track < 0 {
-        probe_audio_tracks_early(path, decode)
-    } else {
-        None
-    };
-    let effective_track = resolve_requested_track(track, early_active_track);
-    if let Some(slot) = resolved_track_slot
-        && effective_track >= 0
-    {
-        slot.store(effective_track, Ordering::Release);
-    }
     match StreamingAudio::open_track(path, effective_track) {
         Ok(audio) => {
             if let Some(slot) = resolved_track_slot
@@ -1050,7 +1087,7 @@ fn decode_streaming_or_fallback(
                     "Streaming audio unavailable ({error}); indexing audio"
                 )));
                 decode.ctx.request_repaint();
-                Ok(StreamingDecodeAttempt::Fallback(early_active_track))
+                Ok(StreamingDecodeAttempt::Fallback)
             }
             Err(e) => Err(format!("cannot inspect streams: {e}; {error}")),
         },
@@ -1058,52 +1095,59 @@ fn decode_streaming_or_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_thread(
+fn decode_bestsource_audio(
     path: &Path,
     track: i32,
+    probed_early: Option<i32>,
     resolved_track_slot: Option<&AtomicI32>,
-    gate: Option<&AudioGate>,
-    stream: bool,
     priority: Option<&Arc<PriorityDecode>>,
+    audio: &mut BestSourceAudio,
     cache_ram_bytes: usize,
-    worker_threads: u32,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
-    let mut probed_early = None;
-    if stream {
-        match decode_streaming_or_fallback(
-            path,
-            track,
-            resolved_track_slot,
-            priority,
-            cache_ram_bytes,
-            decode,
-        )? {
-            StreamingDecodeAttempt::Done => return Ok(()),
-            StreamingDecodeAttempt::Fallback(early) => probed_early = early,
-        }
-    } else if track < 0 {
-        probed_early = probe_audio_tracks_early(path, decode);
-    }
-    let effective_track = resolve_requested_track(track, probed_early);
+    let info = audio.audio_info().clone();
     if let Some(slot) = resolved_track_slot
-        && effective_track >= 0
+        && info.track >= 0
     {
-        slot.store(effective_track, Ordering::Release);
+        slot.store(info.track, Ordering::Release);
     }
+    let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
+    let needs_probe = track < 0 && probed_early != Some(info.track);
+    let result = fill_with_track_probe(
+        &info,
+        &blocks,
+        None,
+        needs_probe.then_some(path),
+        decode,
+        |frame, count, bytes| {
+            audio
+                .samples_into(frame, count, bytes)
+                .map_err(|e| format!("audio decode at {frame}: {e}"))?;
+            Ok(count)
+        },
+    );
+    if let Some(p) = priority {
+        p.finish();
+    }
+    result
+}
 
-    let store = IndexStore::default_location();
-    let threads = if worker_threads > 0 {
-        i32::try_from(worker_threads).unwrap_or(i32::MAX)
-    } else {
-        2
-    };
+#[allow(clippy::too_many_arguments)]
+fn open_bestsource_audio_full(
+    path: &Path,
+    effective_track: i32,
+    threads: i32,
+    store: Option<&IndexStore>,
+    gate: Option<&AudioGate>,
+    stream: bool,
+    decode: &DecodeProgress<'_>,
+) -> Result<Option<BestSourceAudio>, String> {
     let mut opts = BestSourceOptions {
         track: effective_track,
         threads,
         ..BestSourceOptions::default()
     };
-    if let Some(store) = &store {
+    if let Some(store) = store {
         opts.cache = store
             .cache_for(path)
             .map_err(|e| format!("index cache: {e}"))?;
@@ -1116,14 +1160,14 @@ fn decode_thread(
             .contains(&bestsource_audio_type())
     {
         let _ = decode.tx.send(Msg::NoAudio);
-        return Ok(());
+        return Ok(None);
     }
 
-    let mut audio = if let Some(gate) = gate {
+    let audio = if let Some(gate) = gate {
         // Wait for the exact audio index shared with the video worker.
         loop {
             if decode.cancel.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(None);
             }
             match gate.state() {
                 GateState::Pending => {
@@ -1153,28 +1197,110 @@ fn decode_thread(
         })
         .map_err(|e: MediaError| e.to_string())?
     };
+    Ok(Some(audio))
+}
 
-    let info = audio.audio_info().clone();
+#[allow(clippy::too_many_arguments)]
+fn decode_thread(
+    path: &Path,
+    track: i32,
+    resolved_track_slot: Option<&AtomicI32>,
+    gate: Option<&AudioGate>,
+    stream: bool,
+    priority: Option<&Arc<PriorityDecode>>,
+    cache_ram_bytes: usize,
+    worker_threads: u32,
+    audio_provider: crate::ProviderPreference,
+    decode: &DecodeProgress<'_>,
+) -> Result<(), String> {
+    let probed_early = if track < 0 {
+        probe_audio_tracks_early(path, decode)
+    } else {
+        None
+    };
+    let effective_track = resolve_requested_track(track, probed_early);
     if let Some(slot) = resolved_track_slot
-        && info.track >= 0
+        && effective_track >= 0
     {
-        slot.store(info.track, Ordering::Release);
+        slot.store(effective_track, Ordering::Release);
     }
-    let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
-    let needs_probe = track < 0 && probed_early != Some(info.track);
-    fill_with_track_probe(
-        &info,
-        &blocks,
-        None,
-        needs_probe.then_some(path),
-        decode,
-        |frame, count, bytes| {
-            audio
-                .samples_into(frame, count, bytes)
-                .map_err(|e| format!("audio decode at {frame}: {e}"))?;
-            Ok(count)
-        },
-    )
+
+    let threads = if worker_threads > 0 {
+        i32::try_from(worker_threads).unwrap_or(i32::MAX)
+    } else {
+        2
+    };
+    let store = IndexStore::default_location();
+
+    for &step in audio_backend_order(audio_provider, stream) {
+        match step {
+            AudioBackendStep::BestSourceCached => {
+                if gate.is_none()
+                    && let Some(store) = &store
+                    && let Ok(cache) = store.cache_for(path)
+                {
+                    let opts = BestSourceOptions {
+                        track: effective_track,
+                        threads,
+                        cache,
+                    };
+                    if let Ok(mut audio) = BestSourceAudio::open_cached_only(path, &opts) {
+                        return decode_bestsource_audio(
+                            path,
+                            track,
+                            probed_early,
+                            resolved_track_slot,
+                            priority,
+                            &mut audio,
+                            cache_ram_bytes,
+                            decode,
+                        );
+                    }
+                }
+            }
+            AudioBackendStep::Streaming => {
+                if matches!(
+                    decode_streaming_or_fallback(
+                        path,
+                        effective_track,
+                        probed_early,
+                        resolved_track_slot,
+                        priority,
+                        cache_ram_bytes,
+                        decode,
+                    )?,
+                    StreamingDecodeAttempt::Done
+                ) {
+                    return Ok(());
+                }
+            }
+            AudioBackendStep::BestSourceFull => {
+                let Some(mut audio) = open_bestsource_audio_full(
+                    path,
+                    effective_track,
+                    threads,
+                    store.as_ref(),
+                    gate,
+                    stream,
+                    decode,
+                )?
+                else {
+                    return Ok(());
+                };
+                return decode_bestsource_audio(
+                    path,
+                    track,
+                    probed_early,
+                    resolved_track_slot,
+                    priority,
+                    &mut audio,
+                    cache_ram_bytes,
+                    decode,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_stream(
@@ -1672,6 +1798,12 @@ fn fill_with_track_probe(
         block += 1;
 
         let eof = got < count;
+        if eof {
+            if let Some(p) = priority {
+                p.finish();
+            }
+            blocks.set_exact_total_frames(frame)?;
+        }
         if !ready && (block >= loaded_after_blocks || eof) {
             if !emit_loaded(info, blocks, priority, decode)? {
                 return Ok(());
@@ -1706,6 +1838,10 @@ fn fill_with_track_probe(
     if frame == 0 {
         return Err("audio decoder returned no PCM samples".to_owned());
     }
+    if let Some(p) = priority {
+        p.finish();
+    }
+    blocks.set_exact_total_frames(frame)?;
     if !ready && !emit_loaded(info, blocks, priority, decode)? {
         return Ok(());
     }
@@ -1787,6 +1923,7 @@ impl NativeAudio {
         Self::stream_track_with_options(path, track, ctx, control, cache_ram_mb, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stream_track_with_options(
         path: &Path,
         track: i32,
@@ -1795,10 +1932,40 @@ impl NativeAudio {
         cache_ram_mb: u32,
         worker_threads: u32,
     ) -> Result<Self, String> {
+        Self::stream_track_with_options_and_provider(
+            path,
+            track,
+            ctx,
+            control,
+            cache_ram_mb,
+            worker_threads,
+            crate::ProviderPreference::BestSource,
+        )
+    }
+
+    pub(crate) fn stream_track_with_options_and_provider(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+        cache_ram_mb: u32,
+        worker_threads: u32,
+        audio_provider: crate::ProviderPreference,
+    ) -> Result<Self, String> {
         let bytes = usize::try_from(cache_ram_mb.clamp(32, 4096))
             .unwrap_or(160)
             .saturating_mul(1024 * 1024);
-        Self::spawn_with_threads(path, track, ctx, None, true, control, bytes, worker_threads)
+        Self::spawn_with_threads_and_provider(
+            path,
+            track,
+            ctx,
+            None,
+            true,
+            control,
+            bytes,
+            worker_threads,
+            audio_provider,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1811,6 +1978,31 @@ impl NativeAudio {
         control: NativeAudioControl,
         cache_ram_bytes: usize,
         worker_threads: u32,
+    ) -> Result<Self, String> {
+        Self::spawn_with_threads_and_provider(
+            path,
+            track,
+            ctx,
+            gate,
+            stream,
+            control,
+            cache_ram_bytes,
+            worker_threads,
+            crate::ProviderPreference::BestSource,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_threads_and_provider(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        gate: Option<Arc<AudioGate>>,
+        stream: bool,
+        control: NativeAudioControl,
+        cache_ram_bytes: usize,
+        worker_threads: u32,
+        audio_provider: crate::ProviderPreference,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1846,6 +2038,7 @@ impl NativeAudio {
                     priority_thread.as_ref(),
                     cache_ram_bytes,
                     worker_threads,
+                    audio_provider,
                     &progress,
                 ) {
                     let _ = tx_decode.send(Msg::Error(e));
@@ -1871,6 +2064,7 @@ impl NativeAudio {
             out: None,
             channels: 2,
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider,
             scratch: RefCell::new(Scratch {
                 chunk: None,
                 spectrum_rx: None,
@@ -2530,6 +2724,12 @@ impl NativeAudio {
         self.spectrum_quality
     }
 
+    /// Configured preferred audio decoder backend.
+    #[must_use]
+    pub const fn audio_provider(&self) -> crate::ProviderPreference {
+        self.audio_provider
+    }
+
     /// Effective container audio stream index (`>= 0` once resolved via MKV `FlagDefault`).
     #[must_use]
     pub fn resolved_source_track(&self) -> i32 {
@@ -2546,11 +2746,12 @@ impl NativeAudio {
         &self,
         job_cancel: &AtomicBool,
     ) -> Result<Box<dyn ClipFrameReader>, String> {
-        open_native_clip_reader_with_cancel(
+        open_native_clip_reader_with_cancel_and_provider(
             &self.source_path,
             self.resolved_source_track(),
             &self.cancel,
             Some(job_cancel),
+            self.audio_provider,
         )
     }
 
@@ -2565,6 +2766,7 @@ impl NativeAudio {
         let source_track = self.source_track;
         let resolved_track = Arc::clone(&self.resolved_track);
         let provider_cancel = Arc::clone(&self.cancel);
+        let audio_provider = self.audio_provider;
         Some(Box::new(move || {
             let effective = resolved_track.load(Ordering::Acquire);
             let track = if effective >= 0 {
@@ -2572,11 +2774,12 @@ impl NativeAudio {
             } else {
                 source_track
             };
-            open_native_clip_reader_with_cancel(
+            open_native_clip_reader_with_cancel_and_provider(
                 &source_path,
                 track,
                 &provider_cancel,
                 Some(job_cancel.as_ref()),
+                audio_provider,
             )
         }))
     }
@@ -2693,8 +2896,18 @@ impl AudioProvider for NativeAudio {
                         && let Some(active) = active_stream_index
                         && active >= 0
                     {
-                        self.source_track = active;
-                        self.resolved_track.store(active, Ordering::Release);
+                        // Compare-exchange only from an unresolved (`< 0`) sentinel so an
+                        // earlier queued `AudioTracks` message can never clobber a track index
+                        // already finalized by the background decoder thread.
+                        let effective = match self.resolved_track.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |cur| (cur < 0).then_some(active),
+                        ) {
+                            Ok(_) => active,
+                            Err(already_resolved) => already_resolved,
+                        };
+                        self.source_track = effective;
                     }
                     out.push(MediaEvent::AudioTracks {
                         entries,
@@ -2998,10 +3211,17 @@ impl AudioProvider for NativeAudio {
         let source_track = self.source_track;
         let resolved_track = Arc::clone(&self.resolved_track);
         let cancel = Arc::clone(&self.cancel);
+        let audio_provider = self.audio_provider;
         Some(Box::new(move || {
             let rt = resolved_track.load(Ordering::Acquire);
             let track = if rt >= 0 { rt } else { source_track };
-            open_native_clip_reader(&source_path, track, &cancel)
+            open_native_clip_reader_with_cancel_and_provider(
+                &source_path,
+                track,
+                &cancel,
+                None,
+                audio_provider,
+            )
         }))
     }
     fn resolved_source_track(&self) -> i32 {
@@ -3020,14 +3240,17 @@ impl AudioProvider for NativeAudio {
         Self::prepare_clip_reader_with_cancel(self, job_cancel)
     }
     fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
-        Some(open_native_clip_reader(
+        Some(open_native_clip_reader_with_cancel_and_provider(
             &self.source_path,
             self.resolved_source_track(),
             &self.cancel,
+            None,
+            self.audio_provider,
         ))
     }
 }
 
+#[allow(dead_code)]
 fn open_native_clip_reader(
     source_path: &std::path::Path,
     source_track: i32,
@@ -3036,11 +3259,28 @@ fn open_native_clip_reader(
     open_native_clip_reader_with_cancel(source_path, source_track, cancel, None)
 }
 
+#[allow(dead_code)]
 fn open_native_clip_reader_with_cancel(
     source_path: &std::path::Path,
     source_track: i32,
     provider_cancel: &AtomicBool,
     job_cancel: Option<&AtomicBool>,
+) -> Result<Box<dyn ClipFrameReader>, String> {
+    open_native_clip_reader_with_cancel_and_provider(
+        source_path,
+        source_track,
+        provider_cancel,
+        job_cancel,
+        crate::ProviderPreference::BestSource,
+    )
+}
+
+fn open_native_clip_reader_with_cancel_and_provider(
+    source_path: &std::path::Path,
+    source_track: i32,
+    provider_cancel: &AtomicBool,
+    job_cancel: Option<&AtomicBool>,
+    audio_provider: crate::ProviderPreference,
 ) -> Result<Box<dyn ClipFrameReader>, String> {
     let is_canceled = || {
         provider_cancel.load(Ordering::Acquire)
@@ -3067,7 +3307,9 @@ fn open_native_clip_reader_with_cancel(
     {
         opts.cache = cache;
     }
-    if let Ok(bs) = BestSourceAudio::open_cached_only(source_path, &opts) {
+    if clip_reader_prefers_cached_bestsource(audio_provider)
+        && let Ok(bs) = BestSourceAudio::open_cached_only(source_path, &opts)
+    {
         return Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 }));
     }
     let combined_cancel = AtomicBool::new(false);
@@ -3116,11 +3358,18 @@ fn open_native_clip_reader_with_cancel(
 }
 
 fn clip_spec_from_media(info: &media::AudioInfo) -> ClipSourceSpec {
+    let bytes_per_sample = info.bytes_per_sample.max(1);
+    let bits_per_sample = if info.bits_per_sample == 0 {
+        bytes_per_sample.saturating_mul(8)
+    } else {
+        info.bits_per_sample
+    }
+    .max(8);
     ClipSourceSpec {
         sample_rate: info.sample_rate.max(1),
         channels: u16::try_from(info.channels.max(1)).unwrap_or(2),
-        bits_per_sample: info.bits_per_sample.max(8),
-        bytes_per_sample: info.bytes_per_sample.max(1),
+        bits_per_sample,
+        bytes_per_sample,
         is_float: info.is_float,
         num_samples: info.num_samples,
     }
@@ -3483,6 +3732,7 @@ mod tests {
             pending_error: None,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         }
     }
 
@@ -3792,6 +4042,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         };
         let blocks = TOTAL.div_ceil(65_536);
         // Only the first block is decoded; the view (4.0 - 5.0 s) is still undecoded.
@@ -3943,6 +4194,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         };
 
         assert_eq!(audio.frames_for_ms(-10), 0);
@@ -4016,6 +4268,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         };
 
         audio.play(100, 400);
@@ -4310,6 +4563,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         };
 
         // At frontier == 0 and frontier < INITIAL_WAVEFORM_BLOCKS, initial waveform preview does
@@ -4509,6 +4763,7 @@ mod tests {
                 pending_error: None,
                 resolved_track: Arc::new(AtomicI32::new(-1)),
                 spectrum_quality: SpectrumQuality::Better,
+                audio_provider: crate::ProviderPreference::BestSource,
             };
             audio.sync_fast_play_target();
 
@@ -4734,6 +4989,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         }
     }
 
@@ -4873,6 +5129,7 @@ mod tests {
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         };
 
         tx.send(Msg::Loaded {
@@ -4976,6 +5233,7 @@ mod tests {
             out: None,
             channels: 1,
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
             scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
@@ -5082,6 +5340,7 @@ mod tests {
             pending_error: None,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
         }
     }
 
@@ -5459,6 +5718,7 @@ mod tests {
             out: None,
             channels: 1,
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
             scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
@@ -5739,6 +5999,7 @@ mod tests {
             out: None,
             channels: 2,
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
             scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
@@ -5833,6 +6094,7 @@ mod tests {
             Some(&priority),
             CACHE_RAM_BYTES,
             0,
+            crate::ProviderPreference::BestSource,
             &progress,
         )
         .expect("streaming decode_thread");
@@ -5903,6 +6165,7 @@ mod tests {
             out: None,
             channels: 1,
             spectrum_quality: SpectrumQuality::Better,
+            audio_provider: crate::ProviderPreference::BestSource,
             scratch: RefCell::new(Scratch::default()),
             volume: 1.0,
             control: NativeAudioControl::new(),
@@ -6225,5 +6488,202 @@ mod tests {
             assert_eq!(audio.spectrum_quality(), expected);
             assert_eq!(audio.scratch.borrow().spectrum_quality, Some(expected));
         }
+    }
+
+    #[test]
+    fn w19_t21_fill_shrinks_audio_cache_total_frames_on_overestimated_vbr_eof() {
+        let overestimated = (BLOCK_FRAMES * 4) as u64;
+        // Cover both partial-block EOF (`got < count`) and exact block-boundary EOF (`got == 0`).
+        for (label, actual_frames) in [
+            ("partial-block VBR EOF", (BLOCK_FRAMES + 12_345) as u64),
+            ("block-boundary VBR EOF", (BLOCK_FRAMES * 2) as u64),
+        ] {
+            let info = test_audio_info(1, overestimated);
+            let blocks = prepare_cache(&info).expect("prepare cache");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let output_gen = Arc::new(AtomicU64::new(0));
+            let (tx, rx) = mpsc::channel();
+            let ctx = egui::Context::default();
+            let priority = Arc::new(PriorityDecode::default());
+            let progress = DecodeProgress {
+                cancel: &cancel,
+                output_gen: &output_gen,
+                tx: &tx,
+                ctx: &ctx,
+                spatial_mode: SpatialMode::Off,
+                notifier: DataNotifier::new(),
+            };
+            fill_with_track_probe(
+                &info,
+                &blocks,
+                Some(&priority),
+                None,
+                &progress,
+                |start, req, out| {
+                    out.clear();
+                    let rem = usize::try_from(actual_frames.saturating_sub(start)).unwrap_or(0);
+                    let n = req.min(rem);
+                    out.resize(n * 2, 0x22);
+                    Ok(n)
+                },
+            )
+            .expect("fill");
+
+            assert_eq!(
+                blocks.cache.total_frames(),
+                actual_frames,
+                "AudioCache::total_frames must shrink on {label}"
+            );
+            let mut tail = [999i16; 16];
+            assert_eq!(
+                blocks
+                    .cache
+                    .read_frames(actual_frames - 4, &mut tail)
+                    .expect("read tail"),
+                4
+            );
+            assert_eq!(
+                blocks
+                    .cache
+                    .read_frames(actual_frames, &mut tail)
+                    .expect("read past eof"),
+                0
+            );
+            let mut saw_done = None;
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Done(f) = msg {
+                    saw_done = Some(f);
+                }
+            }
+            assert_eq!(saw_done, Some(actual_frames));
+        }
+    }
+
+    #[test]
+    fn w19_t21_clip_spec_from_media_infers_bits_per_sample_when_raw_bits_zero() {
+        let mk = |bits: u32, bytes: u32, is_float: bool| media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: bits,
+            bytes_per_sample: bytes,
+            is_float,
+            num_samples: 48_000,
+            start_time_s: 0.0,
+            channel_layout: 3,
+            downmix_info: None,
+        };
+
+        // 16-bit and 32-bit PCM with `bits_per_raw_sample == 0` must infer `bytes_per_sample * 8`.
+        let s16 = clip_spec_from_media(&mk(0, 2, false));
+        assert_eq!(s16.bytes_per_sample, 2);
+        assert_eq!(s16.bits_per_sample, 16);
+
+        let s24 = clip_spec_from_media(&mk(0, 3, false));
+        assert_eq!(s24.bytes_per_sample, 3);
+        assert_eq!(s24.bits_per_sample, 24);
+
+        let s32 = clip_spec_from_media(&mk(0, 4, false));
+        assert_eq!(s32.bytes_per_sample, 4);
+        assert_eq!(s32.bits_per_sample, 32);
+
+        let f32s = clip_spec_from_media(&mk(0, 4, true));
+        assert_eq!(f32s.bytes_per_sample, 4);
+        assert_eq!(f32s.bits_per_sample, 32);
+        assert!(f32s.is_float);
+
+        // Zero bytes + zero bits clamps sensibly to 1 byte / 8 bits.
+        let s0 = clip_spec_from_media(&mk(0, 0, false));
+        assert_eq!(s0.bytes_per_sample, 1);
+        assert_eq!(s0.bits_per_sample, 8);
+
+        // Explicit 24-in-32 lossless depth is preserved verbatim.
+        let s24_in_32 = clip_spec_from_media(&mk(24, 4, false));
+        assert_eq!(s24_in_32.bytes_per_sample, 4);
+        assert_eq!(s24_in_32.bits_per_sample, 24);
+    }
+
+    #[test]
+    fn w19_t21_audio_tracks_message_does_not_overwrite_already_resolved_track() {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_gen = Arc::new(AtomicU64::new(0));
+        let priority = Arc::new(PriorityDecode::default());
+        let ctx = egui::Context::default();
+        let mut audio =
+            make_unloaded_streaming_test_audio(tx.clone(), rx, cancel, output_gen, priority, ctx);
+
+        // Simulate background decoder already finalizing resolved_track = 2 BEFORE the UI polls
+        // an earlier queued Msg::AudioTracks reporting active_stream_index = Some(1).
+        audio.resolved_track.store(2, Ordering::Release);
+        tx.send(Msg::AudioTracks {
+            entries: Vec::new(),
+            active_stream_index: Some(1),
+        })
+        .expect("send raced AudioTracks");
+
+        let mut events = Vec::new();
+        audio.poll(&mut events);
+        assert_eq!(
+            audio.resolved_track.load(Ordering::Acquire),
+            2,
+            "Msg::AudioTracks must not overwrite an already-resolved non-negative track"
+        );
+        assert_eq!(audio.resolved_source_track(), 2);
+        assert_eq!(audio.source_track, 2);
+
+        // Contrast: when resolved_track is still unresolved (< 0), Msg::AudioTracks populates it.
+        let (tx2, rx2) = mpsc::channel();
+        let mut audio2 = make_unloaded_streaming_test_audio(
+            tx2.clone(),
+            rx2,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(PriorityDecode::default()),
+            egui::Context::default(),
+        );
+        tx2.send(Msg::AudioTracks {
+            entries: Vec::new(),
+            active_stream_index: Some(3),
+        })
+        .expect("send initial AudioTracks");
+        let mut events2 = Vec::new();
+        audio2.poll(&mut events2);
+        assert_eq!(audio2.resolved_track.load(Ordering::Acquire), 3);
+        assert_eq!(audio2.resolved_source_track(), 3);
+        assert_eq!(audio2.source_track, 3);
+    }
+
+    #[test]
+    fn w19_t23_audio_backend_order_honors_provider_preference() {
+        assert_eq!(
+            audio_backend_order(crate::ProviderPreference::BestSource, true),
+            &[
+                AudioBackendStep::BestSourceCached,
+                AudioBackendStep::Streaming,
+                AudioBackendStep::BestSourceFull,
+            ]
+        );
+        assert_eq!(
+            audio_backend_order(crate::ProviderPreference::FfmpegSource, true),
+            &[
+                AudioBackendStep::Streaming,
+                AudioBackendStep::BestSourceFull
+            ]
+        );
+        assert_eq!(
+            audio_backend_order(crate::ProviderPreference::BestSource, false),
+            &[AudioBackendStep::BestSourceFull]
+        );
+        assert_eq!(
+            audio_backend_order(crate::ProviderPreference::FfmpegSource, false),
+            &[AudioBackendStep::BestSourceFull]
+        );
+        assert!(clip_reader_prefers_cached_bestsource(
+            crate::ProviderPreference::BestSource
+        ));
+        assert!(!clip_reader_prefers_cached_bestsource(
+            crate::ProviderPreference::FfmpegSource
+        ));
     }
 }

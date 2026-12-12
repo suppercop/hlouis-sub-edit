@@ -422,7 +422,7 @@ impl AudioPrefs {
 impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
-            provider: "FFmpegSource".to_owned(),
+            provider: "BestSource".to_owned(),
             spectrum: true,
             spectrum_quality: 1,
             spectrum_freq_scale: 0,
@@ -544,7 +544,7 @@ pub struct VideoPrefs {
 impl Default for VideoPrefs {
     fn default() -> Self {
         Self {
-            provider: "FFmpegSource".to_owned(),
+            provider: "BestSource".to_owned(),
             subtitle_provider: "libass".to_owned(),
             default_zoom_idx: 8,
             fast_jump_step: 6,
@@ -1570,7 +1570,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    ]\n",
     "  },\n",
     "  \"audio\": {\n",
-    "    \"provider\": \"FFmpegSource\",\n",
+    "    \"provider\": \"BestSource\",\n",
     "    \"spectrum\": true,\n",
     "    \"spectrum_quality\": 1,\n",
     "    \"spectrum_freq_scale\": 0,\n",
@@ -1588,7 +1588,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"spatial_audio\": true\n",
     "  },\n",
     "  \"video\": {\n",
-    "    \"provider\": \"FFmpegSource\",\n",
+    "    \"provider\": \"BestSource\",\n",
     "    \"subtitle_provider\": \"libass\",\n",
     "    \"default_zoom_idx\": 8,\n",
     "    \"fast_jump_step\": 6,\n",
@@ -2646,7 +2646,7 @@ mod tests {
         full.interface.show_col_cps = false;
         full.interface.grid_header_color = Some([10, 20, 30, 255]);
         full.interface.grid_line_num_color = None;
-        full.audio.provider = "BestSource".to_owned();
+        full.audio.provider = "FFmpegSource".to_owned();
         full.audio.spectrum = false;
         full.audio.spectrum_quality = 3;
         full.audio.spectrum_cutoff = -12;
@@ -2661,7 +2661,7 @@ mod tests {
         full.audio.snap_distance_px = 18;
         full.audio.smart_timing = false;
         full.audio.spatial_audio = false;
-        full.video.provider = "BestSource".to_owned();
+        full.video.provider = "FFmpegSource".to_owned();
         full.video.subtitle_provider = "libass".to_owned();
         full.video.default_zoom_idx = 3;
         full.video.fast_jump_step = 25;
@@ -3582,5 +3582,55 @@ mod tests {
             AppSettings::default().general.save_on_close,
             "default save_on_close remains true"
         );
+    }
+
+    #[test]
+    fn w19_t23_default_providers_are_bestsource_and_trigger_aegisub_conflict_by_default() {
+        let def = AppSettings::default();
+        assert_eq!(def.video.provider, "BestSource");
+        assert_eq!(def.audio.provider, "BestSource");
+
+        // On untouched default settings, importing Aegisub's default FFmpegSource config must
+        // immediately surface both Video Provider and Audio Provider conflicts.
+        let imported = ImportedSettings::default();
+        assert_eq!(imported.video.provider, "FFmpegSource");
+        assert_eq!(imported.audio.provider, "FFmpegSource");
+        let conflicts = def.scan_aegisub_settings_conflicts(&imported);
+        assert!(
+            conflicts.iter().any(|c| {
+                c.label == "Video Provider"
+                    && c.aegisub_value == "FFmpegSource"
+                    && c.hlouis_value == "BestSource"
+            }),
+            "default settings must flag Video Provider conflict: {conflicts:?}"
+        );
+        assert!(
+            conflicts.iter().any(|c| {
+                c.label == "Audio Provider"
+                    && c.aegisub_value == "FFmpegSource"
+                    && c.hlouis_value == "BestSource"
+            }),
+            "default settings must flag Audio Provider conflict: {conflicts:?}"
+        );
+
+        // fast_save / fast_load must agree with DEFAULT_SETTINGS_JSON and non-default FFmpegSource.
+        let saved_default = def.save_json().expect("save default");
+        assert_eq!(saved_default, DEFAULT_SETTINGS_JSON);
+        assert_eq!(
+            AppSettings::load_json(&saved_default).expect("load default"),
+            def
+        );
+        assert_eq!(AppSettings::load_json("{}").expect("load empty"), def);
+        assert_eq!(
+            AppSettings::load_json(r#"{"audio":{},"video":{}}"#).expect("load empty sections"),
+            def
+        );
+
+        let mut ff = def;
+        ff.video.provider = "FFmpegSource".to_owned();
+        ff.audio.provider = "FFmpegSource".to_owned();
+        let saved_ff = ff.save_json().expect("save ff");
+        assert_ne!(saved_ff, DEFAULT_SETTINGS_JSON);
+        assert_eq!(AppSettings::load_json(&saved_ff).expect("load ff"), ff);
     }
 }

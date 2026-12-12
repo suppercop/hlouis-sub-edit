@@ -68,6 +68,7 @@ pub struct NativeVideo {
     has_loaded_static_header: bool,
     worker_threads: u32,
     hw_accel_d3d11va: bool,
+    video_provider: crate::ProviderPreference,
     video_path: std::path::PathBuf,
     track: i32,
     index_cache_max_mb: u64,
@@ -207,11 +208,42 @@ impl NativeVideo {
         worker_threads: u32,
         hw_accel_d3d11va: bool,
     ) -> Result<Self, String> {
+        Self::open_track_with_gpu_error_flag_and_provider(
+            path,
+            track,
+            ctx,
+            ass_text,
+            gate,
+            gpu,
+            gpu_error_flag,
+            instant_open,
+            index_preferences,
+            worker_threads,
+            hw_accel_d3d11va,
+            crate::ProviderPreference::BestSource,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_track_with_gpu_error_flag_and_provider(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        gpu_error_flag: Option<Arc<AtomicBool>>,
+        instant_open: bool,
+        index_preferences: (bool, u64),
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
+        video_provider: crate::ProviderPreference,
+    ) -> Result<Self, String> {
         let has_gpu = gpu.is_some();
         let has_loaded_static_header = !ass_text.trim().is_empty();
         // Start the worker (cached index open + libass init + frame 0 decode) before compiling
         // the wgpu YUV pipeline so GPU pipeline setup overlaps with file and index I/O.
-        let handle = VideoPlayerHandle::spawn_with_prefs(
+        let handle = VideoPlayerHandle::spawn_with_prefs_and_provider(
             ass_text,
             index_preferences.0,
             index_preferences.1,
@@ -221,6 +253,7 @@ impl NativeVideo {
             PlaybackDrive::Transport,
             worker_threads,
             hw_accel_d3d11va,
+            video_provider,
         )
         .map_err(|e| e.to_string())?;
         let _ = handle.set_frame_cache_max_mb(256);
@@ -262,12 +295,19 @@ impl NativeVideo {
             has_loaded_static_header,
             worker_threads,
             hw_accel_d3d11va,
+            video_provider,
             video_path: path.to_path_buf(),
             track,
             index_cache_max_mb: index_preferences.1,
             scene_cancel: Arc::new(AtomicBool::new(false)),
             deferred_events: Vec::new(),
         })
+    }
+
+    /// Configured preferred video decoder backend.
+    #[must_use]
+    pub const fn video_provider(&self) -> crate::ProviderPreference {
+        self.video_provider
     }
 
     /// Configured decoder worker thread count (`0` = automatic).
@@ -3822,6 +3862,7 @@ mod tests {
             has_loaded_static_header: false,
             worker_threads: 0,
             hw_accel_d3d11va: true,
+            video_provider: crate::ProviderPreference::BestSource,
             video_path: std::path::PathBuf::new(),
             track: -1,
             index_cache_max_mb: 64,

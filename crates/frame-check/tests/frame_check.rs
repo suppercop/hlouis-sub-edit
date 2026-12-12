@@ -338,3 +338,71 @@ fn opus_39_faded_and_moved_lines_do_not_report_false_missing_on_first_or_last() 
         report.results[1]
     );
 }
+
+#[test]
+fn w19_t22_one_frame_transparent_fade_reports_no_bitmap() {
+    let pts = cfr_pts(10);
+    let tc = timecodes_from_pts(&pts).unwrap();
+    // 1-frame event [0..40ms] spans ONLY frame 0 (pts=0ms). `\fad(40,0)` is alpha=255 at 0ms
+    // (fully transparent on frame 0), while a synthetic mid_ms=20ms between frames 0 and 1
+    // would falsely render a 50%-opaque bitmap.
+    // 2-frame event [0..50ms] spans ONLY frames 0 (0ms) and 1 (42ms); `\t` is visible only
+    // between frames (15..30ms) and fully transparent at both actual frame PTS values.
+    let raw = format!(
+        "{HEADER}\
+         Dialogue: 0,0:00:00.00,0:00:00.04,Default,,0,0,0,,{{\\fad(40,0)}}Ghost\n\
+         Dialogue: 0,0:00:00.00,0:00:00.05,Default,,0,0,0,,{{\\alpha&HFF&\\t(10,15,\\alpha&H00&)\\t(30,35,\\alpha&HFF&)}}Blink\n"
+    );
+    let script = parse_ass(&raw).value;
+    let report = check_script(&script, &pts, &tc, 64, 48).expect("check");
+    assert_eq!(report.results.len(), 2);
+    assert_eq!(
+        report.results[0].verdict,
+        Verdict::NoBitmap,
+        "1-frame fade transparent at its only frame PTS must report NoBitmap: {:?}",
+        report.results[0]
+    );
+    assert_eq!(
+        report.results[1].verdict,
+        Verdict::NoBitmap,
+        "2-frame event transparent at both frame PTS values must report NoBitmap: {:?}",
+        report.results[1]
+    );
+}
+
+#[test]
+fn w19_t22_zero_fontsize_or_rotated_style_probe_verifies_without_false_mismatch() {
+    let pts = cfr_pts(80);
+    let tc = timecodes_from_pts(&pts).unwrap();
+    let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: ZeroSize,Arial,0,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,5,2,2,2,1
+Style: RotatedZero,Arial,0,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,0,0,5000,90,1,1,0,5,2,2,2,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,ZeroSize,,0,0,0,,{\\fad(200,200)\\fs28}Visible
+Dialogue: 0,0:00:00.00,0:00:02.00,RotatedZero,,0,0,0,,{\\fad(200,200)\\fs28\\fscx100\\fscy100\\frz0\\fsp0}Visible
+";
+    let script = parse_ass(raw).value;
+    let report = check_script(&script, &pts, &tc, 320, 180).expect("check");
+    assert_eq!(report.results.len(), 2);
+    assert_eq!(
+        report.results[0].verdict,
+        Verdict::Ok,
+        "Fontsize: 0 style with \\fs override + \\fad must not report false MissingOnFirst: {:?}",
+        report.results[0]
+    );
+    assert_eq!(
+        report.results[1].verdict,
+        Verdict::Ok,
+        "Zero-scale/rotated/spaced style with overrides + \\fad must verify Ok: {:?}",
+        report.results[1]
+    );
+}

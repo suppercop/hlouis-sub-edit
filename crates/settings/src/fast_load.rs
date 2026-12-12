@@ -885,7 +885,7 @@ fn parse_audio(sc: &mut Scanner<'_>, dst: &mut AudioPrefs) -> Option<()> {
         Some(())
     })?;
     if !has_prov {
-        "FFmpegSource".clone_into(&mut dst.provider);
+        "BestSource".clone_into(&mut dst.provider);
     }
     Some(())
 }
@@ -998,7 +998,7 @@ fn parse_video(sc: &mut Scanner<'_>, dst: &mut VideoPrefs) -> Option<()> {
         Some(())
     })?;
     if !has_prov {
-        "FFmpegSource".clone_into(&mut dst.provider);
+        "BestSource".clone_into(&mut dst.provider);
     }
     if !has_sub {
         "libass".clone_into(&mut dst.subtitle_provider);
@@ -2614,10 +2614,10 @@ pub fn try_parse(json: &str) -> Option<AppSettings> {
             "HLouis Sans".clone_into(&mut out.appearance.edit_box_font_face);
         }
         if seen_sections & (1 << 2) == 0 {
-            "FFmpegSource".clone_into(&mut out.audio.provider);
+            "BestSource".clone_into(&mut out.audio.provider);
         }
         if seen_sections & (1 << 3) == 0 {
-            "FFmpegSource".clone_into(&mut out.video.provider);
+            "BestSource".clone_into(&mut out.video.provider);
             "libass".clone_into(&mut out.video.subtitle_provider);
             "?video".clone_into(&mut out.video.screenshot_path);
         }
