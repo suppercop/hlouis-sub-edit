@@ -1579,7 +1579,7 @@ fn w14_p1_36_39_40_41_interleaved_char_furi_alignment_lazy_font_loader_and_exten
     let loader_calls = std::sync::Arc::new(AtomicUsize::new(0));
     let loader_calls_c = std::sync::Arc::clone(&loader_calls);
     let engine = KaraTemplater::new(EngineConfig {
-        font_loader: Some(std::sync::Arc::new(move |_fam, _b, _i| {
+        font_loader: Some(std::sync::Arc::new(move |_fam, _weight, _italic| {
             loader_calls_c.fetch_add(1, Ordering::Relaxed);
             None
         })),
@@ -2008,7 +2008,7 @@ Style: Bold700,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,700,0,0,0,10
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Comment: 0,0:00:00.00,0:00:00.00,Light300,,0,0,0,code once,assert(type(styles[\"Light300\"].bold) == \"boolean\" and styles[\"Light300\"].bold == false, \"300 must be false\"); assert(styles[\"Bold700\"].bold == true, \"700 must be true\"); assert(styles[\"Light300\"].italic and styles[\"Light300\"].underline and styles[\"Light300\"].strikeout); Yutils.decode.create_font(styles[\"Light300\"]).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontA\", 300).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontB\", 700).text_extents(\"Hi\")
+Comment: 0,0:00:00.00,0:00:00.00,Light300,,0,0,0,code once,assert(type(styles[\"Light300\"].bold) == \"boolean\" and styles[\"Light300\"].bold == false, \"300 must be false\"); assert(styles[\"Bold700\"].bold == true, \"700 must be true\"); assert(styles[\"Light300\"].italic and styles[\"Light300\"].underline and styles[\"Light300\"].strikeout); Yutils.decode.create_font(styles[\"Light300\"]).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontA\", 300).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontSemi\", 600).text_extents(\"Hi\"); Yutils.decode.create_font(\"TestFontB\", 700).text_extents(\"Hi\")
 Comment: 0,0:00:00.00,0:00:00.00,Light300,,0,0,0,template line,!aegisub.text_extents(line.styleref, \"Hi\")!
 Dialogue: 0,0:00:01.00,0:00:02.00,Light300,,0,0,0,karaoke,{\\k50}ab
 ";
@@ -2016,12 +2016,12 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Light300,,0,0,0,karaoke,{\\k50}ab
     let mut script = parse_ass(ass).value;
     let seen_bold = Rc::new(RefCell::new(Vec::new()));
     let extents = BoldRecordingExtents(Rc::clone(&seen_bold));
-    let seen_yutils_bold = Arc::new(Mutex::new(Vec::new()));
-    let seen_yutils_bold_cb = Arc::clone(&seen_yutils_bold);
+    let seen_yutils_weights = Arc::new(Mutex::new(Vec::new()));
+    let seen_yutils_weights_cb = Arc::clone(&seen_yutils_weights);
 
     let engine = KaraTemplater::new(EngineConfig {
-        font_loader: Some(Arc::new(move |_fam, bold, _italic| {
-            seen_yutils_bold_cb.lock().expect("lock").push(bold);
+        font_loader: Some(Arc::new(move |_fam, weight, _italic| {
+            seen_yutils_weights_cb.lock().expect("lock").push(weight);
             None
         })),
         ..EngineConfig::default()
@@ -2035,8 +2035,8 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Light300,,0,0,0,karaoke,{\\k50}ab
         *seen_bold.borrow()
     );
     assert_eq!(
-        seen_yutils_bold.lock().expect("lock").as_slice(),
-        &[false, false, true]
+        seen_yutils_weights.lock().expect("lock").as_slice(),
+        &[300, 300, 600, 700]
     );
 }
 

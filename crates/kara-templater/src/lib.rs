@@ -181,8 +181,8 @@ impl VideoContext {
     }
 }
 
-/// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, bold, italic)`).
-pub type FontBytesLoader = Arc<dyn Fn(&str, bool, bool) -> Option<Arc<Vec<u8>>> + Send + Sync>;
+/// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, weight, italic)`).
+pub type FontBytesLoader = Arc<dyn Fn(&str, u16, bool) -> Option<Arc<Vec<u8>>> + Send + Sync>;
 
 /// Configuration & sandbox limits for [`KaraTemplater`].
 #[derive(Clone)]

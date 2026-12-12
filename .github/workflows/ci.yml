@@ -52,7 +52,7 @@ jobs:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-native
         with:
           components: rustfmt, clippy
@@ -66,12 +66,12 @@ jobs:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: test
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest
       - name: Run workspace tests (nextest)
@@ -95,12 +95,12 @@ jobs:
       cache_base_sha: ${{ steps.plan.outputs.cache_base_sha }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Restore cached main crate bench runtimes
         id: restore-times-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-crate-times
           key: bench-times-v1-windows-x64-${{ github.event.pull_request.base.sha || github.sha }}
@@ -163,7 +163,7 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.bench-plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust-native
@@ -172,7 +172,7 @@ jobs:
       - name: Restore cached main bench baseline and executables
         id: restore-main-cache
         if: ${{ needs.bench-plan.outputs.is_main != 'true' }}
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
@@ -181,7 +181,7 @@ jobs:
       - name: Restore cached main bench executables from last code-touching base commit
         id: restore-main-cache-codebase
         if: ${{ needs.bench-plan.outputs.is_main != 'true' && steps.restore-main-cache.outputs.cache-hit != 'true' && needs.bench-plan.outputs.cache_base_sha != needs.bench-plan.outputs.base_sha }}
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
@@ -209,7 +209,7 @@ jobs:
           ./scripts/run-bench-shard.ps1 @argsList
       - name: Upload shard ${{ matrix.shard }} results
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-shard-${{ matrix.shard }}
           path: dist/shard-${{ matrix.shard }}/
@@ -220,9 +220,9 @@ jobs:
     needs: [bench-plan, bench-shard]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download all shard results
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-shard-*
           path: dist/shards
@@ -240,20 +240,20 @@ jobs:
           ./scripts/merge-bench-results.ps1 @mergeArgs
       - name: Upload benchmark results artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-results-windows-x64
           path: dist/bench-results/
       - name: Save main bench baseline and executables to cache
         if: ${{ github.ref == 'refs/heads/main' && needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Save main crate bench runtimes to cache
         if: ${{ github.ref == 'refs/heads/main' && needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-crate-times
           key: bench-times-v1-windows-x64-${{ github.sha }}
@@ -278,11 +278,11 @@ jobs:
       measure_matrix: ${{ steps.plan.outputs.measure_matrix }}
       cache_sha: ${{ steps.plan.outputs.cache_sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Restore cached main crate bench runtimes
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-crate-times
           key: bench-times-v1-windows-x64-${{ github.sha }}
@@ -382,10 +382,10 @@ jobs:
     needs: calibrate-plan
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore cached main bench executables (exact commit)
         id: restore-main-bins
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ github.sha }}
@@ -393,7 +393,7 @@ jobs:
       - name: Restore cached main bench executables (last code-touching commit)
         id: restore-main-bins-codebase
         if: ${{ steps.restore-main-bins.outputs.cache-hit != 'true' && needs.calibrate-plan.outputs.cache_sha != github.sha }}
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
@@ -493,7 +493,7 @@ jobs:
           [PSCustomObject]@{ executables = @($staged) } | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/cal-bins/manifest.json" -Encoding UTF8
           Write-Host "Staged $($staged.Count) prebuilt bench executable(s) for parallel calibration measurement."
       - name: Upload prebuilt calibration bench executables
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: calibration-bench-bins
           path: dist/cal-bins/
@@ -508,12 +508,12 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.calibrate-plan.outputs.measure_matrix) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-native
         with:
           native-only: "true"
       - name: Download prebuilt calibration bench executables
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: calibration-bench-bins
           path: .cal-bins
@@ -568,7 +568,7 @@ jobs:
               -OutDir $outDir `
               -NoStepSummary
       - name: Upload calibration shard medians
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: calibration-run-${{ matrix.run }}-shard-${{ matrix.shard }}
           path: |
@@ -581,7 +581,7 @@ jobs:
     needs: [calibrate-plan, calibrate-build, calibrate-measure]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Handle no-op incremental calibration
         if: ${{ needs.calibrate-plan.outputs.has_work != 'true' }}
         shell: pwsh
@@ -593,7 +593,7 @@ jobs:
           }
       - name: Download all calibration shard artifacts
         if: ${{ needs.calibrate-plan.outputs.has_work == 'true' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: calibration-run-*
           path: dist/cal-inputs
@@ -618,7 +618,7 @@ jobs:
           ./scripts/update-bench-ceilings.ps1 @argsMap
       - name: Upload calibration ceilings and diff artifact
         if: ${{ needs.calibrate-plan.outputs.has_work == 'true' && needs.calibrate-build.result == 'success' && needs.calibrate-measure.result == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: calibration-ceilings
           path: dist/calibration/
@@ -636,7 +636,7 @@ jobs:
     if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: release-build
@@ -671,7 +671,7 @@ jobs:
               $env:PATH = $prevPath
           }
       - name: Upload release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hlouis-sub-edit-windows-x64
           path: dist/
