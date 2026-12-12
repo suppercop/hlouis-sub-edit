@@ -1109,13 +1109,14 @@ fn decode_thread(
             .map_err(|e| format!("index cache: {e}"))?;
     }
 
-    match track_types(path) {
-        Ok(types) if !types.contains(&bestsource_audio_type()) => {
-            let _ = decode.tx.send(Msg::NoAudio);
-            return Ok(());
-        }
-        Ok(_) => {}
-        Err(e) => return Err(format!("cannot inspect streams: {e}")),
+    // Streaming fallback already confirmed an audio stream before requesting BestSource.
+    if !stream
+        && !track_types(path)
+            .map_err(|e| format!("cannot inspect streams: {e}"))?
+            .contains(&bestsource_audio_type())
+    {
+        let _ = decode.tx.send(Msg::NoAudio);
+        return Ok(());
     }
 
     let mut audio = if let Some(gate) = gate {

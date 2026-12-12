@@ -938,6 +938,19 @@ impl HybridVideo {
         }
     }
 
+    /// Speculative RGBA8 decode for a single exact temporal neighbour. Never switch
+    /// providers on failure: the foreground request owns retries, errors and fallback.
+    pub fn try_decode_sdr_lookahead(&mut self, frame: usize, rgba: &mut Vec<u8>) -> Option<i64> {
+        if !self.active.is_frame_exact_at(frame) || frame >= self.active.info().num_frames {
+            return None;
+        }
+        let pts = self
+            .active
+            .decode_frame_with_options_into(frame, rgba, true)
+            .ok()?;
+        self.active.decoded_frame_exact(frame).then_some(pts)
+    }
+
     /// Non-empty fallback notice if a fast/runtime provider fell back (consumes once read).
     pub fn take_fallback_notice(&mut self) -> Option<String> {
         self.fallback_notice.take()

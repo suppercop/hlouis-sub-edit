@@ -574,7 +574,12 @@ fn read_fallback_frame_rgba(
     raw: bool,
 ) -> Option<(Vec<u8>, bool)> {
     let expected_size = [w as usize, h as usize];
-    let frame_matches = app.video.presented_frame().is_none_or(|p| p == frame);
+    // A previous composited preview may still have the requested frame number
+    // while rotation, HDR or deinterlacing awaits recomposition.
+    let frame_matches = app
+        .video
+        .presented_frame()
+        .is_none_or(|p| p == frame && app.video.presented_frame_exact(frame));
     let exact_rgba = |slice: Option<&[u8]>| -> Option<Vec<u8>> {
         slice
             .filter(|b| b.len() == expected_bytes)
@@ -1471,6 +1476,45 @@ mod tests {
             resolve_screenshot_dir(r"D:\shots", Some(vid), Some(sub)),
             Some(PathBuf::from(r"D:\shots"))
         );
+    }
+
+    #[test]
+    fn w19_snapshot_fallback_never_exports_pre_change_preview() {
+        struct PendingRedraw(keyframes::Timecodes);
+        impl crate::media::VideoProvider for PendingRedraw {
+            fn width(&self) -> u32 {
+                4
+            }
+            fn height(&self) -> u32 {
+                2
+            }
+            fn frame_count(&self) -> u32 {
+                1
+            }
+            fn timecodes(&self) -> &keyframes::Timecodes {
+                &self.0
+            }
+            fn keyframes(&self) -> &[u32] {
+                &[0]
+            }
+            fn frame_rgba(&self, _: u32) -> Option<&[u8]> {
+                Some(&[0xDD; 32])
+            }
+            fn presented_frame(&self) -> Option<u32> {
+                Some(0)
+            }
+            fn presented_frame_exact(&self, _: u32) -> bool {
+                false
+            }
+        }
+
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).unwrap();
+        let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
+        app.shell.attach_video(tc.clone(), 1, vec![0], 4, 2);
+        app.video = Box::new(PendingRedraw(tc));
+        for raw in [true, false] {
+            assert!(capture_video_frame_rgba(&mut app, raw).is_err());
+        }
     }
 
     #[test]

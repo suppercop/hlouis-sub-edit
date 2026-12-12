@@ -1762,6 +1762,12 @@ impl AppShell {
         self.detached_pos_applied = false;
     }
 
+    /// The native host owns physical OS placement. Suppress geometry capture until
+    /// the HWND exists, so a freshly created viewport cannot overwrite the saved rect.
+    pub fn take_native_detached_placement(&mut self) -> bool {
+        !std::mem::replace(&mut self.detached_pos_applied, true)
+    }
+
     /// Closes/clears external keyframes.
     pub fn close_keyframes(&mut self) {
         self.loaded_keyframes.clear();
@@ -4845,14 +4851,17 @@ impl AppShell {
                     egui::SystemTheme::Light
                 };
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+                let native_placement = cfg!(windows) && self.hosted_by_app_core;
                 let mut builder = egui::ViewportBuilder::default()
                     .with_title(self.catalog.get("video-detached-title").unwrap_or("Video"))
                     .with_icon(detached_video_logo_icon())
-                    .with_inner_size([win_size.x, win_size.y])
                     .with_min_inner_size([240.0, 180.0])
                     .with_drag_and_drop(true);
-                if !self.detached_pos_applied {
-                    builder = builder.with_position(os_pos);
+                if !native_placement {
+                    builder = builder.with_inner_size(win_size);
+                    if !self.detached_pos_applied {
+                        builder = builder.with_position(os_pos);
+                    }
                 }
                 let mut reattach = false;
                 let mut new_rect: Option<(f32, f32, f32, f32)> = None;
@@ -4875,7 +4884,7 @@ impl AppShell {
                                 egui::ViewportCommand::SetTheme(vp_theme),
                             );
                         }
-                        if !prev_pos_applied {
+                        if !native_placement && !prev_pos_applied {
                             vp_ui.ctx().send_viewport_cmd_to(
                                 vp_id,
                                 egui::ViewportCommand::OuterPosition(os_pos),
@@ -4886,6 +4895,11 @@ impl AppShell {
                             );
                         }
                         let mut cancel_vp_close = false;
+                        let scale = if native_placement {
+                            vp_ui.ctx().pixels_per_point()
+                        } else {
+                            1.0
+                        };
                         vp_ui.ctx().input(|i| {
                             let vp = i.viewport();
                             if vp.close_requested() {
@@ -4932,7 +4946,8 @@ impl AppShell {
                                     }
                                 }
                             }
-                            if vp.minimized != Some(true)
+                            if (!native_placement || prev_pos_applied)
+                                && vp.minimized != Some(true)
                                 && vp.maximized != Some(true)
                                 && let Some(outer) = vp.outer_rect
                                 && let Some(inner) = vp.inner_rect
@@ -4944,10 +4959,10 @@ impl AppShell {
                                 && inner.height().is_finite()
                             {
                                 new_rect = Some((
-                                    outer.min.x,
-                                    outer.min.y,
-                                    inner.width().max(240.0),
-                                    inner.height().max(180.0),
+                                    outer.min.x * scale,
+                                    outer.min.y * scale,
+                                    inner.width().max(240.0) * scale,
+                                    inner.height().max(180.0) * scale,
                                 ));
                             }
                         });
@@ -4998,7 +5013,9 @@ impl AppShell {
                             });
                         });
                     });
-                self.detached_pos_applied = true;
+                if !native_placement {
+                    self.detached_pos_applied = true;
+                }
                 self.last_detached_theme_dark = Some(is_dark);
                 if vp_focused_video {
                     self.focused_pane = HotkeyContext::Video;

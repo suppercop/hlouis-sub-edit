@@ -287,18 +287,39 @@ struct CaptionTitleCache {
     galley: std::sync::Arc<egui::Galley>,
 }
 
-fn work_area_to_logical_layout_rect(work: win32_window::WorkArea) -> layout::Rect {
-    let scale = if work.scale.is_finite() && work.scale > 0.0 {
-        work.scale
-    } else {
-        1.0
-    };
+fn physical_work_rect(work: win32_window::WorkArea) -> layout::Rect {
     layout::Rect {
-        x: work.x / scale,
-        y: work.y / scale,
-        w: work.width / scale,
-        h: work.height / scale,
+        x: work.x,
+        y: work.y,
+        w: work.width,
+        h: work.height,
     }
+}
+
+fn initial_viewport_metrics(
+    normal: win32_window::NormalWindowRect,
+    monitors: &[win32_window::WorkArea],
+    primary: win32_window::WorkArea,
+) -> (f32, [f32; 2], [f32; 2]) {
+    let cx = normal.x + normal.width * 0.5;
+    let cy = normal.y + normal.height * 0.5;
+    let work = monitors
+        .iter()
+        .find(|m| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
+        .unwrap_or(&primary);
+    let scale = work.scale.max(1.0);
+    let min = [
+        840.0_f32.min(work.width / scale),
+        520.0_f32.min(work.height / scale),
+    ];
+    (
+        scale,
+        [
+            (normal.width / scale).max(min[0]),
+            (normal.height / scale).max(min[1]),
+        ],
+        min,
+    )
 }
 
 fn clamp_detached_video_to_monitors(
@@ -316,7 +337,7 @@ fn clamp_detached_video_to_monitors(
         monitors
     };
     let is_visible_on_any = list.iter().any(|&m| {
-        let r = work_area_to_logical_layout_rect(m);
+        let r = physical_work_rect(m);
         let cx = dv.x + dv.w * 0.5;
         let cy = dv.y + dv.h * 0.5;
         cx >= r.x
@@ -329,7 +350,7 @@ fn clamp_detached_video_to_monitors(
     if is_visible_on_any {
         return false;
     }
-    let primary_r = work_area_to_logical_layout_rect(primary);
+    let primary_r = physical_work_rect(primary);
     app.shell.layout_state.clamp_detached_to_monitor(primary_r);
     let clamped = app.shell.layout_state.detached_video;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -651,6 +672,26 @@ impl EditorShell {
         }
     }
 
+    #[cfg(windows)]
+    fn restore_detached_video(&mut self, hwnd: isize) {
+        if hwnd == 0 || !self.app.shell.take_native_detached_placement() {
+            return;
+        }
+        let monitors = win32_window::all_monitor_work_areas();
+        let primary = win32_window::primary_work_area();
+        let _ = clamp_detached_video_to_monitors(&mut self.app, &monitors, primary);
+        let dv = self.app.shell.layout_state.detached_video;
+        win32_window::place_detached_video(
+            hwnd,
+            win32_window::NormalWindowRect {
+                x: dv.x,
+                y: dv.y,
+                width: dv.w,
+                height: dv.h,
+            },
+        );
+    }
+
     fn sync_video_modes_and_hdr(&mut self, ctx: &egui::Context) {
         if win32_window::take_display_changed() {
             self.app.video.notify_display_change();
@@ -679,6 +720,8 @@ impl EditorShell {
                     .unwrap_or("Video");
                 let det_hwnd =
                     win32_window::find_detached_video_hwnd_with_title(self.win32_hwnd, det_title);
+                #[cfg(windows)]
+                self.restore_detached_video(det_hwnd);
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
                 let (vp_min, vp_ppp) = ctx.input(|i| {
                     let vp = i.raw.viewports.get(&vp_id);
@@ -695,6 +738,11 @@ impl EditorShell {
             (self.win32_hwnd, main_minimized, ctx.pixels_per_point())
         };
 
+        app_native::set_file_dialog_sibling_hwnd(if detached && !ctx.embed_viewports() {
+            target_hwnd
+        } else {
+            0
+        });
         let popup_open = egui::Popup::is_any_open(ctx);
         let plan = compute_hdr_sync_plan(
             &self.app,
@@ -1103,6 +1151,7 @@ impl EditorShell {
         }
         self.app.shell.prefs_dialog.owner_hwnd = 0;
         app_native::set_file_dialog_owner_hwnd(0);
+        app_native::set_file_dialog_sibling_hwnd(0);
         if self.win32_hwnd != 0 {
             let _ = win32_window::sync_global_hotkeys(self.win32_hwnd, false);
             win32_window::sync_modal_caption_state(
@@ -1706,6 +1755,8 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
 
 fn resolve_initial_theme_and_geometry(
     preloaded_settings: Option<&mut PreloadedSettings>,
+    monitors: &[win32_window::WorkArea],
+    work_area: win32_window::WorkArea,
 ) -> (bool, bool, win32_window::NormalWindowRect, bool) {
     let (os_is_dark, initial_dark) = match preloaded_settings
         .as_deref()
@@ -1726,13 +1777,11 @@ fn resolve_initial_theme_and_geometry(
         None => (detect_system_is_dark(), false),
     };
 
-    let work_area = win32_window::primary_work_area();
-    let monitors = win32_window::all_monitor_work_areas();
     let (normal_rect, initial_maximized) =
         if let Some(s) = preloaded_settings.and_then(|p| p.loaded.as_mut()) {
             let normal = win32_window::sanitize_loaded_geometry_on_monitors(
                 &mut s.ui_state,
-                &monitors,
+                monitors,
                 work_area,
             );
             (normal, s.ui_state.window_maximized)
@@ -1761,19 +1810,12 @@ fn main() -> anyhow::Result<()> {
 
     let app_title = EditorApp::app_display_title();
     let mut preloaded_settings = settings_file_path().map(preload_startup_settings);
+    let primary = win32_window::primary_work_area();
+    let monitors = win32_window::all_monitor_work_areas();
     let (os_is_dark, initial_dark, normal_rect, initial_maximized) =
-        resolve_initial_theme_and_geometry(preloaded_settings.as_mut());
-
-    let work_area = win32_window::primary_work_area();
-    let init_scale = if work_area.scale.is_finite() && work_area.scale > 0.0 {
-        work_area.scale
-    } else {
-        1.0
-    };
-    let logical_w = (normal_rect.width / init_scale).max(320.0);
-    let logical_h = (normal_rect.height / init_scale).max(240.0);
-    let min_w = 840.0_f32.min(logical_w);
-    let min_h = 520.0_f32.min(logical_h);
+        resolve_initial_theme_and_geometry(preloaded_settings.as_mut(), &monitors, primary);
+    let (init_scale, [logical_w, logical_h], [min_w, min_h]) =
+        initial_viewport_metrics(normal_rect, &monitors, primary);
     let viewport = egui::ViewportBuilder::default()
         .with_min_inner_size([min_w, min_h])
         .with_drag_and_drop(true)
@@ -2629,6 +2671,70 @@ mod tests {
         assert_eq!(cli_path_sort_rank(&tc), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w19_initial_minimum_uses_destination_work_area_not_saved_width_or_primary_dpi() {
+        let primary = win32_window::WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2080.0,
+            scale: 2.0,
+        };
+        let other = win32_window::WorkArea {
+            x: 3840.0,
+            ..Default::default()
+        };
+        let normal = win32_window::NormalWindowRect {
+            x: 4000.0,
+            y: 150.0,
+            width: 1200.0,
+            height: 700.0,
+        };
+        let (scale, size, min) = initial_viewport_metrics(normal, &[primary, other], primary);
+        assert!((scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(size, [1200.0, 700.0]);
+        assert_eq!(min, [840.0, 520.0]);
+        let tiny = win32_window::WorkArea {
+            width: 1536.0,
+            height: 960.0,
+            scale: 2.0,
+            ..other
+        };
+        let (_, size, min) = initial_viewport_metrics(normal, &[primary, tiny], primary);
+        assert_eq!(min, [768.0, 480.0]);
+        assert_eq!(size, min);
+    }
+
+    #[test]
+    fn w19_native_detached_rect_stays_on_mixed_dpi_secondary() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let primary = win32_window::WorkArea::default();
+        let secondary = win32_window::WorkArea {
+            x: 1920.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2080.0,
+            scale: 2.0,
+        };
+        for x in [1920.0, -3840.0] {
+            let secondary = win32_window::WorkArea { x, ..secondary };
+            let saved = layout::DetachedVideoState {
+                detached: true,
+                x: if x < 0.0 { x + 50.0 } else { x + 2000.0 },
+                y: 400.0,
+                w: 1280.0,
+                h: 720.0,
+            };
+            app.shell.layout_state.detached_video = saved;
+            assert!(!clamp_detached_video_to_monitors(
+                &mut app,
+                &[primary, secondary],
+                primary
+            ));
+            assert_eq!(app.shell.layout_state.detached_video, saved);
+        }
     }
 
     #[test]

@@ -494,6 +494,106 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+mod file_modal {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    };
+
+    fn owned_window(raw: isize) -> Option<HWND> {
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut pid = 0;
+        // SAFETY: USER32 validates the possibly stale registered HWND; pid is a live output.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+        (pid == std::process::id()).then_some(hwnd)
+    }
+
+    // Consider only the two registered editor windows. Never parent to a different
+    // application, a tooltip or a transient OS dialog from the same process.
+    fn targets(
+        main: isize,
+        detached: isize,
+        foreground: isize,
+        main_iconic: bool,
+        detached_iconic: bool,
+    ) -> (isize, isize) {
+        if detached != 0
+            && detached != main
+            && (main == 0 || (!detached_iconic && (foreground == detached || main_iconic)))
+        {
+            (detached, main)
+        } else {
+            (main, if detached == main { 0 } else { detached })
+        }
+    }
+
+    /// Held across the synchronous picker, including error and cancellation returns.
+    pub(crate) struct FileModal {
+        pub(crate) owner: isize,
+        disabled: isize,
+    }
+
+    impl FileModal {
+        pub(crate) fn begin(main: isize, detached: isize) -> Self {
+            let status = |raw| {
+                owned_window(raw).map_or((0, false), |hwnd| {
+                    // SAFETY: handle belongs to this process; both are read-only queries.
+                    unsafe {
+                        if IsWindowEnabled(hwnd).as_bool() {
+                            (raw, IsIconic(hwnd).as_bool())
+                        } else {
+                            (0, false)
+                        }
+                    }
+                })
+            };
+            let (main, main_iconic) = status(main);
+            let (detached, detached_iconic) = status(detached);
+            // SAFETY: GetForegroundWindow borrows no pointers and may return null.
+            let active = unsafe { GetForegroundWindow() }.0 as isize;
+            let (owner, sibling) = targets(main, detached, active, main_iconic, detached_iconic);
+            let mut disabled = 0;
+            if let Some(hwnd) = owned_window(sibling) {
+                // SAFETY: synchronous UI-thread call on our other top-level window.
+                // TRUE means it was disabled already; never re-enable someone else's lock.
+                if !unsafe { EnableWindow(hwnd, false) }.as_bool() {
+                    disabled = sibling;
+                }
+            }
+            Self { owner, disabled }
+        }
+    }
+
+    impl Drop for FileModal {
+        fn drop(&mut self) {
+            if let Some(hwnd) = owned_window(self.disabled) {
+                // SAFETY: re-check ownership after the nested modal loop before restoring input.
+                let _ = unsafe { EnableWindow(hwnd, true) };
+            }
+        }
+    }
+
+    #[test]
+    fn w19_modal_locks_only_the_other_editor_window_and_prefers_the_active_one() {
+        assert_eq!(targets(11, 22, 22, false, false), (22, 11));
+        assert_eq!(targets(11, 22, 11, false, false), (11, 22));
+        assert_eq!(targets(11, 22, 99, true, false), (22, 11));
+        assert_eq!(targets(11, 22, 99, false, false), (11, 22));
+        assert_eq!(targets(11, 22, 22, false, true), (11, 22));
+        assert_eq!(targets(11, 11, 11, false, false), (11, 0));
+        assert_eq!(targets(11, 0, 0, false, false), (11, 0));
+        assert_eq!(targets(0, 22, 0, false, false), (22, 0));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use file_modal::FileModal;
+
 pub(crate) struct OwnerHwnd(std::num::NonZeroIsize);
 
 impl OwnerHwnd {

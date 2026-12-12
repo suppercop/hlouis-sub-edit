@@ -932,7 +932,7 @@ impl SpikeApp {
         self.issue_frame_op(PendingFrameOp::RandomSeek, PlayerCmd::SeekFrame(target));
     }
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         egui::Panel::top("top_toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -942,6 +942,7 @@ impl SpikeApp {
                 if ui.button(self.i18n.tr("btn-open-video")).clicked() {
                     let filter_label = self.i18n.tr("dialog-filter-video");
                     if let Some(path) = rfd::FileDialog::new()
+                        .set_parent(frame)
                         .add_filter(&filter_label, &["mkv", "mp4", "webm", "avi", "mov", "ts"])
                         .pick_file()
                     {
@@ -952,6 +953,7 @@ impl SpikeApp {
                 if ui.button(self.i18n.tr("btn-open-ass")).clicked() {
                     let filter_label = self.i18n.tr("dialog-filter-ass");
                     if let Some(path) = rfd::FileDialog::new()
+                        .set_parent(frame)
                         .add_filter(&filter_label, &["ass", "ssa"])
                         .pick_file()
                     {
@@ -2164,7 +2166,7 @@ impl eframe::App for SpikeApp {
         self.update_theme_if_needed(&ctx);
         self.log_periodic_metrics(now);
 
-        self.render_top_bar(ui);
+        self.render_top_bar(ui, frame);
         let seek_focused = self.render_video_panel(ui, allow_cursor_blink);
         self.render_editor_and_grid(ui, seek_focused, allow_cursor_blink);
 

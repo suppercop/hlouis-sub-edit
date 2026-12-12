@@ -2437,6 +2437,19 @@ fn hdr_pq_and_hlg_metadata_and_software_lut_tonemap_fallback() {
             .decode_frame_rgba_with_options(0, &mut q_tm, true)
             .expect("quick tone-mapped");
         assert_eq!(q_tm.len(), 64 * 32 * 4);
+        // The tracker's lazy reader and raw snapshots are SDR RGBA8 surfaces,
+        // just like the software preview, even when a native scRGB overlay is active.
+        let mut source = media::CachedRgbaSource::new(path.clone(), None, -1, 64, 32, 4);
+        let mut snapshot = Vec::new();
+        assert!(source.read_rgba_frame(0, &mut snapshot));
+        assert!(
+            snapshot == q_tm,
+            "{name} lazy snapshot must use the HDR LUT"
+        );
+        assert!(
+            snapshot != raw_rgba,
+            "{name} snapshot still has the encoded HDR signal"
+        );
     }
 }
 
