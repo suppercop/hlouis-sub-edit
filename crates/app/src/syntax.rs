@@ -82,6 +82,12 @@ pub fn tokenize_ass_line(text: &str) -> Vec<HighlightSpan> {
     spans
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static LAYOUT_SCRATCH: RefCell<Vec<HighlightSpan>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Builds an `egui::text::LayoutJob` with syntax colors from `palette`, reusing `scratch` spans.
 #[must_use]
 pub fn build_layout_job_with_scratch(
@@ -91,44 +97,48 @@ pub fn build_layout_job_with_scratch(
     palette: &ThemePalette,
     scratch: &mut Vec<HighlightSpan>,
 ) -> LayoutJob {
-    tokenize_ass_line_into(text, scratch);
-    let mut job = LayoutJob {
-        text: text.to_owned(),
-        sections: Vec::with_capacity(scratch.len().max(1)),
-        ..LayoutJob::default()
-    };
-    job.wrap.max_width = wrap_width;
-
     if text.is_empty() {
-        job.sections.push(LayoutSection {
-            leading_space: 0.0,
-            wrap_indent: 0.0,
-            byte_range: ByteIndex(0)..ByteIndex(0),
-            format: TextFormat {
-                font_id: font_id.clone(),
-                color: palette.syn_text,
-                ..Default::default()
-            },
-        });
+        scratch.clear();
+        let mut job =
+            LayoutJob::simple(String::new(), font_id.clone(), palette.syn_text, wrap_width);
+        // `LayoutJob::simple` creates one empty section covering `0..0`.
+        job.wrap.max_width = wrap_width;
         return job;
     }
 
+    tokenize_ass_line_into(text, scratch);
     let len = text.len();
-    for span in scratch.iter() {
-        if span.start <= span.end && span.end <= len {
-            job.sections.push(LayoutSection {
-                leading_space: 0.0,
-                wrap_indent: 0.0,
-                byte_range: ByteIndex(span.start)..ByteIndex(span.end),
-                format: TextFormat {
-                    font_id: font_id.clone(),
-                    color: span.kind.color(palette),
-                    ..Default::default()
-                },
-            });
+    let base_fmt = TextFormat::simple(font_id.clone(), palette.syn_text);
+    let colors = [
+        palette.syn_braces,
+        palette.syn_tag,
+        palette.syn_karaoke,
+        palette.syn_value,
+        palette.syn_escape,
+        palette.syn_drawing_cmd,
+        palette.syn_drawing_coord,
+        palette.syn_comment,
+        palette.syn_text,
+    ];
+    let mut sections = Vec::with_capacity(scratch.len());
+    sections.extend(scratch.iter().map(|span| {
+        debug_assert!(span.start <= span.end && span.end <= len);
+        let mut format = base_fmt.clone();
+        format.color = colors[span.kind as usize];
+        LayoutSection {
+            leading_space: 0.0,
+            wrap_indent: 0.0,
+            byte_range: ByteIndex(span.start)..ByteIndex(span.end),
+            format,
         }
-    }
+    }));
 
+    let mut job = LayoutJob {
+        text: text.to_owned(),
+        sections,
+        ..LayoutJob::default()
+    };
+    job.wrap.max_width = wrap_width;
     job
 }
 
@@ -140,8 +150,20 @@ pub fn build_layout_job(
     wrap_width: f32,
     palette: &ThemePalette,
 ) -> LayoutJob {
-    let mut scratch = Vec::with_capacity(32);
-    build_layout_job_with_scratch(text, font_id, wrap_width, palette, &mut scratch)
+    LAYOUT_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let job =
+                build_layout_job_with_scratch(text, font_id, wrap_width, palette, &mut scratch);
+            if scratch.capacity() > 4096 {
+                scratch.clear();
+                scratch.shrink_to(256);
+            }
+            job
+        } else {
+            let mut scratch = Vec::with_capacity(64);
+            build_layout_job_with_scratch(text, font_id, wrap_width, palette, &mut scratch)
+        }
+    })
 }
 
 #[inline]
@@ -406,5 +428,38 @@ mod tests {
         let tokens = slice_tokens(line);
         let reconstructed: String = tokens.iter().map(|(_, s)| *s).collect();
         assert_eq!(reconstructed, line);
+    }
+
+    #[test]
+    fn build_layout_job_matches_with_scratch_for_empty_and_complex_lines() {
+        let palette = ThemePalette::light();
+        let font = FontId::monospace(15.0);
+        let mut scratch = Vec::new();
+        let samples = [
+            "",
+            r"{\an5\fs48\frz-12\t(0,400,\fscx115\c&H00FFFF&)}Xin chào Tiếng Việt\N{\k30}Ka{\kf45}raoke — 日本語テスト{\p1\pos(100,100)}m 0 0 l 120 0 120 40{\p0}",
+        ];
+        for sample in samples {
+            let direct = build_layout_job(sample, &font, 720.0, &palette);
+            let with_scratch =
+                build_layout_job_with_scratch(sample, &font, 720.0, &palette, &mut scratch);
+            assert_eq!(direct.text, with_scratch.text);
+            assert!((direct.wrap.max_width - 720.0).abs() < f32::EPSILON);
+            assert_eq!(direct.sections.len(), with_scratch.sections.len());
+            for (a, b) in direct.sections.iter().zip(&with_scratch.sections) {
+                assert_eq!(a.byte_range, b.byte_range);
+                assert!((a.leading_space - 0.0).abs() < f32::EPSILON);
+                assert!((a.wrap_indent - 0.0).abs() < f32::EPSILON);
+                assert_eq!(a.format.color, b.format.color);
+                assert_eq!(a.format.font_id, b.format.font_id);
+            }
+            if !sample.is_empty() {
+                let tokens = tokenize_ass_line(sample);
+                assert_eq!(direct.sections.len(), tokens.len());
+                for (sec, tok) in direct.sections.iter().zip(&tokens) {
+                    assert_eq!(sec.format.color, tok.kind.color(&palette));
+                }
+            }
+        }
     }
 }
