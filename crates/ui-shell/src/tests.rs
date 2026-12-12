@@ -288,6 +288,40 @@ fn video_panel_fits_display_aspect_without_bars_for_square_and_anamorphic() {
 }
 
 #[test]
+fn w19_dialogue_timing_does_not_keep_a_previous_documents_preview() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line"),
+    );
+    let mut shell = AppShell::new(script.clone());
+    let ctx = egui::Context::default();
+    let paint = |shell: &mut AppShell| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        })
+        .textures_delta
+        .clear();
+    };
+    paint(&mut shell);
+    let committed = shell.dialogue_timing.selection_ms();
+    shell
+        .dialogue_timing
+        .set_uncommitted_selection(1_234, 2_987);
+    shell.audio.active_selection = shell.dialogue_timing.selection_ms();
+    paint(&mut shell);
+    assert!(shell.dialogue_timing.is_dirty());
+    assert_eq!(shell.video.active_line_start_ms, 1_000);
+    assert_eq!(shell.video.active_line_end_ms, 3_000);
+
+    // Same line index, times and revision, but not the same document.
+    shell.doc = DocumentController::new(script);
+    paint(&mut shell);
+    assert_eq!(shell.dialogue_timing.selection_ms(), committed);
+    assert!(!shell.dialogue_timing.is_dirty());
+}
+
+#[test]
 fn shell_active_timing_cache_skips_idle_and_text_amend_and_refreshes_on_change() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();

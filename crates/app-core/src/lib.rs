@@ -11069,6 +11069,82 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         .clear();
     }
 
+    #[test]
+    fn w19_video_offsets_follow_replaced_document_at_same_row_and_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.ass");
+        let old = W19_ASS.replace("0:00:01.00,0:00:03.00", "0:00:08.70,0:00:09.70");
+        std::fs::write(&path, old).expect("write ASS");
+        let mut app = w19_app(dir.path());
+        app.open_file(&path).expect("open ASS");
+        app.attach_video_provider(Box::new(DummyVideoProvider::new(320, 180, 300, 2)), None);
+        let ctx = egui::Context::default();
+        let paint = |app: &mut EditorApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.show(ui, &FallbackClock));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let readout = |app: &mut EditorApp| {
+            app.shell.playback.as_mut().expect("video").seek_frame(53);
+            let frame = paint(app);
+            assert_eq!(
+                app.shell
+                    .playback
+                    .as_ref()
+                    .expect("video")
+                    .current_time_ms(),
+                2_211
+            );
+            frame
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains("ms; ") => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .expect("rendered video offset")
+        };
+        paint(&mut app);
+        assert_eq!(readout(&mut app), "-6489ms; -7489ms");
+        let revision = app.shell.doc.non_text_revision();
+        app.execute_command("subtitle/new").expect("Ctrl+N");
+        paint(&mut app);
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(app.shell.doc.non_text_revision(), revision);
+        assert_eq!(readout(&mut app), "+2211ms; -2789ms");
+        assert_eq!(
+            app.shell.audio.active_selection,
+            timing_controller::TimeRangeMs {
+                start_ms: 0,
+                end_ms: 5_000
+            }
+        );
+        let lookups = app.shell.active_timing_lookups();
+        app.shell.playback.as_mut().expect("video").seek_frame(80);
+        paint(&mut app);
+        assert_eq!(app.shell.active_timing_lookups(), lookups);
+        app.open_file(&path).expect("reopen ASS");
+        paint(&mut app);
+        assert_eq!(readout(&mut app), "-6489ms; -7489ms");
+
+        // The cache also runs while the video pane is closed.
+        app.close_video();
+        app.execute_command("subtitle/new")
+            .expect("Ctrl+N without video");
+        paint(&mut app);
+        app.attach_video_provider(Box::new(DummyVideoProvider::new(320, 180, 300, 2)), None);
+        paint(&mut app);
+        assert_eq!(readout(&mut app), "+2211ms; -2789ms");
+    }
+
     /// Returns the queued paths in order; an exhausted list means the user cancelled.
     struct W19SaveDialogs(VecDeque<PathBuf>);
     impl media::FileDialogs for W19SaveDialogs {

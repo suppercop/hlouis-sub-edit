@@ -172,6 +172,28 @@ fn palette_is_light(pal: &Palette) -> bool {
     u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384
 }
 
+// Revisions restart at zero on document replacement, even while the video stays open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActiveTimingKey {
+    document: u64,
+    line: usize,
+    revision: u64,
+}
+
+impl ActiveTimingKey {
+    fn new(doc: &DocumentController, line: usize) -> Self {
+        Self {
+            document: doc.instance_id(),
+            line,
+            revision: doc.non_text_revision(),
+        }
+    }
+
+    fn same_line(self, other: Self) -> bool {
+        self.document == other.document && self.line == other.line
+    }
+}
+
 /// Full application shell state combining all UI panels, document, playback, settings, and telemetry.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppShell {
@@ -208,7 +230,7 @@ pub struct AppShell {
     /// Pending dummy-video configuration confirmed via the dialog (`app-core` consumes each frame).
     pub pending_dummy_video: Option<DummyVideoConfig>,
     pub dialogue_timing: DialogueTimingController,
-    dialogue_timing_sync_key: Option<(usize, u64)>,
+    dialogue_timing_sync_key: Option<ActiveTimingKey>,
     last_video_marker_key: Option<(u32, u64)>,
     last_video_marker_pb_key: Option<(u32, u64)>,
     pub snap_index: SnapIndex,
@@ -294,7 +316,7 @@ pub struct AppShell {
     pub(crate) menu_bar_btn_rects: [Option<Rect>; 9],
     pub(crate) default_video_pane_right_x: Option<f32>,
     cached_layout: Option<(u32, u32, LayoutState, ComputedLayout)>,
-    cached_active_timing: Option<(u64, usize, i64, i64)>,
+    cached_active_timing: Option<(ActiveTimingKey, i64, i64)>,
     active_timing_lookups: u64,
     toolbar_strip: ToolbarStripCache,
     pub second_sub_ui: SecondSubShellUi,
@@ -816,7 +838,7 @@ impl AppShell {
                 end_ms: e,
             };
             self.dialogue_timing.select_line(active, ev);
-            self.dialogue_timing_sync_key = Some((active, self.doc.non_text_revision()));
+            self.dialogue_timing_sync_key = Some(ActiveTimingKey::new(&self.doc, active));
         } else {
             self.audio.active_selection = timing_controller::TimeRangeMs {
                 start_ms: 0,
@@ -869,14 +891,14 @@ impl AppShell {
                 .events_section()
                 .and_then(|s| s.get_event(active))
         {
-            let non_text_rev = self.doc.non_text_revision();
+            let timing_key = ActiveTimingKey::new(&self.doc, active);
             let start_ms = i64::from(ev.start().as_cs()) * 10;
             let end_ms = (i64::from(ev.end().as_cs()) * 10).max(start_ms);
-            self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
+            self.cached_active_timing = Some((timing_key, start_ms, end_ms));
             self.video.active_line_start_ms = start_ms;
             self.video.active_line_end_ms = end_ms;
             self.dialogue_timing.select_line(active, ev);
-            self.dialogue_timing_sync_key = Some((active, non_text_rev));
+            self.dialogue_timing_sync_key = Some(timing_key);
             self.audio.active_selection = timing_controller::TimeRangeMs { start_ms, end_ms };
             self.audio.start_snapped_keyframe_ms = None;
             self.audio.end_snapped_keyframe_ms = None;
@@ -1390,8 +1412,7 @@ impl AppShell {
             return false;
         };
 
-        let non_text_rev = self.doc.non_text_revision();
-        let sync_key = (active, non_text_rev);
+        let sync_key = ActiveTimingKey::new(&self.doc, active);
         if self.dialogue_timing_sync_key != Some(sync_key)
             && let Some(ev) = self
                 .doc
@@ -3666,25 +3687,18 @@ impl AppShell {
         }
 
         // Sync active line start/end to video panel AND dialogue timing controller in one lookup
-        // (cached by non-text revision and active line so idle frames and text amends skip script scans).
+        // (cache per document, non-text revision and line so idle frames and text amends skip scans).
         if let Some(active) = self.doc.active_line() {
-            let non_text_rev = self.doc.non_text_revision();
-            let timing_key = (active, non_text_rev);
+            let timing_key = ActiveTimingKey::new(&self.doc, active);
             let need_timing_sync = self.dialogue_timing.active_drag().is_none()
                 && self.dialogue_timing_sync_key != Some(timing_key);
             match self.cached_active_timing {
-                Some((rev, idx, start_ms, end_ms))
-                    if rev == non_text_rev && idx == active && !need_timing_sync =>
-                {
+                Some((key, start_ms, end_ms)) if key == timing_key && !need_timing_sync => {
                     self.video.active_line_start_ms = start_ms;
                     self.video.active_line_end_ms = end_ms;
                 }
                 prev_cached => {
-                    let cache_miss = !matches!(
-                        prev_cached,
-                        Some((rev, idx, _, _)) if rev == non_text_rev && idx == active
-                    );
-                    if cache_miss {
+                    if !matches!(prev_cached, Some((key, _, _)) if key == timing_key) {
                         self.active_timing_lookups = self.active_timing_lookups.saturating_add(1);
                     }
                     if let Some(ev) = self
@@ -3697,14 +3711,14 @@ impl AppShell {
                         let end_ms = i64::from(ev.end().as_cs()) * 10;
                         let same_line_same_times = matches!(
                             prev_cached,
-                            Some((_, prev_idx, prev_s, prev_e))
-                                if prev_idx == active && prev_s == start_ms && prev_e == end_ms
+                            Some((prev_key, prev_s, prev_e))
+                                if prev_key.same_line(timing_key) && prev_s == start_ms && prev_e == end_ms
                         ) && self
                             .dialogue_timing_sync_key
-                            .is_some_and(|(k_idx, _)| k_idx == active);
+                            .is_some_and(|key| key.same_line(timing_key));
                         self.video.active_line_start_ms = start_ms;
                         self.video.active_line_end_ms = end_ms;
-                        self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
+                        self.cached_active_timing = Some((timing_key, start_ms, end_ms));
                         if need_timing_sync {
                             if !same_line_same_times {
                                 self.dialogue_timing.select_line(active, ev);
