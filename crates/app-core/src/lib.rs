@@ -153,15 +153,11 @@ struct KaraTemplaterJob {
 impl Drop for KaraTemplaterJob {
     fn drop(&mut self) {
         self.cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
-            while !h.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-            if h.is_finished() {
-                let _ = h.join();
-            }
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take()
+            && h.is_finished()
+        {
+            let _ = h.join();
         }
     }
 }
@@ -286,6 +282,7 @@ pub struct EditorApp {
     /// Off-UI-thread voice activity detection cache for smart timing (cached per audio file).
     pub vad_cache: timing_controller::AsyncVadCache,
     last_audio_inactive_key: Option<AudioInactiveKey>,
+    audio_inactive_index: AudioInactiveSpanIndex,
     spell_sync: spell_sync::SpellSync,
     ui_state_persist: ui_state_sync::UiStatePersistence,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
@@ -353,6 +350,7 @@ pub struct EditorApp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AudioInactiveKey {
     is_second: bool,
+    doc_instance_id: u64,
     non_text_rev: u64,
     active_line: Option<usize>,
     mode: u8,
@@ -360,6 +358,194 @@ struct AudioInactiveKey {
     row_count: usize,
     vis_start_ms: i64,
     vis_end_ms: i64,
+}
+
+const AUDIO_SPAN_BLOCK_SIZE: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioSpanEntry {
+    start_ms: i64,
+    end_ms: i64,
+    row_idx: usize,
+    is_comment: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AudioSpanBlockMax {
+    max_end_all: i64,
+    max_end_dialogue: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioSpanIndexKey {
+    is_second: bool,
+    doc_instance_id: u64,
+    non_text_rev: u64,
+    row_count: usize,
+}
+
+/// Cached `O(log N + K)` interval index for audio `"All"` inactive-line span queries (`H-18`).
+///
+/// Built lazily only when `inactive_lines_mode == 3` (`All`) is active; steady-state scroll/zoom
+/// queries traverse a compact chunked max-end segment tree on a fixed stack buffer with **zero**
+/// heap allocations.
+#[derive(Debug, Default)]
+struct AudioInactiveSpanIndex {
+    key: Option<AudioSpanIndexKey>,
+    entries: Vec<AudioSpanEntry>,
+    leaf_base: usize,
+    seg: Vec<AudioSpanBlockMax>,
+}
+
+impl AudioInactiveSpanIndex {
+    #[inline]
+    const fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    fn rebuild(&mut self, key: AudioSpanIndexKey, script: &ScriptFile) {
+        self.entries.clear();
+        if let Some(sec) = script.events_section() {
+            let count = sec.event_count();
+            self.entries.reserve(count);
+            let mut sorted = true;
+            let mut prev_start = i64::MIN;
+            for (row_idx, ev) in sec.events().enumerate() {
+                let start_ms = i64::from(ev.start().as_cs()) * 10;
+                let end_ms = i64::from(ev.end().as_cs()) * 10;
+                if start_ms < prev_start {
+                    sorted = false;
+                }
+                prev_start = start_ms;
+                self.entries.push(AudioSpanEntry {
+                    start_ms,
+                    end_ms,
+                    row_idx,
+                    is_comment: ev.kind() == EventKind::Comment,
+                });
+            }
+            if !sorted {
+                self.entries
+                    .sort_unstable_by_key(|e| (e.start_ms, e.row_idx));
+            }
+        }
+        let n = self.entries.len();
+        if n == 0 {
+            self.leaf_base = 0;
+            self.seg.clear();
+            self.key = Some(key);
+            return;
+        }
+        let num_blocks = n.div_ceil(AUDIO_SPAN_BLOCK_SIZE);
+        let leaf_base = num_blocks.next_power_of_two();
+        self.leaf_base = leaf_base;
+        let total_nodes = leaf_base * 2;
+        self.seg.clear();
+        self.seg.resize(
+            total_nodes,
+            AudioSpanBlockMax {
+                max_end_all: i64::MIN,
+                max_end_dialogue: i64::MIN,
+            },
+        );
+        for (block_idx, chunk) in self.entries.chunks(AUDIO_SPAN_BLOCK_SIZE).enumerate() {
+            let mut max_all = i64::MIN;
+            let mut max_dlg = i64::MIN;
+            for e in chunk {
+                if e.end_ms > max_all {
+                    max_all = e.end_ms;
+                }
+                if !e.is_comment && e.end_ms > max_dlg {
+                    max_dlg = e.end_ms;
+                }
+            }
+            self.seg[leaf_base + block_idx] = AudioSpanBlockMax {
+                max_end_all: max_all,
+                max_end_dialogue: max_dlg,
+            };
+        }
+        for node in (1..leaf_base).rev() {
+            let left = self.seg[node * 2];
+            let right = self.seg[node * 2 + 1];
+            self.seg[node] = AudioSpanBlockMax {
+                max_end_all: left.max_end_all.max(right.max_end_all),
+                max_end_dialogue: left.max_end_dialogue.max(right.max_end_dialogue),
+            };
+        }
+        self.key = Some(key);
+    }
+
+    /// Appends every non-active span intersecting `[vis_start_ms, vis_end_ms]` into `out` in
+    /// `O(log N + K)` with zero heap allocations, returning `(nodes_visited, entries_scanned)`.
+    fn query(
+        &self,
+        vis_start_ms: i64,
+        vis_end_ms: i64,
+        active_opt: Option<usize>,
+        inc_comments: bool,
+        out: &mut Vec<timing_controller::TimeRangeMs>,
+    ) -> (usize, usize) {
+        if self.entries.is_empty() || self.leaf_base == 0 {
+            return (0, 0);
+        }
+        let upper = self.entries.partition_point(|e| e.start_ms <= vis_end_ms);
+        if upper == 0 {
+            return (0, 0);
+        }
+        let max_block = (upper - 1) / AUDIO_SPAN_BLOCK_SIZE;
+        let leaf_base = self.leaf_base;
+
+        let mut stack = [(0usize, 0usize, 0usize); 64];
+        let mut sp = 0usize;
+        stack[sp] = (1, 0, leaf_base - 1);
+        sp += 1;
+
+        let mut nodes_visited = 0usize;
+        let mut entries_scanned = 0usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (node, b_lo, b_hi) = stack[sp];
+            if b_lo > max_block {
+                continue;
+            }
+            nodes_visited += 1;
+            let node_max = if inc_comments {
+                self.seg[node].max_end_all
+            } else {
+                self.seg[node].max_end_dialogue
+            };
+            if node_max < vis_start_ms {
+                continue;
+            }
+            if node >= leaf_base {
+                let start_i = b_lo * AUDIO_SPAN_BLOCK_SIZE;
+                let end_i = (start_i + AUDIO_SPAN_BLOCK_SIZE).min(upper);
+                let slice = &self.entries[start_i..end_i];
+                entries_scanned += slice.len();
+                for e in slice {
+                    if Some(e.row_idx) != active_opt
+                        && (inc_comments || !e.is_comment)
+                        && e.end_ms >= vis_start_ms
+                    {
+                        out.push(timing_controller::TimeRangeMs {
+                            start_ms: e.start_ms,
+                            end_ms: e.end_ms,
+                        });
+                    }
+                }
+            } else {
+                let mid = b_lo.midpoint(b_hi);
+                if mid < max_block {
+                    stack[sp] = (node * 2 + 1, mid + 1, b_hi);
+                    sp += 1;
+                }
+                stack[sp] = (node * 2, b_lo, mid);
+                sp += 1;
+            }
+        }
+        (nodes_visited, entries_scanned)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -545,6 +731,7 @@ impl EditorApp {
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
             vad_cache: timing_controller::AsyncVadCache::new(),
             last_audio_inactive_key: None,
+            audio_inactive_index: AudioInactiveSpanIndex::default(),
             spell_sync: spell_sync::SpellSync::default(),
             ui_state_persist: ui_state_sync::UiStatePersistence::default(),
             factory: None,
@@ -652,6 +839,7 @@ impl EditorApp {
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
             vad_cache: timing_controller::AsyncVadCache::new(),
             last_audio_inactive_key: None,
+            audio_inactive_index: AudioInactiveSpanIndex::default(),
             spell_sync: spell_sync::SpellSync::default(),
             ui_state_persist: ui_state_sync::UiStatePersistence::default(),
             factory: None,
@@ -2565,6 +2753,7 @@ impl EditorApp {
             self.second_sub_close_prompt_open = false;
             self.pending_second_sub_action = None;
             self.second_sub_range_sync_key = None;
+            self.invalidate_audio_inactive_cache();
             self.shell.second_sub_ui.panel_state.cache.clear();
             self.shell.second_sub_ui.open = true;
             self.shell.style_manager.target_second_sub = false;
@@ -2893,6 +3082,9 @@ impl EditorApp {
             || main_time_dirty;
         let main_snap = main_dirty.then(|| {
             let snap = self.shell.doc.snapshot_script_with_pending_amend();
+            if !main_time_dirty && !kara_dirty {
+                return snap;
+            }
             let mut tmp_doc = document::DocumentController::new(snap);
             // A time edit applies to every selected line, as it does in the live document.
             tmp_doc.set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
@@ -2916,7 +3108,7 @@ impl EditorApp {
                     let _ = tmp_doc.commit("crash recovery karaoke", cmd, ct);
                 }
             }
-            tmp_doc.snapshot_script_with_pending_amend()
+            tmp_doc.into_script()
         });
 
         let second_time_dirty = time_dirty && target_is_second;
@@ -2933,7 +3125,7 @@ impl EditorApp {
                 tmp_doc.set_selection(sec.doc.active_line(), sec.doc.selection());
                 let mut tmp_eb = self.shell.editbox.clone();
                 let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
-                tmp_doc.snapshot_script_with_pending_amend()
+                tmp_doc.into_script()
             })
         });
 
@@ -3316,12 +3508,16 @@ impl EditorApp {
         let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
         let threads = u32::from(self.shell.settings.advanced.worker_threads);
         let hw_d3d11va = self.shell.settings.advanced.hardware_decode;
+        let video_provider = self.shell.settings.video.provider.as_str();
+        let audio_provider = self.shell.settings.audio.provider.as_str();
         if let Some(factory) = self.factory.as_mut() {
             factory.set_video_index_preferences(preindex, idx_max_mb);
             factory.set_audio_cache_ram_mb(aud_ram_mb);
             factory.set_worker_threads(threads);
             factory.set_hw_accel_d3d11va(hw_d3d11va);
             factory.set_spectrum_quality(spec_q);
+            factory.set_video_provider(video_provider);
+            factory.set_audio_provider(audio_provider);
         }
         self.shell.dialogs.update_checker.dialog.opt_in =
             self.shell.settings.general.check_for_updates;
@@ -3358,7 +3554,7 @@ impl EditorApp {
     pub fn sync_ui_from_doc(&mut self) {
         self.cancel_active_visual_drag();
         self.pending_post_open = None;
-        self.last_audio_inactive_key = None;
+        self.invalidate_audio_inactive_cache();
         self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
@@ -3395,7 +3591,7 @@ impl EditorApp {
     /// timings immediately while deferring full `LineClassIndex` and fold extraction until after
     /// the first frame paints. Returns `true` if `LineClassIndex` was deferred.
     pub(crate) fn sync_ui_from_doc_first_screen(&mut self) -> bool {
-        self.last_audio_inactive_key = None;
+        self.invalidate_audio_inactive_cache();
         self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         let deferred_lc = self
@@ -3434,7 +3630,7 @@ impl EditorApp {
     /// Fast UI sync for timing-only commits (`CommitType::TIMES`): updates grid timings/overlaps
     /// and hydrated viewport rows without rebuilding `LineClassIndex`, folds, styles, or spellcheck.
     fn sync_times_only_from_doc(&mut self) {
-        self.last_audio_inactive_key = None;
+        self.invalidate_audio_inactive_cache();
         self.shell
             .grid
             .sync_times_from_script(self.shell.doc.script());
@@ -3540,7 +3736,7 @@ impl EditorApp {
     }
 
     fn sync_times_and_text_from_doc(&mut self) {
-        self.last_audio_inactive_key = None;
+        self.invalidate_audio_inactive_cache();
         self.spell_sync.reset_keys();
         self.shell
             .grid
@@ -5791,19 +5987,29 @@ impl EditorApp {
         out
     }
 
+    /// Invalidates both the cached audio inactive-span query key and the `"All"` mode interval
+    /// index so document switches, recoveries, and structural/timing edits never serve stale spans.
+    #[inline]
+    pub(crate) const fn invalidate_audio_inactive_cache(&mut self) {
+        self.last_audio_inactive_key = None;
+        self.audio_inactive_index.invalidate();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn sync_audio_snap_and_spans(&mut self) {
         // Keep audio snap prefs synced cheaply and cache inactive spans keyed by
-        // `(is_second, doc_non_text_rev, active_opt, mode, inc_comments, row_count, vis_start, vis_end)`
-        // so idle frames and same-line text amends never scan rows, while Preferences and direct
-        // `Comment` edits take effect immediately (`W18-UI-10` + `Opus #14`).
+        // `(is_second, doc_instance_id, doc_non_text_rev, active_opt, mode, inc_comments, row_count, vis_start, vis_end)`
+        // so idle frames and same-line text amends never scan rows, while Preferences, document
+        // switches/recoveries, and direct `Comment` edits take effect immediately (`W18-UI-10`,
+        // `Opus #14`, `H-18`).
         self.shell.audio.auto_snap_keyframes = self.shell.settings.audio.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = self.shell.settings.audio.snap_to_lines;
         self.shell.audio.snap_distance_px = self.shell.settings.audio.snap_distance_px as f32;
         let is_second = second_sub_bridge::edit_target_is_second(self);
-        let (active_opt, doc_non_text_rev, row_count) =
+        let (doc_instance_id, active_opt, doc_non_text_rev, row_count) =
             if is_second && let Some(ref sec) = self.second_sub {
                 (
+                    sec.doc.instance_id(),
                     sec.doc.active_line(),
                     sec.doc.non_text_revision(),
                     sec.doc
@@ -5813,6 +6019,7 @@ impl EditorApp {
                 )
             } else {
                 (
+                    self.shell.doc.instance_id(),
                     self.shell.doc.active_line(),
                     self.shell.doc.non_text_revision(),
                     self.shell
@@ -5832,6 +6039,7 @@ impl EditorApp {
         };
         let key = AudioInactiveKey {
             is_second,
+            doc_instance_id,
             non_text_rev: doc_non_text_rev,
             active_line: active_opt,
             mode,
@@ -5848,31 +6056,31 @@ impl EditorApp {
             self.last_audio_inactive_key = Some(key);
             return;
         }
-        let row_meta = |idx: usize| -> Option<(bool, i64, i64)> {
-            if is_second {
-                let ev = self
-                    .second_sub
-                    .as_ref()?
-                    .doc
-                    .script()
-                    .events_section()?
-                    .get_event(idx)?;
-                Some((
-                    ev.kind() == EventKind::Comment,
-                    i64::from(ev.start().as_cs()) * 10,
-                    i64::from(ev.end().as_cs()) * 10,
-                ))
-            } else {
-                let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
-                Some((
-                    ev.kind() == EventKind::Comment,
-                    i64::from(ev.start().as_cs()) * 10,
-                    i64::from(ev.end().as_cs()) * 10,
-                ))
-            }
-        };
         match mode {
             1 | 2 => {
+                let row_meta = |idx: usize| -> Option<(bool, i64, i64)> {
+                    if is_second {
+                        let ev = self
+                            .second_sub
+                            .as_ref()?
+                            .doc
+                            .script()
+                            .events_section()?
+                            .get_event(idx)?;
+                        Some((
+                            ev.kind() == EventKind::Comment,
+                            i64::from(ev.start().as_cs()) * 10,
+                            i64::from(ev.end().as_cs()) * 10,
+                        ))
+                    } else {
+                        let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
+                        Some((
+                            ev.kind() == EventKind::Comment,
+                            i64::from(ev.start().as_cs()) * 10,
+                            i64::from(ev.end().as_cs()) * 10,
+                        ))
+                    }
+                };
                 if let Some(active_idx) = active_opt.filter(|&i| i < row_count) {
                     for prev_i in (0..active_idx).rev() {
                         if let Some((is_comment, start_ms, end_ms)) = row_meta(prev_i)
@@ -5901,21 +6109,27 @@ impl EditorApp {
                 }
             }
             _ => {
-                for idx in 0..row_count {
-                    if Some(idx) == active_opt {
-                        continue;
-                    }
-                    if let Some((is_comment, start_ms, end_ms)) = row_meta(idx)
-                        && (inc_comments || !is_comment)
-                        && end_ms >= vis_start_ms
-                        && start_ms <= vis_end_ms
-                    {
-                        self.shell
-                            .audio
-                            .inactive_spans
-                            .push(timing_controller::TimeRangeMs { start_ms, end_ms });
-                    }
+                let idx_key = AudioSpanIndexKey {
+                    is_second,
+                    doc_instance_id,
+                    non_text_rev: doc_non_text_rev,
+                    row_count,
+                };
+                if self.audio_inactive_index.key != Some(idx_key) {
+                    let script = if is_second && let Some(ref sec) = self.second_sub {
+                        sec.doc.script()
+                    } else {
+                        self.shell.doc.script()
+                    };
+                    self.audio_inactive_index.rebuild(idx_key, script);
                 }
+                let _ = self.audio_inactive_index.query(
+                    vis_start_ms,
+                    vis_end_ms,
+                    active_opt,
+                    inc_comments,
+                    &mut self.shell.audio.inactive_spans,
+                );
             }
         }
         self.last_audio_inactive_key = Some(key);
@@ -7678,6 +7892,10 @@ impl EditorApp {
         };
         if job.doc_instance_id != self.shell.doc.instance_id() {
             self.cancel_kara_templater_job();
+            self.kara_templater_job = None;
+            if self.automation.active_runner.is_none() {
+                self.shell.auto_running_macro = None;
+            }
             return Ok(());
         }
         let outcome = match job.done_rx.try_recv() {
@@ -7690,13 +7908,15 @@ impl EditorApp {
         let Some(mut finished) = self.kara_templater_job.take() else {
             return Ok(());
         };
-        if let Some(h) = finished.handle.take() {
+        if let Some(h) = finished.handle.take()
+            && h.is_finished()
+        {
             let _ = h.join();
         }
         if self.automation.active_runner.is_none() {
             self.shell.auto_running_macro = None;
         }
-        let was_cancelled = finished.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let was_cancelled = finished.cancel.load(std::sync::atomic::Ordering::Acquire);
         match outcome {
             Ok((out_script, report)) => {
                 if was_cancelled {
@@ -7729,7 +7949,7 @@ impl EditorApp {
 
     pub(crate) fn cancel_kara_templater_job(&mut self) {
         if let Some(ref mut job) = self.kara_templater_job {
-            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            job.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if self.kara_templater_job.is_some()
             && self.automation.active_runner.is_none()
@@ -11847,6 +12067,319 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(app.kara_templater_job.is_none());
         assert!(app.shell.auto_running_macro.is_none());
         let _ = &mut script;
+    }
+
+    #[test]
+    fn w19_h17_kara_templater_job_drop_returns_without_spinning_and_worker_exits() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. Busy worker: Drop must signal cancel (Release) and return in < 8 ms without spinning.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_signal_tx, done_signal_rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_millis(200));
+            let saw_cancel = worker_cancel.load(Ordering::Acquire);
+            let _ = done_signal_tx.send(saw_cancel);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+
+        let job = KaraTemplaterJob {
+            doc_instance_id: 1,
+            start_commit_id: 1,
+            cancel: Arc::clone(&cancel),
+            done_rx: rx,
+            handle: Some(handle),
+        };
+        let t0 = Instant::now();
+        drop(job);
+        let drop_elapsed = t0.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(8),
+            "H-17: KaraTemplaterJob::drop must return in < 8 ms without spinning, took {drop_elapsed:?}"
+        );
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "H-17: Drop must set cancel flag with Release ordering"
+        );
+        let _ = release_tx.send(());
+        let saw_cancel = done_signal_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("detached worker must finish cleanly once released");
+        assert!(saw_cancel, "worker must observe cancel == true");
+
+        // 2. Already-finished worker joins cleanly in O(1).
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let (_tx2, rx2) = mpsc::channel();
+        let (fin_tx, fin_rx) = mpsc::channel();
+        let h2 = std::thread::spawn(move || {
+            let _ = fin_tx.send(());
+        });
+        fin_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("finished worker");
+        let wait_dl = Instant::now() + Duration::from_secs(1);
+        while !h2.is_finished() && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let job2 = KaraTemplaterJob {
+            doc_instance_id: 2,
+            start_commit_id: 1,
+            cancel: cancel2,
+            done_rx: rx2,
+            handle: Some(h2),
+        };
+        let t1 = Instant::now();
+        drop(job2);
+        assert!(t1.elapsed() < Duration::from_millis(8));
+    }
+
+    #[test]
+    fn w19_h18_second_sub_replacement_and_close_invalidate_audio_inactive_spans() {
+        let main_raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Main0\nDialogue: 0,0:00:08.00,0:00:09.00,Default,,0,0,0,,Main1\n";
+        let first_sec_raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,SecA0\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,SecA1\n";
+        let other_sec_raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,SecB0\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,SecB1\n";
+
+        let mut app = EditorApp::new_without_demo_media(parse_ass(main_raw).value);
+        app.shell.audio.inactive_lines_mode = 3;
+        app.shell.audio.viewport.scroll_ms = 0.0;
+        app.shell.audio.viewport.width_px = 1000.0;
+        app.shell.audio.viewport.ms_per_px = 10.0; // visible [0..10_000]
+
+        app.open_second_subtitle_script(
+            parse_ass(first_sec_raw).value,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        app.sync_audio_snap_and_spans();
+        assert_eq!(
+            app.shell.audio.inactive_spans,
+            vec![timing_controller::TimeRangeMs {
+                start_ms: 2_000,
+                end_ms: 3_000,
+            }],
+            "SecondSub A row 1 must be shown"
+        );
+
+        // Replace with SecondSub B having identical row_count == 2, non_text_rev == 0, active_line == Some(0).
+        app.open_second_subtitle_script(
+            parse_ass(other_sec_raw).value,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        assert!(
+            app.last_audio_inactive_key.is_none(),
+            "H-18: attach_second_sub_ctrl must clear last_audio_inactive_key"
+        );
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        app.sync_audio_snap_and_spans();
+        assert_eq!(
+            app.shell.audio.inactive_spans,
+            vec![timing_controller::TimeRangeMs {
+                start_ms: 5_000,
+                end_ms: 6_000,
+            }],
+            "H-18: SecondSub B must not show stale inactive spans from SecondSub A"
+        );
+
+        // Even if SecondSub is swapped directly without clearing last_audio_inactive_key,
+        // AudioInactiveKey::doc_instance_id must catch the new DocumentController instance.
+        let mut ctrl_c = second_sub::SecondSubController::from_script_classified(
+            parse_ass(
+                "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,SecC0\nDialogue: 0,0:00:06.50,0:00:07.50,Default,,0,0,0,,SecC1\n",
+            )
+            .value,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        ctrl_c.set_mode(second_sub::SecondSubMode::Editable);
+        ctrl_c.set_edit_target(second_sub::EditTarget::Second);
+        ctrl_c.doc.set_selection(Some(0), &[0]);
+        app.second_sub = Some(ctrl_c);
+        app.sync_audio_snap_and_spans();
+        assert_eq!(
+            app.shell.audio.inactive_spans,
+            vec![timing_controller::TimeRangeMs {
+                start_ms: 6_500,
+                end_ms: 7_500,
+            }],
+            "H-18: doc_instance_id in AudioInactiveKey must prevent stale spans across controllers"
+        );
+
+        // Closing SecondSub clears last_audio_inactive_key and restores Main spans cleanly.
+        app.force_close_second_subtitle();
+        assert!(
+            app.last_audio_inactive_key.is_none(),
+            "H-18: close second sub must clear last_audio_inactive_key"
+        );
+        app.sync_audio_snap_and_spans();
+        assert_eq!(
+            app.shell.audio.inactive_spans,
+            vec![timing_controller::TimeRangeMs {
+                start_ms: 8_000,
+                end_ms: 9_000,
+            }]
+        );
+    }
+
+    #[test]
+    fn w19_h18_audio_inactive_index_matches_bruteforce_and_scales_sublinearly() {
+        // 1. Exact equivalence vs brute-force on unsorted, overlapping, spanning, duplicate,
+        //    degenerate (start > end), and Comment lines.
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let raw_rows: &[(bool, u32, u32)] = &[
+            (false, 0, 144_000),   // 24-min full spanning watermark
+            (true, 0, 144_000),    // 24-min spanning comment
+            (false, 5_000, 6_000), // unsorted
+            (false, 1_000, 2_500),
+            (false, 1_000, 2_500), // exact duplicate timing
+            (true, 1_500, 3_500),  // overlapping comment
+            (false, 3_000, 1_200), // degenerate start > end
+            (false, 2_400, 4_000),
+            (false, 9_500, 10_500),
+            (true, 4_000, 9_000),
+            (false, 20_000, 21_000),
+            (false, 0, 500),
+        ];
+        for (i, &(is_comment, s_cs, e_cs)) in raw_rows.iter().enumerate() {
+            let mut ev = AssEvent::dialogue(
+                AssTime::from_cs(s_cs),
+                AssTime::from_cs(e_cs),
+                format!("Row {i}"),
+            );
+            if is_comment {
+                ev.set_kind(EventKind::Comment);
+            }
+            sec.push_event(ev);
+        }
+
+        let mut index = AudioInactiveSpanIndex::default();
+        index.rebuild(
+            AudioSpanIndexKey {
+                is_second: false,
+                doc_instance_id: 1,
+                non_text_rev: 0,
+                row_count: raw_rows.len(),
+            },
+            &script,
+        );
+
+        let windows: &[(i64, i64)] = &[
+            (-5_000, -1),
+            (0, 0),
+            (0, 15_000),
+            (10_000, 25_000),
+            (25_000, 40_000),
+            (50_000, 60_000),
+            (95_000, 110_000),
+            (190_000, 220_000),
+            (500_000, 600_000),
+            (2_000_000, 3_000_000),
+        ];
+        let mut indexed_out = Vec::with_capacity(32);
+        let mut brute_out = Vec::with_capacity(32);
+        for &(vs, ve) in windows {
+            for inc_comments in [false, true] {
+                for active in [None, Some(0), Some(3), Some(5)] {
+                    indexed_out.clear();
+                    brute_out.clear();
+                    let _ = index.query(vs, ve, active, inc_comments, &mut indexed_out);
+                    for (idx, &(is_comment, s_cs, e_cs)) in raw_rows.iter().enumerate() {
+                        if Some(idx) == active || (!inc_comments && is_comment) {
+                            continue;
+                        }
+                        let start_ms = i64::from(s_cs) * 10;
+                        let end_ms = i64::from(e_cs) * 10;
+                        if end_ms >= vs && start_ms <= ve {
+                            brute_out.push(timing_controller::TimeRangeMs { start_ms, end_ms });
+                        }
+                    }
+                    indexed_out.sort_unstable_by_key(|r| (r.start_ms, r.end_ms));
+                    brute_out.sort_unstable_by_key(|r| (r.start_ms, r.end_ms));
+                    assert_eq!(
+                        indexed_out, brute_out,
+                        "H-18: indexed spans mismatch brute-force for win=({vs},{ve}), inc={inc_comments}, active={active:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w19_h18_audio_inactive_index_scales_sublinearly_with_zero_scroll_reallocs() {
+        // Sub-linear O(log N + K) scaling + zero extra allocations on 64k lines (even with
+        // a full-episode spanning line and 16k long comment lines!).
+        let mut big = ScriptFile::new_default();
+        let big_sec = big.ensure_events_section_mut();
+        // Full-episode dialogue line at index 0 (tests worst-case against naive prefix-max scan).
+        big_sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(10_000_000),
+            "Watermark".to_owned(),
+        ));
+        for i in 1..64_000u32 {
+            let mut ev = AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                "L".to_owned(),
+            );
+            if i % 4 == 0 {
+                // Long comment line spanning to end of file (pruned when inc_comments == false).
+                ev.set_kind(EventKind::Comment);
+                ev.set_end(AssTime::from_cs(10_000_000));
+            }
+            big_sec.push_event(ev);
+        }
+
+        let mut big_idx = AudioInactiveSpanIndex::default();
+        big_idx.rebuild(
+            AudioSpanIndexKey {
+                is_second: false,
+                doc_instance_id: 2,
+                non_text_rev: 0,
+                row_count: 64_000,
+            },
+            &big,
+        );
+
+        let mut out = Vec::with_capacity(64);
+        let cap_before = out.capacity();
+        for step in 0..20i64 {
+            out.clear();
+            let vs = 50_000_000 + step * 5_000;
+            let ve = vs + 4_000;
+            let (nodes, scanned) = big_idx.query(vs, ve, Some(10), false, &mut out);
+            assert!(
+                !out.is_empty() && out.len() <= 8,
+                "expected watermark + ~4 visible lines, got {}",
+                out.len()
+            );
+            assert!(
+                scanned <= 256,
+                "H-18: O(log N + K) query must scan <= 256 entries out of 64k, scanned {scanned}"
+            );
+            assert!(
+                nodes <= 64,
+                "H-18: O(log N + K) query must visit <= 64 tree nodes out of 64k, visited {nodes}"
+            );
+        }
+        assert_eq!(
+            out.capacity(),
+            cap_before,
+            "H-18: steady-state audio scroll queries must perform 0 reallocations on inactive_spans"
+        );
     }
 }
 

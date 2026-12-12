@@ -819,6 +819,7 @@ impl EditorApp {
         self.pending_second_sub_action = None;
         self.shell.style_manager.target_second_sub = false;
         self.second_sub_range_sync_key = None;
+        self.invalidate_audio_inactive_cache();
         self.shell.second_sub_ui.panel_state.cache.clear();
         self.acquire_second_sub_session_lock();
         update_second_sub_dirty_menu_flags(self);
@@ -1370,6 +1371,7 @@ impl EditorApp {
         self.second_sub_close_prompt_open = false;
         self.pending_second_sub_action = None;
         self.second_sub_range_sync_key = None;
+        self.invalidate_audio_inactive_cache();
         self.shell.file_menu.second_sub_dirty = false;
         self.shell.file_menu.second_sub_dirty_label = None;
         self.shell.file_menu.second_sub_has_path = false;

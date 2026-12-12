@@ -384,6 +384,7 @@ struct EditorShell {
     last_fast_play_control_hwnd: isize,
     last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
     pending_numpad_chords: Vec<u32>,
+    detached_numpad_subclass: win32_window::DetachedNumpadSubclassTracker,
     last_global_hotkeys_enabled: Option<bool>,
     last_mem_poll_ns: u64,
     title_scratch: String,
@@ -487,6 +488,7 @@ impl EditorShell {
             last_fast_play_control_hwnd: 0,
             last_fast_play_target: None,
             pending_numpad_chords: Vec::new(),
+            detached_numpad_subclass: win32_window::DetachedNumpadSubclassTracker::default(),
             last_global_hotkeys_enabled: None,
             last_mem_poll_ns: 0,
             title_scratch: String::with_capacity(64),
@@ -738,11 +740,21 @@ impl EditorShell {
             (self.win32_hwnd, main_minimized, ctx.pixels_per_point())
         };
 
-        app_native::set_file_dialog_sibling_hwnd(if detached && !ctx.embed_viewports() {
+        let detached_hwnd = if detached && !ctx.embed_viewports() {
             target_hwnd
         } else {
             0
-        });
+        };
+        let (remove_det, install_det) = self
+            .detached_numpad_subclass
+            .sync(self.win32_hwnd, detached_hwnd);
+        if remove_det != 0 {
+            win32_window::remove_detached_numpad_subclass(remove_det);
+        }
+        if install_det != 0 {
+            win32_window::install_detached_numpad_subclass(install_det);
+        }
+        app_native::set_file_dialog_sibling_hwnd(detached_hwnd);
         let popup_open = egui::Popup::is_any_open(ctx);
         let plan = compute_hdr_sync_plan(
             &self.app,
@@ -1003,6 +1015,10 @@ impl EditorShell {
         self.last_fast_play_target = None;
         win32_window::sync_fast_play_target(None);
         win32_window::set_fast_play_control(None);
+        let prev_det = self.detached_numpad_subclass.take_attached();
+        if prev_det != 0 {
+            win32_window::remove_detached_numpad_subclass(prev_det);
+        }
         if let Some(pb) = self.app.shell.playback.as_mut() {
             pb.pause();
         }
@@ -1152,6 +1168,10 @@ impl EditorShell {
         self.app.shell.prefs_dialog.owner_hwnd = 0;
         app_native::set_file_dialog_owner_hwnd(0);
         app_native::set_file_dialog_sibling_hwnd(0);
+        let prev_det = self.detached_numpad_subclass.take_attached();
+        if prev_det != 0 {
+            win32_window::remove_detached_numpad_subclass(prev_det);
+        }
         if self.win32_hwnd != 0 {
             let _ = win32_window::sync_global_hotkeys(self.win32_hwnd, false);
             win32_window::sync_modal_caption_state(
@@ -1166,6 +1186,10 @@ impl EditorShell {
 
 impl Drop for EditorShell {
     fn drop(&mut self) {
+        let prev_det = self.detached_numpad_subclass.take_attached();
+        if prev_det != 0 {
+            win32_window::remove_detached_numpad_subclass(prev_det);
+        }
         win32_window::sync_fast_play_target(None);
         win32_window::set_fast_play_control(None);
         if let Some(mut audio) = self.app.audio.take() {
@@ -2759,5 +2783,30 @@ mod tests {
         assert!(dv.x >= 0.0 && dv.x + dv.w <= 1920.0);
         assert!(dv.y >= 0.0 && dv.y + dv.h <= 1040.0);
         assert!(!clamp_detached_video_to_monitors(&mut app, &[mon], mon));
+    }
+
+    #[test]
+    fn w19_n21_editor_shell_detached_numpad_tracker_cleans_up_on_redock_and_exit() {
+        let (mut shell, _) = make_test_shell(Vec::new());
+        shell.win32_hwnd = 1001;
+        assert_eq!(
+            shell.detached_numpad_subclass.sync(shell.win32_hwnd, 2002),
+            (0, 2002)
+        );
+        assert_eq!(shell.detached_numpad_subclass.attached_hwnd(), 2002);
+        // Main HWND is never subclassed as detached video.
+        assert_eq!(
+            shell
+                .detached_numpad_subclass
+                .sync(shell.win32_hwnd, shell.win32_hwnd),
+            (2002, 0)
+        );
+        assert_eq!(shell.detached_numpad_subclass.attached_hwnd(), 0);
+        assert_eq!(
+            shell.detached_numpad_subclass.sync(shell.win32_hwnd, 3003),
+            (0, 3003)
+        );
+        assert_eq!(shell.detached_numpad_subclass.take_attached(), 3003);
+        assert_eq!(shell.detached_numpad_subclass.attached_hwnd(), 0);
     }
 }

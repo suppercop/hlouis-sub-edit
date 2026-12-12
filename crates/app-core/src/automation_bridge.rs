@@ -59,6 +59,29 @@ impl AutomationState {
     }
 }
 
+/// Retires a [`BackgroundMacroRunner`] without blocking the UI thread (`H-17`):
+/// if the worker has already finished, drops it inline in `O(1)`; otherwise signals cancellation
+/// and offloads `Drop` to a detached reaper thread so `BackgroundMacroRunner::drop` never stalls
+/// the UI frame.
+fn retire_unfinished_runner(runner: BackgroundMacroRunner) {
+    runner.request_cancel();
+    if runner.is_worker_finished() {
+        drop(runner);
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("hlouis-macro-reaper".to_owned())
+        .spawn(move || drop(runner));
+}
+
+impl Drop for AutomationState {
+    fn drop(&mut self) {
+        if let Some(runner) = self.active_runner.take() {
+            retire_unfinished_runner(runner);
+        }
+    }
+}
+
 pub(crate) fn path_context_for_app(
     current_path: Option<&PathBuf>,
     video_path: Option<&PathBuf>,
@@ -402,7 +425,7 @@ pub fn request_cancel_running_macro(app: &mut EditorApp) {
         runner.request_cancel();
     }
     if let Some(ref flag) = app.automation.active_macro_cancel {
-        flag.store(true, Ordering::Relaxed);
+        flag.store(true, Ordering::Release);
     }
     app.cancel_kara_templater_job();
     if let Some(ref mut prog) = app.shell.auto_running_macro {
@@ -528,7 +551,9 @@ fn resume_lua_dialog(app: &mut EditorApp, submit: bool) -> Result<(), AppError> 
 }
 
 fn clear_running_macro_state(app: &mut EditorApp) {
-    app.automation.active_runner = None;
+    if let Some(runner) = app.automation.active_runner.take() {
+        retire_unfinished_runner(runner);
+    }
     app.automation.active_macro_cancel = None;
     app.automation.active_doc_instance_id = None;
     app.automation.active_start_commit_id = None;
@@ -1198,5 +1223,56 @@ mod w14_6b_unit_tests {
         assert_eq!(app.shell.doc.selection(), [0_usize; 0]);
         assert_eq!(app.shell.grid.model.active_row(), None);
         assert_eq!(app.shell.grid.model.selected_indices(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn w19_h17_cancel_running_macro_returns_without_blocking_ui_thread() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lua_path = tmp.path().join("slow_dialog_macro.lua");
+        std::fs::write(
+            &lua_path,
+            "script_name = 'Slow Dialog'\n\
+             local function run(subs, sel)\n\
+                 aegisub.dialog.display({{class='label', label='wait', x=0, y=0}}, {'OK'})\n\
+                 local t = 0\n\
+                 for i = 1, 50000000 do\n\
+                     t = t + i\n\
+                 end\n\
+             end\n\
+             aegisub.register_macro('Slow Dialog', 'test', run)\n",
+        )
+        .expect("write lua");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        add_script_path(&mut app, &lua_path).expect("add lua");
+        let macro_id = app
+            .automation
+            .host
+            .macros()
+            .iter()
+            .find(|m| m.name == "Slow Dialog")
+            .expect("macro registered")
+            .macro_id
+            .clone();
+
+        start_macro_by_id(&mut app, &macro_id).expect("start macro");
+        // Wait briefly for the worker to enter `aegisub.dialog.display` (or start running).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.shell.dialogs.open != Some(ActiveDialog::AutomationLuaDialog)
+            && std::time::Instant::now() < deadline
+        {
+            poll_running_macro(&mut app).expect("poll");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let t0 = std::time::Instant::now();
+        cancel_running_macro(&mut app);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "H-17: cancel_running_macro must not block on BackgroundMacroRunner::drop (took {elapsed:?})"
+        );
+        assert!(app.automation.active_runner.is_none());
+        assert!(app.shell.auto_running_macro.is_none());
     }
 }
