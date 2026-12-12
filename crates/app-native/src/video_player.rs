@@ -317,6 +317,17 @@ pub struct VideoPlayerHandle {
     join_handle: Option<JoinHandle<()>>,
 }
 
+/// Maps configured `settings.video.provider` preference to [`HybridVideo`]'s fast-open backend.
+#[must_use]
+pub(crate) const fn fast_open_for_video_provider(
+    provider: crate::ProviderPreference,
+) -> media::FastOpen {
+    match provider {
+        crate::ProviderPreference::BestSource => media::FastOpen::Quick,
+        crate::ProviderPreference::FfmpegSource => media::FastOpen::Ffms2,
+    }
+}
+
 impl VideoPlayerHandle {
     /// Spawns the worker thread with an initial ASS script, index preferences, and repaint callback.
     pub fn spawn(
@@ -373,6 +384,33 @@ impl VideoPlayerHandle {
         worker_threads: u32,
         hw_accel_d3d11va: bool,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_prefs_and_provider(
+            initial_ass,
+            idle_preindex_siblings,
+            index_cache_max_mb,
+            ctx,
+            hardware,
+            instant_open,
+            playback_drive,
+            worker_threads,
+            hw_accel_d3d11va,
+            crate::ProviderPreference::BestSource,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub(crate) fn spawn_with_prefs_and_provider(
+        initial_ass: String,
+        idle_preindex_siblings: bool,
+        index_cache_max_mb: u64,
+        ctx: egui::Context,
+        hardware: bool,
+        instant_open: bool,
+        playback_drive: PlaybackDrive,
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
+        video_provider: crate::ProviderPreference,
+    ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let (recycle_tx, recycle_rx) = mpsc::channel();
@@ -409,6 +447,7 @@ impl VideoPlayerHandle {
                     worker_activity,
                     worker_threads,
                     hw_accel_d3d11va,
+                    video_provider,
                 );
             })
             .map_err(|err| anyhow::anyhow!("failed to spawn video worker thread: {err}"))?;
@@ -870,6 +909,7 @@ struct WorkerState {
     hardware_failed: bool,
     worker_threads: u32,
     hw_accel_d3d11va: bool,
+    video_provider: crate::ProviderPreference,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
     display_rotation_deg: i32,
@@ -1101,6 +1141,7 @@ impl WorkerState {
             hardware_failed: false,
             worker_threads: 0,
             hw_accel_d3d11va: true,
+            video_provider: crate::ProviderPreference::BestSource,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
             display_rotation_deg: 0,
@@ -2899,6 +2940,7 @@ fn worker_loop(
     activity: Arc<media::verify_scheduler::VerifyActivity>,
     worker_threads: u32,
     hw_accel_d3d11va: bool,
+    video_provider: crate::ProviderPreference,
 ) {
     let mut state = WorkerState::new(
         initial_ass.to_owned(),
@@ -2911,6 +2953,7 @@ fn worker_loop(
     );
     state.worker_threads = worker_threads;
     state.hw_accel_d3d11va = hw_accel_d3d11va;
+    state.video_provider = video_provider;
     state.pending_ass = Arc::clone(pending_ass);
     state.frame_arrival = Some(Arc::clone(frame_arrival));
 
@@ -3350,6 +3393,7 @@ fn handle_open_video(
         ..Default::default()
     };
     let opts = HybridOptions {
+        fast: fast_open_for_video_provider(state.video_provider),
         bestsource,
         activity: state.instant_open.then(|| Arc::clone(&state.activity)),
         cancel: state.instant_open.then(|| Arc::clone(cancel)),

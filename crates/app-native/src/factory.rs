@@ -11,6 +11,44 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
+/// Preferred media decoder backend parsed from `settings.video.provider` / `settings.audio.provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProviderPreference {
+    /// Prioritize `BestSource` (default: instant `QuickVideo` + cached/background `BestSource`
+    /// for video; cached `BestSourceAudio` -> `StreamingAudio` -> `BestSourceAudio` for audio).
+    #[default]
+    BestSource,
+    /// Prioritize `FFmpegSource` / `FFMS2` (`FastOpen::Ffms2` first for video; `StreamingAudio`
+    /// direct `FFmpeg` decode first for audio before falling back to `BestSourceAudio`).
+    FfmpegSource,
+}
+
+impl ProviderPreference {
+    /// Parses a settings provider name (`"BestSource"`, `"FFmpegSource"`, `"FFMS2"`, etc.),
+    /// defaulting to [`Self::BestSource`] for empty or unrecognized values.
+    #[must_use]
+    pub fn from_setting(name: &str) -> Self {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("ffmpegsource")
+            || trimmed.eq_ignore_ascii_case("ffms2")
+            || trimmed.eq_ignore_ascii_case("ffms")
+        {
+            Self::FfmpegSource
+        } else {
+            Self::BestSource
+        }
+    }
+
+    /// Canonical provider name matching `settings.video.provider` / `settings.audio.provider`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BestSource => "BestSource",
+            Self::FfmpegSource => "FFmpegSource",
+        }
+    }
+}
+
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
 pub struct NativeFactory {
     index_preferences: Option<(bool, u64)>,
@@ -18,6 +56,8 @@ pub struct NativeFactory {
     worker_threads: u32,
     hw_accel_d3d11va: bool,
     spectrum_quality: u8,
+    video_provider: ProviderPreference,
+    audio_provider: ProviderPreference,
     gpu: Option<egui_wgpu::RenderState>,
     gpu_error_flag: Option<Arc<AtomicBool>>,
     audio_control: NativeAudioControl,
@@ -31,6 +71,8 @@ impl Default for NativeFactory {
             worker_threads: 0,
             hw_accel_d3d11va: true,
             spectrum_quality: 1,
+            video_provider: ProviderPreference::BestSource,
+            audio_provider: ProviderPreference::BestSource,
             gpu: None,
             gpu_error_flag: None,
             audio_control: NativeAudioControl::default(),
@@ -65,6 +107,28 @@ impl NativeFactory {
     #[must_use]
     pub const fn hw_accel_d3d11va(&self) -> bool {
         self.hw_accel_d3d11va
+    }
+
+    /// Configures preferred video decoder backend from `settings.video.provider`.
+    pub fn set_video_provider(&mut self, provider: &str) {
+        self.video_provider = ProviderPreference::from_setting(provider);
+    }
+
+    /// Returns the preferred video decoder backend.
+    #[must_use]
+    pub const fn video_provider(&self) -> ProviderPreference {
+        self.video_provider
+    }
+
+    /// Configures preferred audio decoder backend from `settings.audio.provider`.
+    pub fn set_audio_provider(&mut self, provider: &str) {
+        self.audio_provider = ProviderPreference::from_setting(provider);
+    }
+
+    /// Returns the preferred audio decoder backend.
+    #[must_use]
+    pub const fn audio_provider(&self) -> ProviderPreference {
+        self.audio_provider
     }
 
     /// Shares an external `wgpu` uncaptured-error latch so `GpuPreview` checks device health
@@ -202,7 +266,7 @@ impl MediaFactory for NativeFactory {
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open_track_with_gpu_and_error_flag(
+        let video = NativeVideo::open_track_with_gpu_error_flag_and_provider(
             path,
             track,
             ctx,
@@ -214,6 +278,7 @@ impl MediaFactory for NativeFactory {
             self.index_preferences.unwrap_or((false, 2_048)),
             self.worker_threads,
             self.hw_accel_d3d11va,
+            self.video_provider,
         )?;
         Ok(Box::new(video))
     }
@@ -223,13 +288,14 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        let mut audio = NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options_and_provider(
             path,
             -1,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
+            self.audio_provider,
         )?;
         audio.set_spectrum_quality(self.spectrum_quality);
         Ok(Box::new(audio))
@@ -253,13 +319,14 @@ impl MediaFactory for NativeFactory {
         track: i32,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        let mut audio = NativeAudio::stream_track_with_options(
+        let mut audio = NativeAudio::stream_track_with_options_and_provider(
             path,
             track,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
             self.worker_threads,
+            self.audio_provider,
         )?;
         audio.set_spectrum_quality(self.spectrum_quality);
         Ok(Box::new(audio))
@@ -606,5 +673,73 @@ mod tests {
         install_native_file_dialog_hook();
         assert!(ui_dialogs_extra::native_file_dialog_hook().is_some());
         ui_dialogs_extra::set_native_file_dialog_hook(prev);
+    }
+
+    #[test]
+    fn w19_t23_native_factory_wires_video_and_audio_provider_preferences() {
+        assert_eq!(
+            ProviderPreference::from_setting("BestSource"),
+            ProviderPreference::BestSource
+        );
+        assert_eq!(
+            ProviderPreference::from_setting("FFmpegSource"),
+            ProviderPreference::FfmpegSource
+        );
+        assert_eq!(
+            ProviderPreference::from_setting("ffms2"),
+            ProviderPreference::FfmpegSource
+        );
+        assert_eq!(
+            ProviderPreference::from_setting(""),
+            ProviderPreference::BestSource
+        );
+
+        let mut factory = NativeFactory::new();
+        assert_eq!(factory.video_provider(), ProviderPreference::BestSource);
+        assert_eq!(factory.audio_provider(), ProviderPreference::BestSource);
+        assert_eq!(
+            crate::video_player::fast_open_for_video_provider(ProviderPreference::BestSource),
+            media::FastOpen::Quick
+        );
+        assert_eq!(
+            crate::video_player::fast_open_for_video_provider(ProviderPreference::FfmpegSource),
+            media::FastOpen::Ffms2
+        );
+
+        factory.set_video_provider("FFmpegSource");
+        factory.set_audio_provider("FFmpegSource");
+        assert_eq!(factory.video_provider(), ProviderPreference::FfmpegSource);
+        assert_eq!(factory.audio_provider(), ProviderPreference::FfmpegSource);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = egui::Context::default();
+        let video = NativeVideo::open_track_with_gpu_error_flag_and_provider(
+            &dir.path().join("missing.mkv"),
+            -1,
+            &ctx,
+            String::new(),
+            Arc::default(),
+            None,
+            None,
+            true,
+            (false, 2_048),
+            factory.worker_threads(),
+            factory.hw_accel_d3d11va(),
+            factory.video_provider(),
+        )
+        .expect("open video with provider");
+        assert_eq!(video.video_provider(), ProviderPreference::FfmpegSource);
+
+        let audio = NativeAudio::stream_track_with_options_and_provider(
+            &dir.path().join("missing.mkv"),
+            -1,
+            &ctx,
+            NativeAudioControl::new(),
+            160,
+            0,
+            factory.audio_provider(),
+        )
+        .expect("open audio with provider");
+        assert_eq!(audio.audio_provider(), ProviderPreference::FfmpegSource);
     }
 }

@@ -19,8 +19,9 @@ pub use audio::NativeAudio;
 pub use audio_control::{NativeAudioControl, spatial_mode_to_audio_out};
 pub use audio_out::SpatialMode;
 pub use factory::{
-    NativeFactory, NativeFileDialogs, install_native_file_dialog_hook, pick_folder_with_owner,
-    probe_audio_tracks, set_file_dialog_owner_hwnd, set_file_dialog_sibling_hwnd,
+    NativeFactory, NativeFileDialogs, ProviderPreference, install_native_file_dialog_hook,
+    pick_folder_with_owner, probe_audio_tracks, set_file_dialog_owner_hwnd,
+    set_file_dialog_sibling_hwnd,
 };
 pub use fonts::{LibassRenderer, NativeFontProvider};
 pub use reaper::shutdown_and_drain;
@@ -86,6 +87,8 @@ pub fn native_editor_with_gpu_control_and_error_flag(
     let mut problems = Vec::new();
     let control = NativeAudioControl::new();
     let mut factory = NativeFactory::with_gpu_and_control(gpu, control.clone());
+    factory.set_video_provider(&app.shell.settings.video.provider);
+    factory.set_audio_provider(&app.shell.settings.audio.provider);
     if let Some(flag) = gpu_error_flag {
         factory.set_gpu_error_flag(flag);
     }

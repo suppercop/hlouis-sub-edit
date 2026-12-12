@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $isMain = ("${{ github.ref }}" -eq "refs/heads/main") -or ("${{ github.event_name }}" -eq "workflow_dispatch")
+          $isMain = ("${{ github.ref }}" -eq "refs/heads/main")
           $baseRef = "${{ github.event.pull_request.base.ref }}"
           if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
 
@@ -125,6 +125,9 @@ jobs:
               $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
                   $baseSha = "${{ github.event.pull_request.base.sha }}"
+              }
+              if ([string]::IsNullOrWhiteSpace($baseSha)) {
+                  $baseSha = (git rev-parse "origin/$baseRef" 2>$null | Select-Object -First 1)
               }
               # If docs-only commits landed on main after the last CI run, the last code-touching commit
               # at or before baseSha has identical Rust code and holds the cached main bench executables.

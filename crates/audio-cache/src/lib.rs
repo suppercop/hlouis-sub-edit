@@ -653,11 +653,91 @@ impl<S: PcmSample> AudioCache<S> {
     }
 
     /// Current total frame capacity of the cache (grows if real decoded audio exceeds the
-    /// initial header estimate).
+    /// initial header estimate, and shrinks to the exact decoded length via
+    /// [`Self::set_exact_total_frames`] on EOF).
     #[inline]
     #[must_use]
     pub fn total_frames(&self) -> u64 {
         self.total_frames.load(Ordering::Acquire)
+    }
+
+    /// Sets the exact decoded total frame length of the cache (for example on VBR container EOF
+    /// when the initial header duration overestimated the actual decoded sample count).
+    ///
+    /// Unlike block writes (which only grow [`Self::total_frames`]), this method may shrink
+    /// `total_frames`, releasing any cached blocks strictly past `exact_frames` and clamping
+    /// [`Self::sequential_frontier`] so readers and audio playback stop cleanly at EOF without
+    /// reading trailing zero padding.
+    ///
+    /// # Errors
+    /// Returns [`AudioCacheError::InvalidConfig`] if `exact_frames` exceeds the maximum block
+    /// index, or [`AudioCacheError::LockPoisoned`] if the cache lock is poisoned.
+    pub fn set_exact_total_frames(&self, exact_frames: u64) -> Result<(), AudioCacheError> {
+        let bf = self.config.block_frames as u64;
+        let needed_blocks_u64 = exact_frames.div_ceil(bf).max(1);
+        if needed_blocks_u64 >= u64::from(LRU_NONE) {
+            return Err(AudioCacheError::InvalidConfig(
+                "total_frames exceeds maximum block index",
+            ));
+        }
+        let keep_slots = usize::try_from(needed_blocks_u64)
+            .map_err(|_| AudioCacheError::InvalidConfig("total_frames exceeds address space"))?;
+        let live_blocks = if exact_frames == 0 { 0 } else { keep_slots };
+
+        let mut dropped_buffers: Vec<Box<[S]>> = Vec::new();
+        {
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|_| AudioCacheError::LockPoisoned)?;
+
+            if live_blocks < inner.slots.len() {
+                for idx in live_blocks..inner.slots.len() {
+                    if inner.slots[idx].spilling {
+                        inner.set_spilling(idx, false);
+                    }
+                    inner.lru_unlink(idx);
+                    *inner.slots[idx].referenced.get_mut() = false;
+                    if let Some(data) = inner.slots[idx].data.take() {
+                        inner.ram_bytes = inner.ram_bytes.saturating_sub(data.len() * S::BYTES);
+                        dropped_buffers.push(data);
+                    }
+                    if inner.slots[idx].on_disk && inner.slots[idx].spilled_bytes > 0 {
+                        inner.spilled_bytes = inner
+                            .spilled_bytes
+                            .saturating_sub(inner.slots[idx].spilled_bytes as u64);
+                    }
+                    inner.slots[idx].on_disk = false;
+                    inner.slots[idx].spilled_bytes = 0;
+                    inner.slots[idx].state = BlockState::Empty;
+                    inner.slots[idx].revision = inner.revision_clock;
+                    inner.revision_clock = inner.revision_clock.wrapping_add(1);
+                }
+                self.spilled_bytes
+                    .store(inner.spilled_bytes, Ordering::Release);
+                if keep_slots < inner.slots.len() {
+                    inner.slots.truncate(keep_slots);
+                }
+            }
+
+            inner.total_frames = exact_frames;
+            self.total_frames.store(exact_frames, Ordering::Release);
+
+            let max_full_blocks = usize::try_from(exact_frames / bf).unwrap_or(usize::MAX);
+            if inner.sequential_frontier_block > max_full_blocks {
+                inner.sequential_frontier_block = max_full_blocks;
+            }
+            let full_end = (inner.sequential_frontier_block as u64).saturating_mul(bf);
+            let tail_exact = inner
+                .slots
+                .get(inner.sequential_frontier_block)
+                .filter(|s| s.state == BlockState::Exact)
+                .map_or(0, |s| self.slot_frames(s));
+            let frontier = full_end.saturating_add(tail_exact).min(exact_frames);
+            self.sequential_frontier.store(frontier, Ordering::Release);
+        }
+        drop(dropped_buffers);
+        Ok(())
     }
 
     /// Number of contiguous exact audio frames filled from frame 0.
@@ -2554,5 +2634,68 @@ mod tests {
                 "spill file should have FILE_ATTRIBUTE_SPARSE_FILE"
             );
         }
+    }
+
+    #[test]
+    fn w19_t21_set_exact_total_frames_shrinks_overestimated_vbr_and_stops_zero_padding() {
+        let bf = 256usize;
+        // Simulate a VBR container whose header overestimated 4 full blocks (1024 frames)
+        // when the actual decoded stream ended after 1 full block + 60 frames (316 frames).
+        let mut cfg = AudioCacheConfig::new(48_000, 2, (bf * 4) as u64, 1 << 20);
+        cfg.block_frames = bf;
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        cache
+            .put_block(0, vec![111i16; bf * 2].into_boxed_slice())
+            .expect("block 0");
+        cache
+            .put_block(1, vec![222i16; 60 * 2].into_boxed_slice())
+            .expect("partial block 1");
+        // Also populate a stale provisional block beyond EOF to verify RAM + slot cleanup.
+        cache
+            .put_block_with_state(
+                3,
+                vec![333i16; bf * 2].into_boxed_slice(),
+                BlockState::Provisional,
+            )
+            .expect("provisional past eof");
+
+        let exact = (bf + 60) as u64;
+        assert_eq!(cache.total_frames(), (bf * 4) as u64);
+
+        cache
+            .set_exact_total_frames(exact)
+            .expect("shrink to exact EOF");
+
+        assert_eq!(cache.total_frames(), exact);
+        assert_eq!(cache.sequential_frontier(), exact);
+        assert_eq!(cache.block_state(3).expect("state 3"), BlockState::Empty);
+        assert_eq!(
+            cache.ram_bytes().expect("ram"),
+            (bf + 60) * 2 * std::mem::size_of::<i16>()
+        );
+
+        // Reading straddling EOF returns ONLY the real remaining frames (no trailing zeros).
+        let mut tail = [999i16; 20 * 2];
+        let got = cache.read_frames(exact - 5, &mut tail).expect("read tail");
+        assert_eq!(got, 5);
+        assert!(tail[..10].iter().all(|&s| s == 222));
+
+        // Reading at or past exact EOF returns 0 frames.
+        let mut past = [999i16; 8 * 2];
+        assert_eq!(cache.read_frames(exact, &mut past).expect("read eof"), 0);
+        assert!(!cache.has_range(exact, 1).expect("has_range eof"));
+        assert!(
+            cache
+                .has_range(0, usize::try_from(exact).expect("exact"))
+                .expect("has_range valid")
+        );
+
+        // Shrinking to 0 clears all cached blocks and reports 0 frames.
+        cache.set_exact_total_frames(0).expect("shrink to 0");
+        assert_eq!(cache.total_frames(), 0);
+        assert_eq!(cache.sequential_frontier(), 0);
+        assert_eq!(cache.ram_bytes().expect("ram 0"), 0);
+        assert_eq!(cache.read_frames(0, &mut past).expect("read 0"), 0);
     }
 }

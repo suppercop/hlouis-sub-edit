@@ -52,6 +52,75 @@ function Get-CrateNameFromPackageId {
     return $PackageId
 }
 
+function Get-BenchTargetsFromToml {
+    param([string]$RawToml)
+    $crateName = ""
+    if ($RawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
+        $crateName = $Matches[1]
+    }
+    if ([string]::IsNullOrWhiteSpace($crateName)) {
+        return @()
+    }
+    $targets = @()
+    $blocks = [regex]::Split($RawToml, '(?m)^\s*\[\[bench\]\]\s*$')
+    for ($i = 1; $i -lt $blocks.Count; $i++) {
+        $section = ($blocks[$i] -split '(?m)^\s*\[', 2)[0]
+        if ($section -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
+            $targets += "${crateName}::$($Matches[1])"
+        }
+    }
+    return @($targets)
+}
+
+function Get-BaseBenchCatalog {
+    param([string]$CommitRef)
+    $crates = New-Object System.Collections.Generic.HashSet[string]
+    $targets = New-Object System.Collections.Generic.HashSet[string]
+    $files = @(git ls-tree -r --name-only $CommitRef -- "crates" 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        return [PSCustomObject]@{ crates = $crates; targets = $targets; ok = $false }
+    }
+
+    $autoBenchFilesByDir = @{}
+    foreach ($f in $files) {
+        if ($f -match '^crates/([^/]+)/benches/([^/]+)\.rs$') {
+            $dirName = $Matches[1]
+            $stem = $Matches[2]
+            if (-not $autoBenchFilesByDir.ContainsKey($dirName)) {
+                $autoBenchFilesByDir[$dirName] = @()
+            }
+            $autoBenchFilesByDir[$dirName] += $stem
+        }
+    }
+
+    foreach ($f in $files) {
+        if ($f -notmatch '^crates/([^/]+)/Cargo\.toml$') { continue }
+        $dirName = $Matches[1]
+        $rawLines = @(git show "${CommitRef}:${f}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $rawLines.Count -eq 0) { continue }
+        $rawToml = $rawLines -join "`n"
+        if ($rawToml -notmatch '(?m)^\s*name\s*=\s*"([^"]+)"') { continue }
+        $crateName = $Matches[1]
+
+        $foundTarget = $false
+        foreach ($tKey in @(Get-BenchTargetsFromToml -RawToml $rawToml)) {
+            [void]$targets.Add($tKey)
+            $foundTarget = $true
+        }
+        $autoDisabled = ($rawToml -match '(?m)^\s*autobenches\s*=\s*false\b')
+        if (-not $autoDisabled -and $autoBenchFilesByDir.ContainsKey($dirName)) {
+            foreach ($stem in @($autoBenchFilesByDir[$dirName])) {
+                [void]$targets.Add("${crateName}::${stem}")
+                $foundTarget = $true
+            }
+        }
+        if ($foundTarget) {
+            [void]$crates.Add($crateName)
+        }
+    }
+    return [PSCustomObject]@{ crates = $crates; targets = $targets; ok = $true }
+}
+
 function Build-BenchManifest {
     param(
         [string[]]$CargoPkgArgs,
@@ -443,16 +512,22 @@ try {
         }
     } else {
         # PR mode: ALWAYS measure main and PR on THIS SAME RUNNER from Pass 1.
-        # On cache HIT we skip the fat-LTO base build and run the cached main bench executables directly
-        # on this runner (avoiding cross-runner baseline skew that caused hundreds of false +20-100% rows).
+        # On cache HIT we skip the fat-LTO base build for cached targets and run the cached main
+        # executables directly on this runner. Any target missing from a partial cache that DID
+        # exist at BaseSha is built from a detached BaseSha worktree instead of being misclassified
+        # as NO_BASELINE.
+        $resolvedBase = $BaseSha
+        if ([string]::IsNullOrWhiteSpace($resolvedBase)) { $resolvedBase = "origin/$BaseRef" }
+        $null = git cat-file -e "$resolvedBase^{commit}" 2>$null
+        if ($LASTEXITCODE -ne 0) { $resolvedBase = "origin/$BaseRef" }
+
         $cacheManifestPath = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir)) { Join-Path $BaseCacheDir "manifest.json" } else { "" }
-        $usedBaseCache = $false
+        $cachedExeByKey = @{}
 
         if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir) -and (Test-Path $cacheManifestPath)) {
             $cachedRaw = Get-Content -Raw $cacheManifestPath
             $cachedManifest = if (-not [string]::IsNullOrWhiteSpace($cachedRaw)) { $cachedRaw | ConvertFrom-Json } else { $null }
             $cachedBenchmarks = Get-OptionalProperty $cachedManifest "benchmarks"
-            $cachedExeByKey = @{}
             if ($null -ne $cachedBenchmarks) {
                 foreach ($prop in $cachedBenchmarks.PSObject.Properties) {
                     $cName = [string](Get-OptionalProperty $prop.Value "crate")
@@ -477,26 +552,60 @@ try {
                     }
                 }
             }
+        }
 
-            if ($cachedExeByKey.Count -gt 0) {
-                Write-Host "Shard ${ShardId}: HIT main bench cache at '$BaseCacheDir' (skipping base fat-LTO build; running cached main exes on THIS runner)."
-                $usedBaseCache = $true
-                $ranKeys = New-Object System.Collections.Generic.HashSet[string]
-                foreach ($item in $curManifest.executables) {
-                    $key = "$($item.crate)::$($item.target)"
-                    if ($cachedExeByKey.ContainsKey($key) -and $ranKeys.Add($key)) {
+        $ranKeys = New-Object System.Collections.Generic.HashSet[string]
+        $missingKeys = New-Object System.Collections.Generic.HashSet[string]
+        $missingItems = @()
+
+        if ($cachedExeByKey.Count -gt 0) {
+            Write-Host "Shard ${ShardId}: checking main bench cache at '$BaseCacheDir' ($($cachedExeByKey.Count) cached target(s))."
+            foreach ($item in $curManifest.executables) {
+                $key = "$($item.crate)::$($item.target)"
+                if ($cachedExeByKey.ContainsKey($key)) {
+                    if ($ranKeys.Add($key)) {
                         $cachedItem = $cachedExeByKey[$key]
                         Write-Host "Running cached main bench on this runner: $($cachedItem.crate) :: $($cachedItem.target)"
                         Invoke-BenchExe -ExePath $cachedItem.exe -Baseline "main" -CriterionHome $criterionDir
-                    } else {
-                        Write-Host "No cached main executable for '$key' (new crate/target in PR)."
                     }
+                } elseif ($missingKeys.Add($key)) {
+                    $missingItems += $item
+                }
+            }
+        } else {
+            foreach ($item in $curManifest.executables) {
+                $key = "$($item.crate)::$($item.target)"
+                if ($missingKeys.Add($key)) {
+                    $missingItems += $item
                 }
             }
         }
 
-        if (-not $usedBaseCache) {
-            Write-Host "Shard ${ShardId}: MISS main bench cache; falling back to same-runner base worktree build & run (reusing shared Cargo target for registry deps)."
+        $needBuildItems = @()
+        $needBuildKeySet = New-Object System.Collections.Generic.HashSet[string]
+        $needBuildCrateSet = New-Object System.Collections.Generic.HashSet[string]
+
+        if ($missingItems.Count -gt 0) {
+            $baseCatalog = Get-BaseBenchCatalog -CommitRef $resolvedBase
+            foreach ($item in $missingItems) {
+                $key = "$($item.crate)::$($item.target)"
+                if ((-not $baseCatalog.ok) -or $baseCatalog.targets.Contains($key)) {
+                    $needBuildItems += $item
+                    [void]$needBuildKeySet.Add($key)
+                    [void]$needBuildCrateSet.Add([string]$item.crate)
+                } else {
+                    Write-Host "No baseline executable for '$key' (new crate/target not present at $resolvedBase -> NO_BASELINE)."
+                }
+            }
+        }
+
+        if ($needBuildItems.Count -gt 0) {
+            if ($ranKeys.Count -gt 0) {
+                $missingList = @($needBuildKeySet) -join ", "
+                Write-Host "Shard ${ShardId}: PARTIAL main bench cache hit ($($ranKeys.Count) cached); building $($needBuildItems.Count) missing baseline target(s) from ${resolvedBase}: $missingList"
+            } else {
+                Write-Host "Shard ${ShardId}: MISS main bench cache; falling back to same-runner base worktree build & run (reusing shared Cargo target for registry deps)."
+            }
             $parentDir = Split-Path -Parent $repoRoot
             $baseWorktree = Join-Path $parentDir "base-bench-wt-s$ShardId"
             $baseBinStash = Join-Path $parentDir "base-bench-bins-s$ShardId"
@@ -535,11 +644,6 @@ try {
             }
             $curManifest | ConvertTo-Json -Depth 5 | Set-Content -Path $curManifestPath -Encoding UTF8
 
-            $resolvedBase = $BaseSha
-            if ([string]::IsNullOrWhiteSpace($resolvedBase)) { $resolvedBase = "origin/$BaseRef" }
-            $null = git cat-file -e "$resolvedBase^{commit}" 2>$null
-            if ($LASTEXITCODE -ne 0) { $resolvedBase = "origin/$BaseRef" }
-
             if (Test-Path $baseWorktree) {
                 git worktree remove --force $baseWorktree 2>$null
                 if (Test-Path $baseWorktree) { Remove-Item -Recurse -Force $baseWorktree }
@@ -559,30 +663,23 @@ try {
                     }
                 }
 
-                # Filter PR package list to crates that exist with [[bench]] in the base commit.
-                $basePkgArgs = @()
-                if ($pkgArgList -contains "--workspace") {
-                    $basePkgArgs = @("--workspace")
-                } else {
-                    $baseBenchPkgs = New-Object System.Collections.Generic.HashSet[string]
-                    foreach ($toml in Get-ChildItem -Path (Join-Path $baseWorktree "crates") -Filter "Cargo.toml" -Depth 1) {
-                        $rawToml = Get-Content -Raw $toml.FullName
-                        if ($rawToml -notmatch '\[\[bench\]\]') { continue }
-                        if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
-                            [void]$baseBenchPkgs.Add($Matches[1])
-                        }
+                # Filter missing crate list against crates that exist with [[bench]] in the base commit.
+                $baseBenchPkgs = New-Object System.Collections.Generic.HashSet[string]
+                foreach ($toml in Get-ChildItem -Path (Join-Path $baseWorktree "crates") -Filter "Cargo.toml" -Depth 1) {
+                    $rawToml = Get-Content -Raw $toml.FullName
+                    $hasBenchDir = Test-Path (Join-Path $toml.Directory.FullName "benches")
+                    if (($rawToml -notmatch '\[\[bench\]\]') -and (-not $hasBenchDir)) { continue }
+                    if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
+                        [void]$baseBenchPkgs.Add($Matches[1])
                     }
-                    for ($i = 0; $i -lt $pkgArgList.Count; $i++) {
-                        if ($pkgArgList[$i] -eq "-p" -and ($i + 1) -lt $pkgArgList.Count) {
-                            $pkg = $pkgArgList[$i + 1]
-                            if ($baseBenchPkgs.Contains($pkg)) {
-                                $basePkgArgs += "-p"
-                                $basePkgArgs += $pkg
-                            } else {
-                                Write-Host "Skipping new crate '$pkg' in base worktree (not present with [[bench]] at $resolvedBase)."
-                            }
-                            $i++
-                        }
+                }
+                $basePkgArgs = @()
+                foreach ($pkg in @($needBuildCrateSet | Sort-Object)) {
+                    if ($baseBenchPkgs.Contains($pkg)) {
+                        $basePkgArgs += "-p"
+                        $basePkgArgs += $pkg
+                    } else {
+                        Write-Host "Skipping new crate '$pkg' in base worktree (not present with [[bench]] at $resolvedBase)."
                     }
                 }
 
@@ -592,6 +689,10 @@ try {
                     New-Item -ItemType Directory -Force -Path $baseBinStash | Out-Null
                     $stashByAbs = @{}
                     foreach ($item in $baseManifest.executables) {
+                        $bKey = "$($item.crate)::$($item.target)"
+                        if (-not $needBuildKeySet.Contains($bKey)) {
+                            continue
+                        }
                         Write-Host "Running base bench: $($item.crate) :: $($item.target)"
                         Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $criterionDir
                         $ext = [System.IO.Path]::GetExtension($item.exe)
@@ -601,10 +702,12 @@ try {
                     }
                     foreach ($k in $baseManifest.benchmarks.Keys) {
                         $e = $baseManifest.benchmarks[$k]
-                        $baseManifestMap[$k] = [PSCustomObject]@{
-                            crate  = $e.crate
-                            target = $e.target
-                            exe    = $stashByAbs[$e.exe]
+                        if ($stashByAbs.ContainsKey($e.exe)) {
+                            $baseManifestMap[$k] = [PSCustomObject]@{
+                                crate  = $e.crate
+                                target = $e.target
+                                exe    = $stashByAbs[$e.exe]
+                            }
                         }
                     }
                 } else {
@@ -616,6 +719,8 @@ try {
                 }
                 git worktree remove --force $baseWorktree 2>$null
             }
+        } elseif ($ranKeys.Count -gt 0) {
+            Write-Host "Shard ${ShardId}: FULL main bench cache hit ($($ranKeys.Count) cached target(s); 0 base builds needed)."
         }
 
         # Run PR benches on THIS same runner.
