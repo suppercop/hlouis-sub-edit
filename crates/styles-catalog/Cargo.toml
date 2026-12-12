@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+autosave = { path = "../autosave" }
 thiserror.workspace = true
 
 [dev-dependencies]

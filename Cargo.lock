@@ -4799,6 +4799,7 @@ name = "styles-catalog"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "autosave",
  "criterion",
  "tempfile",
  "thiserror 2.0.21",

@@ -512,8 +512,8 @@ impl SceneDetector {
             self.pending_candidate = None;
             self.pending_age = 0;
             if frame_index < self.last_keyframe {
-                self.last_keyframe = frame_index;
-                self.keyframes.retain(|&k| k < frame_index);
+                self.keyframes.retain(|&k| k < frame_index || k == 0);
+                self.last_keyframe = self.keyframes.last().copied().unwrap_or(0);
             }
             self.reset_rolling_sad();
         }
@@ -557,6 +557,9 @@ impl SceneDetector {
                 actual_h: req_work_h,
             })
         } else {
+            self.src_w = width;
+            self.src_h = height;
+            self.has_full_src = true;
             Ok(())
         }
     }
@@ -675,6 +678,10 @@ impl SceneDetector {
                     self.last_keyframe = frame_idx;
                 }
                 c
+            } else if frame_idx == 0 && self.keyframes.first() != Some(&0) {
+                self.keyframes.insert(0, 0);
+                self.last_keyframe = 0;
+                Some(0)
             } else {
                 None
             };
