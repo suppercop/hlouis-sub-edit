@@ -1107,8 +1107,8 @@ impl AudioPanelState {
         self.last_computed_columns = 0;
         if let Some(result) = self.spectrum_worker.poll_latest() {
             self.ring_head = 0;
-            self.last_computed_columns = result.image.size[0];
-            self.total_computed_columns += result.image.size[0] as u64;
+            self.last_computed_columns = result.image.resolution()[0];
+            self.total_computed_columns += result.image.resolution()[0] as u64;
             self.texture_uploads += 1;
             if let Some(texture) = &mut self.texture {
                 texture.set(result.image, TextureOptions::NEAREST);
@@ -2260,11 +2260,7 @@ pub fn show_audio_panel_with_snap(
                             if second_w == 0 {
                                 state.partial_pixel_buf.truncate(strip_total);
                                 let pixels = std::mem::take(&mut state.partial_pixel_buf);
-                                let img = ColorImage {
-                                    size: [d, tex_h],
-                                    source_size: Vec2::new(d as f32, tex_h as f32),
-                                    pixels,
-                                };
+                                let img = ColorImage::new([d, tex_h], pixels);
                                 tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
                             } else {
                                 let mut p1 = Vec::with_capacity(first_w * tex_h);
@@ -2280,20 +2276,12 @@ pub fn show_audio_panel_with_snap(
                                 }
                                 tex.set_partial(
                                     [write_x, 0],
-                                    ColorImage {
-                                        size: [first_w, tex_h],
-                                        source_size: Vec2::new(first_w as f32, tex_h as f32),
-                                        pixels: p1,
-                                    },
+                                    ColorImage::new([first_w, tex_h], p1),
                                     TextureOptions::NEAREST,
                                 );
                                 tex.set_partial(
                                     [0, 0],
-                                    ColorImage {
-                                        size: [second_w, tex_h],
-                                        source_size: Vec2::new(second_w as f32, tex_h as f32),
-                                        pixels: p2,
-                                    },
+                                    ColorImage::new([second_w, tex_h], p2),
                                     TextureOptions::NEAREST,
                                 );
                             }
@@ -2512,11 +2500,7 @@ pub fn show_audio_panel_with_snap(
                         } else {
                             std::mem::take(&mut state.pixel_buf)
                         };
-                        let img = ColorImage {
-                            size: [tex_w, tex_h],
-                            source_size: Vec2::new(tex_w as f32, tex_h as f32),
-                            pixels: upload_pixels,
-                        };
+                        let img = ColorImage::new([tex_w, tex_h], upload_pixels);
                         if let Some(ref mut tex) = state.texture {
                             tex.set(img, TextureOptions::NEAREST);
                         } else {
@@ -6148,11 +6132,7 @@ fn upload_spectrum_ring_strip(
             .iter()
             .map(|c| Color32::from_rgb(c.r, c.g, c.b))
             .collect();
-        let img = ColorImage {
-            size: [d, tex_h],
-            source_size: Vec2::new(d as f32, tex_h as f32),
-            pixels,
-        };
+        let img = ColorImage::new([d, tex_h], pixels);
         tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
     } else {
         let mut p1 = Vec::with_capacity(first_w.saturating_mul(tex_h));
@@ -6172,20 +6152,12 @@ fn upload_spectrum_ring_strip(
         }
         tex.set_partial(
             [write_x, 0],
-            ColorImage {
-                size: [first_w, tex_h],
-                source_size: Vec2::new(first_w as f32, tex_h as f32),
-                pixels: p1,
-            },
+            ColorImage::new([first_w, tex_h], p1),
             TextureOptions::NEAREST,
         );
         tex.set_partial(
             [0, 0],
-            ColorImage {
-                size: [second_w, tex_h],
-                source_size: Vec2::new(second_w as f32, tex_h as f32),
-                pixels: p2,
-            },
+            ColorImage::new([second_w, tex_h], p2),
             TextureOptions::NEAREST,
         );
     }
@@ -6222,11 +6194,7 @@ pub(crate) fn write_spectrum_ring_strip(
             }
         }
         if let Some(tex) = tex {
-            let img = ColorImage {
-                size: [d, tex_h],
-                source_size: Vec2::new(d as f32, tex_h as f32),
-                pixels,
-            };
+            let img = ColorImage::new([d, tex_h], pixels);
             tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
         }
     } else {
@@ -6259,20 +6227,12 @@ pub(crate) fn write_spectrum_ring_strip(
         if let Some(tex) = tex {
             tex.set_partial(
                 [write_x, 0],
-                ColorImage {
-                    size: [first_w, tex_h],
-                    source_size: Vec2::new(first_w as f32, tex_h as f32),
-                    pixels: p1,
-                },
+                ColorImage::new([first_w, tex_h], p1),
                 TextureOptions::NEAREST,
             );
             tex.set_partial(
                 [0, 0],
-                ColorImage {
-                    size: [second_w, tex_h],
-                    source_size: Vec2::new(second_w as f32, tex_h as f32),
-                    pixels: p2,
-                },
+                ColorImage::new([second_w, tex_h], p2),
                 TextureOptions::NEAREST,
             );
         }

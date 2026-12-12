@@ -2418,12 +2418,12 @@ mod tests {
     use theme::{BaseTheme, ThemeSpec};
 
     fn extract_slot_pixels(img: &ColorImage, slot: usize, slot_px: usize) -> Vec<egui::Color32> {
-        let atlas_w = img.size[0];
+        let atlas_w = img.resolution()[0];
         let mut out = Vec::with_capacity(slot_px * slot_px);
         let x0 = slot * slot_px;
         for y in 0..slot_px {
             let row = y * atlas_w + x0;
-            out.extend_from_slice(&img.pixels[row..row + slot_px]);
+            out.extend_from_slice(&img.pixels()[row..row + slot_px]);
         }
         out
     }
@@ -2451,7 +2451,7 @@ mod tests {
             let pal = theme::palette(spec);
             for slot_px in [16usize, 24, 32] {
                 let atlas = build_menu_icon_atlas(slot_px, &pal);
-                assert_eq!(atlas.size, [slot_px * MENU_ICON_COUNT, slot_px]);
+                assert_eq!(atlas.resolution(), [slot_px * MENU_ICON_COUNT, slot_px]);
                 let mut seen: HashSet<Vec<egui::Color32>> = HashSet::with_capacity(MENU_ICON_COUNT);
                 for icon in MenuIcon::ALL {
                     let pixels = extract_slot_pixels(&atlas, icon.slot_index(), slot_px);
@@ -2474,8 +2474,11 @@ mod tests {
     fn padded_menu_atlas_fits_gpu_2048_limit_and_has_disjoint_uvs() {
         let pal = theme::palette(ThemeSpec::Dark);
         let img = build_menu_icon_atlas_padded(36, 2, &pal);
-        assert!(img.size[0] <= 2048 && img.size[1] <= 2048);
-        assert_eq!(img.size, [MENU_ATLAS_COLS * 40, MENU_ATLAS_ROWS * 40]);
+        assert!(img.resolution()[0] <= 2048 && img.resolution()[1] <= 2048);
+        assert_eq!(
+            img.resolution(),
+            [MENU_ATLAS_COLS * 40, MENU_ATLAS_ROWS * 40]
+        );
         let uv0 = MenuIcon::NewSubtitles.uv_inset(40);
         let uv1 = MenuIcon::DeleteLines.uv_inset(40);
         assert!(uv0.max.x < uv1.min.x || uv0.max.y < uv1.min.y);

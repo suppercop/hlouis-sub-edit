@@ -405,8 +405,24 @@ fn show_encoding_list_and_preview(
                 }
             });
     });
+    double_clicked
+}
+
+fn show_encoding_warning_slot(
+    ui: &mut Ui,
+    lossy_pending: bool,
+    preview_had_errors: bool,
+    catalog: &Catalog,
+) {
     ui.allocate_ui(egui::Vec2::new(ui.available_width(), 18.0), |ui| {
-        if state.preview_had_errors {
+        if lossy_pending {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                catalog.get("dlg-encoding-confirm-lossy").unwrap_or(
+                    "Decoding produced replacement characters — click OK again to open anyway.",
+                ),
+            );
+        } else if preview_had_errors {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 catalog
@@ -415,8 +431,6 @@ fn show_encoding_list_and_preview(
             );
         }
     });
-
-    double_clicked
 }
 
 /// Renders the "Choose Encoding" dialog into `ui`.
@@ -481,14 +495,7 @@ pub fn show_choose_encoding(
         .ctx()
         .data(|d| d.get_temp::<String>(lossy_id))
         .is_some_and(|enc| enc.eq_ignore_ascii_case(&state.selected_encoding));
-    if lossy_pending {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            catalog.get("dlg-encoding-confirm-lossy").unwrap_or(
-                "Decoding produced replacement characters — click OK again to open anyway.",
-            ),
-        );
-    } else {
+    if !lossy_pending {
         ui.ctx().data_mut(|d| {
             let prev = d.get_temp::<String>(lossy_id);
             if prev.is_some_and(|p| !p.eq_ignore_ascii_case(&state.selected_encoding)) {
@@ -496,6 +503,7 @@ pub fn show_choose_encoding(
             }
         });
     }
+    show_encoding_warning_slot(ui, lossy_pending, state.preview_had_errors, catalog);
 
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");

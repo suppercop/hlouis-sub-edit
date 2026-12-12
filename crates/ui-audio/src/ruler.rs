@@ -9,7 +9,7 @@ use super::{AudioPanelState, align_up_ms, blend_color, shade_color};
 use audio_view::compute_ruler_ticks;
 use egui::{
     Color32, ColorImage, FontId, Pos2, Rect, Shape, TextureFilter, TextureOptions, TextureWrapMode,
-    Ui, Vec2,
+    Ui,
 };
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -178,11 +178,7 @@ fn ensure_ruler_tile_texture(
         t = next_t;
     }
 
-    let img = ColorImage {
-        size: [tile_w, tile_h],
-        source_size: Vec2::new(tile_w as f32, tile_h as f32),
-        pixels: state.ruler_pixel_buf.clone(),
-    };
+    let img = ColorImage::new([tile_w, tile_h], state.ruler_pixel_buf.clone());
     if let Some(ref mut tex) = state.ruler_texture {
         tex.set(img, REPEAT_NEAREST);
     } else {
@@ -508,12 +504,15 @@ mod tests {
         state.viewport.ms_per_px = 10.0;
         state.viewport.scroll_ms = 0.0;
         let mut pal = theme::palette(theme::ThemeSpec::Dark);
-        let ruler_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 16.8));
+        let ruler_rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(600.0, 16.8));
 
         let run_ruler = |st: &mut AudioPanelState, palette: &Palette| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 40.0))),
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::Vec2::new(640.0, 40.0),
+                    )),
                     ..Default::default()
                 },
                 |ui| {

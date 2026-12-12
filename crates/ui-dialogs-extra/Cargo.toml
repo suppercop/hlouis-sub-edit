@@ -25,7 +25,7 @@ frame-tools = { path = "../frame-tools" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
-egui_kittest = "0.37.0"
+egui_kittest = "0.38.0"
 theme = { path = "../theme" }
 criterion.workspace = true
 

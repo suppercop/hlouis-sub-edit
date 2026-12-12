@@ -1535,6 +1535,7 @@ impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
         format.underline = self.cur_underline;
         self.sections.push(LayoutSection {
             leading_space: 0.0,
+            wrap_indent: 0.0,
             byte_range: ByteIndex(self.cur_start)..ByteIndex(self.cur_end),
             format,
         });

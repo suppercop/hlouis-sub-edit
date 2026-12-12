@@ -19,7 +19,7 @@ visual-tools = { path = "../visual-tools" }
 
 [dev-dependencies]
 criterion.workspace = true
-egui_kittest = "0.37.0"
+egui_kittest = "0.38.0"
 keyframes = { path = "../keyframes" }
 
 [[bench]]

@@ -247,8 +247,8 @@ fn modern_file_menu_icons_render_at_1x_1_5x_2x_for_all_themes() {
         let pal = palette(spec);
         for slot_px in [16usize, 24, 32] {
             let img = build_file_menu_icon_atlas(slot_px, &pal);
-            assert_eq!(img.size, [slot_px * FILE_MENU_ICON_COUNT, slot_px]);
-            let non_transparent = img.pixels.iter().filter(|p| p.a() > 0).count();
+            assert_eq!(img.resolution(), [slot_px * FILE_MENU_ICON_COUNT, slot_px]);
+            let non_transparent = img.pixels().iter().filter(|p| p.a() > 0).count();
             assert!(
                 non_transparent > slot_px * FILE_MENU_ICON_COUNT,
                 "atlas empty for {spec:?} at {slot_px}px"

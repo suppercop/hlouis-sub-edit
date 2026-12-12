@@ -2677,8 +2677,8 @@ fn ensure_crosshair_glyph_atlas(
     });
 
     let font_img = painter.ctx().fonts_mut(|f| f.image());
-    let [fw, fh] = font_img.size;
-    let valid_font_img = fw > 0 && fh > 0 && font_img.pixels.len() >= fw.saturating_mul(fh);
+    let [fw, fh] = font_img.resolution();
+    let valid_font_img = fw > 0 && fh > 0 && font_img.pixels().len() >= fw.saturating_mul(fh);
 
     let mut cells: [Option<PackedCell>; 13] = [None; 13];
     let mut cur_x = 0usize;
@@ -2739,8 +2739,8 @@ fn ensure_crosshair_glyph_atlas(
             for sy in 0..cell.gh {
                 let src_row = (cell.v0 + sy) * fw + cell.u0;
                 let dst_row = (cell.dst_y + sy) * packed_w + cell.dst_x;
-                packed_img.pixels[dst_row..dst_row + cell.gw]
-                    .copy_from_slice(&font_img.pixels[src_row..src_row + cell.gw]);
+                packed_img.pixels_mut()[dst_row..dst_row + cell.gw]
+                    .copy_from_slice(&font_img.pixels()[src_row..src_row + cell.gw]);
             }
         }
     }

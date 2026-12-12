@@ -17,7 +17,7 @@ theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
-egui_kittest = "0.37.0"
+egui_kittest = "0.38.0"
 tempfile = "3"
 criterion.workspace = true
 

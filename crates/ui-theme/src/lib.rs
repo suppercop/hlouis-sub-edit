@@ -726,7 +726,7 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.window_fill = rgba(pal.dialog_bg);
     v.faint_bg_color = rgba(pal.grid_zebra_bg);
     v.extreme_bg_color = rgba(pal.grid_bg);
-    v.code_bg_color = panel_bg;
+    v.code.bg_color = panel_bg;
     v.hyperlink_color = focus_col;
     v.window_stroke = border_stroke;
     v.window_corner_radius = CTRL_ROUNDING;

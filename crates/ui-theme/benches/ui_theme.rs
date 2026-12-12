@@ -39,7 +39,7 @@ fn bench_ui_theme_extra(c: &mut Criterion) {
                 s.arc(8.0, 8.0, 5.0, 3.5, 0.0, PI, 1.0, accent);
             }
             let img = atlas.into_color_image();
-            black_box(img.pixels.len());
+            black_box(img.pixels().len());
         });
     });
 
