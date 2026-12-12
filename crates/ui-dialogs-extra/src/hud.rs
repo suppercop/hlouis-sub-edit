@@ -56,13 +56,18 @@ pub(crate) fn hud_colors_from_visuals(v: &egui::Visuals) -> VisualsHudColors {
     let panel = v.panel_fill;
     let is_dark = (u16::from(panel.r()) + u16::from(panel.g()) + u16::from(panel.b())) < 384;
     let dialog_bg = v.window_fill;
+    let highlight = ui_theme::warm_highlight_rgb(v, is_dark);
     let card_bg = if is_dark {
-        blend_color(dialog_bg, Color32::WHITE, 1, 18)
+        blend_color(dialog_bg, highlight, 1, 18)
     } else {
-        blend_color(dialog_bg, Color32::WHITE, 1, 2)
+        blend_color(dialog_bg, highlight, 1, 2)
     };
-    let top_highlight =
-        Color32::from_rgba_unmultiplied(255, 255, 255, if is_dark { 24 } else { 195 });
+    let top_highlight = Color32::from_rgba_unmultiplied(
+        highlight.r(),
+        highlight.g(),
+        highlight.b(),
+        if is_dark { 24 } else { 195 },
+    );
     let inner_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, if is_dark { 105 } else { 26 });
     VisualsHudColors {
         card_bg,
@@ -341,9 +346,7 @@ pub(crate) fn fast_prepare_visuals_header_text_cached(
         }
     }
     if a11y {
-        let lbl_id = ui
-            .scope_id()
-            .with(("extra_fast_cyber_hdr", galley.text().len()));
+        let lbl_id = ui.scope_id().with(("extra_fast_cyber_hdr", galley.text()));
         let label_rect = Rect::from_min_size(
             text_pos,
             Vec2::new(galley.size().x.min(max_text_w), galley.size().y),
@@ -442,9 +445,7 @@ pub(crate) fn fast_paint_visuals_section_header(
         }
     }
     if a11y {
-        let lbl_id = ui
-            .scope_id()
-            .with(("extra_fast_cyber_hdr", galley.text().len()));
+        let lbl_id = ui.scope_id().with(("extra_fast_cyber_hdr", galley.text()));
         let label_rect = Rect::from_min_size(
             egui::pos2(text_x, text_y),
             Vec2::new(galley.size().x.min(max_text_w), galley.size().y),
@@ -508,4 +509,99 @@ pub(crate) fn cyber_well_visuals<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut 
     });
     paint_visuals_elevation_edges(ui.painter(), resp.response.rect, &colors, 0, 3.0);
     resp.inner
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::{
+        blend_color, fast_paint_visuals_section_header, fast_prepare_visuals_header_text_cached,
+        hud_colors_from_visuals,
+    };
+    use egui::{Color32, TextStyle};
+    use theme::{BaseTheme, ThemeSpec, palette};
+
+    #[test]
+    fn n17_hud_colors_eye_comfort_no_white_bypass_and_dark_unchanged() {
+        for base in [BaseTheme::Light, BaseTheme::AquaSplash, BaseTheme::Dark] {
+            let pal = palette(ThemeSpec::EyeComfort {
+                base,
+                strength: 100,
+            });
+            let style = ui_theme::build_style(
+                &pal,
+                base == BaseTheme::Dark,
+                &ui_theme::FontConfig::default(),
+            );
+            let c = hud_colors_from_visuals(&style.visuals);
+            assert!(
+                c.top_highlight.b() < c.top_highlight.r(),
+                "{base:?}@100: top_highlight {:?} bypassed EyeComfort warm filter",
+                c.top_highlight
+            );
+            assert!(
+                c.card_bg.b() <= c.card_bg.r(),
+                "{base:?}@100: card_bg {:?} has blue > red",
+                c.card_bg
+            );
+        }
+        let dark = palette(ThemeSpec::Dark);
+        let dark_style = ui_theme::build_style(&dark, true, &ui_theme::FontConfig::default());
+        let dc = hud_colors_from_visuals(&dark_style.visuals);
+        assert_eq!(
+            dc.card_bg,
+            blend_color(dark_style.visuals.window_fill, Color32::WHITE, 1, 18)
+        );
+        assert_eq!(
+            dc.top_highlight,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        );
+        assert_eq!(
+            dc.inner_shadow,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 105)
+        );
+    }
+
+    #[test]
+    fn n27_equal_length_section_titles_have_distinct_accesskit_ids() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_fast_font_definitions());
+        let mut ids = (egui::Id::NULL, egui::Id::NULL);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let colors = hud_colors_from_visuals(ui.visuals());
+            let font = TextStyle::Body.resolve(ui.style());
+            let g1 = ui.fonts_mut(|f| {
+                f.layout_no_wrap("Alpha".to_owned(), font.clone(), colors.text_primary)
+            });
+            let g2 =
+                ui.fonts_mut(|f| f.layout_no_wrap("Omega".to_owned(), font, colors.text_primary));
+            ids.0 = fast_paint_visuals_section_header(ui, &g1, &colors, true);
+            ids.1 = fast_paint_visuals_section_header(ui, &g2, &colors, true);
+            let mut shapes = Vec::new();
+            let _ = fast_prepare_visuals_header_text_cached(
+                ui,
+                &g1,
+                &colors,
+                true,
+                1.0,
+                1.0,
+                None,
+                &mut shapes,
+            );
+            let _ = fast_prepare_visuals_header_text_cached(
+                ui,
+                &g2,
+                &colors,
+                true,
+                1.0,
+                1.0,
+                None,
+                &mut shapes,
+            );
+        });
+        out.textures_delta.clear();
+        assert_ne!(
+            ids.0, ids.1,
+            "equal-length titles must not collide in egui::Id"
+        );
+    }
 }

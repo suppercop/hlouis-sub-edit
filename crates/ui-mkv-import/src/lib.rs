@@ -420,13 +420,18 @@ fn mkv_hud_colors(v: &egui::Visuals) -> MkvHudColors {
     let panel = v.panel_fill;
     let is_dark = (u16::from(panel.r()) + u16::from(panel.g()) + u16::from(panel.b())) < 384;
     let dialog_bg = v.window_fill;
+    let highlight = ui_theme::warm_highlight_rgb(v, is_dark);
     let card_bg = if is_dark {
-        blend_color(dialog_bg, Color32::WHITE, 1, 18)
+        blend_color(dialog_bg, highlight, 1, 18)
     } else {
-        blend_color(dialog_bg, Color32::WHITE, 1, 2)
+        blend_color(dialog_bg, highlight, 1, 2)
     };
-    let top_highlight =
-        Color32::from_rgba_unmultiplied(255, 255, 255, if is_dark { 24 } else { 195 });
+    let top_highlight = Color32::from_rgba_unmultiplied(
+        highlight.r(),
+        highlight.g(),
+        highlight.b(),
+        if is_dark { 24 } else { 195 },
+    );
     let inner_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, if is_dark { 105 } else { 26 });
     MkvHudColors {
         card_bg,
@@ -486,17 +491,6 @@ fn paint_mkv_elevation_edges_ppp(
             CornerRadius::ZERO,
             colors.top_highlight,
         );
-        if tier >= 3 {
-            let accent_end = (x0 + 24.0).min(x1);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(x0, top_y),
-                    egui::pos2(accent_end, top_y + one_px * 1.5),
-                ),
-                CornerRadius::ZERO,
-                colors.accent,
-            );
-        }
         painter.rect_filled(
             Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x1, bot_y + one_px)),
             CornerRadius::ZERO,
@@ -1897,6 +1891,73 @@ mod tests {
         assert!(
             (next.top() - top.top()).abs() <= 32.0,
             "uneven rows: {top:?} {next:?}"
+        );
+    }
+
+    #[test]
+    fn n17_mkv_hud_colors_eye_comfort_no_white_bypass_dark_unchanged_and_no_tier3_stripe() {
+        for base in [
+            theme::BaseTheme::Light,
+            theme::BaseTheme::AquaSplash,
+            theme::BaseTheme::Dark,
+        ] {
+            let pal = theme::palette(theme::ThemeSpec::EyeComfort {
+                base,
+                strength: 100,
+            });
+            let style = ui_theme::build_style(
+                &pal,
+                base == theme::BaseTheme::Dark,
+                &ui_theme::FontConfig::default(),
+            );
+            let c = mkv_hud_colors(&style.visuals);
+            assert!(
+                c.top_highlight.b() < c.top_highlight.r(),
+                "{base:?}@100: top_highlight {:?} bypassed EyeComfort warm filter",
+                c.top_highlight
+            );
+            assert!(
+                c.card_bg.b() <= c.card_bg.r(),
+                "{base:?}@100: card_bg {:?} has blue > red",
+                c.card_bg
+            );
+        }
+        let dark = theme::palette(theme::ThemeSpec::Dark);
+        let dark_style = ui_theme::build_style(&dark, true, &ui_theme::FontConfig::default());
+        let dc = mkv_hud_colors(&dark_style.visuals);
+        assert_eq!(
+            dc.card_bg,
+            blend_color(dark_style.visuals.window_fill, Color32::WHITE, 1, 18)
+        );
+        assert_eq!(
+            dc.top_highlight,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        );
+        assert_eq!(
+            dc.inner_shadow,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 105)
+        );
+
+        // Tier-3 modal elevation edges must not paint the removed 24 dp blue top-left stripe.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_mkv_elevation_edges_ppp(
+                ui.painter(),
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0)),
+                &dc,
+                3,
+                6.0,
+                1.0,
+            );
+        });
+        out.textures_delta.clear();
+        let has_accent_stripe = out
+            .shapes
+            .iter()
+            .any(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == dc.accent));
+        assert!(
+            !has_accent_stripe,
+            "Tier-3 MKV elevation edges must not paint the removed 24 dp accent stripe"
         );
     }
 }

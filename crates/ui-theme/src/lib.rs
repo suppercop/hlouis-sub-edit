@@ -168,6 +168,33 @@ pub fn cyber_dialog_frame(palette: &Palette) -> egui::Frame {
         .inner_margin(Margin::ZERO)
 }
 
+/// Derives a warm-filtered peak highlight RGB from `egui::Visuals` without bypassing `EyeComfort`.
+///
+/// On standard Dark (`text_primary.r <= text_primary.b`), returns pure white so the W18 Dark
+/// Cyber-HUD look stays unchanged byte for byte. On warm `EyeComfort` Dark and all light surfaces,
+/// scales the warm-filtered surface/ink token to peak luminance preserving its R:G:B temperature.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn warm_highlight_rgb(v: &egui::Visuals, is_dark: bool) -> Color32 {
+    let src = if is_dark {
+        let txt = v.override_text_color.unwrap_or_else(|| v.text_color());
+        if txt.r() <= txt.b() {
+            return Color32::WHITE;
+        }
+        txt
+    } else {
+        v.window_fill
+    };
+    let max_ch = src.r().max(src.g()).max(src.b());
+    if max_ch == 0 {
+        return Color32::WHITE;
+    }
+    let scale =
+        |c: u8| -> u8 { ((u16::from(c) * 255 + u16::from(max_ch) / 2) / u16::from(max_ch)) as u8 };
+    Color32::from_rgb(scale(src.r()), scale(src.g()), scale(src.b()))
+}
+
 /// Tier 2 Cyber-HUD grouped card / raised toolbar section frame.
 pub fn cyber_card_frame(palette: &Palette) -> egui::Frame {
     let shadow_alpha = if palette_is_dark(palette) { 40 } else { 16 };

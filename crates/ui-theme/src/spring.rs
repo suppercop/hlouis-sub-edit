@@ -16,6 +16,18 @@ use theme::Palette;
 /// skips `Context::data` (`RwLock` + `IdTypeMap` hash lookup) entirely (`0` locks, `0` allocs).
 static ACTIVE_SPRING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Number of frame passes with zero active spring touches before stale entries from
+/// vanished widgets or closed viewports/contexts are reaped back to the lock-free fast path.
+const SPRING_STALE_FRAME_LIMIT: u64 = 4;
+/// Monotonic generation bumped whenever stale active spring counts are reaped to `0`.
+static ACTIVE_SPRING_GEN: AtomicU64 = AtomicU64::new(1);
+/// Monotonic frame tick advanced once per observed `egui::Context::cumulative_pass_nr()` change.
+static SPRING_FRAME_TICK: AtomicU64 = AtomicU64::new(0);
+/// Last observed `cumulative_pass_nr()` used to coalesce multiple buttons within one pass.
+static SPRING_LAST_PASS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Frame tick of the most recent active (non-resting) `step_spring_button` touch.
+static SPRING_LAST_ACTIVE_TICK: AtomicU64 = AtomicU64::new(0);
+
 /// Spring stiffness (`N/m`-like gain) for iOS-style fluid hover/press bounce.
 pub const SPRING_STIFFNESS: f32 = 380.0;
 /// Spring damping ratio coefficient (`~0.67` damping ratio for crisp subtle iOS bounce).
@@ -47,6 +59,8 @@ struct SpringButtonState {
     scale: f32,
     vel: f32,
     hover_t: f32,
+    epoch: u64,
+    last_pass: u64,
 }
 
 impl Default for SpringButtonState {
@@ -55,6 +69,8 @@ impl Default for SpringButtonState {
             scale: 1.0,
             vel: 0.0,
             hover_t: 0.0,
+            epoch: 0,
+            last_pass: 0,
         }
     }
 }
@@ -87,14 +103,63 @@ impl Default for SpringVisuals {
 }
 
 #[inline]
+fn current_spring_frame_tick(ctx: &egui::Context) -> u64 {
+    let pass = ctx.cumulative_pass_nr();
+    let prev = SPRING_LAST_PASS.load(Ordering::Relaxed);
+    if prev != pass
+        && SPRING_LAST_PASS
+            .compare_exchange(prev, pass, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        return SPRING_FRAME_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+    SPRING_FRAME_TICK.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn mark_active_spring_tick(ctx: &egui::Context) {
+    let tick = current_spring_frame_tick(ctx);
+    SPRING_LAST_ACTIVE_TICK.store(tick, Ordering::Relaxed);
+}
+
+#[inline]
+fn try_reap_stale_spring_count(ctx: &egui::Context) -> bool {
+    let tick = current_spring_frame_tick(ctx);
+    let last_active = SPRING_LAST_ACTIVE_TICK.load(Ordering::Relaxed);
+    if tick.saturating_sub(last_active) >= SPRING_STALE_FRAME_LIMIT
+        && SPRING_LAST_ACTIVE_TICK
+            .compare_exchange(last_active, tick, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        ACTIVE_SPRING_GEN.fetch_add(1, Ordering::AcqRel);
+        ACTIVE_SPRING_COUNT.store(0, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+#[inline]
 fn remove_spring_entry(ui: &Ui, id: Id) {
     let removed = ui
         .ctx()
         .data_mut(|d| d.remove_temp::<SpringButtonState>(id));
-    if removed.is_some() {
+    if let Some(prev) = removed
+        && prev.epoch == ACTIVE_SPRING_GEN.load(Ordering::Acquire)
+    {
         let _ = ACTIVE_SPRING_COUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             Some(n.saturating_sub(1))
         });
+    }
+}
+
+#[inline]
+const fn resting_spring_visuals(opacity: f32) -> SpringVisuals {
+    SpringVisuals {
+        scale: 1.0,
+        press_sink_y: 0.0,
+        hover_t: 0.0,
+        opacity,
+        animating: false,
     }
 }
 
@@ -131,27 +196,18 @@ pub fn step_spring_button(
     };
 
     // Ultra-fast zero-lock path when no spring is currently active anywhere and this button is at rest.
-    if (!enabled || (!hovered && !pressed)) && ACTIVE_SPRING_COUNT.load(Ordering::Relaxed) == 0 {
-        return SpringVisuals {
-            scale: 1.0,
-            press_sink_y: 0.0,
-            hover_t: 0.0,
-            opacity,
-            animating: false,
-        };
+    if (!enabled || (!hovered && !pressed))
+        && (ACTIVE_SPRING_COUNT.load(Ordering::Relaxed) == 0
+            || try_reap_stale_spring_count(ui.ctx()))
+    {
+        return resting_spring_visuals(opacity);
     }
 
     let existing = ui.ctx().data(|d| d.get_temp::<SpringButtonState>(id));
     let Some(mut state) = existing else {
         // Fast path for untouched resting / disabled buttons: 0 ctx writes, 0 repaints.
         if (target - 1.0).abs() <= f32::EPSILON && target_hover <= 0.0 {
-            return SpringVisuals {
-                scale: 1.0,
-                press_sink_y: 0.0,
-                hover_t: 0.0,
-                opacity,
-                animating: false,
-            };
+            return resting_spring_visuals(opacity);
         }
         let mut init = SpringButtonState::default();
         return advance_and_store_spring(
@@ -159,12 +215,26 @@ pub fn step_spring_button(
             id,
             &mut init,
             false,
+            false,
             target,
             target_hover,
             enabled,
             opacity,
         );
     };
+
+    let cur_gen = ACTIVE_SPRING_GEN.load(Ordering::Acquire);
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let was_counted = state.epoch == cur_gen;
+    if !was_counted && cur_pass.saturating_sub(state.last_pass) > 2 {
+        let is_resting_target =
+            !enabled || ((target - 1.0).abs() <= f32::EPSILON && target_hover <= 0.0);
+        if is_resting_target {
+            remove_spring_entry(ui, id);
+            return resting_spring_visuals(opacity);
+        }
+        state = SpringButtonState::default();
+    }
 
     // Fast settle check when already at equilibrium.
     let at_pos = (state.scale - target).abs() <= SPRING_SETTLE_POS_EPS;
@@ -175,22 +245,23 @@ pub fn step_spring_button(
             !enabled || ((target - 1.0).abs() <= f32::EPSILON && target_hover <= 0.0);
         if is_resting_target {
             remove_spring_entry(ui, id);
-            return SpringVisuals {
-                scale: 1.0,
-                press_sink_y: 0.0,
-                hover_t: 0.0,
-                opacity,
-                animating: false,
-            };
+            return resting_spring_visuals(opacity);
         }
-        if (state.scale - target).abs() > 1e-6
+        mark_active_spring_tick(ui.ctx());
+        if !was_counted
+            || (state.scale - target).abs() > 1e-6
             || state.vel.abs() > 1e-6
             || (state.hover_t - target_hover).abs() > 1e-6
         {
             state.scale = target;
             state.vel = 0.0;
             state.hover_t = target_hover;
+            state.epoch = cur_gen;
+            state.last_pass = cur_pass;
             ui.ctx().data_mut(|d| d.insert_temp(id, state));
+            if !was_counted {
+                ACTIVE_SPRING_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
         }
         return SpringVisuals {
             scale: state.scale,
@@ -206,6 +277,7 @@ pub fn step_spring_button(
         id,
         &mut state,
         true,
+        was_counted,
         target,
         target_hover,
         enabled,
@@ -228,6 +300,7 @@ fn advance_and_store_spring(
     id: Id,
     state: &mut SpringButtonState,
     was_present: bool,
+    was_counted: bool,
     target: f32,
     target_hover: f32,
     enabled: bool,
@@ -285,8 +358,11 @@ fn advance_and_store_spring(
             remove_spring_entry(ui, id);
         }
     } else {
+        state.epoch = ACTIVE_SPRING_GEN.load(Ordering::Acquire);
+        state.last_pass = ui.ctx().cumulative_pass_nr();
+        mark_active_spring_tick(ui.ctx());
         ui.ctx().data_mut(|d| d.insert_temp(id, *state));
-        if !was_present {
+        if !was_counted {
             ACTIVE_SPRING_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -737,7 +813,10 @@ pub fn eval_toggle_spring(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, ViewportId};
+    use std::sync::{Mutex, PoisonError};
     use theme::ThemeSpec;
+
+    static SPRING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_id(tag: &str) -> Id {
         Id::from(ViewportId::from_hash_of(tag))
@@ -808,6 +887,9 @@ mod tests {
 
     #[test]
     fn spring_idle_frame_requests_zero_repaints_and_zero_state_churn() {
+        let _guard = SPRING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         warmup_ctx(&ctx);
         let id = test_id("idle_btn_test");
@@ -852,6 +934,9 @@ mod tests {
 
     #[test]
     fn spring_hover_and_press_converge_to_targets_and_settle_cleanly() {
+        let _guard = SPRING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         warmup_ctx(&ctx);
         let mut center = Pos2::new(20.0, 20.0);
@@ -911,6 +996,9 @@ mod tests {
 
     #[test]
     fn disabled_spring_uses_038_opacity_and_never_magnifies() {
+        let _guard = SPRING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ctx = Context::default();
         warmup_ctx(&ctx);
         let id = test_id("disabled_btn_test");
@@ -1141,5 +1229,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn n20_disappeared_spring_widget_recovers_fast_path_across_contexts() {
+        let _guard = SPRING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dt = 1.0_f32 / 60.0;
+        let run_frame = |ctx: &Context, f: &mut dyn FnMut(&mut Ui)| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                    predicted_dt: dt,
+                    ..Default::default()
+                },
+                f,
+            );
+            out.textures_delta.clear();
+        };
+
+        // 1. Single context: widget starts animating, then disappears mid-animation.
+        let ctx1 = Context::default();
+        warmup_ctx(&ctx1);
+        let vanishing_id = test_id("n20_vanishing_btn");
+        let resting_id = test_id("n20_resting_btn");
+
+        run_frame(&ctx1, &mut |ui| {
+            let sv = step_spring_button(ui, vanishing_id, true, true, false);
+            assert!(sv.animating, "hovered button must start animating");
+        });
+        assert!(
+            ACTIVE_SPRING_COUNT.load(Ordering::Relaxed) > 0,
+            "active spring count must be > 0 while animating"
+        );
+
+        // Stop drawing `vanishing_id`; draw only a resting button for a few frames.
+        for _ in 0..6 {
+            run_frame(&ctx1, &mut |ui| {
+                let sv = step_spring_button(ui, resting_id, true, false, false);
+                assert!(!sv.animating);
+                assert!((sv.scale - 1.0).abs() < f32::EPSILON);
+            });
+        }
+        assert_eq!(
+            ACTIVE_SPRING_COUNT.load(Ordering::Relaxed),
+            0,
+            "ACTIVE_SPRING_COUNT must return to 0 after animating widget disappears"
+        );
+        assert!(
+            !ctx1.has_requested_repaint(),
+            "recovering fast path must not request idle repaints"
+        );
+
+        // 2. Multiple contexts: ctx_a starts animating and is dropped while ctx_b runs idle frames.
+        let ctx_a = Context::default();
+        warmup_ctx(&ctx_a);
+        let ctx_b = Context::default();
+        warmup_ctx(&ctx_b);
+        let id_a = test_id("n20_ctx_a_btn");
+        let id_b = test_id("n20_ctx_b_rest");
+
+        run_frame(&ctx_a, &mut |ui| {
+            let sv = step_spring_button(ui, id_a, true, true, false);
+            assert!(sv.animating);
+        });
+        assert!(ACTIVE_SPRING_COUNT.load(Ordering::Relaxed) > 0);
+        drop(ctx_a);
+
+        for _ in 0..6 {
+            run_frame(&ctx_b, &mut |ui| {
+                let sv = step_spring_button(ui, id_b, true, false, false);
+                assert!(!sv.animating);
+                assert!((sv.scale - 1.0).abs() < f32::EPSILON);
+            });
+        }
+        assert_eq!(
+            ACTIVE_SPRING_COUNT.load(Ordering::Relaxed),
+            0,
+            "ACTIVE_SPRING_COUNT must return to 0 after animating context is dropped"
+        );
+        assert!(
+            !ctx_b.has_requested_repaint(),
+            "ctx_b must have 0 idle repaints after recovering fast path"
+        );
     }
 }

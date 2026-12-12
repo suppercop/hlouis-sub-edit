@@ -40,13 +40,18 @@ pub(crate) fn hud_colors_from_visuals(v: &egui::Visuals) -> VisualsHudColors {
     let panel = v.panel_fill;
     let is_dark = (u16::from(panel.r()) + u16::from(panel.g()) + u16::from(panel.b())) < 384;
     let dialog_bg = v.window_fill;
+    let highlight = ui_theme::warm_highlight_rgb(v, is_dark);
     let card_bg = if is_dark {
-        blend_color(dialog_bg, Color32::WHITE, 1, 18)
+        blend_color(dialog_bg, highlight, 1, 18)
     } else {
-        blend_color(dialog_bg, Color32::WHITE, 1, 2)
+        blend_color(dialog_bg, highlight, 1, 2)
     };
-    let top_highlight =
-        Color32::from_rgba_unmultiplied(255, 255, 255, if is_dark { 24 } else { 195 });
+    let top_highlight = Color32::from_rgba_unmultiplied(
+        highlight.r(),
+        highlight.g(),
+        highlight.b(),
+        if is_dark { 24 } else { 195 },
+    );
     let inner_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, if is_dark { 105 } else { 26 });
     VisualsHudColors {
         card_bg,
@@ -344,4 +349,52 @@ pub(crate) fn cyber_well_visuals<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut 
 #[allow(dead_code)]
 pub(crate) fn preview_well_frame(palette: &Palette) -> Frame {
     cyber_well_frame(palette)
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::{blend_color, hud_colors_from_visuals};
+    use egui::Color32;
+    use theme::{BaseTheme, ThemeSpec, palette};
+
+    #[test]
+    fn n17_hud_colors_eye_comfort_no_white_bypass_and_dark_unchanged() {
+        for base in [BaseTheme::Light, BaseTheme::AquaSplash, BaseTheme::Dark] {
+            let pal = palette(ThemeSpec::EyeComfort {
+                base,
+                strength: 100,
+            });
+            let style = ui_theme::build_style(
+                &pal,
+                base == BaseTheme::Dark,
+                &ui_theme::FontConfig::default(),
+            );
+            let c = hud_colors_from_visuals(&style.visuals);
+            assert!(
+                c.top_highlight.b() < c.top_highlight.r(),
+                "{base:?}@100: top_highlight {:?} bypassed EyeComfort warm filter",
+                c.top_highlight
+            );
+            assert!(
+                c.card_bg.b() <= c.card_bg.r(),
+                "{base:?}@100: card_bg {:?} has blue > red",
+                c.card_bg
+            );
+        }
+        let dark = palette(ThemeSpec::Dark);
+        let dark_style = ui_theme::build_style(&dark, true, &ui_theme::FontConfig::default());
+        let dc = hud_colors_from_visuals(&dark_style.visuals);
+        assert_eq!(
+            dc.card_bg,
+            blend_color(dark_style.visuals.window_fill, Color32::WHITE, 1, 18)
+        );
+        assert_eq!(
+            dc.top_highlight,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        );
+        assert_eq!(
+            dc.inner_shadow,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 105)
+        );
+    }
 }
