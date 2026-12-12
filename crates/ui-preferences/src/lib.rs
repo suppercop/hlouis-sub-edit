@@ -348,6 +348,8 @@ pub struct PreferencesDialogState {
     pub folder_picker_override: Option<fn(&str) -> Option<PathBuf>>,
     pub(crate) new_autoload_dir: String,
     pub(crate) dict_word_input: String,
+    /// Raw text for the custom Hunspell folder, including spaces between keystrokes.
+    dict_dir_draft: Option<String>,
     pub(crate) active_drag_slot: Option<usize>,
     pub(crate) pending_drag_focus_slot: Option<usize>,
     pub(crate) chrome_cache: ChromeGalleyCache,
@@ -370,6 +372,7 @@ impl Default for PreferencesDialogState {
             folder_picker_override: None,
             new_autoload_dir: String::new(),
             dict_word_input: String::new(),
+            dict_dir_draft: None,
             active_drag_slot: None,
             pending_drag_focus_slot: None,
             chrome_cache: ChromeGalleyCache::default(),
@@ -422,6 +425,7 @@ impl PreferencesDialogState {
         self.pending_aegisub_import = None;
         self.new_autoload_dir.clear();
         self.dict_word_input.clear();
+        self.dict_dir_draft = None;
         if let Some((saved_settings, saved_commands)) = self.session_snapshot.take() {
             *settings = saved_settings;
             *commands = saved_commands;
@@ -1695,6 +1699,7 @@ fn reset_active_page_to_defaults(
         }
         PrefsPage::Spelling => {
             settings.spellcheck = SpellcheckPrefs::default();
+            state.dict_dir_draft = None;
         }
         PrefsPage::Advanced => {
             let def_vid = VideoPrefs::default();
@@ -1876,13 +1881,20 @@ pub fn show_preferences_dialog(
             if reset_c {
                 *reset_page_clicked = true;
             }
-            if ok_c {
+            if ok_c || apply_c {
+                // Never normalize a stored directory just because Spelling was viewed.
+                if let Some(draft) = state.dict_dir_draft.take()
+                    && draft != settings.spellcheck.dict_dir.as_deref().unwrap_or_default()
+                {
+                    let path = draft.trim();
+                    settings.spellcheck.dict_dir = (!path.is_empty()).then(|| path.to_owned());
+                }
                 settings.validate_and_clamp();
-                *action = PrefsDialogAction::ApplyAndClose;
-            }
-            if apply_c {
-                settings.validate_and_clamp();
-                *action = PrefsDialogAction::Apply;
+                *action = if ok_c {
+                    PrefsDialogAction::ApplyAndClose
+                } else {
+                    PrefsDialogAction::Apply
+                };
             }
             if cancel_c {
                 *action = PrefsDialogAction::Cancel;
@@ -5445,6 +5457,119 @@ mod tests {
             assert_eq!(settings.borrow().audio.lead_in_ms, 375);
             assert_eq!(settings.borrow().appearance.grid_font_face, "HLouis Sans");
             assert_eq!(settings.borrow().video.default_zoom_idx, 8);
+        }
+    }
+
+    mod w19_spelling_hunspell_path {
+        use super::*;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const FIELD: &str = "Custom Hunspell dictionary folder (.aff/.dic):";
+
+        fn build(initial: Option<&str>) -> (Harness<'static>, Rc<RefCell<AppSettings>>) {
+            let mut state = PreferencesDialogState {
+                active_page: PrefsPage::Spelling,
+                folder_picker_override: Some(|_| {
+                    Some(PathBuf::from(r"C:\Sample Folder\Tiếng Việt"))
+                }),
+                ..Default::default()
+            };
+            let settings = Rc::new(RefCell::new(AppSettings::default()));
+            settings.borrow_mut().spellcheck.dict_dir = initial.map(str::to_owned);
+            let mut fonts = Some(ui_theme::build_fast_font_definitions());
+            let ui_settings = Rc::clone(&settings);
+            let mut theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+            let mut commands = CommandRegistry::new_default();
+            let catalog = Catalog::for_locale(Locale::En);
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(880.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if let Some(fonts) = fonts.take() {
+                        ui.ctx().set_fonts(fonts);
+                    }
+                    let _ = show_preferences_dialog(
+                        ui,
+                        &mut state,
+                        &mut ui_settings.borrow_mut(),
+                        &mut theme,
+                        &mut commands,
+                        &catalog,
+                    );
+                });
+            harness.run();
+            (harness, settings)
+        }
+
+        #[test]
+        fn separate_keystrokes_survive_json_round_trip_and_cancel() {
+            let (mut harness, settings) = build(None);
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, FIELD)
+                .click();
+            harness.run();
+            // A single paste masks the bug: each space must survive a full repaint by itself.
+            for input in [r"  C:\Test", " ", "Folder", " ", "Tiếng", " ", "Việt  "] {
+                harness.event(egui::Event::Text(input.to_owned()));
+                harness.run();
+            }
+            harness.get_by_label("Apply").click();
+            harness.run();
+            let expected = Some(r"C:\Test Folder Tiếng Việt");
+            let json = settings.borrow().save_json().expect("save preferences");
+            let saved = AppSettings::load_json(&json).expect("reload preferences");
+            assert_eq!(saved.spellcheck.dict_dir.as_deref(), expected);
+
+            harness.get_by_label("Clear").click();
+            harness.run();
+            assert_eq!(settings.borrow().spellcheck.dict_dir, None);
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert_eq!(settings.borrow().spellcheck.dict_dir.as_deref(), expected);
+
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, FIELD)
+                .click();
+            harness.run();
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness.run();
+            harness.event(egui::Event::Text("   ".to_owned()));
+            harness.run();
+            harness.get_by_label("OK").click();
+            harness.run();
+            assert_eq!(settings.borrow().spellcheck.dict_dir, None);
+        }
+
+        #[test]
+        fn untouched_folder_is_not_trimmed_and_pending_text_yields_to_browse_and_reset() {
+            let initial = Some(r"  C:\Dictionary Folder  ");
+            let (mut harness, settings) = build(initial);
+            harness.get_by_label("Apply").click();
+            harness.run();
+            assert_eq!(settings.borrow().spellcheck.dict_dir.as_deref(), initial);
+
+            // A pending edit must not resurrect a replaced or reset folder.
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, FIELD)
+                .click();
+            harness.run();
+            harness.event(egui::Event::Text("stale ".to_owned()));
+            harness.run();
+            harness.get_by_label("Browse...").click();
+            harness.run();
+            harness.get_by_label("Apply").click();
+            harness.run();
+            assert_eq!(
+                settings.borrow().spellcheck.dict_dir.as_deref(),
+                Some(r"C:\Sample Folder\Tiếng Việt")
+            );
+            harness.get_by_label("Reset Page").click();
+            harness.run();
+            harness.get_by_label("OK").click();
+            harness.run();
+            assert_eq!(settings.borrow().spellcheck.dict_dir, None);
         }
     }
 
