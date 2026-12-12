@@ -176,10 +176,11 @@ impl AppShell {
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
-                    self.status_message = self.format_catalog(
+                    let fallback = format!("Updated style '{updated_name}'");
+                    self.set_status_localized(
                         "status-updated-style",
                         &[("name", &updated_name)],
-                        || format!("Updated style '{updated_name}'"),
+                        &fallback,
                     );
                     if close {
                         self.dialogs.open = if self.style_editor.return_to_manager {
@@ -204,10 +205,11 @@ impl AppShell {
                     Ok(()) => {
                         self.style_editor.error_message = None;
                         self.pending_error = None;
-                        self.status_message = self.format_catalog(
+                        let fallback = format!("Updated storage style '{name}'");
+                        self.set_status_localized(
                             "status-updated-storage-style",
                             &[("name", &name)],
-                            || format!("Updated storage style '{name}'"),
+                            &fallback,
                         );
                         if close {
                             self.dialogs.open = Some(ActiveDialog::StyleManager);
@@ -282,10 +284,8 @@ impl AppShell {
             self.record_dialog_error(msg);
         } else {
             self.pending_error = None;
-            self.status_message =
-                self.format_catalog("status-attached-file", &[("name", filename)], || {
-                    format!("Attached '{filename}'")
-                });
+            let fallback = format!("Attached '{filename}'");
+            self.set_status_localized("status-attached-file", &[("name", filename)], &fallback);
         }
     }
 
@@ -309,16 +309,16 @@ impl AppShell {
         } else {
             self.pending_error = None;
             if count == 1 {
-                self.status_message =
-                    self.format_catalog("status-attached-file", &[("name", &items[0].0)], || {
-                        format!("Attached '{}'", items[0].0)
-                    });
+                let fallback = format!("Attached '{}'", items[0].0);
+                self.set_status_localized(
+                    "status-attached-file",
+                    &[("name", &items[0].0)],
+                    &fallback,
+                );
             } else {
                 let cnt_s = count.to_string();
-                self.status_message =
-                    self.format_catalog("status-attached-files", &[("count", &cnt_s)], || {
-                        format!("Attached {count} file(s)")
-                    });
+                let fallback = format!("Attached {count} file(s)");
+                self.set_status_localized("status-attached-files", &[("count", &cnt_s)], &fallback);
             }
         }
     }
@@ -400,10 +400,11 @@ impl AppShell {
                             self.record_dialog_error(msg);
                         } else {
                             self.pending_error = None;
-                            self.status_message = self.format_catalog(
+                            let fallback = format!("Extracted '{filename}'");
+                            self.set_status_localized(
                                 "status-extracted-attachment",
                                 &[("name", filename)],
-                                || format!("Extracted '{filename}'"),
+                                &fallback,
                             );
                         }
                     }
@@ -446,10 +447,12 @@ impl AppShell {
                 self.record_dialog_error(msg);
             } else {
                 self.pending_error = None;
-                self.status_message =
-                    self.format_catalog("status-deleted-attachment", &[("name", filename)], || {
-                        format!("Deleted attachment '{filename}'")
-                    });
+                let fallback = format!("Deleted attachment '{filename}'");
+                self.set_status_localized(
+                    "status-deleted-attachment",
+                    &[("name", filename)],
+                    &fallback,
+                );
             }
         } else {
             let msg =
@@ -477,15 +480,12 @@ impl AppShell {
                 self.editbox.invalidate_cache();
                 self.grid.scroll_to_active();
                 let line_str = (idx + 1).to_string();
-                let mut msg = String::new();
-                if !self.catalog.format_into(
+                let fallback = format!("Jumped to line {}", idx + 1);
+                self.set_status_localized(
                     "status-jumped-to-line",
                     &[("line", &line_str)],
-                    &mut msg,
-                ) {
-                    msg = format!("Jumped to line {}", idx + 1);
-                }
-                self.status_message = msg;
+                    &fallback,
+                );
             }
             FontsCheckAction::Start => {
                 self.pending_commands
@@ -590,11 +590,11 @@ impl AppShell {
                                 .set_selection(self.doc.active_line(), self.doc.selection());
                             self.editbox.invalidate_cache();
                             self.pending_error = None;
-                            self.status_message = self
-                                .catalog
-                                .get("status-sorted-lines")
-                                .unwrap_or("Sorted subtitle lines.")
-                                .to_owned();
+                            self.set_status_localized(
+                                "status-sorted-lines",
+                                &[],
+                                "Sorted subtitle lines.",
+                            );
                             self.sort_targets_second = false;
                             self.dialogs.open = None;
                         }
@@ -649,25 +649,22 @@ impl AppShell {
             self.pending_error = None;
             let lines_str = fixed.fixed_lines.to_string();
             let fixes_str = fixed.applied_fixes.to_string();
-            let mut msg = String::new();
-            if !self.catalog.format_into(
+            let fallback = format!(
+                "Template Doctor: fixed {} line(s) ({} fix(es)).",
+                fixed.fixed_lines, fixed.applied_fixes
+            );
+            self.set_status_localized(
                 "status-doctor-fixed",
                 &[("lines", &lines_str), ("fixes", &fixes_str)],
-                &mut msg,
-            ) {
-                msg = format!(
-                    "Template Doctor: fixed {} line(s) ({} fix(es)).",
-                    fixed.fixed_lines, fixed.applied_fixes
-                );
-            }
-            self.status_message = msg;
+                &fallback,
+            );
         } else {
             self.pending_error = None;
-            self.status_message = self
-                .catalog
-                .get("status-doctor-none")
-                .unwrap_or("Template Doctor: no safe auto-fixes available.")
-                .to_owned();
+            self.set_status_localized(
+                "status-doctor-none",
+                &[],
+                "Template Doctor: no safe auto-fixes available.",
+            );
         }
     }
 
@@ -705,11 +702,12 @@ impl AppShell {
             self.sync_grid_after_structural_edit();
         }
         self.pending_error = None;
-        self.status_message = if self.catalog.locale() == Locale::Vi {
+        let msg = if self.catalog.locale() == Locale::Vi {
             report.message_vi
         } else {
             report.message_en
         };
+        self.set_status_plain(msg);
         self.dialogs.open = None;
     }
 
@@ -825,11 +823,11 @@ impl AppShell {
             DialogAction::RecoverCrashFiles => {
                 self.pending_commands
                     .push("dialog/recovery/recover".to_owned());
-                self.status_message = self
-                    .catalog
-                    .get("status-recovery-requested")
-                    .unwrap_or("Requested crash recovery.")
-                    .to_owned();
+                self.set_status_localized(
+                    "status-recovery-requested",
+                    &[],
+                    "Requested crash recovery.",
+                );
                 if !self.hosted_by_app_core {
                     self.dialogs.open = None;
                 }
@@ -839,11 +837,11 @@ impl AppShell {
                     .push("dialog/recovery/discard".to_owned());
                 if !self.hosted_by_app_core {
                     self.dialogs.recovery_files.clear();
-                    self.status_message = self
-                        .catalog
-                        .get("status-recovery-discarded")
-                        .unwrap_or("Discarded crash recovery snapshots.")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-recovery-discarded",
+                        &[],
+                        "Discarded crash recovery snapshots.",
+                    );
                     self.dialogs.open = None;
                 }
             }
@@ -1055,15 +1053,12 @@ impl AppShell {
                 self.video.display.aspect_mode = ui_video::AspectRatioMode::Custom(*ratio);
                 self.dialogs.open = None;
                 let ratio_lbl = format!("{ratio:.3}:1");
-                let mut msg = String::new();
-                if !self.catalog.format_into(
+                let fallback = format!("Aspect ratio override: {ratio_lbl}");
+                self.set_status_localized(
                     "status-ar-override",
                     &[("mode", ratio_lbl.as_str())],
-                    &mut msg,
-                ) {
-                    msg = format!("Aspect ratio override: {ratio_lbl}");
-                }
-                self.status_message = msg;
+                    &fallback,
+                );
             }
             DialogAction::LossySaveAsUtf8 => {
                 self.forward_dialog_command("dialog/lossy_encoding/save_utf8", true);
@@ -1074,18 +1069,10 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn format_count_status(
-        &self,
-        key: &str,
-        fallback_prefix: &str,
-        count: usize,
-    ) -> String {
+    pub(crate) fn set_count_status(&mut self, key: &str, fallback_prefix: &str, count: usize) {
         let cnt = count.to_string();
-        let mut msg = String::new();
-        if !self.catalog.format_into(key, &[("count", &cnt)], &mut msg) {
-            msg = format!("{fallback_prefix}: {cnt} line(s)");
-        }
-        msg
+        let fallback = format!("{fallback_prefix}: {cnt} line(s)");
+        self.set_status_localized(key, &[("count", &cnt)], &fallback);
     }
 
     pub(crate) fn run_automation_builtin_command(&mut self, cmd_id: &str) {
@@ -1109,15 +1096,14 @@ impl AppShell {
                             return;
                         }
                         self.sync_grid_after_structural_edit();
-                        self.status_message = self.format_count_status(
+                        self.set_count_status(
                             "status-auto-leadin-done",
                             "Auto Lead-in",
                             rep.modified_lines,
                         );
                     }
                     Ok(None) => {
-                        self.status_message =
-                            self.format_count_status("status-auto-leadin-done", "Auto Lead-in", 0);
+                        self.set_count_status("status-auto-leadin-done", "Auto Lead-in", 0);
                     }
                     Err(err) => self.record_dialog_error(err),
                 }
@@ -1133,12 +1119,10 @@ impl AppShell {
                             return;
                         }
                         self.sync_grid_after_structural_edit();
-                        self.status_message =
-                            self.format_count_status("status-auto-clean-done", "Clean Tags", count);
+                        self.set_count_status("status-auto-clean-done", "Clean Tags", count);
                     }
                     Ok(None) => {
-                        self.status_message =
-                            self.format_count_status("status-auto-clean-done", "Clean Tags", 0);
+                        self.set_count_status("status-auto-clean-done", "Clean Tags", 0);
                     }
                     Err(err) => self.record_dialog_error(err),
                 }
@@ -1149,17 +1133,17 @@ impl AppShell {
                     self.doc.set_selection(Some(first), &sel);
                     self.grid.model.set_selection(Some(first), &sel);
                     self.editbox.invalidate_cache();
-                    self.status_message = self.format_count_status(
+                    self.set_count_status(
                         "status-auto-overlaps-found",
                         "Select Overlaps",
                         sel.len(),
                     );
                 } else {
-                    self.status_message = self
-                        .catalog
-                        .get("status-auto-overlaps-none")
-                        .unwrap_or("Select Overlaps: no overlapping lines found")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-auto-overlaps-none",
+                        &[],
+                        "Select Overlaps: no overlapping lines found",
+                    );
                 }
             }
             "automation/strip_tags" => {
@@ -1173,12 +1157,10 @@ impl AppShell {
                             return;
                         }
                         self.sync_grid_after_structural_edit();
-                        self.status_message =
-                            self.format_count_status("status-auto-strip-done", "Strip Tags", count);
+                        self.set_count_status("status-auto-strip-done", "Strip Tags", count);
                     }
                     Ok(None) => {
-                        self.status_message =
-                            self.format_count_status("status-auto-strip-done", "Strip Tags", 0);
+                        self.set_count_status("status-auto-strip-done", "Strip Tags", 0);
                     }
                     Err(err) => self.record_dialog_error(err),
                 }
@@ -1211,13 +1193,11 @@ impl AppShell {
                 }
                 self.sync_grid_after_structural_edit();
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-fadeworks-done", "FadeWorks", count);
+                self.set_count_status("status-auto-fadeworks-done", "FadeWorks", count);
             }
             Ok(None) => {
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-fadeworks-done", "FadeWorks", 0);
+                self.set_count_status("status-auto-fadeworks-done", "FadeWorks", 0);
             }
             Err(err) => self.record_dialog_error(err),
         }
@@ -1246,16 +1226,11 @@ impl AppShell {
                 }
                 self.sync_grid_after_structural_edit();
                 self.dialogs.open = None;
-                self.status_message = self.format_count_status(
-                    "status-auto-blur-done",
-                    "Blur & Glow",
-                    rep.processed_lines,
-                );
+                self.set_count_status("status-auto-blur-done", "Blur & Glow", rep.processed_lines);
             }
             Ok(None) => {
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-blur-done", "Blur & Glow", 0);
+                self.set_count_status("status-auto-blur-done", "Blur & Glow", 0);
             }
             Err(err) => self.record_dialog_error(err),
         }
@@ -1284,13 +1259,11 @@ impl AppShell {
                 }
                 self.sync_grid_after_structural_edit();
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-clip-done", "Clip <-> Shape", count);
+                self.set_count_status("status-auto-clip-done", "Clip <-> Shape", count);
             }
             Ok(None) => {
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-clip-done", "Clip <-> Shape", 0);
+                self.set_count_status("status-auto-clip-done", "Clip <-> Shape", 0);
             }
             Err(err) => self.record_dialog_error(err),
         }
@@ -1344,8 +1317,7 @@ impl AppShell {
                 self.dialogs.svg_import.status_msg = None;
                 self.sync_grid_after_structural_edit();
                 self.dialogs.open = None;
-                self.status_message =
-                    self.format_count_status("status-auto-svg-done", "SVG Import", count);
+                self.set_count_status("status-auto-svg-done", "SVG Import", count);
             }
             Ok(_) => {
                 let msg = self

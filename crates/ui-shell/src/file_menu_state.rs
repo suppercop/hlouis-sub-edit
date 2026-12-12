@@ -767,15 +767,12 @@ impl AppShell {
                 lines,
             } => {
                 let lines_str = lines.to_string();
-                let mut msg = String::new();
-                if !self.catalog.format_into(
+                let fallback = format!("Exported {lines} line(s) to {path_display}");
+                self.set_status_localized(
                     "status-exported-lines",
                     &[("lines", &lines_str), ("path", &path_display)],
-                    &mut msg,
-                ) {
-                    msg = format!("Exported {lines} line(s) to {path_display}");
-                }
-                self.status_message = msg;
+                    &fallback,
+                );
                 self.dialogs.open = None;
             }
             ExportDialogAction::RequestSavePath => {

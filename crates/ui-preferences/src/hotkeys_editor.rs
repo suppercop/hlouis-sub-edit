@@ -435,16 +435,16 @@ impl HotkeyEditorState {
     }
 
     /// Checks whether the pending chord conflicts with a different command already bound in
-    /// `self.context` **before** saving.
+    /// `self.context` (or shadowed across contexts by [`HotkeyContext::Always`]) **before** saving.
     #[must_use]
     pub fn preview_conflict(&self, commands: &CommandRegistry) -> Option<String> {
         let chord = self.build_chord()?;
-        if let Some(existing) = commands.lookup(self.context, chord)
-            && self.selected_command.as_deref() != Some(existing)
-        {
-            return Some(existing.to_owned());
-        }
-        None
+        let target = self.selected_command.as_deref().unwrap_or("");
+        commands
+            .cross_context_conflicts(self.context, chord, target)
+            .into_iter()
+            .next()
+            .map(|(_, cmd)| cmd)
     }
 
     /// Binds the currently selected command to the editor's chord in `self.context`.
@@ -1568,8 +1568,8 @@ impl StandaloneHotkeysState {
         false
     }
 
-    /// Returns the conflicting command ID in `target_ctx` if the current chord already belongs to
-    /// another command.
+    /// Returns the conflicting command ID in `target_ctx` (or shadowed across contexts by
+    /// [`HotkeyContext::Always`]) if the current chord already belongs to another command.
     #[must_use]
     pub fn preview_conflict(
         &self,
@@ -1578,12 +1578,12 @@ impl StandaloneHotkeysState {
         commands: &CommandRegistry,
     ) -> Option<String> {
         let chord = self.build_chord()?;
-        if let Some(existing) = commands.lookup_in_context(target_ctx, chord)
-            && target_cmd != Some(existing)
-        {
-            return Some(existing.to_owned());
-        }
-        None
+        let target = target_cmd.unwrap_or("");
+        commands
+            .cross_context_conflicts(target_ctx, chord, target)
+            .into_iter()
+            .next()
+            .map(|(_, cmd)| cmd)
     }
 
     fn effective_target(&self) -> (HotkeyContext, Option<&'static str>) {
@@ -2930,5 +2930,62 @@ mod tests {
         ));
         assert!(!st.capturing);
         assert_eq!(st.key_name, "KP_Enter");
+    }
+}
+
+#[cfg(test)]
+mod w19_n24_hotkeys_tests {
+    use super::*;
+
+    #[test]
+    fn w19_n24_hotkeys_editor_preview_conflict_detects_always_vs_specific_context() {
+        let reg = CommandRegistry::new_default();
+        let mut dlg = StandaloneHotkeysState {
+            mod_ctrl: true,
+            key_name: "D".to_owned(),
+            ..Default::default()
+        };
+        // Binding Ctrl+D in Always must preview conflict with SubtitleGrid's edit/line/split/before
+        let conflict = dlg.preview_conflict(HotkeyContext::Always, Some("file/save"), &reg);
+        assert_eq!(
+            conflict.as_deref(),
+            Some("edit/line/split/before"),
+            "preview_conflict in Always must detect shadowed SubtitleGrid Ctrl+D"
+        );
+
+        let mut editor = HotkeyEditorState {
+            context: HotkeyContext::Always,
+            selected_command: Some("file/save".to_owned()),
+            mod_ctrl: true,
+            key_name: "D".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            editor.preview_conflict(&reg).as_deref(),
+            Some("edit/line/split/before"),
+            "HotkeyEditorState::preview_conflict in Always must detect shadowed SubtitleGrid Ctrl+D"
+        );
+        // Also reverse: if Always binds a chord, preview_conflict in SubtitleGrid must detect it
+        let mut reg2 = CommandRegistry::new_default();
+        let ctrl_alt_k =
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "K").expect("Ctrl+Alt+K");
+        assert_eq!(
+            reg2.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_alt_k),
+            None
+        );
+        reg2.rebind(HotkeyContext::Always, ctrl_alt_k, "file/save");
+        dlg.mod_alt = true;
+        dlg.key_name = "K".to_owned();
+        assert_eq!(
+            dlg.preview_conflict(HotkeyContext::SubtitleGrid, Some("edit/copy"), &reg2)
+                .as_deref(),
+            Some("file/save"),
+            "preview_conflict in SubtitleGrid must detect shadowing Always binding"
+        );
+        editor.context = HotkeyContext::SubtitleGrid;
+        editor.selected_command = Some("edit/copy".to_owned());
+        editor.mod_alt = true;
+        editor.key_name = "K".to_owned();
+        assert_eq!(editor.preview_conflict(&reg2).as_deref(), Some("file/save"));
     }
 }

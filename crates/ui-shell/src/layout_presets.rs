@@ -122,7 +122,19 @@ impl LayoutPresetManager {
     pub fn apply_preset(&mut self, name: &str, target: &mut LayoutState) -> bool {
         let canonical = canonical_preset_name(name);
         if let Some(p) = self.presets.iter().find(|p| p.name == canonical) {
+            let prev_dv = target.detached_video;
             *target = p.state;
+            let default_dv = DetachedVideoState::default();
+            let preset_has_custom_geom = (p.state.detached_video.x - default_dv.x).abs() > 1e-3
+                || (p.state.detached_video.y - default_dv.y).abs() > 1e-3
+                || (p.state.detached_video.w - default_dv.w).abs() > 1e-3
+                || (p.state.detached_video.h - default_dv.h).abs() > 1e-3;
+            if !preset_has_custom_geom {
+                target.detached_video.x = prev_dv.x;
+                target.detached_video.y = prev_dv.y;
+                target.detached_video.w = prev_dv.w;
+                target.detached_video.h = prev_dv.h;
+            }
             canonical.clone_into(&mut self.active_preset);
             true
         } else {

@@ -387,6 +387,7 @@ pub struct AppShell {
     palette_matches: Vec<usize>,
     detached_pos_applied: bool,
     last_detached_theme_dark: Option<bool>,
+    last_detached_title_locale: Option<Locale>,
     hlouis_clean_preview_key: Option<(u64, u64, hlouis_tools::CleanOptions)>,
 }
 
@@ -640,6 +641,7 @@ impl AppShell {
             had_modal_open: false,
             detached_pos_applied: false,
             last_detached_theme_dark: None,
+            last_detached_title_locale: None,
             hlouis_clean_preview_key: None,
         };
         shell.file_menu.max_recent_files =
@@ -1783,6 +1785,59 @@ impl AppShell {
         self.detached_pos_applied = false;
     }
 
+    /// Applies a layout preset by name (or legacy alias), syncing `settings.video.detached_video`,
+    /// keeping the current `detached_video_{x,y,w,h}` when the preset does not carry custom
+    /// detached geometry, and resetting `detached_pos_applied`.
+    pub fn apply_layout_preset(&mut self, name: &str) -> bool {
+        let prev_dv = self.layout_state.detached_video;
+        if !self
+            .layout_presets
+            .apply_preset(name, &mut self.layout_state)
+        {
+            return false;
+        }
+        let default_dv = layout::DetachedVideoState::default();
+        let preset_has_custom_geom = (self.layout_state.detached_video.x - prev_dv.x).abs() > 1e-3
+            || (self.layout_state.detached_video.y - prev_dv.y).abs() > 1e-3
+            || (self.layout_state.detached_video.w - prev_dv.w).abs() > 1e-3
+            || (self.layout_state.detached_video.h - prev_dv.h).abs() > 1e-3;
+        let detached = self.layout_state.detached_video.detached;
+        self.settings.video.detached_video = detached;
+        self.detached_pos_applied = false;
+        self.last_detached_theme_dark = None;
+        self.last_detached_title_locale = None;
+        if detached && !preset_has_custom_geom {
+            let raw_x = self.settings.video.detached_video_x as f32;
+            let raw_y = self.settings.video.detached_video_y as f32;
+            let raw_w = (self.settings.video.detached_video_w as f32).max(240.0);
+            let raw_h = (self.settings.video.detached_video_h as f32).max(180.0);
+            self.layout_state.detached_video.x = if raw_x.is_finite() && raw_x > -30_000.0 {
+                raw_x
+            } else {
+                default_dv.x
+            };
+            self.layout_state.detached_video.y = if raw_y.is_finite() && raw_y > -30_000.0 {
+                raw_y
+            } else {
+                default_dv.y
+            };
+            self.layout_state.detached_video.w = raw_w;
+            self.layout_state.detached_video.h = raw_h;
+        }
+        if crate::layout_presets::canonical_preset_name(name)
+            == crate::layout_presets::BUILTIN_CLASSIC
+        {
+            self.video_split = VideoSplit::Auto;
+            self.video.zoom_mode = ui_video::ZoomMode::Fit;
+        } else {
+            self.video_split = VideoSplit::Manual;
+        }
+        self.layout_state.video_aspect = None;
+        self.layout_state.preferred_video_size = None;
+        self.cached_layout = None;
+        true
+    }
+
     /// The native host owns physical OS placement. Suppress geometry capture until
     /// the HWND exists, so a freshly created viewport cannot overwrite the saved rect.
     pub fn take_native_detached_placement(&mut self) -> bool {
@@ -1803,11 +1858,7 @@ impl AppShell {
             bounds.push(i64::from(ev.end().as_cs()) * 10);
         }
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), bounds);
-        self.status_message = self
-            .catalog
-            .get("status-keyframes-closed")
-            .unwrap_or("Closed keyframes.")
-            .to_owned();
+        self.set_status_localized("status-keyframes-closed", &[], "Closed keyframes.");
     }
 
     /// Loads external VFR/CFR timecodes (`v1`/`v2`) from `path`.
@@ -1904,11 +1955,7 @@ impl AppShell {
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
         self.editbox.invalidate_cache();
-        self.status_message = self
-            .catalog
-            .get("status-timecodes-closed")
-            .unwrap_or("Closed timecodes.")
-            .to_owned();
+        self.set_status_localized("status-timecodes-closed", &[], "Closed timecodes.");
     }
 
     /// Detaches the active audio source and clears timeline markers.
@@ -2038,6 +2085,13 @@ impl AppShell {
         });
     }
 
+    /// Sets [`Self::status_message`] to a plain (non-templated) string and clears any stored
+    /// localization template so a later locale switch cannot overwrite it with a stale key.
+    pub fn set_status_plain(&mut self, msg: impl Into<String>) {
+        self.status_message = msg.into();
+        self.status_template = None;
+    }
+
     /// Switches UI locale (`En` / `Vi`) live at runtime and updates `settings.general.language`.
     pub fn set_locale(&mut self, locale: Locale) {
         self.settings.general.language = match locale {
@@ -2059,6 +2113,8 @@ impl AppShell {
                     if new_catalog.format_into(&tmpl.key, &arg_pairs, &mut rendered) {
                         relocalized = Some(rendered);
                     }
+                } else if self.status_template.is_some() {
+                    self.status_template = None;
                 }
                 if relocalized.is_none() {
                     const KNOWN_STATUS_KEYS: &[(&str, &str)] = &[
@@ -2178,11 +2234,7 @@ impl AppShell {
                 || cmd_id.starts_with("video/frame/")
                 || cmd_id == "edit/line/split/video")
         {
-            self.status_message = self
-                .catalog
-                .get("status-video-approximate")
-                .unwrap_or("status-video-approximate")
-                .to_owned();
+            self.set_status_localized("status-video-approximate", &[], "status-video-approximate");
             return;
         }
         match cmd_id {
@@ -2193,20 +2245,16 @@ impl AppShell {
                 if let Ok(Some(desc)) = self.doc.undo() {
                     self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
-                    self.status_message =
-                        self.format_catalog("status-undo", &[("desc", &desc)], || {
-                            format!("Undo: {desc}")
-                        });
+                    let fallback = format!("Undo: {desc}");
+                    self.set_status_localized("status-undo", &[("desc", &desc)], &fallback);
                 }
             }
             "edit/redo" => {
                 if let Ok(Some(desc)) = self.doc.redo() {
                     self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
-                    self.status_message =
-                        self.format_catalog("status-redo", &[("desc", &desc)], || {
-                            format!("Redo: {desc}")
-                        });
+                    let fallback = format!("Redo: {desc}");
+                    self.set_status_localized("status-redo", &[("desc", &desc)], &fallback);
                 }
             }
             "time/shift" => {
@@ -2403,14 +2451,13 @@ impl AppShell {
                         .unwrap_or("Cinematic (2.35:1)"),
                     _ => self.catalog.get("menu-vid-ar-default").unwrap_or("Default"),
                 };
-                let mut msg = String::new();
-                if !self
-                    .catalog
-                    .format_into("status-ar-override", &[("mode", mode_lbl)], &mut msg)
-                {
-                    msg = format!("Aspect ratio override: {mode_lbl}");
-                }
-                self.status_message = msg;
+                let mode_owned = mode_lbl.to_owned();
+                let fallback = format!("Aspect ratio override: {mode_owned}");
+                self.set_status_localized(
+                    "status-ar-override",
+                    &[("mode", &mode_owned)],
+                    &fallback,
+                );
             }
             "video/opt/ar/custom" => {
                 if let ui_video::AspectRatioMode::Custom(r) = self.video.display.aspect_mode {
@@ -2433,18 +2480,20 @@ impl AppShell {
                         match self.quick_timing_align_selected_lines() {
                             Ok(n) if n > 0 => {
                                 let n_s = n.to_string();
-                                self.status_message = self.format_catalog(
+                                let fallback =
+                                    format!("Aligned {n} line(s) to consecutive speech.");
+                                self.set_status_localized(
                                     "status-quick-timing-aligned",
                                     &[("count", &n_s)],
-                                    || format!("Aligned {n} line(s) to consecutive speech."),
+                                    &fallback,
                                 );
                             }
                             Ok(_) => {
-                                self.status_message = self
-                                    .catalog
-                                    .get("status-quick-timing-no-update")
-                                    .unwrap_or("No lines updated.")
-                                    .to_owned();
+                                self.set_status_localized(
+                                    "status-quick-timing-no-update",
+                                    &[],
+                                    "No lines updated.",
+                                );
                             }
                             Err(err) => self.record_dialog_error(err),
                         }
@@ -2452,17 +2501,17 @@ impl AppShell {
                 } else if self.audio.vad_segments.is_empty() {
                     self.pending_commands.push(cmd_id.to_owned());
                 } else if self.quick_timing_jump_to_next_speech() {
-                    self.status_message = self
-                        .catalog
-                        .get("status-quick-timing-next")
-                        .unwrap_or("Jumped to next speech.")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-quick-timing-next",
+                        &[],
+                        "Jumped to next speech.",
+                    );
                 } else {
-                    self.status_message = self
-                        .catalog
-                        .get("status-quick-timing-no-next")
-                        .unwrap_or("No next speech segment found.")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-quick-timing-no-next",
+                        &[],
+                        "No next speech segment found.",
+                    );
                 }
             }
             "subtitle/insert/after/smart" | "grid/line/next/create" => {
@@ -2599,17 +2648,11 @@ impl AppShell {
             "subtitle/spellcheck" => {
                 self.settings.spellcheck.enabled = !self.settings.spellcheck.enabled;
                 self.sync_spellcheck_enabled();
-                self.status_message = if self.settings.spellcheck.enabled {
-                    self.catalog
-                        .get("status-spellcheck-on")
-                        .unwrap_or("Spell Checker: ON")
-                        .to_owned()
+                if self.settings.spellcheck.enabled {
+                    self.set_status_localized("status-spellcheck-on", &[], "Spell Checker: ON");
                 } else {
-                    self.catalog
-                        .get("status-spellcheck-off")
-                        .unwrap_or("Spell Checker: OFF")
-                        .to_owned()
-                };
+                    self.set_status_localized("status-spellcheck-off", &[], "Spell Checker: OFF");
+                }
             }
             "file/save" | "subtitle/save" => {
                 self.flush_editbox_before_dialog();
@@ -2687,11 +2730,11 @@ impl AppShell {
                     self.ycbcr_mismatch = info;
                     self.dialogs.open = Some(ActiveDialog::MismatchPrompt);
                 } else {
-                    self.status_message = self
-                        .catalog
-                        .get("status-ycbcr-matches")
-                        .unwrap_or("YCbCr Matrix matches video.")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-ycbcr-matches",
+                        &[],
+                        "YCbCr Matrix matches video.",
+                    );
                 }
             }
             "edit/line/join/concatenate"
@@ -2877,6 +2920,7 @@ impl AppShell {
                 self.settings.video.detached_video = next;
                 self.detached_pos_applied = false;
                 self.last_detached_theme_dark = None;
+                self.last_detached_title_locale = None;
                 if next {
                     let raw_x = self.settings.video.detached_video_x as f32;
                     let raw_y = self.settings.video.detached_video_y as f32;
@@ -2895,32 +2939,23 @@ impl AppShell {
                     self.layout_state.detached_video.w = raw_w;
                     self.layout_state.detached_video.h = raw_h;
                 }
-                self.status_message = if next {
-                    self.catalog
-                        .get("status-detached-video")
-                        .unwrap_or("Detached video window.")
-                        .to_owned()
+                if next {
+                    self.set_status_localized(
+                        "status-detached-video",
+                        &[],
+                        "Detached video window.",
+                    );
                 } else {
-                    self.catalog
-                        .get("status-reattached-video")
-                        .unwrap_or("Re-attached video panel.")
-                        .to_owned()
-                };
+                    self.set_status_localized(
+                        "status-reattached-video",
+                        &[],
+                        "Re-attached video panel.",
+                    );
+                }
             }
             "app/layout/reset" => {
-                let _ = self
-                    .layout_presets
-                    .apply_preset("Classic", &mut self.layout_state);
-                self.video_split = VideoSplit::Auto;
-                self.video.zoom_mode = ui_video::ZoomMode::Fit;
-                self.layout_state.video_aspect = None;
-                self.layout_state.preferred_video_size = None;
-                self.cached_layout = None;
-                self.status_message = self
-                    .catalog
-                    .get("status-layout-reset")
-                    .unwrap_or("Restored Classic layout.")
-                    .to_owned();
+                let _ = self.apply_layout_preset(crate::layout_presets::BUILTIN_CLASSIC);
+                self.set_status_localized("status-layout-reset", &[], "Restored Classic layout.");
             }
             "video/keyframes/open" | "keyframe/open" => {
                 if self.hosted_by_app_core {
@@ -2973,10 +3008,11 @@ impl AppShell {
                             Ok(n) => {
                                 self.pending_error = None;
                                 let n_s = n.to_string();
-                                self.status_message = self.format_catalog(
+                                let fallback = format!("Saved {n} keyframe(s).");
+                                self.set_status_localized(
                                     "status-keyframes-saved",
                                     &[("count", &n_s)],
-                                    || format!("Saved {n} keyframe(s)."),
+                                    &fallback,
                                 );
                             }
                             Err(e) => {
@@ -3030,10 +3066,11 @@ impl AppShell {
                         match self.save_timecodes_to_path(&p) {
                             Ok(n) => {
                                 let n_s = n.to_string();
-                                self.status_message = self.format_catalog(
+                                let fallback = format!("Saved {n} frame timecodes.");
+                                self.set_status_localized(
                                     "status-timecodes-saved",
                                     &[("count", &n_s)],
-                                    || format!("Saved {n} frame timecodes."),
+                                    &fallback,
                                 );
                             }
                             Err(e) => {
@@ -3069,11 +3106,7 @@ impl AppShell {
                 if self.hosted_by_app_core {
                     self.pending_commands.push("automation/reload".to_owned());
                 } else {
-                    self.status_message = self
-                        .catalog
-                        .get("menu-auto-reload")
-                        .unwrap_or("Reload Autoload Scripts")
-                        .to_owned();
+                    self.set_status_localized("menu-auto-reload", &[], "Reload Autoload Scripts");
                 }
             }
             "automation/run_macro" => {
@@ -3271,11 +3304,12 @@ impl AppShell {
                         self.doc.set_selection(next_active, &filtered_sel);
                         self.grid.model.set_selection(next_active, &filtered_sel);
                     }
-                    self.status_message = if self.catalog.locale() == Locale::Vi {
+                    let msg = if self.catalog.locale() == Locale::Vi {
                         report.message_vi
                     } else {
                         report.message_en
                     };
+                    self.set_status_plain(msg);
                 }
             }
             "hlouis/select_by_style_dialog" => {
@@ -3298,62 +3332,55 @@ impl AppShell {
                 let next = settings::step_playback_speed_up(self.settings.playback_speed);
                 self.settings.playback_speed = next;
                 self.video.playback_speed = next;
-                let mut msg = String::new();
                 let speed_str = format!("{next:.2}");
                 let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
-                if !self.catalog.format_into(
+                let fallback = format!("Playback speed: {trimmed}x");
+                self.set_status_localized(
                     "status-playback-speed",
                     &[("speed", trimmed)],
-                    &mut msg,
-                ) {
-                    msg = format!("Playback speed: {trimmed}x");
-                }
-                self.status_message = msg;
+                    &fallback,
+                );
             }
             "playback/speed_down" => {
                 let next = settings::step_playback_speed_down(self.settings.playback_speed);
                 self.settings.playback_speed = next;
                 self.video.playback_speed = next;
-                let mut msg = String::new();
                 let speed_str = format!("{next:.2}");
                 let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
-                if !self.catalog.format_into(
+                let fallback = format!("Playback speed: {trimmed}x");
+                self.set_status_localized(
                     "status-playback-speed",
                     &[("speed", trimmed)],
-                    &mut msg,
-                ) {
-                    msg = format!("Playback speed: {trimmed}x");
-                }
-                self.status_message = msg;
+                    &fallback,
+                );
             }
             "playback/speed_reset" => {
                 self.settings.playback_speed = 1.0;
                 self.video.playback_speed = 1.0;
-                let mut msg = String::new();
-                if !self
-                    .catalog
-                    .format_into("status-playback-speed", &[("speed", "1.0")], &mut msg)
-                {
-                    "Playback speed: 1.0x".clone_into(&mut msg);
-                }
-                self.status_message = msg;
+                self.set_status_localized(
+                    "status-playback-speed",
+                    &[("speed", "1.0")],
+                    "Playback speed: 1.0x",
+                );
             }
             "audio/opt/next_line_commit" => {
                 self.audio.auto_next = !self.audio.auto_next;
                 self.dialogue_timing.config.go_to_next_on_commit = self.audio.auto_next;
                 self.settings
                     .set_unknown_bool("audio_auto_next", self.audio.auto_next);
-                self.status_message = if self.audio.auto_next {
-                    self.catalog
-                        .get("status-audio-next-line-enabled")
-                        .unwrap_or("Next line on commit enabled")
-                        .to_owned()
+                if self.audio.auto_next {
+                    self.set_status_localized(
+                        "status-audio-next-line-enabled",
+                        &[],
+                        "Next line on commit enabled",
+                    );
                 } else {
-                    self.catalog
-                        .get("status-audio-next-line-disabled")
-                        .unwrap_or("Next line on commit disabled")
-                        .to_owned()
-                };
+                    self.set_status_localized(
+                        "status-audio-next-line-disabled",
+                        &[],
+                        "Next line on commit disabled",
+                    );
+                }
                 if self.hosted_by_app_core {
                     self.pending_commands
                         .push("app/grid_cols_changed".to_owned());
@@ -3362,11 +3389,7 @@ impl AppShell {
             "audio/equalizer" => {
                 self.dialogs.reset_audio_eq_on_open(&self.settings);
                 self.dialogs.open = Some(ActiveDialog::AudioEqualizer);
-                self.status_message = self
-                    .catalog
-                    .get("dlg-eq-title")
-                    .unwrap_or("Audio Equalizer")
-                    .to_owned();
+                self.set_status_localized("dlg-eq-title", &[], "Audio Equalizer");
             }
             cmd if self.try_handle_file_menu_command(cmd) => {}
             _ => {
@@ -3382,10 +3405,12 @@ impl AppShell {
                         self.pending_error = Some(msg);
                     }
                 } else {
-                    self.status_message =
-                        self.format_catalog("status-command-executed", &[("cmd", cmd_id)], || {
-                            format!("Command: {cmd_id}")
-                        });
+                    let fallback = format!("Command: {cmd_id}");
+                    self.set_status_localized(
+                        "status-command-executed",
+                        &[("cmd", cmd_id)],
+                        &fallback,
+                    );
                     self.pending_commands.push(cmd_id.to_owned());
                 }
             }
@@ -3803,54 +3828,58 @@ impl AppShell {
                         sec.mode == second_sub::SecondSubMode::Editable
                             && sec.edit_target == second_sub::EditTarget::Second
                     });
-                    let (tb_can_undo, tb_can_redo, tb_has_active, undo_desc_owned, redo_desc_owned) =
+                    let (tb_can_undo, tb_can_redo, tb_has_active) =
                         if target_second && let Some(sec) = second_sub.as_deref() {
                             (
                                 sec.doc.can_undo(),
                                 sec.doc.can_redo(),
                                 sec.doc.active_line().is_some(),
-                                sec.doc.undo_description().map(str::to_owned),
-                                sec.doc.redo_description().map(str::to_owned),
                             )
                         } else {
                             (
                                 self.doc.can_undo(),
                                 self.doc.can_redo(),
                                 self.doc.active_line().is_some(),
-                                self.doc.undo_description().map(str::to_owned),
-                                self.doc.redo_description().map(str::to_owned),
                             )
                         };
+                    let flags = ToolbarContextFlags {
+                        can_undo: tb_can_undo,
+                        can_redo: tb_can_redo,
+                        has_video: self.has_loaded_video() || self.playback.is_some(),
+                        has_active_line: tb_has_active,
+                        has_keyframes: !self.loaded_keyframes.is_empty(),
+                        spellcheck_enabled: self.settings.spellcheck.enabled,
+                        hide_overrides_mode: self.settings.interface.hide_overrides_mode,
+                        target_second,
+                    };
+                    let paint_light_keycaps =
+                        self.theme.spec().base_theme() == theme::BaseTheme::Light;
                     ui.allocate_ui_with_layout(
                         Vec2::new(bar_rect.width(), toolbar_h),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            let flags = ToolbarContextFlags {
-                                can_undo: tb_can_undo,
-                                can_redo: tb_can_redo,
-                                has_video: self.has_loaded_video() || self.playback.is_some(),
-                                has_active_line: tb_has_active,
-                                has_keyframes: !self.loaded_keyframes.is_empty(),
-                                spellcheck_enabled: self.settings.spellcheck.enabled,
-                                hide_overrides_mode: self.settings.interface.hide_overrides_mode,
-                                target_second,
+                            let (cmd, strip_rect) = {
+                                let (undo_desc, redo_desc) =
+                                    if target_second && let Some(sec) = second_sub.as_deref() {
+                                        (sec.doc.undo_description(), sec.doc.redo_description())
+                                    } else {
+                                        (self.doc.undo_description(), self.doc.redo_description())
+                                    };
+                                self.toolbar_strip.show(
+                                    ui,
+                                    &self.catalog,
+                                    &self.commands,
+                                    &pal,
+                                    ppp,
+                                    self.cached_is_light,
+                                    paint_light_keycaps,
+                                    toolbar_h,
+                                    flags,
+                                    undo_desc,
+                                    redo_desc,
+                                )
                             };
-                            let paint_light_keycaps =
-                                self.theme.spec().base_theme() == theme::BaseTheme::Light;
-                            let (cmd, strip_rect) = self.toolbar_strip.show(
-                                ui,
-                                &self.catalog,
-                                &self.commands,
-                                &pal,
-                                ppp,
-                                self.cached_is_light,
-                                paint_light_keycaps,
-                                toolbar_h,
-                                flags,
-                                undo_desc_owned.as_deref(),
-                                redo_desc_owned.as_deref(),
-                            );
                             toolbar_cmd = cmd;
                             self.paint_toolbar_scene_detect_status(
                                 ui,
@@ -4842,6 +4871,7 @@ impl AppShell {
                     self.settings.video.detached_video = false;
                     self.detached_pos_applied = false;
                     self.last_detached_theme_dark = None;
+                    self.last_detached_title_locale = None;
                 }
             } else {
                 // Multi-monitor OS viewports legitimately live at negative or beyond-main-window
@@ -4866,8 +4896,11 @@ impl AppShell {
                 };
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
                 let native_placement = cfg!(windows) && self.hosted_by_app_core;
+                let cur_locale = self.catalog.locale();
+                let detached_title = self.catalog.get("video-detached-title").unwrap_or("Video");
+                let prev_detached_title_locale = self.last_detached_title_locale;
                 let mut builder = egui::ViewportBuilder::default()
-                    .with_title(self.catalog.get("video-detached-title").unwrap_or("Video"))
+                    .with_title(detached_title)
                     .with_icon(detached_video_logo_icon())
                     .with_min_inner_size([240.0, 180.0])
                     .with_drag_and_drop(true);
@@ -5030,7 +5063,14 @@ impl AppShell {
                 if !native_placement {
                     self.detached_pos_applied = true;
                 }
+                if prev_detached_title_locale != Some(cur_locale) {
+                    ui.ctx().send_viewport_cmd_to(
+                        vp_id,
+                        egui::ViewportCommand::Title(detached_title.to_owned()),
+                    );
+                }
                 self.last_detached_theme_dark = Some(is_dark);
+                self.last_detached_title_locale = Some(cur_locale);
                 if vp_focused_video {
                     self.focused_pane = HotkeyContext::Video;
                 }
@@ -5068,11 +5108,13 @@ impl AppShell {
                     self.settings.video.detached_video = false;
                     self.detached_pos_applied = false;
                     self.last_detached_theme_dark = None;
+                    self.last_detached_title_locale = None;
                 }
             }
         } else {
             self.detached_pos_applied = false;
             self.last_detached_theme_dark = None;
+            self.last_detached_title_locale = None;
         }
 
         // 4. Active modal dialog window (localized title, centered, opaque foreground frame).
@@ -5399,7 +5441,7 @@ impl AppShell {
                 if active_dlg == ActiveDialog::StyleEditor && self.style_editor.return_to_manager {
                     self.dialogs.open = Some(ActiveDialog::StyleManager);
                 } else {
-                    self.cleanup_active_dialog_on_close();
+                    self.cleanup_active_dialog_on_close_with_ctx(Some(ui.ctx()));
                     self.dialogs.open = None;
                 }
             }
@@ -5446,11 +5488,11 @@ impl AppShell {
                 HotkeysDialogAction::Apply => {
                     self.hotkeys_dialog.apply_session(&self.commands);
                     self.pending_commands.push("app/hotkeys/applied".to_owned());
-                    self.status_message = self
-                        .catalog
-                        .get("status-hotkeys-applied")
-                        .unwrap_or("Applied hotkey changes.")
-                        .to_owned();
+                    self.set_status_localized(
+                        "status-hotkeys-applied",
+                        &[],
+                        "Applied hotkey changes.",
+                    );
                 }
                 HotkeysDialogAction::Help => {
                     self.dialogs.open_help = Some(HelpTopic::Overview);
@@ -5591,10 +5633,11 @@ impl AppShell {
                             self.pending_error = None;
                             self.editbox.invalidate_cache();
                             self.second_sub_ui.second_style_committed = true;
-                            self.status_message = self.format_catalog(
+                            let fallback = format!("Updated style '{updated_name}'");
+                            self.set_status_localized(
                                 "status-updated-style",
                                 &[("name", &updated_name)],
-                                || format!("Updated style '{updated_name}'"),
+                                &fallback,
                             );
                             if close {
                                 if self.style_editor.return_to_manager {
@@ -5650,10 +5693,11 @@ impl AppShell {
                     ) {
                         Ok(_) => {
                             self.pending_error = None;
-                            self.status_message = self.format_catalog(
+                            let fallback = format!("Set YCbCr Matrix to {}", mat.as_str());
+                            self.set_status_localized(
                                 "status-set-ycbcr-matrix",
                                 &[("matrix", mat.as_str())],
-                                || format!("Set YCbCr Matrix to {}", mat.as_str()),
+                                &fallback,
                             );
                             self.dialogs.open = None;
                         }
@@ -5670,10 +5714,10 @@ impl AppShell {
                     ) {
                         Ok(_) => {
                             self.pending_error = None;
-                            self.status_message = self.format_catalog(
+                            self.set_status_localized(
                                 "status-set-ycbcr-matrix",
                                 &[("matrix", "None")],
-                                || "Set YCbCr Matrix to None".to_owned(),
+                                "Set YCbCr Matrix to None",
                             );
                             self.dialogs.open = None;
                         }
@@ -5710,11 +5754,11 @@ impl AppShell {
                                         Ok(_) => {
                                             self.sync_grid_after_structural_edit();
                                             self.pending_error = None;
-                                            self.status_message = self
-                                                .catalog
-                                                .get("status-mismatch-header-updated")
-                                                .unwrap_or("Updated script header to match video.")
-                                                .to_owned();
+                                            self.set_status_localized(
+                                                "status-mismatch-header-updated",
+                                                &[],
+                                                "Updated script header to match video.",
+                                            );
                                             self.dialogs.open = None;
                                         }
                                         Err(err) => self.record_dialog_error(err.to_string()),
@@ -5802,7 +5846,7 @@ impl AppShell {
                         self.dialogs.open = None;
                     }
                     _ => {
-                        self.cleanup_active_dialog_on_close();
+                        self.cleanup_active_dialog_on_close_with_ctx(Some(ui.ctx()));
                         self.dialogs.open = None;
                     }
                 }
@@ -5810,8 +5854,11 @@ impl AppShell {
             if !help_overlay_handled && self.dialogs.open_help.is_some() {
                 show_help_overlay_modal(ui.ctx(), &mut self.dialogs, &pal, &self.catalog);
             }
-        } else if self.dialogs.open_help.is_some() {
-            show_help_overlay_modal(ui.ctx(), &mut self.dialogs, &pal, &self.catalog);
+        } else {
+            self.dialogs.reset_modal_reveal();
+            if self.dialogs.open_help.is_some() {
+                show_help_overlay_modal(ui.ctx(), &mut self.dialogs, &pal, &self.catalog);
+            }
         }
 
         if !self.external_modal_open {
@@ -6683,14 +6730,71 @@ impl AppShell {
 
     /// Cleans up transient dialog caches/snapshots when closing the active dialog (`Cancel`/`[X]`/`Esc`).
     pub(crate) fn cleanup_active_dialog_on_close(&mut self) {
+        self.cleanup_active_dialog_on_close_with_ctx(None);
+    }
+
+    /// Like [`Self::cleanup_active_dialog_on_close`], also clearing egui context focus-on-open
+    /// tracking (`"hlouis_dialog_last_open"`) when `ctx` is available.
+    pub(crate) fn cleanup_active_dialog_on_close_with_ctx(&mut self, ctx: Option<&egui::Context>) {
+        let timecodes = self
+            .loaded_timecodes
+            .as_ref()
+            .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
+        self.dialogs.cleanup_on_close(ctx, timecodes);
         match self.dialogs.open {
-            Some(ActiveDialog::TimingPostProcessor) => ui_dialogs::reset_tpp_ui_cache(),
-            Some(ActiveDialog::Resample) => self.dialogs.restore_resample_snapshot(),
             Some(ActiveDialog::SortLines) => self.sort_targets_second = false,
             Some(ActiveDialog::StyleManager | ActiveDialog::StyleEditor) => {
                 self.second_sub_ui.style_editor_targets_second = false;
             }
-            _ => {}
+            Some(
+                ActiveDialog::ShiftTimes
+                | ActiveDialog::TimingPostProcessor
+                | ActiveDialog::KanjiTimer
+                | ActiveDialog::TransformFramerate
+                | ActiveDialog::Find
+                | ActiveDialog::FindReplace
+                | ActiveDialog::SelectLines
+                | ActiveDialog::Resample
+                | ActiveDialog::StylingAssistant
+                | ActiveDialog::TranslationAssistant
+                | ActiveDialog::Properties
+                | ActiveDialog::FontsCheck
+                | ActiveDialog::JumpTo
+                | ActiveDialog::Preferences
+                | ActiveDialog::Hotkeys
+                | ActiveDialog::MkvImport
+                | ActiveDialog::CrashRecovery
+                | ActiveDialog::MismatchPrompt
+                | ActiveDialog::About
+                | ActiveDialog::LogWindow
+                | ActiveDialog::HlouisSelectByStyle
+                | ActiveDialog::HlouisCleanWhitespace
+                | ActiveDialog::KaraokeTemplater
+                | ActiveDialog::TemplateDoctor
+                | ActiveDialog::Attachments
+                | ActiveDialog::ChooseEncoding
+                | ActiveDialog::PasteOver
+                | ActiveDialog::VideoDetails
+                | ActiveDialog::DummyVideo
+                | ActiveDialog::FrameCheck
+                | ActiveDialog::Export
+                | ActiveDialog::AudioEqualizer
+                | ActiveDialog::OpenAutosave
+                | ActiveDialog::UpdateChecker
+                | ActiveDialog::Help(_)
+                | ActiveDialog::UnsavedChangesPrompt
+                | ActiveDialog::AutomationManager
+                | ActiveDialog::AutomationLuaDialog
+                | ActiveDialog::FadeWorks
+                | ActiveDialog::BlurGlow
+                | ActiveDialog::MotionTracker
+                | ActiveDialog::ClipShape
+                | ActiveDialog::SvgImport
+                | ActiveDialog::ChooseAudioTrack
+                | ActiveDialog::CustomAspectRatio
+                | ActiveDialog::LossyEncodingPrompt,
+            )
+            | None => {}
         }
     }
 

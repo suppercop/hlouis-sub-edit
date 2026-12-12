@@ -14,6 +14,45 @@ use i18n_catalog::Catalog;
 use theme::Palette;
 use ui_theme::{eval_popup_open_spring, paint_cyber_elevation_edges, rgba, snap_rect_px};
 
+/// Zero-allocation steady-state galley cache for `ComboBox::selected_text`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedComboLabel {
+    text: String,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    ppp_bits: u32,
+    galley: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl CachedComboLabel {
+    pub(crate) fn widget_text(&mut self, ui: &Ui, text: &str) -> egui::WidgetText {
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        if self.text != text
+            || self.font_id != font_id
+            || self.color != color
+            || self.ppp_bits != ppp_bits
+            || self.galley.is_none()
+        {
+            self.text.clear();
+            self.text.push_str(text);
+            self.font_id = font_id.clone();
+            self.color = color;
+            self.ppp_bits = ppp_bits;
+            self.galley = Some(
+                ui.painter()
+                    .layout_no_wrap(self.text.clone(), font_id, color),
+            );
+        }
+        if let Some(ref g) = self.galley {
+            egui::WidgetText::Galley(std::sync::Arc::clone(g))
+        } else {
+            egui::WidgetText::from(text)
+        }
+    }
+}
+
 /// Extra Resample Resolution state held on [`DialogHostState`] (source override, `LayoutRes` /
 /// video metadata, Manual AR mode, and symmetrical margin lock).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,6 +819,7 @@ pub(crate) fn show_resample_dialog(
     let mut out = None;
     let re = &mut host.resample_extra;
     let d = &mut host.models.resample;
+    let [src_ycbcr_cache, dst_ycbcr_cache] = &mut host.resample_ycbcr_caches;
 
     ui.columns(2, |cols| {
         cyber_card_tight(
@@ -841,14 +881,22 @@ pub(crate) fn show_resample_dialog(
                     } else {
                         re.source_ycbcr_matrix.as_str()
                     };
+                    let selected = src_ycbcr_cache.widget_text(ui, cur);
+                    let mut next_src: Option<&'static str> = None;
                     egui::ComboBox::from_id_salt("resample_src_ycbcr")
                         .width(96.0)
-                        .selected_text(cur)
+                        .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for m in YCBCR_MATRICES {
-                                ui.selectable_value(&mut re.source_ycbcr_matrix, m.to_owned(), m);
+                                if ui.selectable_label(cur == m, m).clicked() {
+                                    next_src = Some(m);
+                                }
                             }
                         });
+                    if let Some(m) = next_src {
+                        re.source_ycbcr_matrix.clear();
+                        re.source_ycbcr_matrix.push_str(m);
+                    }
                 });
             },
         );
@@ -902,18 +950,22 @@ pub(crate) fn show_resample_dialog(
                             .get("dlg-resample-ycbcr-matrix")
                             .unwrap_or("YCbCr Matrix:"),
                     );
-                    let cur = d.ycbcr_matrix.as_deref().unwrap_or("None").to_owned();
+                    let cur = d.ycbcr_matrix.as_deref().unwrap_or("None");
+                    let selected = dst_ycbcr_cache.widget_text(ui, cur);
+                    let mut next_dst: Option<&'static str> = None;
                     egui::ComboBox::from_id_salt("resample_dst_ycbcr")
                         .width(96.0)
-                        .selected_text(&cur)
+                        .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for m in YCBCR_MATRICES {
-                                let sel = cur == m;
-                                if ui.selectable_label(sel, m).clicked() {
-                                    d.ycbcr_matrix = Some(m.to_owned());
+                                if ui.selectable_label(cur == m, m).clicked() {
+                                    next_dst = Some(m);
                                 }
                             }
                         });
+                    if let Some(m) = next_dst {
+                        d.ycbcr_matrix = Some(m.to_owned());
+                    }
                 });
             },
         );

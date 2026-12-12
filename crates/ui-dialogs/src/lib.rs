@@ -93,12 +93,20 @@ pub(crate) fn reserved_status_slot(ui: &mut Ui, height: f32, add_contents: impl 
 
 /// Focuses `resp` on the first frame `active` is opened (or re-opened after closing),
 /// returning `true` when focus was requested on this frame.
+const DIALOG_LAST_OPEN_KEY: &str = "hlouis_dialog_last_open";
+
+/// Stable egui temp-data ID tracking the last opened dialog for focus-on-open logic.
+#[must_use]
+pub fn dialog_last_open_id() -> egui::Id {
+    egui::Id::NULL.with(DIALOG_LAST_OPEN_KEY)
+}
+
 pub(crate) fn focus_first_on_open(
     ui: &mut Ui,
     active: ActiveDialog,
     resp: &egui::Response,
 ) -> bool {
-    let id = ui.make_persistent_id("hlouis_dialog_last_open");
+    let id = dialog_last_open_id();
     let cur_pass = ui.ctx().cumulative_pass_nr();
     let prev = ui.data(|d| d.get_temp::<(ActiveDialog, u64)>(id));
     let should_focus = match prev {
@@ -1219,6 +1227,7 @@ pub struct DialogHostState {
     jump_to_was_open: bool,
     resample_snapshot: Option<(ResampleExtraState, dialogs_model::ResampleDialog)>,
     modal_reveal_settled: Option<ActiveDialog>,
+    pub(crate) resample_ycbcr_caches: [assistants::CachedComboLabel; 2],
 }
 
 impl Default for DialogHostState {
@@ -1328,6 +1337,7 @@ impl DialogHostState {
             jump_to_was_open: false,
             resample_snapshot: None,
             modal_reveal_settled: None,
+            resample_ycbcr_caches: Default::default(),
         }
     }
 
@@ -1378,6 +1388,85 @@ impl DialogHostState {
         if let Some((extra, model)) = self.resample_snapshot.take() {
             self.resample_extra = extra;
             self.models.resample = model;
+        }
+    }
+
+    /// Resets modal open-reveal state so the next dialog open plays the reveal spring.
+    #[inline]
+    pub fn reset_modal_reveal(&mut self) {
+        self.modal_reveal_settled = None;
+    }
+
+    /// Cleans up transient dialog state, reveal state, and focus-on-open tracking when closing
+    /// the currently open dialog. Exhaustive over every [`ActiveDialog`] variant.
+    pub fn cleanup_on_close(&mut self, ctx: Option<&egui::Context>, timecodes: Option<&Timecodes>) {
+        self.modal_reveal_settled = None;
+        if let Some(ctx) = ctx {
+            ctx.data_mut(|d| {
+                d.remove::<(ActiveDialog, u64)>(dialog_last_open_id());
+            });
+        }
+        match self.open {
+            Some(ActiveDialog::TimingPostProcessor) => reset_tpp_ui_cache(),
+            Some(ActiveDialog::Resample) => self.restore_resample_snapshot(),
+            Some(ActiveDialog::JumpTo) => {
+                self.reset_jump_to_buffers_for(timecodes);
+                self.jump_to_was_open = false;
+            }
+            Some(ActiveDialog::AudioEqualizer) => {
+                self.audio_eq_ui
+                    .reset_transient_state(&self.models.audio_eq.profiles);
+            }
+            Some(ActiveDialog::LossyEncodingPrompt) => {
+                self.lossy_encoding_prompt.clear();
+            }
+            Some(
+                ActiveDialog::ShiftTimes
+                | ActiveDialog::KanjiTimer
+                | ActiveDialog::TransformFramerate
+                | ActiveDialog::Find
+                | ActiveDialog::FindReplace
+                | ActiveDialog::SelectLines
+                | ActiveDialog::StylingAssistant
+                | ActiveDialog::TranslationAssistant
+                | ActiveDialog::StyleManager
+                | ActiveDialog::StyleEditor
+                | ActiveDialog::Properties
+                | ActiveDialog::FontsCheck
+                | ActiveDialog::Preferences
+                | ActiveDialog::Hotkeys
+                | ActiveDialog::MkvImport
+                | ActiveDialog::CrashRecovery
+                | ActiveDialog::MismatchPrompt
+                | ActiveDialog::About
+                | ActiveDialog::LogWindow
+                | ActiveDialog::HlouisSelectByStyle
+                | ActiveDialog::HlouisCleanWhitespace
+                | ActiveDialog::KaraokeTemplater
+                | ActiveDialog::TemplateDoctor
+                | ActiveDialog::Attachments
+                | ActiveDialog::ChooseEncoding
+                | ActiveDialog::PasteOver
+                | ActiveDialog::SortLines
+                | ActiveDialog::VideoDetails
+                | ActiveDialog::DummyVideo
+                | ActiveDialog::FrameCheck
+                | ActiveDialog::Export
+                | ActiveDialog::OpenAutosave
+                | ActiveDialog::UpdateChecker
+                | ActiveDialog::Help(_)
+                | ActiveDialog::UnsavedChangesPrompt
+                | ActiveDialog::AutomationManager
+                | ActiveDialog::AutomationLuaDialog
+                | ActiveDialog::FadeWorks
+                | ActiveDialog::BlurGlow
+                | ActiveDialog::MotionTracker
+                | ActiveDialog::ClipShape
+                | ActiveDialog::SvgImport
+                | ActiveDialog::ChooseAudioTrack
+                | ActiveDialog::CustomAspectRatio,
+            )
+            | None => {}
         }
     }
 
@@ -5566,7 +5655,8 @@ fn show_active_dialog_inner(
         )
     ) {
         host.open = None;
-        let id = ui.make_persistent_id("hlouis_dialog_last_open");
+        host.modal_reveal_settled = None;
+        let id = dialog_last_open_id();
         ui.data_mut(|d| d.remove::<(ActiveDialog, u64)>(id));
     }
     out
@@ -8400,5 +8490,67 @@ mod tests {
                 "empty Template Doctor diagnostics well collapsed: empty={empty_rect:?} close={close_rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn w19_r23_modal_reveal_resets_when_dialog_closes_without_idle_call() {
+        let ctx = egui::Context::default();
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::About);
+        let mut settings = AppSettings::default();
+        let cmds = CommandRegistry::new_default();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+
+        // Advance time until modal reveal settles for ActiveDialog::About.
+        let mut t = 0.0_f64;
+        for _ in 0..30 {
+            t += 0.05;
+            let ri = egui::RawInput {
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(ri, |ui| {
+                let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+            });
+            out.textures_delta.clear();
+            if host.modal_reveal_settled == Some(ActiveDialog::About) {
+                break;
+            }
+        }
+        assert_eq!(host.modal_reveal_settled, Some(ActiveDialog::About));
+
+        // Close via Escape inside show_active_dialog (AppShell never calls show_active_dialog
+        // again while host.open is None).
+        t += 0.05;
+        let mut ri = egui::RawInput {
+            time: Some(t),
+            ..Default::default()
+        };
+        ri.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(ri, |ui| {
+            let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+        });
+        out.textures_delta.clear();
+        assert_eq!(host.open, None, "Escape must close About dialog");
+        assert_eq!(
+            host.modal_reveal_settled, None,
+            "modal_reveal_settled must reset immediately on close so reopen plays reveal spring"
+        );
+
+        // cleanup_on_close must also reset jump_to_was_open and JumpTo buffers.
+        host.open = Some(ActiveDialog::JumpTo);
+        host.jump_to_was_open = true;
+        host.models.jump_to.frame = 12;
+        host.jump_to_frame_text = "9999".to_owned();
+        host.cleanup_on_close(Some(&ctx), None);
+        assert!(!host.jump_to_was_open);
+        assert_eq!(host.jump_to_frame_text, "12");
     }
 }

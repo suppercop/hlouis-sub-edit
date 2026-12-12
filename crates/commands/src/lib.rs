@@ -1091,28 +1091,57 @@ impl CommandRegistry {
         };
     }
 
-    /// Registers a hotkey binding in `context`, recording a conflict if the chord was already
-    /// mapped to a different command in that same context.
+    /// Returns existing bindings that conflict with binding `command_id` to `chord` in `context`,
+    /// including cross-context shadowing with [`HotkeyContext::Always`].
+    #[must_use]
+    pub fn cross_context_conflicts(
+        &self,
+        context: HotkeyContext,
+        chord: KeyChord,
+        command_id: &str,
+    ) -> Vec<(HotkeyContext, String)> {
+        let mut out = Vec::new();
+        if let Some(existing) = self.lookup_in_context(context, chord)
+            && existing != command_id
+        {
+            out.push((context, existing.to_owned()));
+        }
+        if context == HotkeyContext::Always {
+            for other in HotkeyContext::ALL {
+                if other != HotkeyContext::Always
+                    && let Some(existing) = self.lookup_in_context(other, chord)
+                    && existing != command_id
+                {
+                    out.push((other, existing.to_owned()));
+                }
+            }
+        } else if let Some(existing) = self.lookup_in_context(HotkeyContext::Always, chord)
+            && existing != command_id
+        {
+            out.push((HotkeyContext::Always, existing.to_owned()));
+        }
+        out
+    }
+
+    /// Registers a hotkey binding in `context`, recording conflicts if `chord` is already mapped
+    /// to a different command in `context` or shadowed across contexts by [`HotkeyContext::Always`].
     pub fn bind(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
-        let prev_cmd = {
-            let bindings = self.ensure_custom_bindings();
-            bindings[context as usize]
-                .get(&chord)
-                .filter(|prev| prev.as_ref() != command_id)
-                .map(|prev| prev.as_ref().to_owned())
-        };
-        if let Some(prev) = prev_cmd {
+        let conflicting = self.cross_context_conflicts(context, chord, command_id);
+        for (conflict_ctx, prev) in conflicting {
             if let Some(existing) = self
                 .conflicts
                 .iter_mut()
-                .find(|c| c.context == context && c.chord == chord)
+                .find(|c| c.context == conflict_ctx && c.chord == chord)
             {
+                if !existing.commands.iter().any(|c| c == &prev) {
+                    existing.commands.push(prev);
+                }
                 if !existing.commands.iter().any(|c| c == command_id) {
                     existing.commands.push(command_id.to_owned());
                 }
             } else {
                 self.conflicts.push(HotkeyConflict {
-                    context,
+                    context: conflict_ctx,
                     chord,
                     commands: vec![prev, command_id.to_owned()],
                 });
@@ -2690,6 +2719,50 @@ mod tests {
         assert_eq!(
             reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_del),
             Some("edit/line/delete")
+        );
+    }
+}
+
+#[cfg(test)]
+mod w19_n24_tests {
+    use super::*;
+
+    #[test]
+    fn w19_n24_split_before_after_ftl_wording_describes_splitting_into_two_lines() {
+        let en = include_str!("../locales/en.ftl");
+        let vi = include_str!("../locales/vi.ftl");
+        assert!(
+            !en.contains("keeping the portion before") && !en.contains("keeping the portion after"),
+            "en.ftl must not claim split-before/after discards half the line"
+        );
+        assert!(
+            !vi.contains("giữ phần trước") && !vi.contains("giữ phần sau"),
+            "vi.ftl must not claim split-before/after discards half the line"
+        );
+        assert!(en.contains("cmd-edit-line-split-before = Split lines before current frame"));
+        assert!(en.contains("cmd-edit-line-split-after = Split lines after current frame"));
+        assert!(vi.contains("cmd-edit-line-split-before = Tách dòng trước khung hình hiện tại"));
+        assert!(vi.contains("cmd-edit-line-split-after = Tách dòng sau khung hình hiện tại"));
+    }
+
+    #[test]
+    fn w19_n24_bind_detects_cross_context_always_shadowing_conflict() {
+        let mut reg = CommandRegistry::new_default();
+        let ctrl_d = KeyChord::from_parts(KeyChord::CTRL, "D").expect("Ctrl+D");
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::SubtitleGrid, ctrl_d),
+            Some("edit/line/split/before")
+        );
+        // Binding Ctrl+D in Always shadows SubtitleGrid's Ctrl+D -> must record a conflict
+        reg.bind(HotkeyContext::Always, ctrl_d, "file/save");
+        assert!(
+            reg.conflicts().iter().any(|c| {
+                c.chord == ctrl_d
+                    && c.commands.iter().any(|id| id == "edit/line/split/before")
+                    && c.commands.iter().any(|id| id == "file/save")
+            }),
+            "bind in Always must record cross-context conflict with SubtitleGrid Ctrl+D: {:?}",
+            reg.conflicts()
         );
     }
 }

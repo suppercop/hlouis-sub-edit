@@ -2,8 +2,8 @@
 //! Cyber-HUD vector icons on File / Edit / Subtitle, cached locale titles, and zero per-frame
 //! allocations when dropdowns are closed.
 
+use crate::AppShell;
 use crate::file_menu_state::FileMenuState;
-use crate::{AppShell, VideoSplit};
 use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
 use egui::{
     Align, Color32, CornerRadius, FocusDirection, Frame, Galley, Layout, PointerButton, Popup,
@@ -301,6 +301,78 @@ fn with_menu_layout_cache<R>(
     f(&mut guard, ep, ppp)
 }
 
+/// Returns `true` for Unicode combining marks (`Mn`/`Mc`/`Me`) and variation selectors
+/// (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`) that must stay attached to their preceding base.
+#[inline]
+fn is_combining_or_variation_selector(ch: char) -> bool {
+    if ch <= '\x7F' {
+        return false;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x07FD
+            | 0x0900..=0x0903
+            | 0x093A..=0x093C
+            | 0x093E..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1D165..=0x1D169
+            | 0x1D16D..=0x1D172
+            | 0x1D17B..=0x1D182
+            | 0x1D185..=0x1D18B
+            | 0x1D1AA..=0x1D1AD
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn elide_safe_boundaries(label: &str) -> Vec<usize> {
+    let mut bounds = Vec::with_capacity(label.len() + 1);
+    let mut prev: Option<char> = None;
+    for (idx, ch) in label.char_indices() {
+        let forbidden = prev.is_some_and(|p| p == '\u{200D}')
+            || ch == '\u{200D}'
+            || is_combining_or_variation_selector(ch);
+        if idx == 0 || !forbidden {
+            bounds.push(idx);
+        }
+        prev = Some(ch);
+    }
+    bounds.push(label.len());
+    bounds
+}
+
 fn elide_label_to_width_uncached(
     painter: &egui::Painter,
     label: &str,
@@ -317,8 +389,7 @@ fn elide_label_to_width_uncached(
     if ellipsis.size().x >= max_width {
         return (ellipsis, true);
     }
-    let mut bounds: Vec<usize> = label.char_indices().map(|(i, _)| i).collect();
-    bounds.push(label.len());
+    let bounds = elide_safe_boundaries(label);
     let total_chars = bounds.len().saturating_sub(1);
     let mut buf = String::with_capacity(label.len() + 3);
     if middle_elide && total_chars >= 2 {
@@ -630,7 +701,9 @@ fn paint_menu_row_constrained(
         );
 
         if let (Some(tid), Some(ic)) = (tex_id, icon) {
-            if checked == Some(true) {
+            if checked == Some(true)
+                && !matches!(ic, MenuIcon::LanguageEnglish | MenuIcon::LanguageVietnamese)
+            {
                 let badge = ui.visuals().selection.bg_fill;
                 painter.rect_filled(
                     icon_rect.expand(1.5),
@@ -4612,20 +4685,7 @@ impl AppShell {
                                     if styled_menu_item_w(ui, tex_id, None, disp, "", true, sub_w)
                                         .clicked()
                                     {
-                                        if self
-                                            .layout_presets
-                                            .apply_preset(&raw_name, &mut self.layout_state)
-                                        {
-                                            if raw_name == crate::layout_presets::BUILTIN_CLASSIC {
-                                                self.video_split = VideoSplit::Auto;
-                                                self.video.zoom_mode = ui_video::ZoomMode::Fit;
-                                            } else {
-                                                self.video_split = VideoSplit::Manual;
-                                            }
-                                            self.layout_state.video_aspect = None;
-                                            self.layout_state.preferred_video_size = None;
-                                            self.cached_layout = None;
-                                        }
+                                        let _ = self.apply_layout_preset(&raw_name);
                                         ui.close();
                                     }
                                 } else {
@@ -4642,15 +4702,7 @@ impl AppShell {
                                         )
                                         .clicked()
                                         {
-                                            if self
-                                                .layout_presets
-                                                .apply_preset(&raw_name, &mut self.layout_state)
-                                            {
-                                                self.video_split = VideoSplit::Manual;
-                                                self.layout_state.video_aspect = None;
-                                                self.layout_state.preferred_video_size = None;
-                                                self.cached_layout = None;
-                                            }
+                                            let _ = self.apply_layout_preset(&raw_name);
                                             ui.close();
                                         }
                                         ui.scope(|ui| {
@@ -5135,15 +5187,12 @@ impl AppShell {
                         RecentMenuKind::Audio => self.file_menu.remove_recent_audio(&path),
                     }
                     let path_str = path.display().to_string();
-                    let mut msg = String::new();
-                    if !self.catalog.format_into(
+                    let fallback = format!("File not found on disk: {path_str}");
+                    self.set_status_localized(
                         "menu-file-recent-missing",
                         &[("path", &path_str)],
-                        &mut msg,
-                    ) {
-                        msg = format!("File not found on disk: {path_str}");
-                    }
-                    self.status_message = msg;
+                        &fallback,
+                    );
                 }
             }
             if sort_second_clicked {
@@ -5284,4 +5333,133 @@ fn render_automation_macro_menu_tree(
         insert_auto_menu_path(&mut roots, &entry.menu_path, entry);
     }
     render_auto_menu_nodes(ui, pal, tex_id, &roots, chosen);
+}
+
+#[cfg(test)]
+mod w19_n23_menus_tests {
+    use super::*;
+
+    fn collect_shapes_recursive(
+        clipped: &[egui::epaint::ClippedShape],
+        rects_alpha64: &mut usize,
+        line_segments: &mut usize,
+    ) {
+        fn visit(shape: &egui::Shape, rects_alpha64: &mut usize, line_segments: &mut usize) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if r.fill.a() == 64 {
+                        *rects_alpha64 += 1;
+                    }
+                }
+                egui::Shape::LineSegment { .. } => {
+                    *line_segments += 1;
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, rects_alpha64, line_segments);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in clipped {
+            visit(&cs.shape, rects_alpha64, line_segments);
+        }
+    }
+
+    #[test]
+    fn w19_n23_language_flag_checkbox_draws_only_tick_no_icon_frame() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut chk = true;
+                let _ = styled_menu_checkbox_w(
+                    ui,
+                    Some(TextureId::Managed(0)),
+                    Some(MenuIcon::LanguageEnglish),
+                    &mut chk,
+                    "English",
+                    true,
+                    Some(180.0),
+                );
+            });
+        });
+        let mut rects_alpha64 = 0usize;
+        let mut line_segments = 0usize;
+        out.textures_delta.clear();
+        collect_shapes_recursive(&out.shapes, &mut rects_alpha64, &mut line_segments);
+        assert_eq!(
+            rects_alpha64, 0,
+            "Language flag menu row must not draw a selection frame around the flag icon"
+        );
+        assert!(
+            line_segments >= 2,
+            "Language flag menu row must still draw the tick on the right"
+        );
+    }
+
+    #[test]
+    fn w19_n23_elide_never_splits_combining_marks_vs_or_zwj() {
+        let ctx = egui::Context::default();
+        // NFD Vietnamese: "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t"
+        let nfd_vi = "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t da\u{0300}i qua\u{0301} mu\u{031B}\u{0301}c";
+        let vs_str = "A\u{FE0F}B\u{FE0F}C\u{FE0F}D\u{FE0F}E\u{FE0F}F\u{FE0F}G\u{FE0F}H\u{FE0F}";
+        let zwj_str = "a\u{200D}b a\u{200D}b a\u{200D}b a\u{200D}b a\u{200D}b";
+
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let painter = ui.painter();
+                let font_id = TextStyle::Button.resolve(ui.style());
+                let col = Color32::WHITE;
+                for &middle in &[false, true] {
+                    for w_step in 10..=160 {
+                        let max_w = w_step as f32;
+                        for &(name, sample) in &[
+                            ("nfd_vi", nfd_vi),
+                            ("vs", vs_str),
+                            ("zwj", zwj_str),
+                        ] {
+                            let (galley, elided) = elide_label_to_width_uncached(
+                                painter, sample, &font_id, col, max_w, middle,
+                            );
+                            if !elided {
+                                continue;
+                            }
+                            let text = galley.text();
+                            let Some(ell_idx) = text.find('…') else {
+                                continue;
+                            };
+                            let prefix = &text[..ell_idx];
+                            let suffix = &text[ell_idx + '…'.len_utf8()..];
+                            // Prefix must not end with ZWJ
+                            assert!(
+                                !prefix.ends_with('\u{200D}'),
+                                "{name} (middle={middle}, w={max_w}) cut right after ZWJ: {text:?}"
+                            );
+                            // In sample, the char immediately following prefix must not be combining mark or VS
+                            if let Some(next_ch) = sample[prefix.len()..].chars().next() {
+                                assert!(
+                                    !('\u{0300}'..='\u{036F}').contains(&next_ch)
+                                        && !('\u{FE00}'..='\u{FE0F}').contains(&next_ch),
+                                    "{name} (middle={middle}, w={max_w}) split before combining/VS U+{:04X}: {text:?}",
+                                    next_ch as u32
+                                );
+                            }
+                            // Suffix must not start with combining mark, VS, or ZWJ
+                            if let Some(first_suf) = suffix.chars().next() {
+                                assert!(
+                                    !('\u{0300}'..='\u{036F}').contains(&first_suf)
+                                        && !('\u{FE00}'..='\u{FE0F}').contains(&first_suf)
+                                        && first_suf != '\u{200D}',
+                                    "{name} (middle={middle}, w={max_w}) suffix starts with U+{:04X}: {text:?}",
+                                    first_suf as u32
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        out2.textures_delta.clear();
+    }
 }
