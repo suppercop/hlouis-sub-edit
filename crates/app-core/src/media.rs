@@ -543,6 +543,10 @@ pub trait MediaFactory {
     fn set_hw_accel_d3d11va(&mut self, _enabled: bool) {}
     /// Configures default STFT spectrum quality (`0 = Regular ..= 3 = Ultra`, `H00-12`).
     fn set_spectrum_quality(&mut self, _quality: u8) {}
+    /// Selects the preferred video decoder backend provider (e.g. `"FFmpeg"` or `"FFMS2"`).
+    fn set_video_provider(&mut self, _provider: &str) {}
+    /// Selects the preferred audio decoder backend provider (e.g. `"FFmpeg"` or `"FFMS2"`).
+    fn set_audio_provider(&mut self, _provider: &str) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,

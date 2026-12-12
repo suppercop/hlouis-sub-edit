@@ -428,6 +428,7 @@ impl EditorApp {
                 "no native video backend is available in this build".to_owned(),
             ));
         };
+        factory.set_video_provider(&self.shell.settings.video.provider);
         factory.set_video_index_preferences(
             self.shell.settings.video.idle_preindex_siblings,
             self.shell.settings.video.index_cache_max_mb,
@@ -509,6 +510,9 @@ impl EditorApp {
         explicit: bool,
     ) -> Result<(), AppError> {
         self.dismiss_audio_choice();
+        if let Some(factory) = self.factory.as_mut() {
+            factory.set_audio_provider(&self.shell.settings.audio.provider);
+        }
         let fast_probe = self
             .factory
             .as_ref()
@@ -665,6 +669,7 @@ impl EditorApp {
                 "no native video backend is available in this build".to_owned(),
             ));
         };
+        factory.set_video_provider(&self.shell.settings.video.provider);
         let video = factory
             .open_video_track(&path, stream_index, ctx, ass_text)
             .map_err(AppError::Media)?;
@@ -973,6 +978,7 @@ impl EditorApp {
                 "no native audio backend is available in this build".to_owned(),
             ));
         };
+        factory.set_audio_provider(&self.shell.settings.audio.provider);
         factory.set_audio_cache_ram_mb(self.shell.settings.audio.cache_ram_mb);
         let audio = factory
             .open_audio_track(&path, stream_index, ctx)
@@ -6827,6 +6833,138 @@ mod w14_6b_transport_tests {
                 .frame_to_time_ms(1, TimeType::Exact),
             50,
             "Opus #35: VideoRefined must preserve loaded external timecodes"
+        );
+    }
+
+    #[derive(Default)]
+    struct ProviderSpyState {
+        events: Vec<String>,
+        video_provider: String,
+        audio_provider: String,
+    }
+
+    struct ProviderSpyFactory {
+        state: Arc<Mutex<ProviderSpyState>>,
+    }
+
+    impl crate::media::MediaFactory for ProviderSpyFactory {
+        fn set_video_provider(&mut self, provider: &str) {
+            let mut st = self.state.lock().expect("lock");
+            provider.clone_into(&mut st.video_provider);
+            st.events.push(format!("set_video:{provider}"));
+        }
+
+        fn set_audio_provider(&mut self, provider: &str) {
+            let mut st = self.state.lock().expect("lock");
+            provider.clone_into(&mut st.audio_provider);
+            st.events.push(format!("set_audio:{provider}"));
+        }
+
+        fn open_video(
+            &mut self,
+            _path: &Path,
+            _ctx: &egui::Context,
+            _ass_text: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            let mut st = self.state.lock().expect("lock");
+            let prov = st.video_provider.clone();
+            st.events.push(format!("open_video:{prov}"));
+            Ok(Box::new(DummyVideoProvider::new(64, 64, 24_000, 24)))
+        }
+
+        fn open_video_track(
+            &mut self,
+            _path: &Path,
+            track: i32,
+            _ctx: &egui::Context,
+            _ass_text: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            let mut st = self.state.lock().expect("lock");
+            let prov = st.video_provider.clone();
+            st.events.push(format!("open_video_track:{track}:{prov}"));
+            Ok(Box::new(DummyVideoProvider::new(64, 64, 24_000, 24)))
+        }
+
+        fn open_audio(
+            &mut self,
+            _path: &Path,
+            _ctx: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            let mut st = self.state.lock().expect("lock");
+            let prov = st.audio_provider.clone();
+            st.events.push(format!("open_audio:{prov}"));
+            Ok(Box::new(crate::media::WavAudioProvider::synthetic(
+                10_000, 48_000,
+            )))
+        }
+
+        fn open_audio_track(
+            &mut self,
+            _path: &Path,
+            track: i32,
+            _ctx: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            let mut st = self.state.lock().expect("lock");
+            let prov = st.audio_provider.clone();
+            st.events.push(format!("open_audio_track:{track}:{prov}"));
+            Ok(Box::new(crate::media::WavAudioProvider::synthetic(
+                10_000, 48_000,
+            )))
+        }
+    }
+
+    #[test]
+    fn w19_t23_media_factory_receives_video_and_audio_provider_prefs() {
+        let state = Arc::new(Mutex::new(ProviderSpyState::default()));
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell.settings.video.auto_open_audio = false;
+        app.factory = Some(Box::new(ProviderSpyFactory {
+            state: Arc::clone(&state),
+        }));
+        let ctx = egui::Context::default();
+
+        app.shell.settings.video.provider = "FFMS2".to_owned();
+        app.shell.settings.audio.provider = "FFmpeg".to_owned();
+        app.apply_prefs_to_shell();
+
+        app.shell.settings.video.provider = "FFmpeg".to_owned();
+        app.open_video(Path::new("clip.mkv"), &ctx)
+            .expect("open video");
+
+        app.shell.settings.audio.provider = "FFMS2".to_owned();
+        app.open_audio(Path::new("clip.wav"), &ctx)
+            .expect("open audio");
+
+        app.shell.settings.video.provider = "Dummy".to_owned();
+        app.select_video_track(1, &ctx).expect("select video track");
+
+        app.shell.settings.audio.provider = "PortAudio".to_owned();
+        app.select_audio_track(2, &ctx).expect("select audio track");
+
+        app.shell.settings.video.auto_open_audio = true;
+        app.shell.settings.video.provider = "FFMS2".to_owned();
+        app.shell.settings.audio.provider = "FFmpeg".to_owned();
+        app.open_video(Path::new("clip2.mkv"), &ctx)
+            .expect("open video with auto audio");
+
+        assert_eq!(
+            state.lock().expect("lock").events,
+            vec![
+                "set_video:FFMS2",
+                "set_audio:FFmpeg",
+                "set_video:FFmpeg",
+                "open_video:FFmpeg",
+                "set_audio:FFMS2",
+                "open_audio:FFMS2",
+                "set_video:Dummy",
+                "open_video_track:1:Dummy",
+                "set_audio:PortAudio",
+                "open_audio_track:2:PortAudio",
+                "set_video:FFMS2",
+                "open_video:FFMS2",
+                "set_audio:FFmpeg",
+                "open_audio:FFmpeg",
+            ]
         );
     }
 }

@@ -352,8 +352,9 @@ impl EditorApp {
 
     /// Maps raw-ASS misspelled word spans onto the grid's `display` string using byte offsets
     /// from [`MisspelledSpan`]:
-    /// - In [`TagDisplayMode::Show`], `display` matches `raw` verbatim (possibly truncated), so
-    ///   `s.start..s.end` maps directly without scanning into override `{...}` blocks.
+    /// - In [`TagDisplayMode::Show`], `display` matches `raw` after stripping any leading
+    ///   Aegisub `{=<id>}` extradata prefix (possibly truncated), so each span subtracts that
+    ///   prefix length before matching `display` without scanning into override `{...}` blocks.
     /// - In [`TagDisplayMode::Simplify`] / [`TagDisplayMode::Hide`], walks `raw` skipping closed
     ///   `{...}` override blocks and recognizing `\N`/`\n`/`\h` escapes so each span aligns cleanly
     ///   even across repeated words inside tags or linebreaks.
@@ -369,17 +370,34 @@ impl EditorApp {
             return;
         }
         if mode == TagDisplayMode::Show {
+            let mut prefix_len = if raw.as_bytes().starts_with(b"{=") {
+                ass_core::extradata::event_extradata_prefix_len(raw)
+            } else {
+                0
+            };
+            while prefix_len < raw.len()
+                && raw.as_bytes()[prefix_len..].starts_with(b"{=")
+                && !display.starts_with("{=")
+            {
+                let next = ass_core::extradata::event_extradata_prefix_len(&raw[prefix_len..]);
+                if next == 0 {
+                    break;
+                }
+                prefix_len += next;
+            }
             for s in spans {
-                if s.word.is_empty() || s.start >= s.end {
+                if s.word.is_empty() || s.start >= s.end || s.start < prefix_len {
                     continue;
                 }
-                if s.end <= display.len()
-                    && display.is_char_boundary(s.start)
-                    && display.is_char_boundary(s.end)
-                    && display.get(s.start..s.end) == Some(s.word.as_str())
+                let disp_start = s.start - prefix_len;
+                let disp_end = s.end - prefix_len;
+                if disp_end <= display.len()
+                    && display.is_char_boundary(disp_start)
+                    && display.is_char_boundary(disp_end)
+                    && display.get(disp_start..disp_end) == Some(s.word.as_str())
                 {
                     out.push(SpellSpan {
-                        range: s.start..s.end,
+                        range: disp_start..disp_end,
                         soft: s.kind == SpanKind::ToneStyle,
                     });
                 }
@@ -1024,6 +1042,117 @@ mod w14_6b_spell_tests {
         assert_ne!(
             fr, de,
             "Opus #40: SpellLanguage::Custom inner string must contribute to hash_lang_tone"
+        );
+    }
+
+    #[test]
+    fn w19_h21_map_spans_to_display_handles_folded_extradata_prefixes_in_all_modes() {
+        let cases = [
+            "{=0}hello wrdd here",
+            "{=0=1}hello wrdd here",
+            "{=0}{=1}hello wrdd here",
+            r"{=0}{\b1}hello wrdd here",
+        ];
+        for raw in cases {
+            let pos = raw.find("wrdd").expect("wrdd offset");
+            let spans = vec![MisspelledSpan {
+                start: pos,
+                end: pos + 4,
+                word: "wrdd".to_owned(),
+                suggestions: Vec::new(),
+                kind: spellcheck::SpanKind::Spelling,
+            }];
+            for (mode, marker) in [
+                (TagDisplayMode::Show, ui_grid::HiddenTagMarker::None),
+                (
+                    TagDisplayMode::Simplify,
+                    ui_grid::HiddenTagMarker::AegisubCircle,
+                ),
+                (TagDisplayMode::Hide, ui_grid::HiddenTagMarker::None),
+            ] {
+                let mut disp = String::new();
+                let mut markers = Vec::new();
+                ui_grid::format_grid_row_text(
+                    raw,
+                    &syntax_highlight::GridDisplayConfig {
+                        mode,
+                        ..syntax_highlight::GridDisplayConfig::default()
+                    },
+                    marker,
+                    false,
+                    &mut disp,
+                    &mut markers,
+                );
+                let mut out = Vec::new();
+                EditorApp::map_spans_to_display(raw, &disp, mode, &spans, &mut out);
+                assert_eq!(
+                    out.len(),
+                    1,
+                    "H-21(2): expected 1 mapped span for raw={raw:?}, disp={disp:?}, mode={mode:?}"
+                );
+                assert_eq!(
+                    &disp[out[0].range.start..out[0].range.end],
+                    "wrdd",
+                    "H-21(2): mapped span text mismatch for raw={raw:?}, mode={mode:?}"
+                );
+            }
+        }
+
+        // Also verify chained `{=0}{=1}` when a caller strips both prefixes in `Show` mode.
+        let chained_raw = "{=0}{=1}hello wrdd here";
+        let chained_pos = chained_raw.find("wrdd").expect("wrdd offset");
+        let chained_spans = vec![MisspelledSpan {
+            start: chained_pos,
+            end: chained_pos + 4,
+            word: "wrdd".to_owned(),
+            suggestions: Vec::new(),
+            kind: spellcheck::SpanKind::Spelling,
+        }];
+        let mut out = Vec::new();
+        EditorApp::map_spans_to_display(
+            chained_raw,
+            "hello wrdd here",
+            TagDisplayMode::Show,
+            &chained_spans,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            &"hello wrdd here"[out[0].range.start..out[0].range.end],
+            "wrdd"
+        );
+    }
+
+    #[test]
+    fn w19_h21_folded_row_keeps_grid_spell_underlines_in_show_mode() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::from_cs(0),
+            ass_core::AssTime::from_cs(200),
+            "{=1}hello zzzbadword".to_owned(),
+        ));
+        sec.push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::from_cs(200),
+            ass_core::AssTime::from_cs(400),
+            "{=2}next line".to_owned(),
+        ));
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.settings.spellcheck.enabled = true;
+        app.shell.settings.spellcheck.language = "en".to_owned();
+        app.shell.grid.display_cfg.mode = TagDisplayMode::Show;
+        app.sync_ui_from_doc();
+        app.shell.grid.spell.visible_rows = vec![0, 1];
+        app.flush_spellcheck_visible();
+
+        let disp0 = app.shell.grid.row_display_text(0).expect("row 0 display");
+        assert_eq!(disp0, "hello zzzbadword");
+        let row_spans = app.shell.grid.spell.row_spans(0);
+        assert!(
+            row_spans
+                .iter()
+                .any(|sp| disp0.get(sp.range.clone()) == Some("zzzbadword")),
+            "H-21(2): folded line in Show mode must keep grid underline on zzzbadword, got {row_spans:?}"
         );
     }
 }

@@ -722,6 +722,21 @@ impl DocumentController {
         cloned
     }
 
+    /// Consumes the controller and returns the owned [`ScriptFile`] with any pending un-flushed
+    /// [`Self::amend_text`] applied in place without cloning the script again.
+    #[must_use]
+    pub fn into_script(mut self) -> ScriptFile {
+        if self.amend_text_idx != usize::MAX
+            && let Some(ev) = self
+                .script
+                .events_section_mut()
+                .and_then(|sec| sec.get_event_mut(self.amend_text_idx))
+        {
+            ass_core::history::set_event_text_preserving_extradata(ev, &self.amend_cur_text);
+        }
+        self.script
+    }
+
     /// Description of the next undo step (including an active un-flushed amend).
     #[must_use]
     pub fn undo_description(&self) -> Option<&str> {
@@ -2596,5 +2611,25 @@ mod tests {
         assert!(doc.undo().expect("undo").is_some());
         assert_eq!(doc.effective_event_text(0), Some("Line 0"));
         assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn w19_h18_into_script_folds_pending_amend_and_preserves_extradata() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "{=7}Original".to_owned(),
+            ));
+        let mut doc = DocumentController::new(script);
+        doc.amend_text(0, "typing", "Edited").expect("amend");
+        let owned = doc.into_script();
+        let ev0 = owned
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .expect("ev0");
+        assert_eq!(ev0.text(), "{=7}Edited");
     }
 }

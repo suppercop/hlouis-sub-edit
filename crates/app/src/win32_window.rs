@@ -80,6 +80,55 @@ pub const fn classify_win32_numpad_key(wparam: usize, lparam: isize) -> Option<u
     }
 }
 
+/// Packs a Win32 numpad key code (`300..=315`) and modifier flags into the `u32` chord format
+/// consumed by `EditorApp::push_packed_win32_numpad_chords`.
+#[inline]
+#[must_use]
+pub fn pack_win32_numpad_chord(code: u16, ctrl: bool, shift: bool, alt: bool) -> u32 {
+    let mods = u32::from(ctrl) | (u32::from(shift) << 1) | (u32::from(alt) << 2);
+    (mods << 16) | u32::from(code)
+}
+
+/// Tracks the currently subclassed detached video `HWND` and computes `(remove_hwnd, install_hwnd)`
+/// transitions on each frame (`N-21`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetachedNumpadSubclassTracker {
+    attached_hwnd: isize,
+}
+
+impl DetachedNumpadSubclassTracker {
+    /// Updates tracked `HWND` for `(main_hwnd, next_det_hwnd)` and returns
+    /// `(hwnd_to_remove, hwnd_to_install)`, preventing duplicate attachment onto `main_hwnd`
+    /// and detaching cleanly whenever the detached video window changes or closes.
+    #[must_use]
+    pub fn sync(&mut self, main_hwnd: isize, next_det_hwnd: isize) -> (isize, isize) {
+        let effective = if next_det_hwnd != 0 && next_det_hwnd != main_hwnd {
+            next_det_hwnd
+        } else {
+            0
+        };
+        if effective == self.attached_hwnd {
+            return (0, 0);
+        }
+        let to_remove = self.attached_hwnd;
+        self.attached_hwnd = effective;
+        (to_remove, effective)
+    }
+
+    /// Clears the tracked `HWND` and returns the previously attached handle (if any) for teardown.
+    #[must_use]
+    pub fn take_attached(&mut self) -> isize {
+        std::mem::replace(&mut self.attached_hwnd, 0)
+    }
+
+    /// Returns the currently tracked detached video `HWND` (or `0` when detached/inactive).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn attached_hwnd(self) -> isize {
+        self.attached_hwnd
+    }
+}
+
 /// Converts a logical `egui::Rect` into client-space physical pixels at `pixels_per_point`.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
@@ -676,7 +725,9 @@ mod native {
     const WS_OVERLAPPEDWINDOW_U32: u32 = 0x00CF_0000;
 
     const CAPTION_SUBCLASS_ID: usize = 0x484C_5345;
+    const DETACHED_NUMPAD_SUBCLASS_ID: usize = 0x484C_5346;
     static ACTIVE_SUBCLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_DETACHED_SUBCLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
@@ -1724,6 +1775,52 @@ mod native {
         }
     }
 
+    fn capture_numpad_keydown(wparam: usize, lparam: isize) {
+        let Some(code) = super::classify_win32_numpad_key(wparam, lparam) else {
+            return;
+        };
+        // SAFETY: `GetKeyState` safely queries the current thread's modifier state.
+        let (ctrl, shift, alt) = unsafe {
+            (
+                (GetKeyState(VK_CONTROL).cast_unsigned() & 0x8000) != 0,
+                (GetKeyState(VK_SHIFT).cast_unsigned() & 0x8000) != 0,
+                (GetKeyState(VK_MENU).cast_unsigned() & 0x8000) != 0,
+            )
+        };
+        let packed = super::pack_win32_numpad_chord(code, ctrl, shift, alt);
+        if let Ok(mut guard) = numpad_chords_slot().lock()
+            && guard.len() < 64
+        {
+            guard.push(packed);
+        }
+    }
+
+    unsafe extern "system" fn detached_numpad_subclass_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        if msg == WM_NCDESTROY {
+            // SAFETY: `comctl32` requires subclass callbacks to remove themselves on `WM_NCDESTROY`
+            // and forward via `DefSubclassProc` so outer/inner subclasses tear down cleanly.
+            let removed =
+                unsafe { RemoveWindowSubclass(hwnd, detached_numpad_subclass_proc, uid_subclass) };
+            if removed != 0 {
+                ACTIVE_DETACHED_SUBCLASS_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+            // SAFETY: Forwards `WM_NCDESTROY` down the `comctl32` subclass chain.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            capture_numpad_keydown(wparam, lparam);
+        }
+        // SAFETY: Forwards all messages through `DefSubclassProc`.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
     #[allow(clippy::too_many_lines)]
     unsafe extern "system" fn caption_subclass_proc(
         hwnd: isize,
@@ -1803,24 +1900,8 @@ mod native {
             return hit;
         } else if msg == WM_LBUTTONDOWN {
             handle_fast_play_lbuttondown(lparam);
-        } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-            && let Some(code) = super::classify_win32_numpad_key(wparam, lparam)
-        {
-            // SAFETY: `GetKeyState` safely queries the current thread's modifier state.
-            let (ctrl, shift, alt) = unsafe {
-                (
-                    (GetKeyState(VK_CONTROL).cast_unsigned() & 0x8000) != 0,
-                    (GetKeyState(VK_SHIFT).cast_unsigned() & 0x8000) != 0,
-                    (GetKeyState(VK_MENU).cast_unsigned() & 0x8000) != 0,
-                )
-            };
-            let mods = u32::from(ctrl) | (u32::from(shift) << 1) | (u32::from(alt) << 2);
-            let packed = (mods << 16) | u32::from(code);
-            if let Ok(mut guard) = numpad_chords_slot().lock()
-                && guard.len() < 64
-            {
-                guard.push(packed);
-            }
+        } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            capture_numpad_keydown(wparam, lparam);
         } else if msg == WM_DISPLAYCHANGE {
             DISPLAY_CHANGED.store(true, Ordering::Release);
         } else if msg == WM_HOTKEY
@@ -1914,6 +1995,57 @@ mod native {
         if removed != 0 && ACTIVE_SUBCLASS_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
             MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
             reset_fast_play_on_destroy();
+        }
+    }
+
+    /// Installs the lightweight `comctl32` Win32 numpad-key capture subclass once per detached
+    /// video `hwnd` so Numpad / Medusa hotkeys work while the detached video window has focus (`N-21`).
+    pub fn install_detached_numpad_subclass(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut ref_data = 0usize;
+        // SAFETY: Checks whether `(detached_numpad_subclass_proc, DETACHED_NUMPAD_SUBCLASS_ID)` is already attached.
+        if unsafe {
+            GetWindowSubclass(
+                hwnd,
+                detached_numpad_subclass_proc,
+                DETACHED_NUMPAD_SUBCLASS_ID,
+                &raw mut ref_data,
+            )
+        } != 0
+        {
+            return;
+        }
+        // SAFETY: Called on the UI thread owning `hwnd`; attaches `comctl32` subclass safely.
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                detached_numpad_subclass_proc,
+                DETACHED_NUMPAD_SUBCLASS_ID,
+                0,
+            )
+        };
+        if installed != 0 {
+            ACTIVE_DETACHED_SUBCLASS_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Detaches the `comctl32` Win32 detached-video numpad subclass from `hwnd` if currently installed.
+    pub fn remove_detached_numpad_subclass(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: Removes only our `(detached_numpad_subclass_proc, DETACHED_NUMPAD_SUBCLASS_ID)` entry safely.
+        let removed = unsafe {
+            RemoveWindowSubclass(
+                hwnd,
+                detached_numpad_subclass_proc,
+                DETACHED_NUMPAD_SUBCLASS_ID,
+            )
+        };
+        if removed != 0 {
+            ACTIVE_DETACHED_SUBCLASS_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -2038,8 +2170,18 @@ mod native {
     }
 
     #[cfg(test)]
+    pub(super) fn active_detached_subclass_count() -> usize {
+        ACTIVE_DETACHED_SUBCLASS_COUNT.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn run_nested_subclass_and_height_tests() {
         test_helpers::run_all();
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_detached_numpad_subclass_tests() {
+        test_helpers::run_detached_numpad_tests();
     }
 
     #[cfg(test)]
@@ -2082,6 +2224,7 @@ mod native {
                 lp_param: *const c_void,
             ) -> isize;
             fn DestroyWindow(hwnd: isize) -> i32;
+            fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         }
 
         unsafe extern "system" fn base_wnd_proc(
@@ -2305,6 +2448,80 @@ mod native {
             test_nested_subclass_teardown(&class_name, &title);
             test_two_round_height_preservation(&class_name, &title);
         }
+
+        pub(super) fn run_detached_numpad_tests() {
+            let class_name = to_wide_null("HlouisW19DetachedNumpadTestClass");
+            let title = to_wide_null("HlouisW19DetachedNumpadTest");
+            register_test_class(&class_name);
+            let baseline = active_detached_subclass_count();
+            let _ = drain_win32_numpad_chords();
+
+            // SAFETY: Creates a hidden test window (no WS_VISIBLE) to verify detached numpad subclass.
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_OVERLAPPEDWINDOW_U32,
+                    40,
+                    40,
+                    320,
+                    240,
+                    0,
+                    0,
+                    hinst,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(hwnd, 0, "CreateWindowExW hidden test window must succeed");
+
+            install_detached_numpad_subclass(hwnd);
+            assert_eq!(active_detached_subclass_count(), baseline + 1);
+            // Idempotent re-install must not double-attach or double-increment count.
+            install_detached_numpad_subclass(hwnd);
+            assert_eq!(active_detached_subclass_count(), baseline + 1);
+
+            // SAFETY: Sends synthetic key messages directly to our hidden test window.
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_KEYDOWN, 0x61, 0); // VK_NUMPAD1 -> 301
+                let _ = SendMessageW(hwnd, WM_SYSKEYDOWN, 0x6B, 0); // VK_ADD -> 311
+                let _ = SendMessageW(hwnd, WM_KEYDOWN, 0x0D, 1 << 24); // Extended Enter -> 310
+                let _ = SendMessageW(hwnd, WM_KEYDOWN, 0x0D, 0); // Standard Enter -> ignored
+                let _ = SendMessageW(hwnd, WM_KEYDOWN, usize::from(b'A'), 0); // 'A' -> ignored
+            }
+            let chords = drain_win32_numpad_chords();
+            let codes: Vec<u16> = chords
+                .into_iter()
+                .map(|p| u16::try_from(p & 0xFFFF).expect("masked u16"))
+                .collect();
+            assert_eq!(
+                codes,
+                vec![301, 311, 310],
+                "N-21: detached video subclass must capture numpad/extended-Enter chords only"
+            );
+
+            // Explicit removal stops capturing and decrements active count cleanly.
+            remove_detached_numpad_subclass(hwnd);
+            assert_eq!(active_detached_subclass_count(), baseline);
+            // SAFETY: Hidden test window is still alive until DestroyWindow.
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_KEYDOWN, 0x62, 0);
+            }
+            assert!(
+                drain_win32_numpad_chords().is_empty(),
+                "N-21: removed detached subclass must no longer capture keys"
+            );
+
+            // Re-install and destroy window -> WM_NCDESTROY must self-remove cleanly.
+            install_detached_numpad_subclass(hwnd);
+            assert_eq!(active_detached_subclass_count(), baseline + 1);
+            // SAFETY: Destroys hidden test window, invoking WM_NCDESTROY self-cleanup.
+            unsafe {
+                assert_ne!(DestroyWindow(hwnd), 0);
+            }
+            assert_eq!(active_detached_subclass_count(), baseline);
+        }
     }
 }
 
@@ -2313,8 +2530,9 @@ pub use native::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
     capture_window_physical_geometry, drain_win32_global_hotkey_commands,
     drain_win32_numpad_chords, find_detached_video_hwnd_with_title, find_main_hwnd,
-    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
-    minimize_window, place_detached_video, primary_work_area, remove_caption_subclass,
+    harden_dll_search_order, install_caption_subclass, install_detached_numpad_subclass,
+    is_window_iconic, is_window_maximized, minimize_window, place_detached_video,
+    primary_work_area, remove_caption_subclass, remove_detached_numpad_subclass,
     set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
     sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
     window_dpi_scale,
@@ -2403,6 +2621,12 @@ mod stub {
     /// No-op on non-Windows hosts.
     pub const fn remove_caption_subclass(_hwnd: isize) {}
 
+    /// No-op on non-Windows hosts (`N-21`).
+    pub const fn install_detached_numpad_subclass(_hwnd: isize) {}
+
+    /// No-op on non-Windows hosts (`N-21`).
+    pub const fn remove_detached_numpad_subclass(_hwnd: isize) {}
+
     /// No-op on non-Windows hosts.
     #[must_use]
     pub const fn is_window_maximized(_hwnd: isize) -> bool {
@@ -2447,8 +2671,9 @@ pub use stub::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
     capture_window_physical_geometry, drain_win32_global_hotkey_commands,
     drain_win32_numpad_chords, find_detached_video_hwnd_with_title, find_main_hwnd,
-    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
-    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
+    harden_dll_search_order, install_caption_subclass, install_detached_numpad_subclass,
+    is_window_iconic, is_window_maximized, minimize_window, primary_work_area,
+    remove_caption_subclass, remove_detached_numpad_subclass, set_fast_play_control,
     show_crash_recovery_message_box, sync_fast_play_target, sync_global_hotkeys,
     sync_modal_caption_state, take_display_changed, toggle_maximize_restore, window_dpi_scale,
 };
@@ -3088,8 +3313,13 @@ mod tests {
         native::run_nested_subclass_and_height_tests();
     }
 
+    static NUMPAD_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn w14_numpad_classify_and_drain_preserves_vk_numpad_and_extended_enter() {
+        let _guard = NUMPAD_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for digit in 0..=9usize {
             assert_eq!(
                 classify_win32_numpad_key(0x60 + digit, 0),
@@ -3106,6 +3336,54 @@ mod tests {
         assert_eq!(classify_win32_numpad_key(0x0D, 0), None);
         assert_eq!(classify_win32_numpad_key(usize::from(b'A'), 0), None);
         let _ = drain_win32_numpad_chords();
+    }
+
+    #[test]
+    fn w19_n21_detached_numpad_tracker_and_chord_packing() {
+        assert_eq!(pack_win32_numpad_chord(301, false, false, false), 301);
+        assert_eq!(
+            pack_win32_numpad_chord(310, true, true, false),
+            (0b011 << 16) | 0x0136
+        );
+        assert_eq!(
+            pack_win32_numpad_chord(315, true, false, true),
+            (0b101 << 16) | 0x013b
+        );
+
+        let mut tracker = DetachedNumpadSubclassTracker::default();
+        assert_eq!(tracker.attached_hwnd(), 0);
+        // Zero / main_hwnd must never install a duplicate detached subclass.
+        assert_eq!(tracker.sync(100, 0), (0, 0));
+        assert_eq!(tracker.sync(100, 100), (0, 0));
+        assert_eq!(tracker.attached_hwnd(), 0);
+
+        // New detached HWND attaches once, then steady frames are zero-work no-ops.
+        assert_eq!(tracker.sync(100, 200), (0, 200));
+        assert_eq!(tracker.attached_hwnd(), 200);
+        assert_eq!(tracker.sync(100, 200), (0, 0));
+
+        // Recreated detached HWND swaps cleanly: removes old, installs new.
+        assert_eq!(tracker.sync(100, 300), (200, 300));
+        assert_eq!(tracker.attached_hwnd(), 300);
+
+        // Re-docking / closing detaches the tracked handle.
+        assert_eq!(tracker.sync(100, 0), (300, 0));
+        assert_eq!(tracker.attached_hwnd(), 0);
+        assert_eq!(tracker.sync(100, 0), (0, 0));
+
+        // Teardown take_attached clears tracked handle and returns it once.
+        assert_eq!(tracker.sync(100, 400), (0, 400));
+        assert_eq!(tracker.take_attached(), 400);
+        assert_eq!(tracker.take_attached(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w19_n21_detached_numpad_subclass_captures_and_cleans_up_on_destroy() {
+        let _guard = NUMPAD_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        native::run_detached_numpad_subclass_tests();
     }
 
     #[test]

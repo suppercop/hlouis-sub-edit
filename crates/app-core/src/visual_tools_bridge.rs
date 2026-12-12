@@ -235,6 +235,10 @@ pub fn try_run_visual_command(app: &mut EditorApp, cmd_id: &str) -> bool {
         ),
         _ => return false,
     };
+    if active_visual_target_mismatch(app) {
+        clear_visual_overlay_on_mismatch(app);
+        return true;
+    }
     app.shell.video.set_active_tool(tool);
     if let Some(mode) = vclip_mode {
         app.shell.video.vclip_mode = mode;
@@ -253,6 +257,39 @@ fn active_visual_target_is_second(app: &EditorApp) -> bool {
 fn active_visual_target_mismatch(app: &EditorApp) -> bool {
     crate::second_sub_bridge::video_target_is_second(app)
         != crate::second_sub_bridge::edit_target_is_second(app)
+}
+
+/// Clears/hides stale visual-tool handles and aborts any dangling drag/events when video preview
+/// target and edit target point at different subtitles (`R-22`).
+fn clear_visual_overlay_on_mismatch(app: &mut EditorApp) {
+    if app.visual_drag.active_drag {
+        rollback_drag_session(app);
+    }
+    if app.shell.video.overlay.is_dragging() || app.shell.video.dragging_vertex.is_some() {
+        app.shell.video.cancel_active_drag();
+    }
+    app.shell.video.overlay.pending_drag_cancel = None;
+    app.shell.video.overlay.pending_events.clear();
+    app.shell.video.active_tool = ActiveVisualTool::Cross;
+    app.shell.video.vclip_selected_vertex = None;
+    app.shell.video.overlay.hover_script_pos = None;
+    app.shell.video.overlay.has_move = false;
+    app.shell.video.overlay.move_t1 = None;
+    app.shell.video.overlay.move_t2 = None;
+    app.shell.video.overlay.rot_z = 0.0;
+    app.shell.video.overlay.rot_x = 0.0;
+    app.shell.video.overlay.rot_y = 0.0;
+    app.shell.video.overlay.scale_x = 100.0;
+    app.shell.video.overlay.scale_y = 100.0;
+    app.shell.video.overlay.rect_clip_inverted = false;
+    app.shell.video.overlay.vclip_inverted = false;
+    if !app.shell.video.vclip_path.vertices.is_empty() || app.shell.video.vclip_path.inverted {
+        app.shell.video.vclip_path = VectorClipPath::default();
+    }
+    app.visual_drag.last_fast_key = None;
+    app.visual_drag.last_synced_key = None;
+    app.visual_drag.cached_active_event = None;
+    app.visual_drag.cached_time_varying_tags = None;
 }
 
 #[inline]
@@ -402,14 +439,12 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
     app.shell.video.overlay.play_res_x = coords.play_res_x;
     app.shell.video.overlay.play_res_y = coords.play_res_y;
 
-    if app.shell.video.overlay.is_dragging() || app.visual_drag.active_drag {
+    if active_visual_target_mismatch(app) {
+        clear_visual_overlay_on_mismatch(app);
         return;
     }
 
-    if active_visual_target_mismatch(app) {
-        app.visual_drag.last_fast_key = None;
-        app.visual_drag.last_synced_key = None;
-        app.visual_drag.cached_active_event = None;
+    if app.shell.video.overlay.is_dragging() || app.visual_drag.active_drag {
         return;
     }
 
@@ -705,13 +740,16 @@ pub fn process_pending_visual_events(app: &mut EditorApp) {
     if app.shell.video.overlay.take_drag_cancel().is_some() {
         rollback_drag_session(app);
         app.shell.video.overlay.pending_events.clear();
-        return;
-    }
-    if app.shell.video.overlay.pending_events.is_empty() {
+        if active_visual_target_mismatch(app) {
+            clear_visual_overlay_on_mismatch(app);
+        }
         return;
     }
     if active_visual_target_mismatch(app) {
-        app.shell.video.overlay.pending_events.clear();
+        clear_visual_overlay_on_mismatch(app);
+        return;
+    }
+    if app.shell.video.overlay.pending_events.is_empty() {
         return;
     }
     let events = std::mem::take(&mut app.shell.video.overlay.pending_events);
@@ -1032,7 +1070,7 @@ fn rollback_drag_session(app: &mut EditorApp) {
         d.amended_text_line()
             .map(|(i, _)| (i, d.undo_description().map(str::to_owned)))
     });
-    if let Some((amend_idx, desc)) = amend_info {
+    if let Some((amend_idx, ref desc)) = amend_info {
         let orig = app
             .visual_drag
             .baselines
@@ -1062,12 +1100,37 @@ fn rollback_drag_session(app: &mut EditorApp) {
             app.notify_error(format!("Visual edit rollback failed: {err}"));
         }
     }
+    if use_second && let Some(ref mut sec) = app.second_sub {
+        for &(row, _) in &app.visual_drag.baselines {
+            sec.update_second_row(row);
+        }
+        if let Some((amend_idx, _)) = amend_info
+            && !app
+                .visual_drag
+                .baselines
+                .iter()
+                .any(|&(r, _)| r == amend_idx)
+        {
+            sec.update_second_row(amend_idx);
+        }
+        sec.index.bump_revision();
+    }
     app.visual_drag.cancel_active_drag();
     app.visual_drag.cached_active_event = None;
     if use_second {
         app.second_sub_range_sync_key = None;
+        app.shell.second_sub_ui.panel_state.clear();
         crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
         app.shell.editbox.invalidate_cache();
+        if let Some(ref sec) = app.second_sub {
+            let tc = app.shell.loaded_timecodes.as_ref().or_else(|| {
+                app.shell
+                    .playback
+                    .as_ref()
+                    .map(playback::PlaybackController::timecodes)
+            });
+            app.shell.editbox.sync_active_line(&sec.doc, tc);
+        }
         app.transport.invalidate();
     } else {
         app.sync_ui_from_doc();
@@ -1909,6 +1972,150 @@ mod w14_6b_unit_tests {
                 .doc
                 .effective_event_text(0),
             Some(r"{\pos(400,500)}SecondLine")
+        );
+    }
+
+    #[test]
+    fn w19_r22_target_mismatch_clears_overlay_handles_and_rolls_back_dangling_drag() {
+        let main_raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\move(100,200,300,400)\\clip(m 0 0 l 100 0 100 100)}MainLine\n";
+        let sec_raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(400,500)}SecondLine\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(main_raw).value);
+        app.open_second_subtitle_script(
+            parse_ass(sec_raw).value,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.set_second_subtitle_video_target(second_sub::VideoSubTarget::Main);
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
+
+        app.shell.video.set_active_tool(ActiveVisualTool::Drag);
+        sync_video_overlay_from_doc(&mut app);
+        assert!(app.shell.video.overlay.has_move);
+        assert_ne!(app.shell.video.vclip_path.vertices.as_slice(), &[]);
+
+        // Start a live drag on Main, then create a video/edit target mismatch.
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragBegin {
+                tool: ActiveVisualTool::Drag,
+            });
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragPos {
+                dx: 50.0,
+                dy: 20.0,
+                move_target: ui_video::OverlayMoveTarget::Both,
+            });
+        process_pending_visual_events(&mut app);
+        assert!(app.visual_drag.is_active());
+
+        // Switch video to Second while Edit stays on Main -> target mismatch!
+        app.set_second_subtitle_video_target(second_sub::VideoSubTarget::Second);
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::SetPos { x: 999.0, y: 888.0 });
+        sync_video_overlay_from_doc(&mut app);
+
+        assert_eq!(
+            app.shell.video.active_tool,
+            ActiveVisualTool::Cross,
+            "R-22: target mismatch must reset visual tool to Cross so stale handles disappear"
+        );
+        assert!(
+            !app.shell.video.overlay.has_move,
+            "R-22: stale move trajectory handles must be cleared on mismatch"
+        );
+        assert!(
+            app.shell.video.vclip_path.vertices.is_empty(),
+            "R-22: stale vector clip handles must be cleared on mismatch"
+        );
+        assert!(
+            app.shell.video.overlay.pending_events.is_empty(),
+            "R-22: stale pending visual events must be drained cleanly on mismatch"
+        );
+        assert!(
+            !app.visual_drag.is_active(),
+            "R-22: dangling drag session must be rolled back on mismatch"
+        );
+        assert_eq!(
+            app.shell.doc.effective_event_text(0),
+            Some(r"{\move(100,200,300,400)\clip(m 0 0 l 100 0 100 100)}MainLine"),
+            "R-22: Main document must be cleanly rolled back without corruption"
+        );
+
+        // Selecting a visual tool via command during mismatch must keep Cross cleanly.
+        assert!(try_run_visual_command(&mut app, "tool/visual/rotatez"));
+        assert_eq!(app.shell.video.active_tool, ActiveVisualTool::Cross);
+    }
+
+    #[test]
+    fn w19_r22_second_sub_drag_cancel_updates_second_row_and_reverts_ui_state() {
+        let main_raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,MainLine\n";
+        let sec_raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(400,500)}SecondLine\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(main_raw).value);
+        app.open_second_subtitle_script(
+            parse_ass(sec_raw).value,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.set_second_subtitle_video_target(second_sub::VideoSubTarget::Second);
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        sync_video_overlay_from_doc(&mut app);
+
+        // Start a live visual drag on SecondSub.
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragBegin {
+                tool: ActiveVisualTool::Drag,
+            });
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragPos {
+                dx: 35.0,
+                dy: 15.0,
+                move_target: ui_video::OverlayMoveTarget::Both,
+            });
+        process_pending_visual_events(&mut app);
+        assert!(app.visual_drag.is_active());
+        assert!(app.visual_drag.is_dragging_second());
+        assert!(app.shell.editbox.text_buf.contains("435"));
+        let rev_before_cancel = app.second_sub.as_ref().expect("sec").index.revision();
+
+        // Simulate Escape cancel -> rollback_drag_session on SecondSub.
+        app.shell.video.overlay.pending_drag_cancel = Some(ActiveVisualTool::Drag);
+        process_pending_visual_events(&mut app);
+
+        assert!(!app.visual_drag.is_active());
+        let sec = app.second_sub.as_ref().expect("sec");
+        assert_eq!(
+            sec.doc.effective_event_text(0),
+            Some(r"{\pos(400,500)}SecondLine")
+        );
+        assert!(!sec.doc.is_dirty());
+        assert_eq!(sec.doc.undo_len(), 0);
+        assert!(
+            sec.index.revision() > rev_before_cancel,
+            "R-22: rollback_drag_session must refresh SecondSub row/index revision so SecondSub grid clears stale text"
+        );
+        assert_eq!(
+            app.shell.editbox.text_buf, r"{\pos(400,500)}SecondLine",
+            "R-22: rollback_drag_session must restore editbox text immediately"
+        );
+        assert!(
+            !app.shell.file_menu.second_sub_dirty,
+            "R-22: rollback to clean baseline must clear second_sub_dirty flag"
         );
     }
 }
