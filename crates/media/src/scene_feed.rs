@@ -470,6 +470,8 @@ impl CachedLumaSource {
 }
 
 /// Lazy sequential/seekable raw unsubtitled RGBA8 reader backed by `BestSource` / `QuickVideo`.
+/// Raw means no subtitle overlay. The RGBA8 output is SDR, with the same HDR
+/// tone mapping as the software preview. SDR inputs bypass the HDR LUT.
 pub struct CachedRgbaSource {
     path: PathBuf,
     store: Option<IndexStore>,
