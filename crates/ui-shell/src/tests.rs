@@ -7462,3 +7462,34 @@ fn w19_r23_cleanup_active_dialog_on_close_cleans_audio_eq_lossy_and_jump_to() {
         "cleanup_active_dialog_on_close_with_ctx must clear hlouis_dialog_last_open"
     );
 }
+
+#[test]
+fn w19_p2_glue_storage_style_update_error_uses_active_locale_catalog() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.set_locale(Locale::Vi);
+
+    let missing = "MissingGlueCatalog";
+    let expected_vi = shell.format_catalog(
+        "dlg-styles-status-catalog-not-found",
+        &[("name", missing)],
+        || format!("Catalog '{missing}' not found."),
+    );
+    let english_fallback = format!("Catalog '{missing}' not found.");
+    assert_ne!(
+        expected_vi, english_fallback,
+        "vi.ftl must provide a distinct Vietnamese translation for dlg-styles-status-catalog-not-found"
+    );
+
+    shell.handle_style_editor_action(StyleEditorAction::CommitStorageEdit {
+        catalog_name: missing.to_owned(),
+        index: 0,
+        style: ass_core::AssStyle::default(),
+        close: false,
+    });
+
+    assert_eq!(
+        shell.style_editor.error_message.as_deref(),
+        Some(expected_vi.as_str()),
+        "CommitStorageEdit must pass active catalog to try_update_storage_style_localized"
+    );
+}

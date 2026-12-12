@@ -258,6 +258,14 @@ impl MediaFactory for NativeFactory {
         self.open_video_track(path, -1, ctx, ass_text)
     }
 
+    fn set_video_provider(&mut self, provider: &str) {
+        Self::set_video_provider(self, provider);
+    }
+
+    fn set_audio_provider(&mut self, provider: &str) {
+        Self::set_audio_provider(self, provider);
+    }
+
     fn open_video_track(
         &mut self,
         path: &Path,
@@ -741,5 +749,25 @@ mod tests {
         )
         .expect("open audio with provider");
         assert_eq!(audio.audio_provider(), ProviderPreference::FfmpegSource);
+    }
+
+    #[test]
+    fn w19_p2_glue_media_factory_trait_delegates_video_and_audio_providers() {
+        let mut factory = NativeFactory::new();
+        {
+            let mf: &mut dyn MediaFactory = &mut factory;
+            mf.set_video_provider("FFmpegSource");
+            mf.set_audio_provider("FFmpegSource");
+        }
+        assert_eq!(factory.video_provider(), ProviderPreference::FfmpegSource);
+        assert_eq!(factory.audio_provider(), ProviderPreference::FfmpegSource);
+
+        {
+            let mf: &mut dyn MediaFactory = &mut factory;
+            mf.set_video_provider("BestSource");
+            mf.set_audio_provider("BestSource");
+        }
+        assert_eq!(factory.video_provider(), ProviderPreference::BestSource);
+        assert_eq!(factory.audio_provider(), ProviderPreference::BestSource);
     }
 }
