@@ -1469,18 +1469,12 @@ impl SubtitleGridState {
                 if entries.len() == count {
                     for entry in entries {
                         if let EventEntry::Event(ev) = entry {
-                            mask.push(u8::from(tn.matches_with_scratch(
-                                strip_extradata_prefix(ev.text()),
-                                &mut scratch,
-                            )));
+                            mask.push(u8::from(matches_event_text(tn, ev.text(), &mut scratch)));
                         }
                     }
                 } else {
                     for ev in sec.events() {
-                        mask.push(u8::from(tn.matches_with_scratch(
-                            strip_extradata_prefix(ev.text()),
-                            &mut scratch,
-                        )));
+                        mask.push(u8::from(matches_event_text(tn, ev.text(), &mut scratch)));
                     }
                 }
             }
@@ -1497,9 +1491,9 @@ impl SubtitleGridState {
                         && effect_n
                             .as_ref()
                             .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                        && text_n.as_ref().is_none_or(|n| {
-                            n.matches_with_scratch(strip_extradata_prefix(ev.text()), &mut scratch)
-                        });
+                        && text_n
+                            .as_ref()
+                            .is_none_or(|n| matches_event_text(n, ev.text(), &mut scratch));
                     mask.push(u8::from(pass));
                 }
             }
@@ -1515,9 +1509,9 @@ impl SubtitleGridState {
                     && effect_n
                         .as_ref()
                         .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                    && text_n.as_ref().is_none_or(|n| {
-                        n.matches_with_scratch(strip_extradata_prefix(ev.text()), &mut scratch)
-                    });
+                    && text_n
+                        .as_ref()
+                        .is_none_or(|n| matches_event_text(n, ev.text(), &mut scratch));
                 mask.push(u8::from(pass));
             }
         }
@@ -1535,9 +1529,9 @@ impl SubtitleGridState {
                 && effect_n
                     .as_ref()
                     .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                && text_n.as_ref().is_none_or(|n| {
-                    n.matches_with_scratch(strip_extradata_prefix(ov_text), &mut scratch)
-                });
+                && text_n
+                    .as_ref()
+                    .is_none_or(|n| matches_event_text(n, ov_text, &mut scratch));
             *slot = u8::from(pass);
         }
         self.filter_scratch = scratch;
@@ -1574,7 +1568,7 @@ impl SubtitleGridState {
         let text_n = FilterNeedle::compile(&self.filter.text);
         let overlaps_only = self.filter.overlaps_only;
         let mut scratch = std::mem::take(&mut self.filter_scratch);
-        let txt = strip_extradata_prefix(text_override.unwrap_or_else(|| ev.text()));
+        let txt = text_override.unwrap_or_else(|| ev.text());
         let pass = (!overlaps_only || self.model.is_overlapping(row_idx))
             && style_n
                 .as_ref()
@@ -1587,7 +1581,7 @@ impl SubtitleGridState {
                 .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
             && text_n
                 .as_ref()
-                .is_none_or(|n| n.matches_with_scratch(txt, &mut scratch));
+                .is_none_or(|n| matches_event_text(n, txt, &mut scratch));
         self.filter_scratch = scratch;
         self.model.update_filter_mask_row(row_idx, pass)
     }
@@ -1873,9 +1867,9 @@ fn push_truncated_segment(
     false
 }
 
-/// Strips leading Aegisub `{=<id>}` extradata prefixes without allocating (`Opus #59`).
-#[inline]
-pub(crate) fn strip_extradata_prefix(mut raw: &str) -> &str {
+#[cold]
+#[inline(never)]
+fn strip_extradata_prefix_slow(mut raw: &str) -> &str {
     while raw.as_bytes().starts_with(b"{=") {
         let len = ass_core::extradata::event_extradata_prefix_len(raw);
         if len == 0 {
@@ -1884,6 +1878,40 @@ pub(crate) fn strip_extradata_prefix(mut raw: &str) -> &str {
         raw = &raw[len..];
     }
     raw
+}
+
+/// Strips leading Aegisub `{=<id>}` extradata prefixes without allocating (`Opus #59`).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn strip_extradata_prefix(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'=' {
+        strip_extradata_prefix_slow(raw)
+    } else {
+        raw
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn matches_event_text_after_extradata(
+    needle: &FilterNeedle,
+    raw: &str,
+    scratch: &mut String,
+) -> bool {
+    needle.matches_with_scratch(strip_extradata_prefix_slow(raw), scratch)
+}
+
+#[inline]
+fn matches_event_text(needle: &FilterNeedle, raw: &str, scratch: &mut String) -> bool {
+    if !needle.matches_with_scratch(raw, scratch) {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'=' {
+        return matches_event_text_after_extradata(needle, raw, scratch);
+    }
+    true
 }
 
 /// Formats `raw` ASS event text into `out` and records hidden-override marker byte offsets in
