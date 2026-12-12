@@ -648,6 +648,7 @@ fn tokenize_slice_with_state(
 enum TagSpecial {
     None,
     DrawingP,
+    Reset,
     Clip,
     Transform,
 }
@@ -741,10 +742,13 @@ fn tokenize_override_body(
         if let Some((name_len, kind, special)) = match_ass_tag(raw_tag) {
             let name_end = tag_start + 1 + name_len;
             if special == TagSpecial::DrawingP && allow_drawing_toggle {
-                // Parse drawing level digits (skipping optional leading whitespace per libass).
+                // Parse drawing level digits (skipping optional leading whitespace and `+` per libass).
                 let mut val = 0u32;
                 let mut k = name_end;
                 while k < tag_end && body[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < tag_end && body[k] == b'+' {
                     k += 1;
                 }
                 for &d in &body[k..tag_end] {
@@ -755,6 +759,8 @@ fn tokenize_override_body(
                     }
                 }
                 *in_drawing = val > 0;
+            } else if special == TagSpecial::Reset && allow_drawing_toggle {
+                *in_drawing = false;
             }
 
             out.push(TokenSpan {
@@ -987,7 +993,7 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
         b'r' => {
             // VSFilterMod `\rnd` / `\rndx` / `\rndy` / `\rndz` takes numeric args;
             // otherwise `\r` resets style (arbitrary style name).
-            let name_len = if raw.len() >= 3
+            let (name_len, special) = if raw.len() >= 3
                 && (raw[1] | 0x20) == b'n'
                 && (raw[2] | 0x20) == b'd'
                 && (raw.len() == 3
@@ -996,14 +1002,14 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
                         b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
                     )) {
                 if raw.len() >= 4 && matches!(raw[3], b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z') {
-                    4
+                    (4, TagSpecial::None)
                 } else {
-                    3
+                    (3, TagSpecial::None)
                 }
             } else {
-                1
+                (1, TagSpecial::Reset)
             };
-            Some((name_len, TokenKind::TagName, TagSpecial::None))
+            Some((name_len, TokenKind::TagName, special))
         }
         b's' => {
             if raw.starts_with(b"shad") && boundary_ok(raw, 4) {
@@ -1089,7 +1095,7 @@ fn leading_extradata_prefix_len(text: &str) -> usize {
         if part.is_empty() {
             continue;
         }
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.parse::<u32>().is_err() {
             return 0;
         }
         any_id = true;

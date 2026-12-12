@@ -1199,7 +1199,9 @@ impl GridModel {
                 if f.collapsed {
                     return Some((true, count));
                 }
-                best = Some((false, count));
+                if best.is_none() {
+                    best = Some((false, count));
+                }
             }
         }
         best
@@ -1406,13 +1408,7 @@ impl GridModel {
             .iter()
             .enumerate()
             .find(|(_, f)| f.start == row && f.collapsed)
-            .or_else(|| {
-                self.folds
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, f)| f.start == row)
-            })
+            .or_else(|| self.folds.iter().enumerate().find(|(_, f)| f.start == row))
             .or_else(|| {
                 self.folds
                     .iter()

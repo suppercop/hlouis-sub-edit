@@ -605,38 +605,127 @@ impl SrtTagState {
     }
 }
 
+fn push_srt_literal_with_escapes(
+    lit: &str,
+    nl: &str,
+    out: &mut String,
+    last_was_newline: &mut bool,
+) {
+    let bytes = lit.as_bytes();
+    let mut seg_start = 0usize;
+    let mut k = 0usize;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' && k + 1 < bytes.len() {
+            match bytes[k + 1] {
+                b'N' | b'n' => {
+                    let seg = &lit[seg_start..k];
+                    if !seg.is_empty() {
+                        out.push_str(seg);
+                        *last_was_newline = false;
+                    }
+                    if !*last_was_newline && !out.is_empty() {
+                        out.push_str(nl);
+                        *last_was_newline = true;
+                    }
+                    k += 2;
+                    seg_start = k;
+                    continue;
+                }
+                b'h' => {
+                    let seg = &lit[seg_start..k];
+                    if !seg.is_empty() {
+                        out.push_str(seg);
+                    }
+                    out.push(' ');
+                    *last_was_newline = false;
+                    k += 2;
+                    seg_start = k;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        k += 1;
+    }
+    let tail = &lit[seg_start..];
+    if !tail.is_empty() {
+        out.push_str(tail);
+        *last_was_newline = false;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn ass_to_srt_html(text: &str, nl: &str) -> String {
     let blocks = parse_text_blocks(text);
     let mut out = String::with_capacity(text.len());
     let mut tags = SrtTagState::default();
     let mut last_was_newline = false;
+    let mut in_drawing = false;
 
     for block in &blocks {
         match block {
             TextBlock::Plain(s) => {
-                if !s.is_empty() {
+                if !in_drawing && !s.is_empty() {
                     out.push_str(s);
                     last_was_newline = false;
                 }
             }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                if !last_was_newline && !out.is_empty() {
+                if !in_drawing && !last_was_newline && !out.is_empty() {
                     out.push_str(nl);
                     last_was_newline = true;
                 }
             }
             TextBlock::Escape(EscapeKind::HardSpace) => {
-                out.push(' ');
-                last_was_newline = false;
+                if !in_drawing {
+                    out.push(' ');
+                    last_was_newline = false;
+                }
             }
-            TextBlock::Drawing { .. } => {}
-            TextBlock::Override { items, .. } => {
+            TextBlock::Drawing { .. } => {
+                in_drawing = true;
+            }
+            TextBlock::Override {
+                items,
+                closed: false,
+            } => {
+                if !in_drawing {
+                    let mut lit = String::with_capacity(16);
+                    lit.push('{');
+                    for item in items {
+                        match item {
+                            OverrideItem::Comment(c) => lit.push_str(c),
+                            OverrideItem::Tag(tag) => {
+                                lit.push('\\');
+                                lit.push_str(&tag.name);
+                                lit.push_str(&tag.raw_args);
+                            }
+                        }
+                    }
+                    push_srt_literal_with_escapes(&lit, nl, &mut out, &mut last_was_newline);
+                }
+            }
+            TextBlock::Override {
+                items,
+                closed: true,
+            } => {
                 for item in items {
                     let OverrideItem::Tag(tag) = item else {
                         continue;
                     };
                     match tag.name.as_str() {
-                        "r" => tags.close_all(&mut out),
+                        "p" => {
+                            let arg = tag.raw_args.trim();
+                            if arg.is_empty() {
+                                in_drawing = false;
+                            } else if let Ok(v) = arg.parse::<i64>() {
+                                in_drawing = v > 0;
+                            }
+                        }
+                        "r" => {
+                            in_drawing = false;
+                            tags.close_all(&mut out);
+                        }
                         "i" => {
                             let on = tag.raw_args.trim().parse::<i32>().is_ok_and(|v| v != 0);
                             tags.toggle(&mut out, SrtTagState::ITALIC, on, "<i>", "</i>");

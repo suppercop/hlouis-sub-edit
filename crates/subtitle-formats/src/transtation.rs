@@ -39,7 +39,11 @@ fn transtation_flags(script: &ScriptFile, style_name: &str, text: &str) -> (u8, 
 
     if text.as_bytes().contains(&b'{') {
         for block in parse_text_blocks(text) {
-            let TextBlock::Override { items, .. } = block else {
+            let TextBlock::Override {
+                items,
+                closed: true,
+            } = block
+            else {
                 continue;
             };
             for item in items {

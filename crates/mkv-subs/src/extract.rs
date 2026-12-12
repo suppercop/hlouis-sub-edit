@@ -400,6 +400,11 @@ pub fn preview_track<R: Read + Seek>(
     let mut used_cues = false;
     let mut used_fallback = false;
     let mut cue_warnings = Vec::new();
+    let max_segment_end = meta
+        .extra_segments
+        .iter()
+        .fold(meta.segment_end, |acc, s| acc.max(s.end));
+    let mut active_extra_seg: Option<usize> = None;
 
     if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
         let first_cued_in_primary = cued_clusters
@@ -440,15 +445,40 @@ pub fn preview_track<R: Read + Seek>(
             if visited_clusters.contains(&cluster_pos) {
                 continue;
             }
-            if cluster_pos >= meta.segment_end {
+            let (target_seg, target_seg_end, target_ts_scale) = if cluster_pos < meta.segment_end {
+                (None, meta.segment_end, meta.timestamp_scale_ns)
+            } else if let Some((seg_idx, seg)) = meta
+                .extra_segments
+                .iter()
+                .enumerate()
+                .find(|(_, s)| cluster_pos >= s.data_start && cluster_pos < s.end)
+            {
+                (Some(seg_idx), seg.end, seg.timestamp_scale_ns)
+            } else {
                 cue_warnings.push(format!(
-                    "Cues offset {cluster_pos} exceeds segment end {}; falling back to sequential cluster scan",
-                    meta.segment_end
+                    "Cues offset {cluster_pos} exceeds segment end {max_segment_end}; falling back to sequential cluster scan"
                 ));
                 break;
+            };
+            if target_seg != active_extra_seg {
+                if let Some(seg_idx) = target_seg {
+                    let seg = &meta.extra_segments[seg_idx];
+                    table.switch_segment(
+                        &seg.tracks,
+                        &seg.encrypted_tracks,
+                        &seg.default_durations_ns,
+                    )?;
+                } else {
+                    table.switch_segment(
+                        meta.primary_tracks(),
+                        &meta.encrypted_tracks,
+                        &meta.default_durations_ns,
+                    )?;
+                }
+                active_extra_seg = target_seg;
             }
             ebml.seek_to(cluster_pos)?;
-            match ebml.read_header(meta.segment_end) {
+            match ebml.read_header(target_seg_end) {
                 Ok(Some(hdr)) if hdr.id == id::CLUSTER => {
                     let pkt_len_before = table.packets.first().map_or(0, Vec::len);
                     let bytes_before = table.total_payload_bytes.first().copied().unwrap_or(0);
@@ -459,9 +489,9 @@ pub fn preview_track<R: Read + Seek>(
 
                     match scan_cluster(
                         &mut ebml,
-                        hdr.end_pos().map(|e| e.min(meta.segment_end)),
-                        meta.segment_end,
-                        meta.timestamp_scale_ns,
+                        hdr.end_pos().map(|e| e.min(target_seg_end)),
+                        target_seg_end,
+                        target_ts_scale,
                         &mut table,
                         Some(limit),
                         cancel,
@@ -520,6 +550,13 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     if !table.all_reached(limit) {
+        if active_extra_seg.is_some() {
+            table.switch_segment(
+                meta.primary_tracks(),
+                &meta.encrypted_tracks,
+                &meta.default_durations_ns,
+            )?;
+        }
         if used_cues {
             used_fallback = true;
         }
@@ -549,6 +586,7 @@ pub fn preview_track<R: Read + Seek>(
             &seg.default_durations_ns,
         )?;
         let seg_start = seg.first_cluster_pos.unwrap_or(seg.data_start);
+        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
         scan_segment_clusters(
             &mut ebml,
             seg_start,
@@ -557,7 +595,7 @@ pub fn preview_track<R: Read + Seek>(
             total_len,
             &mut table,
             Some(limit),
-            None,
+            skip_ref,
             cancel,
             &mut |_, _| {},
         )?;
@@ -1379,6 +1417,30 @@ fn strip_ascii_prefix_icase<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
     }
 }
 
+fn split_lines_any(s: &str) -> impl Iterator<Item = &str> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos >= len {
+            return None;
+        }
+        let start = pos;
+        while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let line = &s[start..pos];
+        if pos < len {
+            if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        Some(line)
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> ScriptFile {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1408,9 +1470,8 @@ fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> S
     let mut has_info = false;
     let mut extra_sections: Vec<ass_core::Section> = Vec::new();
 
-    for (idx, raw_line) in body.lines().enumerate() {
+    for (idx, line) in split_lines_any(body).enumerate() {
         let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
         let in_uuencoded = matches!(sec, PrivSec::Fonts | PrivSec::Graphics);
         if trimmed.starts_with('[')
