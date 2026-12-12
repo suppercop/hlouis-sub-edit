@@ -232,7 +232,8 @@ pub struct FuriganaEntry {
 /// Aegisub 3.5.1 `karaskel.lua`, and exclude leading/trailing whitespace (`prespace`/`postspace`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KaraskelSyllable {
-    /// 0-based for pre-karaoke text (before first `\k` or untagged line), 1-based for `\k` syllables.
+    /// Zero for pre-karaoke text and one-based for timed syllables. Untagged lines have
+    /// a single index zero by default, or an empty zero and a text one in Templater mode.
     pub i: usize,
     pub start_time: i64,
     pub end_time: i64,
@@ -433,6 +434,7 @@ pub struct KaraskelOutput {
     metric_cache: Vec<StyleMetricCache>,
     furi_style_for: Vec<Option<usize>>,
     scratch_text: String,
+    templater_plain_syllables: bool,
 }
 
 impl Default for ScriptMeta {
@@ -446,6 +448,16 @@ impl Default for ScriptMeta {
 }
 
 impl KaraskelOutput {
+    /// Match Aegisub 3.5.1 Automation's empty `kara[0]` plus implicit `kara[1]` on
+    /// lines without karaoke tags. The raw parser's single-syllable mode is unchanged.
+    #[must_use]
+    pub fn for_templater() -> Self {
+        Self {
+            templater_plain_syllables: true,
+            ..Self::default()
+        }
+    }
+
     /// Clears all vectors while preserving heap capacity.
     pub fn clear(&mut self) {
         self.text_arena.clear();
@@ -517,8 +529,8 @@ impl KaraskelOutput {
         &self.syllables[line.syllables_range.to_range()]
     }
 
-    /// Returns the number of `\k`-tagged syllables on `line` (`line.kara.n` in Aegisub
-    /// `karaskel.lua`, excluding the 0-th pre-karaoke syllable).
+    /// Returns `line.kara.n`, excluding the zeroth syllable and counting the
+    /// implicit text syllable on untagged lines only in Templater mode.
     #[inline]
     #[must_use]
     pub fn line_kara_count(&self, line: &PreprocessedLine) -> usize {
@@ -2030,6 +2042,21 @@ fn parse_syllables_into(
     }
 
     if have_started {
+        // [AEGISUB] LuaParseKaraokeData inserts a sentinel before the parser's
+        // final text syllable, even when no karaoke tag ever caused a flush.
+        if !cur_has_k && out.templater_plain_syllables && out.syllables.len() == line_syl_base {
+            let mut zero = KaraskelSyllable::synthetic_char(0, 0, 0.0, 0.0, 0.0);
+            // The two independent Lua tables can share one immutable zero-time slice.
+            out.highlights.push(Highlight {
+                start_time: 0,
+                end_time: 0,
+                duration: 0,
+            });
+            zero.highlights_range = CompactRange::from_usize(cur_hl_start, out.highlights.len());
+            out.syllables.push(zero);
+            cur_has_k = true;
+            cur_tag = "k";
+        }
         contiguous &= flush_syl(
             out,
             generate_furigana,

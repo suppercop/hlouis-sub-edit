@@ -2066,7 +2066,7 @@ impl KaraTemplater {
             (styles_list.len() > 16).then(|| AsciiCiStyleMap::from_styles(&styles_list));
 
         // 2. Preprocess karaoke lines via `karaskel`.
-        let mut karaskel_out = KaraskelOutput::default();
+        let mut karaskel_out = KaraskelOutput::for_templater();
         preprocess_script_into(
             working,
             extents,

@@ -88,6 +88,62 @@ fn bottom_template_and_code_once_apply_to_earlier_dialogue() {
     assert_eq!(fx[1].text(), "ok:2:b");
 }
 
+// [AEGISUB] LuaParseKaraokeData always inserts an empty kara[0], even when
+// ParseKaraokeSyllables returns one zero-duration, untagged text syllable.
+#[test]
+fn untagged_text_gets_a_separate_empty_syllable_and_one_char_pass() {
+    let src = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,visits = (visits or 0) + 1\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template notext,A:$si/$syln:!visits!\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template notext,B:$si:$sdur:$scenter\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char,C:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template,D:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,unexpected\n\
+         Comment: 0,0:00:12.00,0:00:14.00,Default,,0,0,0,karaoke,xy\n",
+        base_header()
+    );
+    let (mut script, report) = run_ass_both(&src);
+    assert_eq!(report.generated_fx_lines, 8);
+    let expected = [
+        "A:0/1:1",
+        "B:0:0:940",
+        "D:",
+        "A:1/1:2",
+        "B:1:0:960",
+        "C:x",
+        "C:y",
+        "D:xy",
+    ];
+    let check = |s: &ScriptFile| {
+        let actual: Vec<_> = fx_lines(s).into_iter().map(AssEvent::text).collect();
+        assert_eq!(actual, expected);
+    };
+    check(&script);
+    let rerun = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut script, &MonoExtents)
+        .expect("reapply");
+    assert_eq!(rerun.stripped_fx_lines, 8);
+    assert_eq!(rerun.generated_fx_lines, 8);
+    check(&script);
+}
+
+#[test]
+fn untagged_text_matches_lua_kara_table_and_does_not_shift_tagged_lines() {
+    let src = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code line,\
+         assert(line.kara.n == 1 and line.kara[0].text_stripped == '' and line.kara[1].i == 1); \
+         if line.kara[1].duration == 0 then \
+         assert(line.kara[0].highlights.n == 1 and line.kara[1].highlights.n == 1) end\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!line.kara[syl.i].duration!:\n\
+         Dialogue: 0,0:00:15.00,0:00:16.00,Default,,0,0,0,,plain\n\
+         Dialogue: 0,0:00:16.00,0:00:17.00,Default,,0,0,0,,{{\\k18}}timed\n",
+        base_header()
+    );
+    let (script, _) = run_ass_both(&src);
+    let actual: Vec<_> = fx_lines(&script).into_iter().map(AssEvent::text).collect();
+    assert_eq!(actual, ["0:", "0:plain", "0:", "180:timed"]);
+}
+
 #[test]
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn corpus_of_16_classic_karaoke_templates() {
