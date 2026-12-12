@@ -1165,13 +1165,13 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
                     i = end + 1;
                     continue;
                 }
-                literal_braces.push(out.len());
-                out.push('{');
+                push_literal_brace(out, &mut literal_braces);
                 i += 1;
             }
             b'&' => {
                 if let Some((ent, consumed)) = decode_html_entity(&input[i..]) {
                     match ent {
+                        EntityValue::Char('{') => push_literal_brace(out, &mut literal_braces),
                         EntityValue::Char(ch) => out.push(ch),
                         EntityValue::Str(s) => out.push_str(s),
                     }
@@ -1192,6 +1192,13 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
     if !literal_braces.is_empty() {
         escape_closed_literal_braces(out, out_start, &literal_braces);
     }
+}
+
+// Raw and entity-decoded '{' can both swallow text up to a later generated ASS tag.
+#[inline]
+fn push_literal_brace(out: &mut String, literal_braces: &mut Vec<usize>) {
+    literal_braces.push(out.len());
+    out.push('{');
 }
 
 #[inline]
