@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// tile (never wipes the entire cache in one frame).
 const MAX_CACHED_GPU_TILES: usize = 128;
 const MAX_INTRA_FRAME_GPU_TILES: usize = 160;
+const DEFAULT_GPU_TILE_BYTES: usize = spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2;
+const MAX_CACHED_GPU_BYTES: usize = MAX_CACHED_GPU_TILES * DEFAULT_GPU_TILE_BYTES;
+const MAX_INTRA_FRAME_GPU_BYTES: usize = MAX_INTRA_FRAME_GPU_TILES * DEFAULT_GPU_TILE_BYTES;
 
 /// One visible tile slice to be drawn by [`SpectrumGpuCallback`].
 #[derive(Clone)]
@@ -63,6 +66,7 @@ struct CachedGpuTile {
     revision: u64,
     cols: usize,
     bins: usize,
+    byte_size: usize,
     last_used_frame: u64,
     last_used_seq: u64,
     _texture: wgpu::Texture,
@@ -304,9 +308,14 @@ impl SpectrumGpuResources {
             }
         }
 
-        if !prepare_tile_slot_for_insert(&mut self.tile_textures, tile.key, current_frame, |c| {
-            (c.last_used_frame, c.last_used_seq)
-        }) {
+        if !prepare_tile_slot_for_insert_bytes(
+            &mut self.tile_textures,
+            tile.key,
+            required_bytes,
+            current_frame,
+            |c| (c.last_used_frame, c.last_used_seq),
+            |c| c.byte_size,
+        ) {
             return None;
         }
         let w = u32::try_from(tile.cols).ok()?;
@@ -352,6 +361,7 @@ impl SpectrumGpuResources {
                 revision: tile.revision,
                 cols: tile.cols,
                 bins: tile.bins,
+                byte_size: required_bytes,
                 last_used_frame: current_frame,
                 last_used_seq: seq,
                 _texture: tex,
@@ -433,16 +443,70 @@ pub(crate) fn draw_slot_needs_rebind(
 }
 
 #[inline]
+fn prepare_tile_slot_for_insert_bytes<V>(
+    map: &mut HashMap<GpuTileKey, V>,
+    key: GpuTileKey,
+    new_bytes: usize,
+    current_frame: u64,
+    stamp: impl Fn(&V) -> (u64, u64),
+    tile_bytes: impl Fn(&V) -> usize,
+) -> bool {
+    let already_present = map.contains_key(&key);
+    let old_bytes = map.get(&key).map_or(0, &tile_bytes);
+    let mut total_bytes: usize = map.values().map(&tile_bytes).sum();
+    let mut projected_bytes = total_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(new_bytes);
+    while (!already_present && map.len() >= MAX_CACHED_GPU_TILES)
+        || projected_bytes > MAX_CACHED_GPU_BYTES
+    {
+        let Some(oldest_stale) = map
+            .iter()
+            .filter(|(k, v)| **k != key && stamp(v).0 != current_frame)
+            .min_by_key(|(_, v)| stamp(v))
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        if let Some(removed) = map.remove(&oldest_stale) {
+            total_bytes = total_bytes.saturating_sub(tile_bytes(&removed));
+            projected_bytes = total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        }
+    }
+    let count_ok = already_present || map.len() < MAX_INTRA_FRAME_GPU_TILES;
+    let bytes_ok = projected_bytes <= MAX_INTRA_FRAME_GPU_BYTES || map.is_empty();
+    count_ok && bytes_ok
+}
+
+#[cfg(test)]
+#[inline]
 fn prepare_tile_slot_for_insert<V>(
     map: &mut HashMap<GpuTileKey, V>,
     key: GpuTileKey,
     current_frame: u64,
     stamp: impl Fn(&V) -> (u64, u64),
 ) -> bool {
-    if map.contains_key(&key) {
-        return true;
-    }
-    while map.len() >= MAX_CACHED_GPU_TILES {
+    prepare_tile_slot_for_insert_bytes(
+        map,
+        key,
+        DEFAULT_GPU_TILE_BYTES,
+        current_frame,
+        stamp,
+        |_| DEFAULT_GPU_TILE_BYTES,
+    )
+}
+
+#[inline]
+fn trim_tile_map_lru_bytes<V>(
+    map: &mut HashMap<GpuTileKey, V>,
+    current_frame: u64,
+    stamp: impl Fn(&V) -> (u64, u64),
+    tile_bytes: impl Fn(&V) -> usize,
+) {
+    let mut total_bytes: usize = map.values().map(&tile_bytes).sum();
+    while map.len() > MAX_CACHED_GPU_TILES || total_bytes > MAX_CACHED_GPU_BYTES {
         let Some(oldest_stale) = map
             .iter()
             .filter(|(_, v)| stamp(v).0 != current_frame)
@@ -451,28 +515,20 @@ fn prepare_tile_slot_for_insert<V>(
         else {
             break;
         };
-        map.remove(&oldest_stale);
+        if let Some(removed) = map.remove(&oldest_stale) {
+            total_bytes = total_bytes.saturating_sub(tile_bytes(&removed));
+        }
     }
-    map.len() < MAX_INTRA_FRAME_GPU_TILES
 }
 
+#[cfg(test)]
 #[inline]
 fn trim_tile_map_lru<V>(
     map: &mut HashMap<GpuTileKey, V>,
     current_frame: u64,
     stamp: impl Fn(&V) -> (u64, u64),
 ) {
-    while map.len() > MAX_CACHED_GPU_TILES {
-        let Some(oldest_stale) = map
-            .iter()
-            .filter(|(_, v)| stamp(v).0 != current_frame)
-            .min_by_key(|(_, v)| stamp(v))
-            .map(|(k, _)| *k)
-        else {
-            break;
-        };
-        map.remove(&oldest_stale);
-    }
+    trim_tile_map_lru_bytes(map, current_frame, stamp, |_| DEFAULT_GPU_TILE_BYTES);
 }
 
 #[inline]
@@ -579,9 +635,12 @@ impl CallbackTrait for SpectrumGpuCallback {
                 x1_frac: d.x1_frac,
             });
         }
-        trim_tile_map_lru(&mut res.tile_textures, res.frame_counter, |c| {
-            (c.last_used_frame, c.last_used_seq)
-        });
+        trim_tile_map_lru_bytes(
+            &mut res.tile_textures,
+            res.frame_counter,
+            |c| (c.last_used_frame, c.last_used_seq),
+            |c| c.byte_size,
+        );
         Vec::new()
     }
 
@@ -802,6 +861,64 @@ mod tests {
             assert!(cache.contains_key(&GpuTileKey {
                 zoom_bucket: 0,
                 tile_idx: i,
+            }));
+        }
+    }
+
+    #[test]
+    fn t19_gpu_tile_cache_byte_budget_caps_insane_tiles_and_keeps_better_128() {
+        let insane_tile_bytes = spectrum::GPU_TILE_COLS * 1024 * 2; // 512 KiB (4x Better)
+        let mut cache: HashMap<GpuTileKey, (u64, u64, usize)> = HashMap::new();
+        let mut seq = 0u64;
+        // Flood 80 Insane tiles in frame 1: intra-frame cap must halt at 40 tiles (20 MiB).
+        for i in 0..80u32 {
+            let k = GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            };
+            if prepare_tile_slot_for_insert_bytes(
+                &mut cache,
+                k,
+                insane_tile_bytes,
+                1,
+                |v| (v.0, v.1),
+                |v| v.2,
+            ) {
+                seq += 1;
+                cache.insert(k, (1, seq, insane_tile_bytes));
+            }
+        }
+        assert_eq!(
+            cache.len(),
+            40,
+            "T19: Insane intra-frame GPU tile growth must cap at 40 tiles (20 MiB VRAM)"
+        );
+        let total_intra: usize = cache.values().map(|v| v.2).sum();
+        assert!(total_intra <= MAX_INTRA_FRAME_GPU_BYTES);
+
+        // Next frame trims stale Insane tiles down to steady-state 32 tiles (16 MiB VRAM).
+        for i in 0..4u32 {
+            seq += 1;
+            cache.insert(
+                GpuTileKey {
+                    zoom_bucket: 0,
+                    tile_idx: i,
+                },
+                (2, seq, insane_tile_bytes),
+            );
+        }
+        trim_tile_map_lru_bytes(&mut cache, 2, |v| (v.0, v.1), |v| v.2);
+        assert_eq!(
+            cache.len(),
+            32,
+            "T19: Insane cross-frame GPU tile trim must cap at 32 tiles (16 MiB VRAM)"
+        );
+        let total_steady: usize = cache.values().map(|v| v.2).sum();
+        assert!(total_steady <= MAX_CACHED_GPU_BYTES);
+        for i in 0..4u32 {
+            assert!(cache.contains_key(&GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i
             }));
         }
     }

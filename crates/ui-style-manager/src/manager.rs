@@ -443,13 +443,29 @@ impl StyleManagerState {
 
     /// Scans `storage_dir` for `.sty` catalogs and loads them (keeping `"Default"` if empty).
     pub fn reload_catalogs_from_disk(&mut self) {
+        self.reload_catalogs_from_disk_with(None);
+    }
+
+    /// Scans `storage_dir` for `.sty` catalogs and loads them, formatting any disk error through `catalog`.
+    pub fn reload_catalogs_from_disk_localized(&mut self, catalog: &Catalog) {
+        self.reload_catalogs_from_disk_with(Some(catalog));
+    }
+
+    fn reload_catalogs_from_disk_with(&mut self, catalog: Option<&Catalog>) {
         let Some(ref dir) = self.storage_dir else {
             return;
         };
         let names = match list_catalogs(dir) {
             Ok(names) => names,
             Err(err) => {
-                self.status_message = Some(format!("Failed to list style catalogs: {err}"));
+                let err_str = err.to_string();
+                self.status_message = Some(fmt_catalog_1_opt(
+                    catalog,
+                    "dlg-styles-status-list-failed",
+                    "err",
+                    &err_str,
+                    &format!("Failed to list style catalogs: {err_str}"),
+                ));
                 return;
             }
         };
@@ -463,7 +479,16 @@ impl StyleManagerState {
                 Ok(cat) => loaded.push(cat),
                 Err(err) => {
                     if first_load_err.is_none() {
-                        first_load_err = Some(format!("Failed to load catalog '{name}': {err}"));
+                        let err_str = err.to_string();
+                        first_load_err = Some(fmt_catalog_2_opt(
+                            catalog,
+                            "dlg-styles-status-load-failed",
+                            "name",
+                            &name,
+                            "err",
+                            &err_str,
+                            &format!("Failed to load catalog '{name}': {err_str}"),
+                        ));
                     }
                 }
             }
@@ -507,7 +532,7 @@ impl StyleManagerState {
             let msg = fmt_catalog_1_opt(
                 catalog,
                 "dlg-styles-status-save-failed",
-                "error",
+                "err",
                 &err_str,
                 &format!("Failed to save catalog: {err_str}"),
             );
@@ -534,13 +559,53 @@ impl StyleManagerState {
         index: usize,
         style: AssStyle,
     ) -> Result<(), String> {
+        self.try_update_storage_style_with(catalog_name, index, style, None)
+    }
+
+    /// Localized variant of [`Self::try_update_storage_style`] formatting error messages through `catalog`.
+    ///
+    /// # Errors
+    /// Returns a localized error string if the catalog/index is missing, `style` collides with
+    /// another style in the same catalog, or persisting the `.sty` file fails.
+    pub fn try_update_storage_style_localized(
+        &mut self,
+        catalog_name: &str,
+        index: usize,
+        style: AssStyle,
+        catalog: &Catalog,
+    ) -> Result<(), String> {
+        self.try_update_storage_style_with(catalog_name, index, style, Some(catalog))
+    }
+
+    fn try_update_storage_style_with(
+        &mut self,
+        catalog_name: &str,
+        index: usize,
+        style: AssStyle,
+        catalog: Option<&Catalog>,
+    ) -> Result<(), String> {
         let Some(cat_idx) = self.catalogs.iter().position(|c| c.name == catalog_name) else {
-            let msg = format!("Catalog '{catalog_name}' not found.");
+            let msg = fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-catalog-not-found",
+                "name",
+                catalog_name,
+                &format!("Catalog '{catalog_name}' not found."),
+            );
             self.status_message = Some(msg.clone());
             return Err(msg);
         };
         if index >= self.catalogs[cat_idx].styles.len() {
-            let msg = format!("Style index {index} out of range in '{catalog_name}'.");
+            let idx_str = index.to_string();
+            let msg = fmt_catalog_2_opt(
+                catalog,
+                "dlg-styles-status-index-out-of-range",
+                "index",
+                &idx_str,
+                "name",
+                catalog_name,
+                &format!("Style index {index} out of range in '{catalog_name}'."),
+            );
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
@@ -553,9 +618,17 @@ impl StyleManagerState {
                 i != index && strip_star_style(existing.name()).eq_ignore_ascii_case(target_key)
             });
         if has_dup {
-            let msg = format!(
-                "Style '{}' already exists in catalog '{catalog_name}'.",
-                style.name()
+            let msg = fmt_catalog_2_opt(
+                catalog,
+                "dlg-styles-status-duplicate-style",
+                "style",
+                style.name(),
+                "name",
+                catalog_name,
+                &format!(
+                    "Style '{}' already exists in catalog '{catalog_name}'.",
+                    style.name()
+                ),
             );
             self.status_message = Some(msg.clone());
             return Err(msg);
@@ -566,7 +639,14 @@ impl StyleManagerState {
             && let Err(err) = save_catalog(dir, &self.catalogs[cat_idx])
         {
             self.catalogs[cat_idx].styles[index] = prev;
-            let msg = format!("Failed to save catalog: {err}");
+            let err_str = err.to_string();
+            let msg = fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-save-failed",
+                "err",
+                &err_str,
+                &format!("Failed to save catalog: {err_str}"),
+            );
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
@@ -640,7 +720,7 @@ impl StyleManagerState {
             self.status_message = Some(fmt_catalog_1_opt(
                 catalog,
                 "dlg-styles-status-save-failed",
-                "error",
+                "err",
                 &err_str,
                 &format!("Failed to save catalog: {err_str}"),
             ));
@@ -1535,11 +1615,6 @@ fn render_script_group(
         ui.set_min_width(pane_w);
 
         if state.second_sub_available {
-            let _tog_t = ui_theme::eval_toggle_spring(
-                ui.ctx(),
-                ui.make_persistent_id("sm_second_sub_toggle"),
-                state.target_second_sub,
-            );
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -2883,5 +2958,79 @@ mod tests {
         h.get_by_label(skip_lbl).click();
         h.run();
         assert_eq!(st_rc.borrow().conflict_policy, ConflictPolicy::Skip);
+    }
+
+    #[test]
+    fn n27_style_manager_no_spring_repaint_on_second_sub_tab_switch() {
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut state = StyleManagerState {
+            second_sub_available: true,
+            target_second_sub: false,
+            ..StyleManagerState::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(720.0, 560.0));
+
+        let run_at = |t: f64, st: &mut StyleManagerState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_styles_manager(ui, st, &script, &cat);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+        };
+
+        // Warm up initial layout.
+        let _ = run_at(0.0, &mut state);
+        let _ = run_at(0.1, &mut state);
+
+        // Flip Main -> Second tab and step 2 frames later; without the unused toggle spring,
+        // there must be no continuous animation repaint scheduled.
+        state.target_second_sub = true;
+        let _ = run_at(1.0, &mut state);
+        let delay = run_at(1.016, &mut state);
+        assert!(
+            delay.is_none_or(|d| d >= std::time::Duration::from_secs(1)),
+            "N27(4): unused eval_toggle_spring requested animation repaint after tab switch: {delay:?}"
+        );
+    }
+
+    #[test]
+    fn n27_style_manager_localizes_save_error_in_vi() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = StyleManagerState::with_storage_dir(dir.path().to_path_buf());
+        assert!(state.create_catalog("BlockedSave"));
+        state
+            .active_catalog_mut()
+            .expect("active catalog")
+            .styles
+            .push(AssStyle::default());
+        let sty_path = dir.path().join("BlockedSave.sty");
+        let _ = std::fs::remove_file(&sty_path);
+        std::fs::create_dir(&sty_path).expect("block sty file with directory");
+
+        let cat_vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        let edited = AssStyle::default();
+        let err = state
+            .try_update_storage_style_localized("BlockedSave", 0, edited, &cat_vi)
+            .expect_err("saving over directory must fail");
+        assert!(
+            err.contains("Không thể lưu kho lưu trữ"),
+            "N27(4): expected Vietnamese localized save error, got: {err:?}"
+        );
     }
 }

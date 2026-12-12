@@ -350,6 +350,113 @@ impl AsciiGalleyCache {
 
     /// Pushes a zero-allocation `[+N]` hidden-line pill badge near the right edge of the `Text`
     /// cell using pre-shaped printable ASCII glyphs (`W18-UI-17`).
+    #[inline]
+    fn layout_fold_badge(
+        &self,
+        hidden_count: usize,
+        col_cx: f32,
+        col_w: f32,
+        ppp: f32,
+    ) -> Option<([u8; 16], usize, f32, f32, f32)> {
+        if hidden_count == 0 || col_w < 24.0 {
+            return None;
+        }
+        let pill_right = snap_px(col_cx + col_w - 6.0, ppp);
+        let min_left = snap_px(col_cx + 4.0, ppp);
+        let max_pill_w = pill_right - min_left;
+        if max_pill_w < 12.0 {
+            return None;
+        }
+
+        let measure = |bytes: &[u8]| -> Option<f32> {
+            let mut w = 0.0_f32;
+            for &b in bytes {
+                let (_, adv) = self.galleys[(b - 0x20) as usize].as_ref()?;
+                w += *adv;
+            }
+            Some(w)
+        };
+
+        let try_fit = |bytes: &[u8]| -> Option<(f32, f32)> {
+            let tw = measure(bytes)?;
+            let pad = if tw + 10.0 <= max_pill_w {
+                5.0_f32
+            } else if tw + 4.0 <= max_pill_w {
+                2.0_f32
+            } else {
+                return None;
+            };
+            Some((tw, (tw + pad * 2.0).min(max_pill_w)))
+        };
+
+        // 1. Full `[+N]`
+        let mut buf = [0u8; 16];
+        buf[0] = b'[';
+        buf[1] = b'+';
+        let mut num_buf = [0u8; 16];
+        #[allow(clippy::cast_possible_truncation)]
+        let digits = format_u32_bytes(hidden_count.min(u32::MAX as usize) as u32, &mut num_buf);
+        let dlen = digits.len().min(13);
+        buf[2..2 + dlen].copy_from_slice(&digits[..dlen]);
+        buf[2 + dlen] = b']';
+        let full_len = 3 + dlen;
+        if let Some((tw, pill_w)) = try_fit(&buf[..full_len]) {
+            let pill_left = snap_px((pill_right - pill_w).max(min_left), ppp);
+            return Some((buf, full_len, tw, pill_left, pill_right));
+        }
+
+        // 2. Compact `[+Nk]` / `[+Nm]` for large fold counts.
+        if hidden_count >= 1000 {
+            let (scaled, suffix) = if hidden_count >= 1_000_000 {
+                ((hidden_count / 1_000_000).min(9999), b'm')
+            } else {
+                ((hidden_count / 1000).min(999), b'k')
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let sdigits = format_u32_bytes(scaled as u32, &mut num_buf);
+            let slen = sdigits.len().min(12);
+            buf[0] = b'[';
+            buf[1] = b'+';
+            buf[2..2 + slen].copy_from_slice(&sdigits[..slen]);
+            buf[2 + slen] = suffix;
+            buf[3 + slen] = b']';
+            let compact_len = 4 + slen;
+            if let Some((tw, pill_w)) = try_fit(&buf[..compact_len]) {
+                let pill_left = snap_px((pill_right - pill_w).max(min_left), ppp);
+                return Some((buf, compact_len, tw, pill_left, pill_right));
+            }
+        }
+
+        // 3. Minimal `[+]` when digits do not fit.
+        buf[0] = b'[';
+        buf[1] = b'+';
+        buf[2] = b']';
+        if let Some((tw, pill_w)) = try_fit(&buf[..3]) {
+            let pill_left = snap_px((pill_right - pill_w).max(min_left), ppp);
+            return Some((buf, 3, tw, pill_left, pill_right));
+        }
+
+        None
+    }
+
+    /// Returns the horizontal width on the right side of the `Text` column reserved for a
+    /// collapsed fold's `[+N]` pill badge (including a 4 px gap), or `0.0` when hidden.
+    #[inline]
+    pub(crate) fn fold_badge_reserved_width(
+        &self,
+        hidden_count: usize,
+        col_cx: f32,
+        col_w: f32,
+        ppp: f32,
+    ) -> f32 {
+        let Some((_, _, _, pill_left, _)) =
+            self.layout_fold_badge(hidden_count, col_cx, col_w, ppp)
+        else {
+            return 0.0;
+        };
+        ((col_cx + col_w - pill_left) + 4.0).clamp(0.0, col_w)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_fold_badge(
         &self,
@@ -364,35 +471,12 @@ impl AsciiGalleyCache {
         pill_border: Color32,
         text_col: Color32,
     ) {
-        if col_w < 38.0 || hidden_count == 0 {
+        let Some((buf, len, total_w, pill_left, pill_right)) =
+            self.layout_fold_badge(hidden_count, col_cx, col_w, ppp)
+        else {
             return;
-        }
-        let mut buf = [0u8; 16];
-        buf[0] = b'[';
-        buf[1] = b'+';
-        let mut num_buf = [0u8; 16];
-        #[allow(clippy::cast_possible_truncation)]
-        let digits = format_u32_bytes(hidden_count.min(u32::MAX as usize) as u32, &mut num_buf);
-        let dlen = digits.len().min(13);
-        buf[2..2 + dlen].copy_from_slice(&digits[..dlen]);
-        buf[2 + dlen] = b']';
-        let bytes = &buf[..3 + dlen];
-
-        let mut pieces: [Option<(&Arc<Galley>, f32)>; 16] = [None; 16];
-        let mut total_w = 0.0_f32;
-        for (i, &b) in bytes.iter().enumerate() {
-            let Some((ref g, adv)) = self.galleys[(b - 0x20) as usize] else {
-                return;
-            };
-            total_w += adv;
-            pieces[i] = Some((g, adv));
-        }
-
-        let pad_x = 5.0_f32;
-        let pill_w = total_w + pad_x * 2.0;
+        };
         let pill_h = (self.height + 2.0).min((row_h - 3.0).max(12.0));
-        let pill_right = snap_px(col_cx + col_w - 6.0, ppp);
-        let pill_left = snap_px((pill_right - pill_w).max(col_cx + 4.0), ppp);
         let pill_top = snap_px(cy - pill_h * 0.5, ppp);
         let pill_bot = snap_px(cy + pill_h * 0.5, ppp);
         if pill_right <= pill_left + 8.0 {
@@ -411,9 +495,16 @@ impl AsciiGalleyCache {
         )));
         let mut dx = pill_left + ((pill_rect.width() - total_w) * 0.5).max(1.0);
         let dy = cy - self.height * 0.5;
-        for &(g, adv) in pieces[..bytes.len()].iter().flatten() {
-            shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), text_col));
-            dx += adv;
+        let clip_right = pill_right.min(col_cx + col_w);
+        for &b in &buf[..len] {
+            if let Some((ref g, adv)) = self.galleys[(b - 0x20) as usize] {
+                if dx + adv <= clip_right && dx + g.size().x <= clip_right {
+                    shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), text_col));
+                    dx += adv;
+                } else {
+                    break;
+                }
+            }
         }
     }
 }

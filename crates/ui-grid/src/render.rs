@@ -184,7 +184,7 @@ fn paint_grid_ctx_row(
         let trailing_gap = if trailing_w > 0.0 {
             GRID_CTX_SHORTCUT_GAP
         } else {
-            GRID_CTX_RIGHT_PAD
+            0.0
         };
         let label_max_x = (rect.right() - GRID_CTX_RIGHT_PAD - trailing_w - trailing_gap)
             .max(rect.left() + GRID_CTX_TEXT_LEFT + 16.0);
@@ -219,6 +219,7 @@ fn submenu_alignment(
     ui: &Ui,
     response: &egui::Response,
     gap: f32,
+    fallback_sub_w: f32,
 ) -> (RectAlign, &'static [RectAlign]) {
     let content_rect = ui.ctx().content_rect();
     let btn_global = ui
@@ -228,7 +229,7 @@ fn submenu_alignment(
     let est_sub_w = Popup::from_response(response)
         .id(SubMenu::id_from_widget_id(response.id))
         .get_expected_size()
-        .map_or(210.0, |sz| sz.x);
+        .map_or(fallback_sub_w, |sz| sz.x);
     let right_space = content_rect.right() - btn_global.right() - gap;
     let left_space = btn_global.left() - content_rect.left() - gap;
     if right_space >= est_sub_w || right_space >= left_space {
@@ -357,6 +358,7 @@ fn show_grid_ctx_submenu(
     icon: Option<MenuIcon>,
     label: &str,
     fixed_w: f32,
+    fallback_sub_w: f32,
     submenu_contains_ptr: &mut bool,
     content: impl FnOnce(&mut Ui),
 ) {
@@ -409,7 +411,7 @@ fn show_grid_ctx_submenu(
         measurement_frame.total_margin().sum().y * 0.5,
     ));
 
-    let (primary_align, horiz_alts) = submenu_alignment(ui, &response, gap);
+    let (primary_align, horiz_alts) = submenu_alignment(ui, &response, gap, fallback_sub_w);
     let popup_response = Popup::from_response(&response)
         .id(id)
         .kind(PopupKind::Menu)
@@ -1422,28 +1424,60 @@ pub fn show_subtitle_grid_with_second_sub(
                         let sec_index_rev = sec.index.revision();
                         let sec_commit_id = sec.doc.commit_id();
                         let sec_slot = &mut state.second_row_galley_cache[slot_idx];
-                        if !sec_slot.matches_key(row_idx, row, sec, font_bits, generation) {
+                        if !sec_slot.matches_key(
+                            row_idx,
+                            row,
+                            sec,
+                            font_bits,
+                            generation,
+                            &state.display_cfg,
+                            state.tag_marker,
+                            state.hide_karaoke_only_markers,
+                        ) {
                             if viewport_scrolled {
                                 let matched_text = events_sec
                                     .and_then(|s| s.get_event(row_idx))
                                     .and_then(|ev| sec.best_match_text_for_main_event(row_idx, ev));
                                 match matched_text {
-                                    Some((_, txt)) if is_printable_ascii(txt) => {
-                                        let mut buf =
-                                            sec_slot.ascii_text.take().unwrap_or_default();
-                                        buf.clear();
-                                        buf.push_str(txt);
-                                        sec_slot.row_idx = row_idx;
-                                        sec_slot.row_start_cs = row.start_cs;
-                                        sec_slot.row_end_cs = row.end_cs;
-                                        sec_slot.row_is_comment = row.is_comment;
-                                        sec_slot.second_index_rev = sec_index_rev;
-                                        sec_slot.second_commit_id = sec_commit_id;
-                                        sec_slot.font_bits = font_bits;
-                                        sec_slot.generation = generation;
-                                        sec_slot.matched = true;
-                                        sec_slot.galley = None;
-                                        sec_slot.ascii_text = Some(buf);
+                                    Some((_, raw_txt)) => {
+                                        crate::format_grid_row_text(
+                                            raw_txt,
+                                            &state.display_cfg,
+                                            state.tag_marker,
+                                            state.hide_karaoke_only_markers,
+                                            &mut state.second_fmt_buf,
+                                            &mut state.second_marker_offsets,
+                                        );
+                                        if is_printable_ascii(&state.second_fmt_buf) {
+                                            let mut buf =
+                                                sec_slot.ascii_text.take().unwrap_or_default();
+                                            buf.clear();
+                                            buf.push_str(&state.second_fmt_buf);
+                                            sec_slot.row_idx = row_idx;
+                                            sec_slot.row_start_cs = row.start_cs;
+                                            sec_slot.row_end_cs = row.end_cs;
+                                            sec_slot.row_is_comment = row.is_comment;
+                                            sec_slot.second_index_rev = sec_index_rev;
+                                            sec_slot.second_commit_id = sec_commit_id;
+                                            sec_slot.font_bits = font_bits;
+                                            sec_slot.generation = generation;
+                                            sec_slot.display_mode = state.display_cfg.mode;
+                                            sec_slot.tag_marker = state.tag_marker;
+                                            sec_slot.hide_karaoke_only =
+                                                state.hide_karaoke_only_markers;
+                                            sec_slot.max_chars = state.display_cfg.max_chars;
+                                            sec_slot.matched = true;
+                                            sec_slot.galley = None;
+                                            sec_slot.ascii_text = Some(buf);
+                                            sec_slot.marker_offsets.clear();
+                                            sec_slot
+                                                .marker_offsets
+                                                .extend_from_slice(&state.second_marker_offsets);
+                                            sec_slot.marker_xs.clear();
+                                            sec_slot.text_x_offset = 0.0;
+                                        } else {
+                                            needs_shaping = true;
+                                        }
                                     }
                                     None if let Some((fb, cached_gen, ref g)) =
                                         state.second_unmatched_galley
@@ -1458,9 +1492,19 @@ pub fn show_subtitle_grid_with_second_sub(
                                         sec_slot.second_commit_id = sec_commit_id;
                                         sec_slot.font_bits = font_bits;
                                         sec_slot.generation = generation;
+                                        sec_slot.display_mode = state.display_cfg.mode;
+                                        sec_slot.tag_marker = state.tag_marker;
+                                        sec_slot.hide_karaoke_only =
+                                            state.hide_karaoke_only_markers;
+                                        sec_slot.max_chars = state.display_cfg.max_chars;
                                         sec_slot.matched = false;
                                         sec_slot.galley = Some(Arc::clone(g));
-                                        sec_slot.ascii_text = None;
+                                        if let Some(ref mut buf) = sec_slot.ascii_text {
+                                            buf.clear();
+                                        }
+                                        sec_slot.marker_offsets.clear();
+                                        sec_slot.marker_xs.clear();
+                                        sec_slot.text_x_offset = 0.0;
                                     }
                                     _ => {
                                         needs_shaping = true;
@@ -1472,10 +1516,11 @@ pub fn show_subtitle_grid_with_second_sub(
                         } else if !viewport_scrolled
                             && sec_slot.galley.is_none()
                             && sec_slot.matched
-                            && sec_slot
+                            && (sec_slot
                                 .ascii_text
                                 .as_deref()
                                 .is_some_and(|t| !t.is_empty())
+                                || !sec_slot.marker_offsets.is_empty())
                         {
                             needs_shaping = true;
                         }
@@ -1578,28 +1623,77 @@ pub fn show_subtitle_grid_with_second_sub(
                                 let sec_index_rev = sec.index.revision();
                                 let sec_commit_id = sec.doc.commit_id();
                                 let sec_slot = &mut state.second_row_galley_cache[slot_idx];
-                                if sec_slot.row_idx != row_idx
-                                    || sec_slot.row_start_cs != row.start_cs
-                                    || sec_slot.row_end_cs != row.end_cs
-                                    || sec_slot.row_is_comment != row.is_comment
-                                    || sec_slot.second_index_rev != sec_index_rev
-                                    || sec_slot.second_commit_id != sec_commit_id
-                                    || sec_slot.font_bits != font_bits
-                                    || sec_slot.generation != generation
-                                {
+                                if !sec_slot.matches_key(
+                                    row_idx,
+                                    row,
+                                    sec,
+                                    font_bits,
+                                    generation,
+                                    &state.display_cfg,
+                                    state.tag_marker,
+                                    state.hide_karaoke_only_markers,
+                                ) {
                                     let matched_text =
                                         events_sec.and_then(|s| s.get_event(row_idx)).and_then(
                                             |ev| sec.best_match_text_for_main_event(row_idx, ev),
                                         );
-                                    let (matched, galley) = if let Some((_, txt)) = matched_text {
-                                        let g = if txt.is_empty() {
+                                    sec_slot.marker_xs.clear();
+                                    sec_slot.text_x_offset = 0.0;
+                                    let (matched, galley) = if let Some((_, raw_txt)) = matched_text
+                                    {
+                                        crate::format_grid_row_text(
+                                            raw_txt,
+                                            &state.display_cfg,
+                                            state.tag_marker,
+                                            state.hide_karaoke_only_markers,
+                                            &mut state.second_fmt_buf,
+                                            &mut state.second_marker_offsets,
+                                        );
+                                        let fmt_txt = state.second_fmt_buf.as_str();
+                                        let offsets = state.second_marker_offsets.as_slice();
+                                        let g = if fmt_txt.is_empty() && offsets.is_empty() {
                                             None
-                                        } else {
+                                        } else if offsets.is_empty() {
                                             Some(f.layout_no_wrap(
-                                                txt.to_owned(),
+                                                fmt_txt.to_owned(),
                                                 font_body.clone(),
                                                 Color32::PLACEHOLDER,
                                             ))
+                                        } else if offsets.iter().all(|&o| o == 0) {
+                                            let g = f.layout_no_wrap(
+                                                fmt_txt.to_owned(),
+                                                font_body.clone(),
+                                                Color32::PLACEHOLDER,
+                                            );
+                                            #[allow(clippy::cast_precision_loss)]
+                                            {
+                                                sec_slot.text_x_offset =
+                                                    (offsets.len() as f32) * marker_adv;
+                                            }
+                                            for k in 0..offsets.len() {
+                                                #[allow(clippy::cast_precision_loss)]
+                                                sec_slot
+                                                    .marker_xs
+                                                    .push((k as f32 + 0.5) * marker_adv);
+                                            }
+                                            Some(g)
+                                        } else {
+                                            let job = marker_text_job(
+                                                fmt_txt,
+                                                offsets,
+                                                marker_adv,
+                                                &font_body,
+                                                Color32::PLACEHOLDER,
+                                            );
+                                            let g = f.layout_job(job);
+                                            populate_marker_xs(
+                                                fmt_txt,
+                                                offsets,
+                                                marker_adv,
+                                                &g,
+                                                &mut sec_slot.marker_xs,
+                                            );
+                                            Some(g)
                                         };
                                         (true, g)
                                     } else {
@@ -1623,34 +1717,77 @@ pub fn show_subtitle_grid_with_second_sub(
                                         };
                                         (false, Some(dash))
                                     };
-                                    let prev_ascii = sec_slot.ascii_text.take();
-                                    *sec_slot = CachedSecondRowGalley {
-                                        row_idx,
-                                        row_start_cs: row.start_cs,
-                                        row_end_cs: row.end_cs,
-                                        row_is_comment: row.is_comment,
-                                        second_index_rev: sec_index_rev,
-                                        second_commit_id: sec_commit_id,
-                                        font_bits,
-                                        generation,
-                                        matched,
-                                        galley,
-                                        ascii_text: prev_ascii,
-                                    };
+                                    sec_slot.row_idx = row_idx;
+                                    sec_slot.row_start_cs = row.start_cs;
+                                    sec_slot.row_end_cs = row.end_cs;
+                                    sec_slot.row_is_comment = row.is_comment;
+                                    sec_slot.second_index_rev = sec_index_rev;
+                                    sec_slot.second_commit_id = sec_commit_id;
+                                    sec_slot.font_bits = font_bits;
+                                    sec_slot.generation = generation;
+                                    sec_slot.display_mode = state.display_cfg.mode;
+                                    sec_slot.tag_marker = state.tag_marker;
+                                    sec_slot.hide_karaoke_only = state.hide_karaoke_only_markers;
+                                    sec_slot.max_chars = state.display_cfg.max_chars;
+                                    sec_slot.matched = matched;
+                                    sec_slot.galley = galley;
                                     if let Some(ref mut buf) = sec_slot.ascii_text {
                                         buf.clear();
                                     }
+                                    sec_slot.marker_offsets.clear();
                                 } else if !viewport_scrolled
                                     && sec_slot.galley.is_none()
                                     && sec_slot.matched
-                                    && let Some(txt) = sec_slot.ascii_text.as_deref()
-                                    && !txt.is_empty()
+                                    && (sec_slot
+                                        .ascii_text
+                                        .as_deref()
+                                        .is_some_and(|t| !t.is_empty())
+                                        || !sec_slot.marker_offsets.is_empty())
                                 {
-                                    sec_slot.galley = Some(f.layout_no_wrap(
-                                        txt.to_owned(),
-                                        font_body.clone(),
-                                        Color32::PLACEHOLDER,
-                                    ));
+                                    let txt = sec_slot.ascii_text.as_deref().unwrap_or("");
+                                    let offsets = sec_slot.marker_offsets.as_slice();
+                                    sec_slot.marker_xs.clear();
+                                    sec_slot.text_x_offset = 0.0;
+                                    sec_slot.galley = if offsets.is_empty() {
+                                        Some(f.layout_no_wrap(
+                                            txt.to_owned(),
+                                            font_body.clone(),
+                                            Color32::PLACEHOLDER,
+                                        ))
+                                    } else if offsets.iter().all(|&o| o == 0) {
+                                        let g = f.layout_no_wrap(
+                                            txt.to_owned(),
+                                            font_body.clone(),
+                                            Color32::PLACEHOLDER,
+                                        );
+                                        #[allow(clippy::cast_precision_loss)]
+                                        {
+                                            sec_slot.text_x_offset =
+                                                (offsets.len() as f32) * marker_adv;
+                                        }
+                                        for k in 0..offsets.len() {
+                                            #[allow(clippy::cast_precision_loss)]
+                                            sec_slot.marker_xs.push((k as f32 + 0.5) * marker_adv);
+                                        }
+                                        Some(g)
+                                    } else {
+                                        let job = marker_text_job(
+                                            txt,
+                                            offsets,
+                                            marker_adv,
+                                            &font_body,
+                                            Color32::PLACEHOLDER,
+                                        );
+                                        let g = f.layout_job(job);
+                                        populate_marker_xs(
+                                            txt,
+                                            offsets,
+                                            marker_adv,
+                                            &g,
+                                            &mut sec_slot.marker_xs,
+                                        );
+                                        Some(g)
+                                    };
                                 }
                             }
                             continue;
@@ -2082,7 +2219,16 @@ pub fn show_subtitle_grid_with_second_sub(
                     GridColumn::Second => {
                         if let Some(sec) = second_sub_active
                             && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
-                            && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
+                            && sec_slot.matches_key(
+                                row_idx,
+                                row,
+                                sec,
+                                font_bits,
+                                generation,
+                                &state.display_cfg,
+                                state.tag_marker,
+                                state.hide_karaoke_only_markers,
+                            )
                         {
                             let sec_col = if is_selected || is_active {
                                 crate::contrast_second_sub_col(bg, sec_slot.matched, palette)
@@ -2093,8 +2239,36 @@ pub fn show_subtitle_grid_with_second_sub(
                             };
                             if let Some(ref cell_galley) = sec_slot.galley {
                                 let gsize = cell_galley.size();
-                                let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
-                                if gsize.x + CELL_LEFT_PAD > col_w {
+                                let gx = cx + CELL_LEFT_PAD;
+                                let pos =
+                                    Pos2::new(gx + sec_slot.text_x_offset, cy - gsize.y * 0.5);
+                                let mxs = sec_slot.marker_xs.as_slice();
+                                let trailing_right =
+                                    mxs.last().map_or(0.0, |&mx| mx + marker_d * 0.5);
+                                let content_w =
+                                    (gsize.x + sec_slot.text_x_offset).max(trailing_right);
+                                if !mxs.is_empty() {
+                                    let marker_col = Color32::from_rgba_unmultiplied(
+                                        sec_col.r(),
+                                        sec_col.g(),
+                                        sec_col.b(),
+                                        marker_alpha,
+                                    );
+                                    let max_mx = cx + col_w - marker_d * 0.5;
+                                    for &x_rel_m in mxs {
+                                        let mx = gx + x_rel_m;
+                                        if mx <= max_mx {
+                                            push_tag_marker_shapes(
+                                                &mut shapes,
+                                                Pos2::new(mx, cy),
+                                                state.tag_marker,
+                                                marker_d,
+                                                marker_col,
+                                            );
+                                        }
+                                    }
+                                }
+                                if content_w + CELL_LEFT_PAD > col_w {
                                     let cell_rect = Rect::from_min_max(
                                         Pos2::new(cx, y_top),
                                         Pos2::new(cx + col_w, y_bot),
@@ -2114,12 +2288,21 @@ pub fn show_subtitle_grid_with_second_sub(
                                     ));
                                 }
                             } else if sec_slot.matched
-                                && let Some(ref txt) = sec_slot.ascii_text
-                                && !txt.is_empty()
+                                && (sec_slot
+                                    .ascii_text
+                                    .as_deref()
+                                    .is_some_and(|t| !t.is_empty())
+                                    || !sec_slot.marker_offsets.is_empty())
                             {
-                                state.ascii_galleys.push_plain_ascii(
+                                let txt = sec_slot.ascii_text.as_deref().unwrap_or("");
+                                state.ascii_galleys.push_text_with_markers(
                                     &mut shapes,
                                     txt,
+                                    sec_slot.marker_offsets.as_slice(),
+                                    state.tag_marker,
+                                    marker_d,
+                                    marker_adv,
+                                    marker_alpha,
                                     cx,
                                     cy,
                                     col_w,
@@ -2447,7 +2630,19 @@ pub fn show_subtitle_grid_with_second_sub(
                         }
                     }
                     GridColumn::Text => {
-                        if let Some(cs) = valid_slot
+                        let pill_reserve = if let Some((true, total_cnt)) = fold_hdr {
+                            state.ascii_galleys.fold_badge_reserved_width(
+                                total_cnt.saturating_sub(1),
+                                cx,
+                                col_w,
+                                ppp,
+                            )
+                        } else {
+                            0.0
+                        };
+                        let eff_col_w = (col_w - pill_reserve).max(0.0);
+                        if eff_col_w <= CELL_LEFT_PAD {
+                        } else if let Some(cs) = valid_slot
                             && let Some(ref cell_galley) = cs.cols[col_idx]
                         {
                             let gsize = cell_galley.size();
@@ -2460,9 +2655,10 @@ pub fn show_subtitle_grid_with_second_sub(
                                 .last()
                                 .map_or(0.0, |&mx| mx + marker_d * 0.5);
                             let content_w = (gsize.x + cs.text_x_offset).max(trailing_right);
-                            let overflows = content_w + CELL_LEFT_PAD > col_w;
+                            let overflows = content_w + CELL_LEFT_PAD > eff_col_w;
                             let tall = gsize.y > row_height;
-                            let target_shapes = if overflows {
+                            let row_custom_clip = pill_reserve > 0.0 && overflows;
+                            let target_shapes = if overflows && !row_custom_clip {
                                 overflow_text_col = Some((x_rel, col_w));
                                 &mut overflow_text_shapes
                             } else {
@@ -2476,14 +2672,18 @@ pub fn show_subtitle_grid_with_second_sub(
                                     text_col.b(),
                                     marker_alpha,
                                 );
+                                let max_mx = cx + eff_col_w - marker_d * 0.5;
                                 for &x_rel_m in mxs {
-                                    push_tag_marker_shapes(
-                                        target_shapes,
-                                        Pos2::new(gx + x_rel_m, cy),
-                                        state.tag_marker,
-                                        marker_d,
-                                        marker_col,
-                                    );
+                                    let mx = gx + x_rel_m;
+                                    if !row_custom_clip || mx <= max_mx {
+                                        push_tag_marker_shapes(
+                                            target_shapes,
+                                            Pos2::new(mx, cy),
+                                            state.tag_marker,
+                                            marker_d,
+                                            marker_col,
+                                        );
+                                    }
                                 }
                             }
                             if has_spell_rows && let Some(rs) = state.spell.rows.get_mut(&row_idx) {
@@ -2504,17 +2704,25 @@ pub fn show_subtitle_grid_with_second_sub(
                                     } else {
                                         Stroke::new(1.5, spell_err_col)
                                     };
-                                    target_shapes.push(Shape::line_segment(
-                                        [Pos2::new(text_x + x0, uy), Pos2::new(text_x + x1, uy)],
-                                        stroke,
-                                    ));
+                                    let sx0 = text_x + x0;
+                                    let sx1 = if row_custom_clip {
+                                        (text_x + x1).min(cx + eff_col_w)
+                                    } else {
+                                        text_x + x1
+                                    };
+                                    if sx1 > sx0 {
+                                        target_shapes.push(Shape::line_segment(
+                                            [Pos2::new(sx0, uy), Pos2::new(sx1, uy)],
+                                            stroke,
+                                        ));
+                                    }
                                 }
                             }
                             let gpos = Pos2::new(text_x, gy);
-                            if overflows && tall {
+                            if row_custom_clip || (overflows && tall) {
                                 let cell_rect = Rect::from_min_max(
                                     Pos2::new(cx, y_top),
-                                    Pos2::new(cx + col_w, y_bot),
+                                    Pos2::new(cx + eff_col_w, y_bot),
                                 );
                                 clipped_cells.push(ClippedCellGalley {
                                     col_idx,
@@ -2541,7 +2749,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 marker_alpha,
                                 cx,
                                 cy,
-                                col_w,
+                                eff_col_w,
                                 text_col,
                             );
                         }
@@ -3337,7 +3545,40 @@ pub fn show_subtitle_grid_with_second_sub(
                     ui.separator();
 
                     // ── Cluster 5: Folding >, Quick Filter..., Create audio clip ──
-                    let fold_sub_w = 216.0_f32;
+                    let fold_create_lbl = catalog
+                        .get("grid-ctx-fold-create")
+                        .unwrap_or("Create Fold from Selection");
+                    let fold_toggle_lbl =
+                        catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold");
+                    let fold_remove_lbl =
+                        catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold");
+                    let fold_expand_lbl = catalog
+                        .get("grid-ctx-fold-expand-all")
+                        .unwrap_or("Expand All Folds");
+                    let fold_collapse_lbl = catalog
+                        .get("grid-ctx-fold-collapse-all")
+                        .unwrap_or("Collapse All Folds");
+                    let btn_font = TextStyle::Button.resolve(ui.style());
+                    let fold_max_lbl_w = ui.fonts_mut(|f| {
+                        [
+                            fold_create_lbl,
+                            fold_toggle_lbl,
+                            fold_remove_lbl,
+                            fold_expand_lbl,
+                            fold_collapse_lbl,
+                        ]
+                        .iter()
+                        .map(|s| {
+                            f.layout_no_wrap((*s).to_owned(), btn_font.clone(), Color32::WHITE)
+                                .size()
+                                .x
+                        })
+                        .fold(0.0_f32, f32::max)
+                    });
+                    let fold_sub_w =
+                        (GRID_CTX_TEXT_LEFT + fold_max_lbl_w.ceil() + GRID_CTX_RIGHT_PAD + 4.0)
+                            .max(160.0);
+                    let fold_sub_outer_w = fold_sub_w + menu_frame_margin.x;
                     let mut fold_sub_clicked = false;
                     show_grid_ctx_submenu(
                         ui,
@@ -3345,6 +3586,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         Some(MenuIcon::Folding),
                         catalog.get("grid-ctx-folding").unwrap_or("Folding"),
                         menu_w,
+                        fold_sub_outer_w,
                         &mut submenu_contains_ptr,
                         |ui| {
                             ui.set_min_width(fold_sub_w);
@@ -3354,9 +3596,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 ui,
                                 tex_id,
                                 None,
-                                catalog
-                                    .get("grid-ctx-fold-create")
-                                    .unwrap_or("Create Fold from Selection"),
+                                fold_create_lbl,
                                 "",
                                 sel_count >= 2,
                                 false,
@@ -3373,7 +3613,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 ui,
                                 tex_id,
                                 None,
-                                catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"),
+                                fold_toggle_lbl,
                                 "",
                                 true,
                                 false,
@@ -3390,7 +3630,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 ui,
                                 tex_id,
                                 None,
-                                catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"),
+                                fold_remove_lbl,
                                 "",
                                 true,
                                 false,
@@ -3408,9 +3648,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 ui,
                                 tex_id,
                                 None,
-                                catalog
-                                    .get("grid-ctx-fold-expand-all")
-                                    .unwrap_or("Expand All Folds"),
+                                fold_expand_lbl,
                                 "",
                                 true,
                                 false,
@@ -3427,9 +3665,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 ui,
                                 tex_id,
                                 None,
-                                catalog
-                                    .get("grid-ctx-fold-collapse-all")
-                                    .unwrap_or("Collapse All Folds"),
+                                fold_collapse_lbl,
                                 "",
                                 true,
                                 false,

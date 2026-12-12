@@ -312,6 +312,7 @@ fn paint_video_details_tech_group(
 
 /// Renders the Video Details dialog into `ui`. Returns `true` when `OK` is clicked or Escape/Enter pressed.
 pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalog) -> bool {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let field_w = (ui.available_width() - 165.0).max(180.0);
 
     let video_title = catalog.get("dlg-vdetails-group-video").unwrap_or("Video");
@@ -333,7 +334,11 @@ pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalo
 
     ui.add_space(6.0);
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-    ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true)])[0]
+    let ok_clicked = ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true)])[0];
+    let key_close = !ok_clicked
+        && (ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Enter)
+            || ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Escape));
+    ok_clicked || key_close
 }
 
 #[cfg(test)]
@@ -417,5 +422,44 @@ mod tests {
         harness.get_by_label("OK").click();
         harness.run();
         assert!(closed.get());
+    }
+
+    #[test]
+    fn n27_video_details_enter_and_escape_close_dialog() {
+        let info = VideoDetailsInfo::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed_ui = closed.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(500.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                if show_video_details(ui, &info, &cat) {
+                    closed_ui.set(true);
+                }
+            });
+        harness.run();
+        assert!(!closed.get());
+
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(
+            closed.get(),
+            "N27(3): pressing Enter must close Video Details dialog"
+        );
+
+        closed.set(false);
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(
+            closed.get(),
+            "N27(3): pressing Escape must close Video Details dialog"
+        );
     }
 }
