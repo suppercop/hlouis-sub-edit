@@ -352,6 +352,39 @@ fn h11_large_deferred_open_applies_after_the_hooks() {
 }
 
 #[test]
+fn h11_new_script_drops_the_previous_documents_pending_video_view() {
+    let mut t = setup(settings::LinkedFilesMode::Never);
+    let sub = write_linked_sub(t.dir.path(), "old.ass", None, 1709, 0);
+    t.app.open_file(&sub).expect("open sub");
+    assert_eq!(t.app.transport.pending_project_video_zoom, Some(0.5));
+    let initial_zoom = t.app.shell.video.zoom_mode;
+    t.app.execute_command("subtitle/new").expect("new script");
+    t.open_and_attach_apply("ep01.mkv");
+    assert_eq!(t.zoom_tenths(), 1000);
+    assert_eq!(t.app.shell.video.zoom_mode, initial_zoom);
+    assert_eq!(t.frame(), 0);
+}
+
+#[test]
+fn h11_replacing_main_not_second_clears_the_old_linked_prompt_and_view() {
+    let mut t = setup(settings::LinkedFilesMode::Ask);
+    let sub = write_linked_sub(t.dir.path(), "old.ass", Some("ep02.mkv"), 7, 0);
+    t.app.open_file(&sub).expect("open sub");
+    let recovered = t.dir.path().join("recovered.ass");
+    t.app
+        .recover_from_path_bytes(&recovered, HEADER.as_bytes(), true);
+    assert!(t.app.pending_remembered_video.is_some());
+    assert_eq!(t.app.transport.pending_project_video_pos, Some(7));
+    t.app.force_close_second_subtitle();
+    t.app
+        .recover_from_path_bytes(&recovered, HEADER.as_bytes(), false);
+    assert!(t.app.pending_remembered_video.is_none());
+    assert!(t.app.transport.pending_project_video_target.is_none());
+    t.open_and_attach("ep02.mkv");
+    assert_eq!(t.zoom_tenths(), 1000);
+}
+
+#[test]
 fn h11_non_ass_import_clears_a_stale_pending_view() {
     let mut t = setup(settings::LinkedFilesMode::Ask);
     let sub = write_linked_sub(t.dir.path(), "ep02.ass", Some("ep02.mkv"), 7, 0);

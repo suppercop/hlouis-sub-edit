@@ -296,7 +296,7 @@ impl ChooseEncodingState {
 }
 
 fn encoding_list_key_step(ui: &Ui, cur_idx: usize, count: usize) -> Option<usize> {
-    if count == 0 {
+    if count == 0 || !ui.is_enabled() || egui::Popup::is_any_open(ui.ctx()) {
         return None;
     }
     let last = count - 1;
@@ -361,7 +361,7 @@ fn show_encoding_list_and_preview(
                     };
                     let selected = idx == next_idx;
                     let resp = ui.selectable_label(selected, disp);
-                    if (just_opened || moved_by_key) && selected {
+                    if ui.is_enabled() && (just_opened || moved_by_key) && selected {
                         resp.request_focus();
                     }
                     if resp.gained_focus() || (moved_by_key && selected) {
@@ -425,6 +425,7 @@ pub fn show_choose_encoding(
     state: &mut ChooseEncodingState,
     catalog: &Catalog,
 ) -> ChooseEncodingAction {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = ChooseEncodingAction::None;
 
     if state.selected_encoding.trim().is_empty() {
@@ -522,9 +523,9 @@ pub fn show_choose_encoding(
     }
 
     if action == ChooseEncodingAction::None {
-        if !cancel_clicked && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        if !cancel_clicked && ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Enter) {
             action = try_confirm(ui, state);
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        } else if ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Escape) {
             ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
             action = ChooseEncodingAction::Cancel;
         }

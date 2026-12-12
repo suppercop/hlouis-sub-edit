@@ -13,8 +13,9 @@ i18n-catalog = { path = "../i18n-catalog" }
 mkv-import = { path = "../mkv-import" }
 ui-theme = { path = "../ui-theme" }
 
-[dev-dependencies]
 mkv-subs = { path = "../mkv-subs" }
+
+[dev-dependencies]
 theme = { path = "../theme" }
 criterion.workspace = true
 egui_kittest = "0.37.0"

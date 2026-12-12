@@ -239,6 +239,33 @@ fn utf16_and_legacy_encodings_roundtrip() {
 }
 
 #[test]
+fn r10_numeric_braces_in_standalone_srt_and_webvtt() {
+    let srt = "1\n00:00:01,000 --> 00:00:02,000\n";
+    let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n";
+    for (format, header) in [(SubtitleFormat::Srt, srt), (SubtitleFormat::WebVtt, vtt)] {
+        for (cue, expected) in [
+            ("&#123;Xin <i>chào</i>", r"｛Xin {\i1}chào{\i0}"),
+            ("&#x7B;Xin <i>chào</i>", r"｛Xin {\i1}chào{\i0}"),
+            ("{Xin <i>chào</i>", r"｛Xin {\i1}chào{\i0}"),
+            ("Xin <i>chào</i>", r"Xin {\i1}chào{\i0}"),
+            ("Đơn giản", "Đơn giản"),
+            ("&#123;x&#125; &#X7b;y", "｛x} {y"),
+            (
+                "Đầu &#123;A &#x7b;B <i>C</i> &#123;D",
+                r"Đầu ｛A ｛B {\i1}C{\i0} {D",
+            ),
+        ] {
+            let source = format!("{header}{cue}\n");
+            let opened =
+                open_subtitle_text(&source, format, &OpenOptions::default()).expect("open");
+            assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+            let texts: Vec<_> = opened.script.events().map(AssEvent::text).collect();
+            assert_eq!(texts, [expected], "{format:?}: {cue}");
+        }
+    }
+}
+
+#[test]
 fn srt_tricky_corpus_and_aegisub_bug_fixes() {
     let srt = "\u{feff}99\r\n\
 00:00:01,005 --> 00:00:02,004 X1:10 Y1:20\r\n\

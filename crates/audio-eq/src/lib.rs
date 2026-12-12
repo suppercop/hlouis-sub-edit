@@ -338,8 +338,9 @@ fn clamp_gain_db(gain_db: f32) -> f32 {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn sanitize_sample(x: f32) -> f32 {
+    // Keep 36 dB of headroom, but never feed a corrupt finite spike into delay lines.
     if x.is_finite() {
-        x.clamp(-1e6, 1e6)
+        x.clamp(-64.0, 64.0)
     } else {
         0.0
     }
@@ -1337,6 +1338,28 @@ mod tests {
         eq.process(&mut buf, 2, 48_000);
         for (a, b) in orig.iter().zip(buf.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn w19_t10_finite_spikes_do_not_poison_low_frequency_biquads() {
+        fn impulse(peak: f32) -> Vec<f32> {
+            let mut eq = GraphicEq::new(48_000, 2);
+            eq.set_enabled(true);
+            eq.set_band_gain_db(0, 12.0);
+            eq.snap_smoothing();
+            let mut buf = vec![0.0; 4_800 * 2];
+            buf[..2].copy_from_slice(&[peak, -peak]);
+            eq.process(&mut buf, 2, 48_000);
+            buf
+        }
+        let bounded = impulse(64.0);
+        assert!(bounded[2..].iter().any(|x| x.abs() > 0.001));
+        for peak in [1e20_f32, f32::MAX] {
+            assert!(
+                impulse(peak) == bounded,
+                "spike reached the delay state: {peak}"
+            );
         }
     }
 

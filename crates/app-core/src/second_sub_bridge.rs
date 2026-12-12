@@ -475,6 +475,7 @@ pub(crate) enum PendingSecondSubAction {
     Close,
     OpenFile,
     OpenFromVideo,
+    ReferenceOnly,
 }
 
 pub(crate) fn open_second_sub_via_picker(app: &mut EditorApp) -> Result<(), AppError> {
@@ -880,35 +881,47 @@ impl EditorApp {
 
     /// Switches the second subtitle between Mode A (`ReferenceOnly`) and Mode B (`Editable`).
     /// Updates `shell.second_sub_ui.editable` even before a second subtitle file is opened.
+    /// A dirty document must remain editable until its save succeeds.
     pub fn set_second_subtitle_mode(&mut self, mode: SecondSubMode) {
-        self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
-        self.second_sub_editable_by_recovery = false;
         let was_video_second = video_target_is_second(self);
-        if mode == SecondSubMode::ReferenceOnly
-            && let Some(ref sec) = self.second_sub
-            && sec.edit_target == EditTarget::Second
-        {
+        if mode == SecondSubMode::ReferenceOnly && edit_target_is_second(self) {
             self.commit_pending_editbox_time_if_needed();
         }
-        let mut flush_err = None;
-        if let Some(ref mut sec) = self.second_sub {
-            if mode == SecondSubMode::ReferenceOnly {
-                if sec.edit_target == EditTarget::Second {
-                    let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
-                    let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
-                    self.shell.editbox.set_target_doc_slot(0);
-                    self.shell.editbox.invalidate_cache();
-                }
-                sec.doc.break_coalescing();
-                if let Err(err) = sec.doc.flush_amend() {
-                    let err_s = err.to_string();
-                    flush_err = Some(self.shell.format_catalog(
-                        "err-flush-second-sub-edit",
-                        &[("error", &err_s)],
-                        || format!("Failed to flush pending second subtitle edit: {err_s}"),
-                    ));
-                }
+        if mode == SecondSubMode::ReferenceOnly
+            && let Some(ref mut sec) = self.second_sub
+        {
+            // The menu may already have toggled its checkbox. Keep the actual mode, targets,
+            // Save command and recovery state intact on Cancel, Save As cancellation or error.
+            self.shell.second_sub_ui.editable = sec.mode == SecondSubMode::Editable;
+            if sec.edit_target == EditTarget::Second {
+                let _ = self.shell.editbox.rollback_color_dialog_on(&mut sec.doc);
+                let _ = self.shell.editbox.rollback_font_dialog_on(&mut sec.doc);
             }
+            sec.doc.break_coalescing();
+            if let Err(err) = sec.doc.flush_amend() {
+                let err_s = err.to_string();
+                let msg = self.shell.format_catalog(
+                    "err-flush-second-sub-edit",
+                    &[("error", &err_s)],
+                    || format!("Failed to flush pending second subtitle edit: {err_s}"),
+                );
+                self.notify_error(msg);
+                return;
+            }
+            if second_sub_has_unsaved_changes(sec) {
+                self.pending_second_sub_action = Some(PendingSecondSubAction::ReferenceOnly);
+                self.second_sub_close_prompt_open = true;
+                update_second_sub_dirty_menu_flags(self);
+                return;
+            }
+            if sec.edit_target == EditTarget::Second {
+                self.shell.editbox.set_target_doc_slot(0);
+                self.shell.editbox.invalidate_cache();
+            }
+        }
+        self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
+        self.second_sub_editable_by_recovery = false;
+        if let Some(ref mut sec) = self.second_sub {
             sec.set_mode(mode);
             self.second_sub_range_sync_key = None;
             if was_video_second && mode == SecondSubMode::ReferenceOnly {
@@ -916,9 +929,6 @@ impl EditorApp {
             }
             update_second_sub_dirty_menu_flags(self);
             save_per_file_prefs(self);
-        }
-        if let Some(err) = flush_err {
-            self.notify_error(err);
         }
     }
 

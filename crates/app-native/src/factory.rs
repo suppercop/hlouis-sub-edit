@@ -267,6 +267,12 @@ impl MediaFactory for NativeFactory {
 }
 
 static FILE_DIALOG_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
+static FILE_DIALOG_SIBLING_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Registers the detached video viewport for native file-dialog modality (0 on reattach).
+pub fn set_file_dialog_sibling_hwnd(hwnd: isize) {
+    FILE_DIALOG_SIBLING_HWND.store(hwnd, Ordering::Release);
+}
 
 /// Sets (or clears with `0`) the Win32 owner `HWND` used to parent native `rfd` modal file dialogs.
 pub fn set_file_dialog_owner_hwnd(hwnd: isize) {
@@ -287,13 +293,7 @@ pub fn install_native_file_dialog_hook() {
 /// Opens a native OS folder picker parented to `owner_hwnd` when non-zero (`Opus #20`).
 #[must_use]
 pub fn pick_folder_with_owner(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
-    let owner = crate::ffi::OwnerHwnd::new(owner_hwnd)
-        .or_else(|| crate::ffi::OwnerHwnd::new(FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)));
-    let mut dialog = rfd::FileDialog::new().set_title(title);
-    if let Some(ref owner) = owner {
-        dialog = dialog.set_parent(owner);
-    }
-    dialog.pick_folder()
+    with_dialog_owner(owner_hwnd, title, rfd::FileDialog::pick_folder)
 }
 
 struct NativeDialogBridge;
@@ -327,7 +327,21 @@ impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
 }
 
 fn with_parent_dialog<T>(title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
-    let owner = crate::ffi::OwnerHwnd::new(FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire));
+    with_dialog_owner(0, title, f)
+}
+
+fn with_dialog_owner<T>(explicit: isize, title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
+    let main = if explicit != 0 {
+        explicit
+    } else {
+        FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
+    };
+    #[cfg(windows)]
+    let modal =
+        crate::ffi::FileModal::begin(main, FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire));
+    #[cfg(windows)]
+    let main = modal.owner;
+    let owner = crate::ffi::OwnerHwnd::new(main);
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if let Some(ref owner) = owner {
         dialog = dialog.set_parent(owner);

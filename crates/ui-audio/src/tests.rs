@@ -6666,3 +6666,225 @@ fn t05_ctrl_click_split_respects_auto_commit() {
         "auto_commit=true must emit KaraokeCommit"
     );
 }
+
+#[test]
+fn w19_g4_t02_drag_direction_separates_exact_overlap_without_moving_line() {
+    let ev = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(300),
+        r"{\k100}a{\k0}b{\k200}c",
+    );
+    for (x, dx, index, ms) in [
+        (100.0, -10.0, 1, 900),
+        (100.0, 10.0, 2, 1100),
+        (300.0, -10.0, 3, 2900),
+    ] {
+        let mut k = KaraokeTimingController::from_event(0, &ev);
+        let mut st = AudioPanelState::new(30_000);
+        st.karaoke_mode = true;
+        st.auto_snap_keyframes = false;
+        let line = TimeRangeMs {
+            start_ms: 0,
+            end_ms: 3000,
+        };
+        st.active_selection = line;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 240.0));
+        run_b15_panel(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut st,
+            None,
+            Some(&mut k),
+        );
+        b15_press_and_drag(
+            &ctx,
+            screen,
+            Pos2::new(x, 60.0),
+            Pos2::new(x + dx, 60.0),
+            &mut st,
+            None,
+            Some(&mut k),
+        );
+        assert_eq!(st.karaoke_dragging_boundary, Some(index));
+        assert_eq!(k.boundaries_ms()[index], ms);
+        assert_eq!(st.active_selection, line);
+    }
+}
+
+#[test]
+fn w19_g4_t02_karaoke_drag_respects_grab_offset_and_visible_snap_targets() {
+    let ev = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(300),
+        r"{\k100}one{\k200}two",
+    );
+    let ctx = egui::Context::default();
+    let markers = TimelineMarkerIndex::new(vec![1_110], vec![]);
+    for (offset, visible, snap, expected) in [
+        (4.0, false, false, 1100),
+        (0.0, false, true, 1100),
+        (0.0, true, true, 1110),
+    ] {
+        let mut k = KaraokeTimingController::from_event(0, &ev);
+        let mut st = AudioPanelState::new(30_000);
+        st.viewport.ms_per_px = 10.0;
+        st.karaoke_mode = true;
+        st.auto_snap_keyframes = snap;
+        st.draw_keyframes_karaoke = visible;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let id = ui.make_persistent_id("grab");
+            assert!(start_marker_or_boundary_drag(
+                ui,
+                &mut st,
+                None,
+                Some(&mut k),
+                id,
+                100.0 + offset,
+                HitTarget::SyllableBoundary(1),
+            ));
+            let local_x = 110.0 + offset;
+            let raw_ms = st.viewport.x_to_ms(local_x);
+            update_active_audio_drag(
+                ui,
+                &mut st,
+                &markers,
+                None,
+                None,
+                Some(&mut k),
+                AudioDragSample {
+                    grab_off_id: id,
+                    local_x,
+                    raw_ms,
+                    threshold_ms: 50,
+                    shift_held: false,
+                    alt_held: false,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(k.boundaries_ms()[1], expected);
+        assert_eq!(st.active_snap_hint.is_some(), visible && snap);
+    }
+}
+
+#[test]
+fn w19_g4_t04_long_karaoke_bar_reveals_active_and_allows_manual_scroll() {
+    let text = r"{\k20}karaoke".repeat(30);
+    let ev = AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(600), &text);
+    let mut k = KaraokeTimingController::from_event(0, &ev);
+    let mut st = AudioPanelState::new(30_000);
+    st.karaoke_mode = true;
+    let ctx = egui::Context::default();
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 240.0));
+    let frame = |st: &mut AudioPanelState, k: &mut KaraokeTimingController, events| {
+        run_karaoke_panel_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            st,
+            k,
+            &markers,
+            &pal,
+            &cat,
+        )
+    };
+    frame(&mut st, &mut k, vec![]);
+    let bar = st.karaoke_bar_rect.expect("bar");
+    let first = st.kara_syl_rects[0].1.left();
+    k.set_active_syllable(29);
+    frame(&mut st, &mut k, vec![]);
+    let last = st.kara_syl_rects[29].1;
+    assert!(last.right() <= bar.right() && last.left() >= first);
+    frame(
+        &mut st,
+        &mut k,
+        vec![
+            egui::Event::PointerMoved(bar.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 80.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    frame(&mut st, &mut k, vec![]);
+    assert!(st.kara_syl_rects[29].1.right() > last.right());
+    assert_eq!(k.active_syllable(), 29);
+    k.set_active_syllable(0);
+    frame(&mut st, &mut k, vec![]);
+    assert!((st.kara_syl_rects[0].1.left() - first).abs() < 0.5);
+}
+
+#[test]
+fn w19_g4_t03_toolbar_dispatches_leads_and_karaoke_without_local_mutation() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::Cell;
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let mut st = AudioPanelState::new(30_000);
+    let mut tc = DialogueTimingController::new(TimingControllerConfig::default(), 30_000);
+    tc.set_uncommitted_selection(1_000, 3_000);
+    let initial = tc.selection_ms();
+    st.active_selection = initial;
+    let markers = TimelineMarkerIndex::default();
+    let action = Cell::new(None);
+    let selection = Cell::new(initial);
+    let mode = Cell::new(false);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(920.0, 240.0))
+        .with_max_steps(16)
+        .with_accessibility_check(false)
+        .build_ui(|ui| {
+            if let Some(a) = show_audio_panel(
+                ui,
+                &mut st,
+                &SineProvider,
+                &markers,
+                Some(&mut tc),
+                None,
+                &pal,
+                1,
+                &cat,
+            ) {
+                action.set(Some(a));
+            }
+            selection.set(tc.selection_ms());
+            mode.set(st.karaoke_mode);
+        });
+    harness.run_steps(2);
+    for (key, command) in [
+        ("tb-audio-lead-in", "audio/lead_in/add"),
+        ("tb-audio-lead-out", "audio/lead_out/add"),
+        ("tb-audio-karaoke", "audio/karaoke/toggle"),
+    ] {
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                cat.get(key).expect("toolbar caption"),
+            )
+            .click();
+        harness.run();
+        assert_eq!(
+            action.take(),
+            Some(AudioPanelAction::TransportCommand(command))
+        );
+        assert_eq!(
+            selection.get(),
+            initial,
+            "timing must be applied once by host"
+        );
+        assert!(!mode.get(), "mode must be toggled by host");
+    }
+}

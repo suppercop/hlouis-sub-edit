@@ -884,6 +884,7 @@ mod native {
             f_win_ini: u32,
         ) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+        fn MonitorFromRect(rc: *const Rect, dw_flags: u32) -> isize;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
         fn EnumDisplayMonitors(
@@ -1384,32 +1385,70 @@ mod native {
         ))
     }
 
-    fn measure_borderless_top_frame_deltas(hwnd: isize) -> (i32, i32) {
-        let mut outer = Rect::default();
-        let mut client = Rect::default();
-        // SAFETY: `hwnd` is a valid window handle and `outer`/`client` are writable stack locals.
-        let ok = unsafe {
-            GetWindowRect(hwnd, &raw mut outer) != 0 && GetClientRect(hwnd, &raw mut client) != 0
-        };
-        if ok {
-            let fw = ((outer.right - outer.left) - (client.right - client.left)).max(0);
-            let fh = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
-            return (fw, fh);
+    fn measure_borderless_top_frame_deltas(hwnd: isize, target_dpi: Option<u32>) -> (i32, i32) {
+        // Maximized windows have an extra invisible TOP border: for restore
+        // bounds use the destination DPI, never the current window's borders.
+        if target_dpi.is_none() {
+            let mut outer = Rect::default();
+            let mut client = Rect::default();
+            // SAFETY: both output rectangles live until these synchronous calls return.
+            if unsafe {
+                GetWindowRect(hwnd, &raw mut outer) != 0
+                    && GetClientRect(hwnd, &raw mut client) != 0
+            } {
+                let fw = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+                let fh = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+                return (fw, fh);
+            }
         }
-        // Fallback using DPI-scaled style deltas with top borderless inset (`0`).
         // SAFETY: `GetDpiForWindow`, `GetWindowLongPtrW`, and `AdjustWindowRectExForDpi` take
         // valid stack pointers and `hwnd`.
         unsafe {
-            let dpi = GetDpiForWindow(hwnd).max(96);
+            let dpi = target_dpi.unwrap_or_else(|| GetDpiForWindow(hwnd).max(96));
             let style = u32::try_from(GetWindowLongPtrW(hwnd, GWL_STYLE).max(0))
                 .unwrap_or(WS_OVERLAPPEDWINDOW_U32);
             let ex_style = u32::try_from(GetWindowLongPtrW(hwnd, GWL_EXSTYLE).max(0)).unwrap_or(0);
             let mut rc = Rect::default();
-            if AdjustWindowRectExForDpi(&raw mut rc, style, 0, ex_style, dpi) != 0 {
+            let normal_style = if target_dpi.is_some() {
+                WS_OVERLAPPEDWINDOW_U32
+            } else {
+                style
+            };
+            if AdjustWindowRectExForDpi(&raw mut rc, normal_style, 0, ex_style, dpi) != 0 {
                 return ((rc.right - rc.left).max(0), rc.bottom.max(0));
             }
         }
         (0, 0)
+    }
+
+    /// Restore an ordinary decorated viewport, first migrating to its destination DPI,
+    /// then sizing its client area in physical pixels. No activation or Z-order changes.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn place_detached_video(hwnd: isize, normal: NormalWindowRect) {
+        if hwnd == 0 || is_window_iconic(hwnd) || is_window_maximized(hwnd) {
+            return;
+        }
+        let x = normal.x.round() as i32;
+        let y = normal.y.round() as i32;
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: hwnd is a live detached viewport owned by this UI thread. Neither
+        // call accesses a pointer or changes activation. Measure after WM_DPICHANGED.
+        unsafe {
+            if SetWindowPos(hwnd, 0, x, y, 0, 0, flags | SWP_NOSIZE) == 0 {
+                return;
+            }
+            let mut frame = Rect::default();
+            let mut client = Rect::default();
+            if GetWindowRect(hwnd, &raw mut frame) == 0 || GetClientRect(hwnd, &raw mut client) == 0
+            {
+                return;
+            }
+            let extra_w = ((frame.right - frame.left) - (client.right - client.left)).max(0);
+            let extra_h = ((frame.bottom - frame.top) - (client.bottom - client.top)).max(0);
+            let width = (normal.width.round() as i32).saturating_add(extra_w);
+            let height = (normal.height.round() as i32).saturating_add(extra_h);
+            let _ = SetWindowPos(hwnd, 0, x, y, width, height, flags);
+        }
     }
 
     /// Applies physical virtual-screen placement (`normal`, `initial_maximized`) on Frame 0 after
@@ -1450,7 +1489,7 @@ mod native {
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd);
+            let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd, None);
             let outer_w = client_width_px.saturating_add(frame_w);
             let outer_h = client_height_px.saturating_add(frame_h);
             // SAFETY: Sets exact outer position and frame-adjusted size on `hwnd`.
@@ -1468,20 +1507,29 @@ mod native {
             return;
         }
 
-        let mut primary_work = Rect::default();
-        // SAFETY: `SPI_GETWORKAREA` writes primary monitor work area into `primary_work`.
-        let primary_ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                (&raw mut primary_work).cast::<c_void>(),
-                0,
-            )
+        let target = Rect {
+            left: x_px,
+            top: y_px,
+            right: x_px.saturating_add(client_width_px),
+            bottom: y_px.saturating_add(client_height_px),
         };
-        let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd);
-        let outer_w = client_width_px.saturating_add(frame_w);
-        let outer_h = client_height_px.saturating_add(frame_h);
-        if primary_ok != 0 {
+        // SAFETY: target is an initialized screen rectangle; the nearest monitor may be null.
+        let monitor = unsafe { MonitorFromRect(&raw const target, MONITOR_DEFAULTTONEAREST) };
+        let Ok(cb_size) = u32::try_from(std::mem::size_of::<MonitorInfo>()) else {
+            return;
+        };
+        let mut info = MonitorInfo {
+            cb_size,
+            ..Default::default()
+        };
+        // SAFETY: info has the required size and monitor is checked before use.
+        if monitor != 0 && unsafe { GetMonitorInfoW(monitor, &raw mut info) } != 0 {
+            let offset = workspace_offset(info.rc_work, info.rc_monitor);
+            let dpi = (monitor_scale(monitor, window_dpi_scale(hwnd)) * 96.0).round();
+            #[allow(clippy::cast_sign_loss)]
+            let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd, Some(dpi as u32));
+            let outer_w = client_width_px.saturating_add(frame_w);
+            let outer_h = client_height_px.saturating_add(frame_h);
             let Ok(wp_len) = u32::try_from(std::mem::size_of::<WindowPlacement>()) else {
                 return;
             };
@@ -1491,8 +1539,8 @@ mod native {
             };
             // SAFETY: `wp.length` is set to `size_of::<WindowPlacement>()`.
             if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
-                let left = x_px - primary_work.left;
-                let top = y_px - primary_work.top;
+                let left = x_px.saturating_sub(offset.left);
+                let top = y_px.saturating_sub(offset.top);
                 wp.rc_normal_position = Rect {
                     left,
                     top,
@@ -1569,25 +1617,9 @@ mod native {
             normal.height,
             1.0,
         );
-        let mut primary_work = Rect::default();
-        // SAFETY: `SPI_GETWORKAREA` writes one initialized `Rect` into `primary_work`.
-        let primary_ok = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                (&raw mut primary_work).cast::<c_void>(),
-                0,
-            )
-        };
-        if primary_ok == 0
-            || primary_work.right <= primary_work.left
-            || primary_work.bottom <= primary_work.top
-        {
-            primary_work = mi.rc_work;
-        }
         wp.rc_normal_position = compute_workspace_centered_placement(
             mi.rc_work,
-            primary_work,
+            workspace_offset(mi.rc_work, mi.rc_monitor),
             target_width,
             target_height,
         );
@@ -1597,18 +1629,26 @@ mod native {
         }
     }
 
+    // Workspace units exclude only the taskbar/appbar inset, not the monitor's virtual origin.
+    pub(super) const fn workspace_offset(work: Rect, monitor: Rect) -> Rect {
+        Rect {
+            left: work.left - monitor.left,
+            top: work.top - monitor.top,
+            right: 0,
+            bottom: 0,
+        }
+    }
+
     pub(super) const fn compute_workspace_centered_placement(
         monitor_work: Rect,
-        primary_work: Rect,
+        offset: Rect,
         target_width: i32,
         target_height: i32,
     ) -> Rect {
-        // `WINDOWPLACEMENT.rcNormalPosition` uses workspace coordinates relative to the PRIMARY
-        // monitor work-area top-left (`SPI_GETWORKAREA`), not the target monitor's own top-left.
         let work_width_px = monitor_work.right - monitor_work.left;
         let work_height_px = monitor_work.bottom - monitor_work.top;
-        let left = (monitor_work.left - primary_work.left) + (work_width_px - target_width) / 2;
-        let top = (monitor_work.top - primary_work.top) + (work_height_px - target_height) / 2;
+        let left = (monitor_work.left - offset.left) + (work_width_px - target_width) / 2;
+        let top = (monitor_work.top - offset.top) + (work_height_px - target_height) / 2;
         Rect {
             left,
             top,
@@ -2274,9 +2314,10 @@ pub use native::{
     capture_window_physical_geometry, drain_win32_global_hotkey_commands,
     drain_win32_numpad_chords, find_detached_video_hwnd_with_title, find_main_hwnd,
     harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
-    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
-    show_crash_recovery_message_box, sync_fast_play_target, sync_global_hotkeys,
-    sync_modal_caption_state, take_display_changed, toggle_maximize_restore, window_dpi_scale,
+    minimize_window, place_detached_video, primary_work_area, remove_caption_subclass,
+    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
+    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
+    window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -2918,6 +2959,28 @@ mod tests {
         assert_eq!(placed.bottom, 840);
 
         native::assert_monitor_queries_restore_thread_dpi_awareness();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w19_workspace_coordinates_keep_virtual_origin_and_use_only_target_insets() {
+        let monitor = native::Rect {
+            left: -1920,
+            top: -220,
+            right: 0,
+            bottom: 860,
+        };
+        let work = native::Rect {
+            left: -1872,
+            top: -196,
+            ..monitor
+        };
+        let inset = native::workspace_offset(work, monitor);
+        assert_eq!((inset.left, inset.top), (48, 24));
+        let placed = native::compute_workspace_centered_placement(work, inset, 1280, 720);
+        assert_eq!((placed.left, placed.top), (-1624, -52));
+        let no_inset = native::workspace_offset(monitor, monitor);
+        assert_eq!((no_inset.left, no_inset.top), (0, 0));
     }
 
     #[test]

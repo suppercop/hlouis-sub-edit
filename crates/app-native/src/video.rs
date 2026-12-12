@@ -288,7 +288,7 @@ impl NativeVideo {
         let normalized = rotation_deg.map(|d| d.rem_euclid(360));
         if self.manual_rotation_override != normalized {
             self.manual_rotation_override = normalized;
-            let _ = self.handle.set_display_rotation_override(normalized);
+            self.update_presentation(PlayerCmd::SetDisplayRotationOverride(normalized));
         }
     }
 
@@ -510,6 +510,20 @@ impl NativeVideo {
         }
     }
 
+    // Display changes are non-coalescing barriers, not playback ticks. Keep the old
+    // pixels for preview, but never export them (or an in-flight older upload) as exact.
+    fn update_presentation(&mut self, cmd: PlayerCmd) {
+        if let Some(frame) = self.latest.as_mut() {
+            frame.exact = false;
+        }
+        self.invalidate_gpu_frames(false);
+        self.frame_request = self.frame_request.wrapping_add(1);
+        self.min_accepted_request = self.frame_request;
+        if let Err(error) = self.handle.send(cmd) {
+            self.deferred_events.push(MediaEvent::Error(error));
+        }
+    }
+
     fn send_frame_request(&mut self, target: u32, is_playback_tick: bool, worker_playback: bool) {
         let request = self.frame_request.wrapping_add(1);
         if self
@@ -713,10 +727,7 @@ impl NativeVideo {
         }
         self.adopt_uploaded_frame();
         self.deferred_events = deferred;
-        if self
-            .latest
-            .as_ref()
-            .is_none_or(|f| f.frame_index != frame as usize)
+        if !self.presented_frame_exact(frame)
             && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
                 gpu.wait_completed(
                     self.min_accepted_request,
@@ -2234,6 +2245,7 @@ impl VideoProvider for NativeVideo {
         }
         let rot_deg = self.effective_rotation_deg();
         if let Some(ref f) = self.latest
+            && f.exact
             && f.frame_index == frame as usize
         {
             if let Some(ref yuv) = f.yuv {
@@ -2428,13 +2440,13 @@ impl VideoProvider for NativeVideo {
     fn set_hdr_display_mode(&mut self, mode: settings::HdrDisplayMode) {
         if self.hdr_mode != mode {
             self.hdr_mode = mode;
-            let _ = self.handle.send(PlayerCmd::SetHdrMode(mode));
+            self.update_presentation(PlayerCmd::SetHdrMode(mode));
         }
     }
     fn set_deinterlace_mode(&mut self, mode: settings::DeinterlaceMode) {
         if self.deinterlace_mode != mode {
             self.deinterlace_mode = mode;
-            let _ = self.handle.send(PlayerCmd::SetDeinterlaceMode(mode));
+            self.update_presentation(PlayerCmd::SetDeinterlaceMode(mode));
         }
     }
 
@@ -2735,6 +2747,50 @@ impl app_core::media::RawFrameSource for NativeRawFrameAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w19_snapshot_rejects_in_flight_frames_after_display_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        let frame = |request| ReadyFrame {
+            generation: request,
+            request,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: 2,
+            height: 2,
+            rgba: vec![60; 16],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        video.width = 2;
+        video.height = 2;
+        video.frame_count = 1;
+        for i in 0..3 {
+            let old = video.frame_request;
+            video.queue_frame(frame(old));
+            assert!(video.presented_frame_exact(0));
+            match i {
+                0 => video.set_manual_rotation_override(Some(90)),
+                1 => video.set_hdr_display_mode(settings::HdrDisplayMode::ToneMapSdr),
+                _ => video.set_deinterlace_mode(settings::DeinterlaceMode::TopFieldFirst),
+            }
+            assert!(!video.presented_frame_exact(0));
+            video.queue_frame(frame(old));
+            assert!(!video.presented_frame_exact(0));
+            assert!(video.capture_snapshot_rgba(0, false).is_none());
+        }
+    }
 
     #[test]
     fn late_decodes_cannot_replace_the_frame_after_a_seek() {
@@ -3934,6 +3990,13 @@ mod tests {
         provider.latest.as_mut().unwrap().height = sq;
         provider.latest.as_mut().unwrap().rgba = sq_rgba;
         provider.set_manual_rotation_override(Some(90));
+        assert!(!provider.presented_frame_exact(0));
+        // The worker has now recomposited the synthetic marker under the new angle.
+        let mut refreshed = provider.latest.take().unwrap();
+        refreshed.request = provider.frame_request;
+        refreshed.exact = true;
+        provider.queue_frame(refreshed);
+        assert!(provider.presented_frame_exact(0));
         assert_eq!(provider.display_rotation_deg(), 90);
         assert_eq!(provider.snapshot_applied_rotation_deg(), 90);
         let (w90, h90, snap90) = provider.capture_snapshot_rgba(0, false).unwrap();

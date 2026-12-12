@@ -13,7 +13,11 @@ impl AppShell {
     /// `settings.spellcheck.tone_style`; unknown values fall back to traditional.
     #[must_use]
     pub fn active_tone_style(&self) -> ToneStyle {
-        if let Some(info) = self.doc.script().script_info()
+        self.tone_style_for(self.doc.script())
+    }
+
+    fn tone_style_for(&self, script: &ass_core::ScriptFile) -> ToneStyle {
+        if let Some(info) = script.script_info()
             && let Some(val) = info.get(SCRIPT_INFO_TONE_STYLE_KEY)
             && let Some(style) = ToneStyle::from_code(val)
         {
@@ -26,18 +30,29 @@ impl AppShell {
     /// as ONE undo step, for the whole script or only the selected lines. Returns the number of
     /// changed lines.
     pub fn normalize_tone_marks_command(&mut self, selection_only: bool) -> usize {
-        let _ = self.doc.flush_amend();
-        let target = self.active_tone_style().normalize_target();
-        let selected: Vec<usize> = if selection_only {
-            self.doc.selection().to_vec()
-        } else {
-            Vec::new()
-        };
-        let mut cmds = Vec::new();
-        for (index, ev) in self.doc.script().events().enumerate() {
-            if selection_only && !selected.contains(&index) {
-                continue;
+        match self.normalize_tone_marks_on(selection_only, None) {
+            Ok(count) => count,
+            Err(err) => {
+                self.record_dialog_error(err.to_string());
+                0
             }
+        }
+    }
+
+    /// Apply a single undoable batch to the host's current edit target.
+    pub fn normalize_tone_marks_on(
+        &mut self,
+        selection_only: bool,
+        mut second: Option<&mut second_sub::SecondSubController>,
+    ) -> Result<usize, second_sub::SecondSubError> {
+        let doc = second
+            .as_deref_mut()
+            .map_or(&mut self.doc, |sec| &mut sec.doc);
+        doc.flush_amend()?;
+        let doc = second.as_deref().map_or(&self.doc, |sec| &sec.doc);
+        let target = self.tone_style_for(doc.script()).normalize_target();
+        let mut cmds = Vec::new();
+        let mut collect = |index, ev: &ass_core::AssEvent| {
             if let Some(after) = normalize_tone_marks(ev.text(), target) {
                 cmds.push(EditCommand::ModifyEventText {
                     index,
@@ -45,9 +60,29 @@ impl AppShell {
                     after,
                 });
             }
+        };
+        if selection_only {
+            // Direct indexed lookup avoids an O(events * selection) membership scan.
+            if let Some(events) = doc.script().events_section() {
+                for &index in doc.selection() {
+                    if let Some(ev) = events.get_event(index) {
+                        collect(index, ev);
+                    }
+                }
+            }
+        } else {
+            for (index, ev) in doc.script().events().enumerate() {
+                collect(index, ev);
+            }
         }
         let count = cmds.len();
-        if count > 0 {
+        if count == 0 {
+            self.set_status_localized(
+                "status-tone-marks-none",
+                &[],
+                "Tone marks: nothing to change",
+            );
+        } else {
             // Always a Batch so the step never coalesces with later typing.
             let cmd = EditCommand::Batch(cmds);
             let desc = if selection_only {
@@ -55,28 +90,21 @@ impl AppShell {
             } else {
                 "normalize tone marks"
             };
-            if self.doc.commit(desc, cmd, CommitType::TEXT).is_ok() {
+            if let Some(sec) = second {
+                sec.commit_edit(cmd, CommitType::TEXT, desc)?;
+                self.editbox.invalidate_if_external_commit(&sec.doc);
+                self.editbox.invalidate_cache();
+            } else {
+                self.doc.commit(desc, cmd, CommitType::TEXT)?;
                 self.sync_grid_after_structural_edit();
             }
-        }
-        self.status_message.clear();
-        if count == 0 {
-            self.status_message.push_str(
-                self.catalog
-                    .get("status-tone-marks-none")
-                    .unwrap_or("Tone marks: nothing to change"),
-            );
-        } else {
-            let cnt_str = count.to_string();
             let style = target.as_code();
-            if !self.catalog.format_into(
+            self.set_status_localized(
                 "status-tone-marks-normalized",
-                &[("count", &cnt_str), ("style", style)],
-                &mut self.status_message,
-            ) {
-                self.status_message = format!("Normalized tone marks in {count} line(s) ({style})");
-            }
+                &[("count", &count.to_string()), ("style", style)],
+                &format!("Normalized tone marks in {count} line(s) ({style})"),
+            );
         }
-        count
+        Ok(count)
     }
 }

@@ -666,9 +666,6 @@ pub(crate) fn restore_ui_state_links_on_open(
     event_count: usize,
     sub_path: &Path,
 ) {
-    app.transport.pending_project_video_pos = None;
-    app.transport.pending_project_video_zoom = None;
-    app.transport.pending_project_video_target = None;
     if !app.shell.settings.general.save_ui_state_in_script {
         return;
     }

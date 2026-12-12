@@ -229,6 +229,60 @@ fn import_and_preview_surface_warnings_convert_srt_and_merge_all_styles_and_font
 }
 
 #[test]
+fn r10_numeric_braces_in_mkv_preview_and_import() {
+    let cues = [
+        "&#123;Xin <i>chào</i>",
+        "&#x7B;Xin <i>chào</i>",
+        "Xin <i>chào</i>",
+        "Đơn giản",
+    ];
+    let expected = [
+        r"｛Xin {\i1}chào{\i}",
+        r"｛Xin {\i1}chào{\i}",
+        r"Xin {\i1}chào{\i}",
+        "Đơn giản",
+    ];
+    for codec in ["S_TEXT/UTF8", "S_TEXT/WEBVTT"] {
+        let mut track = elem_uint(id::TRACK_NUMBER, 1);
+        track.extend(elem_uint(id::TRACK_TYPE, 17));
+        track.extend(elem_str(id::CODEC_ID, codec));
+        let mut cluster = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+        for (i, cue) in cues.iter().enumerate() {
+            let ts = i16::try_from(i * 100).expect("short fixture");
+            let mut group = elem(id::BLOCK, &block_payload(1, ts, cue.as_bytes()));
+            group.extend(elem_uint(id::BLOCK_DURATION, 80));
+            cluster.extend(elem(id::BLOCK_GROUP, &group));
+        }
+        let mut segment = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+        segment.extend(elem(id::TRACKS, &elem(id::TRACK_ENTRY, &track)));
+        segment.extend(elem(id::CLUSTER, &cluster));
+        let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+        mkv.extend(elem(id::SEGMENT, &segment));
+
+        let tracks = mkv_subs::list_tracks(Cursor::new(&mkv)).expect("tracks");
+        let mut picker = TrackPickerModel::from_tracks_owned(tracks);
+        let preview = picker
+            .load_preview(Cursor::new(&mkv), 1, 5)
+            .expect("preview");
+        assert_eq!(preview, &expected, "{codec} preview");
+
+        let (output, warnings) =
+            import_tracks_with_warnings(Cursor::new(&mkv), &[1], MultiTrackMode::SeparateScripts)
+                .expect("import");
+        assert!(warnings.is_empty(), "{codec}: {warnings:?}");
+        let ImportOutput::Separate(imported) = output else {
+            panic!("expected separate import");
+        };
+        let texts: Vec<_> = imported[0]
+            .1
+            .events()
+            .map(ass_core::AssEvent::text)
+            .collect();
+        assert_eq!(texts, expected, "{codec} import");
+    }
+}
+
+#[test]
 fn fused_import_tracks_matches_plain_extract_plus_srt_converter_equivalence() {
     let mut tracks_body = Vec::new();
     // Track 1: SRT

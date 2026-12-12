@@ -854,12 +854,8 @@ pub fn show_fonts_check(
     };
     let log_wrap_w = (avail_w - 16.0).max(240.0);
 
-    let (ppp, esc_pressed) = ui.input(|i| {
-        (
-            i.pixels_per_point.clamp(0.5, 16.0),
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+    let ppp = ui.input(|i| i.pixels_per_point.clamp(0.5, 16.0));
     let inv_ppp = 1.0 / ppp;
 
     FONTS_CHECK_UI_CACHE.with(|cell| {
@@ -1347,7 +1343,9 @@ pub fn show_fonts_check(
         }
     });
 
-    if action == FontsCheckAction::None && esc_pressed {
+    if action == FontsCheckAction::None
+        && ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Escape)
+    {
         if state.running {
             state.cancel_requested = true;
             action = FontsCheckAction::CancelRunning;

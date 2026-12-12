@@ -48,7 +48,9 @@ const FDN_WET_GAIN: f32 = 0.105_925_4; // -19.5 dB
 
 #[inline]
 fn flush_denormal(x: f32) -> f32 {
-    if x.is_finite() && x.abs() >= DENORMAL_FLOOR {
+    // IEEE-754 magnitudes preserve ordering as unsigned bits. A single range
+    // check rejects tiny values and non-finite samples without touching DSP state.
+    if (DENORMAL_FLOOR.to_bits()..f32::INFINITY.to_bits()).contains(&x.abs().to_bits()) {
         x
     } else {
         0.0
@@ -57,7 +59,14 @@ fn flush_denormal(x: f32) -> f32 {
 
 #[inline]
 fn sanitize_sample(x: f32) -> f32 {
-    if x.is_finite() { x } else { 0.0 }
+    // Keep 36 dB of headroom, but never feed a corrupt finite spike into delay lines.
+    if x.abs() <= 64.0 {
+        x
+    } else if x.is_finite() {
+        64.0_f32.copysign(x)
+    } else {
+        0.0
+    }
 }
 
 /// Smooth soft-knee true-peak limiter above `-1.0 dBFS` (`|out| <= 0.999`, `0` `NaN`/`Inf`).
@@ -1784,6 +1793,58 @@ mod tests {
         assert_eq!(direct_mono.read_f32(0, &mut out_mono), 4);
         assert!(out_mono.iter().all(|&s| s.is_finite() && s.abs() <= 0.999));
         assert_eq!(out_mono[0], out_mono[1]);
+    }
+
+    #[test]
+    fn w19_pcm_guards_match_scalar_reference_bit_for_bit() {
+        let check = |x: f32| {
+            let clean = if x.is_finite() && x.abs() >= DENORMAL_FLOOR {
+                x
+            } else {
+                0.0
+            };
+            let bounded = if x.is_finite() {
+                x.clamp(-64.0, 64.0)
+            } else {
+                0.0
+            };
+            assert_eq!(flush_denormal(x).to_bits(), clean.to_bits());
+            assert_eq!(sanitize_sample(x).to_bits(), bounded.to_bits());
+        };
+        check(f32::NAN);
+        check(-f32::NAN);
+        let mut state = 0x52a3_e18b_u32;
+        for _ in 0..16_384 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            check(f32::from_bits(state));
+        }
+        for limit in [DENORMAL_FLOOR, 64.0, f32::INFINITY, 0.0] {
+            for x in [limit.next_down(), limit, limit.next_up()] {
+                check(x);
+                check(-x);
+            }
+        }
+    }
+
+    #[test]
+    fn w19_t10_finite_spikes_do_not_poison_spatial_delay_lines() {
+        fn impulse(layout: ChannelLayout, peak: f32) -> Vec<f32> {
+            let mut samples = vec![0.0; 48_000 * usize::from(layout.channels())];
+            samples[..2].copy_from_slice(&[peak, -peak]);
+            let src = HLouisSpatialSource::wrap(VecSource::new(48_000, layout, samples));
+            let mut out = vec![0.0; 48_000 * 2];
+            assert_eq!(src.read_f32(0, &mut out), 48_000);
+            out
+        }
+        for layout in [ChannelLayout::Stereo, ChannelLayout::Layout5Point1Side] {
+            let bounded = impulse(layout, 64.0);
+            assert!(bounded.iter().any(|x| x.abs() > 0.1));
+            for peak in [1e20_f32, f32::MAX] {
+                let actual = impulse(layout, peak);
+                assert!(actual == bounded, "unbounded impulse {peak} in {layout:?}");
+                assert!(actual[48_000..].iter().all(|x| x.abs() < 0.01));
+            }
+        }
     }
 
     #[test]

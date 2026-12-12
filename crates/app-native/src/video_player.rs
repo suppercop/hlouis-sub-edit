@@ -878,7 +878,9 @@ struct WorkerState {
     hw_prior_plane: Option<CachedHwPlanes>,
     hw_prev_plane: Option<CachedHwPlanes>,
     sw_temporal_ring: VecDeque<SwRgbFrame>,
+    // Output plane, spatial input plane, and one reusable packed next frame.
     sw_deint_scratch: [Vec<u8>; 3],
+    sw_next: Option<(usize, i64, media::VideoFrameProps)>,
     lookahead: VecDeque<ReadyFrame>,
     lookahead_limit: usize,
     clean_paused_cache: VecDeque<CleanPausedFrame>,
@@ -1108,6 +1110,7 @@ impl WorkerState {
             hw_prev_plane: None,
             sw_temporal_ring: VecDeque::with_capacity(3),
             sw_deint_scratch: [Vec::new(), Vec::new(), Vec::new()],
+            sw_next: None,
             lookahead: VecDeque::with_capacity(MAX_HARDWARE_LOOKAHEAD),
             lookahead_limit: 0,
             clean_paused_cache: VecDeque::new(),
@@ -1986,7 +1989,17 @@ impl WorkerState {
         }
 
         let t_decode = Instant::now();
-        let decode_res = video.decode_frame_with_options_into(frame_index, rgba, true);
+        let prefetched = self
+            .sw_next
+            .take()
+            .filter(|(idx, _, _)| *idx == frame_index);
+        let decode_res = if let Some((_, pts, _)) = prefetched {
+            std::mem::swap(rgba, &mut self.sw_deint_scratch[2]);
+            Ok(pts)
+        } else {
+            // The software canvas is SDR RGBA8; HDR passthrough uses a separate scRGB surface.
+            video.decode_frame_with_options_into(frame_index, rgba, true)
+        };
         if let Some(notice) = video.take_fallback_notice()
             && let Some(tx) = evt_tx
         {
@@ -2013,12 +2026,25 @@ impl WorkerState {
                 rgba.len()
             ));
         }
-        let props = video.last_frame_props();
+        let props = prefetched.map_or_else(|| video.last_frame_props(), |(_, _, props)| props);
         let deint_field = resolve_deinterlace_field(self.deinterlace_mode, &props);
         let source_pts = video.presentation_ns(frame_index);
-        let exact = video.decoded_frame_exact(frame_index);
+        let exact = prefetched.is_some() || video.decoded_frame_exact(frame_index);
         self.sar = sar;
+        if !exact || video.kind() != prev_kind || deint_field == DeinterlaceField::Off {
+            self.sw_temporal_ring.clear();
+        }
         if deint_field != DeinterlaceField::Off {
+            if exact {
+                self.sw_next = prefetch_sw_neighbor(
+                    video,
+                    &mut self.sw_temporal_ring,
+                    &mut self.sw_deint_scratch[2],
+                    frame_index,
+                    width,
+                    height,
+                );
+            }
             deinterlace_software_rgba(
                 &mut self.sw_temporal_ring,
                 &mut self.sw_deint_scratch,
@@ -2028,32 +2054,39 @@ impl WorkerState {
                 rgba,
                 deint_field,
             );
+            if !exact {
+                self.sw_temporal_ring.clear();
+            }
         }
         let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
-        if cache_clean
-            && exact
-            && let Some(buf) = self.clean_paused_buffer(rgba)
-        {
-            self.clean_paused_cache
-                .retain(|c| c.frame_index != frame_index);
-            self.clean_paused_cache.push_back(CleanPausedFrame {
-                frame_index,
-                source_pts,
-                pts_ms,
-                width,
-                height,
-                rgba: buf,
-                yuv: None,
-            });
-        }
-        Ok(DecodedSwMeta {
+        let meta = DecodedSwMeta {
             pts_ms,
             source_pts,
             width,
             height,
             exact,
             decode_ms,
-        })
+        };
+        if cache_clean && exact {
+            self.cache_clean_software(frame_index, &meta, rgba);
+        }
+        Ok(meta)
+    }
+
+    fn cache_clean_software(&mut self, frame_index: usize, meta: &DecodedSwMeta, rgba: &[u8]) {
+        if let Some(buf) = self.clean_paused_buffer(rgba) {
+            self.clean_paused_cache
+                .retain(|c| c.frame_index != frame_index);
+            self.clean_paused_cache.push_back(CleanPausedFrame {
+                frame_index,
+                source_pts: meta.source_pts,
+                pts_ms: meta.pts_ms,
+                width: meta.width,
+                height: meta.height,
+                rgba: buf,
+                yuv: None,
+            });
+        }
     }
 
     fn render_software(
@@ -2467,7 +2500,9 @@ fn snapshot_clean_sw_rgba_from_state(
     state.video.as_ref()?;
     let mut rgba = state.buffer_pool.pop().unwrap_or_default();
     rgba.clear();
-    if let Ok(meta) = state.decode_software_uncached(frame_index, !state.playing, &mut rgba, None) {
+    if let Ok(meta) = state.decode_software_uncached(frame_index, !state.playing, &mut rgba, None)
+        && meta.exact
+    {
         Some((meta.width, meta.height, rgba))
     } else {
         state.buffer_pool.push(rgba);
@@ -2485,8 +2520,9 @@ fn take_recyclable_sw_frame(
     width: u32,
     height: u32,
     plane_len: usize,
-    frame_bytes: usize,
+    protected_center: usize,
 ) -> SwRgbFrame {
+    let frame_bytes = plane_len.saturating_mul(3);
     let dup_pos = ring.iter().position(|f| f.frame_index == frame_index);
     let victim_pos = dup_pos.or_else(|| {
         let need_evict = ring.len() >= 3
@@ -2494,10 +2530,8 @@ fn take_recyclable_sw_frame(
         if !need_evict {
             return None;
         }
-        ring.iter().position(|f| {
-            f.frame_index.checked_add(1) != Some(frame_index)
-                && Some(f.frame_index) != frame_index.checked_add(1)
-        })
+        ring.iter()
+            .position(|f| f.frame_index.abs_diff(protected_center) > 1)
     });
     if let Some(mut recycled) = victim_pos.and_then(|pos| ring.remove(pos)) {
         recycled.frame_index = frame_index;
@@ -2521,8 +2555,73 @@ fn take_recyclable_sw_frame(
     }
 }
 
+fn fill_sw_planes(frame: &mut SwRgbFrame, rgba: &[u8]) {
+    let [r, g, b] = &mut frame.channels;
+    for (((r, g), b), px) in r.iter_mut().zip(g).zip(b).zip(rgba.as_chunks::<4>().0) {
+        *r = px[0];
+        *g = px[1];
+        *b = px[2];
+    }
+}
+
+// The source field is already in the packed buffer, including its alpha;
+// write back only the rows that were interpolated by the plane filter.
+fn write_sw_interpolated_rows(
+    rgba: &mut [u8],
+    plane: &[u8],
+    w: usize,
+    c: usize,
+    field: DeinterlaceField,
+) {
+    let start = match field {
+        DeinterlaceField::Off => return,
+        DeinterlaceField::TopFieldFirst => 1,
+        DeinterlaceField::BottomFieldFirst => 0,
+    };
+    for (dst, src) in rgba
+        .chunks_exact_mut(w * 4)
+        .zip(plane.chunks_exact(w))
+        .skip(start)
+        .step_by(2)
+    {
+        for (px, &sample) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            px[c] = sample;
+        }
+    }
+}
+
+// Prime only forward, exact, interlaced sequences with a previous neighbour. The packed
+// buffer (including alpha) becomes the next foreground input, not a second decode.
+fn prefetch_sw_neighbor(
+    video: &mut HybridVideo,
+    ring: &mut VecDeque<SwRgbFrame>,
+    rgba: &mut Vec<u8>,
+    index: usize,
+    width: u32,
+    height: u32,
+) -> Option<(usize, i64, media::VideoFrameProps)> {
+    let len = (width as usize).checked_mul(height as usize)?;
+    let next = index.checked_add(1)?;
+    if len.saturating_mul(9) > SW_TEMPORAL_RING_MAX_BYTES
+        || !ring.iter().any(|f| {
+            f.frame_index.checked_add(1) == Some(index) && (f.width, f.height) == (width, height)
+        })
+        || ring.iter().any(|f| f.frame_index == next)
+    {
+        return None;
+    }
+    let pts = video.try_decode_sdr_lookahead(next, rgba)?;
+    if rgba.len() != len * 4 || (video.info().width, video.info().height) != (width, height) {
+        return None;
+    }
+    let mut future = take_recyclable_sw_frame(ring, next, width, height, len, index);
+    fill_sw_planes(&mut future, rgba);
+    ring.push_back(future);
+    Some((next, pts, video.last_frame_props()))
+}
+
 fn deinterlace_sw_spatial_in_place(
-    scratch: &mut Vec<u8>,
+    scratch: &mut [Vec<u8>; 3],
     w: usize,
     h: usize,
     plane_len: usize,
@@ -2530,23 +2629,17 @@ fn deinterlace_sw_spatial_in_place(
     rgba: &mut [u8],
     field: DeinterlaceField,
 ) {
-    let mut ch_in = vec![0u8; plane_len];
+    let [scratch, ch_in, _] = scratch;
+    ch_in.resize(plane_len, 0);
     scratch.resize(plane_len, 0);
     for c in 0..3 {
-        for (px_idx, px) in rgba[..rgba_len].as_chunks::<4>().0.iter().enumerate() {
-            ch_in[px_idx] = px[c];
+        for (sample, px) in ch_in.iter_mut().zip(rgba[..rgba_len].as_chunks::<4>().0) {
+            *sample = px[c];
         }
         render::deinterlace::deinterlace_plane_u8_into(
-            &ch_in, &ch_in, &ch_in, w, h, w, field, scratch,
+            ch_in, ch_in, ch_in, w, h, w, field, scratch,
         );
-        for (px_idx, px) in rgba[..rgba_len]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            px[c] = scratch[px_idx];
-        }
+        write_sw_interpolated_rows(rgba, scratch, w, c, field);
     }
 }
 
@@ -2581,22 +2674,24 @@ fn deinterlace_software_rgba(
         ring.clear();
     }
 
-    // Frames whose planar RGB exceeds the bounded ring budget run spatial ESTDIF channel-by-channel
+    // Temporal BWDIF needs all three frames. If they do not fit, use spatial ESTDIF
     // and keep `ring` at zero retained bytes so 4K/8K software frames stay strictly <= 18 MiB.
-    if frame_bytes > SW_TEMPORAL_RING_MAX_BYTES {
+    if frame_bytes.saturating_mul(3) > SW_TEMPORAL_RING_MAX_BYTES {
         ring.clear();
-        deinterlace_sw_spatial_in_place(&mut scratch[0], w, h, plane_len, rgba_len, rgba, field);
+        deinterlace_sw_spatial_in_place(scratch, w, h, plane_len, rgba_len, rgba, field);
         return;
     }
 
-    let mut curr_frame =
-        take_recyclable_sw_frame(ring, frame_index, width, height, plane_len, frame_bytes);
-
-    for (px_idx, px) in rgba[..rgba_len].as_chunks::<4>().0.iter().enumerate() {
-        curr_frame.channels[0][px_idx] = px[0];
-        curr_frame.channels[1][px_idx] = px[1];
-        curr_frame.channels[2][px_idx] = px[2];
-    }
+    let curr_frame = if let Some(pos) = ring.iter().position(|f| f.frame_index == frame_index)
+        && let Some(cached) = ring.remove(pos)
+    {
+        cached
+    } else {
+        let mut current =
+            take_recyclable_sw_frame(ring, frame_index, width, height, plane_len, frame_index);
+        fill_sw_planes(&mut current, &rgba[..rgba_len]);
+        current
+    };
 
     // Require BOTH distinct `(frame_index - 1)` AND `(frame_index + 1)` neighbors in `ring` for
     // temporal BWDIF; pass `(curr, curr, curr)` when either neighbor is absent (spatial ESTDIF).
@@ -2608,8 +2703,9 @@ fn deinterlace_software_rgba(
         .and_then(|n| ring.iter().position(|f| f.frame_index == n));
     let temporal_pair = prev_pos.zip(next_pos).filter(|(p, n)| p != n);
 
+    let out = &mut scratch[0];
+    out.resize(plane_len, 0);
     for c in 0..3 {
-        scratch[c].resize(plane_len, 0);
         let curr_plane = curr_frame.channels[c].as_slice();
         let (prev_plane, next_plane) = match temporal_pair {
             Some((pi, ni)) => (
@@ -2619,26 +2715,9 @@ fn deinterlace_software_rgba(
             None => (curr_plane, curr_plane),
         };
         render::deinterlace::deinterlace_plane_u8_into(
-            prev_plane,
-            curr_plane,
-            next_plane,
-            w,
-            h,
-            w,
-            field,
-            &mut scratch[c],
+            prev_plane, curr_plane, next_plane, w, h, w, field, out,
         );
-    }
-
-    for (px_idx, px) in rgba[..rgba_len]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        px[0] = scratch[0][px_idx];
-        px[1] = scratch[1][px_idx];
-        px[2] = scratch[2][px_idx];
+        write_sw_interpolated_rows(rgba, out, w, c, field);
     }
 
     while ring.len() >= 3
@@ -3246,6 +3325,7 @@ fn handle_open_video(
     state.hw_prior_plane = None;
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
+    state.sw_next = None;
     state.stop_preindex(evt_tx);
     state.current_video_path = None;
     // Closing the previous file retires heavy BestSource/FFmpeg teardown onto the reaper.
@@ -3586,6 +3666,7 @@ fn publish_packet_ready(
     state.hw_prior_plane = None;
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
+    state.sw_next = None;
     state.current_frame = position.1 as usize;
     state.sar = info.sar();
     if state.hardware && !state.playing {
@@ -3628,6 +3709,7 @@ fn reconcile_caches_after_upgrade(state: &mut WorkerState, preserve_cached_frame
         state.hw_prior_plane = None;
         state.hw_prev_plane = None;
         state.sw_temporal_ring.clear();
+        state.sw_next = None;
     }
 }
 
@@ -3723,6 +3805,16 @@ fn handle_command_inner(
     ctx: &egui::Context,
     defer_ass_redraw: bool,
 ) -> bool {
+    // Mirror the UI presentation barrier exactly once, before any redraw. These
+    // commands flush RequestFrame coalescing and are never collapsed or reordered.
+    if matches!(
+        &cmd,
+        PlayerCmd::SetHdrMode(_)
+            | PlayerCmd::SetDeinterlaceMode(_)
+            | PlayerCmd::SetDisplayRotationOverride(_)
+    ) {
+        state.frame_request = state.frame_request.wrapping_add(1);
+    }
     if matches!(
         &cmd,
         PlayerCmd::OpenVideo { .. }
@@ -3751,6 +3843,8 @@ fn handle_command_inner(
             if state.hdr_mode != mode {
                 state.hdr_mode = mode;
                 state.clear_clean_paused();
+                state.sw_temporal_ring.clear();
+                state.sw_next = None;
                 if state.video.is_some() && !state.playing {
                     state.generation = state.generation.wrapping_add(1);
                     emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
@@ -3761,10 +3855,11 @@ fn handle_command_inner(
             if state.deinterlace_mode != mode {
                 state.deinterlace_mode = mode;
                 state.clear_clean_paused();
+                state.sw_next = None;
+                state.sw_temporal_ring.clear();
                 if matches!(mode, settings::DeinterlaceMode::Off) {
                     state.hw_prior_plane = None;
                     state.hw_prev_plane = None;
-                    state.sw_temporal_ring.clear();
                 }
                 if state.video.is_some() && !state.playing {
                     state.generation = state.generation.wrapping_add(1);
@@ -5982,6 +6077,135 @@ mod tests {
         assert!(std::ptr::eq(y.as_ptr(), strided.as_ptr()));
         assert_eq!(y.len(), 256 * 2);
         assert_eq!(uv.len(), 256 * 2);
+    }
+
+    #[test]
+    fn w19_writeback_keeps_alpha_and_the_source_field_on_odd_sized_frames() {
+        let (w, h) = (9usize, 7usize);
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        for (field, parity) in [
+            (DeinterlaceField::TopFieldFirst, 0),
+            (DeinterlaceField::BottomFieldFirst, 1),
+        ] {
+            let input: Vec<_> = (0..w * h)
+                .flat_map(|idx| {
+                    let p = if (idx / w) % 2 == parity { 200 } else { 0 };
+                    [p, p / 2, p / 4, u8::try_from(idx).unwrap()]
+                })
+                .collect();
+            for spatial in [true, false] {
+                let mut rgba = input.clone();
+                if spatial {
+                    deinterlace_sw_spatial_in_place(
+                        &mut scratch,
+                        w,
+                        h,
+                        w * h,
+                        rgba.len(),
+                        &mut rgba,
+                        field,
+                    );
+                } else {
+                    deinterlace_software_rgba(
+                        &mut VecDeque::new(),
+                        &mut scratch,
+                        0,
+                        9,
+                        7,
+                        &mut rgba,
+                        field,
+                    );
+                }
+                for (idx, (src, dst)) in input
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(rgba.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    assert_eq!(src[3], dst[3]);
+                    if (idx / w) % 2 == parity {
+                        assert_eq!(src, dst);
+                    }
+                }
+                assert!(rgba != input);
+            }
+        }
+    }
+
+    #[test]
+    fn w19_large_sw_frames_reuse_both_spatial_planes_without_a_partial_ring() {
+        let mut ring = VecDeque::with_capacity(3);
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        // Just beyond the three-frame budget, but still below the old single-frame test.
+        let (w, h) = (2560u32, 1440u32);
+        let len = (w * h) as usize;
+        let mut rgba = vec![119u8; 4 * len];
+        let mut addresses = [std::ptr::null(); 2];
+        for idx in 0..2 {
+            deinterlace_software_rgba(
+                &mut ring,
+                &mut scratch,
+                idx,
+                w,
+                h,
+                &mut rgba,
+                DeinterlaceField::TopFieldFirst,
+            );
+            assert!(ring.is_empty());
+            assert_eq!(scratch[0].len(), len);
+            assert_eq!(scratch[1].len(), len);
+            let used = [scratch[0].as_ptr(), scratch[1].as_ptr()];
+            if idx != 0 {
+                assert_eq!(addresses, used);
+            }
+            addresses = used;
+            assert!(rgba.iter().all(|&v| v == 119));
+        }
+    }
+
+    #[test]
+    fn w19_forward_sw_steps_match_temporal_reference_and_preserve_the_next_frame() {
+        let Some((_dir, mut state)) = fixture_state() else {
+            return;
+        };
+        state.deinterlace_mode = settings::DeinterlaceMode::TopFieldFirst;
+        let mut expected_ring = VecDeque::with_capacity(3);
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        let mut expected = Vec::new();
+        for idx in [0, 2, 1] {
+            state
+                .video
+                .as_mut()
+                .unwrap()
+                .decode_frame_with_options_into(idx, &mut expected, true)
+                .unwrap();
+            deinterlace_software_rgba(
+                &mut expected_ring,
+                &mut planes,
+                idx,
+                64,
+                64,
+                &mut expected,
+                DeinterlaceField::TopFieldFirst,
+            );
+        }
+        let mut rgba = Vec::new();
+        for idx in 0..=1 {
+            let frame = state
+                .decode_software_uncached(idx, false, &mut rgba, None)
+                .unwrap();
+            assert_eq!(frame.pts_ms, i64::try_from(idx).unwrap() * 40);
+            assert!(frame.exact);
+        }
+        assert!(state.sw_temporal_ring.iter().any(|f| f.frame_index == 2));
+        assert!(rgba == expected);
+        let frame = state
+            .decode_software_uncached(2, false, &mut rgba, None)
+            .unwrap();
+        assert_eq!(frame.pts_ms, 80);
+        assert!(state.sw_temporal_ring.iter().any(|f| f.frame_index == 3));
+        assert!(sw_ring_total_bytes(&state.sw_temporal_ring) <= SW_TEMPORAL_RING_MAX_BYTES);
     }
 
     #[test]

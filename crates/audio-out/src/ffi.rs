@@ -12,7 +12,7 @@ use crate::layout::{
 use crate::source::PcmSource;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,7 +28,8 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetEvent,
-    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects,
+    SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    WaitForMultipleObjects,
 };
 use windows_sys::Win32::System::WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime};
 use windows_sys::core::{GUID, HRESULT};
@@ -229,6 +230,17 @@ struct IMMNotificationClient {
     ref_count: AtomicU32,
     spatial_reprobe: Arc<AtomicBool>,
     default_changed: Arc<AtomicBool>,
+    render_id: AtomicU64,
+    probe: Option<std::thread::Thread>,
+}
+
+impl IMMNotificationClient {
+    fn request_probe(&self) {
+        self.spatial_reprobe.store(true, Ordering::Release);
+        if let Some(worker) = &self.probe {
+            worker.unpark();
+        }
+    }
 }
 
 #[repr(C)]
@@ -263,6 +275,8 @@ struct IMMDeviceVtbl {
         *mut c_void,
         *mut *mut c_void,
     ) -> HRESULT,
+    open_property_store: *const c_void,
+    get_id: unsafe extern "system" fn(*mut IMMDevice, *mut *mut u16) -> HRESULT,
 }
 
 #[repr(C)]
@@ -570,6 +584,45 @@ unsafe extern "system" fn notif_release(this: *mut c_void) -> u32 {
     }
 }
 
+// Only an event filter, not an identity/security boundary: a collision causes one extra
+// off-thread probe. Zero means unknown, so a failed GetId never suppresses a real change.
+unsafe fn endpoint_key(mut id: *const u16) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    if id.is_null() {
+        return 0;
+    }
+    let mut hash = DefaultHasher::new();
+    loop {
+        // SAFETY: the caller supplies a live, NUL-terminated Windows endpoint string.
+        let unit = unsafe { *id };
+        if unit == 0 {
+            return hash.finish();
+        }
+        hash.write_u16(unit);
+        // SAFETY: the terminator is still ahead.
+        id = unsafe { id.add(1) };
+    }
+}
+
+fn default_render_key() -> u64 {
+    let Some(device) = default_render_device() else {
+        return 0;
+    };
+    let mut id = null_mut();
+    // SAFETY: GetId writes a task-allocated NUL-terminated wide string on success.
+    // Hash it before freeing it and release our device reference on either return path.
+    unsafe {
+        let hr = ((*(*device).lp_vtbl).get_id)(device, &raw mut id);
+        release_com(device);
+        if hr < 0 || id.is_null() {
+            return 0;
+        }
+        let key = endpoint_key(id);
+        CoTaskMemFree(id.cast());
+        key
+    }
+}
+
 unsafe extern "system" fn notif_on_device_state_changed(
     this: *mut IMMNotificationClient,
     _device_id: *const u16,
@@ -578,7 +631,7 @@ unsafe extern "system" fn notif_on_device_state_changed(
     if !this.is_null() {
         // SAFETY: `this` is alive for the duration of the COM notification callback.
         let obj = unsafe { &*this };
-        obj.spatial_reprobe.store(true, Ordering::Release);
+        obj.request_probe();
     }
     S_OK
 }
@@ -590,7 +643,7 @@ unsafe extern "system" fn notif_on_device_added(
     if !this.is_null() {
         // SAFETY: `this` is alive for the duration of the COM notification callback.
         let obj = unsafe { &*this };
-        obj.spatial_reprobe.store(true, Ordering::Release);
+        obj.request_probe();
     }
     S_OK
 }
@@ -602,7 +655,7 @@ unsafe extern "system" fn notif_on_device_removed(
     if !this.is_null() {
         // SAFETY: `this` is alive for the duration of the COM notification callback.
         let obj = unsafe { &*this };
-        obj.spatial_reprobe.store(true, Ordering::Release);
+        obj.request_probe();
     }
     S_OK
 }
@@ -611,26 +664,38 @@ unsafe extern "system" fn notif_on_default_device_changed(
     this: *mut IMMNotificationClient,
     flow: i32,
     role: i32,
-    _default_device_id: *const u16,
+    default_device_id: *const u16,
 ) -> HRESULT {
     if !this.is_null() && flow == E_RENDER && role == E_CONSOLE {
         // SAFETY: `this` is alive for the duration of the COM notification callback.
         let obj = unsafe { &*this };
-        obj.spatial_reprobe.store(true, Ordering::Release);
+        // SAFETY: the endpoint ID is NUL-terminated or null when no default exists.
+        obj.render_id.store(
+            unsafe { endpoint_key(default_device_id) },
+            Ordering::Release,
+        );
         obj.default_changed.store(true, Ordering::Release);
+        // Standalone pumps act on default_changed directly; no probe is necessary.
+        if obj.probe.is_none() {
+            obj.request_probe();
+        }
     }
     S_OK
 }
 
 unsafe extern "system" fn notif_on_property_value_changed(
     this: *mut IMMNotificationClient,
-    _device_id: *const u16,
+    device_id: *const u16,
     _key: PropertyKey,
 ) -> HRESULT {
     if !this.is_null() {
         // SAFETY: `this` is alive for the duration of the COM notification callback.
         let obj = unsafe { &*this };
-        obj.spatial_reprobe.store(true, Ordering::Release);
+        let current = obj.render_id.load(Ordering::Acquire);
+        // SAFETY: the callback supplies a live NUL-terminated endpoint ID.
+        if current == 0 || device_id.is_null() || unsafe { endpoint_key(device_id) } == current {
+            obj.request_probe();
+        }
     }
     S_OK
 }
@@ -657,6 +722,7 @@ impl EndpointNotifyGuard {
     fn register(
         spatial_reprobe: Arc<AtomicBool>,
         default_changed: Arc<AtomicBool>,
+        probe: Option<std::thread::Thread>,
     ) -> Option<Self> {
         let mut enumerator: *mut IMMDeviceEnumerator = null_mut();
         // SAFETY: creating `IMMDeviceEnumerator` on a COM-initialized thread.
@@ -677,6 +743,8 @@ impl EndpointNotifyGuard {
             ref_count: AtomicU32::new(1),
             spatial_reprobe,
             default_changed,
+            render_id: AtomicU64::new(default_render_key()),
+            probe,
         }));
         // SAFETY: `enumerator` and `client` are valid COM pointers with matching lifetimes.
         let reg_hr = unsafe {
@@ -1482,7 +1550,7 @@ fn recover_with_backoff<T, F>(
     stop: &AtomicBool,
     mut try_primary: impl FnMut() -> Option<T>,
     mut should_probe_primary: impl FnMut() -> bool,
-    mut is_primary_available: impl FnMut() -> bool,
+    mut should_replace_fallback: impl FnMut(&F) -> bool,
     mut try_fallback: impl FnMut(Arc<AtomicBool>) -> Result<F, crate::AudioOutError>,
     mut wait: impl FnMut(&AtomicBool, Duration) -> bool,
 ) -> RecoveryOutcome<T> {
@@ -1512,8 +1580,12 @@ fn recover_with_backoff<T, F>(
                     if fallback_err.load(Ordering::Acquire) {
                         break;
                     }
-                    if should_probe_primary() && is_primary_available() {
-                        // Drop `fallback_stream` strictly AFTER confirming primary availability
+                    if should_probe_primary()
+                        && fallback_opt
+                            .as_ref()
+                            .is_some_and(&mut should_replace_fallback)
+                    {
+                        // Drop only AFTER confirming availability or a real fallback format change
                         // and BEFORE starting the replacement primary stream so old/new handles
                         // never run simultaneously and unrelated property events cause zero glitch.
                         drop(fallback_opt.take());
@@ -1546,9 +1618,15 @@ fn recover_with_backoff<T, F>(
 
 enum SpatialFallbackStream {
     #[allow(dead_code)]
-    LowLatency(WasapiLowLatencyStream),
+    LowLatency(WasapiLowLatencyStream, LowLatencyStreamInfo),
     #[allow(dead_code)]
     Cpal(cpal::Stream),
+}
+
+impl SpatialFallbackStream {
+    fn needs_reopen(&self, options: crate::OutputOptions) -> bool {
+        matches!(self, Self::LowLatency(_, info) if info.endpoint_changed(Some(options)))
+    }
 }
 
 enum ActiveSpatialBackend {
@@ -1576,6 +1654,7 @@ fn step_spatial_fallback_poll(
     spatial_reprobe: &AtomicBool,
     default_changed: &AtomicBool,
     mut is_primary_available: impl FnMut() -> bool,
+    fallback_changed: impl FnOnce() -> bool,
 ) -> SpatialFallbackPollAction {
     if stop.load(Ordering::Acquire) {
         return SpatialFallbackPollAction::Stopped;
@@ -1586,7 +1665,7 @@ fn step_spatial_fallback_poll(
     if (err_fired || reprobe || dev_changed) && is_primary_available() {
         return SpatialFallbackPollAction::PromoteToPrimary;
     }
-    if err_fired || dev_changed {
+    if err_fired || dev_changed || (reprobe && fallback_changed()) {
         return SpatialFallbackPollAction::ReopenFallback;
     }
     SpatialFallbackPollAction::Continue
@@ -1621,7 +1700,7 @@ fn open_spatial_fallback_stream(
             spatial_audio: info.spatial_audio,
         });
         shared.set_offline(false);
-        return Ok((SpatialFallbackStream::LowLatency(low_lat), info));
+        return Ok((SpatialFallbackStream::LowLatency(low_lat, linfo), info));
     }
     let (fallback_source, hlouis_spatial) = crate::select_wasapi_fallback_source_with_kind(
         Arc::clone(raw_source),
@@ -1699,7 +1778,9 @@ fn recover_spatial_stream(
         stop,
         || try_activate_spatial_client(source, bed_gain),
         || spatial_reprobe.swap(false, Ordering::AcqRel),
-        || is_spatial_primary_available(src_layout),
+        |stream: &SpatialFallbackStream| {
+            is_spatial_primary_available(src_layout) || stream.needs_reopen(options)
+        },
         |err_flag| {
             open_spatial_fallback_stream(raw_source, options, shared, err_flag)
                 .map(|(stream, _info)| stream)
@@ -1770,6 +1851,20 @@ fn classify_spatial_wait(wait_res: u32, consecutive_timeouts: &mut u32) -> Spati
     }
 }
 
+// Only raise priority for the actual render loop. Device discovery, COM recovery
+// and the (sleeping) fallback supervisor always run at normal priority.
+fn set_pump_active(active: bool) {
+    let priority = if active {
+        THREAD_PRIORITY_TIME_CRITICAL
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
+    // SAFETY: the pseudo-handle refers to the calling, dedicated audio thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
 struct SpatialLoopEnv<'a> {
     source: &'a Arc<dyn PcmSource>,
     raw_source: &'a Arc<dyn PcmSource>,
@@ -1826,12 +1921,14 @@ impl SpatialLoopEnv<'_> {
         if !invalidated || self.stop.load(Ordering::Acquire) {
             return true;
         }
+        set_pump_active(false);
         // SAFETY: owns all COM/Win32 resources released here before offline recovery.
         unsafe {
             release_spatial_resources(act, self.active_objects, self.event_raw, self.shared);
         }
         if let Some(reopened) = self.recover_primary() {
             *act = *reopened;
+            set_pump_active(true);
             *self.consecutive_timeouts = 0;
             true
         } else {
@@ -1853,6 +1950,7 @@ impl SpatialLoopEnv<'_> {
             self.spatial_reprobe,
             self.default_changed,
             || is_spatial_primary_available(self.src_layout),
+            || matches!(backend, Some(ActiveSpatialBackend::Fallback { stream, .. }) if stream.needs_reopen(self.options)),
         );
         match action {
             SpatialFallbackPollAction::Stopped => false,
@@ -1923,15 +2021,13 @@ fn run_spatial_thread(
         return;
     };
 
-    // SAFETY: elevating spatial audio pump thread priority to avoid scheduling jitter on onset.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    }
-
     let spatial_reprobe = Arc::new(AtomicBool::new(false));
     let default_changed = Arc::new(AtomicBool::new(false));
-    let _notify_guard =
-        EndpointNotifyGuard::register(Arc::clone(&spatial_reprobe), Arc::clone(&default_changed));
+    let _notify_guard = EndpointNotifyGuard::register(
+        Arc::clone(&spatial_reprobe),
+        Arc::clone(&default_changed),
+        None,
+    );
 
     let src_rate = raw_source.sample_rate().max(1);
     let src_layout = source.channel_layout();
@@ -1967,6 +2063,9 @@ fn run_spatial_thread(
         return;
     }
 
+    if matches!(backend, ActiveSpatialBackend::Primary(_)) {
+        set_pump_active(true);
+    }
     let mut backend: Option<ActiveSpatialBackend> = Some(backend);
     let mut consecutive_timeouts = 0u32;
     let mut env = SpatialLoopEnv {
@@ -1998,12 +2097,16 @@ fn run_spatial_thread(
                 if !env.step_fallback(&mut backend, &flag) {
                     break;
                 }
+                if matches!(backend, Some(ActiveSpatialBackend::Primary(_))) {
+                    set_pump_active(true);
+                }
             }
             None => break,
         }
     }
 
     if let Some(ActiveSpatialBackend::Primary(mut act)) = backend.take() {
+        set_pump_active(false);
         // SAFETY: stopping and releasing all COM/Win32 resources on the thread that created them.
         unsafe { release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared) };
     }
@@ -2064,10 +2167,26 @@ fn query_supported_f32_object_formats(client: *mut ISpatialAudioClient) -> Vec<O
 // Event-driven IAudioClient3 low-latency WASAPI shared-mode stream (no idle backlog)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 pub(crate) struct LowLatencyStreamInfo {
     pub device_rate: u32,
     pub device_channels: u16,
     pub hlouis_spatial: bool,
+    os_spatial: bool,
+}
+
+impl LowLatencyStreamInfo {
+    fn endpoint_changed(self, options: Option<crate::OutputOptions>) -> bool {
+        let spatial = tracked_spatial_enabled(options);
+        should_recover_on_endpoint_change(
+            options,
+            self.os_spatial,
+            self.device_rate,
+            self.device_channels,
+            spatial,
+            probe_default_endpoint_format_and_availability(),
+        )
+    }
 }
 
 pub(crate) struct WasapiLowLatencyStream {
@@ -2493,25 +2612,34 @@ fn should_sync_low_latency_when_want_zero(
     want == 0 && (cmd_ver != last_cmd_ver || cmd_seq != last_cmd_seq)
 }
 
-fn select_low_latency_source_with_kind(
-    raw_source: &Arc<dyn PcmSource>,
-    options: Option<crate::OutputOptions>,
-) -> (Arc<dyn PcmSource>, bool) {
-    match options {
-        Some(opts) => crate::select_wasapi_fallback_source_with_kind(
-            Arc::clone(raw_source),
-            opts,
-            is_spatial_audio_enabled,
-        ),
-        None => (Arc::clone(raw_source), false),
-    }
+fn tracked_spatial_enabled(options: Option<crate::OutputOptions>) -> bool {
+    options.is_some_and(|o| o.effective_spatial_mode() != crate::SpatialMode::Off)
+        && is_spatial_audio_enabled()
 }
 
-fn select_low_latency_source(
+// Snapshot the OS mode once, before starting the stream. The wrapper and the
+// notification baseline must describe the same endpoint state.
+fn activate_selected_low_latency(
     raw_source: &Arc<dyn PcmSource>,
     options: Option<crate::OutputOptions>,
-) -> Arc<dyn PcmSource> {
-    select_low_latency_source_with_kind(raw_source, options).0
+) -> Option<(ActivatedLowLatency, LowLatencyStreamInfo)> {
+    let os_spatial = tracked_spatial_enabled(options);
+    let (source, hlouis_spatial) = match options {
+        Some(opts) => {
+            crate::select_wasapi_fallback_source_with_kind(Arc::clone(raw_source), opts, || {
+                os_spatial
+            })
+        }
+        None => (Arc::clone(raw_source), false),
+    };
+    let act = try_activate_low_latency(&source)?;
+    let info = LowLatencyStreamInfo {
+        device_rate: act.dev_rate,
+        device_channels: act.dev_channels,
+        hlouis_spatial,
+        os_spatial,
+    };
+    Some((act, info))
 }
 
 fn probe_default_endpoint_format_and_availability() -> Option<(u32, u16)> {
@@ -2570,25 +2698,33 @@ fn recover_low_latency_stream(
     options: Option<crate::OutputOptions>,
     shared: &Arc<Shared>,
     stop: &AtomicBool,
-    endpoint_changed: &AtomicBool,
     act: &mut ActivatedLowLatency,
-) -> bool {
+) -> Option<LowLatencyStreamInfo> {
     shared.set_offline(true);
-    endpoint_changed.store(false, Ordering::Release);
+    // Recovery itself runs at normal priority and can probe on demand while using CPAL.
+    let endpoint_changed = Arc::new(AtomicBool::new(false));
+    let _guard = EndpointNotifyGuard::register(
+        Arc::clone(&endpoint_changed),
+        Arc::clone(&endpoint_changed),
+        None,
+    );
     let src_rate = raw_source.sample_rate().max(1);
     // SAFETY: release old client and clear `wake_event` on `Shared` before recreating.
     unsafe { close_low_latency_resources(act, shared) };
     match recover_with_backoff(
         stop,
-        || {
-            let current = select_low_latency_source(raw_source, options);
-            try_activate_low_latency(&current)
-        },
+        || activate_selected_low_latency(raw_source, options),
         || endpoint_changed.swap(false, Ordering::AcqRel),
-        || probe_default_endpoint_format_and_availability().is_some(),
+        |_| probe_default_endpoint_format_and_availability().is_some(),
         |err_flag| {
-            let (fallback_source, hlouis_spatial) =
-                select_low_latency_source_with_kind(raw_source, options);
+            let (fallback_source, hlouis_spatial) = match options {
+                Some(opts) => crate::select_wasapi_fallback_source_with_kind(
+                    Arc::clone(raw_source),
+                    opts,
+                    is_spatial_audio_enabled,
+                ),
+                None => (Arc::clone(raw_source), false),
+            };
             let (stream, _) = crate::open_default_cpal_with_error_flag(
                 fallback_source,
                 hlouis_spatial,
@@ -2600,8 +2736,7 @@ fn recover_low_latency_stream(
         },
         sleep_interruptible,
     ) {
-        RecoveryOutcome::Primary(reopened) => {
-            let (_, hlouis_spatial) = select_low_latency_source_with_kind(raw_source, options);
+        RecoveryOutcome::Primary((reopened, info)) => {
             *act = reopened;
             shared.set_live_output_info(crate::OutputInfo {
                 device_name: "Windows WASAPI Low-Latency".to_owned(),
@@ -2610,13 +2745,13 @@ fn recover_low_latency_stream(
                 sample_format: "f32".to_owned(),
                 source_rate: src_rate,
                 resampling: src_rate != act.dev_rate,
-                spatial_audio: hlouis_spatial,
+                spatial_audio: info.hlouis_spatial,
             });
             shared.set_wake_event(act.wake_event as usize);
             shared.set_offline(false);
-            true
+            Some(info)
         }
-        RecoveryOutcome::Stopped => false,
+        RecoveryOutcome::Stopped => None,
     }
 }
 
@@ -2808,37 +2943,61 @@ fn classify_low_latency_wait(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One parked normal-priority worker per standalone stream. COM notifications coalesce
+/// in pending. Dropping a stream joins its worker before activating a new generation.
+struct EndpointProbe {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EndpointProbe {
+    fn spawn(
+        pending: Arc<AtomicBool>,
+        changed: Arc<AtomicBool>,
+        probe: impl Fn() -> bool + Send + 'static,
+    ) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("hlouis-wasapi-probe".into())
+            .spawn(move || {
+                let com = ComGuard::init_mta();
+                while !stopping.load(Ordering::Acquire) {
+                    if !pending.swap(false, Ordering::AcqRel) {
+                        std::thread::park();
+                    } else if com.is_err() || probe() {
+                        // If COM startup failed, fail open on events rather than lose them.
+                        changed.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for EndpointProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.handle.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
 fn step_low_latency_wait(
     act: &mut ActivatedLowLatency,
     shared: &Shared,
-    options: Option<crate::OutputOptions>,
-    cur_os_spatial: bool,
     wait_res: u32,
     consecutive_timeouts: &mut u32,
     endpoint_changed: &AtomicBool,
-    default_changed: &AtomicBool,
 ) -> bool {
-    let ep_spatial_or_fmt_changed = if endpoint_changed.swap(false, Ordering::AcqRel) {
-        let now_os_spatial = is_spatial_audio_enabled();
-        let now_fmt = probe_default_endpoint_format_and_availability();
-        should_recover_on_endpoint_change(
-            options,
-            cur_os_spatial,
-            act.dev_rate,
-            act.dev_channels,
-            now_os_spatial,
-            now_fmt,
-        )
-    } else {
-        false
-    };
-
+    let ep_spatial_or_fmt_changed = endpoint_changed.swap(false, Ordering::AcqRel);
     let t0 = Instant::now();
-    if default_changed.swap(false, Ordering::AcqRel) {
-        *consecutive_timeouts = 0;
-        return true;
-    }
     match classify_low_latency_wait(wait_res, consecutive_timeouts, ep_spatial_or_fmt_changed) {
         LowLatencyWaitAction::StreamLost => true,
         LowLatencyWaitAction::AudioEvent
@@ -2862,6 +3021,51 @@ fn step_low_latency_wait(
     }
 }
 
+fn pump_low_latency_stream(
+    act: &mut ActivatedLowLatency,
+    shared: &Shared,
+    stop: &AtomicBool,
+    standalone: bool,
+    info: LowLatencyStreamInfo,
+    options: Option<crate::OutputOptions>,
+) -> bool {
+    let changed = Arc::new(AtomicBool::new(false));
+    let _watch = standalone.then(|| {
+        let pending = Arc::new(AtomicBool::new(false));
+        let worker = EndpointProbe::spawn(Arc::clone(&pending), Arc::clone(&changed), move || {
+            info.endpoint_changed(options)
+        });
+        let thread = worker
+            .as_ref()
+            .and_then(|w| w.handle.as_ref())
+            .map(|h| h.thread().clone());
+        let signal = if thread.is_some() {
+            pending
+        } else {
+            Arc::clone(&changed)
+        };
+        let guard = EndpointNotifyGuard::register(signal, Arc::clone(&changed), thread);
+        (guard, worker)
+    });
+    let mut timeouts = 0;
+    let mut invalidated = false;
+    set_pump_active(true);
+    while !stop.load(Ordering::Acquire) {
+        let handles = [act.audio_event, act.wake_event];
+        // SAFETY: both handles are live events owned by act until loop exit.
+        let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if step_low_latency_wait(act, shared, waited, &mut timeouts, &changed) {
+            invalidated = true;
+            break;
+        }
+    }
+    set_pump_active(false);
+    invalidated && !stop.load(Ordering::Acquire)
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_low_latency_thread(
     raw_source: Arc<dyn PcmSource>,
@@ -2876,78 +3080,35 @@ fn run_low_latency_thread(
         return;
     };
 
-    // SAFETY: elevating audio pump thread priority to avoid scheduling jitter on short seeks.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    }
-
-    let (initial_source, hlouis_spatial) =
-        select_low_latency_source_with_kind(&raw_source, options);
-    let mut cur_os_spatial = is_spatial_audio_enabled();
-    let Some(mut act) = try_activate_low_latency(&initial_source) else {
+    let Some((mut act, mut info)) = activate_selected_low_latency(&raw_source, options) else {
         let _ = init_tx.send(None);
         return;
     };
-
-    let endpoint_changed = Arc::new(AtomicBool::new(false));
-    let default_changed = Arc::new(AtomicBool::new(false));
-    let _notify_guard =
-        EndpointNotifyGuard::register(Arc::clone(&endpoint_changed), Arc::clone(&default_changed));
-
     shared.set_wake_event(act.wake_event as usize);
-    let info = LowLatencyStreamInfo {
-        device_rate: act.dev_rate,
-        device_channels: act.dev_channels,
-        hlouis_spatial,
-    };
     if init_tx.send(Some(info)).is_err() {
         // SAFETY: caller dropped before receiving; release cleanly.
         unsafe { close_low_latency_resources(&mut act, &shared) };
         return;
     }
 
-    let mut consecutive_timeouts = 0u32;
-
     while !stop.load(Ordering::Acquire) {
-        let handles = [act.audio_event, act.wake_event];
-        // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit.
-        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
-        if stop.load(Ordering::Acquire) {
+        // A spatial fallback is already watched by its normal-priority supervisor.
+        let standalone = fallback_error.is_none();
+        if !pump_low_latency_stream(&mut act, &shared, &stop, standalone, info, options) {
             break;
         }
-
-        let invalidated = step_low_latency_wait(
-            &mut act,
-            &shared,
-            options,
-            cur_os_spatial,
-            wait_res,
-            &mut consecutive_timeouts,
-            &endpoint_changed,
-            &default_changed,
-        );
-
-        if invalidated && !stop.load(Ordering::Acquire) {
-            if let Some(ref flag) = fallback_error {
-                // SAFETY: owned COM/Win32 resources must be released before signaling spatial recovery.
-                unsafe { close_low_latency_resources(&mut act, &shared) };
-                flag.store(true, Ordering::Release);
-                return;
-            }
-            if recover_low_latency_stream(
-                &raw_source,
-                options,
-                &shared,
-                &stop,
-                &endpoint_changed,
-                &mut act,
-            ) {
-                cur_os_spatial = is_spatial_audio_enabled();
-                consecutive_timeouts = 0;
-                continue;
-            }
+        if let Some(ref flag) = fallback_error {
+            // SAFETY: release owned resources before signaling spatial recovery.
+            unsafe { close_low_latency_resources(&mut act, &shared) };
+            flag.store(true, Ordering::Release);
             return;
         }
+        let Some(reopened) =
+            recover_low_latency_stream(&raw_source, options, &shared, &stop, &mut act)
+        else {
+            return;
+        };
+        info = reopened;
     }
 
     // SAFETY: stopping and releasing all COM/Win32 handles on the thread that created them.
@@ -3110,7 +3271,7 @@ mod tests {
                 }
             },
             || false,
-            || true,
+            |()| true,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, d| {
                 waits.push(d);
@@ -3143,7 +3304,7 @@ mod tests {
                 if attempts2 == 7 { Some(77u32) } else { None }
             },
             || false,
-            || true,
+            |()| true,
             |err_flag| {
                 fb_opened += 1;
                 *fb_err_ref.borrow_mut() = Some(Arc::clone(&err_flag));
@@ -3168,7 +3329,7 @@ mod tests {
             &stop4,
             || None::<u32>,
             || false,
-            || false,
+            |()| false,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, _| !s.load(Ordering::Acquire),
         );
@@ -3206,7 +3367,7 @@ mod tests {
                 }
             },
             || notify.swap(false, Ordering::AcqRel),
-            || true,
+            |_| true,
             |_err_flag| {
                 events
                     .lock()
@@ -3296,6 +3457,85 @@ mod tests {
     fn w14_p2_spatial_period_ns_uses_actual_pass_frames_not_max_frames() {
         assert_eq!(spatial_period_ns(240, 48_000), 5_000_000);
         assert_eq!(spatial_period_ns(480, 48_000), 10_000_000);
+    }
+
+    #[test]
+    fn w19_t09_normal_worker_probes_only_after_a_notification() {
+        let pending = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker = EndpointProbe::spawn(Arc::clone(&pending), Arc::clone(&changed), move || {
+            tx.send(std::thread::current().id()).expect("receiver");
+            true
+        })
+        .expect("probe thread");
+        let handle = worker.handle.as_ref().expect("worker").thread();
+        let obj = IMMNotificationClient {
+            lp_vtbl: &raw const IMM_NOTIFICATION_CLIENT_VTBL,
+            ref_count: AtomicU32::new(1),
+            spatial_reprobe: pending,
+            default_changed: Arc::new(AtomicBool::new(false)),
+            render_id: AtomicU64::new(0),
+            probe: Some(handle.clone()),
+        };
+        assert!(rx.try_recv().is_err());
+        obj.request_probe();
+        let probed = rx.recv_timeout(Duration::from_secs(2)).expect("probe");
+        assert_eq!(probed, handle.id());
+        assert_ne!(probed, std::thread::current().id());
+        drop(worker);
+        assert!(changed.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w19_t09_supervisor_reopens_fallback_on_verified_format_change() {
+        assert_eq!(
+            step_spatial_fallback_poll(
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                &AtomicBool::new(true),
+                &AtomicBool::new(false),
+                || false,
+                || true,
+            ),
+            SpatialFallbackPollAction::ReopenFallback
+        );
+    }
+
+    #[test]
+    fn w19_t09_property_notifications_track_only_the_current_render_endpoint() {
+        let mut obj = IMMNotificationClient {
+            lp_vtbl: &raw const IMM_NOTIFICATION_CLIENT_VTBL,
+            ref_count: AtomicU32::new(1),
+            spatial_reprobe: Arc::new(AtomicBool::new(false)),
+            default_changed: Arc::new(AtomicBool::new(false)),
+            render_id: AtomicU64::new(0),
+            probe: None,
+        };
+        let a = [65u16, 0];
+        let b = [66u16, 0];
+        let key = PropertyKey {
+            fmtid: IID_IUNKNOWN,
+            pid: 1,
+        };
+        for (current, other) in [(a, b), (b, a)] {
+            // SAFETY: obj and both NUL-terminated strings are live for each synchronous call.
+            unsafe {
+                notif_on_default_device_changed(
+                    &raw mut obj,
+                    E_RENDER,
+                    E_CONSOLE,
+                    current.as_ptr(),
+                );
+                assert!(obj.default_changed.swap(false, Ordering::AcqRel));
+                assert!(obj.spatial_reprobe.swap(false, Ordering::AcqRel));
+                notif_on_property_value_changed(&raw mut obj, other.as_ptr(), key);
+                assert!(!obj.spatial_reprobe.load(Ordering::Acquire));
+                notif_on_property_value_changed(&raw mut obj, current.as_ptr(), key);
+                assert!(obj.spatial_reprobe.swap(false, Ordering::AcqRel));
+            }
+        }
     }
 
     #[test]
@@ -3447,7 +3687,7 @@ mod tests {
                 }
             },
             || notify.swap(false, Ordering::AcqRel),
-            || {
+            |_| {
                 events
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -3514,6 +3754,7 @@ mod tests {
                     probe_calls += 1;
                     spatial_on
                 },
+                || false,
             ),
             SpatialFallbackPollAction::Continue
         );
@@ -3531,6 +3772,7 @@ mod tests {
                     probe_calls += 1;
                     spatial_on
                 },
+                || false,
             ),
             SpatialFallbackPollAction::Continue
         );
@@ -3548,6 +3790,7 @@ mod tests {
                     probe_calls += 1;
                     spatial_on
                 },
+                || false,
             ),
             SpatialFallbackPollAction::ReopenFallback
         );
@@ -3566,6 +3809,7 @@ mod tests {
                     probe_calls += 1;
                     spatial_on
                 },
+                || false,
             ),
             SpatialFallbackPollAction::PromoteToPrimary
         );
@@ -3579,6 +3823,7 @@ mod tests {
                 &spatial_reprobe,
                 &default_changed,
                 || true,
+                || false,
             ),
             SpatialFallbackPollAction::Stopped
         );

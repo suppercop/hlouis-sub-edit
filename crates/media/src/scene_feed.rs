@@ -393,13 +393,16 @@ impl LazyReader {
     }
 
     fn decode_rgba_into(&mut self, frame: usize, out_rgba: &mut Vec<u8>) -> bool {
-        match self {
-            Self::BestSource { provider, .. } => {
-                provider.decode_frame_into(frame, out_rgba).is_ok()
-            }
-            Self::Quick { provider, .. } => provider.decode_frame_into(frame, out_rgba).is_ok(),
-            Self::Unopened | Self::Failed => false,
-        }
+        // Like the software preview, this is SDR RGBA8 even with a native scRGB
+        // overlay. The shim applies the LUT only for PQ/HLG or Dolby Vision IPT-C2.
+        let provider: &mut dyn crate::provider::VideoProvider = match self {
+            Self::BestSource { provider, .. } => provider,
+            Self::Quick { provider, .. } => provider,
+            Self::Unopened | Self::Failed => return false,
+        };
+        provider
+            .decode_frame_with_options_into(frame, out_rgba, true)
+            .is_ok()
     }
 }
 
@@ -467,6 +470,8 @@ impl CachedLumaSource {
 }
 
 /// Lazy sequential/seekable raw unsubtitled RGBA8 reader backed by `BestSource` / `QuickVideo`.
+/// Raw means no subtitle overlay. The RGBA8 output is SDR, with the same HDR
+/// tone mapping as the software preview. SDR inputs bypass the HDR LUT.
 pub struct CachedRgbaSource {
     path: PathBuf,
     store: Option<IndexStore>,

@@ -1178,20 +1178,33 @@ fn select_row_synced(app: &mut EditorApp, row: usize) {
 fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let d = app.shell.dialogs.models.jump_to;
     d.validate().map_err(|e| AppError::Edit(e.to_string()))?;
-    let tc = app.active_video_timecodes();
+    // Borrow the same live timeline as the preview; do not copy all indexed PTS.
+    let tc = app
+        .shell
+        .loaded_timecodes
+        .as_ref()
+        .or_else(|| {
+            app.shell
+                .playback
+                .as_ref()
+                .map(playback::PlaybackController::timecodes)
+        })
+        .unwrap_or_else(|| app.video.timecodes());
     let (target_frame, target_ms) = match d.mode {
         JumpToMode::Frame => {
-            let ms = tc.frame_to_time_ms(d.frame, keyframes::TimeType::Exact);
+            let ms = tc
+                .frame_to_time_ms(d.frame, keyframes::TimeType::Exact)
+                .max(0);
             (d.frame, ms)
         }
         JumpToMode::Time => {
             let ms = d.time_ms.max(0);
-            let cs = u32::try_from((ms + 5) / 10).unwrap_or(u32::MAX);
-            (tc.time_cs_to_frame(cs, keyframes::TimeType::Exact), ms)
+            (tc.time_ms_to_frame(ms, keyframes::TimeType::Exact), ms)
         }
     };
     let marker_ms = if let Some(pb) = app.shell.playback.as_mut() {
         pb.seek_frame(target_frame);
+        let target_frame = pb.current_frame();
         let ms = match d.mode {
             JumpToMode::Frame => pb.current_time_ms(),
             JumpToMode::Time => target_ms,

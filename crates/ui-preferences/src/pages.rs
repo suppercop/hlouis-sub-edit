@@ -3142,14 +3142,13 @@ pub(crate) fn show_spelling_page(
                     .get("prefs-spell-dict-dir")
                     .unwrap_or("Custom Hunspell dictionary folder (.aff/.dic):"),
             );
-            let mut buf = settings.spellcheck.dict_dir.clone().unwrap_or_default();
-            let resp = ui
-                .add(egui::TextEdit::singleline(&mut buf).desired_width(195.0))
+            // A space at the end of this frame can be in the middle of the final path.
+            let draft = state
+                .dict_dir_draft
+                .get_or_insert_with(|| settings.spellcheck.dict_dir.clone().unwrap_or_default());
+            ui.add(egui::TextEdit::singleline(draft).desired_width(195.0))
                 .labelled_by(lbl.id);
-            if resp.changed() {
-                let trimmed = buf.trim();
-                settings.spellcheck.dict_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
+            let can_clear = !draft.is_empty();
             let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
             let picker_title = localized_fallback(
                 catalog,
@@ -3161,16 +3160,15 @@ pub(crate) fn show_spelling_page(
                 && let Some(folder) = pick_folder(state, picker_title)
             {
                 settings.spellcheck.dict_dir = Some(folder.display().to_string());
+                state.dict_dir_draft = None;
             }
             let clear_lbl = catalog.get("btn-clear").unwrap_or("Clear");
             if ui
-                .add_enabled(
-                    settings.spellcheck.dict_dir.is_some(),
-                    egui::Button::new(clear_lbl),
-                )
+                .add_enabled(can_clear, egui::Button::new(clear_lbl))
                 .clicked()
             {
                 settings.spellcheck.dict_dir = None;
+                state.dict_dir_draft = None;
             }
         });
     });

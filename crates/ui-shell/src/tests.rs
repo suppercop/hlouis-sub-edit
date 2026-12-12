@@ -288,6 +288,40 @@ fn video_panel_fits_display_aspect_without_bars_for_square_and_anamorphic() {
 }
 
 #[test]
+fn w19_dialogue_timing_does_not_keep_a_previous_documents_preview() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line"),
+    );
+    let mut shell = AppShell::new(script.clone());
+    let ctx = egui::Context::default();
+    let paint = |shell: &mut AppShell| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        })
+        .textures_delta
+        .clear();
+    };
+    paint(&mut shell);
+    let committed = shell.dialogue_timing.selection_ms();
+    shell
+        .dialogue_timing
+        .set_uncommitted_selection(1_234, 2_987);
+    shell.audio.active_selection = shell.dialogue_timing.selection_ms();
+    paint(&mut shell);
+    assert!(shell.dialogue_timing.is_dirty());
+    assert_eq!(shell.video.active_line_start_ms, 1_000);
+    assert_eq!(shell.video.active_line_end_ms, 3_000);
+
+    // Same line index, times and revision, but not the same document.
+    shell.doc = DocumentController::new(script);
+    paint(&mut shell);
+    assert_eq!(shell.dialogue_timing.selection_ms(), committed);
+    assert!(!shell.dialogue_timing.is_dirty());
+}
+
+#[test]
 fn shell_active_timing_cache_skips_idle_and_text_amend_and_refreshes_on_change() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
@@ -3122,6 +3156,68 @@ fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
     harness.get_by_label("Track 02: opus - [eng]").click();
     harness.run();
     assert_eq!(shell_rc.borrow().pending_audio_track_select, Some(2));
+}
+
+// [UPGRADE] The Automation menu must not inherit the old 51-event scan limit.
+#[test]
+fn w19_bottom_template_menu_rechecks_edits_and_dispatches_apply() {
+    let filler = "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,note,filler\n".repeat(64);
+    let script = ass_core::parse_ass(&format!(
+        "[Script Info]\nScriptType: v4.00+\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!label!:$si:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,label = 'ok'\n\
+         {filler}Dialogue: 0,0:00:20.00,0:00:21.00,Default,,0,0,0,,{{\\k20}}a{{\\k30}}b\n"
+    ))
+    .value;
+    let mut shell = AppShell::new(script);
+    shell.hosted_by_app_core = true;
+    assert!(shell.has_karaoke_templates());
+
+    // Move both rules below the lyrics without changing their relative order.
+    let mut order: Vec<_> = (0..67).collect();
+    order.rotate_left(2);
+    shell
+        .doc
+        .commit(
+            "move rules",
+            ass_core::EditCommand::PermuteEvents(order),
+            document::CommitType::ORDER,
+        )
+        .expect("move");
+    assert!(shell.has_karaoke_templates());
+
+    // A non-comment template and a code-only comment must not keep the cached gate open.
+    let toggle = edit_ops::toggle_comment_selected(shell.doc.script(), &[65]).expect("toggle");
+    shell
+        .doc
+        .commit("uncomment", toggle, document::CommitType::ORDER)
+        .expect("replace");
+    assert!(!shell.has_karaoke_templates());
+    shell.doc.undo().expect("restore comment");
+    shell.doc.set_selection(Some(64), &[64]);
+
+    let (state, mut harness) = build_w12_harness(shell);
+    harness.get_by_label("Automation").click();
+    harness.run();
+    harness.get_by_label("Apply Karaoke Template...").click();
+    harness.run();
+    {
+        let shell = state.borrow();
+        assert_eq!(shell.dialogs.open, Some(ActiveDialog::KaraokeTemplater));
+        assert_eq!(shell.dialogs.kara_template_count, 1);
+        assert_eq!(shell.dialogs.kara_code_count, 1);
+    }
+    harness
+        .get_all_by_role_and_label(egui::accesskit::Role::Button, "Apply Karaoke Template")
+        .last()
+        .expect("Apply button")
+        .click();
+    harness.run();
+    assert_eq!(
+        state.borrow().pending_commands,
+        ["automation/kara_templater/apply"]
+    );
 }
 
 #[test]
@@ -6810,4 +6906,322 @@ fn r21_detach_video_clears_the_old_video_details() {
         shell.video_details,
         ui_dialogs_extra::VideoDetailsInfo::default()
     );
+}
+
+#[test]
+fn w19_g5_recent_fits_one_side_and_shows_only_the_full_path() {
+    for (menu, width, ppp) in [("Video", 640.0, 1.5), ("Audio", 720.0, 2.0)] {
+        let (mut shell, dir) = build_w8_w9_menu_test_shell();
+        let file = "n04_recent_a_very_long_filename_that_needs_to_be_elided_1080p_final_remux.mkv";
+        let path = dir.path().join(file);
+        std::fs::write(&path, b"fixture").expect("write recent file");
+        shell.record_recent_video(path.clone());
+        shell.record_recent_audio(path.clone());
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(width, 800.0))
+            .with_pixels_per_point(ppp)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui.ctx()
+                    .global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+                shell.show(ui, None, None, &ZeroClock);
+            });
+        h.run();
+        h.get_by_label(menu).click();
+        h.run();
+        let parent = h.get_by_label("Recent").rect();
+        h.get_by_label("Recent").hover();
+        h.run();
+        let row = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, &format!("1. {file}"))
+            .rect();
+        assert!(
+            row.left() >= 0.0 && row.right() <= width,
+            "{menu} row outside {width}: {row:?}"
+        );
+        assert!(
+            row.left() >= parent.right() || row.right() <= parent.left(),
+            "{menu} row overlaps parent: {row:?}, {parent:?}"
+        );
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("1. {file}"))
+            .hover();
+        h.run_steps(6);
+        let galleys = ui_theme::galley_check::text_galleys(&h.output().shapes);
+        let tooltips: Vec<_> = galleys
+            .iter()
+            .map(|g| g.job.text.as_str())
+            .filter(|text| text.contains(file))
+            .collect();
+        assert_eq!(tooltips, [path.to_string_lossy().as_ref()]);
+    }
+}
+
+#[test]
+fn w19_g5_toolbar_at_snap_widths_keeps_preferences_reachable() {
+    for (width, ppp) in [(480.0, 2.0), (640.0, 1.5), (720.0, 2.0)] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(width, 800.0))
+            .with_pixels_per_point(ppp)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                shell.show(ui, None, None, &ZeroClock);
+            });
+        h.run();
+        if width < 600.0 {
+            let more = h.get_by_label("More tools");
+            assert!(more.rect().right() <= width && more.rect().width() >= 20.0);
+            assert!(h.query_by_label_contains("Preferences").is_none());
+            more.click();
+            h.run();
+        }
+        let prefs = h.get_by_label_contains("Preferences");
+        assert!(prefs.rect().right() <= width && prefs.rect().width() >= 20.0);
+        prefs.click();
+        h.run_steps(16);
+        assert!(h.query_by_label("Close window").is_some());
+    }
+}
+
+#[test]
+fn w19_g5_style_editor_title_close_returns_to_manager_without_losing_target() {
+    let mut shell = make_w14_test_shell(2);
+    shell
+        .style_editor
+        .load_from_script(shell.doc.script(), Some("Default"), true);
+    shell.second_sub_ui.style_editor_targets_second = true;
+    shell.dialogs.open = Some(ActiveDialog::StyleEditor);
+    let (shell, mut h) = build_w12_harness(shell);
+    h.get_by_label("Close window").click();
+    h.run();
+    assert_eq!(
+        shell.borrow().dialogs.open,
+        Some(ActiveDialog::StyleManager)
+    );
+    assert!(shell.borrow().second_sub_ui.style_editor_targets_second);
+    h.get_by_label("Close window").click();
+    h.run();
+    assert_eq!(shell.borrow().dialogs.open, None);
+    assert!(!shell.borrow().second_sub_ui.style_editor_targets_second);
+}
+
+#[test]
+fn w19_g5_closed_second_style_target_must_not_fall_back_to_main() {
+    let mut shell = make_w14_test_shell(2);
+    shell
+        .style_editor
+        .load_from_script(shell.doc.script(), Some("Default"), false);
+    shell.style_editor.draft.name = "ChangedSecond".to_owned();
+    shell.second_sub_ui.style_editor_targets_second = true;
+    shell.dialogs.open = Some(ActiveDialog::StyleEditor);
+    let before = shell.doc.commit_id();
+    let (shell, mut h) = build_w12_harness(shell);
+    h.get_by_label("OK").click();
+    h.run();
+    let s = shell.borrow();
+    assert_eq!(s.doc.commit_id(), before);
+    assert_eq!(s.dialogs.open, Some(ActiveDialog::StyleEditor));
+    assert_eq!(
+        s.style_editor.error_message.as_deref(),
+        s.catalog.get("err-no-second-subtitle")
+    );
+}
+
+#[test]
+fn w19_g6_escape_only_closes_help_not_work_underneath() {
+    let mut failed = Vec::new();
+    for dialog in [
+        ActiveDialog::StyleEditor,
+        ActiveDialog::FontsCheck,
+        ActiveDialog::Attachments,
+        ActiveDialog::ChooseEncoding,
+        ActiveDialog::MkvImport,
+    ] {
+        let mut shell = make_w14_test_shell(2);
+        shell.dialogs.open = Some(dialog);
+        shell.dialogs.open_help = Some(HelpTopic::Overview);
+        shell.fonts_check.running = dialog == ActiveDialog::FontsCheck;
+        shell.mkv_dialog.in_progress = dialog == ActiveDialog::MkvImport;
+        let (shell, mut h) = build_w12_harness(shell);
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        let s = shell.borrow();
+        if s.dialogs.open_help.is_some()
+            || s.dialogs.open != Some(dialog)
+            || s.fonts_check.cancel_requested
+            || s.mkv_dialog
+                .cancel_flag
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            failed.push(dialog);
+        }
+    }
+    assert!(failed.is_empty(), "Help Escape leaked into {failed:?}");
+}
+
+#[test]
+fn w19_g6_encoding_ignores_navigation_and_enter_under_help() {
+    let mut shell = make_w14_test_shell(2);
+    shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+    shell.dialogs.open_help = Some(HelpTopic::Overview);
+    let (shell, mut h) = build_w12_harness(shell);
+    let before = shell.borrow().choose_encoding.selected_encoding.clone();
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let s = shell.borrow();
+    assert_eq!(s.choose_encoding.selected_encoding, before);
+    assert_eq!(s.dialogs.open, Some(ActiveDialog::ChooseEncoding));
+    assert!(s.pending_encoding_open.is_none());
+}
+
+#[test]
+fn w19_g6_style_popup_escape_does_not_cancel_editor_or_import_panel() {
+    let mut failed = Vec::new();
+    for (dialog, label) in [
+        (ActiveDialog::StyleEditor, "Border style:"),
+        (ActiveDialog::StyleManager, "On conflict:"),
+    ] {
+        let mut shell = make_w14_test_shell(2);
+        shell.dialogs.open = Some(dialog);
+        shell.style_manager.import_panel.open = true;
+        let (shell, mut h) = build_w12_harness(shell);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, label)
+            .click();
+        h.run();
+        assert!(egui::Popup::is_any_open(&h.ctx), "popup for {dialog:?}");
+        h.key_press(Key::Escape);
+        h.run();
+        let s = shell.borrow();
+        if s.dialogs.open != Some(dialog) || !s.style_manager.import_panel.open {
+            failed.push(dialog);
+        }
+    }
+    assert!(failed.is_empty(), "popup Escape leaked into {failed:?}");
+}
+
+#[test]
+fn w19_g6_palette_uses_command_catalog_for_search_and_rows() {
+    for (locale, query) in [
+        (Locale::En, "Open Subtitles..."),
+        (Locale::Vi, "Mở phụ đề..."),
+    ] {
+        let mut shell = make_w14_test_shell(1);
+        shell.set_locale(locale);
+        shell.execute_command("app/command_palette");
+        shell.command_palette_query = query.to_lowercase();
+        let (_, mut h) = build_w12_harness(shell);
+        h.run();
+        let label = format!("{query}  (subtitle/open)");
+        assert!(
+            h.query_by_label(&label).is_some(),
+            "not searchable: {label}"
+        );
+    }
+}
+
+#[test]
+fn w19_g6_doctor_preserves_the_generated_vietnamese_diagnostic() {
+    let mut shell = make_w14_test_shell(1);
+    shell.set_locale(Locale::Vi);
+    shell.dialogs.open = Some(ActiveDialog::TemplateDoctor);
+    shell
+        .dialogs
+        .template_diags
+        .push(template_doctor::Diagnostic {
+            line_index: 0,
+            column: 4,
+            severity: template_doctor::Severity::Warning,
+            code: "W_UNKNOWN_VAR",
+            target: template_doctor::DiagnosticTarget::Text,
+            message_en: "Unknown variable $oops".into(),
+            message_vi: "Không rõ biến $oops".into(),
+            fix: None,
+        });
+    let (_, mut h) = build_w12_harness(shell);
+    h.run();
+    assert!(h.query_by_label("Không rõ biến $oops").is_some());
+}
+
+#[test]
+fn w19_g6_vietnamese_editor_and_mismatch_fit_dialog_width() {
+    let mut bad = Vec::new();
+    for (dialog, label) in [
+        (ActiveDialog::StyleEditor, "Gạch ngang"),
+        (ActiveDialog::MismatchPrompt, "Giữ nguyên"),
+    ] {
+        let mut shell = make_w14_test_shell(1);
+        shell.set_locale(Locale::Vi);
+        shell.dialogs.open = Some(dialog);
+        shell.ycbcr_mismatch = ui_dialogs_extra::YCbCrMismatchInfo {
+            script_matrix: script_props::YCbCrMatrix::Tv601,
+            video_matrix: script_props::YCbCrMatrix::Tv709,
+            script_res: "1280 x 720".to_owned(),
+            video_res: "1920 x 1080".to_owned(),
+        };
+        let (_, mut h) = build_w12_harness(shell);
+        h.run();
+        let right = h.get_by_label("Đóng cửa sổ").rect().right() - 9.0;
+        let rect = h
+            .get_by_role_and_label(
+                if dialog == ActiveDialog::StyleEditor {
+                    egui::accesskit::Role::CheckBox
+                } else {
+                    egui::accesskit::Role::Button
+                },
+                label,
+            )
+            .rect();
+        if dialog == ActiveDialog::StyleEditor {
+            let combo = h
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kiểu viền:")
+                .rect();
+            let left = h
+                .get_by_role_and_label(egui::accesskit::Role::CheckBox, "In đậm")
+                .rect()
+                .left();
+            if rect.right() - left > 280.0 || combo.right() > right {
+                bad.push(dialog);
+            }
+        } else if rect.right() > right {
+            bad.push(dialog);
+        }
+    }
+    assert!(bad.is_empty(), "clipped dialog controls: {bad:?}");
+}
+
+#[test]
+fn w19_g6_vietnamese_mismatch_buttons_reflow_when_narrow() {
+    let info = ui_dialogs_extra::YCbCrMismatchInfo {
+        script_matrix: script_props::YCbCrMatrix::Tv601,
+        video_matrix: script_props::YCbCrMatrix::Tv709,
+        script_res: "1280 x 720".to_owned(),
+        video_res: "1920 x 1080".to_owned(),
+    };
+    let catalog = i18n_catalog::Catalog::for_locale(Locale::Vi);
+    let mut fonts = Some(ui_theme::build_fast_font_definitions());
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(440.0, 300.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if let Some(fonts) = fonts.take() {
+                ui.ctx().set_fonts(fonts);
+            }
+            let _ = ui_dialogs_extra::show_mismatch_prompt(ui, &info, &catalog);
+        });
+    h.run();
+    for label in [
+        "Đổi độ phân giải",
+        "Chỉ cập nhật thông số",
+        "Đặt thành TV.709",
+        "Đặt về None",
+        "Giữ nguyên",
+    ] {
+        let r = h.get_by_label(label).rect();
+        assert!(
+            r.left() >= 0.0 && r.right() <= 440.0 && r.bottom() <= 300.0,
+            "footer {label}: {r:?}"
+        );
+    }
 }

@@ -309,7 +309,10 @@ struct PrefetchState {
     active_gen: AtomicU64,
     in_read: AtomicBool,
     priming: AtomicBool,
-    stream_read_pos: AtomicU64,
+    // Oldest still-readable frame, not the last read end. Only this floor releases slots.
+    ring_floor: AtomicU64,
+    // Hold the new onset through the stop -> prime -> play gap (u64::MAX = unpinned).
+    primed_start: AtomicU64,
     stream_write_pos: AtomicU64,
     rt_seek_frame: AtomicU64,
     rt_seek_gen: AtomicU64,
@@ -351,7 +354,7 @@ impl PrefetchState {
         rem.min(target as u64).max(1)
     }
 
-    fn advance_read_pos_to(&self, target_frame: u64) {
+    fn advance_floor_to(&self, target_frame: u64) {
         let cur = self.active_gen.load(Ordering::Relaxed);
         let odd = (cur + 1) | 1;
         self.active_gen.store(odd, Ordering::Release);
@@ -359,7 +362,7 @@ impl PrefetchState {
         while self.in_read.load(Ordering::Acquire) {
             std::hint::spin_loop();
         }
-        self.stream_read_pos.store(target_frame, Ordering::Release);
+        self.ring_floor.store(target_frame, Ordering::Release);
         self.active_gen.store(odd + 1, Ordering::Release);
     }
 
@@ -379,7 +382,7 @@ impl PrefetchState {
     /// leftover hint would later rewind the ring behind the playback position. A hint outside the
     /// ring is kept: the worker still has to seek there. Call only while `priming` blocks RT reads.
     fn drop_hint_inside_window(&self, start_frame: u64) {
-        let r = self.stream_read_pos.load(Ordering::Acquire);
+        let r = self.ring_floor.load(Ordering::Acquire);
         let w = self.stream_write_pos.load(Ordering::Acquire);
         if start_frame >= r && start_frame < w {
             self.clear_stale_hint();
@@ -394,7 +397,7 @@ impl PrefetchState {
         while self.in_read.load(Ordering::Acquire) {
             std::hint::spin_loop();
         }
-        self.stream_read_pos.store(target_frame, Ordering::Release);
+        self.ring_floor.store(target_frame, Ordering::Release);
         self.stream_write_pos.store(target_frame, Ordering::Release);
         self.active_gen.store(odd + 1, Ordering::Release);
     }
@@ -410,12 +413,12 @@ impl PrefetchState {
         self.clear_stale_hint();
         let total = self.inner.total_frames();
         let min_ready = self.min_ready_frames(start_frame, total);
-        let r = self.stream_read_pos.load(Ordering::Acquire);
+        let r = self.ring_floor.load(Ordering::Acquire);
         let w = self.stream_write_pos.load(Ordering::Acquire);
         if start_frame < r || start_frame >= w {
             self.reset_ring_to(start_frame);
         } else if start_frame > r {
-            self.advance_read_pos_to(start_frame);
+            self.advance_floor_to(start_frame);
         }
         let target_w = start_frame.saturating_add(min_ready);
         let chunk_frames = PREFETCH_CHUNK_FRAMES.min(self.cap_frames);
@@ -429,7 +432,7 @@ impl PrefetchState {
     }
 
     fn fill_ahead(&self, scratch: &mut [f32]) -> bool {
-        let read_pos = self.stream_read_pos.load(Ordering::Acquire);
+        let read_pos = self.ring_floor.load(Ordering::Acquire);
         let write_pos = self.stream_write_pos.load(Ordering::Acquire);
         let used = usize::try_from(write_pos.saturating_sub(read_pos)).unwrap_or(self.cap_frames);
         let free = self.cap_frames.saturating_sub(used);
@@ -517,7 +520,8 @@ impl PrefetchingPcmSource {
             active_gen: AtomicU64::new(0),
             in_read: AtomicBool::new(false),
             priming: AtomicBool::new(false),
-            stream_read_pos: AtomicU64::new(0),
+            ring_floor: AtomicU64::new(0),
+            primed_start: AtomicU64::new(u64::MAX),
             stream_write_pos: AtomicU64::new(0),
             rt_seek_frame: AtomicU64::new(0),
             rt_seek_gen: AtomicU64::new(0),
@@ -566,12 +570,12 @@ impl PrefetchingPcmSource {
                             if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
                                 st.rt_ack_gen.store(rt_gen, Ordering::Release);
                             }
-                            let r = st.stream_read_pos.load(Ordering::Acquire);
+                            let r = st.ring_floor.load(Ordering::Acquire);
                             let w = st.stream_write_pos.load(Ordering::Acquire);
                             if target < r || target >= w {
                                 st.reset_ring_to(target);
                             } else if target > r {
-                                st.advance_read_pos_to(target);
+                                st.advance_floor_to(target);
                             }
                             active_hint = Some((target, seq));
                         } else if rt_gen != st.rt_ack_gen.load(Ordering::Relaxed) {
@@ -590,7 +594,7 @@ impl PrefetchingPcmSource {
                         if let Some((target, seq)) = active_hint {
                             let total = st.inner.total_frames();
                             let min_ready = st.min_ready_frames(target, total);
-                            let r = st.stream_read_pos.load(Ordering::Acquire);
+                            let r = st.ring_floor.load(Ordering::Acquire);
                             let w = st.stream_write_pos.load(Ordering::Acquire);
                             let target_met = target >= total
                                 || r > target
@@ -616,7 +620,7 @@ impl PrefetchingPcmSource {
                     if has_seek || st.stop.load(Ordering::Acquire) {
                         continue;
                     }
-                    let read_pos = st.stream_read_pos.load(Ordering::Acquire);
+                    let read_pos = st.ring_floor.load(Ordering::Acquire);
                     let write_pos = st.stream_write_pos.load(Ordering::Acquire);
                     let used = usize::try_from(write_pos.saturating_sub(read_pos))
                         .unwrap_or(st.cap_frames);
@@ -658,7 +662,7 @@ impl PrefetchingPcmSource {
         {
             return false;
         }
-        let r = self.state.stream_read_pos.load(Ordering::Acquire);
+        let r = self.state.ring_floor.load(Ordering::Acquire);
         let w = self.state.stream_write_pos.load(Ordering::Acquire);
         let min_ready = self.state.min_ready_frames(start_frame, total);
         start_frame >= r && w >= start_frame.saturating_add(min_ready)
@@ -673,7 +677,7 @@ impl PrefetchingPcmSource {
         let need = min_frames.max(1) as u64;
         while Instant::now() < deadline {
             if (self.state.active_gen.load(Ordering::Acquire) & 1) == 0 {
-                let r = self.state.stream_read_pos.load(Ordering::Acquire);
+                let r = self.state.ring_floor.load(Ordering::Acquire);
                 let w = self.state.stream_write_pos.load(Ordering::Acquire);
                 if start_frame >= r && w >= start_frame.saturating_add(need) {
                     return true;
@@ -728,8 +732,19 @@ impl PcmSource for PrefetchingPcmSource {
         self.state.in_read.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         let g1 = self.state.active_gen.load(Ordering::Acquire);
-        if self.state.priming.load(Ordering::Acquire)
-            || (g1 & 1) != 0
+        if self.state.priming.load(Ordering::Acquire) {
+            self.state.in_read.store(false, Ordering::Release);
+            return 0;
+        }
+        // stop() cannot synchronously retire a callback already rendering multiple chunks.
+        // Until the newly requested first frame arrives, that callback may neither consume
+        // the new onset nor post a seek to the old cursor. Unpin even on an underrun.
+        let pinned = self.state.primed_start.load(Ordering::Relaxed);
+        if pinned == start_frame {
+            self.state.primed_start.store(u64::MAX, Ordering::Relaxed);
+        }
+        let stale = pinned != u64::MAX && pinned != start_frame;
+        if (g1 & 1) != 0
             || self.state.rt_seek_gen.load(Ordering::Acquire)
                 != self.state.rt_ack_gen.load(Ordering::Acquire)
         {
@@ -737,7 +752,7 @@ impl PcmSource for PrefetchingPcmSource {
             return 0;
         }
 
-        let read_pos = self.state.stream_read_pos.load(Ordering::Acquire);
+        let read_pos = self.state.ring_floor.load(Ordering::Acquire);
         let write_pos = self.state.stream_write_pos.load(Ordering::Acquire);
         if start_frame >= read_pos && start_frame < write_pos {
             let avail = usize::try_from(write_pos - start_frame)
@@ -756,10 +771,19 @@ impl PcmSource for PrefetchingPcmSource {
                 }
                 copied += span;
             }
+            if stale {
+                // Buffered data may still be returned to a previous callback, but
+                // that callback must not release space past the pinned onset.
+                self.state.in_read.store(false, Ordering::Release);
+                return avail;
+            }
             let new_read_pos = start_frame + avail as u64;
-            self.state
-                .stream_read_pos
-                .store(new_read_pos, Ordering::Release);
+            // A replacement renderer or speed transition may resume a little behind the
+            // pre-read FIFO. Retain that PCM, never walking the floor backwards on replay.
+            // The SPSC reader is the sole writer here: reset/prime wait for in_read.
+            let history = (cap / 4).min(4096) as u64;
+            let floor = read_pos.max(new_read_pos.saturating_sub(history));
+            self.state.ring_floor.store(floor, Ordering::Release);
             self.state.in_read.store(false, Ordering::Release);
             if write_pos < total && write_pos.saturating_sub(new_read_pos) <= (cap as u64 / 2) {
                 self.state.unpark_worker();
@@ -767,15 +791,18 @@ impl PcmSource for PrefetchingPcmSource {
             return avail;
         }
 
-        // Ring miss / un-primed seek: request worker reset off-RT without locking or I/O.
-        self.state.in_read.store(false, Ordering::Release);
-        if !self.state.priming.load(Ordering::Acquire) {
-            self.state
-                .rt_seek_frame
-                .store(start_frame, Ordering::Release);
-            self.state.rt_seek_gen.fetch_add(1, Ordering::Release);
-            self.state.unpark_worker();
+        // Publish the entire miss inside the guard: a new prime must acknowledge it
+        // before resetting the ring, never receive an old seek after resetting.
+        if stale {
+            self.state.in_read.store(false, Ordering::Release);
+            return 0;
         }
+        self.state
+            .rt_seek_frame
+            .store(start_frame, Ordering::Release);
+        self.state.rt_seek_gen.fetch_add(1, Ordering::Release);
+        self.state.in_read.store(false, Ordering::Release);
+        self.state.unpark_worker();
         0
     }
 
@@ -789,6 +816,8 @@ impl PcmSource for PrefetchingPcmSource {
 
     fn prefetch_hint(&self, start_frame: u64) {
         if let Ok(mut guard) = self.state.hint_state.try_lock() {
+            // An explicit new prefetch supersedes any unconsumed play request.
+            self.state.primed_start.store(u64::MAX, Ordering::Release);
             let prev_seq = guard.seq;
             guard.frame = Some(start_frame);
             guard.seq = prev_seq.wrapping_add(1);
@@ -807,6 +836,12 @@ impl PcmSource for PrefetchingPcmSource {
         }
         self.state.clear_stale_hint();
         let total = self.state.inner.total_frames();
+        let pin = if start_frame < total {
+            start_frame
+        } else {
+            u64::MAX
+        };
+        self.state.primed_start.store(pin, Ordering::Relaxed);
         if start_frame >= total || self.has_buffered_frame(start_frame) {
             return true;
         }
@@ -1148,7 +1183,7 @@ mod tests {
             pf.state
                 .stream_write_pos
                 .store(seek_target + 48, Ordering::Release);
-            pf.state.advance_read_pos_to(seek_target);
+            pf.state.advance_floor_to(seek_target);
             // Plant a stale async hint for a completely different offset to prove `prime_for_play`
             // discards stale hints before and after priming.
             if let Ok(mut guard) = pf.state.hint_state.lock() {
@@ -1174,6 +1209,113 @@ mod tests {
         );
         assert!((buf[0] - 0.25).abs() < 1e-5);
         assert!((buf[1023 * 2] - (0.25 + (1023 % 100) as f32 * 0.002)).abs() < 1e-5);
+    }
+
+    struct FrameRamp;
+    impl PcmSource for FrameRamp {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn total_frames(&self) -> u64 {
+            500_000
+        }
+        fn read_f32(&self, start: u64, out: &mut [f32]) -> usize {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = (start + i as u64) as f32;
+            }
+            out.len()
+        }
+    }
+
+    #[test]
+    fn w19_t08_replays_recent_frames_across_wrap_without_reseeking() {
+        let pf = PrefetchingPcmSource::new(Arc::new(FrameRamp));
+        let cap = pf.state.cap_frames;
+        let mut out = [0.0; 1024];
+        let end = cap as u64;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pf.state.stream_write_pos.load(Ordering::Acquire) < end {
+            assert!(Instant::now() < deadline, "worker failed to fill the ring");
+            std::thread::yield_now();
+        }
+        assert_eq!(pf.read_f32(end - 1024, &mut out), 1024);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pf.state.stream_write_pos.load(Ordering::Acquire) < end + 4096 {
+            assert!(Instant::now() < deadline, "worker failed to wrap the ring");
+            std::thread::yield_now();
+        }
+        for start in [end - 480, end - 2_048, end] {
+            assert_eq!(pf.read_f32(start, &mut out), 1024);
+            for (i, sample) in out.iter().enumerate() {
+                assert_eq!(*sample, (start + i as u64) as f32);
+            }
+        }
+        assert_eq!(pf.state.rt_seek_gen.load(Ordering::Acquire), 0);
+        // The history is bounded: an actual jump must still ask the worker to rebase.
+        assert_eq!(pf.read_f32(0, &mut out), 0);
+        assert_eq!(pf.state.rt_seek_gen.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn w19_t08_replacement_engine_replays_the_audible_position_without_silence() {
+        use crate::engine::{Engine, Shared};
+        let source: Arc<dyn PcmSource> = Arc::new(PrefetchingPcmSource::new(Arc::new(FrameRamp)));
+        let shared = Shared::new();
+        let mut first = Engine::new(Arc::clone(&source), 48_000, 1).expect("first renderer");
+        shared.play(512, 40_000);
+        let mut out = [0.0; 480];
+        first.render(&shared, &mut out, 0, 0);
+        assert!(out.iter().all(|sample| *sample > 0.0));
+        let mut replacement = Engine::new(source, 48_000, 1).expect("new renderer");
+        out.fill(0.0);
+        replacement.render(&shared, &mut out, 10_000_000, 0);
+        assert!(out.iter().all(|sample| *sample > 0.0));
+    }
+
+    #[test]
+    fn w19_t08_exit_from_double_speed_keeps_audio_after_the_crossfade() {
+        use crate::engine::{Engine, Shared};
+        let pf = Arc::new(PrefetchingPcmSource::new(Arc::new(FrameRamp)));
+        let shared = Shared::new();
+        let mut engine = Engine::new(pf.clone(), 48_000, 1).expect("renderer");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pf.state.stream_write_pos.load(Ordering::Acquire) < 16_384 {
+            assert!(Instant::now() < deadline, "worker stalled");
+            std::thread::yield_now();
+        }
+        shared.set_playback_speed(2.0);
+        shared.play(512, 40_000);
+        let mut out = [0.0; 480];
+        for tick in 0..5 {
+            engine.render(&shared, &mut out, tick * 10_000_000, 0);
+        }
+        shared.set_playback_speed(1.0);
+        engine.render(&shared, &mut out, 50_000_000, 0);
+        assert!(out[240..].iter().all(|sample| *sample > 0.0));
+        assert_eq!(pf.state.rt_seek_gen.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn w19_t08_old_callback_cannot_rebase_a_primed_ring() {
+        let pf = PrefetchingPcmSource::new(Arc::new(FrameRamp));
+        let mut out = [0.0; 480];
+        for start in [150_000, 8_000] {
+            assert!(pf.prime_for_play(start, Duration::from_secs(2)));
+            // The previous engine is still finishing a multi-chunk callback after stop().
+            assert_eq!(pf.read_f32(start + 1024, &mut out), 480);
+            assert_eq!(out[0], (start + 1024) as f32);
+            for old in [512, 240_000] {
+                assert_eq!(pf.read_f32(old, &mut out), 0);
+                assert_eq!(pf.state.rt_seek_gen.load(Ordering::Acquire), 0);
+            }
+            assert_eq!(pf.read_f32(start, &mut out), 480);
+            assert_eq!(out[0], start as f32);
+        }
+        assert_eq!(pf.read_f32(350_000, &mut out), 0);
+        assert_eq!(pf.state.rt_seek_gen.load(Ordering::Acquire), 1);
     }
 
     #[test]

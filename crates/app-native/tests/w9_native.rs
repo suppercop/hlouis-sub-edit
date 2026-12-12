@@ -536,6 +536,29 @@ fn opus30_prepare_clip_reader_honors_mkv_flag_default_track_2_and_cancel() {
     );
 }
 
+// The app's "raw" frame reader removes subtitles, not HDR tone mapping.
+// Get independent PQ and SDR references by controlling the decoder's LUT directly.
+fn pq_and_sdr_references(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    let mut decoder = media::QuickVideo::open(path, -1, 1).expect("open PQ reference");
+    let mut pq = Vec::new();
+    decoder
+        .decode_frame_rgba_with_options(0, &mut pq, false)
+        .expect("decode untreated PQ");
+    assert!(
+        decoder.last_frame_props().is_hdr(),
+        "fixture lost HDR metadata"
+    );
+    let mut sdr = Vec::new();
+    decoder
+        .decode_frame_rgba_with_options(0, &mut sdr, true)
+        .expect("decode with HDR LUT");
+    assert!(
+        pq != sdr,
+        "fixture must distinguish PQ from tone-mapped SDR"
+    );
+    (pq, sdr)
+}
+
 #[test]
 fn opus49_sw_raw_snapshot_applies_deinterlace_and_hdr_tonemap() {
     let Some(ffmpeg) = find_ffmpeg() else {
@@ -628,8 +651,17 @@ fn opus49_sw_raw_snapshot_applies_deinterlace_and_hdr_tonemap() {
         "Opus #49: SW raw snapshot must apply identical HDR tone-mapping as SW preview"
     );
     let mut raw_src = hdr_vid.raw_frame_source().expect("raw_frame_source");
-    let mut untonemapped_rgba = Vec::new();
-    assert!(raw_src.read_raw_rgba_frame(0, &mut untonemapped_rgba));
+    let mut reader_rgba = Vec::new();
+    assert!(raw_src.read_raw_rgba_frame(0, &mut reader_rgba));
+    assert_eq!(
+        reader_rgba, display_hdr_rgba,
+        "T-14: lazy raw reader must match the tone-mapped SW preview"
+    );
+    let (untonemapped_rgba, mapped_rgba) = pq_and_sdr_references(&hdr_path);
+    assert_eq!(
+        raw_hdr_rgba, mapped_rgba,
+        "Opus #49: SW raw snapshot must match the decoder's explicit HDR LUT"
+    );
     assert_ne!(
         raw_hdr_rgba, untonemapped_rgba,
         "Opus #49: SW raw snapshot must NOT return un-tonemapped PQ bytes"

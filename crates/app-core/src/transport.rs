@@ -113,6 +113,8 @@ pub struct TransportState {
     /// True once `open_video` begins loading audio from the same video container so discovering
     /// 2+ audio tracks triggers the Aegisub-style "Choose audio track" modal once.
     pub(crate) pending_video_audio_track_prompt: bool,
+    /// An explicit File/Recent/drop selection is committed only after the track chooser confirms it.
+    pending_audio_source: Option<std::path::PathBuf>,
     /// Monotonic generation bumped on every video / timecode swap so stale frame-check workers
     /// never overwrite results (`#122`).
     pub(crate) video_gen: u64,
@@ -200,6 +202,7 @@ impl Default for TransportState {
             last_composited_key: None,
             pending_track_restore: None,
             pending_video_audio_track_prompt: false,
+            pending_audio_source: None,
             video_gen: 0,
             frame_check_rx: None,
             video_sub_probe_rx: None,
@@ -455,7 +458,7 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
-        self.transport.pending_video_audio_track_prompt = false;
+        self.dismiss_audio_choice();
         self.shell.active_video_track = None;
         self.commit_pending_editbox_time_if_needed();
         self.shell.detach_video();
@@ -481,95 +484,125 @@ impl EditorApp {
             return;
         }
         self.close_audio();
-        let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
+        if let Err(err) = self.start_audio_source(path, ctx, false) {
+            self.notify_error(format!("Audio: {err}"));
+        }
+    }
+
+    fn dismiss_audio_choice(&mut self) {
+        self.transport.pending_video_audio_track_prompt = false;
+        self.transport.pending_audio_source = None;
+        if self.shell.dialogs.open == Some(ui_dialogs::ActiveDialog::ChooseAudioTrack) {
+            self.shell.dialogs.open = None;
+            self.shell.pending_audio_track_select = None;
+            if self.audio.is_none() {
+                self.shell.active_audio_track = None;
+                self.shell.audio_tracks.clear();
+            }
+        }
+    }
+
+    fn start_audio_source(
+        &mut self,
+        path: &Path,
+        ctx: &egui::Context,
+        explicit: bool,
+    ) -> Result<(), AppError> {
+        self.dismiss_audio_choice();
+        let fast_probe = self
+            .factory
+            .as_ref()
+            .is_some_and(|f| f.supports_fast_header_audio_probe());
         let header_tracks = self
             .factory
             .as_ref()
-            .filter(|f| f.supports_fast_header_audio_probe() || !f.populates_audio_tracks_async())
+            .filter(|f| fast_probe || (!explicit && !f.populates_audio_tracks_async()))
             .map(|f| f.list_audio_tracks(path))
             .transpose();
-        match header_tracks {
+        let track = match header_tracks {
             Ok(Some(entries)) if entries.len() >= 2 => {
                 let default_idx = entries
                     .iter()
                     .find(|entry| entry.is_default)
                     .or_else(|| entries.first())
                     .map(|entry| entry.stream_index);
-                self.shell.audio_tracks = entries
-                    .iter()
-                    .map(|entry| (entry.stream_index, entry.label.clone()))
-                    .collect();
-                self.shell.active_audio_track = default_idx;
-                self.transport.pending_video_audio_track_prompt = false;
                 self.open_choose_audio_track_modal(&entries, default_idx);
-            }
-            Ok(Some(entries)) if entries.len() == 1 => {
-                let stream_idx = entries[0].stream_index;
-                let track_label = entries[0].label.clone();
-                self.transport.pending_video_audio_track_prompt = false;
-                match self.factory.as_mut().map(|f| {
-                    f.set_audio_cache_ram_mb(aud_ram_mb);
-                    f.open_audio_track(path, stream_idx, ctx)
-                }) {
-                    Some(Ok(audio)) => {
-                        self.audio = Some(audio);
-                        self.audio_path = Some(path.to_path_buf());
-                        self.transport.vad_scan_rx = None;
-                        self.transport.vad_scan_pending_key = None;
-                        self.vad_cache.clear();
-                        self.detach_audio_preserving_view_prefs();
-                        let resolved = self
-                            .audio
-                            .as_deref()
-                            .map_or(-1, crate::media::AudioProvider::resolved_source_track);
-                        let effective_idx = if resolved >= 0 { resolved } else { stream_idx };
-                        self.shell.audio_tracks = vec![(effective_idx, track_label)];
-                        self.shell.active_audio_track = Some(effective_idx);
-                    }
-                    Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
-                    None => {}
+                if explicit {
+                    self.transport.pending_audio_source = Some(path.to_path_buf());
+                } else {
+                    self.shell.audio_tracks = entries
+                        .into_iter()
+                        .map(|e| (e.stream_index, e.label))
+                        .collect();
+                    self.shell.active_audio_track = default_idx;
                 }
+                return Ok(());
             }
-            _ => match self.factory.as_mut().map(|f| {
-                f.set_audio_cache_ram_mb(aud_ram_mb);
-                f.open_audio(path, ctx)
-            }) {
-                Some(Ok(audio)) => {
-                    self.audio = Some(audio);
-                    self.audio_path = Some(path.to_path_buf());
-                    self.transport.vad_scan_rx = None;
-                    self.transport.vad_scan_pending_key = None;
-                    self.vad_cache.clear();
-                    self.detach_audio_preserving_view_prefs();
-                    self.transport.pending_video_audio_track_prompt = true;
-                    self.sync_or_defer_audio_tracks(path);
-                }
-                Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
-                None => {}
-            },
+            Ok(Some(entries)) if fast_probe && entries.is_empty() => {
+                // An empty list from the default trait implementation is not authoritative.
+                return if explicit {
+                    Err(AppError::Media(
+                        self.shell
+                            .catalog
+                            .get("audio-no-audio")
+                            .unwrap_or("No audio loaded")
+                            .to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
+            Ok(Some(mut entries)) => entries.pop(),
+            // A failed header probe is not a failed decode. The full provider can still
+            // discover tracks (or report its own error) through the normal worker path.
+            Ok(None) | Err(_) => None,
+        };
+        let factory = self.factory.as_mut().ok_or_else(|| {
+            AppError::Media("no native audio backend is available in this build".to_owned())
+        })?;
+        factory.set_audio_cache_ram_mb(self.shell.settings.audio.cache_ram_mb);
+        let audio = if let Some(entry) = &track {
+            factory.open_audio_track(path, entry.stream_index, ctx)
+        } else {
+            factory.open_audio(path, ctx)
         }
+        .map_err(AppError::Media)?;
+        self.stop_audio_only();
+        self.audio = Some(audio);
+        self.audio_path = Some(path.to_path_buf());
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
+        self.vad_cache.clear();
+        self.detach_audio_preserving_view_prefs();
+        if let Some(entry) = track {
+            let resolved = self
+                .audio
+                .as_deref()
+                .map_or(-1, crate::media::AudioProvider::resolved_source_track);
+            let idx = if resolved >= 0 {
+                resolved
+            } else {
+                entry.stream_index
+            };
+            self.shell.audio_tracks = vec![(idx, entry.label)];
+            self.shell.active_audio_track = Some(idx);
+        } else {
+            self.transport.pending_video_audio_track_prompt = !explicit || fast_probe;
+            self.sync_or_defer_audio_tracks(path);
+        }
+        if explicit {
+            self.shell.record_recent_audio(path.to_path_buf());
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                self.notify_log_only(format!("Decoding audio {name} ..."));
+            }
+        }
+        Ok(())
     }
 
     /// Opens `path` as an audio-only source (waveform, spectrum and playback).
     pub fn open_audio(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
-        let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
-        if let Some(factory) = self.factory.as_mut() {
-            factory.set_audio_cache_ram_mb(aud_ram_mb);
-            let audio = factory.open_audio(path, ctx).map_err(AppError::Media)?;
-            self.stop_audio_only();
-            self.audio = Some(audio);
-            self.audio_path = Some(path.to_path_buf());
-            self.shell.record_recent_audio(path.to_path_buf());
-            self.transport.vad_scan_rx = None;
-            self.transport.vad_scan_pending_key = None;
-            self.vad_cache.clear();
-            self.detach_audio_preserving_view_prefs();
-            self.transport.pending_video_audio_track_prompt = false;
-            self.sync_or_defer_audio_tracks(path);
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                self.notify_log_only(format!("Decoding audio {name} ..."));
-            }
-            Ok(())
+        if self.factory.is_some() {
+            self.start_audio_source(path, ctx, true)
         } else if ext_of(path) == "wav" {
             self.open_wav_audio(path)
         } else {
@@ -662,7 +695,7 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.transport.manual_rotation_override = false;
-        self.transport.pending_video_audio_track_prompt = false;
+        self.dismiss_audio_choice();
         self.shell.detach_video();
         self.shell.video_tracks = tracks;
         self.shell.active_video_track = Some(stream_index);
@@ -705,6 +738,7 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
+        self.dismiss_audio_choice();
         self.shell.detach_video();
         self.shell
             .attach_video(tc.clone(), frame_count, kf.clone(), w, h);
@@ -928,9 +962,10 @@ impl EditorApp {
         stream_index: i32,
         ctx: &egui::Context,
     ) -> Result<(), AppError> {
-        let path = self
-            .audio_path
-            .clone()
+        let pending = self.transport.pending_audio_source.take();
+        let explicit = pending.is_some();
+        let path = pending
+            .or_else(|| self.audio_path.clone())
             .or_else(|| self.video_path.clone())
             .ok_or_else(|| AppError::Media("no audio or video source is open".to_owned()))?;
         let Some(factory) = self.factory.as_mut() else {
@@ -938,11 +973,23 @@ impl EditorApp {
                 "no native audio backend is available in this build".to_owned(),
             ));
         };
+        factory.set_audio_cache_ram_mb(self.shell.settings.audio.cache_ram_mb);
         let audio = factory
             .open_audio_track(&path, stream_index, ctx)
             .map_err(AppError::Media)?;
         self.stop_audio_only();
         self.audio = Some(audio);
+        if explicit {
+            self.shell.record_recent_audio(path.clone());
+            self.shell.audio_tracks = self
+                .shell
+                .dialogs
+                .choose_audio_track
+                .tracks
+                .iter()
+                .map(|item| (item.stream_index, item.fallback_label.clone()))
+                .collect();
+        }
         self.audio_path = Some(path);
         self.transport.vad_scan_rx = None;
         self.transport.vad_scan_pending_key = None;
@@ -2268,6 +2315,13 @@ impl EditorApp {
         });
     }
 
+    fn apply_audio_lead(&mut self, action: AudioPanelAction) -> Result<(), AppError> {
+        if self.shell.apply_audio_lead(action) && self.shell.audio.auto_commit {
+            self.execute_command("audio/commit")?;
+        }
+        Ok(())
+    }
+
     // One dispatch match over every audio-panel action; splitting it would scatter the routing.
     #[allow(clippy::too_many_lines)]
     fn handle_audio_action(&mut self, act: AudioPanelAction, clock: &dyn Clock) {
@@ -2320,22 +2374,15 @@ impl EditorApp {
                     self.select_line(next_idx);
                 }
             }
-            AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut => {
-                self.shell.dialogue_timing.config.lead_in_ms = self.shell.settings.audio.lead_in_ms;
-                self.shell.dialogue_timing.config.lead_out_ms =
-                    self.shell.settings.audio.lead_out_ms;
-                let cur = self.shell.audio.active_selection;
-                self.shell
-                    .dialogue_timing
-                    .set_uncommitted_selection(cur.start_ms, cur.end_ms);
-                if act == AudioPanelAction::AddLeadIn {
-                    self.shell.dialogue_timing.add_lead_in();
-                    self.shell.audio.start_snapped_keyframe_ms = None;
-                } else {
-                    self.shell.dialogue_timing.add_lead_out();
-                    self.shell.audio.end_snapped_keyframe_ms = None;
+            AudioPanelAction::TransportCommand(cmd) => {
+                if let Err(e) = self.execute_transport_command(cmd, clock) {
+                    self.notify_error(format!("Audio command failed: {e}"));
                 }
-                self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
+            }
+            AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut => {
+                if let Err(e) = self.apply_audio_lead(act) {
+                    self.notify_error(format!("Audio lead failed: {e}"));
+                }
             }
             AudioPanelAction::OpenTimingOptions => {
                 self.shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Audio;
@@ -2465,13 +2512,14 @@ impl EditorApp {
         self.keyframe_ms.clear();
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
-        self.transport.pending_video_audio_track_prompt = false;
+        self.dismiss_audio_choice();
         self.transport.invalidate();
         self.rebuild_markers();
     }
 
     /// Detaches any loaded audio provider and track state while preserving open video playback.
     pub fn close_audio(&mut self) {
+        self.dismiss_audio_choice();
         self.stop_audio_only();
         self.audio = None;
         self.audio_path = None;
@@ -2558,14 +2606,19 @@ impl EditorApp {
             "dialog/choose_audio/confirm" => {
                 self.transport.pending_video_audio_track_prompt = false;
                 if let Some(track_idx) = self.shell.pending_audio_track_select.take()
-                    && (self.audio.is_none() || Some(track_idx) != self.shell.active_audio_track)
+                    && (self.transport.pending_audio_source.is_some()
+                        || self.audio.is_none()
+                        || Some(track_idx) != self.shell.active_audio_track)
                 {
                     self.select_audio_track(track_idx, ctx)?;
                 }
             }
             "dialog/choose_audio/cancel" => {
-                self.transport.pending_video_audio_track_prompt = false;
-                self.close_audio();
+                if self.transport.pending_audio_source.is_some() {
+                    self.dismiss_audio_choice();
+                } else {
+                    self.close_audio();
+                }
             }
             "audio/open" => {
                 if let Some(p) = crate::file_menu::pick_file_localized_filtered(
@@ -2760,71 +2813,11 @@ impl EditorApp {
                 self.handle_audio_action(AudioPanelAction::Stop, clock);
             }
             "audio/lead_in/add" | "time/add/lead_in" => {
-                self.handle_audio_action(AudioPanelAction::AddLeadIn, clock);
-                let s_ms = self.shell.audio.active_selection.start_ms;
-                let e_ms = self.shell.audio.active_selection.end_ms;
-                if let Some(active) = self.shell.doc.active_line() {
-                    let ns =
-                        ass_core::AssTime::from_ms_rounded(u64::try_from(s_ms.max(0)).unwrap_or(0));
-                    let ne = ass_core::AssTime::from_ms_rounded(
-                        u64::try_from(e_ms.max(s_ms)).unwrap_or(0),
-                    );
-                    if let Some(ev) = self
-                        .shell
-                        .doc
-                        .script()
-                        .events_section()
-                        .and_then(|sec| sec.get_event(active))
-                        && ev.start() != ns
-                    {
-                        let change = ass_core::EventTimeChange {
-                            index: active,
-                            before_start: ev.start(),
-                            before_end: ev.end(),
-                            after_start: ns,
-                            after_end: ne,
-                        };
-                        self.commit_and_sync(
-                            "add lead-in",
-                            ass_core::EditCommand::ModifyEventTimes(vec![change]),
-                            document::CommitType::TIMES,
-                        )?;
-                    }
-                }
+                self.apply_audio_lead(AudioPanelAction::AddLeadIn)?;
                 self.notify_cat("status-audio-lead-in-added", "Added audio lead-in");
             }
             "audio/lead_out/add" | "time/add/lead_out" => {
-                self.handle_audio_action(AudioPanelAction::AddLeadOut, clock);
-                let s_ms = self.shell.audio.active_selection.start_ms;
-                let e_ms = self.shell.audio.active_selection.end_ms;
-                if let Some(active) = self.shell.doc.active_line() {
-                    let ns =
-                        ass_core::AssTime::from_ms_rounded(u64::try_from(s_ms.max(0)).unwrap_or(0));
-                    let ne = ass_core::AssTime::from_ms_rounded(
-                        u64::try_from(e_ms.max(s_ms)).unwrap_or(0),
-                    );
-                    if let Some(ev) = self
-                        .shell
-                        .doc
-                        .script()
-                        .events_section()
-                        .and_then(|sec| sec.get_event(active))
-                        && ev.end() != ne
-                    {
-                        let change = ass_core::EventTimeChange {
-                            index: active,
-                            before_start: ev.start(),
-                            before_end: ev.end(),
-                            after_start: ns,
-                            after_end: ne,
-                        };
-                        self.commit_and_sync(
-                            "add lead-out",
-                            ass_core::EditCommand::ModifyEventTimes(vec![change]),
-                            document::CommitType::TIMES,
-                        )?;
-                    }
-                }
+                self.apply_audio_lead(AudioPanelAction::AddLeadOut)?;
                 self.notify_cat("status-audio-lead-out-added", "Added audio lead-out");
             }
             "audio/go_to" => {
@@ -2872,29 +2865,17 @@ impl EditorApp {
                 }
             }
             "audio/karaoke/toggle" => {
-                self.shell.audio.karaoke_mode = !self.shell.audio.karaoke_mode;
+                if !self.shell.toggle_karaoke_mode() {
+                    self.notify_cat(
+                        "status-audio-karaoke-dirty",
+                        "Accept or discard karaoke changes before leaving karaoke mode.",
+                    );
+                    return Ok(true);
+                }
+                self.ui_state_persist.mark_dirty_for_persist();
                 if self.shell.audio.karaoke_mode {
-                    if let Some(idx) = self.shell.doc.active_line()
-                        && let Some(ev) = self
-                            .shell
-                            .doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(idx))
-                    {
-                        let eff_txt = self
-                            .shell
-                            .doc
-                            .effective_event_text(idx)
-                            .unwrap_or_else(|| ev.text());
-                        self.shell.karaoke =
-                            Some(ui_audio::KaraokeTimingController::from_event_with_text(
-                                idx, ev, eff_txt,
-                            ));
-                    }
                     self.notify_cat("status-audio-karaoke-enabled", "Karaoke mode enabled");
                 } else {
-                    self.shell.karaoke = None;
                     self.notify_cat("status-audio-karaoke-disabled", "Karaoke mode disabled");
                 }
             }
@@ -3404,6 +3385,8 @@ impl EditorApp {
             self.handle_video_action(act, clock);
         }
         if let Some(act) = self.shell.last_audio_action.take() {
+            // Legacy hosts can still forward a pre-applied lead; current toolbar
+            // commands use TransportCommand, which always applies exactly one delta.
             let already_applied = matches!(
                 act,
                 AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut
@@ -5332,6 +5315,153 @@ mod debounce_tests {
         assert_eq!(vp.last_subtitles(), "fresh");
     }
 
+    type OpenedAudio = (std::path::PathBuf, i32, u32);
+    #[derive(Default)]
+    struct FastAudioProbe {
+        opened: Arc<Mutex<Vec<OpenedAudio>>>,
+        budget: u32,
+    }
+
+    impl crate::media::MediaFactory for FastAudioProbe {
+        fn open_video(
+            &mut self,
+            _: &Path,
+            _: &egui::Context,
+            _: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            Ok(Box::new(DummyVideoProvider::new(64, 64, 25, 20)))
+        }
+        fn open_audio(
+            &mut self,
+            path: &Path,
+            ctx: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            self.open_audio_track(path, -1, ctx)
+        }
+        fn supports_fast_header_audio_probe(&self) -> bool {
+            true
+        }
+        fn populates_audio_tracks_async(&self) -> bool {
+            true
+        }
+        fn set_audio_cache_ram_mb(&mut self, mb: u32) {
+            self.budget = mb;
+        }
+        fn list_audio_tracks(
+            &self,
+            path: &Path,
+        ) -> Result<Vec<crate::media::AudioTrackEntry>, String> {
+            let count = match path.to_str() {
+                Some("silent.mkv") => 0,
+                Some("mono.wav") => 1,
+                _ => 2,
+            };
+            Ok((0..count)
+                .map(|i| crate::media::AudioTrackEntry {
+                    stream_index: i + 3,
+                    label: format!("Track {i}"),
+                    channels: 2,
+                    sample_rate: 48_000,
+                    codec: "aac".into(),
+                    language: "jpn".into(),
+                    title: String::new(),
+                    is_default: i == 1,
+                })
+                .collect())
+        }
+        fn open_audio_track(
+            &mut self,
+            path: &Path,
+            track: i32,
+            _: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), track, self.budget));
+            Ok(Box::new(crate::media::WavAudioProvider::synthetic(
+                250, 48_000,
+            )))
+        }
+    }
+
+    #[test]
+    fn w19_explicit_audio_choose_before_decoding_preserves_old_source_until_confirm() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        let f = FastAudioProbe::default();
+        let opened = Arc::clone(&f.opened);
+        app.factory = Some(Box::new(f));
+        let ctx = egui::Context::default();
+        let clk = ManualClock(AtomicU64::new(0));
+        app.open_audio(Path::new("mono.wav"), &ctx).unwrap();
+        app.open_any(Path::new("secondary.mka"), &ctx).unwrap();
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::ChooseAudioTrack)
+        );
+        assert_eq!(app.shell.dialogs.choose_audio_track.selected_idx, 1);
+        app.run_host_command("dialog/choose_audio/cancel", &ctx, &clk)
+            .unwrap();
+        assert_eq!(app.audio_path.as_deref(), Some(Path::new("mono.wav")));
+        app.open_audio(Path::new("secondary.mka"), &ctx).unwrap();
+        app.shell.settings.audio.cache_ram_mb = 217;
+        app.shell.pending_audio_track_select = Some(3);
+        app.run_host_command("dialog/choose_audio/confirm", &ctx, &clk)
+            .unwrap();
+        assert_eq!(opened.lock().unwrap()[1], ("secondary.mka".into(), 3, 217));
+        assert_eq!(app.shell.audio_tracks.len(), 2);
+        assert_eq!(app.audio_path.as_deref(), Some(Path::new("secondary.mka")));
+    }
+
+    #[test]
+    fn w19_silent_video_and_closing_pending_choosers_never_spawn_a_decoder() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell.settings.video.auto_open_audio = true;
+        let f = FastAudioProbe::default();
+        let opened = Arc::clone(&f.opened);
+        app.factory = Some(Box::new(f));
+        let ctx = egui::Context::default();
+        app.open_video(Path::new("silent.mkv"), &ctx).unwrap();
+        assert!(opened.lock().unwrap().is_empty());
+        for close in [EditorApp::close_audio, EditorApp::close_video] {
+            app.open_video(Path::new("multi.mkv"), &ctx).unwrap();
+            assert_eq!(
+                app.shell.dialogs.open,
+                Some(ui_dialogs::ActiveDialog::ChooseAudioTrack)
+            );
+            close(&mut app);
+            assert!(app.shell.dialogs.open.is_none());
+            assert_eq!(app.shell.audio_tracks.len(), 0);
+            assert!(opened.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn w19_video_track_confirmation_and_switch_use_current_audio_budget() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell.settings.video.auto_open_audio = true;
+        let f = FastAudioProbe::default();
+        let opened = Arc::clone(&f.opened);
+        app.factory = Some(Box::new(f));
+        let ctx = egui::Context::default();
+        app.open_video(Path::new("multi.mkv"), &ctx).unwrap();
+        app.shell.settings.audio.cache_ram_mb = 211;
+        app.shell.pending_audio_track_select = Some(4);
+        app.run_host_command(
+            "dialog/choose_audio/confirm",
+            &ctx,
+            &ManualClock(AtomicU64::new(0)),
+        )
+        .unwrap();
+        app.shell.settings.audio.cache_ram_mb = 427;
+        app.select_audio_track(3, &ctx).unwrap();
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            &[("multi.mkv".into(), 4, 211), ("multi.mkv".into(), 3, 427)]
+        );
+    }
+
     #[test]
     fn select_audio_track_reopens_requested_track_preserving_tracks_and_view_prefs() {
         use crate::media::{AudioProvider, WavAudioProvider};
@@ -6566,6 +6696,72 @@ mod w14_6b_transport_tests {
         }
         app.sync_active_line_play_end(&clk);
         assert!(!end_spy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn w19_g4_t03_lead_commands_use_one_delta_and_honor_auto_commit() {
+        for (auto_commit, toolbar) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut app = EditorApp::new_without_demo_media(build_demo_script(6));
+            app.select_line(5);
+            app.media_post_show(&egui::Context::default(), &DummyClock(0));
+            app.shell.audio.auto_commit = auto_commit;
+            app.shell.dialogue_timing.set_audio_duration_ms(30_000);
+            app.shell.settings.audio.lead_in_ms = 100;
+            app.shell.settings.audio.lead_out_ms = 300;
+            let initial = app.shell.audio.active_selection;
+            if toolbar {
+                for cmd in ["audio/lead_in/add", "audio/lead_out/add"] {
+                    app.shell.last_audio_action = Some(AudioPanelAction::TransportCommand(cmd));
+                    app.media_post_show(&egui::Context::default(), &DummyClock(0));
+                }
+            } else {
+                app.execute_command("audio/lead_in/add").expect("lead in");
+                app.execute_command("time/add/lead_out").expect("lead out");
+            }
+            let selected = app.shell.audio.active_selection;
+            assert_eq!(selected.start_ms, initial.start_ms - 100);
+            assert_eq!(selected.end_ms, initial.end_ms + 300);
+            let (_, _, start, end) = app.active_event_times().expect("active line");
+            let expected = if auto_commit { selected } else { initial };
+            assert_eq!((start, end), (expected.start_ms, expected.end_ms));
+        }
+    }
+
+    #[test]
+    fn w19_g4_t03_toggle_keeps_manual_karaoke_draft_until_resolved() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(6));
+        app.select_line(5);
+        app.shell.audio.auto_commit = false;
+        app.execute_command("audio/karaoke/toggle").expect("enable");
+        app.shell
+            .karaoke
+            .as_mut()
+            .expect("controller")
+            .split_at(0, 1)
+            .expect("split");
+        app.execute_command("audio/karaoke/toggle").expect("guard");
+        assert!(app.shell.audio.karaoke_mode);
+        assert!(
+            app.shell
+                .karaoke
+                .as_ref()
+                .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+        );
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_karaoke_mode"),
+            Some(true)
+        );
+        app.handle_audio_action(AudioPanelAction::KaraokeCancel, &DummyClock(0));
+        app.execute_command("audio/karaoke/toggle")
+            .expect("disable");
+        assert!(!app.shell.audio.karaoke_mode);
+        assert_eq!(
+            app.shell.settings.unknown_bool("audio_karaoke_mode"),
+            Some(false)
+        );
+        app.shell.audio.karaoke_mode = true;
+        app.restore_ui_state_from_settings();
+        assert!(!app.shell.audio.karaoke_mode);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod audio_commands;
 mod dialogs_dispatch;
 pub mod file_menu_state;
 pub mod layout_presets;
@@ -62,7 +63,7 @@ use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap}
 use ui_dialogs::kanji_timer::KanjiTimerInputLine;
 use ui_dialogs::{
     ActiveDialog, AutoMacroProgress, DialogAction, DialogHostState, HelpTopic, TrackerTab,
-    show_active_dialog, show_auto_macro_progress_modal, show_help_overlay_modal,
+    show_active_dialog_with_timecodes, show_auto_macro_progress_modal, show_help_overlay_modal,
 };
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
@@ -171,6 +172,28 @@ fn palette_is_light(pal: &Palette) -> bool {
     u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384
 }
 
+// Revisions restart at zero on document replacement, even while the video stays open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActiveTimingKey {
+    document: u64,
+    line: usize,
+    revision: u64,
+}
+
+impl ActiveTimingKey {
+    fn new(doc: &DocumentController, line: usize) -> Self {
+        Self {
+            document: doc.instance_id(),
+            line,
+            revision: doc.non_text_revision(),
+        }
+    }
+
+    fn same_line(self, other: Self) -> bool {
+        self.document == other.document && self.line == other.line
+    }
+}
+
 /// Full application shell state combining all UI panels, document, playback, settings, and telemetry.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppShell {
@@ -207,7 +230,7 @@ pub struct AppShell {
     /// Pending dummy-video configuration confirmed via the dialog (`app-core` consumes each frame).
     pub pending_dummy_video: Option<DummyVideoConfig>,
     pub dialogue_timing: DialogueTimingController,
-    dialogue_timing_sync_key: Option<(usize, u64)>,
+    dialogue_timing_sync_key: Option<ActiveTimingKey>,
     last_video_marker_key: Option<(u32, u64)>,
     last_video_marker_pb_key: Option<(u32, u64)>,
     pub snap_index: SnapIndex,
@@ -293,7 +316,7 @@ pub struct AppShell {
     pub(crate) menu_bar_btn_rects: [Option<Rect>; 9],
     pub(crate) default_video_pane_right_x: Option<f32>,
     cached_layout: Option<(u32, u32, LayoutState, ComputedLayout)>,
-    cached_active_timing: Option<(u64, usize, i64, i64)>,
+    cached_active_timing: Option<(ActiveTimingKey, i64, i64)>,
     active_timing_lookups: u64,
     toolbar_strip: ToolbarStripCache,
     pub second_sub_ui: SecondSubShellUi,
@@ -815,7 +838,7 @@ impl AppShell {
                 end_ms: e,
             };
             self.dialogue_timing.select_line(active, ev);
-            self.dialogue_timing_sync_key = Some((active, self.doc.non_text_revision()));
+            self.dialogue_timing_sync_key = Some(ActiveTimingKey::new(&self.doc, active));
         } else {
             self.audio.active_selection = timing_controller::TimeRangeMs {
                 start_ms: 0,
@@ -868,14 +891,14 @@ impl AppShell {
                 .events_section()
                 .and_then(|s| s.get_event(active))
         {
-            let non_text_rev = self.doc.non_text_revision();
+            let timing_key = ActiveTimingKey::new(&self.doc, active);
             let start_ms = i64::from(ev.start().as_cs()) * 10;
             let end_ms = (i64::from(ev.end().as_cs()) * 10).max(start_ms);
-            self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
+            self.cached_active_timing = Some((timing_key, start_ms, end_ms));
             self.video.active_line_start_ms = start_ms;
             self.video.active_line_end_ms = end_ms;
             self.dialogue_timing.select_line(active, ev);
-            self.dialogue_timing_sync_key = Some((active, non_text_rev));
+            self.dialogue_timing_sync_key = Some(timing_key);
             self.audio.active_selection = timing_controller::TimeRangeMs { start_ms, end_ms };
             self.audio.start_snapped_keyframe_ms = None;
             self.audio.end_snapped_keyframe_ms = None;
@@ -1389,8 +1412,7 @@ impl AppShell {
             return false;
         };
 
-        let non_text_rev = self.doc.non_text_revision();
-        let sync_key = (active, non_text_rev);
+        let sync_key = ActiveTimingKey::new(&self.doc, active);
         if self.dialogue_timing_sync_key != Some(sync_key)
             && let Some(ev) = self
                 .doc
@@ -1761,6 +1783,12 @@ impl AppShell {
         self.detached_pos_applied = false;
     }
 
+    /// The native host owns physical OS placement. Suppress geometry capture until
+    /// the HWND exists, so a freshly created viewport cannot overwrite the saved rect.
+    pub fn take_native_detached_placement(&mut self) -> bool {
+        !std::mem::replace(&mut self.detached_pos_applied, true)
+    }
+
     /// Closes/clears external keyframes.
     pub fn close_keyframes(&mut self) {
         self.loaded_keyframes.clear();
@@ -2111,6 +2139,20 @@ impl AppShell {
         }
         self.autosave_interval_ns > 0
             && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns
+    }
+
+    /// Open the active line's style from the actual edit target, not the video target.
+    pub fn open_active_style_editor(&mut self, second: Option<&second_sub::SecondSubController>) {
+        let doc = second.map_or(&self.doc, |sec| &sec.doc);
+        let style = doc
+            .active_line()
+            .and_then(|i| doc.script().events_section()?.get_event(i))
+            .map(ass_core::AssEvent::style);
+        self.second_sub_ui.style_editor_targets_second = second.is_some();
+        self.style_editor
+            .load_from_script(doc.script(), style, false);
+        self.needs_style_editor_font_refresh = true;
+        self.dialogs.open = Some(ActiveDialog::StyleEditor);
     }
 
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
@@ -2508,11 +2550,25 @@ impl AppShell {
                     self.dialogs.open = Some(ActiveDialog::Find);
                 }
             }
-            "edit/normalize_tone_marks" => {
-                self.normalize_tone_marks_command(false);
-            }
-            "edit/normalize_tone_marks_selection" => {
-                self.normalize_tone_marks_command(true);
+            "tool/style_editor"
+            | "edit/normalize_tone_marks"
+            | "edit/normalize_tone_marks_selection" => {
+                // The host owns the second document and its pending timing edit. Keep
+                // standalone / main-only shell commands synchronous.
+                if self.hosted_by_app_core
+                    && (self.second_sub_ui.open || self.editbox.target_doc_slot == 1)
+                {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.flush_editbox_before_dialog();
+                    if cmd_id == "tool/style_editor" {
+                        self.open_active_style_editor(None);
+                    } else {
+                        self.normalize_tone_marks_command(
+                            cmd_id == "edit/normalize_tone_marks_selection",
+                        );
+                    }
+                }
             }
             "tool/line/select" | "subtitle/select" => {
                 self.dialogs.open = Some(ActiveDialog::SelectLines);
@@ -2534,26 +2590,6 @@ impl AppShell {
             "tool/styles_manager" | "subtitle/styles" => {
                 self.second_sub_ui.style_editor_targets_second = false;
                 self.dialogs.open = Some(ActiveDialog::StyleManager);
-            }
-            "tool/style_editor" => {
-                self.second_sub_ui.style_editor_targets_second = false;
-                let active_style = self
-                    .doc
-                    .active_line()
-                    .and_then(|i| {
-                        self.doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(i))
-                    })
-                    .map(|ev| ev.style().to_owned());
-                self.style_editor.load_from_script(
-                    self.doc.script(),
-                    active_style.as_deref(),
-                    false,
-                );
-                self.needs_style_editor_font_refresh = true;
-                self.dialogs.open = Some(ActiveDialog::StyleEditor);
             }
             "subtitle/properties" => self.open_properties_dialog(),
             "tool/fonts_collector" => self.open_fonts_collector_dialog(),
@@ -2818,9 +2854,7 @@ impl AppShell {
                 } else if let Some(ms) = self.audio.video_marker_ms {
                     self.dialogs.models.jump_to.time_ms = ms;
                 }
-                let fps = (self.playback.is_some() || self.loaded_timecodes.is_some())
-                    .then(|| self.effective_video_fps());
-                self.dialogs.sync_jump_to_open(fps);
+                self.dialogs.reset_jump_to_buffers();
                 self.dialogs.open = Some(ActiveDialog::JumpTo);
             }
             "app/options" => {
@@ -3653,25 +3687,18 @@ impl AppShell {
         }
 
         // Sync active line start/end to video panel AND dialogue timing controller in one lookup
-        // (cached by non-text revision and active line so idle frames and text amends skip script scans).
+        // (cache per document, non-text revision and line so idle frames and text amends skip scans).
         if let Some(active) = self.doc.active_line() {
-            let non_text_rev = self.doc.non_text_revision();
-            let timing_key = (active, non_text_rev);
+            let timing_key = ActiveTimingKey::new(&self.doc, active);
             let need_timing_sync = self.dialogue_timing.active_drag().is_none()
                 && self.dialogue_timing_sync_key != Some(timing_key);
             match self.cached_active_timing {
-                Some((rev, idx, start_ms, end_ms))
-                    if rev == non_text_rev && idx == active && !need_timing_sync =>
-                {
+                Some((key, start_ms, end_ms)) if key == timing_key && !need_timing_sync => {
                     self.video.active_line_start_ms = start_ms;
                     self.video.active_line_end_ms = end_ms;
                 }
                 prev_cached => {
-                    let cache_miss = !matches!(
-                        prev_cached,
-                        Some((rev, idx, _, _)) if rev == non_text_rev && idx == active
-                    );
-                    if cache_miss {
+                    if !matches!(prev_cached, Some((key, _, _)) if key == timing_key) {
                         self.active_timing_lookups = self.active_timing_lookups.saturating_add(1);
                     }
                     if let Some(ev) = self
@@ -3684,14 +3711,14 @@ impl AppShell {
                         let end_ms = i64::from(ev.end().as_cs()) * 10;
                         let same_line_same_times = matches!(
                             prev_cached,
-                            Some((_, prev_idx, prev_s, prev_e))
-                                if prev_idx == active && prev_s == start_ms && prev_e == end_ms
+                            Some((prev_key, prev_s, prev_e))
+                                if prev_key.same_line(timing_key) && prev_s == start_ms && prev_e == end_ms
                         ) && self
                             .dialogue_timing_sync_key
-                            .is_some_and(|(k_idx, _)| k_idx == active);
+                            .is_some_and(|key| key.same_line(timing_key));
                         self.video.active_line_start_ms = start_ms;
                         self.video.active_line_end_ms = end_ms;
-                        self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
+                        self.cached_active_timing = Some((timing_key, start_ms, end_ms));
                         if need_timing_sync {
                             if !same_line_same_times {
                                 self.dialogue_timing.select_line(active, ev);
@@ -4188,6 +4215,10 @@ impl AppShell {
                             self.audio.spectrum_freq_scale.as_u8();
                         if !self.hosted_by_app_core {
                             match self.last_audio_action {
+                                Some(ui_audio::AudioPanelAction::TransportCommand(cmd)) => {
+                                    self.handle_standalone_audio_toolbar(cmd);
+                                    self.last_audio_action = None;
+                                }
                                 Some(ui_audio::AudioPanelAction::OpenEqualizer) => {
                                     self.dialogs.reset_audio_eq_on_open(&self.settings);
                                     self.dialogs.open = Some(ActiveDialog::AudioEqualizer);
@@ -4834,14 +4865,17 @@ impl AppShell {
                     egui::SystemTheme::Light
                 };
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+                let native_placement = cfg!(windows) && self.hosted_by_app_core;
                 let mut builder = egui::ViewportBuilder::default()
                     .with_title(self.catalog.get("video-detached-title").unwrap_or("Video"))
                     .with_icon(detached_video_logo_icon())
-                    .with_inner_size([win_size.x, win_size.y])
                     .with_min_inner_size([240.0, 180.0])
                     .with_drag_and_drop(true);
-                if !self.detached_pos_applied {
-                    builder = builder.with_position(os_pos);
+                if !native_placement {
+                    builder = builder.with_inner_size(win_size);
+                    if !self.detached_pos_applied {
+                        builder = builder.with_position(os_pos);
+                    }
                 }
                 let mut reattach = false;
                 let mut new_rect: Option<(f32, f32, f32, f32)> = None;
@@ -4864,7 +4898,7 @@ impl AppShell {
                                 egui::ViewportCommand::SetTheme(vp_theme),
                             );
                         }
-                        if !prev_pos_applied {
+                        if !native_placement && !prev_pos_applied {
                             vp_ui.ctx().send_viewport_cmd_to(
                                 vp_id,
                                 egui::ViewportCommand::OuterPosition(os_pos),
@@ -4875,6 +4909,11 @@ impl AppShell {
                             );
                         }
                         let mut cancel_vp_close = false;
+                        let scale = if native_placement {
+                            vp_ui.ctx().pixels_per_point()
+                        } else {
+                            1.0
+                        };
                         vp_ui.ctx().input(|i| {
                             let vp = i.viewport();
                             if vp.close_requested() {
@@ -4921,7 +4960,8 @@ impl AppShell {
                                     }
                                 }
                             }
-                            if vp.minimized != Some(true)
+                            if (!native_placement || prev_pos_applied)
+                                && vp.minimized != Some(true)
                                 && vp.maximized != Some(true)
                                 && let Some(outer) = vp.outer_rect
                                 && let Some(inner) = vp.inner_rect
@@ -4933,10 +4973,10 @@ impl AppShell {
                                 && inner.height().is_finite()
                             {
                                 new_rect = Some((
-                                    outer.min.x,
-                                    outer.min.y,
-                                    inner.width().max(240.0),
-                                    inner.height().max(180.0),
+                                    outer.min.x * scale,
+                                    outer.min.y * scale,
+                                    inner.width().max(240.0) * scale,
+                                    inner.height().max(180.0) * scale,
                                 ));
                             }
                         });
@@ -4987,7 +5027,9 @@ impl AppShell {
                             });
                         });
                     });
-                self.detached_pos_applied = true;
+                if !native_placement {
+                    self.detached_pos_applied = true;
+                }
                 self.last_detached_theme_dark = Some(is_dark);
                 if vp_focused_video {
                     self.focused_pane = HotkeyContext::Video;
@@ -5080,10 +5122,11 @@ impl AppShell {
             if active_dlg == ActiveDialog::HlouisCleanWhitespace {
                 self.refresh_hlouis_clean_preview_if_needed();
             }
-            let min_size = if active_dlg == ActiveDialog::Hotkeys {
-                egui::Vec2::new(720.0, 500.0)
-            } else {
-                egui::Vec2::ZERO
+            let min_size = match active_dlg {
+                ActiveDialog::Hotkeys => egui::Vec2::new(720.0, 500.0),
+                ActiveDialog::StyleEditor => egui::Vec2::new(600.0, 360.0),
+                ActiveDialog::MkvImport => egui::Vec2::new(480.0, 300.0),
+                _ => egui::Vec2::ZERO,
             };
             let (_, closed_x) = ui_theme::show_modal_dialog_window_with_min(
                 ui.ctx(),
@@ -5279,7 +5322,7 @@ impl AppShell {
                             }
                             _ => {
                                 help_overlay_handled = true;
-                                dialog_action = show_active_dialog(
+                                dialog_action = show_active_dialog_with_timecodes(
                                     ui,
                                     &mut self.dialogs,
                                     &mut self.settings,
@@ -5287,6 +5330,9 @@ impl AppShell {
                                     None,
                                     &pal,
                                     &self.catalog,
+                                    self.loaded_timecodes.as_ref().or_else(|| {
+                                        self.playback.as_ref().map(PlaybackController::timecodes)
+                                    }),
                                 );
                             }
                         }
@@ -5322,9 +5368,6 @@ impl AppShell {
                     ActiveDialog::Hotkeys => {
                         let _ = self.hotkeys_dialog.cancel_session(&mut self.commands);
                     }
-                    ActiveDialog::StyleManager | ActiveDialog::StyleEditor => {
-                        self.second_sub_ui.style_editor_targets_second = false;
-                    }
                     ActiveDialog::SortLines => {
                         self.sort_targets_second = false;
                     }
@@ -5353,8 +5396,12 @@ impl AppShell {
                     }
                     _ => {}
                 }
-                self.cleanup_active_dialog_on_close();
-                self.dialogs.open = None;
+                if active_dlg == ActiveDialog::StyleEditor && self.style_editor.return_to_manager {
+                    self.dialogs.open = Some(ActiveDialog::StyleManager);
+                } else {
+                    self.cleanup_active_dialog_on_close();
+                    self.dialogs.open = None;
+                }
             }
             match prefs_action {
                 PrefsDialogAction::Apply => {
@@ -5501,7 +5548,7 @@ impl AppShell {
                     self.handle_style_manager_action(other);
                 }
             }
-            if self.second_sub_ui.style_editor_targets_second && self.second_sub_ui.open {
+            if self.second_sub_ui.style_editor_targets_second {
                 match style_ed_action {
                     StyleEditorAction::CommitScriptEdit {
                         description,
@@ -5509,7 +5556,7 @@ impl AppShell {
                         updated_name,
                         close,
                     } => {
-                        let (handled_sync, ok) = if let Some(ref mut sec) = second_sub {
+                        let committed = if let Some(ref mut sec) = second_sub {
                             match sec.commit_edit(
                                 command,
                                 document::CommitType::STYLES,
@@ -5517,7 +5564,7 @@ impl AppShell {
                             ) {
                                 Ok(_) => {
                                     self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
-                                    (true, true)
+                                    true
                                 }
                                 Err(err) => {
                                     let err_s = err.to_string();
@@ -5528,17 +5575,18 @@ impl AppShell {
                                         || format!("Style update failed: {err_s}"),
                                     );
                                     self.record_dialog_error(msg);
-                                    (true, false)
+                                    false
                                 }
                             }
-                        } else if self.hosted_by_app_core {
-                            self.second_sub_ui.pending_second_style_edit =
-                                Some((description, command));
-                            (false, false)
                         } else {
-                            (false, false)
+                            // Never silently fall back to Main if the target closed while editing.
+                            let key = "err-no-second-subtitle";
+                            let msg = self.catalog.get(key).unwrap_or(key).to_owned();
+                            self.style_editor.error_message = Some(msg.clone());
+                            self.record_dialog_error(msg);
+                            false
                         };
-                        if handled_sync && ok {
+                        if committed {
                             self.style_editor.error_message = None;
                             self.pending_error = None;
                             self.editbox.invalidate_cache();
@@ -5830,6 +5878,14 @@ impl AppShell {
                             &search_hint,
                         )
                     });
+                    let label_for = |cmd: &commands::CommandMeta| {
+                        self.catalog
+                            .get(cmd.ftl_name)
+                            .or_else(|| {
+                                commands::ftl_get(cmd.ftl_name, self.catalog.locale() == Locale::Vi)
+                            })
+                            .unwrap_or(cmd.id)
+                    };
                     let q_raw = self.command_palette_query.trim();
                     let q_lower = q_raw.to_lowercase();
                     if self.palette_last_query != q_lower
@@ -5839,10 +5895,7 @@ impl AppShell {
                         for (idx, cmd) in commands::COMMANDS.iter().enumerate() {
                             if q_lower.is_empty()
                                 || cmd.id.to_ascii_lowercase().contains(&q_lower)
-                                || self
-                                    .catalog
-                                    .get(cmd.ftl_name)
-                                    .is_some_and(|lbl| lbl.to_lowercase().contains(&q_lower))
+                                || label_for(cmd).to_lowercase().contains(&q_lower)
                             {
                                 self.palette_matches.push(idx);
                             }
@@ -5852,14 +5905,13 @@ impl AppShell {
                     let row_h = ui.spacing().interact_size.y.max(20.0);
                     let total_rows = self.palette_matches.len();
                     let matches_ref = &self.palette_matches;
-                    let catalog_ref = &self.catalog;
                     egui::ScrollArea::vertical()
                         .id_salt("hlouis_cmd_palette_scroll")
                         .max_height(300.0)
                         .show_rows(ui, row_h, total_rows, |ui, range| {
                             for &cmd_idx in &matches_ref[range] {
                                 let cmd = &commands::COMMANDS[cmd_idx];
-                                let lbl = catalog_ref.get(cmd.ftl_name).unwrap_or(cmd.id);
+                                let lbl = label_for(cmd);
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(ui.available_width(), row_h),
                                     egui::Layout::left_to_right(egui::Align::Center),
