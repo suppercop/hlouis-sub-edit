@@ -1932,14 +1932,45 @@ fn dispatch_fill_sections<const IS_ASCII: bool, const FONT_KIND: u8>(
     spans: &[TokenSpan],
     spell_errors: &[SpellErrorInfo],
     colors: &[Color32; 9],
+    palette: &Palette,
     font_id: &FontId,
-    hard_stroke: Stroke,
-    soft_stroke: Stroke,
 ) -> Vec<LayoutSection> {
+    if IS_ASCII && spell_errors.is_empty() && !spans.is_empty() {
+        let mut cursor = 0usize;
+        let mut prev_col: Option<Color32> = None;
+        let mut all_fast = true;
+        for span in spans {
+            let col = colors[token_kind_index(span.kind)];
+            if span.start != cursor || span.end <= cursor || prev_col == Some(col) {
+                all_fast = false;
+                break;
+            }
+            cursor = span.end;
+            prev_col = Some(col);
+        }
+        if all_fast && cursor == text_len {
+            let font_size = font_id.size;
+            return spans
+                .iter()
+                .map(|span| LayoutSection {
+                    leading_space: 0.0,
+                    wrap_indent: 0.0,
+                    byte_range: ByteIndex(span.start)..ByteIndex(span.end),
+                    format: TextFormat::simple(
+                        make_font_id::<FONT_KIND>(font_id, font_size),
+                        colors[token_kind_index(span.kind)],
+                    ),
+                })
+                .collect();
+        }
+    }
+
     let mut sink = SectionSink::<FONT_KIND>::new(cap, font_id);
     if spell_errors.is_empty() {
         fill_sections_no_spell::<IS_ASCII, FONT_KIND>(&mut sink, text, text_len, spans, colors);
     } else {
+        let hard_stroke = Stroke::new(1.5, rgba(palette.error));
+        let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
         fill_sections_with_spell::<IS_ASCII, FONT_KIND>(
             &mut sink,
             text,
@@ -2005,8 +2036,6 @@ pub fn build_highlighted_layout_job_with_spell(
         rgba(palette.syntax_drawing),
         rgba(palette.syntax_error),
     ];
-    let hard_stroke = Stroke::new(1.5, rgba(palette.error));
-    let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
     let is_ascii = text.is_ascii();
 
     job.sections = match (is_ascii, &font_id.family) {
@@ -2017,9 +2046,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
         (true, FontFamily::Proportional) => dispatch_fill_sections::<true, FONT_PROPORTIONAL>(
             cap,
@@ -2028,9 +2056,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
         (true, FontFamily::Name(_)) => dispatch_fill_sections::<true, FONT_NAMED>(
             cap,
@@ -2039,9 +2066,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
         (false, FontFamily::Monospace) => dispatch_fill_sections::<false, FONT_MONOSPACE>(
             cap,
@@ -2050,9 +2076,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
         (false, FontFamily::Proportional) => dispatch_fill_sections::<false, FONT_PROPORTIONAL>(
             cap,
@@ -2061,9 +2086,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
         (false, FontFamily::Name(_)) => dispatch_fill_sections::<false, FONT_NAMED>(
             cap,
@@ -2072,9 +2096,8 @@ pub fn build_highlighted_layout_job_with_spell(
             spans,
             spell_errors,
             &colors,
+            palette,
             font_id,
-            hard_stroke,
-            soft_stroke,
         ),
     };
     job
