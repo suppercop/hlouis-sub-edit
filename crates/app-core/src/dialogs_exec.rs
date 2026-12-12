@@ -2148,7 +2148,9 @@ pub(crate) fn build_kara_font_loader(
             fonts_only.line_endings.clone_from(&target.line_endings);
             Some(std::sync::Arc::new(fonts_only))
         };
-    let mut style_paths: std::collections::HashMap<(String, bool, bool), std::path::PathBuf> =
+    let mut style_paths: std::collections::HashMap<(String, u16, bool), std::path::PathBuf> =
+        std::collections::HashMap::new();
+    let mut bucket_paths: std::collections::HashMap<(String, bool, bool), std::path::PathBuf> =
         std::collections::HashMap::new();
     let mut family_paths: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
@@ -2158,12 +2160,15 @@ pub(crate) fn build_kara_font_loader(
         if let Some(path) = fonts.font_file(&spec.family, spec.weight, spec.italic) {
             let bold = spec.weight >= 700;
             style_paths
+                .entry((fam_lower.clone(), spec.weight, spec.italic))
+                .or_insert_with(|| path.clone());
+            bucket_paths
                 .entry((fam_lower.clone(), bold, spec.italic))
                 .or_insert_with(|| path.clone());
             family_paths.entry(fam_lower).or_insert(path);
         }
     }
-    std::sync::Arc::new(move |fam_lower: &str, bold: bool, italic: bool| {
+    std::sync::Arc::new(move |fam_lower: &str, weight: u16, italic: bool| {
         if let Some(att_name) = attached_map.get(fam_lower)
             && let Some(ref fscript) = attached_fonts_script
             && let Ok(bytes) = ui_dialogs_extra::extract_attachment_bytes(
@@ -2174,8 +2179,11 @@ pub(crate) fn build_kara_font_loader(
         {
             return Some(std::sync::Arc::new(bytes));
         }
+        let fam_key = fam_lower.to_owned();
+        let bold = weight >= 700;
         let path = style_paths
-            .get(&(fam_lower.to_owned(), bold, italic))
+            .get(&(fam_key.clone(), weight, italic))
+            .or_else(|| bucket_paths.get(&(fam_key, bold, italic)))
             .or_else(|| family_paths.get(fam_lower))?;
         std::fs::read(path).ok().map(std::sync::Arc::new)
     })
@@ -2534,6 +2542,90 @@ mod tests {
             "Opus #47: expected nominal VFR fps near 59.94, got {fps} ({}/{})",
             kctx.fps_num,
             kctx.fps_den
+        );
+    }
+
+    #[test]
+    fn w19_g1_build_kara_font_loader_preserves_intermediate_u16_weights() {
+        struct WeightMapFonts(std::collections::HashMap<u16, std::path::PathBuf>);
+        impl crate::media::FontProvider for WeightMapFonts {
+            fn has_font(&self, family: &str) -> bool {
+                family.eq_ignore_ascii_case("InterTest")
+            }
+            fn available_fonts(&self) -> Vec<String> {
+                vec!["InterTest".to_owned()]
+            }
+            fn font_file(
+                &self,
+                family: &str,
+                weight: u16,
+                _italic: bool,
+            ) -> Option<std::path::PathBuf> {
+                if family.eq_ignore_ascii_case("InterTest") {
+                    self.0.get(&weight).cloned()
+                } else {
+                    None
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p400 = dir.path().join("inter_400.ttf");
+        let p600 = dir.path().join("inter_600.ttf");
+        let p700 = dir.path().join("inter_700.ttf");
+        std::fs::write(&p400, b"REGULAR400").expect("write 400");
+        std::fs::write(&p600, b"SEMIBOLD600").expect("write 600");
+        std::fs::write(&p700, b"BOLD700").expect("write 700");
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(400, p400);
+        map.insert(600, p600);
+        map.insert(700, p700);
+        let provider = WeightMapFonts(map);
+
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Reg,InterTest,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,400,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Semi,InterTest,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,600,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Bold,InterTest,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,700,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+";
+        let script = ass_core::parse_ass(raw).value;
+        let loader = build_kara_font_loader(&script, &provider);
+
+        assert_eq!(
+            loader("intertest", 400, false)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"REGULAR400".as_slice())
+        );
+        assert_eq!(
+            loader("intertest", 600, false)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"SEMIBOLD600".as_slice())
+        );
+        assert_eq!(
+            loader("intertest", 700, false)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"BOLD700".as_slice())
+        );
+        // Unlisted intermediate weight falls back gracefully to matching bold bucket.
+        assert_eq!(
+            loader("intertest", 300, false)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"REGULAR400".as_slice())
+        );
+        assert_eq!(
+            loader("intertest", 900, false)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"BOLD700".as_slice())
         );
     }
 }

@@ -301,7 +301,7 @@ fn load_system_font(
     }
     None
 }
-type LazyFontCache = Mutex<HashMap<(String, bool, bool), Option<Arc<Vec<u8>>>>>;
+type LazyFontCache = Mutex<HashMap<(String, u16, bool), Option<Arc<Vec<u8>>>>>;
 
 #[derive(Clone)]
 struct YutilsFontStore {
@@ -322,19 +322,19 @@ impl YutilsFontStore {
         }
     }
 
-    fn resolve_lazy_font(&self, family: &str, bold: bool, italic: bool) -> Option<Arc<Vec<u8>>> {
+    fn resolve_lazy_font(&self, family: &str, weight: u16, italic: bool) -> Option<Arc<Vec<u8>>> {
         let loader = self.font_loader.as_ref()?;
         let fam_lower = family.trim().trim_start_matches('@').to_ascii_lowercase();
         if fam_lower.is_empty() {
             return None;
         }
-        let key = (fam_lower.clone(), bold, italic);
+        let key = (fam_lower.clone(), weight, italic);
         if let Ok(guard) = self.loader_cache.lock()
             && let Some(hit) = guard.get(&key)
         {
             return hit.clone();
         }
-        let fetched_bytes = loader(&fam_lower, bold, italic);
+        let fetched_bytes = loader(&fam_lower, weight, italic);
         if let Ok(mut guard) = self.loader_cache.lock() {
             guard.insert(key, fetched_bytes.clone());
         }
@@ -354,7 +354,8 @@ impl YutilsFontStore {
         {
             return Some(f(&face));
         }
-        if let Some(arc) = self.resolve_lazy_font(font_name, bold, italic)
+        let weight = effective_font_weight(bold, bold_weight);
+        if let Some(arc) = self.resolve_lazy_font(font_name, weight, italic)
             && let Ok(face) = Face::parse(&arc, 0)
         {
             return Some(f(&face));
