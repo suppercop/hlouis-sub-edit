@@ -169,3 +169,104 @@ fn zero_alloc_hot_path_and_scaling() {
     scaling_n_vs_2n();
     steady_menu_dropdown_and_recent_reuse();
 }
+
+#[test]
+fn w19_r24_toolbar_undo_redo_tooltip_zero_extra_allocs_per_frame() {
+    use egui_kittest::Harness;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell_rc = Rc::new(RefCell::new(AppShell::new(make_script(10))));
+    let shell_ui = Rc::clone(&shell_rc);
+    let per_frame_allocs = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let allocs_ui = Rc::clone(&per_frame_allocs);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            let before = allocs();
+            s.show(ui, None, None, &ZeroClock);
+            let after = allocs();
+            allocs_ui.borrow_mut().push(after - before);
+        });
+    harness.run_steps(6);
+
+    // Baseline with both Undo and Redo enabled (identical widget state) but empty descriptions
+    // ("".to_owned() performs 0 heap allocations).
+    {
+        let mut s = shell_rc.borrow_mut();
+        let _ = s.doc.commit(
+            "",
+            ass_core::EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line".to_owned(),
+                after: "Line 1".to_owned(),
+            },
+            document::CommitType::TEXT,
+        );
+        let _ = s.doc.commit(
+            "",
+            ass_core::EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line 1".to_owned(),
+                after: "Line 2".to_owned(),
+            },
+            document::CommitType::TEXT,
+        );
+        assert!(s.doc.undo().expect("undo").is_some());
+    }
+    harness.run_steps(6);
+
+    per_frame_allocs.borrow_mut().clear();
+    harness.run_steps(10);
+    let baseline_min = *per_frame_allocs
+        .borrow()
+        .iter()
+        .min()
+        .unwrap_or(&usize::MAX);
+
+    // Populate both undo_description() and redo_description() with non-empty strings.
+    {
+        let mut s = shell_rc.borrow_mut();
+        let _ = s.doc.commit(
+            "Synthetic Edit One",
+            ass_core::EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line 1".to_owned(),
+                after: "Synthetic line A".to_owned(),
+            },
+            document::CommitType::TEXT,
+        );
+        let _ = s.doc.commit(
+            "Synthetic Edit Two",
+            ass_core::EditCommand::ModifyEventText {
+                index: 0,
+                before: "Synthetic line A".to_owned(),
+                after: "Synthetic line B".to_owned(),
+            },
+            document::CommitType::TEXT,
+        );
+        assert!(s.doc.undo().expect("undo").is_some());
+        assert!(s.doc.undo_description().is_some());
+        assert!(s.doc.redo_description().is_some());
+    }
+    harness.run_steps(6);
+
+    per_frame_allocs.borrow_mut().clear();
+    harness.run_steps(10);
+    let with_undo_redo_min = *per_frame_allocs
+        .borrow()
+        .iter()
+        .min()
+        .unwrap_or(&usize::MAX);
+    assert!(
+        with_undo_redo_min <= baseline_min,
+        "toolbar Undo/Redo tooltips allocated extra heap memory per frame: with_undo_redo={with_undo_redo_min}, baseline={baseline_min}"
+    );
+}

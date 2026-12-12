@@ -11,6 +11,7 @@ struct CountingAlloc;
 // Per thread: the test harness allocates on its own threads while a test runs.
 thread_local! {
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[global_allocator]
@@ -20,6 +21,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
+        let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get().wrapping_add(layout.size())));
         unsafe { System.alloc(layout) }
     }
 
@@ -30,6 +32,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 fn allocs() -> usize {
     THREAD_ALLOC_COUNT.with(Cell::get)
+}
+
+fn alloc_bytes() -> usize {
+    THREAD_ALLOC_BYTES.with(Cell::get)
 }
 
 fn hot_path_zero_alloc() {
@@ -81,4 +87,77 @@ fn scaling_n_vs_2n() {
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
     scaling_n_vs_2n();
+}
+
+#[test]
+fn w19_r24_resample_ycbcr_combo_zero_extra_allocs_per_frame() {
+    let ctx = egui::Context::default();
+    let mut host = ui_dialogs::DialogHostState::new();
+    host.open = Some(ActiveDialog::Resample);
+    let mut settings = settings::AppSettings::default();
+    let cmds = commands::CommandRegistry::new_default();
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+
+    let mut run_steady = |ycbcr: Option<String>| -> (usize, usize) {
+        host.models.resample.ycbcr_matrix = ycbcr;
+        // Warm up caches and settle modal reveal.
+        let mut t = 10.0_f64;
+        for _ in 0..8 {
+            t += 0.1;
+            let ri = egui::RawInput {
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(ri, |ui| {
+                let _ = ui_dialogs::show_active_dialog(
+                    ui,
+                    &mut host,
+                    &mut settings,
+                    &cmds,
+                    None,
+                    &pal,
+                    &cat,
+                );
+            });
+            out.textures_delta.clear();
+        }
+        let mut min_allocs = usize::MAX;
+        let mut min_bytes = usize::MAX;
+        for _ in 0..10 {
+            t += 0.1;
+            let ri = egui::RawInput {
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut frame_allocs = 0usize;
+            let mut frame_bytes = 0usize;
+            let mut out = ctx.run_ui(ri, |ui| {
+                let before = allocs();
+                let before_b = alloc_bytes();
+                let _ = ui_dialogs::show_active_dialog(
+                    ui,
+                    &mut host,
+                    &mut settings,
+                    &cmds,
+                    None,
+                    &pal,
+                    &cat,
+                );
+                frame_allocs = allocs() - before;
+                frame_bytes = alloc_bytes() - before_b;
+            });
+            out.textures_delta.clear();
+            min_allocs = min_allocs.min(frame_allocs);
+            min_bytes = min_bytes.min(frame_bytes);
+        }
+        (min_allocs, min_bytes)
+    };
+
+    let (short_allocs, short_bytes) = run_steady(Some("TV.709".to_owned()));
+    let (long_allocs, long_bytes) = run_steady(Some("M".repeat(4096)));
+    assert!(
+        long_allocs <= short_allocs && long_bytes <= short_bytes,
+        "Resample YCbCr combo allocated extra heap memory per frame: long=({long_allocs}, {long_bytes}B), short=({short_allocs}, {short_bytes}B)"
+    );
 }

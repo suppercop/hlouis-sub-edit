@@ -7225,3 +7225,240 @@ fn w19_g6_vietnamese_mismatch_buttons_reflow_when_narrow() {
         );
     }
 }
+
+#[test]
+fn w19_n22_layout_preset_syncs_detached_video_settings_and_resets_pos_applied() {
+    let mut shell = AppShell::new(w11_test_script());
+    // Direction 1: currently detached with custom saved geometry -> apply Classic via reset
+    shell.layout_state.detached_video.detached = true;
+    shell.layout_state.detached_video.x = 320.0;
+    shell.layout_state.detached_video.y = 180.0;
+    shell.layout_state.detached_video.w = 960.0;
+    shell.layout_state.detached_video.h = 540.0;
+    shell.settings.video.detached_video = true;
+    shell.settings.video.detached_video_x = 320;
+    shell.settings.video.detached_video_y = 180;
+    shell.settings.video.detached_video_w = 960;
+    shell.settings.video.detached_video_h = 540;
+    shell.detached_pos_applied = true;
+
+    shell.execute_command("app/layout/reset");
+    assert!(!shell.layout_state.detached_video.detached);
+    assert!(
+        !shell.settings.video.detached_video,
+        "Classic preset must sync settings.video.detached_video = false"
+    );
+    assert!(
+        !shell.detached_pos_applied,
+        "Classic preset must reset detached_pos_applied"
+    );
+    assert_eq!(shell.settings.video.detached_video_x, 320);
+    assert_eq!(shell.settings.video.detached_video_y, 180);
+    assert_eq!(shell.settings.video.detached_video_w, 960);
+    assert_eq!(shell.settings.video.detached_video_h, 540);
+    assert!((shell.layout_state.detached_video.x - 320.0).abs() < 1e-3);
+    assert!((shell.layout_state.detached_video.y - 180.0).abs() < 1e-3);
+}
+
+#[test]
+fn w19_n22_layout_preset_reverse_direction_and_saved_custom_preset() {
+    let mut shell = AppShell::new(w11_test_script());
+    // Save a custom preset with detached_video = true and round-trip through SavedLayoutPreset
+    let mut custom_state = layout::LayoutState {
+        mode: layout::ViewMode::VideoAndSubs,
+        top_height_ratio: 0.68,
+        video_width_ratio: 0.45,
+        audio_height_ratio: 0.55,
+        ..layout::LayoutState::default()
+    };
+    custom_state.detached_video.detached = true;
+    assert!(
+        shell
+            .layout_presets
+            .save_preset("DetachedCustom", custom_state)
+    );
+    let saved = shell.layout_presets.to_saved_presets();
+    shell.layout_presets.load_custom_presets(&saved);
+
+    // Direction 2: currently attached, settings hold user's last detached rect, detached_pos_applied = true
+    shell.layout_state.detached_video.detached = false;
+    shell.settings.video.detached_video = false;
+    shell.settings.video.detached_video_x = 410;
+    shell.settings.video.detached_video_y = 220;
+    shell.settings.video.detached_video_w = 1024;
+    shell.settings.video.detached_video_h = 576;
+    shell.detached_pos_applied = true;
+
+    assert!(shell.apply_layout_preset("DetachedCustom"));
+    assert!(shell.layout_state.detached_video.detached);
+    assert!(
+        shell.settings.video.detached_video,
+        "Saved detached custom preset must sync settings.video.detached_video = true"
+    );
+    assert!(
+        !shell.detached_pos_applied,
+        "Applying detached preset must reset detached_pos_applied"
+    );
+    // SavedLayoutPreset has no geometry, so current settings.video.detached_video_{x,y,w,h} are preserved & applied
+    assert_eq!(shell.settings.video.detached_video_x, 410);
+    assert_eq!(shell.settings.video.detached_video_y, 220);
+    assert_eq!(shell.settings.video.detached_video_w, 1024);
+    assert_eq!(shell.settings.video.detached_video_h, 576);
+    assert!((shell.layout_state.detached_video.x - 410.0).abs() < 1e-3);
+    assert!((shell.layout_state.detached_video.y - 220.0).abs() < 1e-3);
+    assert!((shell.layout_state.detached_video.w - 1024.0).abs() < 1e-3);
+    assert!((shell.layout_state.detached_video.h - 576.0).abs() < 1e-3);
+
+    // And switching back to Classic re-attaches and syncs settings.video.detached_video = false
+    shell.detached_pos_applied = true;
+    assert!(shell.apply_layout_preset("Classic"));
+    assert!(!shell.layout_state.detached_video.detached);
+    assert!(!shell.settings.video.detached_video);
+    assert!(!shell.detached_pos_applied);
+    assert_eq!(shell.settings.video.detached_video_x, 410);
+    assert_eq!(shell.settings.video.detached_video_y, 220);
+}
+
+#[test]
+fn w19_n23_status_messages_relocalize_on_locale_switch() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.set_locale(Locale::En);
+    let en_reset = shell
+        .catalog
+        .get("status-layout-reset")
+        .unwrap_or("Restored Classic layout.")
+        .to_owned();
+    let vi_catalog = i18n_catalog::Catalog::for_locale(Locale::Vi);
+    let vi_reset = vi_catalog
+        .get("status-layout-reset")
+        .unwrap_or("Đã khôi phục bố cục Cổ điển.")
+        .to_owned();
+    assert_ne!(en_reset, vi_reset);
+
+    shell.execute_command("app/layout/reset");
+    assert_eq!(shell.status_message, en_reset);
+    shell.set_locale(Locale::Vi);
+    assert_eq!(
+        shell.status_message, vi_reset,
+        "Reset Layout status message must relocalize on EN -> VI switch"
+    );
+
+    // Detach Video status must also relocalize on VI -> EN switch
+    shell.execute_command("video/detach");
+    let vi_detach = vi_catalog
+        .get("status-detached-video")
+        .unwrap_or("Detached video window.")
+        .to_owned();
+    assert_eq!(shell.status_message, vi_detach);
+    shell.set_locale(Locale::En);
+    let en_detach = shell
+        .catalog
+        .get("status-detached-video")
+        .unwrap_or("Detached video window.")
+        .to_owned();
+    assert_eq!(
+        shell.status_message, en_detach,
+        "Detach Video status message must relocalize on VI -> EN switch"
+    );
+}
+
+#[test]
+fn w19_n23_plain_status_clears_template_and_detached_title_updates_on_locale() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.set_locale(Locale::En);
+    shell.execute_command("app/layout/reset");
+    assert!(shell.status_template.is_some());
+
+    // Setting a plain string clears status_template so a locale switch keeps it intact.
+    shell.set_status_plain("Custom free status 123");
+    assert!(shell.status_template.is_none());
+    shell.set_locale(Locale::Vi);
+    assert_eq!(shell.status_message, "Custom free status 123");
+
+    // Detached video OS window sends ViewportCommand::Title when locale changes EN <-> VI.
+    shell.set_locale(Locale::En);
+    shell.execute_command("video/detach");
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut vp| {
+        let mut vp_ui = egui::Ui::new(ctx.clone(), vp.ids.this.into(), egui::UiBuilder::new());
+        (vp.viewport_ui_cb)(&mut vp_ui);
+    });
+    shell.theme.install_fonts(&ctx);
+    let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+    let mut ri = egui::RawInput::default();
+    ri.viewports.insert(vp_id, egui::ViewportInfo::default());
+    let mut out_en = ctx.run_ui(ri, |ui| {
+        shell.show(ui, None, None, &ManualClock(0));
+    });
+    out_en.textures_delta.clear();
+    let en_title = shell
+        .catalog
+        .get("video-detached-title")
+        .unwrap_or("Video")
+        .to_owned();
+    let saw_en_title = out_en.viewport_output.get(&vp_id).is_some_and(|vo| {
+        vo.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Title(t) if t == &en_title))
+    });
+    assert!(saw_en_title, "Detached video viewport should emit EN title");
+
+    shell.set_locale(Locale::Vi);
+    let mut ri2 = egui::RawInput::default();
+    ri2.viewports.insert(vp_id, egui::ViewportInfo::default());
+    let mut out_vi = ctx.run_ui(ri2, |ui| {
+        shell.show(ui, None, None, &ManualClock(0));
+    });
+    out_vi.textures_delta.clear();
+    let vi_title = shell
+        .catalog
+        .get("video-detached-title")
+        .unwrap_or("Cửa sổ video")
+        .to_owned();
+    assert_ne!(en_title, vi_title);
+    let saw_vi_title = out_vi.viewport_output.get(&vp_id).is_some_and(|vo| {
+        vo.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Title(t) if t == &vi_title))
+    });
+    assert!(
+        saw_vi_title,
+        "Detached video viewport must emit ViewportCommand::Title({vi_title:?}) on locale switch"
+    );
+}
+
+#[test]
+fn w19_r23_cleanup_active_dialog_on_close_cleans_audio_eq_lossy_and_jump_to() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+
+    // AudioEqualizer transient state must be cleared on close.
+    shell.dialogs.open = Some(ActiveDialog::AudioEqualizer);
+    shell.dialogs.audio_eq_ui.profile_name_input = "TempProfile".to_owned();
+    shell.cleanup_active_dialog_on_close();
+    assert!(
+        shell.dialogs.audio_eq_ui.profile_name_input.is_empty(),
+        "cleanup_active_dialog_on_close must reset AudioEqualizer transient state"
+    );
+
+    // LossyEncodingPrompt state must be cleared on close.
+    shell.dialogs.open = Some(ActiveDialog::LossyEncodingPrompt);
+    shell.dialogs.lossy_encoding_prompt.filename = "synthetic_test.ass".to_owned();
+    shell.cleanup_active_dialog_on_close();
+    assert!(
+        shell.dialogs.lossy_encoding_prompt.filename.is_empty(),
+        "cleanup_active_dialog_on_close must clear LossyEncodingPrompt"
+    );
+
+    // "hlouis_dialog_last_open" must be cleared on close.
+    let ctx = egui::Context::default();
+    let id = ui_dialogs::dialog_last_open_id();
+    ctx.data_mut(|d| d.insert_temp(id, (ActiveDialog::JumpTo, 42_u64)));
+    shell.dialogs.open = Some(ActiveDialog::JumpTo);
+    shell.cleanup_active_dialog_on_close_with_ctx(Some(&ctx));
+    assert!(
+        ctx.data(|d| d.get_temp::<(ActiveDialog, u64)>(id))
+            .is_none(),
+        "cleanup_active_dialog_on_close_with_ctx must clear hlouis_dialog_last_open"
+    );
+}

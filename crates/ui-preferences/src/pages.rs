@@ -3431,8 +3431,11 @@ pub(crate) fn show_advanced_page(
                     .get("prefs-adv-log-max-entries")
                     .unwrap_or("Max log entries:"),
             );
-            ui.add(DragValue::new(&mut settings.advanced.log_max_entries).range(100..=50_000))
-                .labelled_by(lbl.id);
+            ui.add(
+                DragValue::new(&mut settings.advanced.log_max_entries)
+                    .range(crate::LOG_MAX_ENTRIES_RANGE),
+            )
+            .labelled_by(lbl.id);
         });
     });
 

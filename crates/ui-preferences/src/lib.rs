@@ -323,6 +323,9 @@ impl ChromeGalleyCache {
     }
 }
 
+/// Valid range for `AdvancedPrefs::log_max_entries` (mirrors `settings::AppSettings::validate_and_clamp`).
+pub const LOG_MAX_ENTRIES_RANGE: std::ops::RangeInclusive<usize> = 100..=500_000;
+
 /// Persistent UI state for the Preferences dialog.
 #[derive(Debug, Clone)]
 pub struct PreferencesDialogState {
@@ -1804,7 +1807,7 @@ pub fn show_preferences_dialog(
                 match state.active_page {
                     PrefsPage::General => {
                         let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        show_general_page(
+                        if show_general_page(
                             ui,
                             state,
                             settings,
@@ -1814,7 +1817,9 @@ pub fn show_preferences_dialog(
                             catalog,
                             has_accesskit,
                             any_popup_open,
-                        );
+                        ) {
+                            apply_live_theme(state, ui, settings, theme_ctl);
+                        }
                     }
                     PrefsPage::Audio => {
                         let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
@@ -3331,7 +3336,7 @@ fn show_general_page(
     catalog: &Catalog,
     has_accesskit: bool,
     any_popup_open: bool,
-) {
+) -> bool {
     let focused_id = if has_accesskit || state.active_drag_slot.is_some() {
         ui.memory(egui::Memory::focused)
     } else {
@@ -3597,6 +3602,7 @@ fn show_general_page(
     let import_clicked = import_btn
         .as_ref()
         .is_some_and(|g| fast_button_a11y(ui, g, has_accesskit));
+    let mut imported_without_conflicts = false;
     if import_clicked {
         match conflict::scan_and_prepare_aegisub_import(
             &state.aegisub_config_path,
@@ -3610,6 +3616,7 @@ fn show_general_page(
             Ok((None, msg)) => {
                 state.hotkey_editor.invalidate_cache();
                 state.import_status = Some(msg);
+                imported_without_conflicts = true;
             }
             Err(err) => {
                 state.import_status = Some(err);
@@ -3619,6 +3626,7 @@ fn show_general_page(
     if let Some(ref st) = state.import_status {
         ui.label(st);
     }
+    imported_without_conflicts
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -6498,5 +6506,120 @@ mod tests {
             assert!(has_well, "{spec:?}: Cyber-HUD Tier 0 well bg missing");
             assert!(has_accent, "{spec:?}: Cyber-HUD header accent bar missing");
         }
+    }
+
+    #[test]
+    fn w19_t23_advanced_max_log_entries_preserves_valid_value_above_50k() {
+        let ctx = egui::Context::default();
+        let mut settings = AppSettings::default();
+        settings.advanced.log_max_entries = 250_000;
+        settings.validate_and_clamp();
+        assert_eq!(settings.advanced.log_max_entries, 250_000);
+
+        let mut state = PreferencesDialogState {
+            active_page: PrefsPage::Advanced,
+            ..Default::default()
+        };
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_preferences_dialog(
+                ui,
+                &mut state,
+                &mut settings,
+                &mut theme_ctl,
+                &mut cmds,
+                &cat,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            settings.advanced.log_max_entries, 250_000,
+            "Opening Advanced tab must not silently clamp valid log_max_entries (100..=500_000)"
+        );
+    }
+
+    #[test]
+    fn w19_t23_zero_conflict_aegisub_import_calls_apply_live_theme() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis_w19_t23_zero_conflict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        // Synthetic Aegisub config with 0 conflicts (only Audio Lead In differs).
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "Audio": { "Provider": "BestSource", "Lead": { "IN": 325 } },
+                "Video": { "Provider": "BestSource", "Default Zoom": 7 },
+                "Subtitle": {
+                    "Edit Box": { "Font Face": "HLouis Sans" },
+                    "Grid": { "Font Face": "HLouis Sans" }
+                }
+            }"#,
+        )
+        .expect("write");
+
+        let mut init_settings = AppSettings::default();
+        init_settings.appearance.theme_mode = ThemeMode::Dark;
+        let settings = Rc::new(RefCell::new(init_settings));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(PreferencesDialogState {
+            active_page: PrefsPage::General,
+            aegisub_config_path: cfg_path,
+            system_is_dark: Some(true),
+            ..Default::default()
+        }));
+        // Start ThemeController out-of-sync (Light) vs settings (Dark) so apply_live_theme has
+        // an immediately observable effect on theme_ctl.spec().
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Light,
+            FontConfig::default(),
+        )));
+        let cat = Catalog::for_locale(Locale::En);
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(820.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut t = t_ui.borrow_mut();
+                if !inited {
+                    t.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                let mut st = dlg_ui.borrow_mut();
+                let mut s = s_ui.borrow_mut();
+                let mut c = c_ui.borrow_mut();
+                let _ = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+            });
+        harness.run();
+        harness
+            .get_by_label("Import my Aegisub settings...")
+            .click();
+        harness.run();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            state.borrow().pending_aegisub_import.is_none(),
+            "0-conflict import must not open conflict modal"
+        );
+        assert_eq!(settings.borrow().audio.lead_in_ms, 325);
+        assert_eq!(
+            theme.borrow().spec(),
+            ThemeSpec::Dark,
+            "0-conflict Aegisub config import must call apply_live_theme"
+        );
     }
 }
