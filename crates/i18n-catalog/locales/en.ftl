@@ -748,6 +748,7 @@ btn-yes = Yes
 btn-no = No
 dlg-second-close-title = Unsaved Second Subtitle Changes
 dlg-second-close-msg = Save changes to '{ $name }' before closing?
+dlg-second-reference-msg = Save changes to '{ $name }' before switching to reference only?
 dlg-remembered-video-title = Open Video?
 dlg-remembered-video-msg = Open the video associated with this subtitle?
 dlg-unsaved-changes-title = Unsaved Changes

@@ -313,7 +313,7 @@ pub struct EditorApp {
     align_scratch: align_to_video::AlignScratch,
     /// Optional second subtitle controller (Mode A Reference only / Mode B Editable).
     pub second_sub: Option<second_sub::SecondSubController>,
-    /// Unsaved-changes confirmation prompt for closing the second subtitle.
+    /// Unsaved-changes prompt before closing, replacing or locking the second subtitle.
     pub second_sub_close_prompt_open: bool,
     pub(crate) pending_second_sub_action: Option<second_sub_bridge::PendingSecondSubAction>,
     pub(crate) second_sub_last_autosave_ns: u64,
@@ -1721,7 +1721,17 @@ impl EditorApp {
         self.autosave_queue.retain(|&(is_sec, _)| !is_sec);
     }
 
+    // The prompt and view belong to the outgoing main document, not to the video provider.
+    // A fresh ASS open stages its own view later, after the document has been installed.
+    fn clear_pending_project_video(&mut self) {
+        self.pending_remembered_video = None;
+        self.transport.pending_project_video_pos = None;
+        self.transport.pending_project_video_zoom = None;
+        self.transport.pending_project_video_target = None;
+    }
+
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
+        self.clear_pending_project_video();
         self.cancel_pending_autosaves();
         self.shell.last_autosave_ns = 0;
         self.second_sub_last_autosave_ns = 0;
@@ -2573,6 +2583,7 @@ impl EditorApp {
             self.shell.doc = doc;
             self.current_path = None;
             self.untitled_seq = self.untitled_seq.saturating_add(1);
+            self.clear_pending_project_video();
             self.cancel_pending_autosaves();
             self.clear_second_subtitle_state();
             if self.shell.script_name.is_empty()
@@ -2991,15 +3002,19 @@ impl EditorApp {
             .pending_second_sub_action
             .take()
             .unwrap_or(second_sub_bridge::PendingSecondSubAction::Close);
-        self.force_close_second_subtitle();
         match action {
-            second_sub_bridge::PendingSecondSubAction::Close => {}
+            second_sub_bridge::PendingSecondSubAction::ReferenceOnly => {
+                self.set_second_subtitle_mode(second_sub::SecondSubMode::ReferenceOnly);
+            }
+            second_sub_bridge::PendingSecondSubAction::Close => self.force_close_second_subtitle(),
             second_sub_bridge::PendingSecondSubAction::OpenFile => {
+                self.force_close_second_subtitle();
                 if let Err(err) = second_sub_bridge::open_second_sub_via_picker(self) {
                     self.notify_error(format!("Open second subtitle failed: {err}"));
                 }
             }
             second_sub_bridge::PendingSecondSubAction::OpenFromVideo => {
+                self.force_close_second_subtitle();
                 if let Err(err) = second_sub_bridge::open_second_sub_from_video(self) {
                     self.notify_error(format!("Open second subtitle from MKV failed: {err}"));
                 }
@@ -6417,6 +6432,7 @@ impl EditorApp {
         title: &str,
         msg: &str,
         size: egui::Vec2,
+        allow_discard: bool,
     ) -> UnsavedModalChoice {
         let mut choice = UnsavedModalChoice::None;
         let pal = self.shell.theme.palette();
@@ -6438,14 +6454,14 @@ impl EditorApp {
             pal,
             |ui| {
                 ui.label(msg);
-                let [save_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
-                    ui,
-                    [
-                        (save_lbl, true, true),
-                        (discard_lbl, true, false),
-                        (cancel_lbl, true, false),
-                    ],
-                );
+                let save = (save_lbl, true, true);
+                let cancel = (cancel_lbl, true, false);
+                let [save_c, disc_c, canc_c] = if allow_discard {
+                    ui_theme::dialog_footer_buttons(ui, [save, (discard_lbl, true, false), cancel])
+                } else {
+                    let [s, c] = ui_theme::dialog_footer_buttons(ui, [save, cancel]);
+                    [s, false, c]
+                };
                 let esc = ui.is_enabled()
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 if save_c {
@@ -6476,20 +6492,26 @@ impl EditorApp {
             .catalog
             .get("dlg-second-close-title")
             .unwrap_or("Unsaved Second Subtitle Changes");
-        let mut msg = String::new();
-        if !self
-            .shell
-            .catalog
-            .format_into("dlg-second-close-msg", &[("name", sec_name)], &mut msg)
-        {
-            msg = format!("Save changes to '{sec_name}' before closing?");
-        }
+        let switching = self.pending_second_sub_action
+            == Some(second_sub_bridge::PendingSecondSubAction::ReferenceOnly);
+        let msg = if switching {
+            self.shell
+                .format_catalog("dlg-second-reference-msg", &[("name", sec_name)], || {
+                    format!("Save changes to '{sec_name}' before switching to reference only?")
+                })
+        } else {
+            self.shell
+                .format_catalog("dlg-second-close-msg", &[("name", sec_name)], || {
+                    format!("Save changes to '{sec_name}' before closing?")
+                })
+        };
         let choice = self.show_unsaved_decision_modal(
             ctx,
             egui::Id::unique("hlouis_second_sub_close_modal"),
             title,
             &msg,
             egui::Vec2::new(420.0, 170.0),
+            !switching,
         );
         match choice {
             UnsavedModalChoice::Save => {
@@ -6682,6 +6704,7 @@ impl EditorApp {
             title,
             &prompt_msg,
             egui::Vec2::new(420.0, 175.0),
+            true,
         );
         match choice {
             UnsavedModalChoice::Save => {
@@ -11164,6 +11187,101 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             app.second_sub.as_ref().expect("second").mode,
             second_sub::SecondSubMode::ReferenceOnly
         );
+    }
+
+    fn w19_answer_second_prompt(app: &mut EditorApp, label: &str) {
+        use egui_kittest::kittest::Queryable as _;
+        assert!(app.second_sub_close_prompt_open);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(800.0, 600.0))
+            .with_accessibility_check(false)
+            .build_ui(|ui| {
+                if app.second_sub_close_prompt_open {
+                    app.show_second_sub_close_prompt(ui.ctx());
+                }
+            });
+        harness.run();
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+        drop(harness);
+        assert!(!app.second_sub_close_prompt_open);
+        assert!(app.pending_second_sub_action.is_none());
+    }
+
+    #[test]
+    fn w19_reference_only_protects_unsaved_second_until_save_and_keeps_it_open() {
+        use second_sub::{EditTarget, SecondSubMode, VideoSubTarget};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("second.ass");
+        fs::write(&path, W19_ASS).expect("write");
+        let mut app = w19_app(dir.path());
+        app.open_second_subtitle(&path).expect("open");
+        app.set_second_subtitle_mode(SecondSubMode::Editable);
+        app.set_second_subtitle_edit_target(EditTarget::Second);
+        app.set_second_subtitle_video_target(VideoSubTarget::Second);
+        app.second_sub
+            .as_mut()
+            .expect("second")
+            .doc
+            .amend_text(0, "edit", "keep this edit")
+            .expect("amend");
+
+        app.shell.execute_command("subtitle/second/mode_reference");
+        w19_frame(&mut app);
+        assert!(app.shell.second_sub_ui.editable);
+        assert!(app.shell.file_menu.second_sub_dirty);
+        assert!(!app.request_close());
+        w19_answer_second_prompt(&mut app, "Cancel");
+        let sec = app.second_sub.as_ref().expect("still open");
+        assert_eq!(sec.edit_target, EditTarget::Second);
+        assert_eq!(sec.video_target, VideoSubTarget::Second);
+        assert_eq!(sec.doc.effective_event_text(0), Some("keep this edit"));
+        assert_eq!(fs::read_to_string(&path).expect("untouched"), W19_ASS);
+        assert!(!app.request_close_second_subtitle());
+        w19_answer_second_prompt(&mut app, "Cancel");
+        app.execute_command("subtitle/second/open")
+            .expect("replace");
+        w19_answer_second_prompt(&mut app, "Cancel");
+
+        app.execute_command("subtitle/second/mode_reference")
+            .expect("switch");
+        w19_answer_second_prompt(&mut app, "Save");
+        let sec = app.second_sub.as_ref().expect("reference stays open");
+        assert_eq!(sec.mode, SecondSubMode::ReferenceOnly);
+        assert_eq!(sec.edit_target, EditTarget::Main);
+        assert_eq!(sec.video_target, VideoSubTarget::Main);
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.shell.second_sub_ui.editable);
+        assert!(
+            fs::read_to_string(&path)
+                .expect("saved")
+                .contains("keep this edit")
+        );
+        assert!(app.request_close_second_subtitle());
+    }
+
+    #[test]
+    fn w19_reference_only_cancelled_save_as_preserves_recovered_second() {
+        use second_sub::SecondSubMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(dir.path());
+        let dest = dir.path().join("recovered.ass");
+        app.recover_from_path_bytes(&dest, W19_ASS.as_bytes(), true);
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::new())));
+        app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+        w19_answer_second_prompt(&mut app, "Save");
+        assert!(app.second_sub_editable_by_recovery);
+        assert!(app.has_unsaved_changes());
+        assert!(app.shell.second_sub_ui.editable);
+        assert!(!dest.exists());
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+        app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+        w19_answer_second_prompt(&mut app, "Save");
+        let sec = app.second_sub.as_ref().expect("still open");
+        assert_eq!(sec.mode, SecondSubMode::ReferenceOnly);
+        assert_eq!(sec.path.as_deref(), Some(dest.as_path()));
+        assert!(fs::read_to_string(&dest).expect("saved").contains("Line"));
+        assert!(!app.has_unsaved_changes());
     }
 
     #[test]
