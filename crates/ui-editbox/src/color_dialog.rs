@@ -666,16 +666,16 @@ pub fn effective_channel_color_and_alpha(
 
 impl ColorDialogState {
     fn ensure_image_buffers(&mut self) {
-        if self.spec_2d_image.size != [SPECTRUM_2D_SIZE, SPECTRUM_2D_SIZE] {
+        if self.spec_2d_image.resolution() != [SPECTRUM_2D_SIZE, SPECTRUM_2D_SIZE] {
             self.spec_2d_image =
                 ColorImage::filled([SPECTRUM_2D_SIZE, SPECTRUM_2D_SIZE], Color32::BLACK);
             self.spec_2d_key = None;
         }
-        if self.spec_1d_image.size != [1, BAR_1D_HEIGHT] {
+        if self.spec_1d_image.resolution() != [1, BAR_1D_HEIGHT] {
             self.spec_1d_image = ColorImage::filled([1, BAR_1D_HEIGHT], Color32::BLACK);
             self.spec_1d_key = None;
         }
-        if self.alpha_image.size != [ALPHA_BAR_WIDTH, BAR_1D_HEIGHT] {
+        if self.alpha_image.resolution() != [ALPHA_BAR_WIDTH, BAR_1D_HEIGHT] {
             self.alpha_image = ColorImage::filled([ALPHA_BAR_WIDTH, BAR_1D_HEIGHT], Color32::BLACK);
             self.alpha_key = None;
         }
@@ -934,7 +934,8 @@ impl ColorDialogState {
                 let row_off = py * SPECTRUM_2D_SIZE;
                 for px in 0..SPECTRUM_2D_SIZE {
                     let x = px as f64 / denom;
-                    self.spec_2d_image.pixels[row_off + px] = self.sample_spectrum_rgb(x, y, cz);
+                    let col = self.sample_spectrum_rgb(x, y, cz);
+                    self.spec_2d_image.pixels_mut()[row_off + px] = col;
                 }
             }
             if let Some(ref mut tex) = self.spec_2d_tex {
@@ -971,7 +972,7 @@ impl ColorDialogState {
                     SpectrumMode::HsvH => self.sample_spectrum_rgb(1.0, 1.0, z),
                     _ => self.sample_spectrum_rgb(cx, cy, z),
                 };
-                self.spec_1d_image.pixels[py] = col;
+                self.spec_1d_image.pixels_mut()[py] = col;
             }
             if let Some(ref mut tex) = self.spec_1d_tex {
                 tex.set(self.spec_1d_image.clone(), TextureOptions::LINEAR);
@@ -1007,7 +1008,7 @@ impl ColorDialogState {
                             .round()
                             .clamp(0.0, 255.0) as u8
                     };
-                    self.alpha_image.pixels[row_off + px] =
+                    self.alpha_image.pixels_mut()[row_off + px] =
                         Color32::from_rgb(mix(rr), mix(gg), mix(bb));
                 }
             }

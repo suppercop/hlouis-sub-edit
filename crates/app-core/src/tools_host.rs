@@ -552,8 +552,8 @@ pub fn export_audio_clip_to_wav(
 }
 
 fn color_image_to_rgba(img: &egui::ColorImage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(img.pixels.len() * 4);
-    for px in &img.pixels {
+    let mut out = Vec::with_capacity(img.pixels().len() * 4);
+    for px in img.pixels() {
         out.extend_from_slice(&px.to_array());
     }
     out
@@ -590,7 +590,7 @@ fn read_fallback_frame_rgba(
             .then(|| {
                 video
                     .frame_image(frame)
-                    .filter(|im| im.size == expected_size)
+                    .filter(|im| im.resolution() == expected_size)
                     .map(|im| color_image_to_rgba(im))
             })
             .flatten()

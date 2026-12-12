@@ -29,7 +29,8 @@ pub(super) struct SpectrumResult {
     pub current: bool,
 }
 
-type WorkerOutput = (u64, TextureCacheKey, ColorImage, bool);
+type RawImage = ([usize; 2], Vec<egui::Color32>);
+type WorkerOutput = (u64, TextureCacheKey, RawImage, bool);
 
 struct Connection {
     tx: Sender<(u64, Job)>,
@@ -88,7 +89,7 @@ impl SpectrumWorker {
             *rev_guard = self.revision;
             if let Some(conn) = &self.connection {
                 while let Ok(stale) = conn.rx.try_recv() {
-                    push_recycled_color_buf(&conn.recycle_pool, stale.2.pixels);
+                    push_recycled_color_buf(&conn.recycle_pool, stale.2.1);
                 }
             }
         }
@@ -145,10 +146,10 @@ impl SpectrumWorker {
                     let delta = item.0.wrapping_sub(self.min_valid_revision);
                     if delta > 0 && delta < (1u64 << 63) {
                         if let Some(prev) = latest.replace(item) {
-                            push_recycled_color_buf(recycle_pool, prev.2.pixels);
+                            push_recycled_color_buf(recycle_pool, prev.2.1);
                         }
                     } else {
-                        push_recycled_color_buf(recycle_pool, item.2.pixels);
+                        push_recycled_color_buf(recycle_pool, item.2.1);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -161,11 +162,11 @@ impl SpectrumWorker {
                 }
             }
         }
-        let (revision, rendered_key, image, is_final) = latest?;
+        let (revision, rendered_key, (resolution, pixels), is_final) = latest?;
         self.displayed = Some(rendered_key);
         Some(SpectrumResult {
             key: rendered_key,
-            image,
+            image: ColorImage::new(resolution, pixels),
             current: is_final && revision == self.revision,
         })
     }
@@ -244,7 +245,7 @@ fn render_spec(
     pixels: &mut Vec<theme::Rgba8>,
     pcm: &mut Vec<i16>,
     recycle_pool: &Mutex<Vec<Vec<egui::Color32>>>,
-) -> Option<ColorImage> {
+) -> Option<RawImage> {
     let pixel_count = spec.width_px.checked_mul(spec.height_px)?;
     if pixel_count == 0 {
         return None;
@@ -283,11 +284,7 @@ fn render_spec(
             .iter()
             .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b)),
     );
-    Some(ColorImage {
-        size: [spec.width_px, spec.height_px],
-        source_size: egui::Vec2::new(spec.width_px as f32, spec.height_px as f32),
-        pixels: out_pixels,
-    })
+    Some(([spec.width_px, spec.height_px], out_pixels))
 }
 
 fn run(
@@ -348,7 +345,7 @@ fn run(
             ) {
                 if let Ok(rev_guard) = publish_lock.lock() {
                     if *rev_guard != revision {
-                        push_recycled_color_buf(recycle_pool, coarse_img.pixels);
+                        push_recycled_color_buf(recycle_pool, coarse_img.1);
                         continue;
                     }
                     if results
@@ -388,7 +385,7 @@ fn run(
         };
         if let Ok(rev_guard) = publish_lock.lock() {
             if *rev_guard != revision {
-                push_recycled_color_buf(recycle_pool, image.pixels);
+                push_recycled_color_buf(recycle_pool, image.1);
                 continue;
             }
             if results.send((revision, job.key, image, true)).is_err() {
@@ -572,7 +569,7 @@ mod tests {
             &ctx,
         );
         let res1 = wait_result(&mut worker, key1).expect("job 1 result");
-        assert!(res1.image.pixels.iter().any(|&p| p != bg));
+        assert!(res1.image.pixels().iter().any(|&p| p != bg));
 
         let key2 = dummy_key(16, 64, 0);
         worker.request(
@@ -597,7 +594,7 @@ mod tests {
             &ctx,
         );
         let res2 = wait_result(&mut worker, key2).expect("job 2 result");
-        assert!(res2.image.pixels.iter().all(|&p| p == bg));
+        assert!(res2.image.pixels().iter().all(|&p| p == bg));
     }
 
     #[test]
@@ -636,13 +633,13 @@ mod tests {
         let mut got_final = false;
         while Instant::now() < deadline {
             if let Some(res) = worker.poll(key) {
-                assert_eq!(res.image.size[1], 64);
+                assert_eq!(res.image.resolution()[1], 64);
                 if res.current {
-                    assert_eq!(res.image.size[0], 800);
+                    assert_eq!(res.image.resolution()[0], 800);
                     got_final = true;
                     break;
                 }
-                assert_eq!(res.image.size[0], 200);
+                assert_eq!(res.image.resolution()[0], 200);
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -970,7 +967,8 @@ mod tests {
         let ultra_res = wait_result(&mut worker, key_ultra).expect("2048-pt insane result");
 
         assert_ne!(
-            low_res.image.pixels, ultra_res.image.pixels,
+            low_res.image.pixels(),
+            ultra_res.image.pixels(),
             "Opus #12: 256-pt Regular vs 2048-pt Insane FFT quality must yield distinct spectrogram pixels"
         );
     }

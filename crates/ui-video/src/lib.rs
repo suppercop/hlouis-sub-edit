@@ -139,21 +139,22 @@ fn downscale_color_image(
     dst_w: usize,
     dst_h: usize,
 ) -> Option<std::sync::Arc<ColorImage>> {
-    let [src_w, src_h] = img.size;
-    if src_w == 0 || src_h == 0 || img.pixels.len() != src_w.checked_mul(src_h)? {
+    let [src_w, src_h] = img.resolution();
+    if src_w == 0 || src_h == 0 || img.pixels().len() != src_w.checked_mul(src_h)? {
         return None;
     }
     let x_map = downscale_src_x_map(src_w, dst_w)?;
     let sh = u128::try_from(src_h).ok()?;
     let dh = u128::try_from(dst_h.max(1)).ok()?;
     let mut pixels = Vec::with_capacity(dst_w.checked_mul(dst_h)?);
+    let src_pixels = img.pixels();
     for y in 0..dst_h {
         let sy = usize::try_from((u128::try_from(y).ok()? * sh) / dh)
             .ok()?
             .min(src_h.saturating_sub(1));
         let row_off = sy * src_w;
         for &sx in &x_map {
-            pixels.push(img.pixels[row_off + sx]);
+            pixels.push(src_pixels[row_off + sx]);
         }
     }
     Some(std::sync::Arc::new(ColorImage::new([dst_w, dst_h], pixels)))
@@ -166,8 +167,8 @@ fn prepare_frame_image(
 ) -> Option<std::sync::Arc<ColorImage>> {
     let _trace = perf_metrics::frame_trace::span("ui.rgba_prepare");
     if let Some(image) = supplier.frame_image(frame) {
-        if let Some((nw, nh)) = clamped_scaled_dims(image.size[0], image.size[1], max_texture_side)
-        {
+        let [w, h] = image.resolution();
+        if let Some((nw, nh)) = clamped_scaled_dims(w, h, max_texture_side) {
             return downscale_color_image(image, nw, nh);
         }
         return Some(std::sync::Arc::clone(image));
@@ -1348,12 +1349,12 @@ fn sample_frame_pixel_at_uv(rgba: &[u8], w: usize, h: usize, vu: f32, vv: f32) -
 
 #[inline]
 fn sample_color_image_at_uv(img: &ColorImage, vu: f32, vv: f32) -> Option<[u8; 4]> {
-    let [w, h] = img.size;
-    if img.pixels.len() != w.saturating_mul(h) {
+    let [w, h] = img.resolution();
+    if img.pixels().len() != w.saturating_mul(h) {
         return None;
     }
     let (px, py) = uv_to_pixel_coords(w, h, vu, vv)?;
-    Some(img.pixels[py * w + px].to_array())
+    Some(img.pixels()[py * w + px].to_array())
 }
 
 /// Samples a pixel `(px_rgba)` from either `supplier.frame_rgba`, `supplier.frame_image`, or the
@@ -1380,7 +1381,8 @@ fn sample_screen_uv_rgba(
         .or(cached_img)
         && let Some(px) = sample_color_image_at_uv(img, vu, vv)
     {
-        return Some((px, img.size[0], img.size[1]));
+        let [w, h] = img.resolution();
+        return Some((px, w, h));
     }
     if let Some(px) = supplier
         .sample_uv_rgba(vu, vv)
@@ -1455,7 +1457,8 @@ fn paint_eyedropper_loupe(
         let Some(px) = sample_color_image_at_uv(img, tex_u, tex_v) else {
             return;
         };
-        (px, img.size[0], img.size[1])
+        let [w, h] = img.resolution();
+        (px, w, h)
     } else {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let fw = state.display.video_w.round().max(1.0) as usize;
@@ -2915,6 +2918,7 @@ pub fn show_video_panel(
             let speed_text = format_speed_combo(state.playback_speed, &mut state.speed_buf);
             let speed_combo = egui::ComboBox::from_id_salt("video_playback_speed_combo")
                 .width(combo_w)
+                .height(260.0)
                 .selected_text(RichText::new(speed_text).size(11.0))
                 .show_ui(ui, |ui| {
                     let speed_spring_id = toolbar_id.with("video_playback_speed_popup_spring");
@@ -3523,13 +3527,14 @@ mod tests {
             total: 1,
         };
         let clamped = prepare_frame_image(&oversized, 0, 8192).expect("clamped image");
+        let [cw, ch] = clamped.resolution();
         assert!(
-            clamped.size[0] <= 8192 && clamped.size[1] <= 8192,
+            cw <= 8192 && ch <= 8192,
             "oversized RGBA frame must downscale within max_texture_side=8192, got {:?}",
-            clamped.size
+            [cw, ch]
         );
-        assert_eq!(clamped.size[0], 8192);
-        assert_eq!(clamped.size[1], 63);
+        assert_eq!(cw, 8192);
+        assert_eq!(ch, 63);
     }
 
     #[test]

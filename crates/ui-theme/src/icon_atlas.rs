@@ -1,7 +1,7 @@
 //! Lightweight 2x2-supersampled software rasterizer for crisp, cached 16 px / 200% DPI
 //! duotone toolbar and visual-tool icon atlases (`0` per-frame allocations once uploaded).
 
-use egui::{Color32, ColorImage, Vec2};
+use egui::{Color32, ColorImage};
 use std::f32::consts::TAU;
 use theme::{Palette, Rgba8};
 
@@ -204,13 +204,7 @@ impl IconAtlasBuilder {
     /// Consumes the builder and produces an [`egui::ColorImage`] ready for `ctx.load_texture`.
     #[must_use]
     pub fn into_color_image(self) -> ColorImage {
-        #[allow(clippy::cast_precision_loss)]
-        let source_size = Vec2::new(self.atlas_w as f32, self.atlas_h as f32);
-        ColorImage {
-            size: [self.atlas_w, self.atlas_h],
-            source_size,
-            pixels: self.pixels,
-        }
+        ColorImage::new([self.atlas_w, self.atlas_h], self.pixels)
     }
 }
 
@@ -745,7 +739,7 @@ mod tests {
         let semi_red = Color32::from_rgba_unmultiplied(255, 0, 0, 128);
         atlas.slot(0).fill_rect(2.0, 2.0, 14.0, 14.0, 0.0, semi_red);
         let img = atlas.into_color_image();
-        let center = img.pixels[8 * 16 + 8];
+        let center = img.pixels()[8 * 16 + 8];
         // Center pixel has coverage 1.0, so it must match `semi_red` (r ~ 128, a ~ 128),
         // not double-premultiplied (r ~ 64).
         assert!((i32::from(center.r()) - i32::from(semi_red.r())).abs() <= 2);
@@ -761,8 +755,8 @@ mod tests {
             .slot(0)
             .fill_rect(6.0, 6.0, 10.0, 10.0, 10.0, Color32::WHITE);
         let img = atlas.into_color_image();
-        assert_eq!(img.pixels[5 * 16 + 5].a(), 0);
-        assert!(img.pixels[8 * 16 + 8].a() > 200);
+        assert_eq!(img.pixels()[5 * 16 + 5].a(), 0);
+        assert!(img.pixels()[8 * 16 + 8].a() > 200);
     }
 
     #[test]
@@ -772,7 +766,7 @@ mod tests {
         atlas.slot(0).stroke_ellipse(8.0, 8.0, 5.0, 5.0, 1.5, semi);
         let img = atlas.into_color_image();
         // No pixel on a single-pass semi-transparent arc may exceed the source alpha.
-        assert!(img.pixels.iter().all(|p| p.a() <= semi.a() + 1));
+        assert!(img.pixels().iter().all(|p| p.a() <= semi.a() + 1));
 
         let uv = slot_uv(99, 2);
         assert!(uv.max.x <= 1.0 + f32::EPSILON);
@@ -800,7 +794,7 @@ mod tests {
             s.fill_rect(2.0, 2.0, 14.0, 14.0, 0.0, Color32::TRANSPARENT);
         }
         let img = atlas.into_color_image();
-        assert!(img.pixels.iter().all(|&p| p == Color32::TRANSPARENT));
+        assert!(img.pixels().iter().all(|&p| p == Color32::TRANSPARENT));
     }
 
     #[test]
@@ -818,9 +812,9 @@ mod tests {
         }
         let img = atlas.into_color_image();
         // Verify key interior and corner pixels are populated accurately.
-        assert_eq!(img.pixels[0], Color32::TRANSPARENT);
-        assert_eq!(img.pixels[16 * 32 + 16], fg);
-        assert!(img.pixels.contains(&accent));
+        assert_eq!(img.pixels()[0], Color32::TRANSPARENT);
+        assert_eq!(img.pixels()[16 * 32 + 16], fg);
+        assert!(img.pixels().contains(&accent));
     }
 
     #[test]
@@ -833,7 +827,7 @@ mod tests {
             .slot(1)
             .fill_rect(0.0, 0.0, 16.0, 16.0, 0.0, Color32::WHITE);
         let img = atlas.into_color_image();
-        assert_eq!(img.size, [72, 24]);
+        assert_eq!(img.resolution(), [72, 24]);
 
         // Every cell border pixel within `pad_px = 2` around slot 1 must be strictly transparent.
         for y in 0..24 {
@@ -841,14 +835,14 @@ mod tests {
                 let is_pad = !(26..46).contains(&x) || !(2..22).contains(&y);
                 if is_pad {
                     assert_eq!(
-                        img.pixels[y * 72 + x],
+                        img.pixels()[y * 72 + x],
                         Color32::TRANSPARENT,
                         "pad border pixel ({x},{y}) leaked"
                     );
                 }
             }
         }
-        assert_eq!(img.pixels[12 * 72 + 36], Color32::WHITE);
+        assert_eq!(img.pixels()[12 * 72 + 36], Color32::WHITE);
 
         let uv = slot_uv_inset(1, 3, 24);
         assert!((uv.min.x - (24.5 / 72.0)).abs() < 1e-6);
@@ -865,9 +859,9 @@ mod tests {
             .slot(4)
             .fill_rect(2.0, 2.0, 14.0, 14.0, 1.0, Color32::WHITE);
         let img = atlas.into_color_image();
-        assert_eq!(img.size, [48, 72]);
-        assert_eq!(img.pixels[60 * 48 + 12], Color32::WHITE);
-        assert_eq!(img.pixels[12 * 48 + 12], Color32::TRANSPARENT);
+        assert_eq!(img.resolution(), [48, 72]);
+        assert_eq!(img.pixels()[60 * 48 + 12], Color32::WHITE);
+        assert_eq!(img.pixels()[12 * 48 + 12], Color32::TRANSPARENT);
 
         let uv = slot_uv_grid_inset(4, 5, 2, 24);
         assert!((uv.min.x - (0.5 / 48.0)).abs() < 1e-6);
@@ -885,15 +879,15 @@ mod tests {
             .fill_star(8.0, 8.0, 4.0, 4.0 * 0.381_966, gold);
         let img = atlas.into_color_image();
         // Center must be solidly filled.
-        assert_eq!(img.pixels[16 * 32 + 16], gold);
+        assert_eq!(img.pixels()[16 * 32 + 16], gold);
         // Upper vertical star arm (row 12 = y ~ 6.25, ~2 px wide) must be solidly filled, while
         // far corners (0, 0) remain transparent.
-        assert_eq!(img.pixels[0], Color32::TRANSPARENT);
-        assert!(img.pixels[12 * 32 + 15].a() > 200);
-        assert!(img.pixels[12 * 32 + 16].a() > 200);
+        assert_eq!(img.pixels()[0], Color32::TRANSPARENT);
+        assert!(img.pixels()[12 * 32 + 15].a() > 200);
+        assert!(img.pixels()[12 * 32 + 16].a() > 200);
         // Horizontal mirror symmetry around x=16 (col 15 vs col 16 at sample row 14).
-        let left_a = img.pixels[14 * 32 + 10].a();
-        let right_a = img.pixels[14 * 32 + 21].a();
+        let left_a = img.pixels()[14 * 32 + 10].a();
+        let right_a = img.pixels()[14 * 32 + 21].a();
         assert!(left_a.abs_diff(right_a) <= 2);
     }
 

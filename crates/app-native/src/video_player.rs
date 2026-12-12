@@ -136,7 +136,7 @@ impl ReadyFrame {
         if self.rgba.is_empty()
             && let Some(image) = &self.preview_image
         {
-            return bytemuck::cast_slice(&image.pixels);
+            return bytemuck::cast_slice(image.pixels());
         }
         &self.rgba
     }
@@ -151,8 +151,10 @@ impl ReadyFrame {
         {
             return Some(vec);
         }
-        let image = Arc::into_inner(self.preview_image?)?;
-        Some(bytemuck::allocation::cast_vec(image.pixels))
+        // `egui 0.38` encapsulates `ColorImage::pixels` without `into_pixels`, so
+        // preview-image-only frames cannot unwrap their backing `Vec<u8>`.
+        let _ = self.preview_image;
+        None
     }
 }
 

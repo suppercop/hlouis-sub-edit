@@ -19,7 +19,7 @@ ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
 criterion.workspace = true
-egui_kittest = "0.37.0"
+egui_kittest = "0.38.0"
 tempfile = "3.14"
 
 [[bench]]

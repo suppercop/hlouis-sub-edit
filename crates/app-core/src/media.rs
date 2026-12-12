@@ -317,8 +317,8 @@ pub trait VideoProvider {
             return Some([slice[0], slice[1], slice[2], slice[3]]);
         }
         if let Some(img) = self.frame_image(frame) {
-            let [iw, ih] = img.size;
-            if iw > 0 && ih > 0 && img.pixels.len() == iw.saturating_mul(ih) {
+            let [iw, ih] = img.resolution();
+            if iw > 0 && ih > 0 && img.pixels().len() == iw.saturating_mul(ih) {
                 #[allow(clippy::cast_possible_truncation)]
                 let ipx = usize::try_from((u.clamp(0.0, 0.999_999) * iw as f64).floor() as i64)
                     .unwrap_or(iw - 1)
@@ -327,7 +327,10 @@ pub trait VideoProvider {
                 let ipy = usize::try_from((v.clamp(0.0, 0.999_999) * ih as f64).floor() as i64)
                     .unwrap_or(ih - 1)
                     .min(ih - 1);
-                return img.pixels.get(ipy * iw + ipx).map(egui::Color32::to_array);
+                return img
+                    .pixels()
+                    .get(ipy * iw + ipx)
+                    .map(egui::Color32::to_array);
             }
         }
         let raw = self.raw_frame_rgba(frame)?;

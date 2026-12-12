@@ -373,12 +373,12 @@ mod tests {
     use theme::{BaseTheme, ThemeSpec};
 
     fn extract_slot_pixels(img: &ColorImage, slot: usize, slot_px: usize) -> Vec<Color32> {
-        let atlas_w = img.size[0];
+        let atlas_w = img.resolution()[0];
         let mut out = Vec::with_capacity(slot_px * slot_px);
         let x0 = slot * slot_px;
         for y in 0..slot_px {
             let row = y * atlas_w + x0;
-            out.extend_from_slice(&img.pixels[row..row + slot_px]);
+            out.extend_from_slice(&img.pixels()[row..row + slot_px]);
         }
         out
     }
@@ -403,7 +403,10 @@ mod tests {
             let pal = theme::palette(spec);
             for slot_px in dpis {
                 let atlas = build_file_menu_icon_atlas(slot_px, &pal);
-                assert_eq!(atlas.size, [slot_px * FILE_MENU_ICON_COUNT, slot_px]);
+                assert_eq!(
+                    atlas.resolution(),
+                    [slot_px * FILE_MENU_ICON_COUNT, slot_px]
+                );
 
                 let mut seen: HashSet<Vec<Color32>> = HashSet::with_capacity(FILE_MENU_ICON_COUNT);
                 for icon in FileMenuIcon::ALL {
@@ -438,7 +441,8 @@ mod tests {
             let single_img = single.into_color_image();
             let atlas_slot = extract_slot_pixels(&full_atlas, icon.slot_index(), slot_px);
             assert_eq!(
-                single_img.pixels, atlas_slot,
+                single_img.pixels(),
+                atlas_slot,
                 "toolbar helper diverged from atlas for {icon:?}"
             );
         }

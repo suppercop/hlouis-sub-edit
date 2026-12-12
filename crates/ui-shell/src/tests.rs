@@ -4067,9 +4067,9 @@ fn w14_ui_shell_bulk_selection_auto_macro_and_mkv_status() {
             .is_some_and(|p| p.cancel_requested)
     );
 
-    // Clearing auto_running_macro leaves no idle repaints.
+    // Clearing auto_running_macro settles cleanly and leaves no idle repaints.
     shell_rc2.borrow_mut().auto_running_macro = None;
-    h2.run_steps(2);
+    h2.run();
     assert!(
         !h2.ctx.has_requested_repaint(),
         "no idle repaints after macro ends"
@@ -5312,16 +5312,15 @@ fn w18_12_main_toolbar_27_icons_7_clusters_and_sparse_menus() {
     for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
         let pal = theme::palette(spec);
         let atlas = toolbar::build_toolbar_icon_atlas(28, &pal);
-        assert_eq!(atlas.size, [32 * toolbar::TOOLBAR_ATLAS_SLOTS, 32]);
+        assert_eq!(atlas.resolution(), [32 * toolbar::TOOLBAR_ATLAS_SLOTS, 32]);
+        let atlas_w = atlas.resolution()[0];
         let mut seen: HashSet<Vec<egui::Color32>> =
             HashSet::with_capacity(toolbar::TOOLBAR_ATLAS_SLOTS);
         for slot in 0..toolbar::TOOLBAR_ATLAS_SLOTS {
             let mut px = Vec::with_capacity(32 * 32);
             let x0 = slot * 32;
             for y in 0..32 {
-                px.extend_from_slice(
-                    &atlas.pixels[y * atlas.size[0] + x0..y * atlas.size[0] + x0 + 32],
-                );
+                px.extend_from_slice(&atlas.pixels()[y * atlas_w + x0..y * atlas_w + x0 + 32]);
             }
             assert!(px.iter().any(|c| c.a() > 0), "toolbar slot {slot} empty");
             assert!(seen.insert(px), "toolbar slot {slot} duplicated");
@@ -5635,13 +5634,19 @@ fn w17_01_h08_04_video_zoom_hidpi_1_to_1_fit_pan_and_step_floor() {
     let mut rects_by_ppp = Vec::new();
     for ppp in [1.0_f32, 2.0_f32] {
         let ctx = egui::Context::default();
-        ctx.set_pixels_per_point(ppp);
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
-                ..Default::default()
-            },
-            |ui| shell.show(ui, Some(&vid), None, &ZeroClock),
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let mut out = ctx.run_ui(raw, |ui| shell.show(ui, Some(&vid), None, &ZeroClock));
+        assert!(
+            (ctx.pixels_per_point() - ppp).abs() < 1e-3,
+            "expected native_pixels_per_point {ppp}, got {}",
+            ctx.pixels_per_point()
         );
         out.textures_delta.clear();
         rects_by_ppp.push(shell.last_pane_rects.video.expect("video pane rect"));
