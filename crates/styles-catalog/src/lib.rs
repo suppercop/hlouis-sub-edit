@@ -381,9 +381,18 @@ pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), St
     fs::create_dir_all(catalog_dir)?;
     let path = catalog_dir.join(format!("{}.sty", catalog.name));
     let seq = CAT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let short_stem = if catalog.name.len() > 160 {
+        let mut cut = 64.min(catalog.name.len());
+        while cut > 0 && !catalog.name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &catalog.name[..cut]
+    } else {
+        catalog.name.as_str()
+    };
     let tmp = catalog_dir.join(format!(
         ".{}.sty.tmp-{}-{seq}",
-        catalog.name,
+        short_stem,
         std::process::id()
     ));
     let bytes = catalog.serialize_sty();
@@ -394,13 +403,14 @@ pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), St
             .open(&tmp)?;
         f.write_all(bytes.as_bytes())?;
         f.sync_all()?;
+        drop(f);
         Ok(())
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(StylesCatalogError::Io(err));
     }
-    if let Err(err) = fs::rename(&tmp, &path) {
+    if let Err(err) = autosave::rename_replacing_with_retry(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(StylesCatalogError::Io(err));
     }

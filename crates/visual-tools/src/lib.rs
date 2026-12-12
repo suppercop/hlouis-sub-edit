@@ -96,6 +96,10 @@ pub struct CoordTransform {
     pub zoom: f64,
     /// Vertical display zoom factor (screen pixels per video pixel).
     pub zoom_y: f64,
+    /// Mirrors horizontal video/script axes inside the display rect (`u -> 1 - u`).
+    pub flip_h: bool,
+    /// Mirrors vertical video/script axes inside the display rect (`v -> 1 - v`).
+    pub flip_v: bool,
 }
 
 impl CoordTransform {
@@ -111,6 +115,8 @@ impl CoordTransform {
             viewport_offset: Vec2::new(0.0, 0.0),
             zoom,
             zoom_y: zoom,
+            flip_h: false,
+            flip_v: false,
         }
     }
 
@@ -124,16 +130,27 @@ impl CoordTransform {
         self
     }
 
+    /// Sets horizontal and vertical display axis mirroring flags.
+    #[inline]
+    #[must_use]
+    pub const fn with_flip(mut self, flip_h: bool, flip_v: bool) -> Self {
+        self.flip_h = flip_h;
+        self.flip_v = flip_v;
+        self
+    }
+
     /// Converts a script-space coordinate to screen pixels.
     #[inline]
     #[must_use]
     pub fn script_to_screen(&self, p: Vec2) -> Vec2 {
         let zx = self.zoom.max(1e-6);
         let zy = self.zoom_y.max(1e-6);
-        let sx =
-            self.viewport_offset.x + p.x * (self.video_w.max(1.0) * zx / self.play_res_x.max(1.0));
-        let sy =
-            self.viewport_offset.y + p.y * (self.video_h.max(1.0) * zy / self.play_res_y.max(1.0));
+        let rx = self.play_res_x.max(1.0);
+        let ry = self.play_res_y.max(1.0);
+        let px = if self.flip_h { rx - p.x } else { p.x };
+        let py = if self.flip_v { ry - p.y } else { p.y };
+        let sx = self.viewport_offset.x + px * (self.video_w.max(1.0) * zx / rx);
+        let sy = self.viewport_offset.y + py * (self.video_h.max(1.0) * zy / ry);
         if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
@@ -187,7 +204,9 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new(ox + p.x * (vw * zx / rx), oy + p.y * (vh * zy / ry))
+        let px = if self.flip_h { rx - p.x } else { p.x };
+        let py = if self.flip_v { ry - p.y } else { p.y };
+        Vec2::new(ox + px * (vw * zx / rx), oy + py * (vh * zy / ry))
     }
 
     /// Converts a screen pixel coordinate to script coordinates.
@@ -196,10 +215,12 @@ impl CoordTransform {
     pub fn screen_to_script(&self, p: Vec2) -> Vec2 {
         let zx = self.zoom.max(1e-6);
         let zy = self.zoom_y.max(1e-6);
-        let sx = (p.x - self.viewport_offset.x)
-            * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * zx));
-        let sy = (p.y - self.viewport_offset.y)
-            * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * zy));
+        let rx = self.play_res_x.max(1.0);
+        let ry = self.play_res_y.max(1.0);
+        let raw_x = (p.x - self.viewport_offset.x) * (rx / (self.video_w.max(1.0) * zx));
+        let raw_y = (p.y - self.viewport_offset.y) * (ry / (self.video_h.max(1.0) * zy));
+        let sx = if self.flip_h { rx - raw_x } else { raw_x };
+        let sy = if self.flip_v { ry - raw_y } else { raw_y };
         if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
@@ -253,7 +274,11 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new((p.x - ox) * (rx / (vw * zx)), (p.y - oy) * (ry / (vh * zy)))
+        let raw_x = (p.x - ox) * (rx / (vw * zx));
+        let raw_y = (p.y - oy) * (ry / (vh * zy));
+        let sx = if self.flip_h { rx - raw_x } else { raw_x };
+        let sy = if self.flip_v { ry - raw_y } else { raw_y };
+        Vec2::new(sx, sy)
     }
 
     /// Converts a screen pixel coordinate to video pixels (for Cross tool readout).
@@ -262,8 +287,18 @@ impl CoordTransform {
     pub fn screen_to_video(&self, p: Vec2) -> Vec2 {
         let izx = 1.0 / self.zoom.max(1e-6);
         let izy = 1.0 / self.zoom_y.max(1e-6);
-        let vx = (p.x - self.viewport_offset.x) * izx;
-        let vy = (p.y - self.viewport_offset.y) * izy;
+        let unflipped_x = (p.x - self.viewport_offset.x) * izx;
+        let unflipped_y = (p.y - self.viewport_offset.y) * izy;
+        let vx = if self.flip_h {
+            self.video_w.max(1.0) - unflipped_x
+        } else {
+            unflipped_x
+        };
+        let vy = if self.flip_v {
+            self.video_h.max(1.0) - unflipped_y
+        } else {
+            unflipped_y
+        };
         if (vx + vy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(vx, vy)
         } else {
@@ -289,6 +324,16 @@ impl CoordTransform {
             } else {
                 1.0
             };
+        let vw = if self.video_w.is_finite() {
+            self.video_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if self.video_h.is_finite() {
+            self.video_h.max(1.0)
+        } else {
+            1.0
+        };
         let ox = if self.viewport_offset.x.is_finite() {
             self.viewport_offset.x
         } else {
@@ -299,7 +344,19 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new((p.x - ox) * izx, (p.y - oy) * izy)
+        let unflipped_x = (p.x - ox) * izx;
+        let unflipped_y = (p.y - oy) * izy;
+        let vx = if self.flip_h {
+            vw - unflipped_x
+        } else {
+            unflipped_x
+        };
+        let vy = if self.flip_v {
+            vh - unflipped_y
+        } else {
+            unflipped_y
+        };
+        Vec2::new(vx, vy)
     }
 }
 
@@ -923,6 +980,8 @@ mod tests {
             viewport_offset: Vec2::new(10.0, 20.0),
             zoom: 0.5,
             zoom_y: 0.5,
+            flip_h: false,
+            flip_v: false,
         };
         let s = tf.script_to_screen(Vec2::new(100.0, 200.0));
         assert_eq!(s, Vec2::new(60.0, 120.0));
@@ -1007,6 +1066,8 @@ mod tests {
             viewport_offset: Vec2::new(10.0, 20.0),
             zoom: f64::NAN,
             zoom_y: f64::NAN,
+            flip_h: false,
+            flip_v: false,
         };
         let p = Vec2::new(100.0, 200.0);
         assert_eq!(tf.script_to_screen(p), tf.script_to_screen_sanitized(p));

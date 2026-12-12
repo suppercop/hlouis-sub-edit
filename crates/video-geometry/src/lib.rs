@@ -508,20 +508,26 @@ impl VideoDisplayState {
     #[must_use]
     pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
         let (rect, _, _, vw, vh, scale) = self.video_rect_fast();
-        let (zoom, zoom_y) = match (self.aspect_mode, self.rotation) {
+        let (video_w, video_h, zoom, zoom_y) = match (self.aspect_mode, self.rotation) {
             (AspectRatioMode::Default, Rotation::Deg0 | Rotation::Deg180) => {
-                (self.sar * scale, scale)
+                (vw, vh, self.sar * scale, scale)
             }
-            _ => (rect.w / vw, rect.h / vh),
+            (AspectRatioMode::Default, Rotation::Deg90 | Rotation::Deg270) => {
+                (vh, vw, scale, self.sar * scale)
+            }
+            (_, Rotation::Deg0 | Rotation::Deg180) => (vw, vh, rect.w / vw, rect.h / vh),
+            (_, Rotation::Deg90 | Rotation::Deg270) => (vh, vw, rect.w / vh, rect.h / vw),
         };
         CoordTransform {
             play_res_x,
             play_res_y,
-            video_w: vw,
-            video_h: vh,
+            video_w,
+            video_h,
             viewport_offset: Vec2::new(rect.x, rect.y),
             zoom,
             zoom_y,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
         }
     }
 }

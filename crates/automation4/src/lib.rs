@@ -30,6 +30,7 @@ pub use host::{
     AutomationSandboxPolicy, AutomationScriptInfo, AutomationVideoContext, BackgroundMacroEvent,
     BackgroundMacroRunner, FilterOutcome, MacroProgressSnapshot, MacroRunContext, MacroSession,
     TextExtentsFactory, default_exe_automation_dir, default_user_automation_dir,
+    reap_join_handle_nonblocking,
 };
 pub use stdlib::clean_ass_tags;
 pub use subs::SubsState;

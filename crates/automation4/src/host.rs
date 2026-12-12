@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ass_core::ScriptFile;
@@ -64,24 +64,74 @@ pub struct AutomationVideoContext {
     pub keyframes: Vec<i64>,
 }
 
+#[inline]
+fn cfr_ms_from_frame(frame: i64, fps_num: u32, fps_den: u32) -> i64 {
+    let num = i128::from(fps_num.max(1));
+    let den = i128::from(fps_den.max(1));
+    let res = (i128::from(frame) * den * 1000 + num / 2) / num;
+    i64::try_from(res).unwrap_or(if res < 0 { i64::MIN } else { i64::MAX })
+}
+
+#[inline]
+fn cfr_frame_from_ms(ms: i64, fps_num: u32, fps_den: u32) -> i64 {
+    if ms < 0 {
+        return 0;
+    }
+    let num = i128::from(fps_num.max(1));
+    let den = i128::from(fps_den.max(1));
+    let res = ((i128::from(ms) + 1) * num - 1 - num / 2)
+        .div_euclid(den * 1000)
+        .max(0);
+    i64::try_from(res).unwrap_or(i64::MAX)
+}
+
+fn nominal_fps_from_frame_times(frame_times_ms: &[i64]) -> (u32, u32) {
+    if frame_times_ms.len() >= 2 {
+        let first = frame_times_ms[0];
+        let last = frame_times_ms[frame_times_ms.len() - 1];
+        let span_ms = last.saturating_sub(first).max(1);
+        let frames = u128::try_from(frame_times_ms.len() - 1).unwrap_or(1);
+        let num = u32::try_from(
+            (frames * 1_000_000 / u128::from(span_ms.cast_unsigned()))
+                .clamp(1, u128::from(u32::MAX)),
+        )
+        .unwrap_or(24_000);
+        (num, 1_000)
+    } else {
+        (24_000, 1_001)
+    }
+}
+
 impl AutomationVideoContext {
+    fn effective_fps(&self) -> (u32, u32) {
+        if self.fps_num > 0 && self.fps_den > 0 {
+            (self.fps_num, self.fps_den)
+        } else if self.frame_times_ms.len() >= 2 {
+            nominal_fps_from_frame_times(&self.frame_times_ms)
+        } else {
+            (self.fps_num.max(1), self.fps_den.max(1))
+        }
+    }
+
     #[must_use]
     pub fn frame_from_ms(&self, ms: i64) -> i64 {
         if ms < 0 {
             return 0;
         }
         if !self.frame_times_ms.is_empty() {
+            let last_idx = self.frame_times_ms.len() - 1;
+            let last_t = self.frame_times_ms[last_idx];
+            if ms > last_t {
+                let (num, den) = self.effective_fps();
+                let delta_frames = cfr_frame_from_ms(ms.saturating_sub(last_t), num, den);
+                let last_i64 = i64::try_from(last_idx).unwrap_or(i64::MAX);
+                return last_i64.saturating_add(delta_frames);
+            }
             let idx = self.frame_times_ms.partition_point(|&t| t <= ms);
-            return i64::try_from(idx.saturating_sub(1)).unwrap_or(0);
+            return i64::try_from(idx.saturating_sub(1)).unwrap_or(i64::MAX);
         }
-        let num = i64::from(self.fps_num.max(1));
-        let den = i64::from(self.fps_den.max(1));
-        (ms.saturating_add(1)
-            .saturating_mul(num)
-            .saturating_sub(1)
-            .saturating_sub(num / 2))
-        .div_euclid(den.saturating_mul(1000))
-        .max(0)
+        let (num, den) = self.effective_fps();
+        cfr_frame_from_ms(ms, num, den)
     }
 
     #[must_use]
@@ -90,18 +140,20 @@ impl AutomationVideoContext {
             return 0;
         }
         if !self.frame_times_ms.is_empty() {
-            let idx = usize::try_from(frame)
-                .unwrap_or(0)
-                .min(self.frame_times_ms.len().saturating_sub(1));
-            return self.frame_times_ms[idx];
+            if let Ok(idx) = usize::try_from(frame)
+                && let Some(&t) = self.frame_times_ms.get(idx)
+            {
+                return t;
+            }
+            let last_idx = self.frame_times_ms.len() - 1;
+            let last_t = self.frame_times_ms[last_idx];
+            let (num, den) = self.effective_fps();
+            let last_i64 = i64::try_from(last_idx).unwrap_or(i64::MAX);
+            let delta_frames = frame.saturating_sub(last_i64);
+            return last_t.saturating_add(cfr_ms_from_frame(delta_frames, num, den));
         }
-        let num = i64::from(self.fps_num.max(1));
-        let den = i64::from(self.fps_den.max(1));
-        (frame
-            .saturating_mul(den)
-            .saturating_mul(1000)
-            .saturating_add(num / 2))
-            / num
+        let (num, den) = self.effective_fps();
+        cfr_ms_from_frame(frame, num, den)
     }
 }
 
@@ -936,6 +988,32 @@ impl BackgroundMacroRunner {
     }
 }
 
+/// Joins `handle` immediately if the thread has already finished; otherwise hands it off to
+/// a single lazily-started background reaper thread so the caller (e.g. UI thread `Drop`)
+/// never sleeps or spins while still ensuring the OS thread handle is reaped.
+pub fn reap_join_handle_nonblocking(handle: std::thread::JoinHandle<()>) {
+    static REAPER_TX: OnceLock<Option<std::sync::mpsc::Sender<std::thread::JoinHandle<()>>>> =
+        OnceLock::new();
+    if handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    let tx = REAPER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<std::thread::JoinHandle<()>>();
+        let spawned = std::thread::Builder::new()
+            .name("auto4-thread-reaper".to_owned())
+            .spawn(move || {
+                while let Ok(worker) = rx.recv() {
+                    let _ = worker.join();
+                }
+            });
+        spawned.ok().map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(handle);
+    }
+}
+
 impl Drop for BackgroundMacroRunner {
     fn drop(&mut self) {
         self.request_cancel();
@@ -945,13 +1023,7 @@ impl Drop for BackgroundMacroRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(handle) = handle {
-            let deadline = std::time::Instant::now() + Duration::from_millis(250);
-            while !handle.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+            reap_join_handle_nonblocking(handle);
         }
     }
 }

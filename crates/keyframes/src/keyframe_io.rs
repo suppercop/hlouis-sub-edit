@@ -140,12 +140,28 @@ fn is_qpfile_kind(tok: &str) -> bool {
     matches!(tok, "I" | "i" | "K" | "k" | "P" | "p" | "B" | "b")
 }
 
+#[inline]
+fn is_inline_comment(tok: &str) -> bool {
+    tok.starts_with('#') || tok.starts_with(';')
+}
+
 fn is_qpfile_line(trimmed: &str) -> bool {
     let mut parts = trimmed.split_whitespace();
     let (Some(frame_tok), Some(kind_tok)) = (parts.next(), parts.next()) else {
         return false;
     };
-    frame_tok.parse::<u32>().is_ok() && is_qpfile_kind(kind_tok)
+    if frame_tok.parse::<u32>().is_err() || !is_qpfile_kind(kind_tok) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(tok) if is_inline_comment(tok) => true,
+        Some(tok) if tok.parse::<i32>().is_ok() => match parts.next() {
+            None => true,
+            Some(rest) => is_inline_comment(rest),
+        },
+        Some(_) => false,
+    }
 }
 
 fn is_plain_frame_line(trimmed: &str) -> bool {
@@ -370,6 +386,24 @@ fn parse_qpfile(body: &str) -> Result<(Vec<u32>, bool), KeyframeError> {
                 line: idx + 1,
                 message: format!("invalid qpfile frame type `{kind_tok}`"),
             });
+        }
+        if let Some(third) = parts.next()
+            && !is_inline_comment(third)
+        {
+            if third.parse::<i32>().is_err() {
+                return Err(KeyframeError::InvalidKeyframeLine {
+                    line: idx + 1,
+                    message: format!("invalid qpfile quantizer `{third}`"),
+                });
+            }
+            if let Some(rest) = parts.next()
+                && !is_inline_comment(rest)
+            {
+                return Err(KeyframeError::InvalidKeyframeLine {
+                    line: idx + 1,
+                    message: format!("unexpected trailing token `{rest}` in qpfile"),
+                });
+            }
         }
         if matches!(kind_tok, "I" | "i" | "K" | "k") {
             if let Some(p) = prev

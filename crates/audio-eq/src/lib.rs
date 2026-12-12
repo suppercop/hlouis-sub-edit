@@ -406,6 +406,7 @@ pub struct GraphicEq {
     auto_headroom: bool,
     sample_rate: u32,
     max_channels: usize,
+    active_channels: usize,
 
     target_gains_db: [f32; BAND_COUNT],
     cur_coeffs: [BiquadCoeffs; BAND_COUNT],
@@ -444,6 +445,7 @@ impl GraphicEq {
             auto_headroom: true,
             sample_rate: sr,
             max_channels: ch,
+            active_channels: 0,
             target_gains_db: [0.0; BAND_COUNT],
             cur_coeffs: [BiquadCoeffs::UNITY; BAND_COUNT],
             target_coeffs: [BiquadCoeffs::UNITY; BAND_COUNT],
@@ -472,18 +474,28 @@ impl GraphicEq {
     /// allocation-free.
     pub fn prepare(&mut self, sample_rate: u32, channels: usize) {
         let sr = sample_rate.max(1);
+        let mut need_reset = false;
         if channels > self.max_channels {
             self.max_channels = channels;
             self.states
                 .resize(BAND_COUNT * self.max_channels, BiquadState::default());
             // Row stride `max_channels` changed; clear delay lines so bands never read stale
             // state from a different band's old stride.
-            self.reset_states();
+            need_reset = true;
+        }
+        if channels != self.active_channels {
+            if self.active_channels != 0 {
+                need_reset = true;
+            }
+            self.active_channels = channels;
         }
         if sr != self.sample_rate {
             self.sample_rate = sr;
-            self.reset_states();
+            need_reset = true;
             self.recompute_immediate();
+        }
+        if need_reset {
+            self.reset_states();
         }
     }
 
@@ -966,28 +978,45 @@ impl GraphicEq {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn handle_format_change(&mut self, sample_rate: u32, channels: usize) {
+        if channels > self.max_channels {
+            // Fallback only if caller exceeds pre-allocated max_channels without calling prepare().
+            self.prepare(sample_rate, channels);
+            return;
+        }
+        let mut need_reset = false;
+        if channels != self.active_channels {
+            if self.active_channels != 0 {
+                need_reset = true;
+            }
+            self.active_channels = channels;
+        }
+        if sample_rate != self.sample_rate {
+            self.sample_rate = sample_rate;
+            need_reset = true;
+            self.recompute_immediate();
+        }
+        if need_reset {
+            self.reset_states();
+        }
+    }
+
     #[inline(never)]
     fn process_active(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
         if channels == 0 || sample_rate == 0 || samples.len() < channels {
             return;
         }
 
-        if sample_rate != self.sample_rate {
-            self.sample_rate = sample_rate;
-            self.reset_states();
-            self.recompute_immediate();
+        if sample_rate != self.sample_rate || channels != self.active_channels {
+            self.handle_format_change(sample_rate, channels);
             if matches!(self.mode, BypassMode::Bypass) {
                 return;
             }
         }
 
-        // Clamp channels to pre-allocated capacity to guarantee zero heap allocations in process().
-        let eff_channels = channels.min(self.max_channels);
         let frames = samples.len() / channels;
-        if eff_channels != channels {
-            // Fallback only if caller exceeds pre-allocated max_channels without calling prepare().
-            self.prepare(sample_rate, channels);
-        }
 
         if self.ramp_remaining > 0 {
             self.process_ramping(samples, channels, frames);
