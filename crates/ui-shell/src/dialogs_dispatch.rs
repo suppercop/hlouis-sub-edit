@@ -198,10 +198,12 @@ impl AppShell {
                 close,
             } => {
                 let name = style.name().to_owned();
-                match self
-                    .style_manager
-                    .try_update_storage_style(&catalog_name, index, style)
-                {
+                match self.style_manager.try_update_storage_style_localized(
+                    &catalog_name,
+                    index,
+                    style,
+                    &self.catalog,
+                ) {
                     Ok(()) => {
                         self.style_editor.error_message = None;
                         self.pending_error = None;
