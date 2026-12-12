@@ -369,7 +369,8 @@ impl LayoutState {
     #[inline]
     fn compute_full_fast_or_slow(&self, w: f32, h: f32) -> ComputedLayout {
         let sp = self.mins.splitter;
-        let min_top_h = fast_max(self.mins.video_h, self.mins.audio_h + sp + self.mins.edit_h);
+        let right_min_h = self.mins.audio_h + sp + self.mins.edit_h;
+        let min_top_h = fast_max(self.mins.video_h, right_min_h);
         let min_total_h = min_top_h + sp + self.mins.grid_h;
         let min_total_w = self.mins.video_w + sp + self.mins.audio_w;
         let mins_non_neg = ((sp.to_bits()
@@ -387,6 +388,7 @@ impl LayoutState {
             && !self.detached_video.detached
             && self.preferred_video_size.is_none()
             && mins_non_neg
+            && (self.mins.video_h + right_min_h) <= f32::MAX
             && self.video_chrome_w <= FAST_PATH_MAX_DIM
             && w >= min_total_w
             && h >= min_total_h
@@ -1032,5 +1034,42 @@ mod tests {
         });
         assert!(st.detached_video.w.is_finite() && st.detached_video.w <= 400.0);
         assert!(st.detached_video.h.is_finite() && st.detached_video.h <= 300.0);
+    }
+
+    #[test]
+    fn n27_compute_matches_compute_slow_with_nan_inf_negative_mins() {
+        let bad_vals = [
+            f32::NAN,
+            f32::from_bits(0x7fc0_0001), // +qNaN
+            f32::from_bits(0xffc0_0001), // -qNaN
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            -50.0,
+        ];
+        for &v in &bad_vals {
+            for field in 0..8 {
+                let mut st = LayoutState {
+                    top_height_ratio: 0.25,
+                    ..LayoutState::default()
+                };
+                match field {
+                    0 => st.mins.video_h = v,
+                    1 => st.mins.grid_h = v,
+                    2 => st.mins.video_w = v,
+                    3 => st.mins.audio_w = v,
+                    4 => st.mins.audio_h = v,
+                    5 => st.mins.edit_h = v,
+                    6 => st.mins.splitter = v,
+                    _ => st.video_chrome_w = v,
+                }
+                let fast = st.compute(1280.0, 900.0, 1.0);
+                let slow = st.compute_slow(1280.0, 900.0, 1.0);
+                assert_eq!(
+                    fast, slow,
+                    "compute() must match compute_slow() for field={field}, val={v:?}"
+                );
+            }
+        }
     }
 }

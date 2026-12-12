@@ -6888,3 +6888,116 @@ fn w19_g4_t03_toolbar_dispatches_leads_and_karaoke_without_local_mutation() {
         assert!(!mode.get(), "mode must be toggled by host");
     }
 }
+
+#[test]
+fn t19_insane_cpu_tile_lru_uses_byte_budget_and_preserves_better_default() {
+    let mut state = AudioPanelState::new(120_000);
+    // Default Better quality (512-pt FFT, 256 bins) must retain all 320 tiles.
+    for i in 0..350u32 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            },
+            revision: u64::from(i),
+            cols: 4,
+            bins: 4,
+            rg8: vec![1; 32],
+        });
+    }
+    assert_eq!(
+        state.gpu_tile_lru.len(),
+        GPU_TILE_LRU_CAPACITY,
+        "Better default must keep GPU_TILE_LRU_CAPACITY=320 tiles"
+    );
+
+    // Switching to Insane (2048-pt FFT, 1024 bins = 4x bytes) must cap LRU to 80 tiles (40 MiB).
+    state.set_spectrum_quality(3);
+    for i in 0..120u32 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: 0,
+                tile_idx: i,
+            },
+            revision: u64::from(i),
+            cols: 4,
+            bins: 4,
+            rg8: vec![1; 32],
+        });
+    }
+    assert_eq!(
+        state.gpu_tile_lru.len(),
+        80,
+        "T19: Insane quality CPU tile LRU must be capped to 80 tiles (40 MiB budget)"
+    );
+}
+
+#[test]
+fn t19_prefetch_and_precompute_sync_spectrum_quality_before_queueing() {
+    let reader: spectrum::TilePcmReader = std::sync::Arc::new(|_start, count, buf| {
+        buf.clear();
+        buf.resize(count, 0);
+    });
+    let mut state = AudioPanelState::new(60_000);
+    state.viewport.width_px = 400.0;
+    state.viewport.ms_per_px = 5.0;
+    assert_eq!(
+        state.gpu_tile_worker.quality(),
+        spectrum::SpectrumQuality::Better
+    );
+
+    state.spectrum_quality = 3;
+    state.ensure_background_tile_precompute(60_000, 48_000, &reader);
+    assert_eq!(
+        state.gpu_tile_worker.quality(),
+        spectrum::SpectrumQuality::Insane,
+        "T19: ensure_background_tile_precompute must sync_spectrum_quality before queueing"
+    );
+
+    state.spectrum_quality = 0;
+    state.prefetch_tiles_for_range(0, 4_000, 48_000, &reader);
+    assert_eq!(
+        state.gpu_tile_worker.quality(),
+        spectrum::SpectrumQuality::Regular,
+        "T19: prefetch_tiles_for_range must sync_spectrum_quality before queueing"
+    );
+}
+
+#[test]
+fn t19_plan_gpu_tile_draws_reuses_scratch_buffer() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 800.0;
+    state.viewport.ms_per_px = 5.0;
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    for i in 0..8u32 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: bucket,
+                tile_idx: i,
+            },
+            revision: u64::from(i),
+            cols: 4,
+            bins: 4,
+            rg8: vec![32; 32],
+        });
+    }
+    let vis = state.viewport.visible_range_ms();
+    let (ptr1, len1) = {
+        let plan = plan_gpu_tile_draws(&mut state, vis, sr, None).expect("plan1");
+        (plan.draws.as_ptr(), plan.draws.len())
+    };
+    assert!(len1 > 0);
+    // Allocate a same-sized Vec so a freed heap Vec would not be handed back at the same address.
+    let _occupy: Vec<GpuTileDraw> = Vec::with_capacity(len1);
+    let ptr2 = plan_gpu_tile_draws(&mut state, vis, sr, None)
+        .expect("plan2")
+        .draws
+        .as_ptr();
+    assert_eq!(
+        ptr1, ptr2,
+        "T19: plan_gpu_tile_draws must reuse a persistent scratch Vec (0 allocation per frame)"
+    );
+}

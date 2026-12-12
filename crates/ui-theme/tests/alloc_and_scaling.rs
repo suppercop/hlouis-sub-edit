@@ -6,8 +6,9 @@ use std::cell::Cell;
 use std::time::Instant;
 use theme::{BaseTheme, Rgba8, ThemeSpec};
 use ui_theme::{
-    eval_modal_open_spring, eval_popup_open_spring, eval_tab_transition_spring, eval_toggle_spring,
-    one_px_stroke, resolve_theme_spec, rgba, snap_px, snap_rect_px,
+    ensure_preview_font_family, eval_modal_open_spring, eval_popup_open_spring,
+    eval_tab_transition_spring, eval_toggle_spring, one_px_stroke, resolve_theme_spec, rgba,
+    snap_px, snap_rect_px,
 };
 
 struct CountingAlloc;
@@ -169,4 +170,22 @@ fn scaling_n_vs_2n() {
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
     scaling_n_vs_2n();
+}
+
+#[test]
+fn r24_ensure_preview_font_family_repeated_call_is_zero_alloc() {
+    let ctx = egui::Context::default();
+    let _ = ensure_preview_font_family(&ctx, "NoSuchPreviewFont_R24_ZeroAlloc", false);
+    let before = allocs();
+    for _ in 0..32 {
+        let fam = ensure_preview_font_family(&ctx, "NoSuchPreviewFont_R24_ZeroAlloc", false);
+        let _ = std::hint::black_box(fam);
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "repeated ensure_preview_font_family allocated {} times on steady state",
+        after - before
+    );
 }

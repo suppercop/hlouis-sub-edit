@@ -255,6 +255,7 @@ pub struct AudioPanelState {
     spectrum_renderer_fft: usize,
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
+    gpu_draws_scratch: Vec<GpuTileDraw>,
     pub use_gpu_spectrum: bool,
     pub gpu_target_format: Option<egui_wgpu::wgpu::TextureFormat>,
     pub gpu_auto_db_floor: f32,
@@ -548,9 +549,33 @@ pub(crate) fn expand_coarse_spectrum_rgba(
 const MAX_VISIBLE_GPU_TILES: u32 = 128;
 const MAX_RADIAL_BG_TILES: u32 = 128;
 const GPU_TILE_LRU_CAPACITY: usize = 320;
+const DEFAULT_GPU_TILE_BYTES: usize =
+    spectrum::GPU_TILE_COLS * SpectrumQuality::Better.freq_bins() * 2;
+const GPU_TILE_LRU_MAX_BYTES: usize = GPU_TILE_LRU_CAPACITY * DEFAULT_GPU_TILE_BYTES;
 
-struct GpuTileFramePlan {
-    draws: Vec<GpuTileDraw>,
+#[inline]
+const fn gpu_tile_bytes_for_quality(q: SpectrumQuality) -> usize {
+    spectrum::GPU_TILE_COLS * q.freq_bins() * 2
+}
+
+/// Byte-budgeted CPU tile LRU capacity that preserves [`GPU_TILE_LRU_CAPACITY`] (`320` tiles =
+/// `40 MiB`) for default [`SpectrumQuality::Better`] while bounding higher FFT qualities
+/// (`High`: `160` tiles, `Insane`: `80` tiles = `40 MiB`).
+#[inline]
+const fn gpu_tile_lru_capacity_for_quality(q: SpectrumQuality) -> usize {
+    let tile_bytes = gpu_tile_bytes_for_quality(q);
+    let cap = GPU_TILE_LRU_MAX_BYTES / tile_bytes;
+    if cap > GPU_TILE_LRU_CAPACITY {
+        GPU_TILE_LRU_CAPACITY
+    } else if cap < 4 {
+        4
+    } else {
+        cap
+    }
+}
+
+struct GpuTileFramePlan<'a> {
+    draws: &'a [GpuTileDraw],
     full_coverage: bool,
     any_missing_exact: bool,
 }
@@ -736,12 +761,12 @@ fn collect_gpu_tile_fallback_draws(
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn plan_gpu_tile_draws(
-    state: &mut AudioPanelState,
+fn plan_gpu_tile_draws<'a>(
+    state: &'a mut AudioPanelState,
     vis: TimeRangeMs,
     sr: u32,
     background_pcm: Option<&spectrum::TilePcmReader>,
-) -> Option<GpuTileFramePlan> {
+) -> Option<GpuTileFramePlan<'a>> {
     if !state.use_gpu_spectrum
         || state.gpu_tile_worker.has_spawn_failed()
         || !state.spectrum_mode
@@ -778,7 +803,8 @@ fn plan_gpu_tile_draws(
     if t_end < t0 {
         return None;
     }
-    let mut draws = Vec::with_capacity((t_end - t0 + 1) as usize);
+    let mut draws = std::mem::take(&mut state.gpu_draws_scratch);
+    draws.clear();
     let mut any_missing_exact = false;
     let mut all_have_draw = true;
     let fl = state.gpu_auto_db_floor;
@@ -798,6 +824,7 @@ fn plan_gpu_tile_draws(
                     .gpu_tile_worker
                     .request_tile(tk, sr, Arc::clone(reader));
                 if state.gpu_tile_worker.has_spawn_failed() {
+                    state.gpu_draws_scratch = draws;
                     return None;
                 }
             }
@@ -816,8 +843,9 @@ fn plan_gpu_tile_draws(
     }
     apply_gpu_tile_calibration(&mut draws, state, fl, cl);
     let full_coverage = !draws.is_empty() && all_have_draw && t_end >= t1;
+    state.gpu_draws_scratch = draws;
     Some(GpuTileFramePlan {
-        draws,
+        draws: &state.gpu_draws_scratch,
         full_coverage,
         any_missing_exact,
     })
@@ -834,6 +862,12 @@ impl AudioPanelState {
         if worker_changed || fft_changed {
             self.spectrum_renderer = None;
             self.spectrum_renderer_fft = target_fft;
+            let prev_computed = self.gpu_tile_lru.fft_tiles_computed;
+            let prev_hits = self.gpu_tile_lru.cache_hits;
+            self.gpu_tile_lru =
+                spectrum::TiledSpectrumLru::new(gpu_tile_lru_capacity_for_quality(q));
+            self.gpu_tile_lru.fft_tiles_computed = prev_computed;
+            self.gpu_tile_lru.cache_hits = prev_hits;
             self.invalidate_texture();
         }
         q
@@ -895,6 +929,7 @@ impl AudioPanelState {
         if duration_ms <= 0 || sample_rate == 0 {
             return;
         }
+        let quality = self.sync_spectrum_quality();
         self.gpu_sample_rate = sample_rate;
         let bucket = spectrum::zoom_bucket_for(self.viewport.ms_per_px, sample_rate);
         let tile_ms = gpu_tile_ms(bucket, sample_rate);
@@ -921,7 +956,9 @@ impl AudioPanelState {
         }
         self.gpu_tile_worker.cancel_background();
         self.bg_precompute_key = Some((duration_ms, bucket, center_tile));
-        let budget = total_tiles.min(MAX_RADIAL_BG_TILES);
+        let lru_cap_u32 = u32::try_from(gpu_tile_lru_capacity_for_quality(quality))
+            .unwrap_or(MAX_RADIAL_BG_TILES);
+        let budget = total_tiles.min(MAX_RADIAL_BG_TILES).min(lru_cap_u32);
         let mut enqueued = 0u32;
         let mut queue_tile = |tidx: u32| {
             let key = spectrum::GpuTileKey {
@@ -976,6 +1013,7 @@ impl AudioPanelState {
         if sample_rate == 0 || end_ms <= start_ms {
             return;
         }
+        let _ = self.sync_spectrum_quality();
         let bucket = spectrum::zoom_bucket_for(self.viewport.ms_per_px, sample_rate);
         let tile_ms = gpu_tile_ms(bucket, sample_rate);
         if tile_ms <= 0.0 {
@@ -1194,6 +1232,7 @@ impl AudioPanelState {
             spectrum_renderer_fft: SpectrumQuality::Better.fft_size(),
             gpu_tile_lru: spectrum::TiledSpectrumLru::new(GPU_TILE_LRU_CAPACITY),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
+            gpu_draws_scratch: Vec::new(),
             use_gpu_spectrum: false,
             gpu_target_format: None,
             gpu_auto_db_floor: -62.0,
@@ -2001,19 +2040,22 @@ pub fn show_audio_panel_with_snap(
 
             // Check GPU tiled spectrum FIRST so we never run wasted CPU FFTs or upload discarded
             // full-viewport textures while GPU tiles are ready and covering the viewport.
-            let mut gpu_draws: Option<Vec<GpuTileDraw>> = None;
+            let mut has_gpu_draws = false;
             let mut gpu_full_coverage = false;
             if let Some(plan) = plan_gpu_tile_draws(state, vis, sr, background_pcm) {
-                if !state.defer_background_spectrum && plan.any_missing_exact {
+                let any_missing_exact = plan.any_missing_exact;
+                let full_coverage = plan.full_coverage;
+                let non_empty = !plan.draws.is_empty();
+                if !state.defer_background_spectrum && any_missing_exact {
                     provider.request_spectrum_audio(vis.start_ms + (vis.end_ms - vis.start_ms) / 2);
                     if state.gpu_tile_worker.hi_pending_count() > 0 {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(16));
                     }
                 }
-                if !plan.draws.is_empty() {
-                    gpu_full_coverage = plan.full_coverage;
-                    gpu_draws = Some(plan.draws);
+                if non_empty {
+                    gpu_full_coverage = full_coverage;
+                    has_gpu_draws = true;
                 }
             }
 
@@ -2026,7 +2068,7 @@ pub fn show_audio_panel_with_snap(
                 && sr > 0
                 && background_pcm.is_some();
             if state.gpu_tile_worker.has_spawn_failed() {
-                gpu_draws = None;
+                has_gpu_draws = false;
                 gpu_full_coverage = false;
             }
             if background_pcm.is_none() || gpu_spectrum_active {
@@ -2494,7 +2536,7 @@ pub fn show_audio_panel_with_snap(
 
             let painter = ui.painter_at(rect);
             let mut painted_gpu = false;
-            if let Some(draws) = gpu_draws {
+            if has_gpu_draws && !state.gpu_draws_scratch.is_empty() {
                 if !gpu_full_coverage {
                     painter.rect_filled(rect, 0.0, spec_floor);
                 }
@@ -2503,7 +2545,7 @@ pub fn show_audio_panel_with_snap(
                     palette_rev,
                     scheme: state.spectrum_scheme,
                     lut_rgba,
-                    draws,
+                    draws: state.gpu_draws_scratch.clone(),
                     target_format: state.gpu_target_format,
                 };
                 painter.add(cb.into_paint_callback(rect));

@@ -368,10 +368,14 @@ fn ctx_fonts_active(ctx: &egui::Context) -> bool {
         || ctx.memory(|m| m.areas().is_visible(&egui::LayerId::background()))
 }
 
-fn read_ctx_font_defs(ctx: &egui::Context) -> Option<FontDefinitions> {
+fn read_ctx_font_defs_arc(ctx: &egui::Context) -> Option<Arc<FontDefinitions>> {
     let key = egui::Id::unique(CTX_FONT_DEFS_ID);
-    if let Some(cached) = ctx.data(|d| d.get_temp::<FontDefinitions>(key)) {
-        return Some(cached);
+    ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(key))
+}
+
+fn read_ctx_font_defs(ctx: &egui::Context) -> Option<FontDefinitions> {
+    if let Some(cached) = read_ctx_font_defs_arc(ctx) {
+        return Some((*cached).clone());
     }
     // `ctx.fonts(...)` panics in egui 0.37 before the first `Context::run()` pass.
     if ctx_fonts_active(ctx) {
@@ -385,7 +389,7 @@ fn read_ctx_font_defs(ctx: &egui::Context) -> Option<FontDefinitions> {
 /// or panic before `Context::run()`.
 pub fn install_font_definitions(ctx: &egui::Context, defs: FontDefinitions) {
     let key = egui::Id::unique(CTX_FONT_DEFS_ID);
-    ctx.data_mut(|d| d.insert_temp(key, defs.clone()));
+    ctx.data_mut(|d| d.insert_temp(key, Arc::new(defs.clone())));
     ctx.set_fonts(defs);
 }
 
@@ -408,7 +412,7 @@ pub fn sync_ctx_font_polarity(ctx: &egui::Context, dark_mode: bool) -> bool {
 
     let key = egui::Id::unique(CTX_FONT_DEFS_ID);
     let cached_needs = ctx.data(|d| {
-        d.get_temp::<FontDefinitions>(key).map(|defs| {
+        d.get_temp::<Arc<FontDefinitions>>(key).map(|defs| {
             defs.font_data.contains_key(target)
                 && [
                     &FontFamily::Proportional,
@@ -543,8 +547,82 @@ impl CustomFontByteLru {
     }
 }
 
+const MAX_PREVIEW_MISSING_CACHE: usize = 64;
+
+#[derive(Debug, Clone)]
+struct ResolvedPreviewFont {
+    key: Arc<str>,
+    family: FontFamily,
+    data: Arc<FontData>,
+}
+
+enum PreviewLookup {
+    Found(ResolvedPreviewFont),
+    Missing,
+    Uncached,
+}
+
+#[derive(Debug, Default)]
+struct PreviewResolutionCache {
+    found: HashMap<String, ResolvedPreviewFont>,
+    found_lru: VecDeque<String>,
+    missing: VecDeque<String>,
+}
+
+impl PreviewResolutionCache {
+    fn lookup(&mut self, trimmed_face: &str) -> PreviewLookup {
+        if let Some(hit) = self.found.get(trimmed_face).cloned() {
+            if self.found_lru.back().map(String::as_str) != Some(trimmed_face)
+                && let Some(pos) = self.found_lru.iter().position(|k| k == trimmed_face)
+                && let Some(k) = self.found_lru.remove(pos)
+            {
+                self.found_lru.push_back(k);
+            }
+            return PreviewLookup::Found(hit);
+        }
+        if self.missing.iter().any(|k| k == trimmed_face) {
+            return PreviewLookup::Missing;
+        }
+        PreviewLookup::Uncached
+    }
+
+    fn insert_found(&mut self, trimmed_face: String, val: ResolvedPreviewFont, cap: usize) {
+        let limit = cap.max(1);
+        self.missing.retain(|k| k != &trimmed_face);
+        if self.found.contains_key(&trimmed_face) {
+            self.found.insert(trimmed_face.clone(), val);
+            let _ = self.lookup(&trimmed_face);
+            return;
+        }
+        self.found.insert(trimmed_face.clone(), val);
+        self.found_lru.push_back(trimmed_face);
+        while self.found_lru.len() > limit {
+            if let Some(evicted) = self.found_lru.pop_front() {
+                self.found.remove(&evicted);
+            }
+        }
+    }
+
+    fn insert_missing(&mut self, trimmed_face: String) {
+        if self.missing.iter().any(|k| k == &trimmed_face) {
+            return;
+        }
+        self.missing.push_back(trimmed_face);
+        while self.missing.len() > MAX_PREVIEW_MISSING_CACHE {
+            let _ = self.missing.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.found.clear();
+        self.found_lru.clear();
+        self.missing.clear();
+    }
+}
+
 static SYSTEM_FONT_CATALOG: RwLock<Option<Arc<SystemFontCatalog>>> = RwLock::new(None);
 static CUSTOM_FONT_CACHE: OnceLock<Mutex<CustomFontByteLru>> = OnceLock::new();
+static PREVIEW_RESOLUTION_CACHE: OnceLock<Mutex<PreviewResolutionCache>> = OnceLock::new();
 
 #[inline]
 fn read_be_u16(buf: &[u8], off: usize) -> Option<u16> {
@@ -893,6 +971,11 @@ pub fn refresh_installed_system_font_families() -> Vec<String> {
     {
         guard.clear();
     }
+    if let Some(cache) = PREVIEW_RESOLUTION_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
     let built = Arc::new(build_system_font_catalog_from_dirs(&system_font_dirs()));
     let mut guard = SYSTEM_FONT_CATALOG
         .write()
@@ -955,7 +1038,14 @@ fn sanitize_custom_font_key(lower_face: &str) -> String {
     key
 }
 
+#[cfg(test)]
+static TEST_SYSTEM_FONT_DISK_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
+    #[cfg(test)]
+    TEST_SYSTEM_FONT_DISK_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     if is_bundled_face_name(face) {
         return None;
     }
@@ -1086,7 +1176,7 @@ pub fn register_custom_font_families(
     let defs_key = egui::Id::unique(CTX_FONT_DEFS_ID);
     let already_synced = ctx
         .data(|d| {
-            d.get_temp::<FontDefinitions>(defs_key)
+            d.get_temp::<Arc<FontDefinitions>>(defs_key)
                 .map(|defs| defs_aligned(&defs))
         })
         .unwrap_or_else(|| {
@@ -1153,44 +1243,38 @@ fn key_used_by_core_family(defs: &FontDefinitions, key: &str) -> bool {
 
 fn touch_preview_lru_if_needed(ctx: &egui::Context, key: &str) {
     let state_id = egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID);
-    let needs_touch = ctx.data(|d| {
-        d.get_temp::<PreviewFontState>(state_id)
-            .is_none_or(|s| s.lru.back().map(String::as_str) != Some(key))
+    // N18: Only move a key already tracked in the LRU; never re-insert or evict here.
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<PreviewFontState>(state_id);
+        let _ = state.touch(key);
     });
-    if needs_touch {
-        ctx.data_mut(|d| {
-            let mut state = d.get_temp::<PreviewFontState>(state_id).unwrap_or_default();
-            let _ = state.record_access_and_evict(key.to_owned(), MAX_PREVIEW_FONT_FAMILIES);
-            d.insert_temp(state_id, state);
-        });
-    }
 }
 
-fn ensure_preview_font_entry(
+fn ensure_preview_font_resolved(
     ctx: &egui::Context,
-    key: String,
-    data: Arc<FontData>,
+    key: &str,
+    fam: &FontFamily,
+    data: &Arc<FontData>,
     dark_mode: bool,
 ) -> Option<FontFamily> {
-    let fam = FontFamily::Name(Arc::from(key.as_str()));
-    let already_active = ctx_fonts_active(ctx)
+    let pending_contains = read_ctx_font_defs_arc(ctx)
+        .map(|defs| defs.font_data.contains_key(key) && defs.families.contains_key(fam));
+
+    // N18: Only treat a family as active when pending defs (CTX_FONT_DEFS_ID) still contain it.
+    let allowed_active = pending_contains.unwrap_or(true);
+    let already_active = allowed_active
+        && ctx_fonts_active(ctx)
         && ctx.fonts(|f| {
             let defs = f.definitions();
-            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
+            defs.font_data.contains_key(key) && defs.families.contains_key(fam)
         });
     if already_active {
-        touch_preview_lru_if_needed(ctx, &key);
-        return Some(fam);
+        touch_preview_lru_if_needed(ctx, key);
+        return Some(fam.clone());
     }
 
-    let defs_key = egui::Id::unique(CTX_FONT_DEFS_ID);
-    let already_pending = ctx.data(|d| {
-        d.get_temp::<FontDefinitions>(defs_key).is_some_and(|defs| {
-            defs.font_data.contains_key(&key) && defs.families.contains_key(&fam)
-        })
-    });
-    if already_pending {
-        touch_preview_lru_if_needed(ctx, &key);
+    if pending_contains == Some(true) {
+        touch_preview_lru_if_needed(ctx, key);
         return None;
     }
 
@@ -1203,13 +1287,13 @@ fn ensure_preview_font_entry(
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_else(|| vec![bundled.to_owned()]);
-    let chain = build_widget_family_chain(Some(key.as_str()), bundled, &prop_chain);
+    let chain = build_widget_family_chain(Some(key), bundled, &prop_chain);
 
     let state_id = egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID);
     let mut state = ctx
         .data(|d| d.get_temp::<PreviewFontState>(state_id))
         .unwrap_or_default();
-    let evicted = state.record_access_and_evict(key.clone(), MAX_PREVIEW_FONT_FAMILIES);
+    let evicted = state.record_access_and_evict(key.to_owned(), MAX_PREVIEW_FONT_FAMILIES);
     for old_key in evicted {
         if old_key != key {
             let old_fam = FontFamily::Name(Arc::from(old_key.as_str()));
@@ -1221,11 +1305,54 @@ fn ensure_preview_font_entry(
     }
     ctx.data_mut(|d| d.insert_temp(state_id, state));
 
-    defs.font_data.insert(key, data);
-    defs.families.insert(fam, chain);
+    defs.font_data.insert(key.to_owned(), Arc::clone(data));
+    defs.families.insert(fam.clone(), chain);
     install_font_definitions(ctx, defs);
     ctx.request_repaint();
     None
+}
+
+#[cfg(test)]
+#[allow(clippy::needless_pass_by_value)]
+fn ensure_preview_font_entry(
+    ctx: &egui::Context,
+    key: String,
+    data: Arc<FontData>,
+    dark_mode: bool,
+) -> Option<FontFamily> {
+    let fam = FontFamily::Name(Arc::from(key.as_str()));
+    ensure_preview_font_resolved(ctx, &key, &fam, &data, dark_mode)
+}
+
+fn resolve_preview_font_cached(face: &str) -> Option<ResolvedPreviewFont> {
+    if is_bundled_face_name(face) {
+        return None;
+    }
+    let trimmed = face.trim();
+    let cache =
+        PREVIEW_RESOLUTION_CACHE.get_or_init(|| Mutex::new(PreviewResolutionCache::default()));
+    if let Ok(mut guard) = cache.lock() {
+        match guard.lookup(trimmed) {
+            PreviewLookup::Found(hit) => return Some(hit),
+            PreviewLookup::Missing => return None,
+            PreviewLookup::Uncached => {}
+        }
+    }
+
+    let resolved = load_cached_system_font(trimmed).map(|(key_str, data)| {
+        let key: Arc<str> = Arc::from(key_str.as_str());
+        let family = FontFamily::Name(Arc::clone(&key));
+        ResolvedPreviewFont { key, family, data }
+    });
+    if let Ok(mut guard) = cache.lock() {
+        match &resolved {
+            Some(hit) => {
+                guard.insert_found(trimmed.to_owned(), hit.clone(), MAX_PREVIEW_FONT_FAMILIES);
+            }
+            None => guard.insert_missing(trimmed.to_owned()),
+        }
+    }
+    resolved
 }
 
 /// Ensures `face` (if it resolves to an installed system TTF/OTF/TTC font) is registered on `ctx`
@@ -1248,8 +1375,14 @@ pub fn ensure_preview_font_family(
     face: &str,
     dark_mode: bool,
 ) -> Option<FontFamily> {
-    let (key, data) = load_cached_system_font(face)?;
-    ensure_preview_font_entry(ctx, key, data, dark_mode)
+    let resolved = resolve_preview_font_cached(face)?;
+    ensure_preview_font_resolved(
+        ctx,
+        &resolved.key,
+        &resolved.family,
+        &resolved.data,
+        dark_mode,
+    )
 }
 
 #[cfg(test)]
@@ -1492,5 +1625,127 @@ mod tests {
                     <= MAX_PREVIEW_FONT_FAMILIES
             );
         }
+    }
+
+    #[test]
+    fn n18_same_frame_eviction_keeps_font_definitions_matching_lru() {
+        let data = Arc::new(FontData::from_static(BUNDLED_UI_LIGHT_FONT_BYTES));
+        let ctx = egui::Context::default();
+        install_font_definitions(&ctx, build_fast_font_definitions_for_polarity(false));
+        let flush = |c: &egui::Context| {
+            let mut out = c.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        };
+        flush(&ctx);
+
+        let keys: Vec<String> = (0..=MAX_PREVIEW_FONT_FAMILIES)
+            .map(|i| format!("hlouis_sys_n18_{i:02}"))
+            .collect();
+        for key in &keys[..MAX_PREVIEW_FONT_FAMILIES] {
+            let _ = ensure_preview_font_entry(&ctx, key.clone(), Arc::clone(&data), false);
+            flush(&ctx);
+        }
+
+        // Same frame: font 25 evicts keys[0], then keys[0] is requested again before begin_pass.
+        let mut f0_same_frame = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|f| {
+                let _ = f.layout_no_wrap(
+                    "warm".to_owned(),
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::WHITE,
+                );
+            });
+            let f25 = ensure_preview_font_entry(
+                ui.ctx(),
+                keys[MAX_PREVIEW_FONT_FAMILIES].clone(),
+                Arc::clone(&data),
+                false,
+            );
+            assert!(f25.is_none());
+            f0_same_frame =
+                ensure_preview_font_entry(ui.ctx(), keys[0].clone(), Arc::clone(&data), false);
+        });
+        out.textures_delta.clear();
+        assert!(
+            f0_same_frame.is_none(),
+            "N18: evicted keys[0] must not be treated as active in the same frame"
+        );
+        flush(&ctx);
+
+        let state = ctx
+            .data(|d| d.get_temp::<PreviewFontState>(egui::Id::unique(CTX_PREVIEW_FONT_STATE_ID)))
+            .expect("preview font state");
+        let defs = active_font_definitions(&ctx).expect("active defs");
+        let lru_set: std::collections::BTreeSet<String> = state.lru.iter().cloned().collect();
+        let data_set: std::collections::BTreeSet<String> = defs
+            .font_data
+            .keys()
+            .filter(|k| k.starts_with("hlouis_sys_"))
+            .cloned()
+            .collect();
+        let fam_set: std::collections::BTreeSet<String> = defs
+            .families
+            .keys()
+            .filter_map(|f| match f {
+                FontFamily::Name(n) if n.starts_with("hlouis_sys_") => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(data_set, lru_set, "N18: font_data must match LRU exactly");
+        assert_eq!(fam_set, lru_set, "N18: families must match LRU exactly");
+    }
+
+    #[test]
+    fn r24_ensure_preview_font_family_steady_state_avoids_disk_probe() {
+        use std::sync::atomic::Ordering;
+
+        let preview_face = installed_system_font_families()
+            .into_iter()
+            .find(|f| f != DEFAULT_UI_FONT_NAME);
+        let ctx = egui::Context::default();
+        install_font_definitions(&ctx, build_fast_font_definitions_for_polarity(false));
+
+        if let Some(ref face) = preview_face {
+            let _ = ensure_preview_font_family(&ctx, face, false);
+        }
+        let _ = ensure_preview_font_family(&ctx, "NonExistentPreviewFontR24", false);
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out0.textures_delta.clear();
+
+        let mut hit_probes = 0usize;
+        let mut miss_probes = 0usize;
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(ref face) = preview_face {
+                let fam = ensure_preview_font_family(ui.ctx(), face, false);
+                assert!(fam.is_some(), "preview font should be active");
+                let before = TEST_SYSTEM_FONT_DISK_PROBES.load(Ordering::Relaxed);
+                for _ in 0..8 {
+                    assert!(ensure_preview_font_family(ui.ctx(), face, false).is_some());
+                }
+                hit_probes = TEST_SYSTEM_FONT_DISK_PROBES
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+            }
+            let before_miss = TEST_SYSTEM_FONT_DISK_PROBES.load(Ordering::Relaxed);
+            for _ in 0..8 {
+                assert!(
+                    ensure_preview_font_family(ui.ctx(), "NonExistentPreviewFontR24", false)
+                        .is_none()
+                );
+            }
+            miss_probes = TEST_SYSTEM_FONT_DISK_PROBES
+                .load(Ordering::Relaxed)
+                .saturating_sub(before_miss);
+        });
+        out1.textures_delta.clear();
+        assert_eq!(
+            hit_probes, 0,
+            "R24(2): repeated active preview lookup must not re-probe disk"
+        );
+        assert_eq!(
+            miss_probes, 0,
+            "R24(2): repeated missing preview lookup must not re-probe disk"
+        );
     }
 }

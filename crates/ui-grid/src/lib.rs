@@ -236,9 +236,16 @@ struct CachedSecondRowGalley {
     second_commit_id: u64,
     font_bits: u32,
     generation: u64,
+    display_mode: TagDisplayMode,
+    tag_marker: HiddenTagMarker,
+    hide_karaoke_only: bool,
+    max_chars: Option<usize>,
     matched: bool,
     galley: Option<Arc<Galley>>,
     ascii_text: Option<String>,
+    marker_offsets: Vec<u16>,
+    marker_xs: InlineMarkerXs,
+    text_x_offset: f32,
 }
 
 impl Default for CachedSecondRowGalley {
@@ -252,15 +259,23 @@ impl Default for CachedSecondRowGalley {
             second_commit_id: 0,
             font_bits: 0,
             generation: 0,
+            display_mode: TagDisplayMode::Simplify,
+            tag_marker: HiddenTagMarker::AegisubCircle,
+            hide_karaoke_only: false,
+            max_chars: None,
             matched: false,
             galley: None,
             ascii_text: None,
+            marker_offsets: Vec::new(),
+            marker_xs: InlineMarkerXs::default(),
+            text_x_offset: 0.0,
         }
     }
 }
 
 impl CachedSecondRowGalley {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches_key(
         &self,
         row_idx: usize,
@@ -268,6 +283,9 @@ impl CachedSecondRowGalley {
         second_sub: &second_sub::SecondSubController,
         font_bits: u32,
         generation: u64,
+        display_cfg: &GridDisplayConfig,
+        tag_marker: HiddenTagMarker,
+        hide_karaoke_only: bool,
     ) -> bool {
         self.row_idx == row_idx
             && self.row_start_cs == row.start_cs
@@ -277,6 +295,10 @@ impl CachedSecondRowGalley {
             && self.second_commit_id == second_sub.doc.commit_id()
             && self.font_bits == font_bits
             && self.generation == generation
+            && self.display_mode == display_cfg.mode
+            && self.tag_marker == tag_marker
+            && self.hide_karaoke_only == hide_karaoke_only
+            && self.max_chars == display_cfg.max_chars
     }
 }
 
@@ -637,6 +659,8 @@ pub struct SubtitleGridState {
     second_header_galley: Option<CachedHeaderGalley>,
     second_row_galley_cache: Vec<CachedSecondRowGalley>,
     second_unmatched_galley: Option<(u32, u64, Arc<Galley>)>,
+    second_fmt_buf: String,
+    second_marker_offsets: Vec<u16>,
     /// Cached merged, sorted `(start_cs, end_cs)` ranges of selected non-comment rows (`N08`).
     sel_collide_ranges: Vec<(u32, u32)>,
     /// Cached tessellated fold-header triangle meshes (`N08`).
@@ -749,6 +773,8 @@ impl Default for SubtitleGridState {
             second_header_galley: None,
             second_row_galley_cache: Vec::new(),
             second_unmatched_galley: None,
+            second_fmt_buf: String::new(),
+            second_marker_offsets: Vec::new(),
             sel_collide_ranges: Vec::new(),
             fold_tri_cache: Vec::new(),
             sel_collide_key: None,
@@ -1443,12 +1469,18 @@ impl SubtitleGridState {
                 if entries.len() == count {
                     for entry in entries {
                         if let EventEntry::Event(ev) = entry {
-                            mask.push(u8::from(tn.matches_with_scratch(ev.text(), &mut scratch)));
+                            mask.push(u8::from(tn.matches_with_scratch(
+                                strip_extradata_prefix(ev.text()),
+                                &mut scratch,
+                            )));
                         }
                     }
                 } else {
                     for ev in sec.events() {
-                        mask.push(u8::from(tn.matches_with_scratch(ev.text(), &mut scratch)));
+                        mask.push(u8::from(tn.matches_with_scratch(
+                            strip_extradata_prefix(ev.text()),
+                            &mut scratch,
+                        )));
                     }
                 }
             }
@@ -1465,9 +1497,9 @@ impl SubtitleGridState {
                         && effect_n
                             .as_ref()
                             .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                        && text_n
-                            .as_ref()
-                            .is_none_or(|n| n.matches_with_scratch(ev.text(), &mut scratch));
+                        && text_n.as_ref().is_none_or(|n| {
+                            n.matches_with_scratch(strip_extradata_prefix(ev.text()), &mut scratch)
+                        });
                     mask.push(u8::from(pass));
                 }
             }
@@ -1483,9 +1515,9 @@ impl SubtitleGridState {
                     && effect_n
                         .as_ref()
                         .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                    && text_n
-                        .as_ref()
-                        .is_none_or(|n| n.matches_with_scratch(ev.text(), &mut scratch));
+                    && text_n.as_ref().is_none_or(|n| {
+                        n.matches_with_scratch(strip_extradata_prefix(ev.text()), &mut scratch)
+                    });
                 mask.push(u8::from(pass));
             }
         }
@@ -1503,9 +1535,9 @@ impl SubtitleGridState {
                 && effect_n
                     .as_ref()
                     .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
-                && text_n
-                    .as_ref()
-                    .is_none_or(|n| n.matches_with_scratch(ov_text, &mut scratch));
+                && text_n.as_ref().is_none_or(|n| {
+                    n.matches_with_scratch(strip_extradata_prefix(ov_text), &mut scratch)
+                });
             *slot = u8::from(pass);
         }
         self.filter_scratch = scratch;
@@ -1542,7 +1574,7 @@ impl SubtitleGridState {
         let text_n = FilterNeedle::compile(&self.filter.text);
         let overlaps_only = self.filter.overlaps_only;
         let mut scratch = std::mem::take(&mut self.filter_scratch);
-        let txt = text_override.unwrap_or_else(|| ev.text());
+        let txt = strip_extradata_prefix(text_override.unwrap_or_else(|| ev.text()));
         let pass = (!overlaps_only || self.model.is_overlapping(row_idx))
             && style_n
                 .as_ref()
@@ -1705,7 +1737,16 @@ impl SubtitleGridState {
     ) -> Option<(bool, Option<&Arc<Galley>>)> {
         let row = self.cached_row(row_idx)?;
         let slot = self.second_row_galley_cache.get(slot_idx)?;
-        if slot.matches_key(row_idx, row, second_sub, font_bits, generation) {
+        if slot.matches_key(
+            row_idx,
+            row,
+            second_sub,
+            font_bits,
+            generation,
+            &self.display_cfg,
+            self.tag_marker,
+            self.hide_karaoke_only_markers,
+        ) {
             Some((slot.matched, slot.galley.as_ref()))
         } else {
             None
@@ -1834,13 +1875,15 @@ fn push_truncated_segment(
 
 /// Strips leading Aegisub `{=<id>}` extradata prefixes without allocating (`Opus #59`).
 #[inline]
-fn strip_extradata_prefix(raw: &str) -> &str {
-    if raw.as_bytes().starts_with(b"{=") {
+pub(crate) fn strip_extradata_prefix(mut raw: &str) -> &str {
+    while raw.as_bytes().starts_with(b"{=") {
         let len = ass_core::extradata::event_extradata_prefix_len(raw);
-        &raw[len..]
-    } else {
-        raw
+        if len == 0 {
+            break;
+        }
+        raw = &raw[len..];
     }
+    raw
 }
 
 /// Formats `raw` ASS event text into `out` and records hidden-override marker byte offsets in

@@ -4241,3 +4241,532 @@ fn w18_ui_21_context_menu_centers_vertically_around_cursor() {
         "Delete Lines must sit far below the right-click cursor y=650, got {del_r:?}"
     );
 }
+
+#[test]
+fn n26_strip_extradata_prefix_loops_over_all_leading_prefixes() {
+    let mut out = String::new();
+    let mut offsets = Vec::new();
+    let raw = "{=0}{=1}{\\b1}Hello";
+
+    let cfg_show = GridDisplayConfig {
+        mode: TagDisplayMode::Show,
+        ..GridDisplayConfig::default()
+    };
+    format_grid_row_text(
+        raw,
+        &cfg_show,
+        HiddenTagMarker::AegisubCircle,
+        false,
+        &mut out,
+        &mut offsets,
+    );
+    assert_eq!(
+        out, "{\\b1}Hello",
+        "Show mode must strip all leading {{=<id>}} prefixes"
+    );
+    assert_eq!(offsets, [] as [u16; 0]);
+
+    let cfg_simplify = GridDisplayConfig {
+        mode: TagDisplayMode::Simplify,
+        ..GridDisplayConfig::default()
+    };
+    format_grid_row_text(
+        raw,
+        &cfg_simplify,
+        HiddenTagMarker::AegisubCircle,
+        false,
+        &mut out,
+        &mut offsets,
+    );
+    assert_eq!(
+        out, "Hello",
+        "Simplify mode must strip all leading prefixes and tags"
+    );
+    assert_eq!(offsets, vec![0]);
+
+    let cfg_hide = GridDisplayConfig {
+        mode: TagDisplayMode::Hide,
+        ..GridDisplayConfig::default()
+    };
+    format_grid_row_text(
+        raw,
+        &cfg_hide,
+        HiddenTagMarker::AegisubCircle,
+        false,
+        &mut out,
+        &mut offsets,
+    );
+    assert_eq!(
+        out, "Hello",
+        "Hide mode must strip all leading prefixes and tags"
+    );
+    assert_eq!(offsets, [] as [u16; 0]);
+
+    // Malformed `{=abc}` must not loop forever and is not an extradata prefix.
+    format_grid_row_text(
+        "{=abc}Keep",
+        &cfg_show,
+        HiddenTagMarker::AegisubCircle,
+        false,
+        &mut out,
+        &mut offsets,
+    );
+    assert_eq!(out, "{=abc}Keep");
+}
+
+#[test]
+fn n26_quick_filter_ignores_extradata_prefixes() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "{=0}Alpha line"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "{=0}{=1}Beta line",
+        ),
+    );
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+
+    state.filter.text = "0".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(
+        state.model.visible_row_count(),
+        0,
+        "Typing `0` must not match `{{=0}}` extradata prefixes"
+    );
+
+    state.filter.text = "=0".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(
+        state.model.visible_row_count(),
+        0,
+        "Typing `=0` must not match `{{=0}}` extradata prefixes"
+    );
+
+    state.filter.text = "=1".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(
+        state.model.visible_row_count(),
+        0,
+        "Typing `=1` must not match chained `{{=0}}{{=1}}` prefixes"
+    );
+
+    state.filter.text = "alpha".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(state.model.visible_row_count(), 1);
+    assert_eq!(state.model.logical_row_at_visible(0), Some(0));
+
+    // Incremental update with text_override carrying `{=0}` must also ignore the prefix.
+    state.filter.text = "0".to_owned();
+    state.apply_quick_filter(&script);
+    state.update_quick_filter_row(&script, 0, Some("{=0}{=2}Gamma line"));
+    assert_eq!(
+        state.model.visible_row_count(),
+        0,
+        "Incremental quick filter update must strip extradata prefixes from override text"
+    );
+}
+
+#[test]
+fn n26_second_column_formats_extradata_and_tags_by_display_mode() {
+    let mut main_script = ScriptFile::new_default();
+    let msec = main_script.ensure_events_section_mut();
+    msec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Main line 1"),
+    );
+
+    let mut sec_script = ScriptFile::new_default();
+    let ssec = sec_script.ensure_events_section_mut();
+    ssec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "{=0}{=1}{\\b1}Second line 1",
+        ),
+    );
+    let second_sub = second_sub::SecondSubController::from_script(
+        sec_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&main_script);
+    state.model.columns.second = true;
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 220.0));
+
+    let run_once = |state: &mut SubtitleGridState| -> Vec<(Pos2, Vec2, String)> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_subtitle_grid_with_second_sub(
+                        ui,
+                        &main_script,
+                        state,
+                        None,
+                        Some(&second_sub),
+                        &pal,
+                        &cat,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            flatten_grid_texts(&cs.shape, &mut texts);
+        }
+        texts
+    };
+
+    // Simplify mode: strips `{=0}{=1}` and `{\b1}`, leaving `"Second line 1"`.
+    state.display_cfg.mode = TagDisplayMode::Simplify;
+    state.invalidate_tag_display_mode();
+    let texts_simp = run_once(&mut state);
+    assert!(
+        texts_simp.iter().any(|(_, _, t)| t == "Second line 1"),
+        "Simplify mode Second column must render formatted text without {{=0}}/tags, got: {texts_simp:?}"
+    );
+    assert!(
+        !texts_simp
+            .iter()
+            .any(|(_, _, t)| t.contains("{=0}") || t.contains("\\b1")),
+        "Simplify mode Second column must not leak raw extradata/tags, got: {texts_simp:?}"
+    );
+
+    // Hide mode: also strips `{=0}{=1}` and `{\b1}`.
+    state.display_cfg.mode = TagDisplayMode::Hide;
+    state.invalidate_tag_display_mode();
+    let texts_hide = run_once(&mut state);
+    assert!(
+        texts_hide.iter().any(|(_, _, t)| t == "Second line 1"),
+        "Hide mode Second column must render formatted text, got: {texts_hide:?}"
+    );
+
+    // Show mode: strips `{=0}{=1}` extradata prefix but preserves `{\b1}` tag.
+    state.display_cfg.mode = TagDisplayMode::Show;
+    state.invalidate_tag_display_mode();
+    let texts_show = run_once(&mut state);
+    assert!(
+        texts_show
+            .iter()
+            .any(|(_, _, t)| t == "{\\b1}Second line 1"),
+        "Show mode Second column must strip extradata prefix and keep override tags, got: {texts_show:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n25_ctx_row_no_double_right_pad_and_fold_submenu_measured() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat_vi = Catalog::for_locale(Locale::Vi);
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "Line 1"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Line 2"),
+    );
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    // Use an exact menu width tailored to a no-shortcut label so double right-pad clips it.
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+
+    let click_pos = Pos2::new(220.0, 40.0);
+    let rclick = vec![
+        egui::Event::PointerMoved(click_pos),
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let _ = run_grid_frame(
+        &ctx, screen, rclick, &script, &mut state, None, &pal, &cat_vi,
+    );
+    let (out, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+
+    // Check that no-shortcut row label clip is NOT reduced by 2 * GRID_CTX_RIGHT_PAD (16 px).
+    // Find a no-shortcut label in the menu and inspect its ClippedShape clip_rect vs the menu rect.
+    let target_label = cat_vi
+        .get("grid-ctx-insert-smart")
+        .unwrap_or("Insert (before) (smart timing)");
+    let mut found_clip: Option<(Rect, Pos2, Vec2)> = None;
+    for cs in &out.shapes {
+        if let Shape::Text(ts) = &cs.shape
+            && ts.galley.text() == target_label
+        {
+            found_clip = Some((cs.clip_rect, ts.pos, ts.galley.size()));
+        }
+    }
+    let (clip_rect, label_pos, label_sz) =
+        found_clip.expect("no-shortcut label should be painted in context menu");
+    // Default menu_w is 250.0 and GRID_CTX_TEXT_LEFT is 35.0, so row_right = label_pos.x - 35 + 250.
+    // Single GRID_CTX_RIGHT_PAD leaves 8 px on the right; double subtraction leaves 16 px.
+    let row_right = (label_pos.x - 35.0) + 250.0;
+    let right_margin = row_right - clip_rect.right();
+    assert!(
+        (right_margin - 8.0).abs() <= 1.0,
+        "N25(1): no-shortcut row right margin should be 8 px (single GRID_CTX_RIGHT_PAD), got {right_margin} (clip_right={}, row_right={}, label_end={})",
+        clip_rect.right(),
+        row_right,
+        label_pos.x + label_sz.x
+    );
+
+    // Now hover the Folding submenu trigger to open it and verify the longest VI label is not clipped.
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        flatten_grid_texts(&cs.shape, &mut texts);
+    }
+    let fold_trigger = cat_vi.get("grid-ctx-folding").unwrap_or("Folding");
+    let (fold_pos, fold_sz, _) = texts
+        .iter()
+        .find(|(_, _, t)| t == fold_trigger)
+        .expect("Folding trigger in context menu");
+    let hover_pt = Pos2::new(fold_pos.x + fold_sz.x * 0.5, fold_pos.y + fold_sz.y * 0.5);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerMoved(hover_pt)],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+    let (out_sub, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+
+    let longest_fold_label = cat_vi
+        .get("grid-ctx-fold-create")
+        .unwrap_or("Create Fold from Selection");
+    let mut fold_item_clip: Option<(Rect, Pos2, Vec2)> = None;
+    for cs in &out_sub.shapes {
+        if let Shape::Text(ts) = &cs.shape
+            && ts.galley.text() == longest_fold_label
+        {
+            fold_item_clip = Some((cs.clip_rect, ts.pos, ts.galley.size()));
+        }
+    }
+    let (fclip, fpos, fsz) =
+        fold_item_clip.expect("Folding submenu longest item should be painted");
+    assert!(
+        fclip.right() >= fpos.x + fsz.x - 0.5,
+        "N25(1): Folding submenu clipped `{longest_fold_label}`: clip_right={} < text_right={}",
+        fclip.right(),
+        fpos.x + fsz.x
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n25_fold_badge_clips_shortens_and_reserves_text_clip_across_widths() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "This is a very long collapsed fold header line that should not draw under the badge",
+        ),
+    );
+    for i in 1u32..=5 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 200),
+                AssTime::from_cs((i + 1) * 200),
+                format!("Folded child {i}"),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.model.set_folds(vec![grid_model::FoldRange {
+        id: 1,
+        start: 0,
+        end: 5,
+        collapsed: true,
+    }]);
+
+    // Prime ascii_galleys by running one frame.
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 240.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // 1. Direct badge geometry test across narrow and wide column widths with hidden_count = 1000.
+    let col_cx = 100.0_f32;
+    let cy = 40.0_f32;
+    for &col_w in &[20.0_f32, 38.0, 44.0, 58.0, 120.0] {
+        let mut shapes = Vec::new();
+        state.push_fold_badge_for_bench(
+            &mut shapes,
+            1000,
+            col_cx,
+            cy,
+            col_w,
+            22.0,
+            1.0,
+            Color32::from_rgb(80, 120, 200),
+            Color32::from_rgb(80, 120, 200),
+            Color32::WHITE,
+        );
+        for sh in &shapes {
+            match sh {
+                Shape::Rect(rs) => {
+                    assert!(
+                        rs.rect.left() >= col_cx && rs.rect.right() <= col_cx + col_w,
+                        "N25(2): pill rect {:?} spills outside [{col_cx}, {}] at col_w={col_w}",
+                        rs.rect,
+                        col_cx + col_w
+                    );
+                }
+                Shape::Text(ts) => {
+                    let glyph_right = ts.pos.x + ts.galley.size().x;
+                    assert!(
+                        ts.pos.x >= col_cx && glyph_right <= col_cx + col_w,
+                        "N25(2): pill glyph {:?} at [{}, {}] spills outside [{col_cx}, {}] at col_w={col_w}",
+                        ts.galley.text(),
+                        ts.pos.x,
+                        glyph_right,
+                        col_cx + col_w
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Full grid render: on a collapsed fold row with long text, the text galley clip_rect
+    // must end BEFORE the fold pill's left edge so text does not draw under the pill.
+    let narrow_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 240.0));
+    let (out, _) = run_grid_frame(
+        &ctx,
+        narrow_screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let mut text_clip_right: Option<f32> = None;
+    let mut pill_left: Option<f32> = None;
+    let fold_border_col = rgba(pal.grid_fold_frame_border);
+    for cs in &out.shapes {
+        match &cs.shape {
+            Shape::Text(ts)
+                if ts
+                    .galley
+                    .text()
+                    .starts_with("This is a very long collapsed") =>
+            {
+                text_clip_right = Some(cs.clip_rect.right());
+            }
+            Shape::Rect(rs)
+                if rs.fill == fold_border_col
+                    && rs.rect.width() >= 12.0
+                    && rs.rect.height() <= 20.0 =>
+            {
+                pill_left = Some(rs.rect.left());
+            }
+            Shape::Vec(v) => {
+                for sub in v {
+                    if let Shape::Rect(rs) = sub
+                        && rs.fill == fold_border_col
+                        && rs.rect.width() >= 12.0
+                        && rs.rect.height() <= 20.0
+                    {
+                        pill_left = Some(rs.rect.left());
+                    }
+                    if let Shape::Text(ts) = sub
+                        && ts
+                            .galley
+                            .text()
+                            .starts_with("This is a very long collapsed")
+                    {
+                        text_clip_right = Some(cs.clip_rect.right());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let p_left = pill_left.expect("collapsed fold pill rect should be painted");
+    let t_clip_r = text_clip_right.expect("collapsed fold header text should be painted");
+    assert!(
+        t_clip_r <= p_left + 0.5,
+        "N25(2): collapsed fold row text clip_right ({t_clip_r}) must reserve pill width (pill_left={p_left})"
+    );
+}
