@@ -9062,7 +9062,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             |ui| app.show(ui, &clock),
         );
         out.textures_delta.clear();
-        assert!(app.shell.pending_commands.is_empty());
+        assert_eq!(app.shell.pending_commands, Vec::<String>::new());
         assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MotionTracker));
         assert_eq!(app.shell.doc.active_line(), Some(0));
     }
