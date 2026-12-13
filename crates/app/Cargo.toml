@@ -41,6 +41,7 @@ windows-sys.workspace = true
 criterion.workspace = true
 document = { path = "../document" }
 second-sub = { path = "../second-sub" }
+ui-dialogs = { path = "../ui-dialogs" }
 
 [lib]
 bench = false

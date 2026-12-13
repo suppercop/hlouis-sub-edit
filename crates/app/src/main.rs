@@ -1096,7 +1096,7 @@ impl EditorShell {
         #[cfg(windows)]
         {
             self.app.shell.window_title_into(&mut self.title_scratch);
-            let _ = render_windows_caption_bar(
+            let caption = render_windows_caption_bar(
                 ui,
                 &self.app,
                 self.title_scratch.as_str(),
@@ -1109,6 +1109,16 @@ impl EditorShell {
                 CaptionBlock::from_flags(initial_modal_open, initial_close_allowed),
                 initial_is_dark,
             );
+            if caption.close_blocked_click {
+                // Same path as Alt+F4 / WM_CLOSE: `request_close` refuses with status text and
+                // arms the beep + flash, so a refused close is never silent.
+                if self.app.request_close() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if self.app.take_close_blocked_feedback() {
+                    win32_window::signal_close_blocked(self.win32_hwnd);
+                }
+            }
         }
         self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
@@ -1349,7 +1359,8 @@ fn render_windows_caption_bar(
     initial_maximized: bool,
     block: CaptionBlock,
     is_dark: bool,
-) -> f32 {
+) -> CaptionBarOutput {
+    let mut close_blocked_click = false;
     let modal_open = block != CaptionBlock::None;
     let close_live = block != CaptionBlock::All;
     let ctx = ui.ctx().clone();
@@ -1586,17 +1597,25 @@ fn render_windows_caption_bar(
             ];
 
             for (id_tag, kind, label, btn_rect) in buttons {
-                let blocked = if kind == win32_window::CaptionButtonKind::Close {
-                    !close_live
-                } else {
-                    modal_open
-                };
-                let btn_sense = if blocked {
+                let is_close = kind == win32_window::CaptionButtonKind::Close;
+                let blocked = if is_close { !close_live } else { modal_open };
+                // W20: while a modal is open, its backdrop / scrim (`Order::Middle` /
+                // `Foreground`) and egui's modal layer sit above this panel, so a Close button in
+                // the panel never sees the click. Close lives in a tiny overlay above them: it
+                // closes when the modals allow it and reports a blocked close otherwise.
+                let close_overlay = is_close && modal_open;
+                let btn_sense = if blocked && !close_overlay {
                     egui::Sense::hover()
                 } else {
                     egui::Sense::click()
                 };
-                let resp = ui.interact(btn_rect, ui.make_persistent_id(id_tag), btn_sense);
+                let btn_id = ui.make_persistent_id(id_tag);
+                let overlay = close_overlay
+                    .then(|| caption_close_modal_overlay(&ctx, btn_rect, btn_id, btn_sense));
+                let resp = match &overlay {
+                    Some((r, _)) => r.clone(),
+                    None => ui.interact(btn_rect, btn_id, btn_sense),
+                };
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !blocked, label));
                 let hovered = !blocked && resp.hovered();
                 let pressed = !blocked && resp.is_pointer_button_down_on();
@@ -1611,7 +1630,7 @@ fn render_windows_caption_bar(
                     text_primary,
                     text_disabled,
                 );
-                let painter = ui.painter();
+                let painter = overlay.as_ref().map_or_else(|| ui.painter(), |(_, p)| p);
                 if let Some(fill) = colors.bg {
                     painter.rect_filled(btn_rect, 0.0, fill);
                 }
@@ -1697,7 +1716,9 @@ fn render_windows_caption_bar(
                     }
                 }
 
-                if !blocked && resp.clicked() {
+                if blocked && close_overlay && resp.clicked() {
+                    close_blocked_click = true;
+                } else if !blocked && resp.clicked() {
                     match kind {
                         win32_window::CaptionButtonKind::Minimize => {
                             if win32_hwnd != 0 {
@@ -1722,7 +1743,49 @@ fn render_windows_caption_bar(
                 }
             }
         });
-    caption_h
+    CaptionBarOutput {
+        height: caption_h,
+        close_blocked_click,
+    }
+}
+
+/// What [`render_windows_caption_bar`] reports back to the host.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaptionBarOutput {
+    /// Logical height of the caption bar.
+    height: f32,
+    /// W20: the Close button was clicked while a modal that holds user input blocks closing. The
+    /// host reports it (status text + beep + flash) instead of ignoring the click.
+    close_blocked_click: bool,
+}
+
+/// Interacts with and paints the main caption Close button in an `Order::Tooltip` overlay so
+/// it stays reachable above modal backdrops, scrims and egui's modal layer. Only this
+/// 46 x caption-height rect is covered; everything else under a modal stays blocked.
+#[cfg(windows)]
+fn caption_close_modal_overlay(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    id: egui::Id,
+    sense: egui::Sense,
+) -> (egui::Response, egui::Painter) {
+    let shown = egui::Area::new(id.with("modal_close_overlay"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .constrain(false)
+        .fade_in(false)
+        .interactable(true)
+        .sense(egui::Sense::hover())
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.interact(rect, id, sense)
+        });
+    let painter = ctx
+        .layer_painter(shown.response.layer_id)
+        .with_clip_rect(rect);
+    (shown.inner, painter)
 }
 
 const fn requested_max_texture_dimension_2d(adapter_max: u32) -> u32 {
@@ -2197,6 +2260,152 @@ mod tests {
         );
     }
 
+    /// W20 GUI real-run blocker: with a real modal open (backdrop / scrim + egui modal layer
+    /// drawn by `EditorApp::show`), the main caption Close was dead — the backdrop sat above the
+    /// caption panel and swallowed the click, so neither Close nor the blocked feedback ran.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w20_caption_close_works_over_real_modal_backdrop_and_blocked_close_is_reported() {
+        use ui_dialogs::{ActiveDialog, HelpTopic};
+
+        struct Run {
+            close: bool,
+            minimize: bool,
+            blocked_click: bool,
+        }
+        fn drive(app: &mut EditorApp, target: egui::Pos2) -> Run {
+            let ctx = egui::Context::default();
+            let clock = InstantClock::default();
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+            let normal = win32_window::NormalWindowRect {
+                x: 100.0,
+                y: 100.0,
+                width: 1280.0,
+                height: 800.0,
+            };
+            let mut epoch = ui_theme::GalleyEpoch::default();
+            let mut cache = None;
+            let mut logo = None;
+            let mut run = Run {
+                close: false,
+                minimize: false,
+                blocked_click: false,
+            };
+            let frames: [Vec<egui::Event>; 6] = [
+                vec![],
+                vec![],
+                vec![egui::Event::PointerMoved(target)],
+                vec![egui::Event::PointerMoved(target)],
+                vec![egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ];
+            for events in frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        // Same order as `EditorShell::ui_inner`: caption bar, then the app (and
+                        // its modal dialogs with their backdrops) on top.
+                        let block = CaptionBlock::from_flags(
+                            app.has_any_modal_open(),
+                            app.close_request_dismisses_modals(),
+                        );
+                        let caption = render_windows_caption_bar(
+                            ui, app, "w20", &mut epoch, &mut cache, &mut logo, 0, normal, false,
+                            block, false,
+                        );
+                        run.blocked_click |= caption.close_blocked_click;
+                        app.show(ui, &clock);
+                    },
+                );
+                out.textures_delta.clear();
+                if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+                    run.close |= v.commands.contains(&egui::ViewportCommand::Close);
+                    run.minimize |= v.commands.contains(&egui::ViewportCommand::Minimized(true));
+                }
+            }
+            run
+        }
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let caption_h = ui_shell::caption_bar_height(app.shell.grid.row_height);
+        let close_center = egui::Pos2::new(1280.0 - 23.0, caption_h * 0.5);
+        let min_center = egui::Pos2::new(1280.0 - 115.0, caption_h * 0.5);
+
+        // Preferences (draft dismissed like Cancel): the caption X must request close.
+        app.execute_command("app/options")
+            .expect("open Preferences");
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::Preferences));
+        assert!(app.close_request_dismisses_modals());
+        let r = drive(&mut app, close_center);
+        assert!(
+            r.close,
+            "caption X over the Preferences backdrop must request close"
+        );
+        assert!(!r.blocked_click);
+
+        // Preferences with its stacked Help page (scrim moved to the top of Foreground).
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.execute_command("app/options")
+            .expect("open Preferences");
+        app.shell.dialogs.open_help = Some(HelpTopic::PrefsGeneral);
+        assert!(app.close_request_dismisses_modals());
+        let r = drive(&mut app, close_center);
+        assert!(r.close, "caption X over a Help page must request close");
+
+        // Command palette.
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.execute_command("app/command_palette")
+            .expect("open palette");
+        assert!(app.shell.command_palette_open && app.close_request_dismisses_modals());
+        let r = drive(&mut app, close_center);
+        assert!(
+            r.close,
+            "caption X over the command palette must request close"
+        );
+
+        // Minimize stays blocked under the same modal.
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.execute_command("app/options")
+            .expect("open Preferences");
+        let r = drive(&mut app, min_center);
+        assert!(
+            !r.minimize && !r.close,
+            "Minimize must stay blocked while a modal is open"
+        );
+
+        // A modal holding user input (Shift Times): no close, but the click is reported.
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.execute_command("time/shift");
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::ShiftTimes));
+        assert!(!app.close_request_dismisses_modals());
+        let r = drive(&mut app, close_center);
+        assert!(
+            !r.close,
+            "a blocking modal must not let the caption X close the app"
+        );
+        assert!(
+            r.blocked_click,
+            "a blocked caption X click must be reported, never silent"
+        );
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::ShiftTimes));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_caption_bar_caches_title_galley_across_steady_frames() {
@@ -2314,7 +2523,8 @@ mod tests {
                     false,
                     CaptionBlock::None,
                     false,
-                );
+                )
+                .height;
             },
         );
         out.textures_delta.clear();
