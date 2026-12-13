@@ -3367,14 +3367,18 @@ impl EditorApp {
         );
         if self.shell.style_manager.storage_dir.as_deref() != Some(catalog_dir.as_path()) {
             if let Err(err) = fs::create_dir_all(&catalog_dir) {
-                self.notify_error(format!(
-                    "Failed to initialize style catalog directory '{}': {err}",
-                    catalog_dir.display()
+                let path = catalog_dir.display().to_string();
+                self.notify_error(self.fmt_msg(
+                    "dlg-styles-status-init-failed",
+                    &[("path", &path), ("err", &err.to_string())],
+                    &format!("Failed to initialize style catalog directory '{path}': {err}"),
                 ));
             }
             let second_avail = self.shell.style_manager.second_sub_available;
             let target_second = self.shell.style_manager.target_second_sub;
-            let mut mgr = ui_style_manager::StyleManagerState::with_storage_dir(catalog_dir);
+            let mut mgr = ui_style_manager::StyleManagerState::new_in_memory();
+            mgr.storage_dir = Some(catalog_dir);
+            mgr.reload_catalogs_from_disk_localized(&self.shell.catalog);
             mgr.second_sub_available = second_avail;
             mgr.target_second_sub = target_second;
             self.shell.style_manager = mgr;
