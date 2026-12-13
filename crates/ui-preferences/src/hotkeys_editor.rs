@@ -1941,6 +1941,7 @@ fn poll_standalone_hotkey_capture(
 
 fn show_standalone_context_sidebar(
     ui: &mut Ui,
+    body_height: f32,
     state: &mut StandaloneHotkeysState,
     catalog: &Catalog,
 ) {
@@ -1956,8 +1957,8 @@ fn show_standalone_context_sidebar(
         ScrollArea::vertical()
             .id_salt("standalone_hotkeys_contexts")
             .auto_shrink([false, false])
-            .min_scrolled_height(355.0)
-            .max_height(380.0)
+            .min_scrolled_height(44.0)
+            .max_height((body_height - 28.0).clamp(44.0, 380.0))
             .show(ui, |ui| {
                 let all_lbl = catalog.get("dlg-hotkeys-ctx-all").unwrap_or("All Contexts");
                 if ui
@@ -2037,6 +2038,7 @@ fn show_standalone_filter_bar(
 #[allow(clippy::too_many_lines)]
 fn show_standalone_command_table(
     ui: &mut Ui,
+    body_bottom: f32,
     state: &mut StandaloneHotkeysState,
     commands: &CommandRegistry,
     catalog: &Catalog,
@@ -2094,11 +2096,13 @@ fn show_standalone_command_table(
     let err_col = ui.visuals().error_fg_color;
     let weak_col = ui.visuals().weak_text_color();
 
+    // Reserve the editor card, including one wrapped row of buttons.
+    let table_height = (body_bottom - ui.cursor().top() - 155.0).clamp(row_h, 245.0);
     ScrollArea::vertical()
         .id_salt("standalone_hotkeys_rows")
         .auto_shrink([false, false])
-        .min_scrolled_height(235.0)
-        .max_height(245.0)
+        .min_scrolled_height(row_h)
+        .max_height(table_height)
         .show_rows(ui, row_h, state.cached_rows.len(), |ui, range| {
             let row_w = ui.available_width().max(avail_w);
             for row in &state.cached_rows[range] {
@@ -2414,22 +2418,33 @@ pub fn show_hotkeys_dialog(
     state.begin_session(commands);
     let search_id = ui.make_persistent_id("standalone_hotkeys_search");
     let mut import_clicked = false;
-    ui.horizontal_top(|ui| {
-        show_standalone_context_sidebar(ui, state, catalog);
-        ui.allocate_ui(Vec2::new(6.0, 380.0), |ui| {
-            ui.separator();
+    // Keep the footer pinned. The body itself scrolls only if wrapped controls
+    // no longer fit after shrinking the two lists.
+    let body_height = (ui.available_height() - 60.0).max(44.0);
+    ScrollArea::vertical()
+        .id_salt("standalone_hotkeys_body")
+        .max_height(body_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let body_bottom = ui.cursor().top() + body_height;
+            ui.horizontal_top(|ui| {
+                show_standalone_context_sidebar(ui, body_height, state, catalog);
+                ui.allocate_ui(Vec2::new(6.0, body_height.min(380.0)), |ui| {
+                    ui.separator();
+                });
+                ui.vertical(|ui| {
+                    ui.set_min_width(480.0);
+                    show_standalone_filter_bar(ui, search_id, state, catalog);
+                    state.sync_rows(commands, catalog);
+                    poll_standalone_hotkey_capture(ui, search_id, state, catalog.locale());
+                    ui.add_space(4.0);
+                    show_standalone_command_table(ui, body_bottom, state, commands, catalog);
+                    ui.add_space(6.0);
+                    import_clicked =
+                        show_standalone_personalization_card(ui, state, commands, catalog);
+                });
+            });
         });
-        ui.vertical(|ui| {
-            ui.set_min_width(480.0);
-            show_standalone_filter_bar(ui, search_id, state, catalog);
-            state.sync_rows(commands, catalog);
-            poll_standalone_hotkey_capture(ui, search_id, state, catalog.locale());
-            ui.add_space(4.0);
-            show_standalone_command_table(ui, state, commands, catalog);
-            ui.add_space(6.0);
-            import_clicked = show_standalone_personalization_card(ui, state, commands, catalog);
-        });
-    });
 
     let action = show_standalone_footer(ui, catalog);
     if import_clicked && action == HotkeysDialogAction::None {
@@ -2736,6 +2751,58 @@ mod tests {
         state.sync_rows(&commands, &catalog);
         assert!(state.cached_rows.is_empty());
         assert_eq!(commands.lookup(grid, chord), Some("edit/line/split/before"));
+    }
+
+    #[test]
+    fn standalone_hotkeys_compact_window_keeps_actions_in_bounds() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let size = Vec2::new(697.0, 391.0);
+        let mut commands = CommandRegistry::new_default();
+        let catalog = Catalog::for_locale(Locale::En);
+        let mut state = StandaloneHotkeysState {
+            selected_context: Some(HotkeyContext::Default),
+            ..Default::default()
+        };
+        state.select_row(HotkeyContext::Default, "app/options", &commands);
+        let pal = theme::palette(theme::ThemeSpec::Light);
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui_theme::show_modal_dialog_window_with_min(
+                    ui.ctx(),
+                    egui::Id::unique("compact_hotkeys_modal"),
+                    "Hotkeys",
+                    "Close",
+                    Vec2::new(780.0, 540.0),
+                    Vec2::new(720.0, 500.0),
+                    true,
+                    &pal,
+                    |ui| show_hotkeys_dialog(ui, &mut state, &mut commands, &catalog),
+                );
+            });
+        harness.run();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for label in [
+            "Press Shortcut...",
+            "Assign",
+            "Clear",
+            "Reset to Default",
+            "Help",
+            "OK",
+            "Cancel",
+            "Apply",
+        ] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(
+                screen.contains_rect(rect),
+                "{label}: {rect:?} outside {screen:?}"
+            );
+        }
+        harness.get_by_label("Clear").click();
+        harness.run();
+        harness.get_by_label_contains("Cleared shortcut for 'app/options'");
     }
 
     #[test]
