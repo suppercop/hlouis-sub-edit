@@ -1,0 +1,19 @@
+[package]
+name = "user-dirs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Test builds only: every crate that uses this one enables it from `[dev-dependencies]`, never
+# from `[dependencies]`, so `cargo build` / release builds of the app always use the real profile.
+test-isolation = []
+
+[lints]
+workspace = true
+
+[[test]]
+name = "w21_stale_test_roots"
+# Exercises the test-isolation-only pruning; `cargo test --workspace` enables the feature through
+# the other crates' dev-dependencies, `cargo test -p user-dirs --features test-isolation` alone.
+required-features = ["test-isolation"]

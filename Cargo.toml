@@ -15,6 +15,7 @@ members = [
     "crates/edit-ops",
     "crates/styles-catalog",
     "crates/aegisub-config",
+    "crates/user-dirs",
     "crates/i18n",
     "crates/libass-sys",
     "crates/ffms2-sys",

@@ -45,12 +45,9 @@ impl IndexStore {
     /// with the default limit.
     #[must_use]
     pub fn default_location() -> Option<Self> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
-            })?;
+        let base = user_dirs::var_dir("LOCALAPPDATA").or_else(|| {
+            user_dirs::var_dir("USERPROFILE").map(|p| p.join("AppData").join("Local"))
+        })?;
         Some(Self::new(
             base.join("hlouis-sub-edit").join("bsindex"),
             Self::DEFAULT_MAX_BYTES,
@@ -427,6 +424,22 @@ fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W21: test builds keep the default index store in the per-process temp profile, never in
+    /// the owner's real `%LOCALAPPDATA%\hlouis-sub-edit\bsindex`.
+    #[test]
+    fn w21_default_location_is_the_temp_test_profile_in_tests() {
+        let store = IndexStore::default_location().expect("location");
+        assert!(
+            store.dir().starts_with(std::env::temp_dir()),
+            "{}",
+            store.dir().display()
+        );
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let real = PathBuf::from(local).join("hlouis-sub-edit");
+            assert!(!store.dir().starts_with(real), "{}", store.dir().display());
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("hlouis-store-{}-{name}", std::process::id()));

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+user-dirs = { path = "../user-dirs" }
 perf-metrics = { path = "../perf-metrics" }
 bestsource-sys = { path = "../bestsource-sys" }
 ffms2-sys = { path = "../ffms2-sys" }
@@ -14,6 +15,8 @@ thiserror.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Power"] }
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
 
 [lib]

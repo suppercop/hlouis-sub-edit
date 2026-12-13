@@ -99,11 +99,8 @@ pub enum SceneDetectEvent {
 /// matching `media::IndexStore::default_location`).
 #[must_use]
 pub fn default_scene_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
-        })?;
+    let base = user_dirs::var_dir("LOCALAPPDATA")
+        .or_else(|| user_dirs::var_dir("USERPROFILE").map(|p| p.join("AppData").join("Local")))?;
     Some(base.join("hlouis-sub-edit").join("bsindex"))
 }
 

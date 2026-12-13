@@ -6,6 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+user-dirs = { path = "../user-dirs" }
 anyhow.workspace = true
 app-core = { path = "../app-core" }
 app-native = { path = "../app-native" }
@@ -38,6 +39,8 @@ wgpu.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
 document = { path = "../document" }
 second-sub = { path = "../second-sub" }

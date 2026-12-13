@@ -813,8 +813,9 @@ pub(crate) fn resolve_screenshot_dir_with_known(
         if let Some(dir) = known_folder_resolver.and_then(|f| f(canon)) {
             return Some(dir);
         }
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            return Some(std::path::PathBuf::from(home).join(canon));
+        if let Some(home) = user_dirs::var_dir("USERPROFILE").or_else(|| user_dirs::var_dir("HOME"))
+        {
+            return Some(home.join(canon));
         }
         return None;
     }

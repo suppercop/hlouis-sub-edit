@@ -265,24 +265,15 @@ struct ScriptSourceRecord {
 pub fn default_user_automation_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA")
-            .map(|p| PathBuf::from(p).join("hlouis-sub-edit").join("automation"))
+        user_dirs::var_dir("APPDATA").map(|p| p.join("hlouis-sub-edit").join("automation"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("hlouis-sub-edit")
-                    .join("automation"),
-            );
+        if let Some(xdg) = user_dirs::var_dir("XDG_CONFIG_HOME") {
+            return Some(xdg.join("hlouis-sub-edit").join("automation"));
         }
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("hlouis-sub-edit")
-                .join("automation")
-        })
+        user_dirs::var_dir("HOME")
+            .map(|h| h.join(".config").join("hlouis-sub-edit").join("automation"))
     }
 }
 
