@@ -34,8 +34,7 @@ use subtitle_formats::{
 };
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
-    AttachmentKind, ChooseEncodingState, FontsCollectorMode, FontsLogLine,
-    build_attach_many_command, inspect_charset,
+    AttachmentKind, FontsCollectorMode, FontsLogLine, build_attach_many_command,
 };
 use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
 
@@ -848,7 +847,18 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
         .get("dlg-pick-save-subtitles-as")
         .unwrap_or("Save subtitles as")
         .to_owned();
-    let filters = subtitle_save_filters_localized(&app.shell.catalog);
+    // Exporting a copy leaves Second dirty and would reopen the same prompt.
+    let reference_save = is_second
+        && app.pending_second_sub_action
+            == Some(crate::second_sub_bridge::PendingSecondSubAction::ReferenceOnly)
+        && app
+            .second_sub
+            .as_ref()
+            .is_some_and(|sec| sec.path.is_none());
+    let mut filters = subtitle_save_filters_localized(&app.shell.catalog);
+    if reference_save {
+        filters.retain(|(_, exts)| matches!(*exts, ["ass" | "ssa" | "srt" | "vtt"]));
+    }
     let Some(dest) = app
         .file_dialogs
         .as_mut()
@@ -856,6 +866,13 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
     else {
         return Ok(false);
     };
+    // The native picker also accepts manually typed extensions.
+    if reference_save && second_sub::detect_format(&dest).is_none() {
+        let key = "err-second-reference-save-format";
+        return Err(AppError::Document(
+            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+        ));
+    }
     let fmt = SubtitleFormat::from_path(&dest).unwrap_or(SubtitleFormat::Ass);
     if fmt == SubtitleFormat::Ass {
         if is_second {
@@ -1618,11 +1635,7 @@ pub(crate) fn run_file_menu_host_command(
                 "dlg-pick-open-subtitles",
                 "Open subtitles",
             ) {
-                let bytes = fs::read(&path)?;
-                let inspection = inspect_charset(&bytes);
-                app.shell.choose_encoding =
-                    ChooseEncodingState::from_bytes(path, bytes, inspection.detected.name);
-                app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+                crate::dialogs_extra_bridge::choose_subtitle_encoding(app, &path)?;
             }
         }
         "subtitle/open/recent" => {

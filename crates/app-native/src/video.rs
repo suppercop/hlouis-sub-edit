@@ -753,7 +753,11 @@ impl NativeVideo {
         }
     }
 
-    fn wait_exact_frame_for_snapshot(&mut self, frame: u32) {
+    fn snapshot_ready(&self, frame: u32, raw: bool) -> bool {
+        self.presented_frame_exact(frame) && (raw || self.snapshot_overlay_current())
+    }
+
+    fn wait_exact_frame_for_snapshot(&mut self, frame: u32, raw: bool) {
         self.send_frame_request(frame, false, false);
         let _ = self.handle.wait_frame_arrival(
             frame as usize,
@@ -767,7 +771,7 @@ impl NativeVideo {
         }
         self.adopt_uploaded_frame();
         self.deferred_events = deferred;
-        if !self.presented_frame_exact(frame)
+        if !self.snapshot_ready(frame, raw)
             && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
                 gpu.wait_completed(
                     self.min_accepted_request,
@@ -2280,13 +2284,12 @@ impl VideoProvider for NativeVideo {
             .map(ReadyFrame::software_rgba)
     }
     fn capture_snapshot_rgba(&mut self, frame: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
-        if !self.presented_frame_exact(frame) {
-            self.wait_exact_frame_for_snapshot(frame);
+        if !self.snapshot_ready(frame, raw) {
+            self.wait_exact_frame_for_snapshot(frame, raw);
         }
         let rot_deg = self.effective_rotation_deg();
         if let Some(ref f) = self.latest
-            && f.exact
-            && f.frame_index == frame as usize
+            && self.snapshot_ready(frame, raw)
         {
             if let Some(ref yuv) = f.yuv {
                 let w = usize::try_from(f.width).ok()?;
@@ -2350,6 +2353,11 @@ impl VideoProvider for NativeVideo {
         self.latest
             .as_ref()
             .is_some_and(|f| f.exact && f.frame_index == frame as usize)
+    }
+    fn snapshot_overlay_current(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|f| self.handle.snapshot_overlay_current(f.generation))
     }
     fn note_activity(&mut self) {
         self.handle.note_activity();
@@ -2787,6 +2795,50 @@ impl app_core::media::RawFrameSource for NativeRawFrameAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w19_snapshot_rejects_pre_edit_overlay_on_the_same_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        // No decoder: a queued redraw cannot supply a replacement. Inject the two
+        // old frames explicitly so the regression does not depend on timing.
+        let mut video = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        video.width = 2;
+        video.height = 2;
+        video.frame_count = 1;
+        let old_frame = |request| ReadyFrame {
+            generation: 1,
+            request,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: 2,
+            height: 2,
+            rgba: vec![60; 16],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        video.queue_frame(old_frame(0));
+        assert_eq!(video.capture_snapshot_rgba(0, false).unwrap().2, [60; 16]);
+        video.set_subtitles_with_epoch(String::new(), 1);
+        video.queue_frame(old_frame(0));
+        assert!(
+            video.presented_frame_exact(0),
+            "keep the preview while waiting"
+        );
+        assert!(
+            video.capture_snapshot_rgba(0, false).is_none(),
+            "exported old overlay"
+        );
+    }
 
     #[test]
     fn w19_snapshot_rejects_in_flight_frames_after_display_changes() {

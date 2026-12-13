@@ -115,6 +115,19 @@ struct StatusTemplate {
     args: Vec<(String, String)>,
 }
 
+impl StatusTemplate {
+    fn format_into(catalog: &Catalog, key: &str, args: &[(&str, &str)], out: &mut String) -> bool {
+        // Only preset ratios carry a menu label key. Custom ratios and user text are literals.
+        if let ("status-ar-override", [("mode-key", label_key)]) = (key, args) {
+            let Some(label) = catalog.get(label_key) else {
+                return false;
+            };
+            return catalog.format_into(key, &[("mode", label)], out);
+        }
+        catalog.format_into(key, args, out)
+    }
+}
+
 /// Snapshot of the last computed logical pane rectangles (used for layout & zero-overlap checks).
 #[derive(Debug, Clone, Copy)]
 pub struct LastPaneRects {
@@ -781,6 +794,20 @@ impl AppShell {
                 video_ok,
             );
             if let Some(cmd_id) = cmd {
+                if mods.alt && !mods.ctrl && !mods.command && !mods.mac_cmd {
+                    // egui-winit may also send Text for Alt shortcuts. Only consume the
+                    // adjacent matching pair, not AltGr, IME or other typing this frame.
+                    ctx.input_mut(|i| {
+                        if let Some(at) = i.events.windows(2).position(|pair| {
+                            matches!(&pair[0], egui::Event::Key { key: k, modifiers: m, pressed: true, .. }
+                                if *k == key && *m == mods)
+                                && matches!(&pair[1], egui::Event::Text(t)
+                                    if t.len() == 1 && Key::from_name(t) == Some(key))
+                        }) {
+                            i.events.drain(at..at + 2);
+                        }
+                    });
+                }
                 let already_handled_clipboard = (cmd_id == "edit/line/copy" && handled_copy)
                     || (cmd_id == "edit/line/cut" && handled_cut)
                     || (cmd_id == "edit/line/paste" && handled_paste);
@@ -2071,7 +2098,7 @@ impl AppShell {
     /// switching locale (`EN <-> VI`) via [`Self::set_locale`] translates it live (`Opus #57`).
     pub fn set_status_localized(&mut self, key: &str, args: &[(&str, &str)], fallback: &str) {
         let mut msg = String::new();
-        if !self.catalog.format_into(key, args, &mut msg) {
+        if !StatusTemplate::format_into(&self.catalog, key, args, &mut msg) {
             fallback.clone_into(&mut msg);
         }
         self.status_message.clone_from(&msg);
@@ -2110,7 +2137,12 @@ impl AppShell {
                         arg_pairs.push((k.as_str(), v.as_str()));
                     }
                     let mut rendered = String::new();
-                    if new_catalog.format_into(&tmpl.key, &arg_pairs, &mut rendered) {
+                    if StatusTemplate::format_into(
+                        &new_catalog,
+                        &tmpl.key,
+                        &arg_pairs,
+                        &mut rendered,
+                    ) {
                         relocalized = Some(rendered);
                     }
                 } else if self.status_template.is_some() {
@@ -2430,33 +2462,30 @@ impl AppShell {
             | "video/opt/ar/full"
             | "video/opt/ar/wide"
             | "video/opt/ar/cinematic" => {
-                self.video.display.aspect_mode = match cmd_id {
-                    "video/opt/ar/full" => ui_video::AspectRatioMode::Fullscreen4x3,
-                    "video/opt/ar/wide" => ui_video::AspectRatioMode::Widescreen16x9,
-                    "video/opt/ar/cinematic" => ui_video::AspectRatioMode::Cinematic235,
-                    _ => ui_video::AspectRatioMode::Default,
+                use ui_video::AspectRatioMode;
+                let (mode, label_key, fallback) = match cmd_id {
+                    "video/opt/ar/full" => (
+                        AspectRatioMode::Fullscreen4x3,
+                        "menu-vid-ar-full",
+                        "Fullscreen (4:3)",
+                    ),
+                    "video/opt/ar/wide" => (
+                        AspectRatioMode::Widescreen16x9,
+                        "menu-vid-ar-wide",
+                        "Widescreen (16:9)",
+                    ),
+                    "video/opt/ar/cinematic" => (
+                        AspectRatioMode::Cinematic235,
+                        "menu-vid-ar-cinematic",
+                        "Cinematic (2.35:1)",
+                    ),
+                    _ => (AspectRatioMode::Default, "menu-vid-ar-default", "Default"),
                 };
-                let mode_lbl = match cmd_id {
-                    "video/opt/ar/full" => self
-                        .catalog
-                        .get("menu-vid-ar-full")
-                        .unwrap_or("Fullscreen (4:3)"),
-                    "video/opt/ar/wide" => self
-                        .catalog
-                        .get("menu-vid-ar-wide")
-                        .unwrap_or("Widescreen (16:9)"),
-                    "video/opt/ar/cinematic" => self
-                        .catalog
-                        .get("menu-vid-ar-cinematic")
-                        .unwrap_or("Cinematic (2.35:1)"),
-                    _ => self.catalog.get("menu-vid-ar-default").unwrap_or("Default"),
-                };
-                let mode_owned = mode_lbl.to_owned();
-                let fallback = format!("Aspect ratio override: {mode_owned}");
+                self.video.display.aspect_mode = mode;
                 self.set_status_localized(
                     "status-ar-override",
-                    &[("mode", &mode_owned)],
-                    &fallback,
+                    &[("mode-key", label_key)],
+                    &format!("Aspect ratio override: {fallback}"),
                 );
             }
             "video/opt/ar/custom" => {
@@ -4406,12 +4435,6 @@ impl AppShell {
                                         .effective_event_text(prev)
                                         .unwrap_or_else(|| ev.text());
                                     self.grid.sync_row_text_only(prev, ev, txt);
-                                    if let Some(ref mut sec) = second_sub
-                                        && let Some(cls) =
-                                            self.grid.model.line_class_index().class_of(prev)
-                                    {
-                                        sec.update_main_row_class(prev, cls);
-                                    }
                                 }
                             } else if self.doc.selection().len() > 64 {
                                 let _ = self.editbox.pending_dirty_time_commit_idx.take();
@@ -4419,10 +4442,6 @@ impl AppShell {
                                 self.grid
                                     .model
                                     .set_folds(ass_core::extract_folds(self.doc.script()));
-                                if let Some(ref mut sec) = second_sub {
-                                    self.grid.ensure_line_class_fresh(self.doc.script());
-                                    sec.sync_main_classes_from(self.grid.model.line_class_index());
-                                }
                                 self.prune_and_sync_selection_to_visible();
                                 if cur_active_main != prev_active_main
                                     || self.editbox.commit_advance_requested
@@ -4430,44 +4449,34 @@ impl AppShell {
                                     self.grid.scroll_to_active();
                                 }
                             } else {
-                                let sync_one =
-                                    |grid: &mut SubtitleGridState,
-                                     doc: &DocumentController,
-                                     sec_opt: &mut Option<&mut second_sub::SecondSubController>,
-                                     row: usize| {
-                                        if let Some(ev) = doc
-                                            .script()
-                                            .events_section()
-                                            .and_then(|s| s.get_event(row))
-                                        {
-                                            let txt = doc
-                                                .effective_event_text(row)
-                                                .unwrap_or_else(|| ev.text());
-                                            grid.sync_row_with_text(row, ev, txt);
-                                            if let Some(sec) = sec_opt.as_deref_mut() {
-                                                grid.ensure_line_class_fresh(doc.script());
-                                                if let Some(cls) =
-                                                    grid.model.line_class_index().class_of(row)
-                                                {
-                                                    sec.update_main_row_class(row, cls);
-                                                }
-                                            }
-                                        }
-                                    };
+                                let sync_one = |grid: &mut SubtitleGridState, row: usize| {
+                                    if let Some(ev) = self
+                                        .doc
+                                        .script()
+                                        .events_section()
+                                        .and_then(|s| s.get_event(row))
+                                    {
+                                        let txt = self
+                                            .doc
+                                            .effective_event_text(row)
+                                            .unwrap_or_else(|| ev.text());
+                                        grid.sync_row_with_text(row, ev, txt);
+                                    }
+                                };
                                 let dirty_idx = self.editbox.pending_dirty_time_commit_idx.take();
                                 if let Some(prev) = prev_active_main {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, prev);
+                                    sync_one(&mut self.grid, prev);
                                 }
-                                let sel_snapshot: Vec<usize> = self.doc.selection().to_vec();
+                                let selected = self.doc.selection();
                                 if let Some(dirty_row) = dirty_idx
                                     && Some(dirty_row) != prev_active_main
-                                    && !sel_snapshot.contains(&dirty_row)
+                                    && !selected.contains(&dirty_row)
                                 {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, dirty_row);
+                                    sync_one(&mut self.grid, dirty_row);
                                 }
-                                for &row in &sel_snapshot {
+                                for &row in selected {
                                     if Some(row) != prev_active_main {
-                                        sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
+                                        sync_one(&mut self.grid, row);
                                     }
                                 }
                                 if let Some(old_row) = color_dlg_row
@@ -4476,9 +4485,9 @@ impl AppShell {
                                         .open_color_dialog_line_for(&self.doc, 0)
                                         .is_none()
                                     && Some(old_row) != prev_active_main
-                                    && !sel_snapshot.contains(&old_row)
+                                    && !selected.contains(&old_row)
                                 {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, old_row);
+                                    sync_one(&mut self.grid, old_row);
                                     let _ = self.grid.update_quick_filter_row(
                                         self.doc.script(),
                                         old_row,
@@ -4493,6 +4502,15 @@ impl AppShell {
                                         .set_selection(cur_active_main, self.doc.selection());
                                     self.grid.scroll_to_active();
                                 }
+                            }
+                            // One edit can reclassify sibling lines. Sync once per batch, O(1)
+                            // while a keystroke leaves all classes unchanged.
+                            if let Some(ref mut sec) = second_sub {
+                                self.grid.ensure_line_class_fresh(self.doc.script());
+                                sec.sync_main_classes_if_changed(
+                                    self.grid.model.line_class_rev(),
+                                    self.grid.model.line_class_index().classes(),
+                                );
                             }
                             if self.grid.filter.is_active() {
                                 if let Some((amend_row, amend_txt)) = self.doc.amended_text_line() {
@@ -5210,20 +5228,23 @@ impl AppShell {
                             ActiveDialog::StyleManager => {
                                 let targets_sec = self.style_manager.second_sub_available
                                     && self.style_manager.target_second_sub;
-                                let (style_script, rev) =
+                                let style_doc =
                                     if targets_sec && let Some(sec) = second_sub.as_deref() {
-                                        (sec.doc.script(), sec.doc.revision())
+                                        &sec.doc
                                     } else {
-                                        (self.doc.script(), self.doc.revision())
+                                        &self.doc
                                     };
-                                self.style_manager.script_revision = Some(rev);
+                                self.style_manager.bind_script_document(
+                                    style_doc.instance_id(),
+                                    style_doc.revision(),
+                                );
                                 self.style_manager.host_handles_import_browse =
                                     self.hosted_by_app_core && !self.headless_no_rfd;
                                 self.style_manager.headless_import_fallback = self.headless_no_rfd;
                                 style_mgr_action = show_styles_manager(
                                     ui,
                                     &mut self.style_manager,
-                                    style_script,
+                                    style_doc.script(),
                                     &self.catalog,
                                 );
                             }
@@ -5815,6 +5836,7 @@ impl AppShell {
                     }
                     ActiveDialog::StyleEditor | ActiveDialog::StyleManager => {
                         self.second_sub_ui.style_editor_targets_second = false;
+                        self.style_manager.pending_delete = None;
                         self.dialogs.open = None;
                     }
                     ActiveDialog::SortLines => {
@@ -6047,9 +6069,10 @@ impl AppShell {
             self.grid.sync_row_with_text(row, ev, txt);
             if let Some(sec) = second_sub.as_deref_mut() {
                 self.grid.ensure_line_class_fresh(self.doc.script());
-                if let Some(cls) = self.grid.model.line_class_index().class_of(row) {
-                    sec.update_main_row_class(row, cls);
-                }
+                sec.sync_main_classes_if_changed(
+                    self.grid.model.line_class_rev(),
+                    self.grid.model.line_class_index().classes(),
+                );
             }
             if self.grid.filter.is_active() {
                 let _ = self
@@ -6745,6 +6768,7 @@ impl AppShell {
             Some(ActiveDialog::SortLines) => self.sort_targets_second = false,
             Some(ActiveDialog::StyleManager | ActiveDialog::StyleEditor) => {
                 self.second_sub_ui.style_editor_targets_second = false;
+                self.style_manager.pending_delete = None;
             }
             Some(
                 ActiveDialog::ShiftTimes

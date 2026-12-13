@@ -1548,6 +1548,7 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
 
 fn recover_with_backoff<T, F>(
     stop: &AtomicBool,
+    shared: &Shared,
     mut try_primary: impl FnMut() -> Option<T>,
     mut should_probe_primary: impl FnMut() -> bool,
     mut should_replace_fallback: impl FnMut(&F) -> bool,
@@ -1575,33 +1576,31 @@ fn recover_with_backoff<T, F>(
         fallback_err.store(false, Ordering::Release);
         match try_fallback(Arc::clone(&fallback_err)) {
             Ok(fallback_stream) => {
-                let mut fallback_opt = Some(fallback_stream);
-                while !stop.load(Ordering::Acquire) {
-                    if fallback_err.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if should_probe_primary()
-                        && fallback_opt
-                            .as_ref()
-                            .is_some_and(&mut should_replace_fallback)
-                    {
-                        // Drop only AFTER confirming availability or a real fallback format change
-                        // and BEFORE starting the replacement primary stream so old/new handles
-                        // never run simultaneously and unrelated property events cause zero glitch.
-                        drop(fallback_opt.take());
-                        if let Some(reopened) = try_primary() {
-                            return RecoveryOutcome::Primary(reopened);
-                        }
-                        break;
-                    }
-                    if !wait(stop, FALLBACK_POLL) {
-                        drop(fallback_opt.take());
+                let replace = loop {
+                    if stop.load(Ordering::Acquire) {
+                        shared.set_offline(true);
                         return RecoveryOutcome::Stopped;
                     }
-                }
-                drop(fallback_opt.take());
+                    if fallback_err.load(Ordering::Acquire) {
+                        break false;
+                    }
+                    if should_probe_primary() && should_replace_fallback(&fallback_stream) {
+                        break true;
+                    }
+                    if !wait(stop, FALLBACK_POLL) {
+                        shared.set_offline(true);
+                        return RecoveryOutcome::Stopped;
+                    }
+                };
+                // The clock must stop before either fallback is released, even if
+                // the replacement primary fails and we enter another backoff.
+                shared.set_offline(true);
+                drop(fallback_stream);
                 if stop.load(Ordering::Acquire) {
                     return RecoveryOutcome::Stopped;
+                }
+                if replace && let Some(reopened) = try_primary() {
+                    return RecoveryOutcome::Primary(reopened);
                 }
                 if !wait(stop, INITIAL_BACKOFF) {
                     return RecoveryOutcome::Stopped;
@@ -1776,6 +1775,7 @@ fn recover_spatial_stream(
     let src_layout = source.channel_layout();
     match recover_with_backoff(
         stop,
+        shared,
         || try_activate_spatial_client(source, bed_gain),
         || spatial_reprobe.swap(false, Ordering::AcqRel),
         |stream: &SpatialFallbackStream| {
@@ -2880,6 +2880,7 @@ fn recover_low_latency_stream(
     unsafe { close_low_latency_resources(act, shared) };
     match recover_with_backoff(
         stop,
+        shared,
         || activate_selected_low_latency(raw_source, options),
         || endpoint_changed.swap(false, Ordering::AcqRel),
         |_| probe_default_endpoint_format_and_availability().is_some(),
@@ -3429,6 +3430,7 @@ mod tests {
         let mut waits = Vec::new();
         let outcome = recover_with_backoff(
             &stop,
+            &Shared::new(),
             || {
                 primary_attempts += 1;
                 if primary_attempts >= 4 {
@@ -3466,6 +3468,7 @@ mod tests {
         let fb_err_ref: std::cell::RefCell<Option<Arc<AtomicBool>>> = std::cell::RefCell::new(None);
         let outcome2 = recover_with_backoff(
             &stop2,
+            &Shared::new(),
             || {
                 attempts2 += 1;
                 if attempts2 == 7 { Some(77u32) } else { None }
@@ -3494,6 +3497,7 @@ mod tests {
         let stop4 = AtomicBool::new(true);
         let outcome4 = recover_with_backoff(
             &stop4,
+            &Shared::new(),
             || None::<u32>,
             || false,
             |()| false,
@@ -3501,6 +3505,50 @@ mod tests {
             |s, _| !s.load(Ordering::Acquire),
         );
         assert_eq!(outcome4, RecoveryOutcome::Stopped);
+    }
+
+    #[test]
+    fn w19_recovery_stops_clock_before_fallback_drop_and_through_failed_retry() {
+        struct Watch<'a>(&'a Shared);
+        impl Drop for Watch<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.is_offline(), "fallback dropped while still online");
+            }
+        }
+
+        for reprobe in [false, true] {
+            let shared = Shared::new();
+            shared.set_offline(true);
+            let mut attempts = 0;
+            let outcome = recover_with_backoff(
+                &AtomicBool::new(false),
+                &shared,
+                || {
+                    assert!(shared.is_offline(), "online during primary backoff");
+                    attempts += 1;
+                    if attempts == 7 {
+                        shared.set_offline(false);
+                        Some(())
+                    } else {
+                        None
+                    }
+                },
+                || reprobe,
+                |_| true,
+                |err| {
+                    shared.set_offline(false);
+                    err.store(!reprobe, Ordering::Release);
+                    Ok(Watch(&shared))
+                },
+                |_, delay| {
+                    assert_ne!(delay, Duration::from_millis(25), "unexpected poll");
+                    assert!(shared.is_offline());
+                    true
+                },
+            );
+            assert_eq!(outcome, RecoveryOutcome::Primary(()));
+            assert!(!shared.is_offline());
+        }
     }
 
     #[test]
@@ -3521,6 +3569,7 @@ mod tests {
         let notify = AtomicBool::new(false);
         let outcome = recover_with_backoff(
             &stop,
+            &Shared::new(),
             || {
                 primary_attempts += 1;
                 if primary_attempts >= 6 {
@@ -3841,6 +3890,7 @@ mod tests {
 
         let outcome = recover_with_backoff(
             &stop,
+            &Shared::new(),
             || {
                 attempts += 1;
                 if available.load(Ordering::Acquire) {

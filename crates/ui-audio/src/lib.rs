@@ -774,7 +774,7 @@ fn plan_gpu_tile_draws<'a>(
     {
         return None;
     }
-    let _ = state.sync_spectrum_quality();
+    let quality = state.sync_spectrum_quality();
     state.gpu_sample_rate = sr;
     let _ready = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
     let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
@@ -798,11 +798,13 @@ fn plan_gpu_tile_draws<'a>(
         return None;
     }
     let t0 = (vis_s0.max(0.0) / tile_ms).floor() as u32;
-    let t1 = (vis_s1.max(0.0) / tile_ms).floor() as u32;
-    let t_end = t1.min(t0.saturating_add(MAX_VISIBLE_GPU_TILES - 1));
-    if t_end < t0 {
+    // The right endpoint is exclusive. Do not request an invisible extra tile.
+    let t1 = ((vis_s1.max(0.0) / tile_ms).ceil() as u32).saturating_sub(1);
+    if t1 < t0 || t1 - t0 >= MAX_VISIBLE_GPU_TILES {
         return None;
     }
+    let limit = gpu_spectrum::frame_tile_limit(gpu_tile_bytes_for_quality(quality));
+    let exact_fits = ((t1 - t0) as usize) < limit;
     let mut draws = std::mem::take(&mut state.gpu_draws_scratch);
     draws.clear();
     let mut any_missing_exact = false;
@@ -810,12 +812,12 @@ fn plan_gpu_tile_draws<'a>(
     let fl = state.gpu_auto_db_floor;
     let cl = state.gpu_auto_db_ceil;
 
-    for tidx in t0..=t_end {
+    for tidx in t0..=t1 {
         let tk = spectrum::GpuTileKey {
             zoom_bucket: bucket,
             tile_idx: tidx,
         };
-        if !state.gpu_tile_lru.contains(tk) {
+        if exact_fits && !state.gpu_tile_lru.contains(tk) {
             any_missing_exact = true;
             if !state.defer_background_spectrum
                 && let Some(reader) = background_pcm
@@ -839,10 +841,20 @@ fn plan_gpu_tile_draws<'a>(
         );
         if covered_ms + 0.5 < req_dur {
             all_have_draw = false;
+            if !exact_fits {
+                break;
+            }
         }
     }
+    let full_coverage = !draws.is_empty() && all_have_draw;
+    // A complete cached parent can still fit even when exact tiles cannot.
+    // Conversely, split child slices may exceed the budget before exact tiles arrive.
+    if (!exact_fits && !full_coverage) || !gpu_spectrum::draws_fit_frame(&draws, limit) {
+        draws.clear();
+        state.gpu_draws_scratch = draws;
+        return None;
+    }
     apply_gpu_tile_calibration(&mut draws, state, fl, cl);
-    let full_coverage = !draws.is_empty() && all_have_draw && t_end >= t1;
     state.gpu_draws_scratch = draws;
     Some(GpuTileFramePlan {
         draws: &state.gpu_draws_scratch,
@@ -2042,7 +2054,9 @@ pub fn show_audio_panel_with_snap(
             // full-viewport textures while GPU tiles are ready and covering the viewport.
             let mut has_gpu_draws = false;
             let mut gpu_full_coverage = false;
+            let mut gpu_spectrum_active = false;
             if let Some(plan) = plan_gpu_tile_draws(state, vis, sr, background_pcm) {
+                gpu_spectrum_active = background_pcm.is_some();
                 let any_missing_exact = plan.any_missing_exact;
                 let full_coverage = plan.full_coverage;
                 let non_empty = !plan.draws.is_empty();
@@ -2062,15 +2076,6 @@ pub fn show_audio_panel_with_snap(
             let is_first_panel_pass = state.cache_key.is_none();
             let spectrum_cols_per_frame: usize = 32;
             let waveform_cache_missed = state.cache_key != Some(key);
-            let gpu_spectrum_active = state.use_gpu_spectrum
-                && !state.gpu_tile_worker.has_spawn_failed()
-                && state.spectrum_mode
-                && sr > 0
-                && background_pcm.is_some();
-            if state.gpu_tile_worker.has_spawn_failed() {
-                has_gpu_draws = false;
-                gpu_full_coverage = false;
-            }
             if background_pcm.is_none() || gpu_spectrum_active {
                 state.spectrum_worker.forget_displayed();
             }

@@ -18,6 +18,19 @@ fn h20_2_same_start_nested_folds_both_reachable_from_gutter() {
     model.set_selection(Some(2), &[2, 3, 4, 5, 6, 7, 8]);
     assert!(model.create_fold_from_selection());
 
+    // Remove must act on the header actually displayed, for all four collapse states.
+    for toggles in 0..4 {
+        let mut copy = model.clone();
+        for _ in 0..toggles {
+            assert!(copy.toggle_fold_at(2));
+        }
+        let (_, count) = copy.fold_header_at(2).unwrap();
+        assert!(copy.remove_fold_at(2));
+        assert_eq!(copy.folds().len(), 1);
+        assert_eq!(copy.folds()[0].end, if count == 7 { 5 } else { 8 });
+        assert_eq!(copy.active_row(), Some(2));
+    }
+
     // Initially both are collapsed -> rows 3..=8 hidden -> 4 visible rows (0, 1, 2, 9).
     assert_eq!(model.visible_row_count(), 4);
     assert_eq!(model.fold_header_at(2), Some((true, 7)));
@@ -48,4 +61,7 @@ fn h20_2_same_start_nested_folds_both_reachable_from_gutter() {
     // Clicking inside Inner (row 3) still toggles Inner (2..=5) -> 7 visible rows.
     assert!(model.toggle_fold_at(3));
     assert_eq!(model.visible_row_count(), 7);
+    assert!(model.remove_fold_at(3));
+    assert_eq!(model.fold_header_at(2), Some((false, 7)));
+    assert_eq!(model.visible_row_count(), 10);
 }

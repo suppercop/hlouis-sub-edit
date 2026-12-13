@@ -138,6 +138,12 @@ pub trait VideoProvider {
     fn presented_frame_exact(&self, _frame: u32) -> bool {
         true
     }
+
+    /// A preview can be at the correct timestamp but still carry old subtitles.
+    /// Async providers must reject that overlay for export, not for playback.
+    fn snapshot_overlay_current(&self) -> bool {
+        true
+    }
     /// Reports foreground interaction to the background verifier.
     fn note_activity(&mut self) {}
     /// Reports whether the transport is playing video.
@@ -725,6 +731,15 @@ pub trait FontProvider {
     /// Returns the primary on-disk font file path for `(family, weight, italic)` if known.
     fn font_file(&self, _family: &str, _weight: u16, _italic: bool) -> Option<std::path::PathBuf> {
         None
+    }
+    /// Like [`Self::font_file`], retaining the selected face within a font collection.
+    fn font_file_with_index(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<(std::path::PathBuf, u32)> {
+        self.font_file(family, weight, italic).map(|path| (path, 0))
     }
 }
 
@@ -1337,7 +1352,7 @@ impl WavSourcePcm {
             bits_per_sample,
             sample_format,
         };
-        crate::tools_host::write_wav_atomic(path, spec, |writer| {
+        crate::tools_host::write_wav_atomic(path, spec, cancel, |writer| {
             let check_cancel = || -> Result<(), String> {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     Err("WAV export cancelled.".to_owned())

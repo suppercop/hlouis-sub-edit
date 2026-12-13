@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
 use styles_catalog::{
-    ConflictPolicy, StyleCatalog, import_styles, list_catalogs, load_catalog, save_catalog,
+    CatalogRevision, ConflictPolicy, StyleCatalog, StylesCatalogError, delete_catalog_checked,
+    import_styles, list_catalogs, load_catalog_with_revision, save_catalog_checked,
 };
 
 /// Outcome emitted by [`show_styles_manager`].
@@ -59,6 +60,14 @@ pub struct ScriptImportPanel {
     pub status: Option<String>,
 }
 
+impl ScriptImportPanel {
+    fn clear_preview(&mut self) {
+        self.loaded_styles.clear();
+        self.selected.clear();
+        self.status = None;
+    }
+}
+
 /// Full state for the Styles Manager dialog, owning loaded `.sty` catalogs and optional disk dir.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -67,6 +76,8 @@ pub struct StyleManagerState {
     pub storage_dir: Option<PathBuf>,
     /// Loaded catalogs keyed by name in display order.
     pub catalogs: Vec<StyleCatalog>,
+    /// A missing entry (including the unsaved Default) never authorizes replacement.
+    disk_revisions: std::collections::HashMap<String, CatalogRevision>,
     /// Name of the active catalog shown in the Storage pane.
     pub active_catalog: String,
     /// Input buffer for creating a new catalog.
@@ -99,6 +110,8 @@ pub struct StyleManagerState {
     /// Optional caller-supplied monotonic document revision for O(1) usage cache invalidation.
     /// When `None`, `script_style_usage_count` hashes all events directly.
     pub script_revision: Option<u64>,
+    /// Revisions are local to the document, not unique across tabs or reopened scripts.
+    script_document: Option<(bool, u64)>,
     /// Cached per-style event usage counts for hover tooltips.
     script_usage_cache: Option<ScriptStyleUsageCache>,
 }
@@ -413,6 +426,7 @@ impl StyleManagerState {
         Self {
             storage_dir: None,
             catalogs: vec![default_cat],
+            disk_revisions: std::collections::HashMap::new(),
             active_catalog: "Default".to_owned(),
             new_catalog_name: String::new(),
             new_catalog_prompt_open: false,
@@ -428,6 +442,7 @@ impl StyleManagerState {
             second_sub_available: false,
             target_second_sub: false,
             script_revision: None,
+            script_document: None,
             script_usage_cache: None,
         }
     }
@@ -469,14 +484,23 @@ impl StyleManagerState {
                 return;
             }
         };
+        self.status_message = None;
         if names.is_empty() {
+            self.catalogs = Self::new_in_memory().catalogs;
+            self.disk_revisions.clear();
+            self.active_catalog.clone_from(&self.catalogs[0].name);
+            self.selected_storage = Some(0);
             return;
         }
         let mut loaded = Vec::with_capacity(names.len());
+        let mut revisions = std::collections::HashMap::with_capacity(names.len());
         let mut first_load_err: Option<String> = None;
         for name in names {
-            match load_catalog(dir, &name) {
-                Ok(cat) => loaded.push(cat),
+            match load_catalog_with_revision(dir, &name) {
+                Ok((cat, revision)) => {
+                    revisions.insert(name, revision);
+                    loaded.push(cat);
+                }
                 Err(err) => {
                     if first_load_err.is_none() {
                         let err_str = err.to_string();
@@ -499,6 +523,7 @@ impl StyleManagerState {
         if !loaded.is_empty() {
             self.active_catalog.clone_from(&loaded[0].name);
             self.catalogs = loaded;
+            self.disk_revisions = revisions;
             self.selected_storage = if self.catalogs[0].styles.is_empty() {
                 None
             } else {
@@ -522,24 +547,32 @@ impl StyleManagerState {
     /// Saves the currently active catalog to `storage_dir` if configured, returning `Err` and
     /// surfacing the reason into `status_message` on disk/validation failure.
     fn try_persist_active_catalog(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
-        let Some(ref dir) = self.storage_dir else {
-            return Ok(());
-        };
-        if let Some(cat) = self.catalogs.iter().find(|c| c.name == self.active_catalog)
-            && let Err(err) = save_catalog(dir, cat)
+        if let Some(idx) = self
+            .catalogs
+            .iter()
+            .position(|c| c.name == self.active_catalog)
         {
-            let err_str = err.to_string();
-            let msg = fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            );
-            self.status_message = Some(msg.clone());
-            return Err(msg);
+            self.persist_catalog_at(idx, catalog)?;
         }
         Ok(())
+    }
+
+    fn persist_catalog_at(&mut self, idx: usize, catalog: Option<&Catalog>) -> Result<(), String> {
+        let Some(dir) = &self.storage_dir else {
+            return Ok(());
+        };
+        let cat = &self.catalogs[idx];
+        match save_catalog_checked(dir, cat, self.disk_revisions.get(&cat.name)) {
+            Ok(revision) => {
+                self.disk_revisions.insert(cat.name.clone(), revision);
+                Ok(())
+            }
+            Err(err) => {
+                let msg = catalog_save_error(catalog, &cat.name, &err);
+                self.status_message = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     /// Saves the currently active catalog to `storage_dir` if configured.
@@ -635,20 +668,9 @@ impl StyleManagerState {
         }
 
         let prev = std::mem::replace(&mut self.catalogs[cat_idx].styles[index], style);
-        if let Some(ref dir) = self.storage_dir
-            && let Err(err) = save_catalog(dir, &self.catalogs[cat_idx])
-        {
+        if let Err(err) = self.persist_catalog_at(cat_idx, catalog) {
             self.catalogs[cat_idx].styles[index] = prev;
-            let err_str = err.to_string();
-            let msg = fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            );
-            self.status_message = Some(msg.clone());
-            return Err(msg);
+            return Err(err);
         }
         Ok(())
     }
@@ -660,6 +682,15 @@ impl StyleManagerState {
 
     /// Reorders a style inside the active storage catalog from `from` to `to`.
     pub fn move_storage_style(&mut self, from: usize, to: usize) -> bool {
+        self.move_storage_style_with_catalog(from, to, None)
+    }
+
+    fn move_storage_style_with_catalog(
+        &mut self,
+        from: usize,
+        to: usize,
+        catalog: Option<&Catalog>,
+    ) -> bool {
         let Some(cat) = self.active_catalog_mut() else {
             return false;
         };
@@ -670,7 +701,7 @@ impl StyleManagerState {
         cat.styles.insert(to, item);
         let prev_sel = self.selected_storage;
         self.selected_storage = Some(to);
-        if self.try_persist_active_catalog(None).is_err() {
+        if self.try_persist_active_catalog(catalog).is_err() {
             if let Some(cat) = self.active_catalog_mut() {
                 let rollback = cat.styles.remove(to);
                 cat.styles.insert(from, rollback);
@@ -713,18 +744,16 @@ impl StyleManagerState {
             return false;
         }
         let cat = StyleCatalog::new(clean);
-        if let Some(ref dir) = self.storage_dir
-            && let Err(err) = save_catalog(dir, &cat)
-        {
-            let err_str = err.to_string();
-            self.status_message = Some(fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            ));
-            return false;
+        if let Some(dir) = &self.storage_dir {
+            match save_catalog_checked(dir, &cat, None) {
+                Ok(revision) => {
+                    self.disk_revisions.insert(clean.to_owned(), revision);
+                }
+                Err(err) => {
+                    self.status_message = Some(catalog_save_error(catalog, clean, &err));
+                    return false;
+                }
+            }
         }
         self.catalogs.push(cat);
         clean.clone_into(&mut self.active_catalog);
@@ -754,27 +783,28 @@ impl StyleManagerState {
             return false;
         }
         let name = self.active_catalog.clone();
-        if let Some(ref dir) = self.storage_dir
-            && is_safe_catalog_name(&name)
+        if let Some(dir) = &self.storage_dir
+            && let Some(revision) = self.disk_revisions.get(&name)
+            && let Err(err) = delete_catalog_checked(dir, &name, revision)
         {
-            let path = dir.join(format!("{name}.sty"));
-            if let Err(err) = fs::remove_file(&path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                let path_disp = path.display().to_string();
+            let path_disp = dir.join(format!("{name}.sty")).display().to_string();
+            self.status_message = Some(if matches!(err, StylesCatalogError::Conflict) {
+                catalog_save_error(catalog, &name, &err)
+            } else {
                 let err_str = err.to_string();
-                self.status_message = Some(fmt_catalog_2_opt(
+                fmt_catalog_2_opt(
                     catalog,
                     "dlg-styles-status-delete-catalog-failed",
                     "path",
                     &path_disp,
-                    "error",
+                    "err",
                     &err_str,
                     &format!("Failed to delete catalog file '{path_disp}': {err_str}"),
-                ));
-                return false;
-            }
+                )
+            });
+            return false;
         }
+        self.disk_revisions.remove(&name);
         self.catalogs.retain(|c| c.name != name);
         if let Some(first) = self.catalogs.first() {
             self.active_catalog = first.name.clone();
@@ -798,7 +828,7 @@ impl StyleManagerState {
     /// non-UTF-8 encodings (Shift-JIS, Windows-1258, UTF-16, etc.).
     ///
     /// # Errors
-    /// Returns an error message if `path` cannot be read.
+    /// Returns an error message if `path` cannot be read or decoded.
     pub fn load_import_script_file(&mut self, path: &Path) -> Result<usize, String> {
         self.load_import_script_file_with_catalog(path, None)
     }
@@ -807,20 +837,45 @@ impl StyleManagerState {
     /// messages via `catalog` when provided.
     ///
     /// # Errors
-    /// Returns an error message if `path` cannot be read.
+    /// Returns an error message if `path` cannot be read or decoded.
     pub fn load_import_script_file_with_catalog(
         &mut self,
         path: &Path,
         catalog: Option<&Catalog>,
     ) -> Result<usize, String> {
-        let bytes = fs::read(path).map_err(|e| format!("Cannot read file: {e}"))?;
-        let (raw, _) = ass_core::decode_bytes(&bytes);
+        self.import_panel.clear_preview();
+        self.import_panel.source_path = path.display().to_string();
+        let path_disp = &self.import_panel.source_path;
+        let bytes = fs::read(path).map_err(|e| {
+            fmt_catalog_2_opt(
+                catalog,
+                "err-read-file",
+                "path",
+                path_disp,
+                "error",
+                &e.to_string(),
+                &format!("Cannot read file {path_disp}: {e}"),
+            )
+        })?;
+        let (raw, encoding) = ass_core::decode_bytes_cow(&bytes);
+        if encoding.had_errors {
+            return Err(fmt_catalog_2_opt(
+                catalog,
+                "dlg-styles-status-decode-import",
+                "path",
+                path_disp,
+                "encoding",
+                encoding.name,
+                &format!(
+                    "Cannot import styles from {path_disp}: invalid {} data.",
+                    encoding.name
+                ),
+            ));
+        }
         let parsed = ass_core::parse_ass(&raw).value;
         let styles: Vec<AssStyle> = parsed.styles().cloned().collect();
         let count = styles.len();
         let count_s = count.to_string();
-        let path_disp = path.display().to_string();
-        self.import_panel.source_path.clone_from(&path_disp);
         self.import_panel.selected = vec![true; count];
         self.import_panel.loaded_styles = styles;
         self.import_panel.status = Some(fmt_catalog_2_opt(
@@ -829,7 +884,7 @@ impl StyleManagerState {
             "count",
             &count_s,
             "path",
-            &path_disp,
+            path_disp,
             &format!("Loaded {count} style(s) from {path_disp}"),
         ));
         Ok(count)
@@ -860,9 +915,8 @@ impl StyleManagerState {
             ));
             return None;
         }
-        match import_styles(script, &chosen, self.conflict_policy) {
-            Ok(command) => {
-                let count = chosen.len();
+        match prepare_import(script, &chosen, self.conflict_policy, catalog) {
+            Ok((command, count)) => {
                 let count_s = count.to_string();
                 self.import_panel.open = false;
                 self.status_message = Some(fmt_catalog_1_opt(
@@ -878,10 +932,26 @@ impl StyleManagerState {
                 })
             }
             Err(err) => {
-                self.import_panel.status = Some(err.to_string());
+                self.import_panel.status = Some(err);
                 None
             }
         }
+    }
+
+    /// Bind pending confirmations and usage counts to the script supplied for this frame.
+    pub fn bind_script_document(&mut self, instance_id: u64, revision: u64) {
+        let target = (self.target_second_sub, instance_id);
+        if self.script_document != Some(target) {
+            if self.script_document.is_some() {
+                self.selected_script = None;
+            }
+            self.script_document = Some(target);
+            self.script_usage_cache = None;
+            self.pending_delete = None;
+        } else if self.script_revision != Some(revision) {
+            self.pending_delete = None;
+        }
+        self.script_revision = Some(revision);
     }
 
     /// Returns cached line usage count for script style `style_idx` (counting `*Style` prefix
@@ -1208,6 +1278,18 @@ fn render_new_catalog_prompt(
     );
 }
 
+fn conflict_label(catalog: &Catalog, policy: ConflictPolicy) -> &str {
+    match policy {
+        ConflictPolicy::Overwrite => catalog
+            .get("dlg-styles-conflict-overwrite")
+            .unwrap_or("Overwrite"),
+        ConflictPolicy::RenameWithSuffix => catalog
+            .get("dlg-styles-conflict-rename")
+            .unwrap_or("Rename with suffix"),
+        ConflictPolicy::Skip => catalog.get("dlg-styles-conflict-skip").unwrap_or("Skip"),
+    }
+}
+
 fn render_catalog_group(
     ui: &mut Ui,
     state: &mut StyleManagerState,
@@ -1226,6 +1308,7 @@ fn render_catalog_group(
         let combo_w = (avail_w - btn_w * 2.0 - gap * 2.0 - 2.0).floor().max(120.0);
         ui.horizontal(|ui| {
             let mut switched_catalog: Option<String> = None;
+            let mut reload = false;
             egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
                 .width(combo_w)
                 .selected_text(&state.active_catalog)
@@ -1236,8 +1319,20 @@ fn render_catalog_group(
                             switched_catalog = Some(cat.name.clone());
                         }
                     }
+                    if state.storage_dir.is_some() {
+                        ui.separator();
+                        reload = ui
+                            .button(
+                                catalog
+                                    .get("dlg-styles-reload")
+                                    .unwrap_or("Reload catalogs"),
+                            )
+                            .clicked();
+                    }
                 });
-            if let Some(new_active) = switched_catalog {
+            if reload {
+                state.reload_catalogs_from_disk_localized(catalog);
+            } else if let Some(new_active) = switched_catalog {
                 state.active_catalog = new_active;
                 state.selected_storage = state
                     .active_catalog_ref()
@@ -1279,34 +1374,20 @@ fn render_catalog_group(
                     .get("dlg-styles-on-conflict")
                     .unwrap_or("On conflict:"),
             );
-            let cur_lbl = match state.conflict_policy {
-                ConflictPolicy::Overwrite => catalog
-                    .get("dlg-styles-conflict-overwrite")
-                    .unwrap_or("Overwrite"),
-                ConflictPolicy::RenameWithSuffix => catalog
-                    .get("dlg-styles-conflict-rename")
-                    .unwrap_or("Rename with suffix"),
-                ConflictPolicy::Skip => catalog.get("dlg-styles-conflict-skip").unwrap_or("Skip"),
-            };
             egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict_policy")
-                .selected_text(cur_lbl)
+                .selected_text(conflict_label(catalog, state.conflict_policy))
                 .width((avail_w - pol_lbl.rect.width() - gap * 2.0).clamp(130.0, 220.0))
                 .show_ui(ui, |ui| {
-                    for (pol, key, fb) in [
-                        (
-                            ConflictPolicy::RenameWithSuffix,
-                            "dlg-styles-conflict-rename",
-                            "Rename with suffix",
-                        ),
-                        (
-                            ConflictPolicy::Overwrite,
-                            "dlg-styles-conflict-overwrite",
-                            "Overwrite",
-                        ),
-                        (ConflictPolicy::Skip, "dlg-styles-conflict-skip", "Skip"),
+                    for pol in [
+                        ConflictPolicy::RenameWithSuffix,
+                        ConflictPolicy::Overwrite,
+                        ConflictPolicy::Skip,
                     ] {
-                        let txt = catalog.get(key).unwrap_or(fb);
-                        let _ = ui.selectable_value(&mut state.conflict_policy, pol, txt);
+                        let _ = ui.selectable_value(
+                            &mut state.conflict_policy,
+                            pol,
+                            conflict_label(catalog, pol),
+                        );
                     }
                 })
                 .response
@@ -1380,7 +1461,7 @@ fn render_storage_group(
                     catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
                 ) && let Some(i) = state.selected_storage
                 {
-                    let _ = state.move_storage_style(i, i - 1);
+                    state.move_storage_style_with_catalog(i, i - 1, Some(catalog));
                 }
                 if move_icon_button(
                     ui,
@@ -1389,7 +1470,7 @@ fn render_storage_group(
                     catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
                 ) && let Some(i) = state.selected_storage
                 {
-                    let _ = state.move_storage_style(i, i + 1);
+                    state.move_storage_style_with_catalog(i, i + 1, Some(catalog));
                 }
                 if move_icon_button(
                     ui,
@@ -1398,7 +1479,7 @@ fn render_storage_group(
                     catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
                 ) && let Some(i) = state.selected_storage
                 {
-                    let _ = state.move_storage_style(i, 0);
+                    state.move_storage_style_with_catalog(i, 0, Some(catalog));
                 }
                 if move_icon_button(
                     ui,
@@ -1410,7 +1491,7 @@ fn render_storage_group(
                 ) && let Some(i) = state.selected_storage
                     && storage_len > 0
                 {
-                    let _ = state.move_storage_style(i, storage_len - 1);
+                    state.move_storage_style_with_catalog(i, storage_len - 1, Some(catalog));
                 }
                 if move_icon_button(
                     ui,
@@ -1480,8 +1561,13 @@ fn render_storage_group(
                 .and_then(|c| c.styles.get(i))
                 .cloned()
         {
-            match import_styles(script, std::slice::from_ref(&st), state.conflict_policy) {
-                Ok(command) => {
+            match prepare_import(
+                script,
+                std::slice::from_ref(&st),
+                state.conflict_policy,
+                Some(catalog),
+            ) {
+                Ok((command, _)) => {
                     state.status_message = Some(fmt_catalog_1(
                         catalog,
                         "dlg-styles-status-copied-to-script",
@@ -1494,7 +1580,7 @@ fn render_storage_group(
                         command,
                     };
                 }
-                Err(err) => state.status_message = Some(err.to_string()),
+                Err(err) => state.status_message = Some(err),
             }
         }
 
@@ -1615,6 +1701,7 @@ fn render_script_group(
         ui.set_min_width(pane_w);
 
         if state.second_sub_available {
+            let was_second = state.target_second_sub;
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -1622,10 +1709,8 @@ fn render_script_group(
                         catalog.get("dlg-styles-main-target").unwrap_or("Main"),
                     )
                     .clicked()
-                    && state.target_second_sub
                 {
                     state.target_second_sub = false;
-                    state.selected_script = None;
                 }
                 if ui
                     .selectable_label(
@@ -1633,12 +1718,18 @@ fn render_script_group(
                         catalog.get("dlg-styles-second-target").unwrap_or("Second"),
                     )
                     .clicked()
-                    && !state.target_second_sub
                 {
                     state.target_second_sub = true;
-                    state.selected_script = None;
                 }
             });
+            if was_second != state.target_second_sub {
+                // This frame still borrows the old script. Never dispatch its commands to the new tab.
+                state.pending_delete = None;
+                state.selected_script = None;
+                *action = StyleManagerUiAction::None;
+                ui.ctx().request_repaint();
+                return;
+            }
         }
 
         let icon_col_w = 28.0_f32;
@@ -2057,8 +2148,10 @@ pub fn show_styles_manager(
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = StyleManagerUiAction::None;
 
-    if !state.second_sub_available {
+    if !state.second_sub_available && state.target_second_sub {
         state.target_second_sub = false;
+        state.pending_delete = None;
+        state.selected_script = None;
     }
 
     // 1. Catalog of available storages top bar
@@ -2164,11 +2257,16 @@ pub fn show_styles_manager(
                             .get("dlg-styles-import-path")
                             .unwrap_or("Script path:"),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.import_panel.source_path)
-                            .desired_width(260.0),
-                    )
-                    .labelled_by(path_lbl.id);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.import_panel.source_path)
+                                .desired_width(260.0),
+                        )
+                        .labelled_by(path_lbl.id)
+                        .changed()
+                    {
+                        state.import_panel.clear_preview();
+                    }
                     if ui
                         .button(catalog.get("dlg-styles-import-load").unwrap_or("Load"))
                         .clicked()
@@ -2268,10 +2366,61 @@ pub fn show_styles_manager(
     if help_c {
         action = StyleManagerUiAction::Help;
     } else if close_c {
+        state.pending_delete = None;
         action = StyleManagerUiAction::Close;
     }
 
     action
+}
+
+// Both the checklist and storage copy must respect Skip without recording an empty undo step.
+fn prepare_import(
+    script: &ScriptFile,
+    styles: &[AssStyle],
+    policy: ConflictPolicy,
+    catalog: Option<&Catalog>,
+) -> Result<(EditCommand, usize), String> {
+    let command = import_styles(script, styles, policy).map_err(|err| err.to_string())?;
+    let count = match &command {
+        EditCommand::Batch(edits) => edits.len(),
+        _ => 1,
+    };
+    if count == 0 {
+        return Err(tr_opt(
+            catalog,
+            "dlg-styles-status-skipped-import",
+            "All selected styles already exist. No changes made.",
+        ));
+    }
+    Ok((command, count))
+}
+
+fn catalog_save_error(catalog: Option<&Catalog>, name: &str, err: &StylesCatalogError) -> String {
+    match err {
+        StylesCatalogError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-duplicate-catalog",
+                "name",
+                name,
+                &format!("Catalog '{name}' already exists."),
+            )
+        }
+        StylesCatalogError::Conflict => fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-conflict",
+            "name",
+            name,
+            &format!("Catalog '{name}' changed or is busy. Reload catalogs and retry."),
+        ),
+        _ => fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-save-failed",
+            "err",
+            &err.to_string(),
+            &format!("Failed to save catalog: {err}"),
+        ),
+    }
 }
 
 fn tr_opt(catalog: Option<&Catalog>, key: &str, fallback: &str) -> String {
@@ -2335,6 +2484,191 @@ fn fmt_catalog_1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_import_clears_previous_preview_and_recovers_on_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.ass");
+        let b = dir.path().join("b.ass");
+        let doc = ScriptFile::new_default();
+        let raw = ass_core::serialize_ass(&doc);
+        fs::write(&a, &raw).expect("write A");
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        let mut state = StyleManagerState::default();
+        for bad_encoding in [false, true] {
+            assert_eq!(state.load_import_script_file(&a).expect("A"), 1);
+            if bad_encoding {
+                fs::write(&b, [0xff, 0xfe, b'A']).expect("malformed UTF-16");
+            }
+            let err = state
+                .load_import_script_file_with_catalog(&b, Some(&vi))
+                .expect_err("B must fail");
+            assert!(err.contains("b.ass") && !err.contains('$'));
+            assert!(err.contains(if bad_encoding {
+                "Không thể nhập"
+            } else {
+                "không thể đọc"
+            }));
+            assert_eq!(state.import_panel.source_path, b.display().to_string());
+            assert_eq!(state.import_panel.loaded_styles, [] as [AssStyle; 0]);
+            assert_eq!(state.import_panel.selected, [] as [bool; 0]);
+            assert!(state.build_import_command(&doc).is_none());
+        }
+        fs::write(&b, raw).expect("repair B");
+        assert_eq!(state.load_import_script_file(&b).expect("retry B"), 1);
+        assert!(state.build_import_command(&doc).is_some());
+    }
+
+    #[test]
+    fn style_import_counts_edits_and_skips_empty_batches() {
+        let mut doc = ScriptFile::new_default();
+        let original = ass_core::serialize_ass(&doc);
+        let mut state = StyleManagerState {
+            conflict_policy: ConflictPolicy::Skip,
+            ..StyleManagerState::default()
+        };
+        let mut existing = AssStyle::default();
+        existing.set_fontname("Replacement");
+        state.import_panel.loaded_styles.push(existing);
+        state.import_panel.selected.push(true);
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        assert!(
+            state
+                .build_import_command_with_catalog(&doc, Some(&vi))
+                .is_none()
+        );
+        assert!(
+            state
+                .import_panel
+                .status
+                .as_deref()
+                .expect("skip status")
+                .contains("đã tồn tại")
+        );
+        let mut new = AssStyle::default();
+        new.set_name("Sign");
+        state.import_panel.loaded_styles.push(new);
+        state.import_panel.selected.push(true);
+        for (policy, count) in [
+            (ConflictPolicy::Skip, 1),
+            (ConflictPolicy::RenameWithSuffix, 2),
+            (ConflictPolicy::Overwrite, 2),
+        ] {
+            state.conflict_policy = policy;
+            let Some(StyleManagerUiAction::CommitScriptEdit {
+                command,
+                description,
+            }) = state.build_import_command(&doc)
+            else {
+                panic!("missing edit")
+            };
+            assert_eq!(description, format!("import {count} style(s)"));
+            command.apply(&mut doc).expect("apply");
+            assert!(doc.styles().any(|style| style.name() == "Sign"));
+            command.revert(&mut doc).expect("undo");
+            assert_eq!(ass_core::serialize_ass(&doc), original);
+        }
+    }
+
+    #[test]
+    fn stale_manager_must_not_clobber_new_or_unlisted_catalogs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut stale = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        let mut owner = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        assert!(owner.create_catalog("Shared"));
+        owner
+            .active_catalog_mut()
+            .expect("active")
+            .styles
+            .push(AssStyle::default());
+        owner.try_persist_active_catalog(None).expect("owner save");
+        let target = dir.path().join("Shared.sty");
+        let original = fs::read(&target).expect("read owner bytes");
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        assert!(!stale.create_catalog_with_catalog("Shared", Some(&vi)));
+        assert!(
+            stale
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("đã tồn tại"))
+        );
+        assert_eq!(stale.active_catalog, "Default");
+        assert_eq!(stale.catalogs.len(), 1);
+        assert_eq!(fs::read(&target).expect("after collision"), original);
+        let unlisted = dir.path().join("Unlisted.sty");
+        fs::write(&unlisted, b"unknown catalog data").expect("write fixture");
+        assert!(!stale.create_catalog("Unlisted"));
+        assert_eq!(
+            fs::read(unlisted).expect("unlisted"),
+            b"unknown catalog data"
+        );
+        #[cfg(windows)]
+        {
+            let name = dir.path().join("Đẹp.sty");
+            fs::write(&name, b"other writer").expect("case fixture");
+            assert!(!stale.create_catalog("đẹp"));
+            assert_eq!(fs::read(name).expect("case bytes"), b"other writer");
+        }
+    }
+
+    #[test]
+    fn stale_catalog_update_and_delete_require_reload_even_for_equal_length_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut owner = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        assert!(owner.create_catalog("Other"));
+        assert!(owner.create_catalog("Shared"));
+        let mut sample = AssStyle::default();
+        sample.set_name("Alpha");
+        owner
+            .active_catalog_mut()
+            .expect("active")
+            .styles
+            .push(sample.clone());
+        owner
+            .try_persist_active_catalog(None)
+            .expect("seed catalog");
+        let mut stale = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        stale.active_catalog = "Shared".into();
+        let path = dir.path().join("Shared.sty");
+        let before = fs::read(&path).expect("get bytes");
+        sample.set_name("Bravo");
+        owner
+            .try_update_storage_style("Shared", 0, sample.clone())
+            .expect("owner update");
+        let saved = fs::read(&path).expect("get bytes");
+        assert_eq!(before.len(), saved.len());
+        assert_ne!(before, saved);
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        sample.set_name("Delta");
+        let err = stale
+            .try_update_storage_style_localized("Shared", 0, sample.clone(), &vi)
+            .expect_err("stale save");
+        assert!(err.contains("Tải lại"));
+        assert_eq!(
+            stale.active_catalog_ref().expect("active").styles[0].name(),
+            "Alpha"
+        );
+        assert!(!stale.delete_active_catalog());
+        assert_eq!(fs::read(&path).expect("no stale deletion"), saved);
+        stale.reload_catalogs_from_disk_localized(&vi);
+        stale
+            .try_update_storage_style("Shared", 0, sample)
+            .expect("after reload");
+        assert_ne!(fs::read(path).expect("updated"), saved);
+    }
+
+    #[test]
+    fn unsaved_default_never_replaces_or_deletes_another_writers_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        let path = dir.path().join("Default.sty");
+        fs::write(&path, b"other writer").expect("fixture");
+        assert!(state.try_persist_active_catalog(None).is_err());
+        assert!(state.create_catalog("Other"));
+        state.active_catalog = "Default".into();
+        assert!(state.delete_active_catalog());
+        assert_eq!(fs::read(path).expect("untouched"), b"other writer");
+    }
 
     #[test]
     fn delete_active_catalog_surfaces_remove_file_error_instead_of_ignoring() {
@@ -2789,6 +3123,109 @@ mod tests {
     }
 
     #[test]
+    fn pending_delete_and_usage_do_not_cross_documents_or_revisions() {
+        let mut a = ScriptFile::new_default();
+        let b = a.clone();
+        a.ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(100),
+                "hello",
+            ));
+        let mut state = StyleManagerState::new_in_memory();
+        let pending = || {
+            Some(PendingDeleteConfirm {
+                style_name: "Default".into(),
+                in_use_count: 1,
+            })
+        };
+        state.bind_script_document(1, 0);
+        state.pending_delete = pending();
+        assert_eq!(
+            state.script_style_usage_count(&a, &a.styles().collect::<Vec<_>>(), 0),
+            1
+        );
+        state.bind_script_document(1, 0);
+        assert!(state.pending_delete.is_some());
+        state.bind_script_document(2, 0);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(
+            state.script_style_usage_count(&b, &b.styles().collect::<Vec<_>>(), 0),
+            0
+        );
+        state.pending_delete = pending();
+        state.bind_script_document(2, 1);
+        assert!(state.pending_delete.is_none());
+        state.pending_delete = pending();
+        state.target_second_sub = true;
+        state.bind_script_document(2, 1);
+        assert!(state.pending_delete.is_none());
+    }
+
+    #[test]
+    fn delete_anyway_only_commits_on_the_original_tab() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use std::{cell::RefCell, rc::Rc};
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut main = ScriptFile::new_default();
+        main.ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(100),
+                "hello",
+            ));
+        let docs = Rc::new(RefCell::new([main.clone(), main]));
+        let ui_docs = Rc::clone(&docs);
+        let mut state = StyleManagerState {
+            second_sub_available: true,
+            ..StyleManagerState::default()
+        };
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(880.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut docs = ui_docs.borrow_mut();
+                let tab = usize::from(state.target_second_sub);
+                state.bind_script_document(tab as u64, 0);
+                if let StyleManagerUiAction::CommitScriptEdit { command, .. } =
+                    show_styles_manager(ui, &mut state, &docs[tab], &cat)
+                {
+                    command
+                        .apply(&mut docs[usize::from(state.target_second_sub)])
+                        .expect("apply delete");
+                }
+            });
+        harness.run();
+        harness
+            .query_all_by_label("Delete")
+            .last()
+            .expect("script Delete")
+            .click();
+        harness.run();
+        assert!(harness.query_by_label("Delete Anyway").is_some());
+        harness.get_by_label("Second").click();
+        harness.run();
+        assert!(harness.query_by_label("Delete Anyway").is_none());
+        assert!(docs.borrow().iter().all(|doc| doc.styles().count() == 1));
+        harness
+            .query_all_by_label("Default")
+            .last()
+            .expect("second style")
+            .click();
+        harness.run();
+        harness
+            .query_all_by_label("Delete")
+            .last()
+            .expect("script Delete")
+            .click();
+        harness.run();
+        harness.get_by_label("Delete Anyway").click();
+        harness.run();
+        assert_eq!(docs.borrow()[0].styles().count(), 1);
+        assert_eq!(docs.borrow()[1].styles().count(), 0);
+    }
+
+    #[test]
     fn escape_cancels_pending_delete_and_import_panel_without_leaking_to_outer_shell() {
         use egui_kittest::Harness;
         use std::cell::RefCell;
@@ -3024,6 +3461,25 @@ mod tests {
         std::fs::create_dir(&sty_path).expect("block sty file with directory");
 
         let cat_vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        let mut other = AssStyle::default();
+        other.set_name("Other");
+        state
+            .active_catalog_mut()
+            .expect("active")
+            .styles
+            .push(other);
+        let before = state.active_catalog_ref().expect("active").styles.clone();
+        let selection = state.selected_storage;
+        assert!(!state.move_storage_style_with_catalog(0, 1, Some(&cat_vi)));
+        assert_eq!(state.active_catalog_ref().expect("active").styles, before);
+        assert_eq!(state.selected_storage, selection);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .expect("error")
+                .contains("Không thể lưu")
+        );
         let edited = AssStyle::default();
         let err = state
             .try_update_storage_style_localized("BlockedSave", 0, edited, &cat_vi)

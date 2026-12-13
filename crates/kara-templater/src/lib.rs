@@ -184,6 +184,11 @@ impl VideoContext {
 /// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, weight, italic)`).
 pub type FontBytesLoader = Arc<dyn Fn(&str, u16, bool) -> Option<Arc<Vec<u8>>> + Send + Sync>;
 
+/// Shared font file bytes and the selected face index (zero for single-face files).
+pub type FontFace = (Arc<Vec<u8>>, u32);
+/// Lazy collection-aware loader with the same lookup key as [`FontBytesLoader`].
+pub type FontFaceLoader = Arc<dyn Fn(&str, u16, bool) -> Option<FontFace> + Send + Sync>;
+
 /// Configuration & sandbox limits for [`KaraTemplater`].
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -203,6 +208,8 @@ pub struct EngineConfig {
     pub font_bytes: HashMap<String, Vec<u8>>,
     /// Optional lazy callback to load font bytes only when `Yutils` looks up a font.
     pub font_loader: Option<FontBytesLoader>,
+    /// Collection-aware alternative, preferred over [`Self::font_loader`] when supplied.
+    pub font_face_loader: Option<FontFaceLoader>,
     /// Optional external cancellation signal checked in Lua hooks, stdlib loops, and line loops.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -217,7 +224,10 @@ impl std::fmt::Debug for EngineConfig {
             .field("generate_furigana", &self.generate_furigana)
             .field("video", &self.video)
             .field("font_bytes_len", &self.font_bytes.len())
-            .field("has_font_loader", &self.font_loader.is_some())
+            .field(
+                "has_font_loader",
+                &(self.font_loader.is_some() || self.font_face_loader.is_some()),
+            )
             .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
@@ -234,6 +244,7 @@ impl Default for EngineConfig {
             video: None,
             font_bytes: HashMap::new(),
             font_loader: None,
+            font_face_loader: None,
             cancel: None,
         }
     }
@@ -783,9 +794,12 @@ pub(crate) struct LineControl {
     pub(crate) loop_globals_dirty: bool,
 }
 
-/// Removes all previously generated `Effect == "fx"` lines and restores commented-out `karaoke`
-/// source lines back to `Dialogue` (matching Aegisub 3.5.1 regeneration) in O(N).
+/// Explicit Strip removes generated FX and restores commented karaoke sources in O(N).
 pub fn strip_fx_lines(script: &mut ScriptFile) -> usize {
+    remove_fx(script, true)
+}
+
+fn remove_fx(script: &mut ScriptFile, restore_sources: bool) -> usize {
     let Some(ev_sec) = script.events_section_mut() else {
         return 0;
     };
@@ -799,7 +813,7 @@ pub fn strip_fx_lines(script: &mut ScriptFile) -> usize {
         if is_fx {
             return false;
         }
-        if ev.kind() == EventKind::Comment {
+        if restore_sources && ev.kind() == EventKind::Comment {
             let is_kara = if raw_eff.len() == 7 {
                 raw_eff.eq_ignore_ascii_case("karaoke")
             } else {
@@ -2052,7 +2066,9 @@ impl KaraTemplater {
         let mut staged: Option<ScriptFile> =
             (needs_lua_vm || effective_cancel.is_some() || short_timeout).then(|| script.clone());
         let working: &mut ScriptFile = staged.as_mut().unwrap_or(script);
-        let stripped_fx_lines = strip_fx_lines(working);
+        // [AEGISUB] Apply reads commented sources, but only writes back lines
+        // matched by a template. Unrelated timing tracks must stay hidden.
+        let stripped_fx_lines = remove_fx(working, false);
         // W18-UI-16: Never synthesize or insert `<Style>-furigana` into `[V4+ Styles]`.
         // Pre-existing user `-furigana` styles still resolve in `karaskel`, and missing ones
         // already fall back cleanly to 0.5x base metrics without polluting Current script.
@@ -2205,7 +2221,7 @@ impl KaraTemplater {
         // 5-6. Execute `code once` and template line loop (wrapping in `lua.scope` only when
         // `aegisub.text_extents` / dynamic Lua access may run so minimal code scripts skip scope overhead).
         let ext_cancel_ref = effective_cancel.as_deref();
-        let (generated, karaoke_source_indices, processed_karaoke_lines, logs) =
+        let (generated, source_edits, processed_karaoke_lines, logs) =
             if let Some((ref lua, ref tables, ref sb)) = lua_ctx {
                 let cancel_tok = CancelToken {
                     lua: &sb.cancelled,
@@ -2213,7 +2229,7 @@ impl KaraTemplater {
                     deadline,
                 };
                 let run_once_and_lines =
-                    || -> Result<(Vec<AssEvent>, Vec<usize>, usize), KaraError> {
+                    || -> Result<(Vec<AssEvent>, SourceEdits, usize), KaraError> {
                         for &idx in &code_once {
                             let pt = &parsed_templates[idx];
                             if fxgroup_enabled(Some(&tables.fxgroup), pt.fxgroup.as_deref())
@@ -2383,13 +2399,15 @@ impl KaraTemplater {
                 (gen_events, src_idx, proc_lines, Vec::new())
             };
 
-        // 7. Comment out processed karaoke lines & append generated `"fx"` lines, then commit.
+        // 7. Apply source edits & append generated `"fx"` lines, then commit.
         let generated_fx_lines = generated.len();
         if let Some(ev_sec) = working.events_section_mut() {
-            for idx in karaoke_source_indices {
+            for (idx, kind) in source_edits {
                 if let Some(ev_mut) = ev_sec.get_event_mut(idx) {
-                    ev_mut.set_kind(EventKind::Comment);
-                    ev_mut.set_effect_str("karaoke");
+                    ev_mut.set_kind(kind);
+                    if kind == EventKind::Comment {
+                        ev_mut.set_effect_str("karaoke");
+                    }
                 }
             }
             ev_sec.extend_events(generated);
@@ -2557,6 +2575,8 @@ fn cached_char_extent(
     metric
 }
 
+type SourceEdits = Vec<(usize, EventKind)>;
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_line_loop<const FAST: bool>(
     working: &ScriptFile,
@@ -2586,7 +2606,7 @@ fn run_line_loop<const FAST: bool>(
     retime_redefined: bool,
     loop_vars_may_mutate: bool,
     need_lua_tables: bool,
-) -> Result<(Vec<AssEvent>, Vec<usize>, usize), KaraError> {
+) -> Result<(Vec<AssEvent>, SourceEdits, usize), KaraError> {
     let fxgroup_ref = tables_ref.map(|t| &t.fxgroup);
     let est_generated = if tpl_syl_group.is_empty() {
         let line_loops: usize = tpl_pre_line
@@ -2613,7 +2633,7 @@ fn run_line_loop<const FAST: bool>(
     };
     let mut generated: Vec<AssEvent> = Vec::with_capacity(est_generated);
     let mut processed_karaoke_lines = 0usize;
-    let mut karaoke_source_indices: Vec<usize> = Vec::with_capacity(karaskel_out.lines.len());
+    let mut source_edits = SourceEdits::new();
     let mut out_buf = String::with_capacity(256);
     let mut unit_vars_buf: Vec<InlineVar> = Vec::with_capacity(16);
     let mut last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
@@ -2719,11 +2739,9 @@ fn run_line_loop<const FAST: bool>(
         else {
             continue;
         };
-        if orig_ev.kind() != EventKind::Dialogue {
-            continue;
-        }
         let eff_trim = orig_ev.effect().trim();
-        let is_kara_line = eff_trim.is_empty() || eff_trim.eq_ignore_ascii_case("karaoke");
+        let is_kara_line = (eff_trim.is_empty() && orig_ev.kind() == EventKind::Dialogue)
+            || eff_trim.eq_ignore_ascii_case("karaoke");
         if !is_kara_line {
             continue;
         }
@@ -3491,12 +3509,17 @@ fn run_line_loop<const FAST: bool>(
         if matched_any {
             processed_karaoke_lines += 1;
             if matched_non_nobase {
-                karaoke_source_indices.push(line.line_index);
+                if orig_ev.kind() != EventKind::Comment || orig_ev.effect() != "karaoke" {
+                    source_edits.push((line.line_index, EventKind::Comment));
+                }
+            } else if orig_ev.kind() == EventKind::Comment {
+                // A matching nobase-only template explicitly keeps its source visible.
+                source_edits.push((line.line_index, EventKind::Dialogue));
             }
         }
     }
 
-    Ok((generated, karaoke_source_indices, processed_karaoke_lines))
+    Ok((generated, source_edits, processed_karaoke_lines))
 }
 
 #[inline]

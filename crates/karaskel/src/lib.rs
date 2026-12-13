@@ -434,7 +434,7 @@ pub struct KaraskelOutput {
     metric_cache: Vec<StyleMetricCache>,
     furi_style_for: Vec<Option<usize>>,
     scratch_text: String,
-    templater_plain_syllables: bool,
+    templater_mode: bool,
 }
 
 impl Default for ScriptMeta {
@@ -448,12 +448,13 @@ impl Default for ScriptMeta {
 }
 
 impl KaraskelOutput {
+    /// Include commented karaoke sources as inputs without making them visible.
     /// Match Aegisub 3.5.1 Automation's empty `kara[0]` plus implicit `kara[1]` on
     /// lines without karaoke tags. The raw parser's single-syllable mode is unchanged.
     #[must_use]
     pub fn for_templater() -> Self {
         Self {
-            templater_plain_syllables: true,
+            templater_mode: true,
             ..Self::default()
         }
     }
@@ -936,7 +937,9 @@ pub fn preprocess_script_into(
             out.templates.push(tpl);
             continue;
         }
-        if ev.kind() != EventKind::Dialogue {
+        if ev.kind() != EventKind::Dialogue
+            && !(out.templater_mode && ev.effect().trim().eq_ignore_ascii_case("karaoke"))
+        {
             continue;
         }
         let ev_style = ev.style();
@@ -2044,7 +2047,7 @@ fn parse_syllables_into(
     if have_started {
         // [AEGISUB] LuaParseKaraokeData inserts a sentinel before the parser's
         // final text syllable, even when no karaoke tag ever caused a flush.
-        if !cur_has_k && out.templater_plain_syllables && out.syllables.len() == line_syl_base {
+        if !cur_has_k && out.templater_mode && out.syllables.len() == line_syl_base {
             let mut zero = KaraskelSyllable::synthetic_char(0, 0, 0.0, 0.0, 0.0);
             // The two independent Lua tables can share one immutable zero-time slice.
             out.highlights.push(Highlight {

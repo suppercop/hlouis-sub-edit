@@ -372,7 +372,7 @@ pub(crate) struct SandboxState {
     pub(crate) cancelled: Rc<Cell<bool>>,
     video: Option<VideoContext>,
     font_bytes: Arc<HashMap<String, Vec<u8>>>,
-    font_loader: Option<crate::FontBytesLoader>,
+    font_loader: Option<crate::FontFaceLoader>,
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
     pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
     flags: Rc<LazyFlags>,
@@ -401,7 +401,7 @@ impl SandboxState {
 struct LazyLoaderCtx {
     video: Option<VideoContext>,
     font_bytes: Arc<HashMap<String, Vec<u8>>>,
-    font_loader: Option<crate::FontBytesLoader>,
+    font_loader: Option<crate::FontFaceLoader>,
     logs: Rc<RefCell<Vec<String>>>,
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
     pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
@@ -1681,7 +1681,12 @@ pub(crate) fn create_sandbox_with_cancel(
             } else {
                 Arc::new(config.font_bytes.clone())
             },
-            font_loader: config.font_loader.clone(),
+            font_loader: config.font_face_loader.clone().or_else(|| {
+                let load = config.font_loader.clone()?;
+                Some(Arc::new(move |name, weight, italic| {
+                    load(name, weight, italic).map(|bytes| (bytes, 0))
+                }))
+            }),
             aegisub_tbl: Rc::new(RefCell::new(None)),
             pending_text_extents: Rc::new(RefCell::new(None)),
             flags,

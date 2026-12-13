@@ -619,6 +619,27 @@ fn last_push(pushed: &Arc<Mutex<Vec<String>>>) -> String {
 }
 
 #[test]
+fn w19_snapshot_pushes_pending_second_edit_before_end_of_frame_sync() {
+    let (mut app, pushed, _dir) = second_sub_app();
+    let ctx = egui::Context::default();
+    app.sync_script_outputs(&ctx, &ManualClock);
+    let before = pushed.lock().expect("lock").len();
+    app.second_sub
+        .as_mut()
+        .expect("second")
+        .doc
+        .amend_text(0, "typing", "fresh snapshot text")
+        .expect("edit");
+    // No decoder: only observe the pushes made before the capture fallback.
+    assert!(crate::tools_host::capture_video_frame_rgba(&mut app, true).is_err());
+    assert_eq!(pushed.lock().expect("lock").len(), before);
+    assert!(crate::tools_host::capture_video_frame_rgba(&mut app, false).is_err());
+    assert!(last_push(&pushed).contains("fresh snapshot text"));
+    app.sync_script_outputs(&ctx, &ManualClock);
+    assert_eq!(pushed.lock().expect("lock").len(), before + 1);
+}
+
+#[test]
 fn r11_paused_second_subtitle_drag_preview_reaches_the_renderer() {
     let (mut app, pushed, _dir) = second_sub_app();
     let ctx = egui::Context::default();

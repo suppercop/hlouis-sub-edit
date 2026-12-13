@@ -50,6 +50,8 @@ pub use time::AssTime;
 /// Errors returned by `ass-core` operations.
 #[derive(Debug, Error)]
 pub enum AssError {
+    #[error("fold metadata changed since this edit was prepared")]
+    StaleFoldMetadata,
     #[error("event index {0} is out of range")]
     EventIndexOutOfRange(usize),
     #[error("style index {0} is out of range")]

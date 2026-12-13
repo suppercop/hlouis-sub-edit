@@ -154,10 +154,8 @@ impl Drop for KaraTemplaterJob {
     fn drop(&mut self) {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(h) = self.handle.take()
-            && h.is_finished()
-        {
-            let _ = h.join();
+        if let Some(handle) = self.handle.take() {
+            automation4::reap_join_handle_nonblocking(handle);
         }
     }
 }
@@ -3369,14 +3367,18 @@ impl EditorApp {
         );
         if self.shell.style_manager.storage_dir.as_deref() != Some(catalog_dir.as_path()) {
             if let Err(err) = fs::create_dir_all(&catalog_dir) {
-                self.notify_error(format!(
-                    "Failed to initialize style catalog directory '{}': {err}",
-                    catalog_dir.display()
+                let path = catalog_dir.display().to_string();
+                self.notify_error(self.fmt_msg(
+                    "dlg-styles-status-init-failed",
+                    &[("path", &path), ("err", &err.to_string())],
+                    &format!("Failed to initialize style catalog directory '{path}': {err}"),
                 ));
             }
             let second_avail = self.shell.style_manager.second_sub_available;
             let target_second = self.shell.style_manager.target_second_sub;
-            let mut mgr = ui_style_manager::StyleManagerState::with_storage_dir(catalog_dir);
+            let mut mgr = ui_style_manager::StyleManagerState::new_in_memory();
+            mgr.storage_dir = Some(catalog_dir);
+            mgr.reload_catalogs_from_disk_localized(&self.shell.catalog);
             mgr.second_sub_available = second_avail;
             mgr.target_second_sub = target_second;
             self.shell.style_manager = mgr;
@@ -4596,6 +4598,7 @@ impl EditorApp {
                     second_sub_bridge::edit_target_is_second(self),
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.prepare_automation_job()?;
                 if from_pending_queue {
                     self.start_kara_templater_background()?;
                 } else {
@@ -6730,11 +6733,13 @@ impl EditorApp {
         match choice {
             UnsavedModalChoice::Save => {
                 self.second_sub_close_prompt_open = false;
+                // Keep the action visible while Save As chooses its allowed formats.
+                let result = self.save_second_subtitle_or_save_as();
                 let act = self
                     .pending_second_sub_action
                     .take()
                     .unwrap_or(second_sub_bridge::PendingSecondSubAction::Close);
-                match self.save_second_subtitle_or_save_as() {
+                match result {
                     Ok(true) => {
                         self.pending_second_sub_action = Some(act);
                         self.complete_pending_second_sub_action();
@@ -6749,6 +6754,7 @@ impl EditorApp {
                         self.pending_lossy_continuation =
                             Some(LossySaveContinuation::SecondSubAction(act));
                     }
+                    Err(AppError::Document(msg)) if switching => self.notify_error(msg),
                     Err(e) => {
                         if self.notice.is_none() {
                             self.notify_error(format!("Save second subtitle failed: {e}"));
@@ -7783,8 +7789,10 @@ impl EditorApp {
         Ok(())
     }
 
-    pub(crate) fn start_kara_templater_background(&mut self) -> Result<(), AppError> {
-        let _ = self.poll_kara_templater_job();
+    // Macro and Karaoke share one progress overlay and must snapshot the same effective text.
+    fn prepare_automation_job(&mut self) -> Result<(), AppError> {
+        automation_bridge::poll_running_macro(self)?;
+        self.poll_kara_templater_job()?;
         if self.automation.active_runner.is_some() || self.kara_templater_job.is_some() {
             return Err(AppError::Edit(
                 self.shell
@@ -7799,6 +7807,10 @@ impl EditorApp {
             .doc
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
+        Ok(())
+    }
+
+    fn start_kara_templater_background(&mut self) -> Result<(), AppError> {
         let doc_instance_id = self.shell.doc.instance_id();
         let start_commit_id = self.shell.doc.commit_id();
         let mut target = self.shell.doc.script().clone();
@@ -7830,24 +7842,7 @@ impl EditorApp {
             })
             .map_err(|e| AppError::Edit(e.to_string()))?;
 
-        // Wait briefly (150 ms) so small/fast scripts finish synchronously in < 1 ms without
-        // flashing the progress modal, while heavy scripts run off-thread with live Cancel (`Opus #47`).
-        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
-            Ok(outcome) => {
-                let _ = handle.join();
-                let (out_script, report) = outcome.map_err(AppError::Edit)?;
-                self.apply_kara_templater_report(&out_script, &report)?;
-                return Ok(());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = handle.join();
-                return Err(AppError::Edit(
-                    "Karaoke Templater worker disconnected".to_owned(),
-                ));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
+        // Poll once after installing the job. The worker wakes the UI; never wait here.
         let title = self
             .shell
             .catalog
@@ -7905,46 +7900,27 @@ impl EditorApp {
                 Err("Karaoke Templater worker disconnected".to_owned())
             }
         };
-        let Some(mut finished) = self.kara_templater_job.take() else {
-            return Ok(());
-        };
-        if let Some(h) = finished.handle.take()
-            && h.is_finished()
-        {
-            let _ = h.join();
-        }
+        let was_cancelled = job.cancel.load(std::sync::atomic::Ordering::Acquire);
+        let start_commit_id = job.start_commit_id;
+        self.kara_templater_job = None;
         if self.automation.active_runner.is_none() {
             self.shell.auto_running_macro = None;
         }
-        let was_cancelled = finished.cancel.load(std::sync::atomic::Ordering::Acquire);
-        match outcome {
-            Ok((out_script, report)) => {
-                if was_cancelled {
-                    self.notify_cat("status-kara-cancelled", "Karaoke Templater cancelled");
-                    return Ok(());
-                }
-                if self.shell.doc.instance_id() != finished.doc_instance_id
-                    || self.shell.doc.commit_id() != finished.start_commit_id
-                    || self.shell.doc.amended_text_line().is_some()
-                {
-                    self.notify_cat(
-                        "status-kara-discarded-changed",
-                        "Karaoke Templater discarded: script changed while running",
-                    );
-                    return Ok(());
-                }
-                self.apply_kara_templater_report(&out_script, &report)?;
-                Ok(())
-            }
-            Err(err) => {
-                if was_cancelled {
-                    self.notify_cat("status-kara-cancelled", "Karaoke Templater cancelled");
-                    Ok(())
-                } else {
-                    Err(AppError::Edit(err))
-                }
-            }
+        if was_cancelled {
+            self.notify_cat("status-kara-cancelled", "Karaoke Templater cancelled");
+            return Ok(());
         }
+        let (out_script, report) = outcome.map_err(AppError::Edit)?;
+        if self.shell.doc.commit_id() != start_commit_id
+            || self.shell.doc.amended_text_line().is_some()
+        {
+            self.notify_cat(
+                "status-kara-discarded-changed",
+                "Karaoke Templater discarded: script changed while running",
+            );
+            return Ok(());
+        }
+        self.apply_kara_templater_report(&out_script, &report)
     }
 
     pub(crate) fn cancel_kara_templater_job(&mut self) {
@@ -11581,6 +11557,94 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     }
 
     #[test]
+    fn w19_reference_only_rejects_export_before_notice_or_fps_and_keeps_edits() {
+        use second_sub::{EditTarget, SecondSubMode, VideoSubTarget};
+        let dir = tempfile::tempdir().expect("tempdir");
+        for suppress in [false, true] {
+            for name in ["copy.txt", "copy.sub"] {
+                let mut app = w19_app(dir.path());
+                let dest = dir.path().join(name);
+                app.recover_from_path_bytes(&dest, W19_ASS.as_bytes(), true);
+                app.set_second_subtitle_edit_target(EditTarget::Second);
+                app.set_second_subtitle_video_target(VideoSubTarget::Second);
+                app.second_sub
+                    .as_mut()
+                    .expect("second")
+                    .doc
+                    .amend_text(0, "edit", "Keep me")
+                    .expect("edit");
+                app.shell.file_menu.suppress_non_ass_save_notice = suppress;
+                app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+                app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+                w19_answer_second_prompt(&mut app, "Save");
+
+                assert_eq!(
+                    app.notice.as_deref(),
+                    Some(
+                        app.shell
+                            .catalog
+                            .get("err-second-reference-save-format")
+                            .expect("localized")
+                    )
+                );
+                assert!(!dest.exists());
+                assert!(app.shell.file_menu.modal.is_none());
+                assert!(app.pending_non_ass_continuation.is_none());
+                assert!(app.pending_lossy_continuation.is_none());
+                assert!(app.second_sub_session_lock.is_none());
+                assert!(app.second_sub_editable_by_recovery);
+                let sec = app.second_sub.as_ref().expect("second");
+                assert!(sec.path.is_none() && sec.has_unsaved_changes());
+                assert_eq!(sec.mode, SecondSubMode::Editable);
+                assert_eq!(sec.edit_target, EditTarget::Second);
+                assert_eq!(sec.video_target, VideoSubTarget::Second);
+                assert_eq!(sec.doc.effective_event_text(0), Some("Keep me"));
+            }
+        }
+    }
+
+    #[test]
+    fn w19_reference_only_recovers_to_srt_after_notice_and_switches_once() {
+        use second_sub::SecondSubMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(dir.path());
+        let dest = dir.path().join("recovered.SRT");
+        app.recover_from_path_bytes(&dest, W19_ASS.as_bytes(), true);
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+        app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+        w19_answer_second_prompt(&mut app, "Save");
+        assert!(!dest.exists());
+        assert!(app.has_unsaved_changes());
+        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice {
+            dest: path,
+            encoding,
+            is_second,
+            microdvd_fps,
+        }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected the non-ASS notice before saving");
+        };
+        app.shell.file_menu.confirmed_non_ass_save =
+            Some((path, encoding, is_second, microdvd_fps));
+        file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .expect("save SRT");
+
+        let sec = app.second_sub.as_ref().expect("second");
+        assert_eq!(sec.mode, SecondSubMode::ReferenceOnly);
+        assert_eq!(sec.path.as_deref(), Some(dest.as_path()));
+        assert!(fs::read_to_string(&dest).expect("SRT").contains("-->"));
+        assert!(app.second_sub_session_lock.is_some());
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.second_sub_close_prompt_open);
+        assert!(app.pending_second_sub_action.is_none());
+        assert!(app.pending_non_ass_continuation.is_none());
+    }
+
+    #[test]
     fn w19_h3_untitled_save_as_srt_writes_srt_and_cancel_drops_the_continuation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let srt = dir.path().join("a.srt");
@@ -12067,6 +12131,108 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(app.kara_templater_job.is_none());
         assert!(app.shell.auto_running_macro.is_none());
         let _ = &mut script;
+    }
+
+    #[test]
+    fn w19_kara_templater_pending_cancel_stale_and_error_never_commit() {
+        for case in ["cancel", "stale", "error"] {
+            let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+            let original = app.shell.doc.script().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.kara_templater_job = Some(KaraTemplaterJob {
+                doc_instance_id: app.shell.doc.instance_id(),
+                start_commit_id: app.shell.doc.commit_id(),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                done_rx: rx,
+                handle: None,
+            });
+            app.shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+                title: "Karaoke".to_owned(),
+                task: String::new(),
+                progress: None,
+                cancel_requested: false,
+            });
+            // Keep sender open but do not release the result until the UI has polled.
+            app.poll_kara_templater_job().expect("pending");
+            assert!(app.is_kara_templater_running());
+            assert!(app.prepare_automation_job().is_err());
+            let mut output = original.clone();
+            output
+                .ensure_events_section_mut()
+                .get_event_mut(0)
+                .expect("line")
+                .set_text("Replacement");
+            let result = if case == "error" {
+                Err("worker error".to_owned())
+            } else {
+                Ok((
+                    output,
+                    kara_templater::RunReport {
+                        lint_diagnostics: vec![],
+                        stripped_fx_lines: 0,
+                        generated_fx_lines: 1,
+                        processed_karaoke_lines: 1,
+                        logs: vec![],
+                    },
+                ))
+            };
+            tx.send(result).expect("worker result");
+            if case == "cancel" {
+                automation_bridge::request_cancel_running_macro(&mut app);
+            } else if case == "stale" {
+                app.shell
+                    .doc
+                    .amend_text(0, "typing", "Keep me")
+                    .expect("edit");
+            }
+            let result = app.poll_kara_templater_job();
+            assert_eq!(result.is_err(), case == "error");
+            assert!(!app.is_kara_templater_running());
+            assert!(app.shell.auto_running_macro.is_none());
+            assert_eq!(app.shell.doc.script(), &original);
+            if case == "stale" {
+                assert_eq!(app.shell.doc.amended_text_line(), Some((0, "Keep me")));
+            } else {
+                assert!(!app.shell.doc.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn w19_kara_templater_apply_bottom_template_background_repeat_and_undo() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let mut row = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\k50}A{\k50}B");
+        row.set_effect("karaoke");
+        sec.push_event(row);
+        let mut template = AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, r"{\an5}");
+        template.set_kind(ass_core::EventKind::Comment);
+        template.set_effect("template line");
+        sec.push_event(template);
+        let mut app = EditorApp::new_without_demo_media(script);
+        for _ in 0..2 {
+            app.execute_command_with_origin("automation/kara_templater/apply", true)
+                .expect("start");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.is_kara_templater_running() {
+                assert!(std::time::Instant::now() < deadline, "worker timed out");
+                app.poll_kara_templater_job().expect("apply");
+                std::thread::yield_now();
+            }
+            assert!(app.shell.auto_running_macro.is_none());
+            assert_eq!(
+                app.shell
+                    .doc
+                    .script()
+                    .events()
+                    .filter(|e| e.effect() == "fx")
+                    .count(),
+                1
+            );
+        }
+        app.execute_command("edit/undo").expect("undo");
+        assert_eq!(app.shell.doc.script().events().count(), 2);
+        assert!(!app.shell.doc.can_undo());
     }
 
     #[test]

@@ -59,29 +59,6 @@ impl AutomationState {
     }
 }
 
-/// Retires a [`BackgroundMacroRunner`] without blocking the UI thread (`H-17`):
-/// if the worker has already finished, drops it inline in `O(1)`; otherwise signals cancellation
-/// and offloads `Drop` to a detached reaper thread so `BackgroundMacroRunner::drop` never stalls
-/// the UI frame.
-fn retire_unfinished_runner(runner: BackgroundMacroRunner) {
-    runner.request_cancel();
-    if runner.is_worker_finished() {
-        drop(runner);
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("hlouis-macro-reaper".to_owned())
-        .spawn(move || drop(runner));
-}
-
-impl Drop for AutomationState {
-    fn drop(&mut self) {
-        if let Some(runner) = self.active_runner.take() {
-            retire_unfinished_runner(runner);
-        }
-    }
-}
-
 pub(crate) fn path_context_for_app(
     current_path: Option<&PathBuf>,
     video_path: Option<&PathBuf>,
@@ -237,7 +214,7 @@ pub fn on_automation_menu_open(app: &mut EditorApp) {
     let script_arc = match &app.automation.cached_script {
         Some((inst, cid, arc)) if *inst == instance_id && *cid == commit_id => Arc::clone(arc),
         _ => {
-            let arc = Arc::new(app.shell.doc.script().clone());
+            let arc = Arc::new(app.shell.doc.snapshot_script_with_pending_amend());
             app.automation.cached_script = Some((instance_id, commit_id, Arc::clone(&arc)));
             arc
         }
@@ -433,9 +410,10 @@ pub fn request_cancel_running_macro(app: &mut EditorApp) {
     }
     if app.shell.auto_running_macro.is_none()
         && app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog)
-        && let Some(ref runner) = app.automation.active_runner
+        && app.automation.active_runner.is_some()
     {
-        let _ = runner.send_dialog_result(None);
+        // request_cancel already sent Cancel, including to a worker waiting for a dialog.
+        app.shell.pending_automation_lua_submit = None;
         app.shell.dialogs.open = None;
         app.last_open_dialog = None;
     }
@@ -468,26 +446,12 @@ fn restore_progress_overlay(app: &mut EditorApp) {
 /// Starts running macro `macro_id` on a dedicated background worker thread without blocking UI.
 pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppError> {
     ensure_loaded(app);
-    let _ = poll_running_macro(app);
-    if app.automation.active_runner.is_some() {
-        return Err(AppError::Edit(
-            app.shell
-                .catalog
-                .get("err-auto-already-running")
-                .unwrap_or("Another Automation macro is already running")
-                .to_owned(),
-        ));
-    }
+    app.prepare_automation_job()?;
     if app.automation.wakeup.is_none()
         && let Some(wake) = app.wake_ctx.clone()
     {
         app.automation.wakeup = Some(Arc::new(move || wake.request_repaint()));
     }
-    app.commit_pending_editbox_time_if_needed();
-    app.shell
-        .doc
-        .flush_amend()
-        .map_err(|e| AppError::Document(e.to_string()))?;
     let start_commit_id = app.shell.doc.commit_id();
     let video_ctx = build_video_context(app);
     let paths = path_context_for_app(
@@ -531,8 +495,18 @@ pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppE
     poll_running_macro(app)
 }
 
+fn macro_cancel_requested(app: &EditorApp) -> bool {
+    app.automation
+        .active_macro_cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn resume_lua_dialog(app: &mut EditorApp, submit: bool) -> Result<(), AppError> {
     let pressed = app.shell.pending_automation_lua_submit.take();
+    if macro_cancel_requested(app) {
+        return Ok(());
+    }
     let reply = submit.then(|| app.shell.dialogs.lua_dialog.to_result(pressed));
     if app.shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog) {
         app.shell.dialogs.open = None;
@@ -551,9 +525,8 @@ fn resume_lua_dialog(app: &mut EditorApp, submit: bool) -> Result<(), AppError> 
 }
 
 fn clear_running_macro_state(app: &mut EditorApp) {
-    if let Some(runner) = app.automation.active_runner.take() {
-        retire_unfinished_runner(runner);
-    }
+    // BackgroundMacroRunner::drop cancels and hands unfinished workers to its shared reaper.
+    app.automation.active_runner = None;
     app.automation.active_macro_cancel = None;
     app.automation.active_doc_instance_id = None;
     app.automation.active_start_commit_id = None;
@@ -623,6 +596,17 @@ pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
     };
 
     sync_auto_macro_progress_overlay(app, &snap);
+    // A successful result or dialog may have been queued before the user clicked Cancel.
+    // Check before clearing the runner: its Drop also sets the shared flag.
+    let outcome = if macro_cancel_requested(app) {
+        match outcome {
+            PollOutcome::Pending | PollOutcome::ShowDialog(_) => return Ok(()),
+            PollOutcome::Finished(out) => PollOutcome::Cancelled(out.logs),
+            other => other,
+        }
+    } else {
+        outcome
+    };
     if matches!(outcome, PollOutcome::Pending)
         && app.shell.auto_running_macro.is_none()
         && app.shell.dialogs.open != Some(ActiveDialog::AutomationLuaDialog)
@@ -648,13 +632,7 @@ pub fn poll_running_macro(app: &mut EditorApp) -> Result<(), AppError> {
         PollOutcome::Cancelled(logs) => {
             clear_running_macro_state(app);
             emit_logs(&app.shell.ring_log, "automation", &logs);
-            let msg = app
-                .shell
-                .catalog
-                .get("status-auto-cancelled")
-                .unwrap_or("Automation macro cancelled")
-                .to_owned();
-            app.notify_status(msg);
+            app.notify_cat("status-auto-cancelled", "Automation macro cancelled");
             Ok(())
         }
         PollOutcome::Error(err) => {
@@ -1223,6 +1201,148 @@ mod w14_6b_unit_tests {
         assert_eq!(app.shell.doc.selection(), [0_usize; 0]);
         assert_eq!(app.shell.grid.model.active_row(), None);
         assert_eq!(app.shell.grid.model.selected_indices(), Vec::<usize>::new());
+    }
+
+    fn review_macro_app(body: &str) -> EditorApp {
+        let script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Original\n",
+        )
+        .value;
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.automation.initialized = true;
+        app.automation
+            .host
+            .load_script_source(
+                "review.lua",
+                &format!(
+                    "local function run(subs, sel)\n{body}\nend\n\
+             local function val(subs, sel) return subs[sel[1]].text == 'B' end\n\
+             aegisub.register_macro('Review', 'test', run, val)"
+                ),
+            )
+            .expect("register");
+        sync_ui_state(&mut app);
+        app
+    }
+
+    #[test]
+    fn w19_validator_sees_pending_amend_without_splitting_undo() {
+        let mut app = review_macro_app("");
+        for (text, enabled) in [("A", false), ("B", true)] {
+            app.shell.doc.amend_text(0, "typing", text).expect("type");
+            on_automation_menu_open(&mut app);
+            let entry = app
+                .shell
+                .automation_macros
+                .iter()
+                .find(|m| m.menu_path == "Review")
+                .expect("menu");
+            assert_eq!(entry.enabled, enabled);
+            assert_eq!(app.shell.doc.amended_text_line(), Some((0, text)));
+            assert_eq!(
+                app.shell
+                    .doc
+                    .script()
+                    .events()
+                    .next()
+                    .expect("event")
+                    .text(),
+                "Original"
+            );
+            let cached = Arc::clone(&app.automation.cached_script.as_ref().expect("snapshot").2);
+            on_automation_menu_open(&mut app);
+            assert!(Arc::ptr_eq(
+                &cached,
+                &app.automation.cached_script.as_ref().expect("snapshot").2
+            ));
+        }
+        app.shell.doc.flush_amend().expect("flush");
+        app.shell.doc.undo().expect("undo");
+        assert_eq!(app.shell.doc.effective_event_text(0), Some("Original"));
+        assert!(!app.shell.doc.can_undo());
+    }
+
+    fn queued_macro(body: &str) -> EditorApp {
+        let mut app = review_macro_app(body);
+        let macro_id = &app
+            .automation
+            .host
+            .macros()
+            .iter()
+            .find(|m| m.name == "Review")
+            .expect("macro")
+            .macro_id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = app
+            .automation
+            .host
+            .start_macro_background(
+                macro_id,
+                app.shell.doc.script(),
+                app.shell.doc.selection(),
+                app.shell.doc.active_line(),
+                None,
+                None,
+                None,
+                Some(Arc::new(move || {
+                    let _ = tx.send(());
+                })),
+                None,
+            )
+            .expect("worker");
+        app.automation.active_macro_cancel = Some(runner.cancel_flag());
+        app.automation.active_doc_instance_id = Some(app.shell.doc.instance_id());
+        app.automation.active_start_commit_id = Some(app.shell.doc.commit_id());
+        app.automation.active_runner = Some(runner);
+        restore_progress_overlay(&mut app);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("queued event");
+        app
+    }
+
+    #[test]
+    fn w19_cancel_wins_over_queued_macro_success_and_dialog() {
+        let edit = "local i = sel[1]; local row = subs[i]; row.text = 'Changed'; subs[i] = row";
+        let dialog = "aegisub.dialog.display({{class='label', label='wait', x=0, y=0}}, {'OK'})";
+        for body in [edit, dialog] {
+            let mut app = queued_macro(body);
+            let commit = app.shell.doc.commit_id();
+            let original = app.shell.doc.script().clone();
+            request_cancel_running_macro(&mut app);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.automation.active_runner.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker did not cancel"
+                );
+                poll_running_macro(&mut app).expect("cancel");
+                assert!(app.shell.dialogs.open.is_none());
+                std::thread::yield_now();
+            }
+            assert!(app.shell.auto_running_macro.is_none());
+            assert_eq!(app.shell.doc.commit_id(), commit);
+            assert_eq!(app.shell.doc.script(), &original);
+            assert_eq!(app.shell.doc.selection(), &[0]);
+            assert_eq!(app.shell.doc.active_line(), Some(0));
+            assert!(!app.shell.doc.can_undo());
+            assert_eq!(
+                app.shell.status_message,
+                app.shell
+                    .catalog
+                    .get("status-auto-cancelled")
+                    .expect("status")
+            );
+        }
+
+        let mut app = queued_macro(edit);
+        poll_running_macro(&mut app).expect("apply");
+        assert_eq!(app.shell.doc.effective_event_text(0), Some("Changed"));
+        app.shell.doc.undo().expect("undo");
+        assert_eq!(app.shell.doc.effective_event_text(0), Some("Original"));
+        assert!(!app.shell.doc.can_undo());
     }
 
     #[test]

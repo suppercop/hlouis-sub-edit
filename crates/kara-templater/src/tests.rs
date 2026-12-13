@@ -88,6 +88,62 @@ fn bottom_template_and_code_once_apply_to_earlier_dialogue() {
     assert_eq!(fx[1].text(), "ok:2:b");
 }
 
+// [AEGISUB] Apply only writes back matching sources. A fixed visual track can
+// share its timing with a dormant karaoke style that has no active template.
+#[test]
+fn apply_keeps_inactive_karaoke_comments_until_explicit_strip() {
+    let ass = format!(
+        "{}Comment: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,{{\\k50}}hidden\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,fixed,painted\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,fx,stale\n\
+         Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}active\n\
+         Dialogue: 0,0:00:02.00,0:00:03.00,Romaji,,0,0,0,karaoke,visible\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,FX:\n",
+        base_header()
+    );
+    let (first, report) = run_ass_both(&ass);
+    assert_eq!(report.stripped_fx_lines, 1);
+    assert_eq!(report.processed_karaoke_lines, 1);
+    assert_eq!(report.generated_fx_lines, 1);
+    let original = parse_ass(&ass).value;
+    assert!(
+        first
+            .events()
+            .filter(|e| e.effect() != "fx")
+            .eq(original.events().filter(|e| e.effect() != "fx"))
+    );
+    assert_eq!(fx_lines(&first)[0].text(), "FX:active");
+    let saved = ass_core::serialize_ass(&first);
+    let (mut second, _) = run_ass_both(&saved);
+    assert_eq!(ass_core::serialize_ass(&second), saved);
+    assert_eq!(strip_fx_lines(&mut second), 1);
+    assert!(
+        second
+            .events()
+            .filter(|e| e.effect() == "karaoke")
+            .map(AssEvent::kind)
+            .eq([EventKind::Dialogue; 3])
+    );
+}
+
+#[test]
+fn disabled_template_keeps_comment_but_matching_nobase_restores_dialogue() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,fxgroup.off = false\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line fxgroup off,OFF:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template line nobase,ON:\n\
+         Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,hidden\n\
+         Comment: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,visible\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "ON:visible");
+    let mut sources = script.events().filter(|e| e.effect() == "karaoke");
+    assert_eq!(sources.next().unwrap().kind(), EventKind::Comment);
+    assert_eq!(sources.next().unwrap().kind(), EventKind::Dialogue);
+}
+
 // [AEGISUB] LuaParseKaraokeData always inserts an empty kara[0], even when
 // ParseKaraokeSyllables returns one zero-duration, untagged text syllable.
 #[test]

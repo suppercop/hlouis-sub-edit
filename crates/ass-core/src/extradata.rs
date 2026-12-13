@@ -151,6 +151,22 @@ pub fn event_extradata_prefix_len(text: &str) -> usize {
     if any_id { 2 + close_idx + 1 } else { 0 }
 }
 
+/// Splits all consecutive numeric metadata blocks from the visible body, without allocating.
+/// A literal or malformed block belongs to the body, even when it starts with "{=".
+#[inline]
+#[must_use]
+pub fn split_event_extradata_prefixes(text: &str) -> (&str, &str) {
+    let mut body = text;
+    while body.as_bytes().starts_with(b"{=") {
+        let len = event_extradata_prefix_len(body);
+        if len == 0 {
+            break;
+        }
+        body = &body[len..];
+    }
+    text.split_at(text.len() - body.len())
+}
+
 /// Extracts leading `{=<id1>=<id2>...}` extradata IDs from an ASS event text and returns
 /// `(ids, rest_of_text)`.
 #[must_use]
@@ -261,90 +277,308 @@ pub fn extract_folds(script: &ScriptFile) -> Vec<FoldRange> {
     folds
 }
 
-/// Writes `folds` into `script` in exact `arch1t3cht/Aegisub` `_aegi_folddata` format while
-/// preserving all non-fold `[Aegisub Extradata]` entries and other `{=id}` references verbatim.
-pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
-    let existing = parse_extradata(script);
-    let mut old_fold_extra_ids: HashSet<u32> = HashSet::new();
-    let mut kept_entries: Vec<ExtradataEntry> = Vec::new();
-    let mut max_extra_id = 0u32;
+/// Only the numeric prefixes touched by a fold edit, never the dialogue bodies.
+#[derive(Debug, Clone, PartialEq)]
+struct PrefixEdit {
+    row: usize,
+    values: [Box<str>; 2],
+}
 
-    for e in existing {
-        if e.key == FOLD_DATA_KEY {
-            old_fold_extra_ids.insert(e.id);
-        } else {
-            max_extra_id = max_extra_id.max(e.id);
-            kept_entries.push(e);
-        }
-    }
+/// Sparse, reversible ASS metadata. Plugin records and comments stay in the live section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldEdit {
+    prefixes: Vec<PrefixEdit>,
+    lines: [Vec<(usize, String)>; 2],
+    section: usize,
+    header: Box<str>,
+    present: [bool; 2],
+    endings: Option<Vec<crate::LineEnding>>,
+}
 
-    let mut row_add_ids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    let mut next_extra_id = max_extra_id;
-    let mut next_fold_id = folds.iter().map(|f| f.id).max().unwrap_or(0);
-    let event_count = script
-        .events_section()
-        .map_or(0, crate::model::EventsSection::event_count);
-
-    for f in folds {
-        if f.start >= event_count || f.end >= event_count || f.end <= f.start {
-            continue;
-        }
-        let fold_id = if f.id == 0 {
-            next_fold_id = next_fold_id.saturating_add(1);
-            next_fold_id
-        } else {
-            f.id
+impl FoldEdit {
+    fn new(script: &ScriptFile, folds: &[FoldRange], source: impl Fn(usize) -> usize) -> Self {
+        let section = script.sections.iter().position(|s| {
+            matches!(s, Section::Unknown(r) if r.header.trim().eq_ignore_ascii_case(EXTRADATA_HEADER))
+        });
+        let mut edit = Self {
+            prefixes: Vec::new(),
+            lines: [Vec::new(), Vec::new()],
+            section: section.unwrap_or(script.sections.len()),
+            header: EXTRADATA_HEADER.into(),
+            present: [section.is_some(), false],
+            endings: script.line_endings.clone(),
         };
-        let col_flag = u8::from(f.collapsed);
-
-        next_extra_id = next_extra_id.saturating_add(1);
-        let start_eid = next_extra_id;
-        kept_entries.push(ExtradataEntry {
-            id: start_eid,
-            key: FOLD_DATA_KEY.to_owned(),
-            kind: 'e',
-            value: format!("0;{col_flag};{fold_id}"),
-        });
-        row_add_ids.entry(f.start).or_default().push(start_eid);
-
-        next_extra_id = next_extra_id.saturating_add(1);
-        let end_eid = next_extra_id;
-        kept_entries.push(ExtradataEntry {
-            id: end_eid,
-            key: FOLD_DATA_KEY.to_owned(),
-            kind: 'e',
-            value: format!("1;{col_flag};{fold_id}"),
-        });
-        row_add_ids.entry(f.end).or_default().push(end_eid);
+        let mut old_ids = HashSet::new();
+        let mut records = Vec::new();
+        // A fold's logical ID is distinct from its two ASS record IDs. Keep both
+        // record IDs and their positions when moving or toggling an existing fold.
+        let mut endpoints = HashMap::new();
+        let mut used = HashSet::new();
+        let mut kept = 0;
+        if let Some(Section::Unknown(raw)) = script.sections.get(edit.section) {
+            edit.header = raw.header.as_str().into();
+            for (idx, line) in raw.lines.iter().enumerate() {
+                if let Some(e) = parse_data_line(line) {
+                    used.insert(e.id);
+                    if e.key == FOLD_DATA_KEY
+                        && let Some((side, col, fid)) = parse_fold_payload(&e.value)
+                    {
+                        old_ids.insert(e.id);
+                        endpoints.insert((fid, side), (e.id, records.len(), col));
+                        records.push((idx, line));
+                        continue;
+                    }
+                }
+                kept += 1;
+            }
+        }
+        let mut add: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        // None deletes the old slot; unchanged records are borrowed only while planning.
+        let mut slots = vec![None; records.len()];
+        let mut next_id = used.iter().copied().max().unwrap_or(0);
+        let mut next_fold_id = folds.iter().map(|f| f.id).max().unwrap_or(0);
+        let count = script
+            .events_section()
+            .map_or(0, crate::EventsSection::event_count);
+        for f in folds.iter().filter(|f| f.start < f.end && f.end < count) {
+            let fid = if f.id == 0 {
+                next_fold_id = next_fold_id.saturating_add(1);
+                next_fold_id
+            } else {
+                f.id
+            };
+            let col = u8::from(f.collapsed);
+            for (side, row) in [(0, f.start), (1, f.end)] {
+                let record = |id: u32| format!("Data: {id},{FOLD_DATA_KEY},e{side};{col};{fid}");
+                let id = if let Some((id, slot, old_col)) = endpoints.remove(&(fid, side)) {
+                    slots[slot] = Some(if old_col == f.collapsed {
+                        std::borrow::Cow::Borrowed(records[slot].1.as_str())
+                    } else {
+                        std::borrow::Cow::Owned(record(id))
+                    });
+                    id
+                } else {
+                    loop {
+                        next_id = next_id.wrapping_add(1).max(1);
+                        if used.insert(next_id) {
+                            break;
+                        }
+                    }
+                    slots.push(Some(std::borrow::Cow::Owned(record(next_id))));
+                    next_id
+                };
+                add.entry(source(row)).or_default().push(id);
+            }
+        }
+        let mut written = 0;
+        for (slot, line) in slots.into_iter().enumerate() {
+            let pos = records.get(slot).map_or(kept, |(idx, _)| idx - slot) + written;
+            written += usize::from(line.is_some());
+            if let Some(&(idx, old)) = records.get(slot) {
+                if line.as_deref() == Some(old) {
+                    continue;
+                }
+                edit.lines[0].push((idx, old.clone()));
+            }
+            if let Some(line) = line {
+                edit.lines[1].push((pos, line.into_owned()));
+            }
+        }
+        edit.present[1] = kept != 0 || written != 0;
+        edit.collect_prefixes(script, &old_ids, &add);
+        edit
     }
 
-    // Update event prefixes only on lines that had old fold IDs or receive new fold IDs.
-    if let Some(sec) = script.events_section_mut() {
-        for row_idx in 0..sec.event_count() {
-            let needs_add = row_add_ids.contains_key(&row_idx);
-            let has_prefix = sec
-                .get_event(row_idx)
-                .is_some_and(|ev| ev.text().starts_with("{="));
-            if !needs_add && !has_prefix {
+    fn collect_prefixes(
+        &mut self,
+        script: &ScriptFile,
+        old_ids: &HashSet<u32>,
+        add: &BTreeMap<usize, Vec<u32>>,
+    ) {
+        for (row, event) in script.events().enumerate() {
+            let extra = add.get(&row);
+            if extra.is_none() && !event.text().starts_with("{=") {
                 continue;
             }
-            if let Some(ev) = sec.get_event_mut(row_idx) {
-                let (mut ids, body) = parse_event_extradata_prefix(ev.text());
-                let old_len = ids.len();
-                ids.retain(|id| !old_fold_extra_ids.contains(id));
-                let removed = ids.len() != old_len;
-                if let Some(added) = row_add_ids.get(&row_idx) {
-                    ids.extend_from_slice(added);
+            let (prefix, _) = split_event_extradata_prefixes(event.text());
+            let (mut ids, rest) = parse_event_extradata_prefix(prefix);
+            let old_len = ids.len();
+            let mut added = extra.into_iter().flatten().copied();
+            ids.retain_mut(|id| {
+                if !old_ids.contains(id) {
+                    return true;
                 }
-                if removed || needs_add {
-                    let new_text = format_event_extradata_prefix(&ids, body);
-                    ev.set_text(new_text);
+                if let Some(replacement) = added.next() {
+                    *id = replacement;
+                    return true;
                 }
+                false
+            });
+            ids.extend(added);
+            if extra.is_none() && ids.len() == old_len {
+                continue;
+            }
+            let updated = format_event_extradata_prefix(&ids, rest);
+            if prefix != updated {
+                self.prefixes.push(PrefixEdit {
+                    row,
+                    values: [prefix.into(), updated.into()],
+                });
             }
         }
     }
 
-    update_extradata_section(script, &kept_entries);
+    // Validate before mutating: an unrelated later prefix must never be overwritten by replay.
+    pub(crate) fn replay(
+        &self,
+        script: &mut ScriptFile,
+        undo: bool,
+    ) -> Result<(), crate::AssError> {
+        let from = usize::from(undo);
+        let sec = script.events_section();
+        for change in &self.prefixes {
+            let event = sec
+                .and_then(|s| s.get_event(change.row))
+                .ok_or(crate::AssError::EventIndexOutOfRange(change.row))?;
+            if split_event_extradata_prefixes(event.text()).0 != change.values[from].as_ref() {
+                return Err(crate::AssError::StaleFoldMetadata);
+            }
+        }
+        if self.present[from] {
+            let Some(Section::Unknown(raw)) = script.sections.get(self.section) else {
+                return Err(crate::AssError::StaleFoldMetadata);
+            };
+            if raw.header != self.header.as_ref()
+                || self.lines[from]
+                    .iter()
+                    .any(|(i, line)| raw.lines.get(*i) != Some(line))
+            {
+                return Err(crate::AssError::StaleFoldMetadata);
+            }
+        } else if self.section > script.sections.len() || script_has_extradata_section(script) {
+            return Err(crate::AssError::StaleFoldMetadata);
+        }
+        self.apply(script, from);
+        Ok(())
+    }
+
+    fn apply(&self, script: &mut ScriptFile, from: usize) {
+        let to = 1 - from;
+        if let Some(sec) = script.events_section_mut() {
+            let text_col = sec
+                .format
+                .iter()
+                .rposition(|name| name.eq_ignore_ascii_case("text"));
+            for change in &self.prefixes {
+                if let Some(event) = sec.get_event_mut(change.row) {
+                    change_prefix(
+                        event,
+                        text_col,
+                        change.values[from].len(),
+                        &change.values[to],
+                    );
+                }
+            }
+        }
+        if !self.present[from] && self.present[to] {
+            script.sections.insert(
+                self.section,
+                Section::Unknown(RawSection {
+                    header: self.header.to_string(),
+                    lines: Vec::new(),
+                }),
+            );
+        }
+        if let Some(Section::Unknown(raw)) = script.sections.get_mut(self.section)
+            && (!self.lines[from].is_empty()
+                || !self.lines[to].is_empty()
+                || self.present[0] != self.present[1])
+        {
+            let mut remove = self.lines[from].iter().peekable();
+            let mut kept = std::mem::take(&mut raw.lines)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    if remove.next_if(|(idx, _)| *idx == i).is_some() {
+                        None
+                    } else {
+                        Some(line)
+                    }
+                });
+            for (idx, line) in &self.lines[to] {
+                raw.lines
+                    .extend(kept.by_ref().take(idx.saturating_sub(raw.lines.len())));
+                raw.lines.push(line.clone());
+            }
+            raw.lines.extend(kept);
+            if !self.present[to] && raw.lines.is_empty() {
+                script.sections.remove(self.section);
+            }
+        }
+        if from == 1 {
+            script.line_endings.clone_from(&self.endings);
+        } else if self.lines[0].len() != self.lines[1].len() || self.present[0] != self.present[1] {
+            script.line_endings = None;
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.header.len()
+            + self.prefixes.capacity() * std::mem::size_of::<PrefixEdit>()
+            + self
+                .prefixes
+                .iter()
+                .map(|p| p.values[0].len() + p.values[1].len())
+                .sum::<usize>()
+            + self
+                .lines
+                .iter()
+                .map(|lines| {
+                    lines.capacity() * std::mem::size_of::<(usize, String)>()
+                        + lines.iter().map(|(_, line)| line.capacity()).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.endings.as_ref().map_or(0, |v| {
+                v.capacity() * std::mem::size_of::<crate::LineEnding>()
+            })
+    }
+}
+
+// Preserve noncanonical Dialogue spacing and fields. Numeric markers contain no CSV delimiters.
+fn change_prefix(event: &mut crate::AssEvent, text_col: Option<usize>, len: usize, new: &str) {
+    if let Some(raw) = event.raw_line.take()
+        && let Some(col) = text_col
+        && let Some((_, payload)) = raw.split_once(':')
+    {
+        let payload = payload.strip_prefix(' ').unwrap_or(payload);
+        if let Some(field) = payload.splitn(col + 1, ',').nth(col)
+            && field.starts_with(event.text())
+        {
+            let start = raw.len() - field.len();
+            let mut line = String::from(raw);
+            line.replace_range(start..start + len, new);
+            event.raw_line = Some(line.into_boxed_str());
+        }
+    }
+    event.text.replace_range(..len, new);
+    event.clean_flags = (event.clean_flags & !crate::model::HAS_EXTRADATA_PREFIX)
+        | crate::model::extradata_prefix_flag(&event.text);
+}
+
+/// Build one undoable fold change against the exact live file, not just its logical ranges.
+#[must_use]
+pub fn sync_folds_command(script: &ScriptFile, folds: &[FoldRange]) -> crate::EditCommand {
+    crate::EditCommand::SyncFolds(Box::new(FoldEdit::new(
+        script,
+        folds,
+        std::convert::identity,
+    )))
+}
+
+/// Write fold markers without normalizing unrelated plugin data.
+pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
+    FoldEdit::new(script, folds, std::convert::identity).apply(script, 0);
 }
 
 #[inline]
@@ -481,7 +715,7 @@ fn contains_permute_events(cmd: &crate::history::EditCommand) -> bool {
 
 fn contains_sync_folds(cmd: &crate::history::EditCommand) -> bool {
     match cmd {
-        crate::history::EditCommand::SyncFolds { .. } => true,
+        crate::history::EditCommand::SyncFolds(_) => true,
         crate::history::EditCommand::Batch(cmds) => cmds.iter().any(contains_sync_folds),
         _ => false,
     }
@@ -513,6 +747,14 @@ fn remap_folds_across_command(
     }
 }
 
+fn source_row(cmd: &crate::EditCommand, row: usize) -> usize {
+    match cmd {
+        crate::EditCommand::PermuteEvents(order) => order.get(row).copied().unwrap_or(row),
+        crate::EditCommand::Batch(cmds) => cmds.iter().rev().fold(row, |r, c| source_row(c, r)),
+        _ => row,
+    }
+}
+
 fn wrap_permute_command_with_mode(
     script: &ScriptFile,
     permute_cmd: crate::history::EditCommand,
@@ -529,24 +771,15 @@ fn wrap_permute_command_with_mode(
     if before.is_empty() {
         return permute_cmd;
     }
-    let after = remap_folds_across_command(before.clone(), &permute_cmd, strict_order);
-    let mut cmds = Vec::with_capacity(if after.is_empty() { 2 } else { 3 });
-    cmds.push(EditCommand::SyncFolds {
-        before,
-        after: Vec::new(),
-    });
-    cmds.push(permute_cmd);
-    if !after.is_empty() {
-        cmds.push(EditCommand::SyncFolds {
-            before: Vec::new(),
-            after,
-        });
-    }
-    EditCommand::Batch(cmds)
+    let after = remap_folds_across_command(before, &permute_cmd, strict_order);
+    // Project final endpoints back to the original rows. Undo reverses the permutation
+    // first, so the same sparse delta works in both directions.
+    let changes = FoldEdit::new(script, &after, |row| source_row(&permute_cmd, row));
+    EditCommand::Batch(vec![EditCommand::SyncFolds(Box::new(changes)), permute_cmd])
 }
 
 /// Wraps a sort/reorder permutation command (`EditCommand::PermuteEvents` or `Batch` containing
-/// one) with [`EditCommand::SyncFolds`] steps before and after the permutation so `{=<id>}` fold
+/// one) with [`EditCommand::SyncFolds`] before the permutation so `{=<id>}` fold
 /// markers stay attached cleanly after sorting while keeping Undo/Redo 100% lossless.
 ///
 /// Zero-allocation fast path when `script` has no `[Aegisub Extradata]` section or no folds.
@@ -566,70 +799,6 @@ pub fn wrap_move_command_preserving_folds(
     move_cmd: crate::history::EditCommand,
 ) -> crate::history::EditCommand {
     wrap_permute_command_with_mode(script, move_cmd, true)
-}
-
-fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEntry]) {
-    let existing_sec_idx = script.sections.iter().position(|sec| {
-        matches!(
-            sec,
-            Section::Unknown(raw) if raw.header.trim().eq_ignore_ascii_case(EXTRADATA_HEADER)
-        )
-    });
-
-    if kept_entries.is_empty() {
-        if let Some(idx) = existing_sec_idx {
-            let has_non_data = matches!(
-                &script.sections[idx],
-                Section::Unknown(raw) if raw.lines.iter().any(|l| !l.trim().is_empty() && !is_data_line(l))
-            );
-            if !has_non_data {
-                script.sections.remove(idx);
-                script.line_endings = None;
-            } else if let Section::Unknown(ref mut raw) = script.sections[idx] {
-                raw.lines.retain(|l| !is_data_line(l));
-                script.line_endings = None;
-            }
-        }
-        return;
-    }
-
-    let mut lines = Vec::with_capacity(kept_entries.len());
-    for e in kept_entries {
-        let enc_key = encode_inline_string(&e.key);
-        let enc_val = if e.kind == 'e' {
-            encode_inline_string(&e.value)
-        } else {
-            e.value.clone()
-        };
-        lines.push(format!("Data: {},{},{}{}", e.id, enc_key, e.kind, enc_val));
-    }
-
-    if let Some(idx) = existing_sec_idx
-        && let Section::Unknown(ref mut raw) = script.sections[idx]
-    {
-        let mut preserved_non_data: Vec<String> = raw
-            .lines
-            .iter()
-            .filter(|l| !is_data_line(l))
-            .cloned()
-            .collect();
-        let new_lines = if preserved_non_data.is_empty() {
-            lines
-        } else {
-            preserved_non_data.extend(lines);
-            preserved_non_data
-        };
-        if raw.lines.len() != new_lines.len() {
-            script.line_endings = None;
-        }
-        raw.lines = new_lines;
-    } else {
-        script.sections.push(Section::Unknown(RawSection {
-            header: EXTRADATA_HEADER.to_owned(),
-            lines,
-        }));
-        script.line_endings = None;
-    }
 }
 
 #[cfg(test)]
@@ -739,6 +908,14 @@ Data: 10,custom_plugin,ehello#2Cworld
     fn fold_id_zero_avoids_collision_and_pipe_is_escaped() {
         assert_eq!(encode_inline_string("a|b"), "a#7Cb");
         assert_eq!(decode_inline_string("a#7Cb"), "a|b");
+        assert_eq!(
+            split_event_extradata_prefixes("{=1=23}{=4}{=literal}Hello"),
+            ("{=1=23}{=4}", "{=literal}Hello")
+        );
+        assert_eq!(
+            split_event_extradata_prefixes("{=1}{=4294967296}Hello"),
+            ("{=1}", "{=4294967296}Hello")
+        );
         assert_eq!(event_extradata_prefix_len("{=1=23}Hello"), 7);
         assert_eq!(event_extradata_prefix_len("{\\pos(1,2)}Hi"), 0);
 

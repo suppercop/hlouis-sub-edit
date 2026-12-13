@@ -398,36 +398,64 @@ pub fn preview_track<R: Read + Seek>(
 
     let mut visited_clusters = HashSet::new();
     let mut used_cues = false;
-    let mut used_fallback = false;
     let mut cue_warnings = Vec::new();
-    let max_segment_end = meta
+    let last_end = meta
         .extra_segments
-        .iter()
-        .fold(meta.segment_end, |acc, s| acc.max(s.end));
-    let mut active_extra_seg: Option<usize> = None;
+        .last()
+        .map_or(meta.segment_end, |seg| seg.end);
+    let mut cues = meta
+        .cue_clusters_by_track
+        .get(&track_number)
+        .map_or(&[][..], Vec::as_slice);
 
-    if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
-        let first_cued_in_primary = cued_clusters
-            .iter()
-            .copied()
-            .find(|&pos| pos < meta.segment_end);
+    // Finish the current segment (including its fallback) before later cues can
+    // fill the preview. Metadata gives us sorted, absolute, deduplicated offsets.
+    for extra in std::iter::once(None).chain(meta.extra_segments.iter().map(Some)) {
+        if table.all_reached(limit) {
+            break;
+        }
+        let (start, end, scale, first) = if let Some(seg) = extra {
+            table.switch_segment(
+                &seg.tracks,
+                &seg.encrypted_tracks,
+                &seg.default_durations_ns,
+            )?;
+            (
+                seg.data_start,
+                seg.end,
+                seg.timestamp_scale_ns,
+                seg.first_cluster_pos,
+            )
+        } else {
+            (
+                meta.segment_data_start,
+                meta.segment_end,
+                meta.timestamp_scale_ns,
+                meta.first_cluster_pos,
+            )
+        };
+        let (cued_clusters, rest) = cues.split_at(cues.partition_point(|&pos| pos < end));
+        cues = rest;
+        if table.slot_of(track_number).is_none() {
+            continue;
+        }
+        visited_clusters.clear();
 
         // If Cluster 0 precedes the first cued cluster, inspect it first so uncued earliest events
         // in Cluster 0 are not skipped when Cues point only to later clusters.
-        if let (Some(first_pos), Some(first_cued)) = (meta.first_cluster_pos, first_cued_in_primary)
+        if let (Some(first_pos), Some(first_cued)) = (first, cued_clusters.first().copied())
             && first_pos < first_cued
-            && first_pos < meta.segment_end
         {
             ebml.seek_to(first_pos)?;
-            if let Some(hdr) = ebml.read_header(meta.segment_end)?
+            if let Some(hdr) = ebml.read_header(end)?
                 && hdr.id == id::CLUSTER
             {
                 visited_clusters.insert(hdr.header_pos);
                 scan_cluster(
                     &mut ebml,
-                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
-                    meta.segment_end,
-                    meta.timestamp_scale_ns,
+                    hdr.end_pos().map(|e| e.min(end)),
+                    end,
+                    scale,
                     &mut table,
                     Some(limit),
                     cancel,
@@ -442,43 +470,14 @@ pub fn preview_track<R: Read + Seek>(
             if table.all_reached(limit) {
                 break;
             }
-            if visited_clusters.contains(&cluster_pos) {
-                continue;
-            }
-            let (target_seg, target_seg_end, target_ts_scale) = if cluster_pos < meta.segment_end {
-                (None, meta.segment_end, meta.timestamp_scale_ns)
-            } else if let Some((seg_idx, seg)) = meta
-                .extra_segments
-                .iter()
-                .enumerate()
-                .find(|(_, s)| cluster_pos >= s.data_start && cluster_pos < s.end)
-            {
-                (Some(seg_idx), seg.end, seg.timestamp_scale_ns)
-            } else {
+            if cluster_pos < start {
                 cue_warnings.push(format!(
-                    "Cues offset {cluster_pos} exceeds segment end {max_segment_end}; falling back to sequential cluster scan"
+                    "Cues offset {cluster_pos} outside segment; falling back to sequential cluster scan"
                 ));
                 break;
-            };
-            if target_seg != active_extra_seg {
-                if let Some(seg_idx) = target_seg {
-                    let seg = &meta.extra_segments[seg_idx];
-                    table.switch_segment(
-                        &seg.tracks,
-                        &seg.encrypted_tracks,
-                        &seg.default_durations_ns,
-                    )?;
-                } else {
-                    table.switch_segment(
-                        meta.primary_tracks(),
-                        &meta.encrypted_tracks,
-                        &meta.default_durations_ns,
-                    )?;
-                }
-                active_extra_seg = target_seg;
             }
             ebml.seek_to(cluster_pos)?;
-            match ebml.read_header(target_seg_end) {
+            match ebml.read_header(end) {
                 Ok(Some(hdr)) if hdr.id == id::CLUSTER => {
                     let pkt_len_before = table.packets.first().map_or(0, Vec::len);
                     let bytes_before = table.total_payload_bytes.first().copied().unwrap_or(0);
@@ -489,9 +488,9 @@ pub fn preview_track<R: Read + Seek>(
 
                     match scan_cluster(
                         &mut ebml,
-                        hdr.end_pos().map(|e| e.min(target_seg_end)),
-                        target_seg_end,
-                        target_ts_scale,
+                        hdr.end_pos().map(|e| e.min(end)),
+                        end,
+                        scale,
                         &mut table,
                         Some(limit),
                         cancel,
@@ -547,62 +546,32 @@ pub fn preview_track<R: Read + Seek>(
                 Err(err) => return Err(err),
             }
         }
-    }
 
-    if !table.all_reached(limit) {
-        if active_extra_seg.is_some() {
-            table.switch_segment(
-                meta.primary_tracks(),
-                &meta.encrypted_tracks,
-                &meta.default_durations_ns,
+        if !table.all_reached(limit) {
+            if end == last_end
+                && let Some(cluster_pos) = cues.first()
+            {
+                cue_warnings.push(format!(
+                    "Cues offset {cluster_pos} exceeds segment end {end}; falling back to sequential cluster scan"
+                ));
+            }
+            scan_segment_clusters(
+                &mut ebml,
+                first.unwrap_or(start),
+                end,
+                scale,
+                total_len,
+                &mut table,
+                Some(limit),
+                (!visited_clusters.is_empty()).then_some(&visited_clusters),
+                cancel,
+                &mut |_, _| {},
             )?;
         }
-        if used_cues {
-            used_fallback = true;
-        }
-        let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
-        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
-        scan_segment_clusters(
-            &mut ebml,
-            scan_start,
-            meta.segment_end,
-            meta.timestamp_scale_ns,
-            total_len,
-            &mut table,
-            Some(limit),
-            skip_ref,
-            cancel,
-            &mut |_, _| {},
-        )?;
-    }
-
-    for seg in &meta.extra_segments {
-        if table.all_reached(limit) {
-            break;
-        }
-        table.switch_segment(
-            &seg.tracks,
-            &seg.encrypted_tracks,
-            &seg.default_durations_ns,
-        )?;
-        let seg_start = seg.first_cluster_pos.unwrap_or(seg.data_start);
-        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
-        scan_segment_clusters(
-            &mut ebml,
-            seg_start,
-            seg.end,
-            seg.timestamp_scale_ns,
-            total_len,
-            &mut table,
-            Some(limit),
-            skip_ref,
-            cancel,
-            &mut |_, _| {},
-        )?;
     }
 
     if let Some(list) = table.packets.first_mut() {
-        if used_cues || used_fallback {
+        if used_cues {
             list.sort_by_key(|p| p.start_ns);
         }
         list.truncate(limit);

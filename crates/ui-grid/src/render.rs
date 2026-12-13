@@ -1454,9 +1454,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                             buf.clear();
                                             buf.push_str(&state.second_fmt_buf);
                                             sec_slot.row_idx = row_idx;
-                                            sec_slot.row_start_cs = row.start_cs;
-                                            sec_slot.row_end_cs = row.end_cs;
-                                            sec_slot.row_is_comment = row.is_comment;
+                                            sec_slot.row_meta_rev = row.meta_rev;
                                             sec_slot.second_index_rev = sec_index_rev;
                                             sec_slot.second_commit_id = sec_commit_id;
                                             sec_slot.font_bits = font_bits;
@@ -1485,9 +1483,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                         && cached_gen == generation =>
                                     {
                                         sec_slot.row_idx = row_idx;
-                                        sec_slot.row_start_cs = row.start_cs;
-                                        sec_slot.row_end_cs = row.end_cs;
-                                        sec_slot.row_is_comment = row.is_comment;
+                                        sec_slot.row_meta_rev = row.meta_rev;
                                         sec_slot.second_index_rev = sec_index_rev;
                                         sec_slot.second_commit_id = sec_commit_id;
                                         sec_slot.font_bits = font_bits;
@@ -1718,9 +1714,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                         (false, Some(dash))
                                     };
                                     sec_slot.row_idx = row_idx;
-                                    sec_slot.row_start_cs = row.start_cs;
-                                    sec_slot.row_end_cs = row.end_cs;
-                                    sec_slot.row_is_comment = row.is_comment;
+                                    sec_slot.row_meta_rev = row.meta_rev;
                                     sec_slot.second_index_rev = sec_index_rev;
                                     sec_slot.second_commit_id = sec_commit_id;
                                     sec_slot.font_bits = font_bits;

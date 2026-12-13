@@ -370,21 +370,15 @@ impl EditorApp {
             return;
         }
         if mode == TagDisplayMode::Show {
-            let mut prefix_len = if raw.as_bytes().starts_with(b"{=") {
-                ass_core::extradata::event_extradata_prefix_len(raw)
+            // Match the grid's numeric-prefix scan even if display starts with a literal
+            // block or ends with the clipping ellipsis.
+            let prefix_len = if raw.starts_with("{=") && raw != display {
+                ass_core::extradata::split_event_extradata_prefixes(raw)
+                    .0
+                    .len()
             } else {
                 0
             };
-            while prefix_len < raw.len()
-                && raw.as_bytes()[prefix_len..].starts_with(b"{=")
-                && !display.starts_with("{=")
-            {
-                let next = ass_core::extradata::event_extradata_prefix_len(&raw[prefix_len..]);
-                if next == 0 {
-                    break;
-                }
-                prefix_len += next;
-            }
             for s in spans {
                 if s.word.is_empty() || s.start >= s.end || s.start < prefix_len {
                     continue;
@@ -1121,6 +1115,30 @@ mod w14_6b_spell_tests {
             &"hello wrdd here"[out[0].range.start..out[0].range.end],
             "wrdd"
         );
+    }
+
+    #[test]
+    fn show_spell_spans_keep_literal_blocks_and_skip_clipped_words() {
+        let raw = "{=1}{=2}{=literal}teh \u{0111} teh";
+        let span = |start| MisspelledSpan {
+            start,
+            end: start + 3,
+            word: "teh".to_owned(),
+            suggestions: Vec::new(),
+            kind: spellcheck::SpanKind::Spelling,
+        };
+        let spans = [
+            span(raw.find("teh").unwrap()),
+            span(raw.rfind("teh").unwrap()),
+        ];
+        let mut out = Vec::new();
+        let display = "{=literal}teh \u{0111} t\u{2026}";
+        EditorApp::map_spans_to_display(raw, display, TagDisplayMode::Show, &spans, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].range, 10..13);
+        EditorApp::map_spans_to_display(raw, raw, TagDisplayMode::Show, &spans, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].range, 18..21);
     }
 
     #[test]

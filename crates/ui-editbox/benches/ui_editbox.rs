@@ -29,7 +29,8 @@ fn bench_ui_editbox(c: &mut Criterion) {
 
     // Perform a real 1-byte insert/delete keystroke edit inside a plain text span near byte 1000
     // so IncrementalTokenizer::re_tokenize_edit exercises incremental re-tokenization rather than
-    // a 0-byte no-op.
+    // a 0-byte no-op. Both ends are absolute byte offsets; using 0/1 as lengths used
+    // to time the invalid-range fallback (full retokenization), not the actual edit.
     let edit_pos = heavy_line[1_000..]
         .find("Typeset")
         .map_or(1_000, |rel| 1_000 + rel);
@@ -39,10 +40,10 @@ fn bench_ui_editbox(c: &mut Criterion) {
         b.iter(|| {
             if inserted {
                 heavy_line.remove(edit_pos);
-                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos + 1, 0);
+                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos + 1, edit_pos);
             } else {
                 heavy_line.insert(edit_pos, 'x');
-                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos, 1);
+                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos, edit_pos + 1);
             }
             inserted = !inserted;
             let job = build_highlighted_layout_job(&heavy_line, tok.tokens(), &pal, &font, 640.0);
@@ -50,6 +51,9 @@ fn bench_ui_editbox(c: &mut Criterion) {
             black_box(galley.rows.len());
         });
     });
+
+    // Verify the incremental result against a fresh tokenization outside the timed loop.
+    assert_eq!(tok.tokens(), syntax_highlight::tokenize(&heavy_line));
 
     // Fresh state for spell-error layout benchmark.
     let mut spell_line = String::with_capacity(2_200);

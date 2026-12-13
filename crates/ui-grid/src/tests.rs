@@ -4375,6 +4375,68 @@ fn n26_quick_filter_ignores_extradata_prefixes() {
 }
 
 #[test]
+fn second_column_repaints_same_time_style_change_and_undo() {
+    let row = |style: &str, text: &str| {
+        let mut ev = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), text);
+        ev.set_style_str(style);
+        ev
+    };
+    let mut main = ScriptFile::new_default();
+    main.ensure_events_section_mut()
+        .insert_event(0, row("OP-A", r"{\k20}Main"));
+    let mut secondary = ScriptFile::new_default();
+    let sec = secondary.ensure_events_section_mut();
+    sec.insert_event(0, row("OP-A", r"{\k20}Alpha"));
+    sec.insert_event(1, row("OP-B", r"{\k20}Beta"));
+    let mut second = second_sub::SecondSubController::from_script_classified(
+        secondary,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&main);
+    state.model.columns.second = true;
+    state.display_cfg.mode = TagDisplayMode::Hide;
+    let ctx = egui::Context::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    for (style, expected) in [("OP-A", "Alpha"), ("OP-B", "Beta"), ("OP-A", "Alpha")] {
+        let ev = main.ensure_events_section_mut().get_event_mut(0).unwrap();
+        ev.set_style_str(style);
+        state.sync_row(0, ev);
+        second.sync_main_classes_from(state.model.line_class_index());
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 220.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_subtitle_grid_with_second_sub(
+                        ui,
+                        &main,
+                        &mut state,
+                        None,
+                        Some(&second),
+                        &pal,
+                        &cat,
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for cs in &output.shapes {
+            flatten_grid_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(_, _, t)| t == expected),
+            "{style}: {texts:?}"
+        );
+    }
+}
+
+#[test]
 fn n26_second_column_formats_extradata_and_tags_by_display_mode() {
     let mut main_script = ScriptFile::new_default();
     let msec = main_script.ensure_events_section_mut();

@@ -205,11 +205,17 @@ fn create_unique_temp_wav(path: &Path) -> Result<(std::path::PathBuf, File), App
 pub(crate) fn write_wav_atomic<F>(
     path: &Path,
     spec: hound::WavSpec,
+    cancel: &AtomicBool,
     write_body: F,
 ) -> Result<(), AppError>
 where
     F: FnOnce(&mut hound::WavWriter<&mut BufWriter<File>>) -> Result<(), String>,
 {
+    // A new job cancels its predecessor *before* starting. Serializing the
+    // final cancellation check + rename prevents the retired job from racing
+    // past that check and overwriting an already-published newer result.
+    // No decoder work, flush, fsync, cleanup or UI-side cancellation under lock.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let (tmp_path, tmp_file) = create_unique_temp_wav(path)?;
     let write_res = (|| -> Result<(), AppError> {
         let mut bw = BufWriter::new(tmp_file);
@@ -232,11 +238,20 @@ where
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    let publish = {
+        let _guard = PUBLISH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancel.load(Ordering::Acquire) {
+            Err(AppError::Audio("WAV export cancelled.".to_owned()))
+        } else {
+            std::fs::rename(&tmp_path, path).map_err(AppError::Io)
+        }
+    };
+    if publish.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
     }
-    Ok(())
+    publish
 }
 
 /// Maximum PCM payload bytes representable inside a standard 4 GiB RIFF WAV chunk.
@@ -294,36 +309,40 @@ pub fn write_audio_clip_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    write_wav_atomic(path, spec, |writer| {
+    write_wav_atomic(path, spec, &AtomicBool::new(false), |writer| {
         let mut buf = Vec::with_capacity(16_384);
         let mut offset = 0usize;
         while offset < total {
             let chunk = (total - offset).min(16_384);
-            audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut buf);
-            if buf.is_empty() {
-                for _ in 0..chunk {
-                    writer
-                        .write_sample(0i16)
-                        .map_err(|e| format!("WAV write error: {e}"))?;
-                }
-            } else {
-                for &s in &buf {
-                    writer
-                        .write_sample(s)
-                        .map_err(|e| format!("WAV write error: {e}"))?;
-                }
-                if buf.len() < chunk {
-                    for _ in buf.len()..chunk {
-                        writer
-                            .write_sample(0i16)
-                            .map_err(|e| format!("WAV write error: {e}"))?;
-                    }
-                }
+            read_mono_chunk(audio, start_idx.saturating_add(offset), chunk, &mut buf)?;
+            for &sample in &buf {
+                writer
+                    .write_sample(sample)
+                    .map_err(|e| format!("WAV write error: {e}"))?;
             }
-            offset = offset.saturating_add(chunk);
+            offset += buf.len();
         }
         Ok(())
     })
+}
+
+// Never turn a short decode into a successful export padded with silence.
+// A provider may yield less than requested, but it must make forward progress.
+fn read_mono_chunk(
+    audio: &dyn AudioProvider,
+    start: usize,
+    requested: usize,
+    out: &mut Vec<i16>,
+) -> Result<(), String> {
+    out.clear();
+    audio.read_mono_i16(start, requested, out);
+    if out.is_empty() || out.len() > requested {
+        return Err(format!(
+            "WAV export: got {} samples at frame {start}, expected 1..={requested}",
+            out.len()
+        ));
+    }
+    Ok(())
 }
 
 fn write_mono_samples_wav(
@@ -342,7 +361,7 @@ fn write_mono_samples_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    write_wav_atomic(path, spec, |writer| {
+    write_wav_atomic(path, spec, cancel, |writer| {
         for (i, &s) in samples.iter().enumerate() {
             if i.trailing_zeros() >= 14 && cancel.load(Ordering::Relaxed) {
                 return Err("WAV export cancelled.".to_owned());
@@ -502,7 +521,7 @@ fn write_clip_reader_wav_cancellable(
         sample_format,
     };
     reader.seek(start_sample).map_err(AppError::Audio)?;
-    write_wav_atomic(path, wav_spec, |writer| {
+    write_wav_atomic(path, wav_spec, cancel, |writer| {
         let mut raw = Vec::new();
         let mut remaining = total;
         while remaining > 0 {
@@ -510,14 +529,22 @@ fn write_clip_reader_wav_cancellable(
                 return Err("WAV export cancelled.".to_owned());
             }
             let chunk = usize::try_from(remaining.min(16_384)).unwrap_or(16_384);
+            raw.clear();
             let got = reader.read_frames(chunk, &mut raw)?;
-            if got == 0 {
-                break;
+            if got == 0 || got > chunk {
+                return Err(format!(
+                    "WAV export: got {got} frames, expected 1..={chunk} ({remaining} remaining)"
+                ));
             }
             let frame_bytes = usize::from(ch) * src.bytes_per_sample as usize;
-            let usable_bytes = got.saturating_mul(frame_bytes).min(raw.len());
-            write_native_samples_to_wav(writer, &raw[..usable_bytes], src)?;
-            remaining = remaining.saturating_sub(got as u64);
+            if frame_bytes == 0 || got.checked_mul(frame_bytes) != Some(raw.len()) {
+                return Err(format!(
+                    "WAV export: got {} bytes for {got} frames of {frame_bytes} bytes",
+                    raw.len()
+                ));
+            }
+            write_native_samples_to_wav(writer, &raw, src)?;
+            remaining -= got as u64;
         }
         Ok(())
     })
@@ -580,13 +607,14 @@ fn read_fallback_frame_rgba(
         .video
         .presented_frame()
         .is_none_or(|p| p == frame && app.video.presented_frame_exact(frame));
+    let overlay_matches = frame_matches && !raw && app.video.snapshot_overlay_current();
     let exact_rgba = |slice: Option<&[u8]>| -> Option<Vec<u8>> {
         slice
             .filter(|b| b.len() == expected_bytes)
             .map(<[u8]>::to_vec)
     };
     let exact_image = |video: &dyn crate::media::VideoProvider| -> Option<Vec<u8>> {
-        frame_matches
+        overlay_matches
             .then(|| {
                 video
                     .frame_image(frame)
@@ -599,18 +627,13 @@ fn read_fallback_frame_rgba(
         let px = frame_matches
             .then(|| exact_rgba(app.video.raw_frame_rgba(frame)))
             .flatten()
-            .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))
-            .or_else(|| {
-                frame_matches
-                    .then(|| exact_rgba(app.video.frame_rgba(frame)))
-                    .flatten()
-            })
-            .or_else(|| exact_image(&*app.video))?;
+            // Even an exact preview may already have subtitles burned into it.
+            .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))?;
         return Some((px, false));
     }
 
     let _ = app.composite_dummy_video_if_needed();
-    if let Some(px) = frame_matches
+    if let Some(px) = overlay_matches
         .then(|| exact_rgba(app.video.frame_rgba(frame)))
         .flatten()
     {
@@ -638,6 +661,10 @@ pub(crate) fn capture_video_frame_rgba(
         .playback
         .as_ref()
         .map_or(0, playback::PlaybackController::current_frame);
+    if !raw {
+        // A capture command can run before this UI frame's normal subtitle push.
+        app.sync_video_subtitles();
+    }
     if let Some(snap) = app.video.capture_snapshot_rgba(frame, raw) {
         return Ok(snap);
     }
@@ -653,7 +680,15 @@ pub(crate) fn capture_video_frame_rgba(
         .ok_or_else(|| AppError::Media("video frame dimensions overflow".to_owned()))?;
     let (coded_rgba, needs_compositing) =
         read_fallback_frame_rgba(app, frame, w, h, expected_bytes, raw).ok_or_else(|| {
-            AppError::Media("current video frame RGBA pixels are unavailable".to_owned())
+            let message = if raw {
+                app.shell
+                    .catalog
+                    .get("error-raw-frame-unavailable")
+                    .unwrap_or("No frame without subtitles is available.")
+            } else {
+                "current video frame RGBA pixels are unavailable"
+            };
+            AppError::Media(message.to_owned())
         })?;
     let rot_deg = app.effective_display_rotation_deg();
     let (w, h, mut rgba) = if rot_deg == 0 {
@@ -887,7 +922,7 @@ fn prepare_export_job_work(
         return Ok(Some(ExportJobWork::ClipFactory(clip_factory)));
     }
     if let Some(res) = audio.open_clip_reader_with_cancel(cancel) {
-        let _ = res;
+        res.map_err(AppError::Audio)?;
         return Ok(None);
     }
     let sr = audio.sample_rate().max(1);
@@ -916,17 +951,15 @@ fn prepare_export_job_work(
     let mut offset = 0usize;
     while offset < total {
         let chunk = (total - offset).min(16_384);
-        audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut chunk_buf);
-        if chunk_buf.is_empty() {
-            samples.resize(samples.len().saturating_add(chunk), 0);
-        } else {
-            let copy_len = chunk_buf.len().min(chunk);
-            samples.extend_from_slice(&chunk_buf[..copy_len]);
-            if copy_len < chunk {
-                samples.resize(samples.len().saturating_add(chunk - copy_len), 0);
-            }
-        }
-        offset = offset.saturating_add(chunk);
+        read_mono_chunk(
+            audio,
+            start_idx.saturating_add(offset),
+            chunk,
+            &mut chunk_buf,
+        )
+        .map_err(AppError::Audio)?;
+        samples.extend_from_slice(&chunk_buf);
+        offset += chunk_buf.len();
     }
     Ok(Some(ExportJobWork::MonoPcm { sr, samples }))
 }
@@ -939,7 +972,7 @@ pub(crate) fn start_background_wav_export(
     wake: Option<egui::Context>,
 ) -> Result<(), AppError> {
     if let Some(mut prev) = app.transport.wav_export_job.take() {
-        prev.cancel.store(true, Ordering::Relaxed);
+        prev.cancel.store(true, Ordering::Release);
         if let Some(h) = prev.join_handle.take() {
             app.transport
                 .retired_wav_handles
@@ -1354,6 +1387,9 @@ pub(crate) fn poll_background_update_check(app: &mut EditorApp) {
 }
 
 #[cfg(test)]
+mod wav_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1480,7 +1516,12 @@ mod tests {
 
     #[test]
     fn w19_snapshot_fallback_never_exports_pre_change_preview() {
-        struct PendingRedraw(keyframes::Timecodes);
+        struct PendingRedraw {
+            tc: keyframes::Timecodes,
+            exact: bool,
+            overlay_current: bool,
+            image: Option<Arc<egui::ColorImage>>,
+        }
         impl crate::media::VideoProvider for PendingRedraw {
             fn width(&self) -> u32 {
                 4
@@ -1492,28 +1533,54 @@ mod tests {
                 1
             }
             fn timecodes(&self) -> &keyframes::Timecodes {
-                &self.0
+                &self.tc
             }
             fn keyframes(&self) -> &[u32] {
                 &[0]
             }
             fn frame_rgba(&self, _: u32) -> Option<&[u8]> {
-                Some(&[0xDD; 32])
+                self.image.is_none().then_some(&[0xDD; 32])
+            }
+            fn frame_image(&self, _: u32) -> Option<&Arc<egui::ColorImage>> {
+                self.image.as_ref()
             }
             fn presented_frame(&self) -> Option<u32> {
                 Some(0)
             }
             fn presented_frame_exact(&self, _: u32) -> bool {
-                false
+                self.exact
+            }
+            fn snapshot_overlay_current(&self) -> bool {
+                self.overlay_current
             }
         }
 
         let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).unwrap();
         let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
         app.shell.attach_video(tc.clone(), 1, vec![0], 4, 2);
-        app.video = Box::new(PendingRedraw(tc));
-        for raw in [true, false] {
-            assert!(capture_video_frame_rgba(&mut app, raw).is_err());
+        for image in [
+            None,
+            Some(Arc::new(egui::ColorImage::filled(
+                [4, 2],
+                egui::Color32::WHITE,
+            ))),
+        ] {
+            for (exact, overlay_current) in [(false, true), (true, false), (true, true)] {
+                app.video = Box::new(PendingRedraw {
+                    tc: tc.clone(),
+                    exact,
+                    overlay_current,
+                    image: image.clone(),
+                });
+                assert!(capture_video_frame_rgba(&mut app, true).is_err());
+                let snapshot = capture_video_frame_rgba(&mut app, false);
+                if exact && overlay_current {
+                    let expected = if image.is_some() { 0xFF } else { 0xDD };
+                    assert_eq!(snapshot.expect("exact preview").2, vec![expected; 32]);
+                } else {
+                    assert!(snapshot.is_err());
+                }
+            }
         }
     }
 
@@ -1705,6 +1772,12 @@ mod tests {
         app.shell.attach_video(tc.clone(), 4, vec![0], 4, 2);
         app.video = Box::new(RawFallbackVideo(tc));
         app.renderer = Box::new(FailingSubRenderer);
+        assert_eq!(
+            capture_video_frame_rgba(&mut app, true)
+                .expect("clean raw")
+                .2,
+            vec![0xAA; 32]
+        );
         let err = capture_video_frame_rgba(&mut app, false)
             .expect_err("Opus #21: render error must propagate instead of saving raw frame");
         assert!(err.to_string().contains("simulated libass render failure"));

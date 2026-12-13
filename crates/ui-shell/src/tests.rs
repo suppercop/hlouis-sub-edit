@@ -5355,6 +5355,52 @@ fn w18_12_main_toolbar_27_icons_7_clusters_and_sparse_menus() {
 }
 
 #[test]
+fn w19_alt_shortcut_does_not_type_into_focused_subtitle() {
+    let key = |modifiers| egui::Event::Key {
+        key: Key::O,
+        physical_key: Some(Key::O),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for check_clean in [true, false] {
+        let mut shell = make_w14_test_shell(1);
+        let ctx = egui::Context::default();
+        shell.theme.install_fonts(&ctx);
+        shell.doc.set_selection(Some(0), &[0]);
+        shell.editbox.request_focus = true;
+        for _ in 0..2 {
+            run_shell_events(&mut shell, &ctx, vec![]);
+        }
+        assert!(shell.editbox.text_has_focus);
+        assert!(!shell.doc.can_undo(), "no undo before hotkey");
+        assert!(!shell.doc.is_dirty(), "clean before hotkey");
+        assert_eq!(shell.editbox.text_buf, "Row 0");
+        let mut events = vec![key(egui::Modifiers::ALT), egui::Event::Text("o".into())];
+        if !check_clean {
+            events.extend([
+                key(egui::Modifiers::NONE),
+                egui::Event::Text("o".into()),
+                key(egui::Modifiers::CTRL | egui::Modifiers::ALT),
+                egui::Event::Text("ø".into()),
+                egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+            ]);
+        }
+        run_shell_events(&mut shell, &ctx, events);
+        assert_eq!(shell.dialogs.open, Some(ActiveDialog::Preferences));
+        let expected = if check_clean {
+            "Row 0"
+        } else {
+            "Row 0oø日本"
+        };
+        assert_eq!(shell.editbox.text_buf, expected);
+        assert_eq!(shell.doc.effective_event_text(0), Some(expected));
+        assert_eq!(shell.doc.can_undo(), !check_clean);
+        assert_eq!(shell.doc.is_dirty(), !check_clean);
+    }
+}
+
+#[test]
 fn w16_live_alt_o_hotkeys_and_select_visible() {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -7365,6 +7411,35 @@ fn w19_n23_status_messages_relocalize_on_locale_switch() {
         shell.status_message, en_detach,
         "Detach Video status message must relocalize on VI -> EN switch"
     );
+}
+
+#[test]
+fn w19_n23_aspect_status_relocalizes_the_preset_but_not_custom_values() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.set_locale(Locale::En);
+    for preset in ["default", "full", "wide", "cinematic"] {
+        shell.execute_command(&format!("video/opt/ar/{preset}"));
+        for locale in [Locale::En, Locale::Vi, Locale::En] {
+            shell.set_locale(locale);
+            let label = shell
+                .catalog
+                .get(&format!("menu-vid-ar-{preset}"))
+                .expect("label");
+            let mut expected = String::new();
+            assert!(shell.catalog.format_into(
+                "status-ar-override",
+                &[("mode", label)],
+                &mut expected
+            ));
+            assert_eq!(shell.status_message, expected, "{preset} {locale:?}");
+        }
+    }
+    shell.set_status_localized("status-ar-override", &[("mode", "1.777:1")], "");
+    shell.set_locale(Locale::Vi);
+    assert!(shell.status_message.ends_with("1.777:1"));
+    shell.set_status_localized("status-attached-file", &[("name", "menu-vid-ar-wide")], "");
+    shell.set_locale(Locale::En);
+    assert!(shell.status_message.contains("menu-vid-ar-wide"));
 }
 
 #[test]

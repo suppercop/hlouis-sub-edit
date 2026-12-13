@@ -604,6 +604,7 @@ pub struct GridModel {
     line_class: LineClassIndex,
     selection_rev: u64,
     timing_rev: u64,
+    line_class_rev: u64,
 }
 
 impl GridModel {
@@ -625,6 +626,18 @@ impl GridModel {
     #[must_use]
     pub const fn timing_rev(&self) -> u64 {
         self.timing_rev
+    }
+
+    /// Cache key for class replacements and changes, including text-only sibling reclassification.
+    #[inline]
+    #[must_use]
+    pub const fn line_class_rev(&self) -> u64 {
+        self.line_class_rev
+    }
+
+    #[inline]
+    fn bump_line_class_rev(&mut self) {
+        self.line_class_rev = self.line_class_rev.wrapping_add(1);
     }
 
     #[inline]
@@ -664,6 +677,7 @@ impl GridModel {
         }
         if self.line_class.len() != n {
             self.line_class = LineClassIndex::new();
+            self.bump_line_class_rev();
             self.line_filter = LineFilter::All;
             self.line_class_dirty = n > 0;
         }
@@ -677,6 +691,7 @@ impl GridModel {
     pub fn load_rows_with_class(&mut self, rows: &[RowTiming], line_class: LineClassIndex) {
         let prev_filter = self.line_filter;
         self.line_class = line_class;
+        self.bump_line_class_rev();
         self.line_class_dirty = false;
         self.line_filter = prev_filter;
         self.load_rows(rows);
@@ -703,6 +718,7 @@ impl GridModel {
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
     pub fn set_line_class(&mut self, line_class: LineClassIndex) {
         self.line_class = line_class;
+        self.bump_line_class_rev();
         self.line_class_dirty = false;
         if self.line_filter != LineFilter::All {
             self.rebuild_visible_map();
@@ -799,11 +815,14 @@ impl GridModel {
         let changed = self
             .line_class
             .update_line_fields_with_times(row, style, effect, text, times);
-        if changed && self.visible_map.is_some() {
-            self.rebuild_visible_map();
-        }
-        if changed && self.line_filter != LineFilter::All {
-            self.ensure_active_row_visible();
+        if changed {
+            self.bump_line_class_rev();
+            if self.visible_map.is_some() {
+                self.rebuild_visible_map();
+            }
+            if self.line_filter != LineFilter::All {
+                self.ensure_active_row_visible();
+            }
         }
         changed
     }
@@ -839,6 +858,7 @@ impl GridModel {
     /// Applies a manual style override in memory and updates visibility if filtered.
     pub fn set_style_class_override(&mut self, style: &str, mode: StyleClassOverride) {
         self.line_class.set_style_override(style, mode);
+        self.bump_line_class_rev();
         if self.visible_map.is_some() {
             self.rebuild_visible_map();
         }
@@ -1189,22 +1209,30 @@ impl GridModel {
     #[inline]
     #[must_use]
     pub fn fold_header_at(&self, row: usize) -> Option<(bool, usize)> {
-        if self.folds.is_empty() {
-            return None;
-        }
-        let mut best: Option<(bool, usize)> = None;
-        for f in &self.folds {
+        let f = &self.folds[self.fold_header_index(row)?];
+        Some((f.collapsed, f.end.saturating_sub(f.start) + 1))
+    }
+
+    // Match the gutter: prefer a collapsed sibling, otherwise the outermost header.
+    fn fold_header_index(&self, row: usize) -> Option<usize> {
+        let mut first = None;
+        for (i, f) in self.folds.iter().enumerate() {
             if f.start == row {
-                let count = f.end.saturating_sub(f.start) + 1;
                 if f.collapsed {
-                    return Some((true, count));
+                    return Some(i);
                 }
-                if best.is_none() {
-                    best = Some((false, count));
-                }
+                first.get_or_insert(i);
             }
         }
-        best
+        first
+    }
+
+    fn fold_target_at(&self, row: usize) -> Option<usize> {
+        self.fold_header_index(row).or_else(|| {
+            self.folds
+                .iter()
+                .rposition(|f| row > f.start && row <= f.end)
+        })
     }
 
     /// Returns `Some((start, end))` for the outermost collapsed fold starting at `row`.
@@ -1400,24 +1428,7 @@ impl GridModel {
 
     /// Toggles collapse/expand on the fold starting at `row` (or innermost fold containing `row`).
     pub fn toggle_fold_at(&mut self, row: usize) -> bool {
-        if self.folds.is_empty() {
-            return false;
-        }
-        let target = self
-            .folds
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.start == row && f.collapsed)
-            .or_else(|| self.folds.iter().enumerate().find(|(_, f)| f.start == row))
-            .or_else(|| {
-                self.folds
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, f)| row >= f.start && row <= f.end)
-            })
-            .map(|(i, _)| i);
-        let Some(idx) = target else {
+        let Some(idx) = self.fold_target_at(row) else {
             return false;
         };
         self.folds[idx].collapsed = !self.folds[idx].collapsed;
@@ -1432,24 +1443,7 @@ impl GridModel {
 
     /// Removes the fold starting at `row` (or innermost fold containing `row`).
     pub fn remove_fold_at(&mut self, row: usize) -> bool {
-        if self.folds.is_empty() {
-            return false;
-        }
-        let target = self
-            .folds
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, f)| f.start == row)
-            .or_else(|| {
-                self.folds
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, f)| row >= f.start && row <= f.end)
-            })
-            .map(|(i, _)| i);
-        let Some(idx) = target else {
+        let Some(idx) = self.fold_target_at(row) else {
             return false;
         };
         self.folds.remove(idx);
