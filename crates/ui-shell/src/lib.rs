@@ -1546,14 +1546,18 @@ impl AppShell {
         self.audio.end_snapped_keyframe_ms =
             res.end_snapped_to_keyframe.then_some(res.range.end_ms);
 
-        let center_ms = i64::midpoint(res.range.start_ms, res.range.end_ms);
+        self.center_audio_on_range(res.range.start_ms, res.range.end_ms);
+        self.audio.play_cursor_ms = Some(res.range.start_ms);
+        true
+    }
+
+    fn center_audio_on_range(&mut self, start_ms: i64, end_ms: i64) {
+        let center_ms = i64::midpoint(start_ms, end_ms);
         let vis_span = f64::from(self.audio.viewport.width_px.max(1.0))
             * self.audio.viewport.ms_per_px.max(0.01);
         self.audio
             .viewport
             .scroll_to_ms((center_ms as f64) - vis_span * 0.5, true);
-        self.audio.play_cursor_ms = Some(res.range.start_ms);
-        true
     }
 
     /// Consecutively aligns all currently selected subtitle rows to sequential VAD speech segments
@@ -1661,12 +1665,7 @@ impl AppShell {
                     end_ms: first_e,
                 };
                 self.audio.play_cursor_ms = Some(first_s);
-                let center_ms = i64::midpoint(first_s, first_e);
-                let vis_span = f64::from(self.audio.viewport.width_px.max(1.0))
-                    * self.audio.viewport.ms_per_px.max(0.01);
-                self.audio
-                    .viewport
-                    .scroll_to_ms((center_ms as f64) - vis_span * 0.5, true);
+                self.center_audio_on_range(first_s, first_e);
             }
         }
         Ok(changed)
