@@ -299,31 +299,35 @@ pub fn write_audio_clip_wav(
         let mut offset = 0usize;
         while offset < total {
             let chunk = (total - offset).min(16_384);
-            audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut buf);
-            if buf.is_empty() {
-                for _ in 0..chunk {
-                    writer
-                        .write_sample(0i16)
-                        .map_err(|e| format!("WAV write error: {e}"))?;
-                }
-            } else {
-                for &s in &buf {
-                    writer
-                        .write_sample(s)
-                        .map_err(|e| format!("WAV write error: {e}"))?;
-                }
-                if buf.len() < chunk {
-                    for _ in buf.len()..chunk {
-                        writer
-                            .write_sample(0i16)
-                            .map_err(|e| format!("WAV write error: {e}"))?;
-                    }
-                }
+            read_mono_chunk(audio, start_idx.saturating_add(offset), chunk, &mut buf)?;
+            for &sample in &buf {
+                writer
+                    .write_sample(sample)
+                    .map_err(|e| format!("WAV write error: {e}"))?;
             }
-            offset = offset.saturating_add(chunk);
+            offset += buf.len();
         }
         Ok(())
     })
+}
+
+// Never turn a short decode into a successful export padded with silence.
+// A provider may yield less than requested, but it must make forward progress.
+fn read_mono_chunk(
+    audio: &dyn AudioProvider,
+    start: usize,
+    requested: usize,
+    out: &mut Vec<i16>,
+) -> Result<(), String> {
+    out.clear();
+    audio.read_mono_i16(start, requested, out);
+    if out.is_empty() || out.len() > requested {
+        return Err(format!(
+            "WAV export: got {} samples at frame {start}, expected 1..={requested}",
+            out.len()
+        ));
+    }
+    Ok(())
 }
 
 fn write_mono_samples_wav(
@@ -510,14 +514,22 @@ fn write_clip_reader_wav_cancellable(
                 return Err("WAV export cancelled.".to_owned());
             }
             let chunk = usize::try_from(remaining.min(16_384)).unwrap_or(16_384);
+            raw.clear();
             let got = reader.read_frames(chunk, &mut raw)?;
-            if got == 0 {
-                break;
+            if got == 0 || got > chunk {
+                return Err(format!(
+                    "WAV export: got {got} frames, expected 1..={chunk} ({remaining} remaining)"
+                ));
             }
             let frame_bytes = usize::from(ch) * src.bytes_per_sample as usize;
-            let usable_bytes = got.saturating_mul(frame_bytes).min(raw.len());
-            write_native_samples_to_wav(writer, &raw[..usable_bytes], src)?;
-            remaining = remaining.saturating_sub(got as u64);
+            if frame_bytes == 0 || got.checked_mul(frame_bytes) != Some(raw.len()) {
+                return Err(format!(
+                    "WAV export: got {} bytes for {got} frames of {frame_bytes} bytes",
+                    raw.len()
+                ));
+            }
+            write_native_samples_to_wav(writer, &raw, src)?;
+            remaining -= got as u64;
         }
         Ok(())
     })
@@ -887,7 +899,7 @@ fn prepare_export_job_work(
         return Ok(Some(ExportJobWork::ClipFactory(clip_factory)));
     }
     if let Some(res) = audio.open_clip_reader_with_cancel(cancel) {
-        let _ = res;
+        res.map_err(AppError::Audio)?;
         return Ok(None);
     }
     let sr = audio.sample_rate().max(1);
@@ -916,17 +928,15 @@ fn prepare_export_job_work(
     let mut offset = 0usize;
     while offset < total {
         let chunk = (total - offset).min(16_384);
-        audio.read_mono_i16(start_idx.saturating_add(offset), chunk, &mut chunk_buf);
-        if chunk_buf.is_empty() {
-            samples.resize(samples.len().saturating_add(chunk), 0);
-        } else {
-            let copy_len = chunk_buf.len().min(chunk);
-            samples.extend_from_slice(&chunk_buf[..copy_len]);
-            if copy_len < chunk {
-                samples.resize(samples.len().saturating_add(chunk - copy_len), 0);
-            }
-        }
-        offset = offset.saturating_add(chunk);
+        read_mono_chunk(
+            audio,
+            start_idx.saturating_add(offset),
+            chunk,
+            &mut chunk_buf,
+        )
+        .map_err(AppError::Audio)?;
+        samples.extend_from_slice(&chunk_buf);
+        offset += chunk_buf.len();
     }
     Ok(Some(ExportJobWork::MonoPcm { sr, samples }))
 }
@@ -1352,6 +1362,9 @@ pub(crate) fn poll_background_update_check(app: &mut EditorApp) {
         }
     }
 }
+
+#[cfg(test)]
+mod wav_tests;
 
 #[cfg(test)]
 mod tests {
