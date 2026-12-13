@@ -643,13 +643,14 @@ pub(crate) fn second_sub_autosave_stem(sec_path: Option<&Path>, untitled_seq: u6
 /// [`autosave::AutosaveWorker`] using a path-namespaced `.second` stem. Returns `Ok(true)` if a job
 /// was enqueued.
 pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Result<bool, AppError> {
-    if !app.shell.settings.autosave.enabled {
+    let auto = &app.shell.applied_settings().autosave;
+    if !auto.enabled {
         return Ok(false);
     }
     if now_ns < app.autosave_backoff_until_ns {
         return Ok(false);
     }
-    let on_every_change = app.shell.settings.autosave.on_every_change;
+    let on_every_change = auto.on_every_change;
     let interval_ns = app.shell.autosave_interval_ns;
     let elapsed_ns = now_ns.saturating_sub(app.second_sub_last_autosave_ns);
     let due = if on_every_change {
@@ -1244,7 +1245,7 @@ impl EditorApp {
             ));
         }
         let mut autobackup_err: Option<String> = None;
-        if self.shell.settings.autosave.backup_enabled
+        if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
             && let Err(err) =
                 autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
