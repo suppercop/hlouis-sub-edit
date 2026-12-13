@@ -7368,6 +7368,35 @@ fn w19_n23_status_messages_relocalize_on_locale_switch() {
 }
 
 #[test]
+fn w19_n23_aspect_status_relocalizes_the_preset_but_not_custom_values() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.set_locale(Locale::En);
+    for preset in ["default", "full", "wide", "cinematic"] {
+        shell.execute_command(&format!("video/opt/ar/{preset}"));
+        for locale in [Locale::En, Locale::Vi, Locale::En] {
+            shell.set_locale(locale);
+            let label = shell
+                .catalog
+                .get(&format!("menu-vid-ar-{preset}"))
+                .expect("label");
+            let mut expected = String::new();
+            assert!(shell.catalog.format_into(
+                "status-ar-override",
+                &[("mode", label)],
+                &mut expected
+            ));
+            assert_eq!(shell.status_message, expected, "{preset} {locale:?}");
+        }
+    }
+    shell.set_status_localized("status-ar-override", &[("mode", "1.777:1")], "");
+    shell.set_locale(Locale::Vi);
+    assert!(shell.status_message.ends_with("1.777:1"));
+    shell.set_status_localized("status-attached-file", &[("name", "menu-vid-ar-wide")], "");
+    shell.set_locale(Locale::En);
+    assert!(shell.status_message.contains("menu-vid-ar-wide"));
+}
+
+#[test]
 fn w19_n23_plain_status_clears_template_and_detached_title_updates_on_locale() {
     let mut shell = AppShell::new(w11_test_script());
     shell.set_locale(Locale::En);

@@ -115,6 +115,19 @@ struct StatusTemplate {
     args: Vec<(String, String)>,
 }
 
+impl StatusTemplate {
+    fn format_into(catalog: &Catalog, key: &str, args: &[(&str, &str)], out: &mut String) -> bool {
+        // Only preset ratios carry a menu label key. Custom ratios and user text are literals.
+        if let ("status-ar-override", [("mode-key", label_key)]) = (key, args) {
+            let Some(label) = catalog.get(label_key) else {
+                return false;
+            };
+            return catalog.format_into(key, &[("mode", label)], out);
+        }
+        catalog.format_into(key, args, out)
+    }
+}
+
 /// Snapshot of the last computed logical pane rectangles (used for layout & zero-overlap checks).
 #[derive(Debug, Clone, Copy)]
 pub struct LastPaneRects {
@@ -2071,7 +2084,7 @@ impl AppShell {
     /// switching locale (`EN <-> VI`) via [`Self::set_locale`] translates it live (`Opus #57`).
     pub fn set_status_localized(&mut self, key: &str, args: &[(&str, &str)], fallback: &str) {
         let mut msg = String::new();
-        if !self.catalog.format_into(key, args, &mut msg) {
+        if !StatusTemplate::format_into(&self.catalog, key, args, &mut msg) {
             fallback.clone_into(&mut msg);
         }
         self.status_message.clone_from(&msg);
@@ -2110,7 +2123,12 @@ impl AppShell {
                         arg_pairs.push((k.as_str(), v.as_str()));
                     }
                     let mut rendered = String::new();
-                    if new_catalog.format_into(&tmpl.key, &arg_pairs, &mut rendered) {
+                    if StatusTemplate::format_into(
+                        &new_catalog,
+                        &tmpl.key,
+                        &arg_pairs,
+                        &mut rendered,
+                    ) {
                         relocalized = Some(rendered);
                     }
                 } else if self.status_template.is_some() {
@@ -2430,33 +2448,30 @@ impl AppShell {
             | "video/opt/ar/full"
             | "video/opt/ar/wide"
             | "video/opt/ar/cinematic" => {
-                self.video.display.aspect_mode = match cmd_id {
-                    "video/opt/ar/full" => ui_video::AspectRatioMode::Fullscreen4x3,
-                    "video/opt/ar/wide" => ui_video::AspectRatioMode::Widescreen16x9,
-                    "video/opt/ar/cinematic" => ui_video::AspectRatioMode::Cinematic235,
-                    _ => ui_video::AspectRatioMode::Default,
+                use ui_video::AspectRatioMode;
+                let (mode, label_key, fallback) = match cmd_id {
+                    "video/opt/ar/full" => (
+                        AspectRatioMode::Fullscreen4x3,
+                        "menu-vid-ar-full",
+                        "Fullscreen (4:3)",
+                    ),
+                    "video/opt/ar/wide" => (
+                        AspectRatioMode::Widescreen16x9,
+                        "menu-vid-ar-wide",
+                        "Widescreen (16:9)",
+                    ),
+                    "video/opt/ar/cinematic" => (
+                        AspectRatioMode::Cinematic235,
+                        "menu-vid-ar-cinematic",
+                        "Cinematic (2.35:1)",
+                    ),
+                    _ => (AspectRatioMode::Default, "menu-vid-ar-default", "Default"),
                 };
-                let mode_lbl = match cmd_id {
-                    "video/opt/ar/full" => self
-                        .catalog
-                        .get("menu-vid-ar-full")
-                        .unwrap_or("Fullscreen (4:3)"),
-                    "video/opt/ar/wide" => self
-                        .catalog
-                        .get("menu-vid-ar-wide")
-                        .unwrap_or("Widescreen (16:9)"),
-                    "video/opt/ar/cinematic" => self
-                        .catalog
-                        .get("menu-vid-ar-cinematic")
-                        .unwrap_or("Cinematic (2.35:1)"),
-                    _ => self.catalog.get("menu-vid-ar-default").unwrap_or("Default"),
-                };
-                let mode_owned = mode_lbl.to_owned();
-                let fallback = format!("Aspect ratio override: {mode_owned}");
+                self.video.display.aspect_mode = mode;
                 self.set_status_localized(
                     "status-ar-override",
-                    &[("mode", &mode_owned)],
-                    &fallback,
+                    &[("mode-key", label_key)],
+                    &format!("Aspect ratio override: {fallback}"),
                 );
             }
             "video/opt/ar/custom" => {
