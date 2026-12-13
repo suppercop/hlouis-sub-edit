@@ -553,7 +553,7 @@ pub(crate) fn apply_opened_subtitle_script(
         .editbox
         .rollback_font_dialog_on(&mut app.shell.doc);
     app.clear_second_subtitle_state();
-    app.shell.doc = doc;
+    app.shell.install_doc(doc);
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
     app.visual_drag.invalidate();
@@ -1049,7 +1049,7 @@ fn apply_video_attachment_script_props(app: &mut EditorApp) {
             if let Ok(edit) = props.build_edit(&script)
                 && edit.apply(&mut script).is_ok()
             {
-                app.shell.doc = DocumentController::new(script);
+                app.shell.install_doc(DocumentController::new(script));
                 app.sync_ui_from_doc();
             }
         }

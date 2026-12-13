@@ -402,6 +402,39 @@ pub struct AppShell {
     last_detached_theme_dark: Option<bool>,
     last_detached_title_locale: Option<Locale>,
     hlouis_clean_preview_key: Option<(u64, u64, hlouis_tools::CleanOptions)>,
+    /// Undo budget last applied from Preferences. Every document installed through
+    /// [`Self::install_doc`] (and every second subtitle) gets it, so New / Open / import never fall
+    /// back to the `DocumentController` default while Settings say otherwise.
+    undo_budget: UndoBudget,
+}
+
+/// Applied undo history budget: memory cap in bytes plus the minimum steps always kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoBudget {
+    /// Approximate memory cap of the undo + redo stacks in bytes.
+    pub max_bytes: usize,
+    /// Minimum number of undo steps retained even when the memory cap is exceeded.
+    pub min_steps: usize,
+}
+
+impl UndoBudget {
+    /// Budget derived from `general.undo_memory_mb` / `general.undo_levels`.
+    #[must_use]
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        let max_bytes = usize::try_from(settings.general.undo_memory_mb)
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
+        let min_steps = usize::try_from(settings.general.undo_levels.max(1)).unwrap_or(200);
+        Self {
+            max_bytes,
+            min_steps,
+        }
+    }
+
+    /// Applies this budget to `doc` (cheap: O(evicted steps), nothing evicted on a fresh doc).
+    pub fn apply_to(self, doc: &mut DocumentController) {
+        doc.set_undo_budget(self.max_bytes, self.min_steps);
+    }
 }
 
 /// Live UI state of background scene-cut detection rendered right-aligned on the main toolbar.
@@ -656,7 +689,9 @@ impl AppShell {
             last_detached_theme_dark: None,
             last_detached_title_locale: None,
             hlouis_clean_preview_key: None,
+            undo_budget: UndoBudget::from_settings(&AppSettings::default()),
         };
+        shell.undo_budget.apply_to(&mut shell.doc);
         shell.file_menu.max_recent_files =
             usize::try_from(shell.settings.general.max_recent_files.clamp(1, 64)).unwrap_or(64);
         shell.sync_autosave_interval_from_settings();
@@ -993,6 +1028,25 @@ impl AppShell {
             .load_custom_presets(&self.settings.ui_state.layout_presets);
     }
 
+    /// Undo budget last applied from Preferences (what every new / opened document gets).
+    #[must_use]
+    pub const fn undo_budget(&self) -> UndoBudget {
+        self.undo_budget
+    }
+
+    /// Applies the applied Preferences undo budget to `doc` (used for second subtitles).
+    pub fn apply_undo_budget_to(&self, doc: &mut DocumentController) {
+        self.undo_budget.apply_to(doc);
+    }
+
+    /// Replaces the main document with `doc`, giving it the applied undo budget first. Every path
+    /// that creates or replaces the main document (New, Open, import, recovery, ...) must go
+    /// through here so none can fall back to the `DocumentController` default budget.
+    pub fn install_doc(&mut self, mut doc: DocumentController) {
+        self.undo_budget.apply_to(&mut doc);
+        self.doc = doc;
+    }
+
     /// Synchronizes all live UI, typography, theme, audio, and layout runtime state from `self.settings`.
     pub fn sync_runtime_from_prefs(&mut self) {
         if self
@@ -1068,11 +1122,8 @@ impl AppShell {
         self.file_menu.max_recent_files =
             usize::try_from(self.settings.general.max_recent_files.clamp(1, 64)).unwrap_or(64);
         self.sync_spellcheck_enabled();
-        let max_bytes = usize::try_from(self.settings.general.undo_memory_mb)
-            .unwrap_or(256)
-            .saturating_mul(1024 * 1024);
-        let min_steps = usize::try_from(self.settings.general.undo_levels.max(1)).unwrap_or(200);
-        self.doc.set_undo_budget(max_bytes, min_steps);
+        self.undo_budget = UndoBudget::from_settings(&self.settings);
+        self.undo_budget.apply_to(&mut self.doc);
         self.sync_audio_from_prefs();
         self.sync_video_prefs();
         self.sync_autosave_interval_from_settings();

@@ -920,7 +920,7 @@ impl EditorApp {
                 0,
                 AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), ""),
             );
-            self.shell.doc = DocumentController::new(script);
+            self.shell.install_doc(DocumentController::new(script));
             if self.shell.script_name.is_empty() {
                 "Untitled.ass".clone_into(&mut self.shell.script_name);
             }
@@ -1063,7 +1063,7 @@ impl EditorApp {
                 let _ = edit.apply(&mut script);
             }
         }
-        self.shell.doc = DocumentController::new(script);
+        self.shell.install_doc(DocumentController::new(script));
         self.clear_second_subtitle_state();
         self.on_new_subtitle_doc_loaded();
         self.transport.invalidate();
@@ -2749,6 +2749,7 @@ impl EditorApp {
                 .ensure_line_class_fresh(self.shell.doc.script());
             ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
             ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
+            self.shell.apply_undo_budget_to(&mut ctrl.doc);
             self.second_sub = Some(ctrl);
             self.second_sub_untitled_seq = self.second_sub_untitled_seq.saturating_add(1);
             self.second_sub_last_autosave_ns = 0;
@@ -2771,7 +2772,7 @@ impl EditorApp {
         } else {
             let mut doc = DocumentController::new(parsed);
             doc.mark_recovered_dirty();
-            self.shell.doc = doc;
+            self.shell.install_doc(doc);
             self.current_path = None;
             self.untitled_seq = self.untitled_seq.saturating_add(1);
             self.clear_pending_project_video();
@@ -3450,6 +3451,9 @@ impl EditorApp {
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
         self.shell.sync_runtime_from_prefs();
+        if let Some(sec) = self.second_sub.as_mut() {
+            self.shell.apply_undo_budget_to(&mut sec.doc);
+        }
         self.shell
             .dialogs
             .models
@@ -8416,6 +8420,9 @@ fn write_trailing_section(
         Section::Events(_) => {}
     }
 }
+
+#[cfg(test)]
+mod w20_undo_budget_tests;
 
 #[cfg(test)]
 mod fidelity_tests {

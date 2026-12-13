@@ -813,6 +813,7 @@ impl EditorApp {
             .ensure_line_class_fresh(self.shell.doc.script());
         ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
+        self.shell.apply_undo_budget_to(&mut ctrl.doc);
         self.second_sub = Some(ctrl);
         self.second_sub_last_autosave_ns = 0;
         self.second_sub_close_prompt_open = false;

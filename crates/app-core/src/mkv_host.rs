@@ -470,7 +470,8 @@ pub(crate) fn apply_imported_mkv_output(
         .rollback_font_dialog_on(&mut app.shell.doc);
     app.clear_second_subtitle_state();
     let imported_lines = primary_script.events().count();
-    app.shell.doc = DocumentController::new(primary_script);
+    app.shell
+        .install_doc(DocumentController::new(primary_script));
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
     app.visual_drag.invalidate();
