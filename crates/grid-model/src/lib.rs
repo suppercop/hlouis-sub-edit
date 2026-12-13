@@ -604,6 +604,7 @@ pub struct GridModel {
     line_class: LineClassIndex,
     selection_rev: u64,
     timing_rev: u64,
+    line_class_rev: u64,
 }
 
 impl GridModel {
@@ -625,6 +626,18 @@ impl GridModel {
     #[must_use]
     pub const fn timing_rev(&self) -> u64 {
         self.timing_rev
+    }
+
+    /// Cache key for class replacements and changes, including text-only sibling reclassification.
+    #[inline]
+    #[must_use]
+    pub const fn line_class_rev(&self) -> u64 {
+        self.line_class_rev
+    }
+
+    #[inline]
+    fn bump_line_class_rev(&mut self) {
+        self.line_class_rev = self.line_class_rev.wrapping_add(1);
     }
 
     #[inline]
@@ -664,6 +677,7 @@ impl GridModel {
         }
         if self.line_class.len() != n {
             self.line_class = LineClassIndex::new();
+            self.bump_line_class_rev();
             self.line_filter = LineFilter::All;
             self.line_class_dirty = n > 0;
         }
@@ -677,6 +691,7 @@ impl GridModel {
     pub fn load_rows_with_class(&mut self, rows: &[RowTiming], line_class: LineClassIndex) {
         let prev_filter = self.line_filter;
         self.line_class = line_class;
+        self.bump_line_class_rev();
         self.line_class_dirty = false;
         self.line_filter = prev_filter;
         self.load_rows(rows);
@@ -703,6 +718,7 @@ impl GridModel {
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
     pub fn set_line_class(&mut self, line_class: LineClassIndex) {
         self.line_class = line_class;
+        self.bump_line_class_rev();
         self.line_class_dirty = false;
         if self.line_filter != LineFilter::All {
             self.rebuild_visible_map();
@@ -799,11 +815,14 @@ impl GridModel {
         let changed = self
             .line_class
             .update_line_fields_with_times(row, style, effect, text, times);
-        if changed && self.visible_map.is_some() {
-            self.rebuild_visible_map();
-        }
-        if changed && self.line_filter != LineFilter::All {
-            self.ensure_active_row_visible();
+        if changed {
+            self.bump_line_class_rev();
+            if self.visible_map.is_some() {
+                self.rebuild_visible_map();
+            }
+            if self.line_filter != LineFilter::All {
+                self.ensure_active_row_visible();
+            }
         }
         changed
     }
@@ -839,6 +858,7 @@ impl GridModel {
     /// Applies a manual style override in memory and updates visibility if filtered.
     pub fn set_style_class_override(&mut self, style: &str, mode: StyleClassOverride) {
         self.line_class.set_style_override(style, mode);
+        self.bump_line_class_rev();
         if self.visible_map.is_some() {
             self.rebuild_visible_map();
         }

@@ -186,7 +186,6 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
     app.shell
         .grid
         .ensure_line_class_fresh(app.shell.doc.script());
-    let main_non_text_rev = app.shell.doc.non_text_revision();
     let main_cls = app.shell.grid.model.line_class_index();
     if sec.second_class_index().is_some()
         && main_cls.len()
@@ -197,7 +196,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
                 .events_section()
                 .map_or(0, ass_core::EventsSection::event_count)
     {
-        sec.sync_main_classes_if_changed(main_non_text_rev, main_cls.classes());
+        sec.sync_main_classes_if_changed(app.shell.grid.model.line_class_rev(), main_cls.classes());
     }
 
     // Karaoke mode works ONLY on the main subtitle; rollback floating Color/Font dialogs and
@@ -254,7 +253,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         let sync_key = (
             active_main,
             app.shell.doc.non_text_revision(),
-            sec.doc.non_text_revision(),
+            sec.index.revision(),
         );
         if app.second_sub_range_sync_key != Some(sync_key) {
             let matched_range = active_main.and_then(|row| {
@@ -1466,6 +1465,55 @@ mod tests {
     use super::*;
     use ass_core::ScriptFile;
     use tempfile::tempdir;
+
+    #[test]
+    fn text_only_karaoke_change_updates_sibling_match_and_waveform() {
+        use ass_core::{AssEvent, AssTime};
+        let script = |rows: [(&str, u32, &str); 2]| {
+            let mut script = ScriptFile::new_default();
+            let sec = script.ensure_events_section_mut();
+            for (style, start, text) in rows {
+                let mut ev =
+                    AssEvent::dialogue(AssTime::from_cs(start), AssTime::from_cs(180), text);
+                ev.set_style_str(style);
+                sec.push_event(ev);
+            }
+            script
+        };
+        let main = script([("OP-Romaji", 100, "Main"), ("OP-VI", 100, "Lyrics")]);
+        let second = script([
+            ("Default", 100, "Dialogue"),
+            ("OP-Romaji", 110, r"{\k20}Kana"),
+        ]);
+        let mut app = EditorApp::new_without_demo_media(main);
+        app.shell.doc.set_selection(Some(1), &[1]);
+        app.set_second_subtitle_mode(SecondSubMode::Editable);
+        app.open_second_subtitle_script(second, None, SecondSubFormat::Ass);
+        sync_pre_show(&mut app);
+        assert_eq!(app.shell.audio.second_sub_range_ms, Some((1000, 1800)));
+        for (text, expected, changed) in [
+            (r"{\k20}Main", 1, true),
+            (r"{\k20}Edited", 1, false),
+            ("Main", 0, true),
+        ] {
+            let before = app.second_sub.as_ref().unwrap().index.revision();
+            app.shell.doc.amend_text(0, "edit", text).unwrap();
+            let ev = app.shell.doc.script().events().next().unwrap();
+            app.shell.grid.sync_row_text_only(0, ev, text);
+            sync_pre_show(&mut app);
+            let ctrl = app.second_sub.as_ref().unwrap();
+            let sibling = app.shell.doc.script().events().nth(1).unwrap();
+            assert_eq!(
+                ctrl.best_match_for_main_event(1, sibling)
+                    .unwrap()
+                    .second_row,
+                expected
+            );
+            assert_eq!(ctrl.index.revision() != before, changed);
+            let start = if expected == 1 { 1100 } else { 1000 };
+            assert_eq!(app.shell.audio.second_sub_range_ms, Some((start, 1800)));
+        }
+    }
 
     #[test]
     fn second_sub_autosave_and_recovery_namespace_identical_filenames_across_folders() {

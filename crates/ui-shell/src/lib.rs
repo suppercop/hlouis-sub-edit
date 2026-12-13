@@ -4421,12 +4421,6 @@ impl AppShell {
                                         .effective_event_text(prev)
                                         .unwrap_or_else(|| ev.text());
                                     self.grid.sync_row_text_only(prev, ev, txt);
-                                    if let Some(ref mut sec) = second_sub
-                                        && let Some(cls) =
-                                            self.grid.model.line_class_index().class_of(prev)
-                                    {
-                                        sec.update_main_row_class(prev, cls);
-                                    }
                                 }
                             } else if self.doc.selection().len() > 64 {
                                 let _ = self.editbox.pending_dirty_time_commit_idx.take();
@@ -4434,10 +4428,6 @@ impl AppShell {
                                 self.grid
                                     .model
                                     .set_folds(ass_core::extract_folds(self.doc.script()));
-                                if let Some(ref mut sec) = second_sub {
-                                    self.grid.ensure_line_class_fresh(self.doc.script());
-                                    sec.sync_main_classes_from(self.grid.model.line_class_index());
-                                }
                                 self.prune_and_sync_selection_to_visible();
                                 if cur_active_main != prev_active_main
                                     || self.editbox.commit_advance_requested
@@ -4445,44 +4435,34 @@ impl AppShell {
                                     self.grid.scroll_to_active();
                                 }
                             } else {
-                                let sync_one =
-                                    |grid: &mut SubtitleGridState,
-                                     doc: &DocumentController,
-                                     sec_opt: &mut Option<&mut second_sub::SecondSubController>,
-                                     row: usize| {
-                                        if let Some(ev) = doc
-                                            .script()
-                                            .events_section()
-                                            .and_then(|s| s.get_event(row))
-                                        {
-                                            let txt = doc
-                                                .effective_event_text(row)
-                                                .unwrap_or_else(|| ev.text());
-                                            grid.sync_row_with_text(row, ev, txt);
-                                            if let Some(sec) = sec_opt.as_deref_mut() {
-                                                grid.ensure_line_class_fresh(doc.script());
-                                                if let Some(cls) =
-                                                    grid.model.line_class_index().class_of(row)
-                                                {
-                                                    sec.update_main_row_class(row, cls);
-                                                }
-                                            }
-                                        }
-                                    };
+                                let sync_one = |grid: &mut SubtitleGridState, row: usize| {
+                                    if let Some(ev) = self
+                                        .doc
+                                        .script()
+                                        .events_section()
+                                        .and_then(|s| s.get_event(row))
+                                    {
+                                        let txt = self
+                                            .doc
+                                            .effective_event_text(row)
+                                            .unwrap_or_else(|| ev.text());
+                                        grid.sync_row_with_text(row, ev, txt);
+                                    }
+                                };
                                 let dirty_idx = self.editbox.pending_dirty_time_commit_idx.take();
                                 if let Some(prev) = prev_active_main {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, prev);
+                                    sync_one(&mut self.grid, prev);
                                 }
-                                let sel_snapshot: Vec<usize> = self.doc.selection().to_vec();
+                                let selected = self.doc.selection();
                                 if let Some(dirty_row) = dirty_idx
                                     && Some(dirty_row) != prev_active_main
-                                    && !sel_snapshot.contains(&dirty_row)
+                                    && !selected.contains(&dirty_row)
                                 {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, dirty_row);
+                                    sync_one(&mut self.grid, dirty_row);
                                 }
-                                for &row in &sel_snapshot {
+                                for &row in selected {
                                     if Some(row) != prev_active_main {
-                                        sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
+                                        sync_one(&mut self.grid, row);
                                     }
                                 }
                                 if let Some(old_row) = color_dlg_row
@@ -4491,9 +4471,9 @@ impl AppShell {
                                         .open_color_dialog_line_for(&self.doc, 0)
                                         .is_none()
                                     && Some(old_row) != prev_active_main
-                                    && !sel_snapshot.contains(&old_row)
+                                    && !selected.contains(&old_row)
                                 {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, old_row);
+                                    sync_one(&mut self.grid, old_row);
                                     let _ = self.grid.update_quick_filter_row(
                                         self.doc.script(),
                                         old_row,
@@ -4508,6 +4488,15 @@ impl AppShell {
                                         .set_selection(cur_active_main, self.doc.selection());
                                     self.grid.scroll_to_active();
                                 }
+                            }
+                            // One edit can reclassify sibling lines. Sync once per batch, O(1)
+                            // while a keystroke leaves all classes unchanged.
+                            if let Some(ref mut sec) = second_sub {
+                                self.grid.ensure_line_class_fresh(self.doc.script());
+                                sec.sync_main_classes_if_changed(
+                                    self.grid.model.line_class_rev(),
+                                    self.grid.model.line_class_index().classes(),
+                                );
                             }
                             if self.grid.filter.is_active() {
                                 if let Some((amend_row, amend_txt)) = self.doc.amended_text_line() {
@@ -6066,9 +6055,10 @@ impl AppShell {
             self.grid.sync_row_with_text(row, ev, txt);
             if let Some(sec) = second_sub.as_deref_mut() {
                 self.grid.ensure_line_class_fresh(self.doc.script());
-                if let Some(cls) = self.grid.model.line_class_index().class_of(row) {
-                    sec.update_main_row_class(row, cls);
-                }
+                sec.sync_main_classes_if_changed(
+                    self.grid.model.line_class_rev(),
+                    self.grid.model.line_class_index().classes(),
+                );
             }
             if self.grid.filter.is_active() {
                 let _ = self
