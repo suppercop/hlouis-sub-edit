@@ -128,51 +128,66 @@ fn h22_2_mkv_parse_ssa_codec_private_handles_cr_only_lines() {
     );
 }
 
+fn build_segment(
+    lines: &[&[u8]],
+    start: u64,
+    scale: u64,
+    indexed: bool,
+    video_first: bool,
+) -> Vec<u8> {
+    let mut body = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, scale));
+    let track = |number, kind, codec| {
+        let mut entry = elem_uint(id::TRACK_NUMBER, number);
+        entry.extend(elem_uint(id::TRACK_TYPE, kind));
+        entry.extend(elem_str(id::CODEC_ID, codec));
+        elem(id::TRACK_ENTRY, &entry)
+    };
+    let mut tracks = track(1, 0x11, "S_TEXT/UTF8");
+    tracks.extend(track(2, 1, "V_VP9"));
+    body.extend(elem(id::TRACKS, &tracks));
+    if video_first {
+        body.extend(build_subtitle_cluster(0, 2, 40, b"video"));
+    }
+
+    let make_clusters = |mut offset: u64| {
+        let mut cues = Vec::new();
+        let mut clusters = Vec::new();
+        let mut timestamp = start;
+        for line in lines {
+            if indexed {
+                let mut pos = elem_uint(id::CUE_TRACK, 1);
+                pos.extend(elem_uint(id::CUE_CLUSTER_POSITION, offset));
+                let mut point = elem_uint(CUE_TIME_ID, timestamp);
+                point.extend(elem(id::CUE_TRACK_POSITIONS, &pos));
+                cues.extend(elem(id::CUE_POINT, &point));
+            }
+            let cluster = build_subtitle_cluster(timestamp, 1, 1000, line);
+            offset += cluster.len() as u64;
+            clusters.extend(cluster);
+            timestamp += 1000;
+        }
+        (if indexed { elem(id::CUES, &cues) } else { cues }, clusters)
+    };
+    // Cues precede the clusters; include their own encoded length in the offsets.
+    let mut first = body.len() as u64;
+    let clusters = loop {
+        let (cues, clusters) = make_clusters(first);
+        let next = (body.len() + cues.len()) as u64;
+        if first == next {
+            body.extend(cues);
+            break clusters;
+        }
+        first = next;
+    };
+    body.extend(clusters);
+    elem(id::SEGMENT, &body)
+}
+
 #[test]
 fn h22_4_mkv_preview_track_multisegment_cues_no_false_error() {
-    let build_segment = |line_text: &[u8], start_ms: u64| -> Vec<u8> {
-        let info = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
-
-        let mut track_entry = Vec::new();
-        track_entry.extend_from_slice(&elem_uint(id::TRACK_NUMBER, 1));
-        track_entry.extend_from_slice(&elem_uint(id::TRACK_TYPE, 0x11));
-        track_entry.extend_from_slice(&elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
-        let tracks = elem(id::TRACKS, &elem(id::TRACK_ENTRY, &track_entry));
-
-        let cluster = build_subtitle_cluster(start_ms, 1, 1000, line_text);
-
-        // Place Cues before Cluster so read_metadata parses Cues without needing SeekHead.
-        // Fixpoint-compute Cues length to get exact cluster_rel_offset.
-        let make_cues = |offset: u64| {
-            let mut cue_track_pos = Vec::new();
-            cue_track_pos.extend_from_slice(&elem_uint(id::CUE_TRACK, 1));
-            cue_track_pos.extend_from_slice(&elem_uint(id::CUE_CLUSTER_POSITION, offset));
-            let mut cue_point = Vec::new();
-            cue_point.extend_from_slice(&elem_uint(CUE_TIME_ID, start_ms));
-            cue_point.extend_from_slice(&elem(id::CUE_TRACK_POSITIONS, &cue_track_pos));
-            elem(id::CUES, &elem(id::CUE_POINT, &cue_point))
-        };
-        let mut offset = (info.len() + tracks.len()) as u64;
-        let cues = loop {
-            let c = make_cues(offset);
-            let next_offset = (info.len() + tracks.len() + c.len()) as u64;
-            if next_offset == offset {
-                break c;
-            }
-            offset = next_offset;
-        };
-
-        let mut seg_body = Vec::new();
-        seg_body.extend_from_slice(&info);
-        seg_body.extend_from_slice(&tracks);
-        seg_body.extend_from_slice(&cues);
-        seg_body.extend_from_slice(&cluster);
-        elem(id::SEGMENT, &seg_body)
-    };
-
     let mut mkv = ebml_header();
-    mkv.extend_from_slice(&build_segment(b"Seg1 Line", 1000));
-    mkv.extend_from_slice(&build_segment(b"Seg2 Line", 5000));
+    mkv.extend(build_segment(&[b"Seg1 Line"], 1000, 1_000_000, true, false));
+    mkv.extend(build_segment(&[b"Seg2 Line"], 5000, 1_000_000, true, false));
 
     let preview = preview_track(Cursor::new(&mkv), 1, 5, None).expect("preview multisegment");
     assert!(
@@ -186,4 +201,40 @@ fn h22_4_mkv_preview_track_multisegment_cues_no_false_error() {
         .map(|e| e.text().to_owned())
         .collect();
     assert_eq!(texts, vec!["Seg1 Line".to_owned(), "Seg2 Line".to_owned()]);
+}
+
+#[test]
+fn w19_preview_does_not_skip_uncued_segment_when_later_cues_fill_limit() {
+    for video_first in [false, true] {
+        let mut mkv = ebml_header();
+        mkv.extend(build_segment(
+            &[b"First"],
+            1000,
+            1_000_000,
+            false,
+            video_first,
+        ));
+        mkv.extend(build_segment(
+            &[b"A", b"B", b"C", b"D", b"E"],
+            2000,
+            2_000_000,
+            true,
+            false,
+        ));
+        let full = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {}).expect("extract");
+        let script = &full[&1].script;
+        assert_eq!(script.events().count(), 6);
+        for limit in [1, 5] {
+            let preview = preview_track(Cursor::new(&mkv), 1, limit, None).expect("preview");
+            assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+            assert!(
+                preview
+                    .script
+                    .events()
+                    .map(|e| (e.start(), e.text()))
+                    .eq(script.events().take(limit).map(|e| (e.start(), e.text()))),
+                "video_first={video_first} limit={limit}"
+            );
+        }
+    }
 }
