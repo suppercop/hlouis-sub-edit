@@ -18,6 +18,8 @@ video-geometry = { path = "../video-geometry" }
 visual-tools = { path = "../visual-tools" }
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
 egui_kittest = "0.38.0"
 keyframes = { path = "../keyframes" }

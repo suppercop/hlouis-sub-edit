@@ -22,3 +22,7 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }

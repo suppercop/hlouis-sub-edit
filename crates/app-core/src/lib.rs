@@ -160,13 +160,15 @@ impl Drop for KaraTemplaterJob {
     }
 }
 
+/// `%APPDATA%\hlouis-sub-edit` (with the same fallbacks as before); a per-process temp folder in
+/// test builds (`user_dirs::TEST_ISOLATION`), so tests never touch the owner's real profile.
 fn app_user_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|base| PathBuf::from(base).join("hlouis-sub-edit"))
+    user_dirs::var_dir("APPDATA")
+        .or_else(|| user_dirs::var_dir("LOCALAPPDATA"))
+        .or_else(|| user_dirs::var_dir("XDG_CONFIG_HOME"))
+        .or_else(|| user_dirs::var_dir("USERPROFILE"))
+        .or_else(|| user_dirs::var_dir("HOME"))
+        .map(|base| base.join("hlouis-sub-edit"))
 }
 
 fn resolve_path_token(raw: &str, user_dir: Option<&Path>, fallback: PathBuf) -> PathBuf {

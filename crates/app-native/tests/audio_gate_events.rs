@@ -75,18 +75,23 @@ fn audio_outcome_is_sent_exactly_once_in_every_index_state() {
         return;
     };
     let silent = make_clip(&dir, "silent.mkv", false).expect("silent clip");
-    // Isolated index store (IndexStore::default_location reads LOCALAPPDATA).
-    let local = dir.join("local");
-    std::fs::create_dir_all(&local).expect("local");
-    // SAFETY: single test in this process, no other thread reads the environment yet.
-    unsafe { std::env::set_var("LOCALAPPDATA", &local) };
+    // Isolated index store: test builds resolve `IndexStore::default_location` inside a fresh
+    // per-process temp profile (`user-dirs` test isolation), never the real `%LOCALAPPDATA%`.
+    let store = media::IndexStore::default_location()
+        .expect("index store location")
+        .dir()
+        .to_path_buf();
+    assert!(
+        store.starts_with(std::env::temp_dir()),
+        "{}",
+        store.display()
+    );
 
     // 1. Fresh index: audio and video both build in the background.
     assert_eq!(open_and_count(&clip), (1, 0), "fresh index");
     // 2. Fully cached: the worker never indexes, the outcome is known at open.
     assert_eq!(open_and_count(&clip), (1, 0), "fully cached");
     // 3. Audio-only cached: drop the video index entry, keep the audio one.
-    let store = local.join("hlouis-sub-edit").join("bsindex");
     let mut removed = 0;
     for e in std::fs::read_dir(&store).expect("store").flatten() {
         let n = e.file_name().to_string_lossy().into_owned();

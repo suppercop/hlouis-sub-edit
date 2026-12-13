@@ -17,6 +17,8 @@ theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 egui_kittest = "0.38.0"
 tempfile = "3"
 criterion.workspace = true
