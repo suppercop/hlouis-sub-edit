@@ -135,3 +135,61 @@ fn undo_descs_trimmed_on_budget_eviction_and_fold_sync_flushes_amend() {
     let ctrl = DocumentController::new(no_bom);
     assert!(!ctrl.has_bom());
 }
+
+#[test]
+fn sort_toggle_and_undo_preserve_sparse_folds_on_disk() {
+    let dir = tempdir().expect("tmp");
+    let path = dir.path().join("fold.ass");
+    let raw = concat!(
+        "[Script Info]\r\nScriptType: v4.00+\n[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue:0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{=17=10}B\r\n",
+        "Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{=42}A\r\n",
+        " [Aegisub Extradata] \r\nData: 42,_aegi_folddata,e1;0;7\r\n",
+        "; keep original order\r\nData: 10,custom_plugin,ehello#2cworld\r\n",
+        "Data: 17,_aegi_folddata,e0;0;7\r\n[Keep Me]\r\nother\r\n"
+    );
+    std::fs::write(&path, raw).expect("write");
+    let mut doc = DocumentController::open_file(&path).expect("open");
+    let original = extract_folds(doc.script());
+    assert_eq!(original.len(), 1);
+    for _ in 0..2 {
+        let cmd = ass_core::wrap_permute_command_preserving_folds(
+            doc.script(),
+            EditCommand::PermuteEvents(vec![1, 0]),
+        );
+        doc.commit("sort", cmd, CommitType::ORDER).expect("sort");
+    }
+    doc.undo().expect("undo second sort");
+    doc.save().expect("save sorted");
+    let mut reopened = DocumentController::open_file(&path).expect("reopen sorted");
+    assert_eq!(extract_folds(reopened.script()), original);
+    let sorted = std::fs::read_to_string(&path).expect("read sorted");
+    assert!(sorted.contains("{=17}A"));
+    assert!(sorted.contains("{=42=10}B"));
+    assert!(sorted.ends_with(&raw[raw.find(" [Aegisub Extradata]").expect("header")..]));
+    doc.redo().expect("redo second sort");
+    doc.undo().expect("undo second sort again");
+    assert!(!doc.is_dirty());
+    doc.undo().expect("undo first sort");
+    doc.save().expect("save original");
+    assert_eq!(std::fs::read_to_string(&path).expect("read original"), raw);
+    let mut folded = original;
+    folded[0].collapsed = true;
+    reopened.try_sync_folds_to_script(&folded).expect("toggle");
+    reopened.save().expect("save collapsed");
+    assert_eq!(
+        extract_folds(
+            DocumentController::open_file(&path)
+                .expect("open collapsed")
+                .script()
+        ),
+        folded
+    );
+    reopened.undo().expect("undo toggle");
+    reopened.save().expect("restore sorted");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read restored"),
+        sorted
+    );
+}

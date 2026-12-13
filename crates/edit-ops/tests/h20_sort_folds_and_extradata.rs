@@ -147,3 +147,41 @@ fn h20_1_sort_selected_by_text_skips_extradata_and_no_extradata_stays_bare_permu
         "expected bare PermuteEvents when script has no extradata, got: {bare:?}"
     );
 }
+
+#[test]
+fn sparse_fold_ids_restore_exactly_after_sort_move_and_save() {
+    use ass_core::{UndoHistory, parse_ass, serialize_ass};
+    let raw = concat!(
+        "[Script Info]\r\nScriptType: v4.00+\n[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{=17=10}Line B\r\n",
+        "Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{=42}Line A\r\n",
+        "Dialogue: 0,0:00:06.00,0:00:07.00,Default,,0,0,0,,Line C\r\n",
+        " [Aegisub Extradata] \r\nData: 17,_aegi_folddata,e0;0;1\r\n",
+        "; keep original order\r\nData: 10,custom_plugin,ehello#2cworld\r\n",
+        "Data: 42,_aegi_folddata,e1;0;1\r\n[Keep Me]\r\nother\r\n"
+    );
+    let mut script = parse_ass(raw).value;
+    let initial = extract_folds(&script);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(serialize_ass(&script), raw);
+    for (cmd, count) in [
+        (
+            stable_sort(&script, SortKey::Text, false, None).expect("sort"),
+            1,
+        ),
+        (edit_ops::move_selection_up(&script, &[1]).expect("move"), 0),
+    ] {
+        let mut history = UndoHistory::default();
+        history.execute(&mut script, cmd).expect("apply");
+        let sorted = serialize_ass(&script);
+        assert_eq!(extract_folds(&parse_ass(&sorted).value).len(), count);
+        assert!(history.undo(&mut script).expect("undo"));
+        assert_eq!(extract_folds(&script), initial);
+        assert_eq!(serialize_ass(&script), raw);
+        assert!(history.redo(&mut script).expect("redo"));
+        assert_eq!(serialize_ass(&script), sorted);
+        assert!(history.undo(&mut script).expect("second undo"));
+        assert_eq!(serialize_ass(&script), raw);
+    }
+}

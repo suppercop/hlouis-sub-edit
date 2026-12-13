@@ -75,10 +75,7 @@ pub enum EditCommand {
         after_graphics: Option<RawSection>,
     },
     /// Atomically synchronize `_aegi_folddata` folds in `[Aegisub Extradata]` and event `{=<id>}` prefixes.
-    SyncFolds {
-        before: Vec<crate::extradata::FoldRange>,
-        after: Vec<crate::extradata::FoldRange>,
-    },
+    SyncFolds(Box<crate::extradata::FoldEdit>),
     /// Group multiple commands into a single undo/redo step.
     Batch(Vec<EditCommand>),
 }
@@ -358,10 +355,7 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
-            Self::SyncFolds { after, .. } => {
-                crate::extradata::write_folds(script, after);
-                Ok(())
-            }
+            Self::SyncFolds(change) => change.replay(script, false),
             Self::Batch(cmds) => {
                 let start = if matches!(cmds.first(), Some(Self::ModifyEventText { .. })) {
                     let done = apply_modify_text_batch(script, cmds, true)?;
@@ -496,10 +490,7 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
-            Self::SyncFolds { before, .. } => {
-                crate::extradata::write_folds(script, before);
-                Ok(())
-            }
+            Self::SyncFolds(change) => change.replay(script, true),
             Self::Batch(cmds) => {
                 let rev_done = if matches!(cmds.last(), Some(Self::ModifyEventText { .. })) {
                     let done = apply_modify_text_batch(script, cmds, false)?;
@@ -565,10 +556,7 @@ impl EditCommand {
                     + raw_section_heap_bytes(before_graphics.as_ref())
                     + raw_section_heap_bytes(after_graphics.as_ref())
             }
-            Self::SyncFolds { before, after } => {
-                (before.capacity() + after.capacity())
-                    * std::mem::size_of::<crate::extradata::FoldRange>()
-            }
+            Self::SyncFolds(change) => change.heap_bytes(),
             Self::Batch(cmds) => cmds.iter().map(Self::approx_bytes).sum(),
         };
         base.saturating_add(extra)

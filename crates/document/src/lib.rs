@@ -812,10 +812,7 @@ impl DocumentController {
         }
         let mut sorted_after = folds.to_vec();
         sorted_after.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
-        let cmd = EditCommand::SyncFolds {
-            before: existing,
-            after: sorted_after,
-        };
+        let cmd = ass_core::extradata::sync_folds_command(&self.script, &sorted_after);
         let _ = self.commit("folds", cmd, CommitType::EXTRADATA)?;
         Ok(())
     }
