@@ -329,10 +329,29 @@ pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Resu
     Ok(())
 }
 
+// Sync tools may preserve mtime even when replacing the file with same-length text.
+// Only the interactive confirm path needs this extra read; never allocate another file-sized buffer.
+fn preview_still_matches(path: &Path, stamp: DiskStamp, preview: &[u8]) -> Result<bool, AppError> {
+    let mut file = fs::File::open(path)?;
+    if stamp != DiskStamp::from_metadata(&file.metadata()?) || stamp.len != preview.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = [0_u8; 8192];
+    for chunk in preview.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        file.read_exact(part)?;
+        if part != chunk {
+            return Ok(false);
+        }
+    }
+    // A replacement may have changed the path while this handle was being read.
+    Ok(stamp == DiskStamp::from_metadata(&fs::metadata(path)?))
+}
+
 fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, AppError> {
     if let Some((preview_path, stamp)) = app.pending_encoding_stamp.take()
         && preview_path == path
-        && stamp == DiskStamp::from_metadata(&fs::metadata(path)?)
+        && preview_still_matches(path, stamp, &app.shell.choose_encoding.raw_bytes)?
     {
         return Ok(stamp);
     }
@@ -943,6 +962,37 @@ mod tests {
         fs::write(&path, original).expect("external save after confirmation");
         assert!(app.save().is_err());
         assert_eq!(fs::read(&path).expect("read latest"), original.as_bytes());
+    }
+
+    #[test]
+    fn w19_manual_charset_rejects_same_size_and_mtime_with_changed_tail() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("synced.ass");
+        let original = format!("[Script Info]\n;{}\nTitle: A\n", "x".repeat(10_000));
+        let replacement = original.replace("Title: A", "Title: B");
+        fs::write(&path, original).expect("write A");
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        open_manual_charset(&mut app, &path);
+        let stamp = app.pending_encoding_stamp.as_ref().expect("preview").1;
+        fs::write(&path, &replacement).expect("sync B");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open B")
+            .set_modified(stamp.modified.expect("mtime"))
+            .expect("preserve mtime");
+        assert_eq!(
+            DiskStamp::from_metadata(&fs::metadata(&path).expect("B")),
+            stamp
+        );
+
+        confirm_utf8(&mut app);
+        assert!(matches!(
+            app.shell.file_menu.modal,
+            Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+        ));
+        assert!(app.current_path.is_none());
+        assert_eq!(fs::read(&path).expect("read B"), replacement.as_bytes());
     }
 
     #[test]
