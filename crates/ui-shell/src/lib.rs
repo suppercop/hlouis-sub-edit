@@ -5210,20 +5210,23 @@ impl AppShell {
                             ActiveDialog::StyleManager => {
                                 let targets_sec = self.style_manager.second_sub_available
                                     && self.style_manager.target_second_sub;
-                                let (style_script, rev) =
+                                let style_doc =
                                     if targets_sec && let Some(sec) = second_sub.as_deref() {
-                                        (sec.doc.script(), sec.doc.revision())
+                                        &sec.doc
                                     } else {
-                                        (self.doc.script(), self.doc.revision())
+                                        &self.doc
                                     };
-                                self.style_manager.script_revision = Some(rev);
+                                self.style_manager.bind_script_document(
+                                    style_doc.instance_id(),
+                                    style_doc.revision(),
+                                );
                                 self.style_manager.host_handles_import_browse =
                                     self.hosted_by_app_core && !self.headless_no_rfd;
                                 self.style_manager.headless_import_fallback = self.headless_no_rfd;
                                 style_mgr_action = show_styles_manager(
                                     ui,
                                     &mut self.style_manager,
-                                    style_script,
+                                    style_doc.script(),
                                     &self.catalog,
                                 );
                             }
@@ -5815,6 +5818,7 @@ impl AppShell {
                     }
                     ActiveDialog::StyleEditor | ActiveDialog::StyleManager => {
                         self.second_sub_ui.style_editor_targets_second = false;
+                        self.style_manager.pending_delete = None;
                         self.dialogs.open = None;
                     }
                     ActiveDialog::SortLines => {
@@ -6745,6 +6749,7 @@ impl AppShell {
             Some(ActiveDialog::SortLines) => self.sort_targets_second = false,
             Some(ActiveDialog::StyleManager | ActiveDialog::StyleEditor) => {
                 self.second_sub_ui.style_editor_targets_second = false;
+                self.style_manager.pending_delete = None;
             }
             Some(
                 ActiveDialog::ShiftTimes

@@ -102,6 +102,8 @@ pub struct StyleManagerState {
     /// Optional caller-supplied monotonic document revision for O(1) usage cache invalidation.
     /// When `None`, `script_style_usage_count` hashes all events directly.
     pub script_revision: Option<u64>,
+    /// Revisions are local to the document, not unique across tabs or reopened scripts.
+    script_document: Option<(bool, u64)>,
     /// Cached per-style event usage counts for hover tooltips.
     script_usage_cache: Option<ScriptStyleUsageCache>,
 }
@@ -432,6 +434,7 @@ impl StyleManagerState {
             second_sub_available: false,
             target_second_sub: false,
             script_revision: None,
+            script_document: None,
             script_usage_cache: None,
         }
     }
@@ -892,6 +895,22 @@ impl StyleManagerState {
                 None
             }
         }
+    }
+
+    /// Bind pending confirmations and usage counts to the script supplied for this frame.
+    pub fn bind_script_document(&mut self, instance_id: u64, revision: u64) {
+        let target = (self.target_second_sub, instance_id);
+        if self.script_document != Some(target) {
+            if self.script_document.is_some() {
+                self.selected_script = None;
+            }
+            self.script_document = Some(target);
+            self.script_usage_cache = None;
+            self.pending_delete = None;
+        } else if self.script_revision != Some(revision) {
+            self.pending_delete = None;
+        }
+        self.script_revision = Some(revision);
     }
 
     /// Returns cached line usage count for script style `style_idx` (counting `*Style` prefix
@@ -1638,6 +1657,7 @@ fn render_script_group(
         ui.set_min_width(pane_w);
 
         if state.second_sub_available {
+            let was_second = state.target_second_sub;
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -1645,10 +1665,8 @@ fn render_script_group(
                         catalog.get("dlg-styles-main-target").unwrap_or("Main"),
                     )
                     .clicked()
-                    && state.target_second_sub
                 {
                     state.target_second_sub = false;
-                    state.selected_script = None;
                 }
                 if ui
                     .selectable_label(
@@ -1656,12 +1674,18 @@ fn render_script_group(
                         catalog.get("dlg-styles-second-target").unwrap_or("Second"),
                     )
                     .clicked()
-                    && !state.target_second_sub
                 {
                     state.target_second_sub = true;
-                    state.selected_script = None;
                 }
             });
+            if was_second != state.target_second_sub {
+                // This frame still borrows the old script. Never dispatch its commands to the new tab.
+                state.pending_delete = None;
+                state.selected_script = None;
+                *action = StyleManagerUiAction::None;
+                ui.ctx().request_repaint();
+                return;
+            }
         }
 
         let icon_col_w = 28.0_f32;
@@ -2080,8 +2104,10 @@ pub fn show_styles_manager(
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = StyleManagerUiAction::None;
 
-    if !state.second_sub_available {
+    if !state.second_sub_available && state.target_second_sub {
         state.target_second_sub = false;
+        state.pending_delete = None;
+        state.selected_script = None;
     }
 
     // 1. Catalog of available storages top bar
@@ -2291,6 +2317,7 @@ pub fn show_styles_manager(
     if help_c {
         action = StyleManagerUiAction::Help;
     } else if close_c {
+        state.pending_delete = None;
         action = StyleManagerUiAction::Close;
     }
 
@@ -2937,6 +2964,109 @@ mod tests {
             assert_eq!(st.script_style_usage_count(&script, &styles, 0), 19);
             assert_eq!(st.script_style_usage_count(&script, &styles, 1), 1);
         }
+    }
+
+    #[test]
+    fn pending_delete_and_usage_do_not_cross_documents_or_revisions() {
+        let mut a = ScriptFile::new_default();
+        let b = a.clone();
+        a.ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(100),
+                "hello",
+            ));
+        let mut state = StyleManagerState::new_in_memory();
+        let pending = || {
+            Some(PendingDeleteConfirm {
+                style_name: "Default".into(),
+                in_use_count: 1,
+            })
+        };
+        state.bind_script_document(1, 0);
+        state.pending_delete = pending();
+        assert_eq!(
+            state.script_style_usage_count(&a, &a.styles().collect::<Vec<_>>(), 0),
+            1
+        );
+        state.bind_script_document(1, 0);
+        assert!(state.pending_delete.is_some());
+        state.bind_script_document(2, 0);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(
+            state.script_style_usage_count(&b, &b.styles().collect::<Vec<_>>(), 0),
+            0
+        );
+        state.pending_delete = pending();
+        state.bind_script_document(2, 1);
+        assert!(state.pending_delete.is_none());
+        state.pending_delete = pending();
+        state.target_second_sub = true;
+        state.bind_script_document(2, 1);
+        assert!(state.pending_delete.is_none());
+    }
+
+    #[test]
+    fn delete_anyway_only_commits_on_the_original_tab() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use std::{cell::RefCell, rc::Rc};
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut main = ScriptFile::new_default();
+        main.ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(100),
+                "hello",
+            ));
+        let docs = Rc::new(RefCell::new([main.clone(), main]));
+        let ui_docs = Rc::clone(&docs);
+        let mut state = StyleManagerState {
+            second_sub_available: true,
+            ..StyleManagerState::default()
+        };
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(880.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut docs = ui_docs.borrow_mut();
+                let tab = usize::from(state.target_second_sub);
+                state.bind_script_document(tab as u64, 0);
+                if let StyleManagerUiAction::CommitScriptEdit { command, .. } =
+                    show_styles_manager(ui, &mut state, &docs[tab], &cat)
+                {
+                    command
+                        .apply(&mut docs[usize::from(state.target_second_sub)])
+                        .expect("apply delete");
+                }
+            });
+        harness.run();
+        harness
+            .query_all_by_label("Delete")
+            .last()
+            .expect("script Delete")
+            .click();
+        harness.run();
+        assert!(harness.query_by_label("Delete Anyway").is_some());
+        harness.get_by_label("Second").click();
+        harness.run();
+        assert!(harness.query_by_label("Delete Anyway").is_none());
+        assert!(docs.borrow().iter().all(|doc| doc.styles().count() == 1));
+        harness
+            .query_all_by_label("Default")
+            .last()
+            .expect("second style")
+            .click();
+        harness.run();
+        harness
+            .query_all_by_label("Delete")
+            .last()
+            .expect("script Delete")
+            .click();
+        harness.run();
+        harness.get_by_label("Delete Anyway").click();
+        harness.run();
+        assert_eq!(docs.borrow()[0].styles().count(), 1);
+        assert_eq!(docs.borrow()[1].styles().count(), 0);
     }
 
     #[test]
