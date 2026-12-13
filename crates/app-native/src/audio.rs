@@ -31,10 +31,10 @@ use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
 /// Number of contiguous `BLOCK_FRAMES` blocks decoded before emitting the very first `Msg::Loaded`
-/// UI snapshot (`1 * 65_536 = 65_536` frames ~ `1.365 s` at 48 kHz) for fast cold waveform open.
+/// UI snapshot (`1 * 16_384 = 16_384` frames ~ `0.341 s` at 48 kHz) for fast cold waveform open.
 const STREAM_FIRST_PAINT_BLOCKS: usize = 1;
 /// Number of sequential `BLOCK_FRAMES` blocks covering the initial default waveform viewport
-/// (~10.9 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
+/// (~2.73 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
 /// and background `PriorityDecode::preopen` / audio output init defer until this window finishes.
 const INITIAL_WAVEFORM_BLOCKS: usize = 8;
 
@@ -49,7 +49,8 @@ const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
     radius_before: 0,
     radius_after: 1,
 };
-/// Upper safety ceiling when `PriorityDecode` is actively executing a cold seek so a single
+/// Upper bound for pending playback, including opening the device and waiting for PCM.
+/// Applies when `PriorityDecode` is actively executing a cold seek so a single
 /// hung demuxer cannot stall UI playback forever, while normal >25 ms seeks complete first.
 const HARD_PLAY_WAIT_MAX: Duration = Duration::from_millis(2_000);
 /// Maximum number of PCM frames materialized in a single fallback spectrum worker chunk.
@@ -1339,7 +1340,7 @@ fn decode_stream(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     prepare_cache_with_ram(info, CACHE_RAM_BYTES)
 }
@@ -2257,10 +2258,8 @@ impl NativeAudio {
         }
     }
 
-    fn poll_pending_play(&mut self) {
-        let (Some(pending), Some(loaded), Some(output)) =
-            (&self.pending_play, &self.loaded, &self.out)
-        else {
+    fn poll_pending_play(&mut self, events: &mut Vec<MediaEvent>) {
+        let (Some(pending), Some(loaded)) = (&self.pending_play, &self.loaded) else {
             return;
         };
         let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
@@ -2271,25 +2270,30 @@ impl NativeAudio {
             return;
         }
         let now = Instant::now();
-        if should_start_pending_play(pending, loaded, now) {
+        if let Some(output) = &self.out
+            && should_start_pending_play(pending, loaded, now)
+        {
             if let Some(priority) = &loaded.priority {
                 priority.disarm_play();
             }
             output.play(pending.start, pending.end);
             self.active_play_end = pending.end;
             self.pending_play = None;
+        } else if now >= pending.hard_deadline {
+            // A sequential decoder cannot seek ahead. Never substitute silence for missing PCM.
+            self.stop();
+            events.push(MediaEvent::Error(
+                "Audio is not ready for playback. Try again.".into(),
+            ));
         } else {
-            let seek_active = loaded
-                .priority
-                .as_deref()
-                .is_some_and(PriorityDecode::is_seeking);
-            let next_wake = if seek_active {
-                pending
-                    .hard_deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(16))
+            // OutputReady/DataChanged wake us early. Do not spin on an expired soft deadline.
+            let remaining = pending.hard_deadline.duration_since(now);
+            let next_wake = if self.out.is_none() || loaded.priority.is_none() {
+                remaining
+            } else if pending.deadline > now {
+                pending.deadline.duration_since(now).min(remaining)
             } else {
-                pending.deadline.saturating_duration_since(now)
+                remaining.min(NOTIFY_MIN_INTERVAL)
             };
             self.ctx.request_repaint_after(next_wake);
         }
@@ -2345,12 +2349,8 @@ impl NativeAudio {
         }
         // Defer SpectrumWorker thread creation until spectrum mode is actually rendered so
         // initial waveform paint does not contend on thread spawn.
-        let fully_decoded = priority.is_none();
-        let initial_decoded_frames = if fully_decoded {
-            total_frames
-        } else {
-            cache.sequential_frontier()
-        };
+        // Loaded means first paint, even for sequential BestSource. Only Done confirms EOF.
+        let initial_decoded_frames = cache.sequential_frontier();
         if let Some(old_loaded) = self.loaded.replace(Loaded {
             cache,
             spectrum_pcm,
@@ -2365,7 +2365,7 @@ impl NativeAudio {
             total_frames,
             expected_frames,
             decoded_frames: initial_decoded_frames,
-            fully_decoded,
+            fully_decoded: false,
             priority,
         }) {
             old_loaded.pyramid_pub.defer_drop(old_loaded.ui_pyramid);
@@ -2495,6 +2495,20 @@ impl NativeAudio {
             let changed = loaded.total_frames != frames;
             loaded.total_frames = frames;
             loaded.fully_decoded = true;
+            if let Some(pending) = &mut self.pending_play {
+                pending.end = pending.end.min(frames);
+                if pending.start >= pending.end {
+                    self.pending_play = None;
+                    self.active_play_end = 0;
+                } else if loaded
+                    .priority
+                    .as_ref()
+                    .is_some_and(|p| p.was_triggered(pending.id))
+                {
+                    // A final priority block may have started playback before Done was polled.
+                    self.pending_play = None;
+                }
+            }
             loaded.priority = None;
             changed
         } else {
@@ -2506,9 +2520,6 @@ impl NativeAudio {
             if let Some(output) = &self.out {
                 output.set_end(final_end);
             }
-        }
-        if let Some(pending) = &mut self.pending_play {
-            pending.end = pending.end.min(frames).max(pending.start);
         }
         if frames_changed {
             let prev_ms = self.reported_duration_ms;
@@ -2592,36 +2603,16 @@ fn find_missing_play_block(
     None
 }
 
-fn play_range_is_cached(
-    cache: &AudioCache<i16>,
-    total_frames: u64,
-    fully_decoded: bool,
-    s: u64,
-    e: u64,
-) -> bool {
-    if fully_decoded {
-        return true;
-    }
-    if s >= total_frames {
-        return false;
-    }
-    find_missing_play_block(cache, total_frames, s, e).is_none()
-}
-
 fn decide_play_start(loaded: &Loaded, s: u64, e: u64) -> PlayStartDecision {
-    if loaded.fully_decoded && (loaded.total_frames == 0 || s >= loaded.total_frames) {
-        return PlayStartDecision::OutOfRange;
-    }
-    if loaded.priority.is_none() {
-        return if loaded.fully_decoded || s < loaded.total_frames {
+    if loaded.fully_decoded {
+        return if s < loaded.total_frames {
             PlayStartDecision::PlayNow
         } else {
             PlayStartDecision::OutOfRange
         };
     }
-    if !loaded.fully_decoded && s >= loaded.total_frames {
-        // Streaming length is not finalized until `Msg::Done`: route future seeks to
-        // PriorityDecode instead of returning `OutOfRange`.
+    if s >= loaded.total_frames {
+        // A provisional duration is not EOF; wait for decode or the final frame count.
         let req_total = s.saturating_add(BLOCK_FRAMES as u64);
         return PLAY_START_POLICY.decide(s, req_total, BLOCK_FRAMES, |_| false);
     }
@@ -2636,18 +2627,10 @@ fn decide_play_start(loaded: &Loaded, s: u64, e: u64) -> PlayStartDecision {
 }
 
 fn should_start_pending_play(pending: &PendingPlay, loaded: &Loaded, now: Instant) -> bool {
-    let cache_ready = play_range_is_cached(
-        &loaded.cache,
-        loaded.total_frames,
-        loaded.fully_decoded,
-        pending.start,
-        pending.end,
-    );
-    let seek_active = loaded
-        .priority
-        .as_deref()
-        .is_some_and(PriorityDecode::is_seeking);
-    cache_ready || (!seek_active && now >= pending.deadline) || now >= pending.hard_deadline
+    decide_play_start(loaded, pending.start, pending.end) == PlayStartDecision::PlayNow
+        || loaded.priority.as_ref().is_some_and(|priority| {
+            now >= pending.hard_deadline || (now >= pending.deadline && !priority.is_seeking())
+        })
 }
 
 fn read_mono_samples(
@@ -2909,7 +2892,7 @@ impl AudioProvider for NativeAudio {
             loaded.pyramid_generation = new_gen;
         }
         self.sync_control_to_output(false);
-        self.poll_pending_play();
+        self.poll_pending_play(out);
     }
     fn play(&mut self, start_ms: i64, end_ms: i64) {
         let _trace = perf_metrics::frame_trace::span("ui.audio_play");
@@ -2953,6 +2936,7 @@ impl AudioProvider for NativeAudio {
                 deadline: now + Duration::from_millis(250),
                 hard_deadline: now + HARD_PLAY_WAIT_MAX,
             });
+            self.ctx.request_repaint_after(HARD_PLAY_WAIT_MAX);
             return;
         };
         let decision = decide_play_start(loaded, s, e);
@@ -2984,7 +2968,10 @@ impl AudioProvider for NativeAudio {
                 });
                 self.ctx.request_repaint_after(max_wait);
             }
-            PlayStartDecision::OutOfRange => output.stop(),
+            PlayStartDecision::OutOfRange => {
+                self.active_play_end = 0;
+                output.stop();
+            }
         }
     }
     fn stop(&mut self) {
@@ -3228,7 +3215,7 @@ impl AudioProvider for NativeAudio {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn open_native_clip_reader(
     source_path: &std::path::Path,
     source_track: i32,
@@ -3237,7 +3224,7 @@ fn open_native_clip_reader(
     open_native_clip_reader_with_cancel(source_path, source_track, cancel, None)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn open_native_clip_reader_with_cancel(
     source_path: &std::path::Path,
     source_track: i32,
@@ -4318,6 +4305,90 @@ mod tests {
             channel_layout: 0,
             downmix_info: None,
         }
+    }
+
+    #[test]
+    fn w19_sequential_first_paint_waits_for_pcm_and_drops_requests_beyond_eof() {
+        let total = (BLOCK_FRAMES * 12) as u64;
+        let info = test_audio_info(1, total);
+        let blocks = prepare_cache(&info).expect("cache");
+        let pcm = vec![1000i16; BLOCK_FRAMES];
+        blocks
+            .write(0, &pcm, BlockState::Exact)
+            .expect("first block");
+        let (tx, rx) = mpsc::channel();
+        let mut audio = make_unloaded_streaming_test_audio(
+            tx,
+            rx,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            egui::Context::default(),
+        );
+        let progress = DecodeProgress {
+            cancel: &audio.cancel,
+            output_gen: &audio.output_gen,
+            tx: &audio.tx,
+            ctx: &audio.ctx,
+            spatial_mode: SpatialMode::Off,
+            notifier: DataNotifier::new(),
+        };
+        assert!(emit_loaded(&info, &blocks, None, &progress).expect("sequential load"));
+        let mut events = Vec::new();
+        audio.poll(&mut events);
+        assert!(audio.is_decoding());
+        let start_ms = (8 * BLOCK_FRAMES as u64 * 1000).div_ceil(u64::from(info.sample_rate));
+        let end_ms = start_ms + 100;
+        let loaded = audio.loaded.as_ref().expect("loaded");
+        assert_eq!(loaded.decoded_frames, BLOCK_FRAMES as u64);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        audio.control.set_fast_play_target(FastPlayTarget {
+            owner_id: audio.fast_play_owner,
+            trigger: FastTrigger::Spy(Arc::clone(&calls)),
+            cache: Arc::clone(&loaded.cache),
+            sample_rate: loaded.sample_rate,
+            total_frames: loaded.total_frames,
+            fully_decoded: loaded.fully_decoded,
+        });
+        let s = i64::try_from(start_ms).expect("start ms");
+        let e = i64::try_from(end_ms).expect("end ms");
+        audio.play(s, e);
+        for count in [1, 8] {
+            for block in 1..count {
+                blocks.write(block, &pcm, BlockState::Exact).expect("fill");
+            }
+            let p = audio.pending_play.as_ref().expect("waiting for tail");
+            let l = audio.loaded.as_ref().expect("loaded");
+            assert!(matches!(
+                decide_play_start(l, p.start, p.end),
+                PlayStartDecision::WaitForBlock { block: 8, .. }
+            ));
+            assert!(!should_start_pending_play(p, l, p.hard_deadline));
+            assert!(!audio.control.try_fast_play_ms(start_ms, end_ms));
+        }
+        audio.pending_play.as_mut().expect("pending").hard_deadline = Instant::now();
+        events.clear();
+        audio.poll(&mut events);
+        assert!(!audio.play_pending());
+        assert_eq!(audio.active_play_end, 0);
+        assert!(matches!(events.as_slice(), [MediaEvent::Error(_)]));
+
+        blocks.write(8, &pcm, BlockState::Exact).expect("tail");
+        audio.play(s, e);
+        let p = audio.pending_play.as_ref().expect("output still opening");
+        let l = audio.loaded.as_ref().expect("loaded");
+        assert!(should_start_pending_play(p, l, Instant::now()));
+        assert!(audio.control.try_fast_play_ms(start_ms, end_ms));
+        assert_eq!(calls.lock().expect("calls").as_slice(), &[(p.start, p.end)]);
+
+        let eof = 9 * BLOCK_FRAMES as u64;
+        audio.play(s + 2000, e + 2000);
+        assert!(audio.play_pending());
+        blocks.set_exact_total_frames(eof).expect("shorter EOF");
+        audio.on_done(eof, &mut events);
+        assert!(!audio.is_decoding());
+        assert!(!audio.play_pending());
+        assert_eq!(audio.active_play_end, 0);
     }
 
     #[test]
