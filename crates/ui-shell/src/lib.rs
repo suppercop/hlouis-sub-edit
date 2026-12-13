@@ -794,6 +794,20 @@ impl AppShell {
                 video_ok,
             );
             if let Some(cmd_id) = cmd {
+                if mods.alt && !mods.ctrl && !mods.command && !mods.mac_cmd {
+                    // egui-winit may also send Text for Alt shortcuts. Only consume the
+                    // adjacent matching pair, not AltGr, IME or other typing this frame.
+                    ctx.input_mut(|i| {
+                        if let Some(at) = i.events.windows(2).position(|pair| {
+                            matches!(&pair[0], egui::Event::Key { key: k, modifiers: m, pressed: true, .. }
+                                if *k == key && *m == mods)
+                                && matches!(&pair[1], egui::Event::Text(t)
+                                    if t.len() == 1 && Key::from_name(t) == Some(key))
+                        }) {
+                            i.events.drain(at..at + 2);
+                        }
+                    });
+                }
                 let already_handled_clipboard = (cmd_id == "edit/line/copy" && handled_copy)
                     || (cmd_id == "edit/line/cut" && handled_cut)
                     || (cmd_id == "edit/line/paste" && handled_paste);
