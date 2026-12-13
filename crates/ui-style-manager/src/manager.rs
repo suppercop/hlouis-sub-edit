@@ -13,8 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
 use styles_catalog::{
-    ConflictPolicy, StyleCatalog, StylesCatalogError, import_styles, list_catalogs, load_catalog,
-    save_catalog,
+    CatalogRevision, ConflictPolicy, StyleCatalog, StylesCatalogError, delete_catalog_checked,
+    import_styles, list_catalogs, load_catalog_with_revision, save_catalog_checked,
 };
 
 /// Outcome emitted by [`show_styles_manager`].
@@ -68,6 +68,8 @@ pub struct StyleManagerState {
     pub storage_dir: Option<PathBuf>,
     /// Loaded catalogs keyed by name in display order.
     pub catalogs: Vec<StyleCatalog>,
+    /// A missing entry (including the unsaved Default) never authorizes replacement.
+    disk_revisions: std::collections::HashMap<String, CatalogRevision>,
     /// Name of the active catalog shown in the Storage pane.
     pub active_catalog: String,
     /// Input buffer for creating a new catalog.
@@ -414,6 +416,7 @@ impl StyleManagerState {
         Self {
             storage_dir: None,
             catalogs: vec![default_cat],
+            disk_revisions: std::collections::HashMap::new(),
             active_catalog: "Default".to_owned(),
             new_catalog_name: String::new(),
             new_catalog_prompt_open: false,
@@ -470,14 +473,23 @@ impl StyleManagerState {
                 return;
             }
         };
+        self.status_message = None;
         if names.is_empty() {
+            self.catalogs = Self::new_in_memory().catalogs;
+            self.disk_revisions.clear();
+            self.active_catalog.clone_from(&self.catalogs[0].name);
+            self.selected_storage = Some(0);
             return;
         }
         let mut loaded = Vec::with_capacity(names.len());
+        let mut revisions = std::collections::HashMap::with_capacity(names.len());
         let mut first_load_err: Option<String> = None;
         for name in names {
-            match load_catalog(dir, &name) {
-                Ok(cat) => loaded.push(cat),
+            match load_catalog_with_revision(dir, &name) {
+                Ok((cat, revision)) => {
+                    revisions.insert(name, revision);
+                    loaded.push(cat);
+                }
                 Err(err) => {
                     if first_load_err.is_none() {
                         let err_str = err.to_string();
@@ -500,6 +512,7 @@ impl StyleManagerState {
         if !loaded.is_empty() {
             self.active_catalog.clone_from(&loaded[0].name);
             self.catalogs = loaded;
+            self.disk_revisions = revisions;
             self.selected_storage = if self.catalogs[0].styles.is_empty() {
                 None
             } else {
@@ -523,24 +536,32 @@ impl StyleManagerState {
     /// Saves the currently active catalog to `storage_dir` if configured, returning `Err` and
     /// surfacing the reason into `status_message` on disk/validation failure.
     fn try_persist_active_catalog(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
-        let Some(ref dir) = self.storage_dir else {
-            return Ok(());
-        };
-        if let Some(cat) = self.catalogs.iter().find(|c| c.name == self.active_catalog)
-            && let Err(err) = save_catalog(dir, cat)
+        if let Some(idx) = self
+            .catalogs
+            .iter()
+            .position(|c| c.name == self.active_catalog)
         {
-            let err_str = err.to_string();
-            let msg = fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            );
-            self.status_message = Some(msg.clone());
-            return Err(msg);
+            self.persist_catalog_at(idx, catalog)?;
         }
         Ok(())
+    }
+
+    fn persist_catalog_at(&mut self, idx: usize, catalog: Option<&Catalog>) -> Result<(), String> {
+        let Some(dir) = &self.storage_dir else {
+            return Ok(());
+        };
+        let cat = &self.catalogs[idx];
+        match save_catalog_checked(dir, cat, self.disk_revisions.get(&cat.name)) {
+            Ok(revision) => {
+                self.disk_revisions.insert(cat.name.clone(), revision);
+                Ok(())
+            }
+            Err(err) => {
+                let msg = catalog_save_error(catalog, &cat.name, &err);
+                self.status_message = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     /// Saves the currently active catalog to `storage_dir` if configured.
@@ -636,20 +657,9 @@ impl StyleManagerState {
         }
 
         let prev = std::mem::replace(&mut self.catalogs[cat_idx].styles[index], style);
-        if let Some(ref dir) = self.storage_dir
-            && let Err(err) = save_catalog(dir, &self.catalogs[cat_idx])
-        {
+        if let Err(err) = self.persist_catalog_at(cat_idx, catalog) {
             self.catalogs[cat_idx].styles[index] = prev;
-            let err_str = err.to_string();
-            let msg = fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            );
-            self.status_message = Some(msg.clone());
-            return Err(msg);
+            return Err(err);
         }
         Ok(())
     }
@@ -714,29 +724,16 @@ impl StyleManagerState {
             return false;
         }
         let cat = StyleCatalog::new(clean);
-        if let Some(ref dir) = self.storage_dir
-            && let Err(err) = styles_catalog::create_catalog(dir, &cat)
-        {
-            if matches!(&err, StylesCatalogError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
-            {
-                self.status_message = Some(fmt_catalog_1_opt(
-                    catalog,
-                    "dlg-styles-status-duplicate-catalog",
-                    "name",
-                    clean,
-                    &format!("Catalog '{clean}' already exists."),
-                ));
-                return false;
+        if let Some(dir) = &self.storage_dir {
+            match save_catalog_checked(dir, &cat, None) {
+                Ok(revision) => {
+                    self.disk_revisions.insert(clean.to_owned(), revision);
+                }
+                Err(err) => {
+                    self.status_message = Some(catalog_save_error(catalog, clean, &err));
+                    return false;
+                }
             }
-            let err_str = err.to_string();
-            self.status_message = Some(fmt_catalog_1_opt(
-                catalog,
-                "dlg-styles-status-save-failed",
-                "err",
-                &err_str,
-                &format!("Failed to save catalog: {err_str}"),
-            ));
-            return false;
         }
         self.catalogs.push(cat);
         clean.clone_into(&mut self.active_catalog);
@@ -766,27 +763,28 @@ impl StyleManagerState {
             return false;
         }
         let name = self.active_catalog.clone();
-        if let Some(ref dir) = self.storage_dir
-            && is_safe_catalog_name(&name)
+        if let Some(dir) = &self.storage_dir
+            && let Some(revision) = self.disk_revisions.get(&name)
+            && let Err(err) = delete_catalog_checked(dir, &name, revision)
         {
-            let path = dir.join(format!("{name}.sty"));
-            if let Err(err) = fs::remove_file(&path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                let path_disp = path.display().to_string();
+            let path_disp = dir.join(format!("{name}.sty")).display().to_string();
+            self.status_message = Some(if matches!(err, StylesCatalogError::Conflict) {
+                catalog_save_error(catalog, &name, &err)
+            } else {
                 let err_str = err.to_string();
-                self.status_message = Some(fmt_catalog_2_opt(
+                fmt_catalog_2_opt(
                     catalog,
                     "dlg-styles-status-delete-catalog-failed",
                     "path",
                     &path_disp,
-                    "error",
+                    "err",
                     &err_str,
                     &format!("Failed to delete catalog file '{path_disp}': {err_str}"),
-                ));
-                return false;
-            }
+                )
+            });
+            return false;
         }
+        self.disk_revisions.remove(&name);
         self.catalogs.retain(|c| c.name != name);
         if let Some(first) = self.catalogs.first() {
             self.active_catalog = first.name.clone();
@@ -1238,6 +1236,7 @@ fn render_catalog_group(
         let combo_w = (avail_w - btn_w * 2.0 - gap * 2.0 - 2.0).floor().max(120.0);
         ui.horizontal(|ui| {
             let mut switched_catalog: Option<String> = None;
+            let mut reload = false;
             egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
                 .width(combo_w)
                 .selected_text(&state.active_catalog)
@@ -1248,8 +1247,20 @@ fn render_catalog_group(
                             switched_catalog = Some(cat.name.clone());
                         }
                     }
+                    if state.storage_dir.is_some() {
+                        ui.separator();
+                        reload = ui
+                            .button(
+                                catalog
+                                    .get("dlg-styles-reload")
+                                    .unwrap_or("Reload catalogs"),
+                            )
+                            .clicked();
+                    }
                 });
-            if let Some(new_active) = switched_catalog {
+            if reload {
+                state.reload_catalogs_from_disk_localized(catalog);
+            } else if let Some(new_active) = switched_catalog {
                 state.active_catalog = new_active;
                 state.selected_storage = state
                     .active_catalog_ref()
@@ -2286,6 +2297,34 @@ pub fn show_styles_manager(
     action
 }
 
+fn catalog_save_error(catalog: Option<&Catalog>, name: &str, err: &StylesCatalogError) -> String {
+    match err {
+        StylesCatalogError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-duplicate-catalog",
+                "name",
+                name,
+                &format!("Catalog '{name}' already exists."),
+            )
+        }
+        StylesCatalogError::Conflict => fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-conflict",
+            "name",
+            name,
+            &format!("Catalog '{name}' changed or is busy. Reload catalogs and retry."),
+        ),
+        _ => fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-save-failed",
+            "err",
+            &err.to_string(),
+            &format!("Failed to save catalog: {err}"),
+        ),
+    }
+}
+
 fn tr_opt(catalog: Option<&Catalog>, key: &str, fallback: &str) -> String {
     catalog
         .and_then(|c| c.get(key))
@@ -2387,6 +2426,65 @@ mod tests {
             assert!(!stale.create_catalog("đẹp"));
             assert_eq!(fs::read(name).expect("case bytes"), b"other writer");
         }
+    }
+
+    #[test]
+    fn stale_catalog_update_and_delete_require_reload_even_for_equal_length_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut owner = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        assert!(owner.create_catalog("Other"));
+        assert!(owner.create_catalog("Shared"));
+        let mut style = AssStyle::default();
+        style.set_name("Alpha");
+        owner
+            .active_catalog_mut()
+            .expect("active")
+            .styles
+            .push(style.clone());
+        owner
+            .try_persist_active_catalog(None)
+            .expect("seed catalog");
+        let mut stale = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        stale.active_catalog = "Shared".into();
+        let path = dir.path().join("Shared.sty");
+        let before = fs::read(&path).expect("get bytes");
+        style.set_name("Bravo");
+        owner
+            .try_update_storage_style("Shared", 0, style.clone())
+            .expect("owner update");
+        let saved = fs::read(&path).expect("get bytes");
+        assert_eq!(before.len(), saved.len());
+        assert_ne!(before, saved);
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        style.set_name("Delta");
+        let err = stale
+            .try_update_storage_style_localized("Shared", 0, style.clone(), &vi)
+            .expect_err("stale save");
+        assert!(err.contains("Tải lại"));
+        assert_eq!(
+            stale.active_catalog_ref().expect("active").styles[0].name(),
+            "Alpha"
+        );
+        assert!(!stale.delete_active_catalog());
+        assert_eq!(fs::read(&path).expect("no stale deletion"), saved);
+        stale.reload_catalogs_from_disk_localized(&vi);
+        stale
+            .try_update_storage_style("Shared", 0, style)
+            .expect("after reload");
+        assert_ne!(fs::read(path).expect("updated"), saved);
+    }
+
+    #[test]
+    fn unsaved_default_never_replaces_or_deletes_another_writers_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        let path = dir.path().join("Default.sty");
+        fs::write(&path, b"other writer").expect("fixture");
+        assert!(state.try_persist_active_catalog(None).is_err());
+        assert!(state.create_catalog("Other"));
+        state.active_catalog = "Default".into();
+        assert!(state.delete_active_catalog());
+        assert_eq!(fs::read(path).expect("untouched"), b"other writer");
     }
 
     #[test]

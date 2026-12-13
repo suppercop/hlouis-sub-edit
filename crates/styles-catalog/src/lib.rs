@@ -21,6 +21,9 @@ pub enum StylesCatalogError {
     /// Filesystem I/O error reading or writing `.sty` catalog files.
     #[error("catalog I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Another editor is writing this catalog, or the on-disk version has changed.
+    #[error("style catalog changed or is busy; reload the catalog before retrying")]
+    Conflict,
     /// Script is missing a `[V4+ Styles]` section.
     #[error("script has no [V4+ Styles] section")]
     MissingStylesSection,
@@ -356,6 +359,22 @@ fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
 /// [`StylesCatalogError::DecodingError`] if invalid byte sequences were encountered, or
 /// [`StylesCatalogError::Io`] if the file cannot be read.
 pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, StylesCatalogError> {
+    load_catalog_with_revision(catalog_dir, name).map(|(catalog, _)| catalog)
+}
+
+/// Exact input of the parser, including BOM, encoding and styles the parser did not retain.
+/// Shared between manager snapshots without cloning the file contents.
+#[derive(Clone, Debug)]
+pub struct CatalogRevision(std::sync::Arc<[u8]>);
+
+/// Reads the catalog and its revision from the same byte buffer.
+///
+/// # Errors
+/// Returns a validation, I/O or decoding error.
+pub fn load_catalog_with_revision(
+    catalog_dir: &Path,
+    name: &str,
+) -> Result<(StyleCatalog, CatalogRevision), StylesCatalogError> {
     validate_catalog_name(name)?;
     let path = catalog_dir.join(format!("{name}.sty"));
     let bytes = fs::read(path)?;
@@ -365,53 +384,110 @@ pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, Styl
             encoding: enc.name.to_owned(),
         });
     }
-    Ok(StyleCatalog::parse_sty(name, &text))
+    Ok((
+        StyleCatalog::parse_sty(name, &text),
+        CatalogRevision(bytes.into()),
+    ))
 }
 
-/// Publishes a fully written new catalog, never replacing a pre-existing destination.
+/// Explicitly saves or replaces a catalog. Interactive editors use the checked variant.
 ///
 /// # Errors
-/// Returns an I/O error (including `AlreadyExists` for a duplicate) or a name validation error.
-pub fn create_catalog(
-    catalog_dir: &Path,
-    catalog: &StyleCatalog,
-) -> Result<(), StylesCatalogError> {
-    write_catalog(catalog_dir, catalog, false)
-}
-
-/// Explicitly saves or replaces a catalog. New storage names must use [`create_catalog`] instead.
-///
-/// # Errors
-/// Returns an I/O error or a name validation error.
+/// Returns a locking, I/O or name validation error.
 pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), StylesCatalogError> {
-    write_catalog(catalog_dir, catalog, true)
+    write_catalog(catalog_dir, catalog, WriteMode::Replace).map(drop)
+}
+
+/// Persists an editor change. No baseline means create only; otherwise the file must match
+/// the exact bytes previously loaded or saved. Returns the new baseline after publication.
+///
+/// # Errors
+/// Returns a conflict, I/O or name validation error.
+pub fn save_catalog_checked(
+    dir: &Path,
+    catalog: &StyleCatalog,
+    expected: Option<&CatalogRevision>,
+) -> Result<CatalogRevision, StylesCatalogError> {
+    write_catalog(
+        dir,
+        catalog,
+        expected.map_or(WriteMode::Create, WriteMode::Update),
+    )
+}
+
+enum WriteMode<'a> {
+    Create,
+    Update(&'a CatalogRevision),
+    Replace,
+}
+
+fn lock_catalog(dir: &Path, path: &Path) -> Result<autosave::SaveLockGuard, StylesCatalogError> {
+    autosave::SaveLockGuard::try_acquire(dir, path)
+        .map_err(std::io::Error::other)?
+        .ok_or(StylesCatalogError::Conflict)
+}
+
+fn verify_current(path: &Path, expected: &CatalogRevision) -> Result<(), StylesCatalogError> {
+    match fs::read(path) {
+        Ok(bytes) if bytes.as_slice() == expected.0.as_ref() => Ok(()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Err(StylesCatalogError::Conflict),
+    }
+}
+
+/// Removes a known catalog only while its current revision still matches.
+///
+/// # Errors
+/// Returns a conflict, I/O or name validation error.
+pub fn delete_catalog_checked(
+    dir: &Path,
+    name: &str,
+    expected: &CatalogRevision,
+) -> Result<(), StylesCatalogError> {
+    validate_catalog_name(name)?;
+    let path = dir.join(format!("{name}.sty"));
+    let _guard = lock_catalog(dir, &path)?;
+    verify_current(&path, expected)?;
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 fn write_catalog(
     catalog_dir: &Path,
     catalog: &StyleCatalog,
-    replace: bool,
-) -> Result<(), StylesCatalogError> {
+    mode: WriteMode<'_>,
+) -> Result<CatalogRevision, StylesCatalogError> {
     use std::io::Write;
     validate_catalog_name(&catalog.name)?;
     fs::create_dir_all(catalog_dir)?;
     let path = catalog_dir.join(format!("{}.sty", catalog.name));
-    // Keep the name short even for a 250-byte catalog name. The temporary file owns
+    let bytes = catalog.serialize_sty().into_bytes();
+    // Keep the file name short for 250-byte catalog names. The temporary file owns
     // cleanup only after exclusive creation succeeds; never unlink a colliding file.
     let mut tmp = tempfile::Builder::new()
         .prefix(".sty-")
         .tempfile_in(catalog_dir)?;
-    tmp.write_all(catalog.serialize_sty().as_bytes())?;
+    tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
     let tmp = tmp.into_temp_path();
-    if replace {
-        autosave::rename_replacing_with_retry(&tmp, &path)?;
-    } else {
+    let _guard = lock_catalog(catalog_dir, &path)?;
+    if matches!(mode, WriteMode::Create) {
         // One non-replacing publication, not exists()+rename. On Windows this also
         // lets the filesystem arbitrate case aliases the in-memory list cannot see.
         tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+    } else {
+        if let WriteMode::Update(expected) = mode {
+            verify_current(&path, expected)?;
+        }
+        // Clear Windows FILE_ATTRIBUTE_TEMPORARY before using the existing replace/retry path.
+        let owned = tmp.keep().map_err(|e| e.error)?;
+        if let Err(err) = autosave::rename_replacing_with_retry(&owned, &path) {
+            // Preserve the publication error even if best-effort cleanup also fails.
+            let _ = fs::remove_file(owned);
+            return Err(err.into());
+        }
     }
-    Ok(())
+    Ok(CatalogRevision(bytes.into()))
 }
 
 /// Imports styles from `incoming` (e.g. from a [`StyleCatalog`] or another `.ass` script) into
@@ -948,6 +1024,39 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\rSign\\b1}world{\\rDe
 Dialogue: 0,0:00:04.00,0:00:06.00,GhostStyle,,0,0,0,,Missing style here
 ";
         ass_core::parse_ass(raw).value
+    }
+
+    #[test]
+    fn locked_catalog_must_not_be_changed_and_deleted_catalog_must_not_be_revived() {
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("Shared.sty");
+        let mut cat = StyleCatalog::new("Shared");
+        let revision = save_catalog_checked(dir.path(), &cat, None).expect("create");
+        let original = fs::read(&path).expect("read original");
+        let guard = lock_catalog(dir.path(), &path).expect("other editor");
+        cat.styles.push(AssStyle::default());
+        assert!(matches!(
+            save_catalog_checked(dir.path(), &cat, Some(&revision)),
+            Err(StylesCatalogError::Conflict)
+        ));
+        assert!(matches!(
+            delete_catalog_checked(dir.path(), &cat.name, &revision),
+            Err(StylesCatalogError::Conflict)
+        ));
+        assert_eq!(fs::read(&path).expect("not modified"), original);
+        drop(guard);
+        delete_catalog_checked(dir.path(), &cat.name, &revision).expect("delete");
+        assert!(matches!(
+            save_catalog_checked(dir.path(), &cat, Some(&revision)),
+            Err(StylesCatalogError::Conflict)
+        ));
+        assert!(!path.exists());
+        assert!(
+            !fs::read_dir(dir.path())
+                .expect("dir")
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".sty-"))
+        );
     }
 
     #[test]
