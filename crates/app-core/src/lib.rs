@@ -9021,6 +9021,50 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 app.shell.pending_commands
             );
         }
+
+        // The chained sweep is deterministic: the same per-command line / selection trace was
+        // recorded locally and on the CI runner. Pin where it ends, so a command that silently
+        // changes lines, times or the selection is caught here instead of shifting later steps.
+        let events: Vec<String> = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .map(|e| format!("{}-{} {}", e.start().as_cs(), e.end().as_cs(), e.text()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "0-2 {\\pos(1440,1080)} 1",
+                "153-263 ne",
+                "153-453 ",
+                "453-753 ",
+                "753-863 ",
+                "753-863 ",
+                "753-863 ",
+                "753-863 Li",
+            ]
+        );
+        assert_eq!(app.shell.doc.active_line(), Some(1));
+        assert_eq!(app.shell.doc.selection(), &[1, 2, 4, 5, 6, 7]);
+
+        // PR #150 CI panic, pinned instead of left to command order: the `\pos` line active with
+        // no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+        app.close_video();
+        app.shell.dialogs.open = None;
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.execute_command("automation/motion_tracker");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.show(ui, &clock),
+        );
+        out.textures_delta.clear();
+        assert!(app.shell.pending_commands.is_empty());
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MotionTracker));
+        assert_eq!(app.shell.doc.active_line(), Some(0));
     }
 
     #[test]
