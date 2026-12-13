@@ -140,6 +140,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "user-dirs",
 ]
 
 [[package]]
@@ -328,6 +329,7 @@ dependencies = [
  "ui-style-manager",
  "ui-theme",
  "ui-video",
+ "user-dirs",
  "version-check",
  "video-geometry",
 ]
@@ -361,6 +363,7 @@ dependencies = [
  "tempfile",
  "theme",
  "ui-dialogs-extra",
+ "user-dirs",
  "windows",
 ]
 
@@ -718,6 +721,7 @@ dependencies = [
  "regex",
  "tempfile",
  "thiserror 2.0.21",
+ "user-dirs",
 ]
 
 [[package]]
@@ -1115,6 +1119,7 @@ version = "0.1.0"
 dependencies = [
  "aegisub-config",
  "criterion",
+ "user-dirs",
 ]
 
 [[package]]
@@ -1360,6 +1365,7 @@ dependencies = [
  "serde_json",
  "settings",
  "thiserror 2.0.21",
+ "user-dirs",
 ]
 
 [[package]]
@@ -2031,6 +2037,7 @@ dependencies = [
  "mkv-subs",
  "render",
  "thiserror 2.0.21",
+ "user-dirs",
 ]
 
 [[package]]
@@ -2411,6 +2418,7 @@ dependencies = [
  "ui-dialogs-extra",
  "ui-theme",
  "ui-video",
+ "user-dirs",
  "video-geometry",
  "wgpu",
  "windows-sys 0.61.2",
@@ -2903,6 +2911,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "user-dirs",
 ]
 
 [[package]]
@@ -2947,6 +2956,7 @@ dependencies = [
  "perf-metrics",
  "siphasher",
  "thiserror 2.0.21",
+ "user-dirs",
  "windows-sys 0.61.2",
 ]
 
@@ -4215,6 +4225,7 @@ dependencies = [
  "theme",
  "thiserror 2.0.21",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -4582,6 +4593,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5216,6 +5228,7 @@ dependencies = [
  "theme",
  "timing-controller",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5238,6 +5251,7 @@ dependencies = [
  "template-doctor",
  "theme",
  "ui-theme",
+ "user-dirs",
  "version-check",
 ]
 
@@ -5261,8 +5275,10 @@ dependencies = [
  "script-props",
  "styles-catalog",
  "subtitle-formats",
+ "tempfile",
  "theme",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5281,6 +5297,7 @@ dependencies = [
  "syntax-highlight",
  "theme",
  "ui-theme",
+ "user-dirs",
  "win-colour-picker",
 ]
 
@@ -5299,6 +5316,7 @@ dependencies = [
  "syntax-highlight",
  "theme",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5313,6 +5331,7 @@ dependencies = [
  "mkv-subs",
  "theme",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5330,6 +5349,7 @@ dependencies = [
  "tempfile",
  "theme",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5376,6 +5396,7 @@ dependencies = [
  "ui-style-manager",
  "ui-theme",
  "ui-video",
+ "user-dirs",
  "video-geometry",
 ]
 
@@ -5393,6 +5414,7 @@ dependencies = [
  "tempfile",
  "theme",
  "ui-theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5405,6 +5427,7 @@ dependencies = [
  "i18n-catalog",
  "settings",
  "theme",
+ "user-dirs",
 ]
 
 [[package]]
@@ -5420,6 +5443,7 @@ dependencies = [
  "playback",
  "theme",
  "ui-theme",
+ "user-dirs",
  "video-geometry",
  "visual-tools",
 ]
@@ -5507,6 +5531,10 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
+
+[[package]]
+name = "user-dirs"
+version = "0.1.0"
 
 [[package]]
 name = "utf8_iter"

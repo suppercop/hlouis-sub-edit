@@ -484,8 +484,10 @@ fn karaoke_mode_renders_syllables_boundaries_and_edits_at_100_and_200_dpi() {
 #[test]
 fn keyframe_load_error_sets_pending_error_and_status_message() {
     let mut shell = AppShell::new(ScriptFile::new_default());
-    let missing = std::env::temp_dir().join("hlouis_nonexistent_keyframes_test_999.txt");
-    let _ = fs::remove_file(&missing);
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let missing = fixture
+        .path()
+        .join("hlouis_nonexistent_keyframes_test_999.txt");
 
     let err = shell
         .open_keyframes_from_path(&missing)
@@ -495,12 +497,11 @@ fn keyframe_load_error_sets_pending_error_and_status_message() {
     assert_eq!(shell.status_message, err);
 
     // Invalid content also sets pending_error and status_message.
-    let bad = std::env::temp_dir().join("hlouis_bad_keyframes_test_999.txt");
+    let bad = fixture.path().join("hlouis_bad_keyframes_test_999.txt");
     fs::write(&bad, "not a valid keyframe format at all").expect("write bad file");
     let parse_err = shell
         .open_keyframes_from_path(&bad)
         .expect_err("invalid keyframe file must fail");
-    let _ = fs::remove_file(&bad);
     assert_eq!(shell.pending_error.as_deref(), Some(parse_err.as_str()));
     assert_eq!(shell.status_message, parse_err);
 }
@@ -509,8 +510,8 @@ fn keyframe_load_error_sets_pending_error_and_status_message() {
 fn empty_keyframe_save_returns_err_without_writing_file() {
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.headless_no_rfd = true;
-    let out = std::env::temp_dir().join("hlouis_empty_keyframes_save_test.txt");
-    let _ = fs::remove_file(&out);
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let out = fixture.path().join("hlouis_empty_keyframes_save_test.txt");
 
     let err = shell
         .save_keyframes_to_path(&out)
@@ -535,8 +536,8 @@ fn save_timecodes_writes_over_200k_frames_without_cap() {
     // Explicitly zero video_details.frame_count so save_timecodes_to_path falls back to loaded_video_frames.
     shell.video_details.frame_count = 0;
 
-    let out = std::env::temp_dir().join("hlouis_over_200k_timecodes_test.txt");
-    let _ = fs::remove_file(&out);
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let out = fixture.path().join("hlouis_over_200k_timecodes_test.txt");
 
     let written = shell
         .save_timecodes_to_path(&out)
@@ -544,7 +545,6 @@ fn save_timecodes_writes_over_200k_frames_without_cap() {
     assert_eq!(written, 200_050);
 
     let raw = fs::read_to_string(&out).expect("read saved timecodes");
-    let _ = fs::remove_file(&out);
     let data_lines = raw
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
@@ -6068,9 +6068,8 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let tmp_dir = std::env::temp_dir().join("hlouis_w17_hotkeys_cancel_test");
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-    let hk_path = tmp_dir.join("hotkey.json");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let hk_path = tmp_dir.path().join("hotkey.json");
     std::fs::write(
         &hk_path,
         r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}],"grid/tag_cycle_hiding":[{"modifiers":["Ctrl","Alt"],"key":"T"}]}}"#,
@@ -6140,7 +6139,6 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
         );
         assert!(!s.settings.unknown.contains_key("custom_hotkeys_json"));
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]

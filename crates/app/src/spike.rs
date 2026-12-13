@@ -2244,9 +2244,7 @@ fn format_cache_cap(mb: u64) -> String {
 }
 
 fn settings_file_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)?;
+    let base = user_dirs::var_dir("APPDATA").or_else(|| user_dirs::var_dir("LOCALAPPDATA"))?;
     Some(base.join("hlouis-sub-edit").join("settings.json"))
 }
 

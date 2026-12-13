@@ -12,6 +12,7 @@ ui-demo = ["dep:eframe", "dep:egui_kittest"]
 workspace = true
 
 [dependencies]
+user-dirs = { path = "../user-dirs" }
 aegisub-config = { path = "../aegisub-config" }
 align-to-video = { path = "../align-to-video" }
 ass-core = { path = "../ass-core" }
@@ -74,6 +75,8 @@ version-check = { path = "../version-check" }
 video-geometry = { path = "../video-geometry" }
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
 egui_kittest = { version = "0.38.0", features = ["wgpu"] }
 tempfile = "3"

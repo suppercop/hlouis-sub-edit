@@ -22,11 +22,10 @@ const MAIN_WINDOW_LOGO_64_RGBA: &[u8] = include_bytes!("../../../assets/icons/hl
 const CAPTION_LOGO_32_RGBA: &[u8] = include_bytes!("../../../assets/icons/hlouis-logo-32.rgba");
 
 fn settings_file_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
+    let base = user_dirs::var_dir("APPDATA")
+        .or_else(|| user_dirs::var_dir("LOCALAPPDATA"))
+        .or_else(|| user_dirs::var_dir("USERPROFILE"))
+        .or_else(|| user_dirs::var_dir("HOME"))?;
     Some(base.join("hlouis-sub-edit").join("editor-settings.json"))
 }
 

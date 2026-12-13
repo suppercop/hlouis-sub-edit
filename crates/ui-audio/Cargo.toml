@@ -21,6 +21,8 @@ timing-controller = { path = "../timing-controller" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 ass-core = { path = "../ass-core" }
 criterion.workspace = true
 egui_kittest = "0.38.0"

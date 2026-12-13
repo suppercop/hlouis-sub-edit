@@ -1181,14 +1181,13 @@ pub struct AegisubImportReport {
 #[must_use]
 pub fn detect_aegisub_config_dir() -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(std::path::PathBuf::from(appdata).join("Aegisub"));
+    if let Some(appdata) = user_dirs::var_dir("APPDATA") {
+        candidates.push(appdata.join("Aegisub"));
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        candidates.push(std::path::PathBuf::from(xdg).join("aegisub"));
+    if let Some(xdg) = user_dirs::var_dir("XDG_CONFIG_HOME") {
+        candidates.push(xdg.join("aegisub"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = std::path::PathBuf::from(home);
+    if let Some(home_path) = user_dirs::var_dir("HOME") {
         candidates.push(home_path.join(".aegisub"));
         candidates.push(
             home_path

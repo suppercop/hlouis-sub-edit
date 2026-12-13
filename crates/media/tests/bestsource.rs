@@ -70,6 +70,26 @@ fn probe_keyframes(path: &Path) -> Vec<usize> {
         .collect()
 }
 
+// After dropping both providers a Windows scanner may still hold the fixture.
+// Only retry ERROR_SHARING_VIOLATION; a persistent lock still fails the test.
+fn rename_when_unlocked(from: &Path, to: &Path) {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return,
+            Err(e)
+                if cfg!(windows)
+                    && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && start.elapsed() < std::time::Duration::from_secs(1) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => panic!("move source {} -> {}: {e}", from.display(), to.display()),
+        }
+    }
+}
+
 fn run_ffmpeg(args: &[&str]) {
     let exe = ffmpeg().expect("ffmpeg");
     let out = Command::new(exe)
@@ -1028,7 +1048,7 @@ fn instant_video_uses_packet_timing_and_reuses_verified_index_after_rename() {
     assert!(packets.agrees_with(video.time_map().expect("verified time map")));
     drop(video);
     drop(audio);
-    std::fs::rename(clip, &renamed).expect("move source");
+    rename_when_unlocked(&clip, &renamed);
     let reopened = HybridVideo::open(&renamed, &opts, &cancel, |_, _| {}).expect("cache reopen");
     assert_eq!(reopened.kind(), ProviderKind::BestSource);
     assert!(!reopened.is_indexing());

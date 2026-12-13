@@ -59,22 +59,38 @@ fn nine_by_nine_magnifier_matches_single_pixel_reads() {
         m.center_colour()
     );
 
-    // The screen may change between reads (clock, animations); retry a few times.
-    let consistent = (0..5).any(|_| {
-        let Ok(m) = magnifier_at(center, 4) else {
-            return false;
+    // Bracket single-pixel reads with two captures of the same block.
+    // If the centre is animated, try nearby blocks. Never pass without a match.
+    let offsets = [(0, 0), (-4, -4), (4, 4), (3, -2), (-4, 4), (4, -4)];
+    for (x, y) in [(0, 0), (-64, -64), (64, 64), (64, -64), (-64, 64)] {
+        let p = Point {
+            x: center.x + x,
+            y: center.y + y,
         };
-        [(0, 0), (-4, -4), (4, 4), (3, -2)].iter().all(|&(dx, dy)| {
+        let before = magnifier_at(p, 4).expect("capture before sampling");
+        if before.pixels.iter().any(Option::is_none) {
+            continue;
+        }
+        let reads = offsets.map(|(dx, dy)| {
             pixel_at(Point {
-                x: center.x + dx,
-                y: center.y + dy,
+                x: p.x + dx,
+                y: p.y + dy,
             })
-            .ok()
-            .flatten()
-                == m.at(dx, dy)
-        })
-    });
-    assert!(consistent, "magnifier and single-pixel reads disagree");
+            .expect("read pixel")
+        });
+        if before != magnifier_at(p, 4).expect("capture after sampling") {
+            continue;
+        }
+        for ((dx, dy), read) in offsets.into_iter().zip(reads) {
+            assert_eq!(
+                read,
+                before.at(dx, dy),
+                "pixel mismatch at {p:?} + ({dx}, {dy})"
+            );
+        }
+        return;
+    }
+    panic!("no stable screen block for the magnifier comparison");
 }
 
 #[test]

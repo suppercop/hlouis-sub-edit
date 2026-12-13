@@ -160,13 +160,15 @@ impl Drop for KaraTemplaterJob {
     }
 }
 
+/// `%APPDATA%\hlouis-sub-edit` (with the same fallbacks as before); a per-process temp folder in
+/// test builds (`user_dirs::TEST_ISOLATION`), so tests never touch the owner's real profile.
 fn app_user_data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|base| PathBuf::from(base).join("hlouis-sub-edit"))
+    user_dirs::var_dir("APPDATA")
+        .or_else(|| user_dirs::var_dir("LOCALAPPDATA"))
+        .or_else(|| user_dirs::var_dir("XDG_CONFIG_HOME"))
+        .or_else(|| user_dirs::var_dir("USERPROFILE"))
+        .or_else(|| user_dirs::var_dir("HOME"))
+        .map(|base| base.join("hlouis-sub-edit"))
 }
 
 fn resolve_path_token(raw: &str, user_dir: Option<&Path>, fallback: PathBuf) -> PathBuf {
@@ -8987,6 +8989,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line 2\n";
         let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
         app.shell.headless_no_rfd = true;
+        // This sweep exercises copy/paste without the desktop host.
+        assert!(app.clipboard_reader.is_none() && app.clipboard_image_writer.is_none());
         app.shell.doc.set_selection(Some(0), &[0, 1]);
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -9018,7 +9022,76 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 cmd.id,
                 app.shell.pending_commands
             );
+            // Let an off-thread Karaoke Templater / Automation macro job finish (normal frame
+            // ticks apply its result) before the next command. While its progress overlay is up
+            // `UiShell::execute_command` drops every command, so how fast this machine ran the
+            // job decided which later commands were silently skipped (PR #155 CI: Strip Tags was
+            // dropped on a slow runner and the end state differed).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.kara_templater_job.is_some()
+                || app.automation.active_runner.is_some()
+                || app.shell.auto_running_macro.is_some()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "background job started by '{}' never finished",
+                    cmd.id
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.show(ui, &clock),
+                );
+                out.textures_delta.clear();
+            }
         }
+
+        // The chained sweep is deterministic: the same per-command line / selection trace was
+        // recorded locally and on the CI runner. Pin where it ends, so a command that silently
+        // changes lines, times or the selection is caught here instead of shifting later steps.
+        let events: Vec<String> = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .map(|e| format!("{}-{} {}", e.start().as_cs(), e.end().as_cs(), e.text()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "0-2 {\\pos(1440,1080)} 1",
+                "153-263 ne",
+                "153-453 ",
+                "453-753 ",
+                "753-863 ",
+                "753-863 ",
+                "753-863 ",
+                "753-863 Li",
+            ]
+        );
+        assert_eq!(app.shell.doc.active_line(), Some(1));
+        assert_eq!(app.shell.doc.selection(), &[1, 2, 4, 5, 6, 7]);
+
+        // PR #150 CI panic, pinned instead of left to command order: the `\pos` line active with
+        // no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+        app.close_video();
+        app.shell.dialogs.open = None;
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.execute_command("automation/motion_tracker");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.show(ui, &clock),
+        );
+        out.textures_delta.clear();
+        assert_eq!(app.shell.pending_commands, Vec::<String>::new());
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MotionTracker));
+        assert_eq!(app.shell.doc.active_line(), Some(0));
     }
 
     #[test]

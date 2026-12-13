@@ -1700,10 +1700,8 @@ mod tests {
             b"second-dup-bytes"
         );
 
-        let dir = std::env::temp_dir().join("hlouis_opus56_extract_test");
-        let _ = fs::create_dir_all(&dir);
-        let extract_dest = dir.join("Dup_occ1.ttf");
-        let _ = fs::remove_file(&extract_dest);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extract_dest = dir.path().join("Dup_occ1.ttf");
 
         let hook: Arc<dyn crate::NativeFileDialogHook> = Arc::new(TestDialogHook {
             pick: Vec::new(),
@@ -1775,16 +1773,13 @@ mod tests {
                 .expect("occ 0 must remain untouched"),
             b"first-dup-bytes"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn opus_20_multi_select_attach_hook_and_request_fallbacks_work() {
-        let dir = std::env::temp_dir().join("hlouis_opus20_attach_test");
-        let _ = fs::create_dir_all(&dir);
-        let f1 = dir.join("MultiA.ttf");
-        let f2 = dir.join("MultiB.otf");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("MultiA.ttf");
+        let f2 = dir.path().join("MultiB.otf");
         fs::write(&f1, b"font-one").expect("write f1");
         fs::write(&f2, b"font-two").expect("write f2");
 
@@ -1845,7 +1840,5 @@ mod tests {
                 kind: AttachmentKind::Graphic,
             })
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

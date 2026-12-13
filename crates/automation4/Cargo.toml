@@ -11,6 +11,7 @@ lua51 = ["mlua/lua51"]
 luajit = ["mlua/luajit"]
 
 [dependencies]
+user-dirs = { path = "../user-dirs" }
 ass-core = { path = "../ass-core" }
 fancy-regex = "0.21"
 karaskel = { path = "../karaskel" }
@@ -19,6 +20,8 @@ regex = "1"
 thiserror.workspace = true
 
 [dev-dependencies]
+# Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
+user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
 tempfile = "3"
 

@@ -1565,6 +1565,14 @@ mod w14_subs_perf_tests {
     use super::*;
     use std::time::Instant;
 
+    // A single preemption can exceed 20 ms. Keep the ceiling on a fixed
+    // median of three independent runs; every run must produce the right rows.
+    fn median_time(mut run: impl FnMut() -> std::time::Duration) -> std::time::Duration {
+        let mut samples = [run(), run(), run()];
+        samples.sort_unstable();
+        samples[1]
+    }
+
     #[test]
     fn delete_range_and_indices_100k_are_linear_under_20ms() {
         let mut big = ScriptFile::new_default();
@@ -1580,35 +1588,42 @@ mod w14_subs_perf_tests {
         }
         let shared = Arc::new(big);
 
-        let mut s1 = SubsState::from_shared_script(Arc::clone(&shared));
-        assert!(s1.events.is_none(), "events slot vec must start lazy");
-        let off = s1.event_offset();
-        let t0 = Instant::now();
-        s1.delete_range(off + 1, off + 100_000)
-            .expect("delete_range");
+        let off = SubsState::from_shared_script(Arc::clone(&shared)).event_offset();
+        let range_time = median_time(|| {
+            let mut s1 = SubsState::from_shared_script(Arc::clone(&shared));
+            assert!(s1.events.is_none(), "events slot vec must start lazy");
+            let t0 = Instant::now();
+            s1.delete_range(off + 1, off + 100_000)
+                .expect("delete_range");
+            let took = t0.elapsed();
+            let s1_events = s1.events.as_deref().expect("materialized after delete");
+            assert_eq!(s1_events.len(), 100_000);
+            assert!(matches!(s1_events[0], EventSlot::Baseline(100_000)));
+            took
+        });
         assert!(
-            t0.elapsed().as_millis() < 20,
-            "100k delete_range took {:?}",
-            t0.elapsed()
+            range_time.as_millis() < 20,
+            "100k delete_range took {range_time:?} (median of 3)"
         );
-        let s1_events = s1.events.as_deref().expect("materialized after delete");
-        assert_eq!(s1_events.len(), 100_000);
-        assert!(matches!(s1_events[0], EventSlot::Baseline(100_000)));
 
-        let mut s2 = SubsState::from_shared_script(Arc::clone(&shared));
-        assert!(s2.events.is_none(), "events slot vec must start lazy");
         let del_indices: Vec<usize> = (0..100_000).map(|i| off + 1 + i * 2).collect();
-        let t1 = Instant::now();
-        s2.delete_indices(del_indices).expect("delete_indices");
+        let indices_time = median_time(|| {
+            let mut s2 = SubsState::from_shared_script(Arc::clone(&shared));
+            assert!(s2.events.is_none(), "events slot vec must start lazy");
+            let idx = del_indices.clone();
+            let t1 = Instant::now();
+            s2.delete_indices(idx).expect("delete_indices");
+            let took = t1.elapsed();
+            let s2_events = s2.events.as_deref().expect("materialized after delete");
+            assert_eq!(s2_events.len(), 100_000);
+            assert!(matches!(s2_events[0], EventSlot::Baseline(1)));
+            assert!(matches!(s2_events[1], EventSlot::Baseline(3)));
+            took
+        });
         assert!(
-            t1.elapsed().as_millis() < 20,
-            "100k delete_indices took {:?}",
-            t1.elapsed()
+            indices_time.as_millis() < 20,
+            "100k delete_indices took {indices_time:?} (median of 3)"
         );
-        let s2_events = s2.events.as_deref().expect("materialized after delete");
-        assert_eq!(s2_events.len(), 100_000);
-        assert!(matches!(s2_events[0], EventSlot::Baseline(1)));
-        assert!(matches!(s2_events[1], EventSlot::Baseline(3)));
     }
 
     #[test]
