@@ -614,8 +614,6 @@ pub struct NativeAudio {
     cancel: Arc<AtomicBool>,
     output_gen: Arc<AtomicU64>,
     hotswap_thread: Option<JoinHandle<()>>,
-    #[allow(dead_code)]
-    streaming: bool,
     priority_handle: Option<Arc<PriorityDecode>>,
     thread: Option<JoinHandle<()>>,
     loaded: Option<Loaded>,
@@ -1900,30 +1898,9 @@ impl NativeAudio {
         control: NativeAudioControl,
         cache_ram_mb: u32,
     ) -> Result<Self, String> {
-        Self::stream_with_control_and_cache(path, ctx, control, cache_ram_mb)
-    }
-
-    pub(crate) fn stream_with_control_and_cache(
-        path: &Path,
-        ctx: &egui::Context,
-        control: NativeAudioControl,
-        cache_ram_mb: u32,
-    ) -> Result<Self, String> {
         Self::stream_track_with_options(path, -1, ctx, control, cache_ram_mb, 0)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn stream_track_with_control_and_cache(
-        path: &Path,
-        track: i32,
-        ctx: &egui::Context,
-        control: NativeAudioControl,
-        cache_ram_mb: u32,
-    ) -> Result<Self, String> {
-        Self::stream_track_with_options(path, track, ctx, control, cache_ram_mb, 0)
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn stream_track_with_options(
         path: &Path,
         track: i32,
@@ -2057,7 +2034,6 @@ impl NativeAudio {
             cancel,
             output_gen,
             hotswap_thread: None,
-            streaming: stream,
             priority_handle,
             thread: Some(thread),
             loaded: None,
@@ -3686,7 +3662,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -3993,7 +3968,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -4144,7 +4118,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -4217,7 +4190,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -4511,7 +4483,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -4712,7 +4683,6 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
                 output_gen: Arc::new(AtomicU64::new(0)),
                 hotswap_thread: None,
-                streaming: false,
                 priority_handle: None,
                 thread: None,
                 loaded: Some(Loaded {
@@ -4951,7 +4921,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(loaded),
@@ -5099,7 +5068,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: None,
@@ -5220,7 +5188,6 @@ mod tests {
             cancel: Arc::clone(&cancel),
             output_gen,
             hotswap_thread: None,
-            streaming: true,
             priority_handle: Some(Arc::clone(&priority)),
             thread: Some(decode_handle),
             loaded: None,
@@ -5285,7 +5252,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -5723,7 +5689,6 @@ mod tests {
             cancel,
             output_gen,
             hotswap_thread: None,
-            streaming: true,
             priority_handle: Some(priority),
             thread: None,
             loaded: None,
@@ -5987,7 +5952,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             output_gen: Arc::new(AtomicU64::new(0)),
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
@@ -6168,7 +6132,6 @@ mod tests {
             cancel: Arc::clone(&cancel),
             output_gen,
             hotswap_thread: None,
-            streaming: false,
             priority_handle: None,
             thread: Some(worker),
             loaded: None,
