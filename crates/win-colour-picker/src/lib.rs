@@ -492,6 +492,41 @@ mod tests {
     }
 
     #[test]
+    fn magnifier_matches_single_pixel_reads_from_one_bgra_frame() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 9,
+            height: 9,
+        };
+        let left = Rect { width: 4, ..rect };
+        let right = Rect {
+            x: 4,
+            width: 5,
+            ..rect
+        };
+        let frame: Vec<u8> = (0..81u8).flat_map(|n| [n, n + 81, 200, 255]).collect();
+
+        // Cover the uniform-monitor and split-monitor decoders on identical input.
+        for monitors in [&[rect][..], &[left, right][..]] {
+            let mut pixels = Vec::new();
+            decode_into(&frame, rect, monitors, &mut pixels);
+            let m = Magnifier {
+                center: Point { x: 4, y: 4 },
+                radius: 4,
+                dpi: None,
+                pixels,
+            };
+            assert_eq!(m.pixels.len(), 81);
+            for (index, bgra) in frame.as_chunks::<4>().0.iter().enumerate() {
+                let n = i32::try_from(index).expect("9x9 pixel index");
+                let single = decode_single_pixel(bgra).expect("one BGRA pixel");
+                assert_eq!(m.at(n % 9 - 4, n / 9 - 4), Some(single), "index {n}");
+            }
+        }
+    }
+
+    #[test]
     fn decode_single_pixel_swaps_bgr_to_rgb_and_handles_short_slices() {
         assert_eq!(decode_single_pixel(&[]), None);
         assert_eq!(decode_single_pixel(&[1, 2, 3]), None);

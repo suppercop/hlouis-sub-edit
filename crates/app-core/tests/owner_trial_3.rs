@@ -76,9 +76,8 @@ fn p8_2_keyframes_aegisub_fps0_x264_xvid_load_and_close() {
     assert_eq!(hfmt, KeyframeFormat::X264Stats);
     assert_eq!(hkfs, vec![0, 25]);
 
-    let tmp_dir = std::env::temp_dir().join("hlouis_p8_kf_test");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let kf_path = tmp_dir.join("test_kf.txt");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let kf_path = tmp_dir.path().join("test_kf.txt");
     std::fs::write(&kf_path, aeg).expect("write kf");
 
     let mut app = EditorApp::new(sample_script());
@@ -94,7 +93,6 @@ fn p8_2_keyframes_aegisub_fps0_x264_xvid_load_and_close() {
     app.shell.close_keyframes();
     assert_eq!(app.shell.loaded_keyframes.len(), 0);
     assert_eq!(app.shell.audio_markers.keyframes_ms.len(), 0);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]

@@ -3219,8 +3219,10 @@ mod tests {
             },
             ..ExportOptions::default()
         };
-        let dest = std::env::temp_dir().join("hlouis_export_err_should_not_exist.ass");
-        let _ = fs::remove_file(&dest);
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let dest = fixture
+            .path()
+            .join("hlouis_export_err_should_not_exist.ass");
         let err_path = export_script_to_path(&script, &opts_bad_fps, &dest)
             .expect_err("invalid input FPS must fail export");
         assert!(err_path.contains("invalid input FPS"));
@@ -3492,8 +3494,8 @@ ScriptType: v4.00+
         )
         .value;
 
-        let tmp = std::env::temp_dir().join("hlouis_w7n_test_microdvd_export.sub");
-        let _ = fs::remove_file(&tmp);
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let tmp = fixture.path().join("hlouis_w7n_test_microdvd_export.sub");
 
         let mut init_state = ExportDialogState {
             headless_no_rfd: true,
@@ -3554,7 +3556,6 @@ ScriptType: v4.00+
         )
         .expect("write_subtitle_bytes microdvd");
         assert_eq!(exported_bytes, expected_bytes);
-        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -3914,8 +3915,8 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             vec!["filter.disabled", "filter.high", "filter.mid", "filter.low"]
         );
 
-        let dest = std::env::temp_dir().join("hlouis_export_runners_test.ass");
-        let _ = fs::remove_file(&dest);
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let dest = fixture.path().join("hlouis_export_runners_test.ass");
         let cat = Catalog::for_locale(i18n_catalog::Locale::En);
         let mut karaoke_called = false;
         let mut auto_calls: Vec<String> = Vec::new();
@@ -3959,19 +3960,16 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert_eq!(auto_calls, vec!["filter.high", "filter.mid", "filter.low"]);
         assert_eq!(summary.output_events, 6);
         let written = fs::read_to_string(&dest).expect("read exported file");
-        let _ = fs::remove_file(&dest);
         assert!(written.contains("CustomKaraokeLine"));
         assert!(written.contains("Auto:filter.high"));
         assert!(!written.contains("Auto:filter.disabled"));
 
         // Verify fallback execute_export works without custom runners too.
-        let dest_fb = std::env::temp_dir().join("hlouis_export_fallback_test.ass");
-        let _ = fs::remove_file(&dest_fb);
+        let dest_fb = fixture.path().join("hlouis_export_fallback_test.ass");
         state.filters[0].enabled = false;
         let fb_sum = state
             .execute_export(&script, &dest_fb, None, &cat)
             .expect("fallback execute_export");
-        let _ = fs::remove_file(&dest_fb);
         assert_eq!(fb_sum.output_events, 2);
     }
 
@@ -4101,8 +4099,8 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(exp.move_selected_filter(true)); // moves above FixStyles (pos 3)
         assert!(exp.move_selected_filter(true)); // moves above CleanTags (pos 2)
         let mut ran_before_clean = false;
-        let dir = std::env::temp_dir().join("hlouis_w17_export_order.ass");
-        let _ = fs::remove_file(&dir);
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let dir = fixture.path().join("hlouis_w17_export_order.ass");
         let mut auto_cb = |_id: &str, s: &mut ScriptFile| -> Result<(), String> {
             let ev_mut = s
                 .events_section_mut()
@@ -4127,7 +4125,6 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         .expect("ordered export");
         assert!(ran_before_clean);
         let written = fs::read_to_string(&dir).expect("read exported");
-        let _ = fs::remove_file(&dir);
         assert!(
             !written.contains("{}"),
             "CleanTags running AFTER reordered Automation filter must strip the injected {{}}"
