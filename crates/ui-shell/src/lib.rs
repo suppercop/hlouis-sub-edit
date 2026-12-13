@@ -982,6 +982,33 @@ impl AppShell {
         })
     }
 
+    fn tick_eye_comfort(&mut self, ctx: &egui::Context) {
+        let prefs = &self.settings.appearance;
+        if !prefs.eye_comfort_schedule_enabled
+            || prefs.eye_comfort_from_min == prefs.eye_comfort_to_min
+            || !matches!(
+                prefs.theme_mode,
+                ThemeMode::System | ThemeMode::Light | ThemeMode::Dark | ThemeMode::AquaSplash
+            )
+        {
+            return;
+        }
+
+        // Update only the live palette (including a Preferences preview), not saved settings.
+        let minute = self.effective_now_minutes();
+        self.theme
+            .sync_from_prefs(prefs, self.system_is_dark, minute);
+
+        // Wake an idle window on the next minute boundary, not 60 s after the last input.
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            60_000 - (ms % 60_000) as u64,
+        ));
+    }
+
     /// Synchronizes Edit Box & Grid spellcheck enabled state directly from `settings.spellcheck.enabled`.
     pub fn sync_spellcheck_enabled(&mut self) {
         let sc_enabled = self.settings.spellcheck.enabled;
@@ -3657,6 +3684,7 @@ impl AppShell {
         if let Some(ref sec) = second_sub {
             self.second_sub_ui.editable = sec.mode == second_sub::SecondSubMode::Editable;
         }
+        self.tick_eye_comfort(ui.ctx());
         let pal_rev = self.theme.revision();
         if self.last_theme_rev != pal_rev || !ctx_fonts_ready {
             self.theme.apply_style(ui.ctx());

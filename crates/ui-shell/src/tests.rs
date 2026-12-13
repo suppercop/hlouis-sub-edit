@@ -3776,6 +3776,80 @@ fn w14_menu_checkbox_and_icon_tick_meet_contrast_on_all_themes() {
 }
 
 #[test]
+fn w21_eye_comfort_ticks_across_midnight_after_apply_and_cancel() {
+    let mut shell = make_w14_test_shell(1);
+    shell.local_now_minutes = Some(23 * 60 + 58);
+    shell.settings.appearance.eye_comfort_from_min = 23 * 60 + 59;
+    shell.settings.appearance.eye_comfort_to_min = 1;
+    let (app, mut h) = build_w12_harness(shell);
+    app.borrow_mut().execute_command("app/options");
+    h.run();
+    h.get_by_label("Interface").click();
+    h.run_steps(8);
+    let schedule = "Schedule Eye Comfort automatically";
+    h.get_by_label(schedule).click();
+    h.run_steps(8);
+    h.get_by_label("Apply").click();
+    h.run_steps(8);
+    h.get_by_label(schedule).click();
+    h.run_steps(8);
+    assert!(
+        app.borrow()
+            .applied_settings()
+            .appearance
+            .eye_comfort_schedule_enabled
+    );
+    assert!(
+        !app.borrow()
+            .settings
+            .appearance
+            .eye_comfort_schedule_enabled
+    );
+    h.get_by_label("Cancel").click();
+    h.run_steps(8);
+    assert_eq!(app.borrow().dialogs.open, None);
+    assert_eq!(app.borrow().theme.spec(), ThemeSpec::Light);
+    let rev = app.borrow().theme.revision();
+    for (minute, active, changes) in [(1439, true, 1), (0, true, 1), (1, false, 2)] {
+        app.borrow_mut().local_now_minutes = Some(minute);
+        h.step();
+        let s = app.borrow();
+        assert_eq!(s.theme.spec().is_eye_comfort(), active, "minute {minute}");
+        assert_eq!(s.theme.revision(), rev + changes);
+        assert_eq!(s.grid.classic_light_colors, !active);
+        assert_eq!(s.settings.appearance.theme_mode, ThemeMode::Light);
+    }
+}
+
+#[test]
+fn w21_eye_comfort_idle_wake_only_for_automatic_themes() {
+    use std::time::Duration;
+
+    let mut shell = make_w14_test_shell(1);
+    shell.local_now_minutes = Some(19 * 60 + 59);
+    shell.settings.appearance.eye_comfort_schedule_enabled = true;
+    let (app, mut h) = build_w12_harness(shell);
+    h.run_steps(12);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        !delay.is_zero() && delay <= Duration::from_secs(60),
+        "{delay:?}"
+    );
+    let forced = ThemeSpec::EyeComfort {
+        base: BaseTheme::Dark,
+        strength: 73,
+    };
+    app.borrow_mut().set_theme(forced);
+    app.borrow_mut().local_now_minutes = Some(12 * 60);
+    h.run_steps(12);
+    assert_eq!(app.borrow().theme.spec(), forced);
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+}
+
+#[test]
 fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.settings.appearance.theme_mode = settings::ThemeMode::Light;
