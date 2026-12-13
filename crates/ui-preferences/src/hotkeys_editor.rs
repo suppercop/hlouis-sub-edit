@@ -438,13 +438,15 @@ impl HotkeyEditorState {
     /// `self.context` (or shadowed across contexts by [`HotkeyContext::Always`]) **before** saving.
     #[must_use]
     pub fn preview_conflict(&self, commands: &CommandRegistry) -> Option<String> {
-        let chord = self.build_chord()?;
+        self.conflicting_binding(commands).map(|(_, cmd)| cmd)
+    }
+
+    fn conflicting_binding(&self, commands: &CommandRegistry) -> Option<(HotkeyContext, String)> {
         let target = self.selected_command.as_deref().unwrap_or("");
         commands
-            .cross_context_conflicts(self.context, chord, target)
+            .cross_context_conflicts(self.context, self.build_chord()?, target)
             .into_iter()
             .next()
-            .map(|(_, cmd)| cmd)
     }
 
     /// Binds the currently selected command to the editor's chord in `self.context`.
@@ -1222,13 +1224,13 @@ pub fn show_hotkeys_editor_page(
         });
 
         // Pre-save conflict warning banner
-        if let Some(conflict_cmd) = editor.preview_conflict(commands) {
+        if let Some((conflict_ctx, conflict_cmd)) = editor.conflicting_binding(commands) {
             let need_rebuild = editor
                 .chrome_cache
                 .conflict_msg_cache
                 .as_ref()
                 .is_none_or(|c| {
-                    c.context != editor.context
+                    c.context != conflict_ctx
                         || c.mod_ctrl != editor.mod_ctrl
                         || c.mod_alt != editor.mod_alt
                         || c.mod_shift != editor.mod_shift
@@ -1240,7 +1242,7 @@ pub fn show_hotkeys_editor_page(
                 let chord_disp = editor
                     .build_chord()
                     .map_or_else(String::new, |c| format_chord(c, loc));
-                let ctx_str = editor.chrome_cache.context_str(editor.context);
+                let ctx_str = editor.chrome_cache.context_str(conflict_ctx);
                 let mut msg = String::new();
                 if !catalog.format_into(
                     "prefs-hotkeys-conflict-msg",
@@ -1264,7 +1266,7 @@ pub fn show_hotkeys_editor_page(
                     .ctx()
                     .fonts_mut(|f| f.layout_no_wrap(msg, font, Color32::PLACEHOLDER));
                 editor.chrome_cache.conflict_msg_cache = Some(ConflictMsgCache {
-                    context: editor.context,
+                    context: conflict_ctx,
                     mod_ctrl: editor.mod_ctrl,
                     mod_alt: editor.mod_alt,
                     mod_shift: editor.mod_shift,
@@ -1403,6 +1405,7 @@ pub struct StandaloneHotkeysState {
     cache_search: String,
     cached_rows: Vec<StandaloneHotkeyRow>,
     cached_conflict_count: usize,
+    cached_bindings_hash: u64,
 }
 
 impl StandaloneHotkeysState {
@@ -1456,6 +1459,7 @@ impl Default for StandaloneHotkeysState {
             cache_search: String::new(),
             cached_rows: Vec::new(),
             cached_conflict_count: 0,
+            cached_bindings_hash: 0,
         }
     }
 }
@@ -1577,13 +1581,20 @@ impl StandaloneHotkeysState {
         target_cmd: Option<&str>,
         commands: &CommandRegistry,
     ) -> Option<String> {
-        let chord = self.build_chord()?;
-        let target = target_cmd.unwrap_or("");
+        self.conflicting_binding(target_ctx, target_cmd, commands)
+            .map(|(_, cmd)| cmd)
+    }
+
+    fn conflicting_binding(
+        &self,
+        target_ctx: HotkeyContext,
+        target_cmd: Option<&str>,
+        commands: &CommandRegistry,
+    ) -> Option<(HotkeyContext, String)> {
         commands
-            .cross_context_conflicts(target_ctx, chord, target)
+            .cross_context_conflicts(target_ctx, self.build_chord()?, target_cmd.unwrap_or(""))
             .into_iter()
             .next()
-            .map(|(_, cmd)| cmd)
     }
 
     fn effective_target(&self) -> (HotkeyContext, Option<&'static str>) {
@@ -1717,6 +1728,7 @@ impl StandaloneHotkeysState {
             && self.cache_locale == Some(loc)
             && self.cache_search == self.search
             && self.cached_conflict_count == conflict_count
+            && self.cached_bindings_hash == commands.custom_bindings_hash()
         {
             return;
         }
@@ -1726,6 +1738,7 @@ impl StandaloneHotkeysState {
         self.cache_search.clear();
         self.cache_search.push_str(&self.search);
         self.cached_conflict_count = conflict_count;
+        self.cached_bindings_hash = commands.custom_bindings_hash();
         self.cached_rows.clear();
 
         let trimmed = self.search.trim();
@@ -1753,13 +1766,16 @@ impl StandaloneHotkeysState {
             active.sort_unstable_by_key(|c| c.raw_code());
             let default = commands.default_chords_for_command(ctx, cmd.id);
             let is_customized = active != default;
-            let has_conflict = !commands.conflicts().is_empty()
-                && active.iter().any(|chord| {
-                    commands
-                        .conflicts()
-                        .iter()
-                        .any(|c| c.context == ctx && c.chord == *chord)
-                });
+            // Rebinding resolves a same-context collision, not an Always shadow.
+            let has_conflict = active.iter().any(|&chord| {
+                commands
+                    .conflicts()
+                    .iter()
+                    .any(|c| c.context == ctx && c.chord == chord)
+                    || !commands
+                        .cross_context_conflicts(ctx, chord, cmd.id)
+                        .is_empty()
+            });
 
             let include = match self.filter_kind {
                 HotkeyFilterKind::All => true,
@@ -2318,12 +2334,12 @@ fn show_standalone_personalization_card(
                 // Keep long import paths in this slot; egui shows the full label on hover.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if has_cmd
-                    && let Some(conflict_cmd) = state.preview_conflict(target_ctx, target_cmd, commands)
+                    && let Some((conflict_ctx, conflict_cmd)) = state.conflicting_binding(target_ctx, target_cmd, commands)
                 {
                     let chord_disp = state
                         .build_chord()
                         .map_or_else(String::new, |c| format_chord(c, loc));
-                    let ctx_str = context_label(target_ctx, catalog);
+                    let ctx_str = context_label(conflict_ctx, catalog);
                     let mut msg = String::new();
                     if !catalog.format_into(
                         "prefs-hotkeys-conflict-msg",
@@ -2672,6 +2688,54 @@ mod tests {
             !st.capturing,
             "focusing filter must disarm hotkey capture cleanly"
         );
+    }
+
+    #[test]
+    fn standalone_hotkeys_warn_about_the_actual_conflicting_context() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut commands = CommandRegistry::new_default();
+        let catalog = Catalog::for_locale(Locale::En);
+        let mut state = StandaloneHotkeysState {
+            selected_context: Some(HotkeyContext::Always),
+            selected_row: Some((HotkeyContext::Always, "app/options")),
+            mod_ctrl: true,
+            key_name: "D".to_owned(),
+            ..Default::default()
+        };
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                show_standalone_personalization_card(ui, &mut state, &mut commands, &catalog);
+            });
+        harness.run();
+        harness.get_by_label_contains("'edit/line/split/before' in Subtitle Grid");
+    }
+
+    #[test]
+    fn standalone_hotkeys_conflicts_show_both_live_bindings_until_unshadowed() {
+        let mut commands = CommandRegistry::new_default();
+        let catalog = Catalog::for_locale(Locale::En);
+        let mut state = StandaloneHotkeysState {
+            filter_kind: HotkeyFilterKind::Conflicts,
+            ..Default::default()
+        };
+        let chord = KeyChord::from_parts(KeyChord::CTRL, "D").unwrap();
+        let always = HotkeyContext::Always;
+        let grid = HotkeyContext::SubtitleGrid;
+        commands.rebind(always, chord, "app/options");
+        assert_eq!(commands.lookup(grid, chord), Some("app/options"));
+        for (ctx, cmd) in [(always, "app/options"), (grid, "edit/line/split/before")] {
+            state.selected_context = Some(ctx);
+            state.search = cmd.to_owned();
+            state.sync_rows(&commands, &catalog);
+            assert!(state.cached_rows.iter().any(|r| r.command_id == cmd));
+        }
+
+        commands.unbind(always, chord);
+        state.sync_rows(&commands, &catalog);
+        assert!(state.cached_rows.is_empty());
+        assert_eq!(commands.lookup(grid, chord), Some("edit/line/split/before"));
     }
 
     #[test]
