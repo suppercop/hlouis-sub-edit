@@ -17,5 +17,9 @@ criterion.workspace = true
 name = "autosave"
 harness = false
 
+[[bench]]
+name = "save_lock"
+harness = false
+
 [lints]
 workspace = true
