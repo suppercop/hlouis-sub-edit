@@ -8,10 +8,10 @@ license.workspace = true
 ass-core = { path = "../ass-core" }
 autosave = { path = "../autosave" }
 thiserror.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 criterion.workspace = true
-tempfile = "3"
 
 [[bench]]
 name = "styles_catalog"

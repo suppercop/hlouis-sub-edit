@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
 use styles_catalog::{
-    ConflictPolicy, StyleCatalog, import_styles, list_catalogs, load_catalog, save_catalog,
+    ConflictPolicy, StyleCatalog, StylesCatalogError, import_styles, list_catalogs, load_catalog,
+    save_catalog,
 };
 
 /// Outcome emitted by [`show_styles_manager`].
@@ -714,8 +715,19 @@ impl StyleManagerState {
         }
         let cat = StyleCatalog::new(clean);
         if let Some(ref dir) = self.storage_dir
-            && let Err(err) = save_catalog(dir, &cat)
+            && let Err(err) = styles_catalog::create_catalog(dir, &cat)
         {
+            if matches!(&err, StylesCatalogError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+            {
+                self.status_message = Some(fmt_catalog_1_opt(
+                    catalog,
+                    "dlg-styles-status-duplicate-catalog",
+                    "name",
+                    clean,
+                    &format!("Catalog '{clean}' already exists."),
+                ));
+                return false;
+            }
             let err_str = err.to_string();
             self.status_message = Some(fmt_catalog_1_opt(
                 catalog,
@@ -2335,6 +2347,47 @@ fn fmt_catalog_1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_manager_must_not_clobber_new_or_unlisted_catalogs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut stale = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        let mut owner = StyleManagerState::with_storage_dir(dir.path().to_owned());
+        assert!(owner.create_catalog("Shared"));
+        owner
+            .active_catalog_mut()
+            .expect("active")
+            .styles
+            .push(AssStyle::default());
+        owner.try_persist_active_catalog(None).expect("owner save");
+        let target = dir.path().join("Shared.sty");
+        let original = fs::read(&target).expect("read owner bytes");
+        let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
+        assert!(!stale.create_catalog_with_catalog("Shared", Some(&vi)));
+        assert!(
+            stale
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("đã tồn tại"))
+        );
+        assert_eq!(stale.active_catalog, "Default");
+        assert_eq!(stale.catalogs.len(), 1);
+        assert_eq!(fs::read(&target).expect("after collision"), original);
+        let unlisted = dir.path().join("Unlisted.sty");
+        fs::write(&unlisted, b"unknown catalog data").expect("write fixture");
+        assert!(!stale.create_catalog("Unlisted"));
+        assert_eq!(
+            fs::read(unlisted).expect("unlisted"),
+            b"unknown catalog data"
+        );
+        #[cfg(windows)]
+        {
+            let name = dir.path().join("Đẹp.sty");
+            fs::write(&name, b"other writer").expect("case fixture");
+            assert!(!stale.create_catalog("đẹp"));
+            assert_eq!(fs::read(name).expect("case bytes"), b"other writer");
+        }
+    }
 
     #[test]
     fn delete_active_catalog_surfaces_remove_file_error_instead_of_ignoring() {

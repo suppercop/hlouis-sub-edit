@@ -368,51 +368,48 @@ pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, Styl
     Ok(StyleCatalog::parse_sty(name, &text))
 }
 
-/// Writes `catalog` to `<catalog.name>.sty` inside `catalog_dir` (creating `catalog_dir` if
-/// needed).
+/// Publishes a fully written new catalog, never replacing a pre-existing destination.
 ///
 /// # Errors
-/// Returns [`StylesCatalogError::InvalidTargetName`] if `catalog.name` is invalid, or
-/// [`StylesCatalogError::Io`] if directory creation or writing fails.
+/// Returns an I/O error (including `AlreadyExists` for a duplicate) or a name validation error.
+pub fn create_catalog(
+    catalog_dir: &Path,
+    catalog: &StyleCatalog,
+) -> Result<(), StylesCatalogError> {
+    write_catalog(catalog_dir, catalog, false)
+}
+
+/// Explicitly saves or replaces a catalog. New storage names must use [`create_catalog`] instead.
+///
+/// # Errors
+/// Returns an I/O error or a name validation error.
 pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), StylesCatalogError> {
+    write_catalog(catalog_dir, catalog, true)
+}
+
+fn write_catalog(
+    catalog_dir: &Path,
+    catalog: &StyleCatalog,
+    replace: bool,
+) -> Result<(), StylesCatalogError> {
     use std::io::Write;
-    static CAT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     validate_catalog_name(&catalog.name)?;
     fs::create_dir_all(catalog_dir)?;
     let path = catalog_dir.join(format!("{}.sty", catalog.name));
-    let seq = CAT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let short_stem = if catalog.name.len() > 160 {
-        let mut cut = 64.min(catalog.name.len());
-        while cut > 0 && !catalog.name.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &catalog.name[..cut]
+    // Keep the name short even for a 250-byte catalog name. The temporary file owns
+    // cleanup only after exclusive creation succeeds; never unlink a colliding file.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".sty-")
+        .tempfile_in(catalog_dir)?;
+    tmp.write_all(catalog.serialize_sty().as_bytes())?;
+    tmp.as_file().sync_all()?;
+    let tmp = tmp.into_temp_path();
+    if replace {
+        autosave::rename_replacing_with_retry(&tmp, &path)?;
     } else {
-        catalog.name.as_str()
-    };
-    let tmp = catalog_dir.join(format!(
-        ".{}.sty.tmp-{}-{seq}",
-        short_stem,
-        std::process::id()
-    ));
-    let bytes = catalog.serialize_sty();
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(bytes.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(StylesCatalogError::Io(err));
-    }
-    if let Err(err) = autosave::rename_replacing_with_retry(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(StylesCatalogError::Io(err));
+        // One non-replacing publication, not exists()+rename. On Windows this also
+        // lets the filesystem arbitrate case aliases the in-memory list cannot see.
+        tmp.persist_noclobber(&path).map_err(|e| e.error)?;
     }
     Ok(())
 }
