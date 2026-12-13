@@ -4405,7 +4405,7 @@ fn second_column_repaints_same_time_style_change_and_undo() {
         ev.set_style_str(style);
         state.sync_row(0, ev);
         second.sync_main_classes_from(state.model.line_class_index());
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 220.0))),
                 ..Default::default()
@@ -4424,6 +4424,7 @@ fn second_column_repaints_same_time_style_change_and_undo() {
                 });
             },
         );
+        output.textures_delta.clear();
         let mut texts = Vec::new();
         for cs in &output.shapes {
             flatten_grid_texts(&cs.shape, &mut texts);
