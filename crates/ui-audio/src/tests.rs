@@ -7056,7 +7056,19 @@ fn w19_a05_oversize_gpu_view_activates_background_spectrum() {
     let provider = DynamicSpectrumProvider {
         sample_rate: 48_000.into(),
         has_background: true.into(),
-        reader: Arc::new(|_, count, out| out.resize(count, 0)),
+        reader: Arc::new(|start, count, out| {
+            // 1 kHz only beyond the last tile the old callback could upload (~27.3 s).
+            out.clear();
+            out.extend((start..start + count).map(|i| {
+                if i < 48_000 * 27 + 24_000 {
+                    0
+                } else if i % 48 < 24 {
+                    16_000
+                } else {
+                    -16_000
+                }
+            }));
+        }),
     };
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(
@@ -7079,8 +7091,26 @@ fn w19_a05_oversize_gpu_view_activates_background_spectrum() {
         },
     );
     out.textures_delta.clear();
+    assert_eq!(state.gpu_tile_worker.hi_pending_count(), 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let frame = loop {
+        if let Some(frame) = state.spectrum_worker.poll_latest() {
+            break frame;
+        }
+        assert!(
+            state.spectrum_worker.busy() && std::time::Instant::now() < deadline,
+            "Over-budget GPU planning must not suppress CPU spectrum rendering"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(frame.key.end_ms, state.viewport.visible_range_ms().end_ms);
+    let width = frame.image.resolution()[0];
     assert!(
-        state.spectrum_worker.busy() || state.texture.is_some(),
-        "Over-budget GPU planning must not suppress CPU spectrum rendering"
+        frame
+            .image
+            .pixels()
+            .chunks_exact(width)
+            .any(|row| row[width - 1] != row[0]),
+        "the rightmost column must show the tone, not silence"
     );
 }

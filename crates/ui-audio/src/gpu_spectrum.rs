@@ -22,6 +22,35 @@ const DEFAULT_GPU_TILE_BYTES: usize = spectrum::GPU_TILE_COLS * spectrum::GPU_TI
 const MAX_CACHED_GPU_BYTES: usize = MAX_CACHED_GPU_TILES * DEFAULT_GPU_TILE_BYTES;
 const MAX_INTRA_FRAME_GPU_BYTES: usize = MAX_INTRA_FRAME_GPU_TILES * DEFAULT_GPU_TILE_BYTES;
 
+/// The panel invalidates the tile LRU on quality changes, so each resident tile
+/// costs the same number of bytes, regardless of zoom level.
+pub(super) fn frame_tile_limit(tile_bytes: usize) -> usize {
+    MAX_INTRA_FRAME_GPU_TILES.min(MAX_INTRA_FRAME_GPU_BYTES / tile_bytes)
+}
+
+pub(super) fn draws_fit_frame(draws: &[GpuTileDraw], limit: usize) -> bool {
+    if draws.len() <= limit {
+        return true;
+    }
+    // Ordered by time: within each bucket a tile index can only increase.
+    // Shared parent slices count once, even when finer slices interrupt them.
+    let mut last = [None; 13]; // spectrum zoom buckets 0..=12
+    let mut unique = 0;
+    for d in draws {
+        let key = d.tile.key;
+        let Some(slot) = last.get_mut(usize::from(key.zoom_bucket)) else {
+            return false;
+        };
+        if slot.replace(key.tile_idx) != Some(key.tile_idx) {
+            unique += 1;
+            if unique > limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// One visible tile slice to be drawn by [`SpectrumGpuCallback`].
 #[derive(Clone)]
 pub struct GpuTileDraw {
