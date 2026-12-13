@@ -718,6 +718,7 @@ err-unable-load-subtitle = Unable to load subtitle file.
 err-mkv-no-tracks-imported = no tracks imported
 err-invalid-srt = Not a valid SubRip (.srt) file: no subtitle timestamps found.
 err-invalid-ass = Not a valid ASS subtitle file.
+err-encoding-preview-changed = This file changed while you were choosing an encoding. Reopen it to load the latest version.
 err-invalid-ass-ssa = Not a valid ASS/SSA subtitle file.
 err-microdvd-no-fps = MicroDVD file has no FPS header; please choose a framerate
 err-no-second-subtitle = no second subtitle is open

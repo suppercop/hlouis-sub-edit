@@ -718,6 +718,7 @@ err-unable-load-subtitle = Không thể tải tệp phụ đề.
 err-mkv-no-tracks-imported = không có rãnh phụ đề nào được nhập
 err-invalid-srt = Không phải tệp SubRip (.srt) hợp lệ: không tìm thấy mốc thời gian phụ đề.
 err-invalid-ass = Không phải tệp phụ đề ASS hợp lệ.
+err-encoding-preview-changed = Tệp đã thay đổi trong khi bạn chọn bảng mã. Hãy mở lại tệp để tải bản mới nhất.
 err-invalid-ass-ssa = Không phải tệp phụ đề ASS/SSA hợp lệ.
 err-microdvd-no-fps = Tệp MicroDVD không có tiêu đề FPS; vui lòng chọn tốc độ khung hình
 err-no-second-subtitle = chưa mở tệp phụ đề thứ hai

@@ -298,6 +298,50 @@ fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
         .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)))
 }
 
+/// A path can be replaced while the dialog is open. The preview and its stamp must
+/// come from one handle, not from two lookups on opposite sides of the dialog.
+fn read_charset_snapshot(path: &Path) -> Result<(Vec<u8>, DiskStamp), AppError> {
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    let stamp = DiskStamp::from_metadata(&meta);
+    Ok((bytes, stamp))
+}
+
+fn show_charset_preview(
+    app: &mut EditorApp,
+    path: &Path,
+    bytes: Vec<u8>,
+    stamp: DiskStamp,
+    detected: &str,
+) {
+    app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
+    app.shell.choose_encoding =
+        ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, detected);
+    app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+}
+
+pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
+    let (bytes, stamp) = read_charset_snapshot(path)?;
+    let inspection = inspect_charset(&bytes);
+    show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
+    Ok(())
+}
+
+fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, AppError> {
+    if let Some((preview_path, stamp)) = app.pending_encoding_stamp.take()
+        && preview_path == path
+        && stamp == DiskStamp::from_metadata(&fs::metadata(path)?)
+    {
+        return Ok(stamp);
+    }
+    let key = "err-encoding-preview-changed";
+    Err(AppError::Document(
+        app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+    ))
+}
+
 fn open_with_charset_inspection(
     app: &mut EditorApp,
     path: &Path,
@@ -349,10 +393,7 @@ fn open_with_charset_inspection(
         }
     }
     if !inspection.is_certain {
-        app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
-        app.shell.choose_encoding =
-            ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
-        app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+        show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
         let msg = app.fmt_msg(
             "status-uncertain-encoding",
             &[("encoding", inspection.detected.name)],
@@ -390,11 +431,7 @@ pub fn open_subtitle_with_charset_check(
     app: &mut EditorApp,
     path: &Path,
 ) -> Result<bool, AppError> {
-    let mut file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    let stamp = DiskStamp::from_metadata(&meta);
+    let (bytes, stamp) = read_charset_snapshot(path)?;
     app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): reject NUL-containing
     // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
@@ -797,25 +834,9 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 normalize_encoding_label(&app.shell.choose_encoding.selected_encoding).to_owned()
             };
             let has_bom = decoded_text.starts_with('\u{FEFF}');
-            let result = match app.pending_encoding_stamp.take() {
-                Some((stamped_path, stamp)) if stamped_path == path => {
-                    load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
-                }
-                _ => {
-                    let stamp = fs::metadata(&path).map(|m| DiskStamp::from_metadata(&m));
-                    match stamp {
-                        Ok(st) => load_with_stamp_meta(
-                            app,
-                            &path,
-                            &decoded_text,
-                            st,
-                            &chosen_enc,
-                            has_bom,
-                        ),
-                        Err(e) => Err(AppError::from(e)),
-                    }
-                }
-            };
+            let result = checked_preview_stamp(app, &path).and_then(|stamp| {
+                load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
+            });
             if let Err(err) = result {
                 crate::file_menu::show_error_loading_modal(app, &err.to_string());
             } else {
@@ -831,6 +852,9 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 app.shell.status_message = msg;
             }
         }
+    } else if app.shell.dialogs.open != Some(ActiveDialog::ChooseEncoding) {
+        // Cancel/Escape/window close never enqueue a confirmation.
+        app.pending_encoding_stamp = None;
     }
 }
 

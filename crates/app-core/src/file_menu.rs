@@ -34,8 +34,7 @@ use subtitle_formats::{
 };
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
-    AttachmentKind, ChooseEncodingState, FontsCollectorMode, FontsLogLine,
-    build_attach_many_command, inspect_charset,
+    AttachmentKind, FontsCollectorMode, FontsLogLine, build_attach_many_command,
 };
 use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
 
@@ -1618,11 +1617,7 @@ pub(crate) fn run_file_menu_host_command(
                 "dlg-pick-open-subtitles",
                 "Open subtitles",
             ) {
-                let bytes = fs::read(&path)?;
-                let inspection = inspect_charset(&bytes);
-                app.shell.choose_encoding =
-                    ChooseEncodingState::from_bytes(path, bytes, inspection.detected.name);
-                app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+                crate::dialogs_extra_bridge::choose_subtitle_encoding(app, &path)?;
             }
         }
         "subtitle/open/recent" => {
