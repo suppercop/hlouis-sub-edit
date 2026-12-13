@@ -136,3 +136,77 @@ fn zero_alloc_steady_frame_preferences_general() {
         "show_preferences_dialog allocated {per_frame}/frame ({total_dialog_allocs} over {frames} frames); expected <= 16"
     );
 }
+
+/// W21: the Interface page at a narrow page width (the 720×520 bench size, where its two
+/// columns stack) must stay on the zero-alloc fast path instead of the egui widget path
+/// (fails on a5be410: no cached galleys, rebuilt every frame).
+#[test]
+fn zero_alloc_steady_frame_preferences_interface_narrow() {
+    let mut state = PreferencesDialogState::default();
+    state.active_page = PrefsPage::InterfaceColours;
+    let mut settings = AppSettings::default();
+    let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+    let mut commands = CommandRegistry::new_default();
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+
+    let raw = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(720.0, 520.0),
+        )),
+        ..Default::default()
+    };
+
+    let mut baseline_galleys = Vec::new();
+    for _ in 0..4 {
+        let mut out = ctx.run_ui(raw(), |ui| {
+            let _ = show_preferences_dialog(
+                ui,
+                &mut state,
+                &mut settings,
+                &mut theme_ctl,
+                &mut commands,
+                &cat,
+            );
+        });
+        collect_galley_ptrs(&out.shapes, &mut baseline_galleys);
+        out.textures_delta.clear();
+    }
+    assert!(
+        !baseline_galleys.is_empty(),
+        "expected rendered text galleys in the Interface page"
+    );
+
+    let mut frame_galleys = Vec::new();
+    let mut total_dialog_allocs = 0usize;
+    let frames = 50usize;
+    for _ in 0..frames {
+        let mut out = ctx.run_ui(raw(), |ui| {
+            let before = allocs();
+            let _ = std::hint::black_box(show_preferences_dialog(
+                ui,
+                &mut state,
+                &mut settings,
+                &mut theme_ctl,
+                &mut commands,
+                &cat,
+            ));
+            total_dialog_allocs += allocs() - before;
+        });
+        collect_galley_ptrs(&out.shapes, &mut frame_galleys);
+        assert_eq!(
+            frame_galleys, baseline_galleys,
+            "Interface page rebuilt a galley on a steady frame"
+        );
+        out.textures_delta.clear();
+    }
+    let per_frame = total_dialog_allocs / frames;
+    // Same as main (7/frame): only the rows that do not fit stack, so the page still fits this
+    // 520 pt panel and no ScrollArea (6 more allocations per frame) is created.
+    assert!(
+        per_frame <= 7,
+        "Interface page allocated {per_frame}/frame ({total_dialog_allocs} over {frames} frames); expected <= 7"
+    );
+}
