@@ -1,4 +1,4 @@
-//! Full 6-page non-scrolling Aegisub-style Preferences dialog (`egui 0.37`) bound to
+//! Full 6-page responsive Aegisub-style Preferences dialog bound to
 //! [`settings::AppSettings`] and [`aegisub_config`], featuring smart Aegisub conflict scanning
 //! (`config.json` + sibling `hotkey.json`) and live theme / Eye Comfort preview.
 
@@ -322,6 +322,9 @@ impl ChromeGalleyCache {
         self.numeric_galley_fmt(ui, slot, value, false)
     }
 }
+
+/// Preferred minimum in logical points, clamped to the app viewport by the modal.
+pub const PREFERENCES_MIN_SIZE: Vec2 = Vec2::new(620.0, 380.0);
 
 /// Valid range for `AdvancedPrefs::log_max_entries` (mirrors `settings::AppSettings::validate_and_clamp`).
 pub const LOG_MAX_ENTRIES_RANGE: std::ops::RangeInclusive<usize> = 100..=500_000;
@@ -1787,89 +1790,105 @@ pub fn show_preferences_dialog(
             pal.cyber_header_accent.a = a;
             pal
         });
-        ui.horizontal(|ui| {
-            let ChromeGalleyCache {
-                ref sidebar,
-                ref mut sidebar_settled_page,
-                ref mut shapes_buf,
-                ..
-            } = state.chrome_cache;
-            if let Some(sidebar) = sidebar.as_ref() {
-                let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                show_sidebar_strip(
-                    ui,
-                    sidebar,
-                    &mut state.active_page,
-                    just_opened,
-                    sidebar_settled_page,
-                    shapes_buf,
-                    has_accesskit,
-                    pal,
-                    ppp,
-                );
-            }
-
-            ui.separator();
-
-            ui.vertical(|ui| {
-                ui.set_min_width(480.0);
-                match state.active_page {
-                    PrefsPage::General => {
-                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        if show_general_page(
-                            ui,
-                            state,
-                            settings,
-                            commands,
-                            pal,
-                            ppp,
-                            catalog,
-                            has_accesskit,
-                            any_popup_open,
-                        ) {
-                            apply_live_theme(state, ui, settings, theme_ctl);
-                        }
-                    }
-                    PrefsPage::Audio => {
-                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        pages::show_audio_page(ui, settings, pal, catalog);
-                    }
-                    PrefsPage::Video => {
-                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        pages::show_video_page(ui, settings, pal, catalog);
-                    }
-                    PrefsPage::InterfaceColours => {
-                        pages::show_interface_page(
-                            ui,
-                            state,
-                            settings,
-                            theme_ctl,
-                            catalog,
-                            ppp,
-                            has_accesskit,
-                            any_popup_open,
-                        );
-                    }
-                    PrefsPage::Hotkeys => {
-                        hotkeys_editor::show_hotkeys_editor_page(
-                            ui,
-                            &mut state.hotkey_filter,
-                            &mut state.hotkey_editor,
-                            commands,
-                            catalog,
-                        );
-                    }
-                    PrefsPage::Spelling => {
-                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        pages::show_spelling_page(ui, state, settings, pal, catalog);
-                    }
-                    PrefsPage::Advanced => {
-                        let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                        pages::show_advanced_page(ui, state, settings, pal, catalog);
-                    }
+        // Leave the sidebar and actions reachable while only the selected page scrolls.
+        // Footer: two 6 pt gaps, a separator, three item gaps and the 27 pt button row.
+        let body_h = (ui.available_height() - 45.0 - 4.0 * ui.spacing().item_spacing.y).max(0.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), body_h),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                let ChromeGalleyCache {
+                    ref sidebar,
+                    ref mut sidebar_settled_page,
+                    ref mut shapes_buf,
+                    ..
+                } = state.chrome_cache;
+                if let Some(sidebar) = sidebar.as_ref() {
+                    let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                    show_sidebar_strip(
+                        ui,
+                        sidebar,
+                        &mut state.active_page,
+                        just_opened,
+                        sidebar_settled_page,
+                        shapes_buf,
+                        has_accesskit,
+                        pal,
+                        ppp,
+                    );
                 }
-            });
-        });
+
+                ui.separator();
+
+                ui.vertical(|ui| {
+                    let page = state.active_page;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("prefs_body", page as u8))
+                        .max_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match page {
+                            PrefsPage::General => {
+                                let pal =
+                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                                if show_general_page(
+                                    ui,
+                                    state,
+                                    settings,
+                                    commands,
+                                    pal,
+                                    ppp,
+                                    catalog,
+                                    has_accesskit,
+                                    any_popup_open,
+                                ) {
+                                    apply_live_theme(state, ui, settings, theme_ctl);
+                                }
+                            }
+                            PrefsPage::Audio => {
+                                let pal =
+                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                                pages::show_audio_page(ui, settings, pal, catalog);
+                            }
+                            PrefsPage::Video => {
+                                let pal =
+                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                                pages::show_video_page(ui, settings, pal, catalog);
+                            }
+                            PrefsPage::InterfaceColours => {
+                                pages::show_interface_page(
+                                    ui,
+                                    state,
+                                    settings,
+                                    theme_ctl,
+                                    catalog,
+                                    ppp,
+                                    has_accesskit,
+                                    any_popup_open,
+                                );
+                            }
+                            PrefsPage::Hotkeys => {
+                                hotkeys_editor::show_hotkeys_editor_page(
+                                    ui,
+                                    &mut state.hotkey_filter,
+                                    &mut state.hotkey_editor,
+                                    commands,
+                                    catalog,
+                                );
+                            }
+                            PrefsPage::Spelling => {
+                                let pal =
+                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                                pages::show_spelling_page(ui, state, settings, pal, catalog);
+                            }
+                            PrefsPage::Advanced => {
+                                let pal =
+                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                                pages::show_advanced_page(ui, state, settings, pal, catalog);
+                            }
+                        });
+                });
+            },
+        );
 
         let footer_pal = theme_ctl.palette();
         let ChromeGalleyCache {
@@ -2655,6 +2674,8 @@ fn show_two_col_general_group<const ROWS: usize>(
     let title_h = title_galley.map_or(14.0, |g| g.size().y.clamp(12.0, 32.0));
     let top_pad = (title_h + 4.0).ceil();
 
+    let avail = ui.available_rect_before_wrap();
+    let stacked = col0_nat + col_gap + col1_nat + 16.0 > avail.width();
     let mut row_ys_rel = [0.0_f32; ROWS];
     let mut inner_h = 0.0_f32;
     for r in 0..ROWS {
@@ -2663,30 +2684,42 @@ fn show_two_col_general_group<const ROWS: usize>(
         }
         row_ys_rel[r] = inner_h;
         inner_h += row_hs[r];
+        if stacked {
+            inner_h += row_hs[r] + gap_y;
+        }
     }
-
-    let avail = ui.available_rect_before_wrap();
-    let min_inner_w = title_w.max(col0_nat + col_gap + col1_nat);
+    let min_inner_w = title_w.max(if stacked {
+        col0_nat.max(col1_nat)
+    } else {
+        col0_nat + col_gap + col1_nat
+    });
     let outer_w = if ui.is_sizing_pass() || !avail.right().is_finite() {
         min_inner_w + 16.0
     } else {
         avail.width().max(min_inner_w + 16.0)
     };
-    let inner_w = outer_w - 16.0;
-    let half_w = (inner_w - col_gap) * 0.5;
-    let col0_w = if col1_nat > half_w && col0_nat + col_gap + col1_nat <= inner_w {
-        col0_nat.max(inner_w - col_gap - col1_nat).min(half_w)
-    } else {
-        half_w.max(col0_nat)
-    };
+    let free = outer_w - 16.0 - col_gap;
+    let col0_w = (free * 0.5).min(free - col1_nat).max(col0_nat);
     let outer_size = Vec2::new(outer_w, top_pad + inner_h + 8.0);
     let col0_off = 8.0_f32;
     let col1_off = 8.0 + col0_w + col_gap;
 
     let cell_origin = |outer_min: egui::Pos2, r: usize, c: usize| -> egui::Pos2 {
         egui::pos2(
-            outer_min.x + if c == 0 { col0_off } else { col1_off },
-            outer_min.y + top_pad + row_ys_rel[r],
+            outer_min.x
+                + if c == 0 || stacked {
+                    col0_off
+                } else {
+                    col1_off
+                },
+            outer_min.y
+                + top_pad
+                + row_ys_rel[r]
+                + if c == 1 && stacked {
+                    row_hs[r] + gap_y
+                } else {
+                    0.0
+                },
         )
     };
 
@@ -2698,7 +2731,9 @@ fn show_two_col_general_group<const ROWS: usize>(
         let clicked = group_resp.clicked()
             || (!group_resp.dragged()
                 && fallback_click_pos.is_some_and(|pos| {
-                    outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                    outer_rect.contains(pos)
+                        && ui.clip_rect().contains(pos)
+                        && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
                 }));
         let dragging = group_resp.dragged() || group_resp.is_pointer_button_down_on();
         let drag_delta = if dragging {
@@ -2710,12 +2745,11 @@ fn show_two_col_general_group<const ROWS: usize>(
         let mut hovered_rc: Option<(usize, usize)> = None;
         if let Some(pos) = hover_pos {
             for r in 0..ROWS {
-                let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
-                if pos.y < ry || pos.y > ry + row_hs[r] {
-                    continue;
-                }
                 for c in 0..2 {
                     let origin = cell_origin(outer_rect.min, r, c);
+                    if pos.y < origin.y || pos.y > origin.y + row_hs[r] {
+                        continue;
+                    }
                     let rh = row_hs[r];
                     let bsz = box_sizes[r][c];
                     let hit = match &grid[r][c] {
@@ -2768,12 +2802,11 @@ fn show_two_col_general_group<const ROWS: usize>(
             };
             if let Some(pos) = act_pos {
                 for r in 0..ROWS {
-                    let ry = outer_rect.min.y + top_pad + row_ys_rel[r];
-                    if pos.y < ry || pos.y > ry + row_hs[r] {
-                        continue;
-                    }
                     for c in 0..2 {
                         let origin = cell_origin(outer_rect.min, r, c);
+                        if pos.y < origin.y || pos.y > origin.y + row_hs[r] {
+                            continue;
+                        }
                         let rh = row_hs[r];
                         let bsz = box_sizes[r][c];
                         let sz_c = cell_sizes[r][c];

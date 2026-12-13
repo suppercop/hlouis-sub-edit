@@ -5273,6 +5273,7 @@ impl AppShell {
                 self.refresh_hlouis_clean_preview_if_needed();
             }
             let min_size = match active_dlg {
+                ActiveDialog::Preferences => ui_preferences::PREFERENCES_MIN_SIZE,
                 ActiveDialog::Hotkeys => egui::Vec2::new(720.0, 500.0),
                 ActiveDialog::StyleEditor => egui::Vec2::new(600.0, 360.0),
                 ActiveDialog::MkvImport => egui::Vec2::new(480.0, 300.0),

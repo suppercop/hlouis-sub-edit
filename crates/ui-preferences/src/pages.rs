@@ -1,6 +1,4 @@
-//! Pages 2–6 of the 6-page non-scrolling Preferences dialog (`Audio`, `Video`, `Interface`,
-//! `Spelling`, and `Advanced`), keeping zero per-frame allocations on cached controls and
-//! zero outer scrollbars across all pages.
+//! Preferences pages 2–6. The dialog owns scrolling and keeps the action bar in view.
 
 use crate::{
     PreferencesDialogState, apply_live_theme, cyber_card_bg_shape, fast_checkbox,
@@ -151,7 +149,7 @@ fn two_col_group(
 }
 
 // ---------------------------------------------------------------------------
-// Page 2: Audio (non-scrolling 2-column layout)
+// Page 2: Audio (wrapping 2-column layout)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
@@ -168,7 +166,7 @@ pub(crate) fn show_audio_page(
         .get("prefs-audio-section-display")
         .unwrap_or("Audio & Spectrum Mode");
     two_col_group(ui, palette, sec_display, |left, right| {
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-lead-in")
@@ -177,7 +175,7 @@ pub(crate) fn show_audio_page(
             ui.add(DragValue::new(&mut settings.audio.lead_in_ms).range(0..=10_000))
                 .labelled_by(lbl.id);
         });
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-lead-out")
@@ -187,7 +185,7 @@ pub(crate) fn show_audio_page(
                 .labelled_by(lbl.id);
         });
 
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-cutoff")
@@ -196,7 +194,7 @@ pub(crate) fn show_audio_page(
             ui.add(DragValue::new(&mut settings.audio.spectrum_cutoff).range(0..=24_000))
                 .labelled_by(lbl.id);
         });
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-spectrum-scheme")
@@ -245,7 +243,7 @@ pub(crate) fn show_audio_page(
                 .labelled_by(lbl.id);
         });
 
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-quality")
@@ -304,7 +302,7 @@ pub(crate) fn show_audio_page(
                 .get("prefs-audio-smart-timing")
                 .unwrap_or("Smart timing"),
         );
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-timing-default-dur")
@@ -340,7 +338,7 @@ pub(crate) fn show_audio_page(
                 .unwrap_or("Auto-snap to neighbouring line boundaries"),
         );
 
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-snap-dist")
@@ -369,7 +367,7 @@ pub(crate) fn show_audio_page(
                 .unwrap_or("Enable Medusa numpad hotkeys"),
         );
 
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-audio-inactive-lines")
@@ -462,7 +460,7 @@ pub(crate) fn show_audio_page(
 }
 
 // ---------------------------------------------------------------------------
-// Page 3: Video (non-scrolling 2-column layout; Cache & Indexing moved to Advanced)
+// Page 3: Video (wrapping 2-column layout; Cache & Indexing moved to Advanced)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
@@ -479,7 +477,7 @@ pub(crate) fn show_video_page(
         .get("prefs-video-section-playback")
         .unwrap_or("Playback & Viewport");
     two_col_group(ui, palette, sec_playback, |left, right| {
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-default-zoom")
@@ -519,7 +517,7 @@ pub(crate) fn show_video_page(
                 .response
                 .labelled_by(lbl.id);
         });
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-fast-jump")
@@ -548,7 +546,7 @@ pub(crate) fn show_video_page(
                 .get("prefs-video-vis-hover-only")
                 .unwrap_or("Show visual tools toolbar only when hovering video"),
         );
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-screenshot-path")
@@ -580,70 +578,61 @@ pub(crate) fn show_video_page(
         .get("prefs-video-section-script")
         .unwrap_or("Script Resolution & Capture");
     cyber_card_group_box(ui, palette, sec_script, |ui| {
-        let col_gap = 12.0_f32;
-        let inner_w = ui.available_width().max(280.0);
-        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
-                ui.checkbox(
-                    &mut settings.video.use_first_video_res,
+        ui.checkbox(
+            &mut settings.video.use_first_video_res,
+            catalog
+                .get("prefs-video-use-first-res")
+                .unwrap_or("Match new script resolution to first opened video"),
+        );
+        ui.add_enabled_ui(!settings.video.use_first_video_res, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let lbl = ui.label(
                     catalog
-                        .get("prefs-video-use-first-res")
-                        .unwrap_or("Match new script resolution to first opened video"),
+                        .get("prefs-video-default-res")
+                        .unwrap_or("Default script resolution:"),
                 );
-            });
-            ui.add_space(col_gap);
-            ui.add_enabled_ui(!settings.video.use_first_video_res, |ui| {
-                ui.horizontal(|ui| {
-                    let lbl = ui.label(
-                        catalog
-                            .get("prefs-video-default-res")
-                            .unwrap_or("Default script resolution:"),
+                let rx = ui
+                    .add(DragValue::new(&mut settings.video.default_res_x).range(64..=16_384))
+                    .labelled_by(lbl.id);
+                rx.widget_info(|| {
+                    let mut info = egui::WidgetInfo::drag_value(
+                        !settings.video.use_first_video_res,
+                        f64::from(settings.video.default_res_x),
                     );
-                    let rx = ui
-                        .add(DragValue::new(&mut settings.video.default_res_x).range(64..=16_384))
-                        .labelled_by(lbl.id);
-                    rx.widget_info(|| {
-                        let mut info = egui::WidgetInfo::drag_value(
-                            !settings.video.use_first_video_res,
-                            f64::from(settings.video.default_res_x),
-                        );
-                        info.label = Some(
-                            localized_fallback(
-                                catalog,
-                                "prefs-video-default-res-w",
-                                "Default script width",
-                                "Chiều rộng kịch bản mặc định",
-                            )
-                            .to_owned(),
-                        );
-                        info
-                    });
-                    ui.label("×");
-                    let ry = ui
-                        .add(DragValue::new(&mut settings.video.default_res_y).range(64..=16_384))
-                        .labelled_by(lbl.id);
-                    ry.widget_info(|| {
-                        let mut info = egui::WidgetInfo::drag_value(
-                            !settings.video.use_first_video_res,
-                            f64::from(settings.video.default_res_y),
-                        );
-                        info.label = Some(
-                            localized_fallback(
-                                catalog,
-                                "prefs-video-default-res-h",
-                                "Default script height",
-                                "Chiều cao kịch bản mặc định",
-                            )
-                            .to_owned(),
-                        );
-                        info
-                    });
+                    info.label = Some(
+                        localized_fallback(
+                            catalog,
+                            "prefs-video-default-res-w",
+                            "Default script width",
+                            "Chiều rộng kịch bản mặc định",
+                        )
+                        .to_owned(),
+                    );
+                    info
+                });
+                ui.label("×");
+                let ry = ui
+                    .add(DragValue::new(&mut settings.video.default_res_y).range(64..=16_384))
+                    .labelled_by(lbl.id);
+                ry.widget_info(|| {
+                    let mut info = egui::WidgetInfo::drag_value(
+                        !settings.video.use_first_video_res,
+                        f64::from(settings.video.default_res_y),
+                    );
+                    info.label = Some(
+                        localized_fallback(
+                            catalog,
+                            "prefs-video-default-res-h",
+                            "Default script height",
+                            "Chiều cao kịch bản mặc định",
+                        )
+                        .to_owned(),
+                    );
+                    info
                 });
             });
         });
-
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-check-res")
@@ -787,25 +776,25 @@ impl InterfaceGalleyCache {
                 shift_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                305.0,
+                235.0,
             );
             let skip_ws_trans = f.layout(
                 skip_ws_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                305.0,
+                235.0,
             );
             let highlight_visible = f.layout(
                 hl_vis_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                245.0,
+                222.0,
             );
             let hide_karaoke_markers = f.layout(
                 hide_kar_txt.to_owned(),
                 body_font.clone(),
                 Color32::PLACEHOLDER,
-                295.0,
+                232.0,
             );
 
             let mut layout = |text: &str, font: &egui::FontId| {
@@ -1657,7 +1646,9 @@ fn show_fast_iface_two_col<const ROWS: usize>(
     let clicked = resp.clicked()
         || (!resp.dragged()
             && fallback_click_pos.is_some_and(|pos| {
-                outer_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                outer_rect.contains(pos)
+                    && ui.clip_rect().contains(pos)
+                    && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
             }));
     let drag_delta = if dragging {
         f64::from(resp.drag_delta().x - resp.drag_delta().y)
@@ -2529,6 +2520,50 @@ fn show_interface_page_fast(
     }
 }
 
+/// Give both columns the entire row on narrow pages. Keep the same widget order
+/// for keyboard navigation and allocate the taller column only once.
+struct FormColumns {
+    left: Ui,
+    right: Option<Ui>,
+}
+
+impl FormColumns {
+    fn new(ui: &mut Ui, split: Option<f32>) -> Self {
+        let area = ui.available_rect_before_wrap();
+        let child = |ui: &mut Ui, rect| {
+            ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            )
+        };
+        let mut first = area;
+        if let Some(width) = split {
+            first.set_width(width);
+        }
+        let left = child(ui, first);
+        let right = split.map(|_| {
+            let mut second = area;
+            second.min.x = first.right() + 12.0;
+            child(ui, second)
+        });
+        Self { left, right }
+    }
+
+    fn right(&mut self) -> &mut Ui {
+        self.right.as_mut().unwrap_or(&mut self.left)
+    }
+
+    fn finish(self, ui: &mut Ui) {
+        let h = self
+            .left
+            .min_rect()
+            .height()
+            .max(self.right.map_or(0.0, |ui| ui.min_rect().height()));
+        ui.allocate_space(Vec2::new(ui.available_width(), h));
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn show_interface_page(
     ui: &mut Ui,
@@ -2550,7 +2585,9 @@ pub(crate) fn show_interface_page(
     };
     let any_popup_open = any_popup_open_global && popup_ids.any_open(ui.ctx());
 
-    if !has_accesskit && state.active_drag_slot.is_none() && !any_popup_open {
+    // Reserve two 326 pt columns, their 12 pt gutter and 8 pt card padding on each side.
+    let compact = ui.available_width() < 680.0;
+    if !compact && !has_accesskit && state.active_drag_slot.is_none() && !any_popup_open {
         let crate::ChromeGalleyCache {
             ref mut num_galleys,
             ref mut shapes_buf,
@@ -2590,7 +2627,7 @@ pub(crate) fn show_interface_page(
     // Group 1 — Eye Comfort Schedule (From/To ALWAYS inline on the SAME row, dimmed when OFF!)
     let theme_title = Arc::clone(&cache.theme_group);
     cyber_card_group_box_galley(ui, &active_pal, Some(&theme_title), has_accesskit, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let prev_sched = settings.appearance.eye_comfort_schedule_enabled;
             fast_checkbox(
                 ui,
@@ -2652,44 +2689,26 @@ pub(crate) fn show_interface_page(
     cyber_card_group_box_galley(ui, &active_pal, Some(&eb_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
-        let top = ui.cursor().top();
-        let left = ui.cursor().left();
-        let bottom_limit = (top + 300.0).max(ui.max_rect().bottom());
-        let mut c0 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left, top),
-                    egui::pos2(left + col_w, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let mut c1 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left + col_w + col_gap, top),
-                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        // Row 1
+        let mut cols = FormColumns::new(ui, (!compact).then_some(col_w));
+        let col_w = if compact { inner_w } else { col_w };
         fast_checkbox(
-            &mut c0,
+            &mut cols.left,
             &mut settings.interface.enable_call_tips,
             &cache.call_tips,
         );
         fast_checkbox(
-            &mut c1,
+            cols.right(),
             &mut settings.interface.overwrite_time_boxes,
             &cache.overwrite_time,
         );
         // Row 2
         fast_checkbox(
-            &mut c0,
+            &mut cols.left,
             &mut settings.interface.shift_enter_adds_soft_break,
             &cache.shift_enter_soft,
         );
         fast_checkbox(
-            &mut c1,
+            cols.right(),
             &mut settings.interface.enable_syntax_highlighting,
             &cache.syntax_hl,
         );
@@ -2698,7 +2717,7 @@ pub(crate) fn show_interface_page(
             .get("prefs-iface-font-bundled-default")
             .unwrap_or("HLouis Sans (Bundled)");
         show_cached_closed_combo(
-            &mut c0,
+            &mut cols.left,
             ("edit_box_font_face", popup_ids.edit_box_font),
             &cache.editbox_font_lbl,
             &eb_face_galley,
@@ -2736,7 +2755,7 @@ pub(crate) fn show_interface_page(
         );
         let v_edit_pt = u64::from(settings.appearance.edit_box_font_size);
         show_labeled_cached_drag(
-            &mut c1,
+            cols.right(),
             &mut state.chrome_cache,
             &mut state.active_drag_slot,
             &mut state.pending_drag_focus_slot,
@@ -2750,12 +2769,11 @@ pub(crate) fn show_interface_page(
         );
         // Row 4
         fast_checkbox(
-            &mut c0,
+            &mut cols.left,
             &mut settings.interface.skip_whitespace_translation,
             &cache.skip_ws_trans,
         );
-        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
-        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+        cols.finish(ui);
     });
 
     ui.add_space(3.0);
@@ -2765,29 +2783,10 @@ pub(crate) fn show_interface_page(
     cyber_card_group_box_galley(ui, &active_pal, Some(&cps_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
         let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
-        let top = ui.cursor().top();
-        let left = ui.cursor().left();
-        let bottom_limit = (top + 200.0).max(ui.max_rect().bottom());
-        let mut c0 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left, top),
-                    egui::pos2(left + col_w, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let mut c1 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left + col_w + col_gap, top),
-                    egui::pos2(left + col_w * 2.0 + col_gap, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-
+        let mut cols = FormColumns::new(ui, (!compact).then_some(col_w));
         let v_chars = u64::from(settings.interface.max_chars_per_line);
         show_labeled_cached_drag(
-            &mut c0,
+            &mut cols.left,
             &mut state.chrome_cache,
             &mut state.active_drag_slot,
             &mut state.pending_drag_focus_slot,
@@ -2799,7 +2798,7 @@ pub(crate) fn show_interface_page(
             v_chars,
             1..=500,
         );
-        c1.horizontal(|ui| {
+        cols.right().horizontal(|ui| {
             paint_galley(ui, &cache.cps_pair_lbl);
             let v_warn = u64::from(settings.interface.cps_warn_threshold);
             show_labeled_cached_drag(
@@ -2836,17 +2835,16 @@ pub(crate) fn show_interface_page(
             );
         });
         fast_checkbox(
-            &mut c0,
+            &mut cols.left,
             &mut settings.interface.ignore_whitespace,
             &cache.ignore_ws,
         );
         fast_checkbox(
-            &mut c1,
+            cols.right(),
             &mut settings.interface.ignore_punctuation,
             &cache.ignore_punct,
         );
-        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
-        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+        cols.finish(ui);
     });
 
     ui.add_space(3.0);
@@ -2865,7 +2863,7 @@ pub(crate) fn show_interface_page(
     };
     cyber_card_group_box_galley(ui, &active_pal, Some(&grid_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
-        let (col0_w, col1_w, gr_max_w) = grid_font_col_split(
+        let (col0_w, _, gr_max_w) = grid_font_col_split(
             inner_w,
             col_gap,
             ui.spacing(),
@@ -2873,34 +2871,19 @@ pub(crate) fn show_interface_page(
             marker_idx,
             &grid_face_galley,
         );
-        let top = ui.cursor().top();
-        let left = ui.cursor().left();
-        let bottom_limit = (top + 300.0).max(ui.max_rect().bottom());
-        let mut c0 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left, top),
-                    egui::pos2(left + col0_w, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        let mut c1 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(left + col0_w + col_gap, top),
-                    egui::pos2(left + col0_w + col_gap + col1_w, bottom_limit),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-
-        // Row 1
+        let mut cols = FormColumns::new(ui, (!compact).then_some(col0_w));
+        let gr_max_w = if compact {
+            inner_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 70.0
+        } else {
+            gr_max_w
+        };
         fast_checkbox(
-            &mut c0,
+            &mut cols.left,
             &mut settings.interface.highlight_visible_subtitles,
             &cache.highlight_visible,
         );
         fast_checkbox(
-            &mut c1,
+            cols.right(),
             &mut settings.interface.hide_karaoke_only_markers,
             &cache.hide_karaoke_markers,
         );
@@ -2908,7 +2891,7 @@ pub(crate) fn show_interface_page(
         // Row 2: Hidden tag marker | Grid font + Size
         let marker_sel = Arc::clone(&cache.marker_galleys[marker_idx]);
         show_cached_closed_combo(
-            &mut c0,
+            &mut cols.left,
             ("hidden_tag_marker", popup_ids.hidden_tag_marker),
             &cache.hidden_marker_lbl,
             &marker_sel,
@@ -2938,7 +2921,7 @@ pub(crate) fn show_interface_page(
             },
         );
 
-        c1.horizontal(|ui| {
+        cols.right().horizontal(|ui| {
             show_cached_closed_combo(
                 ui,
                 ("grid_font_face", popup_ids.grid_font),
@@ -2994,7 +2977,7 @@ pub(crate) fn show_interface_page(
 
         // Row 3: Grid header tint | Line-number column tint
         show_cached_tint_row(
-            &mut c0,
+            &mut cols.left,
             ("grid_hdr", popup_ids.grid_hdr_tint),
             &cache.header_tint_lbl,
             &cache.reset_btn,
@@ -3003,7 +2986,7 @@ pub(crate) fn show_interface_page(
             catalog,
         );
         show_cached_tint_row(
-            &mut c1,
+            cols.right(),
             ("grid_linenum", popup_ids.grid_linenum_tint),
             &cache.linenum_tint_lbl,
             &cache.reset_btn,
@@ -3012,8 +2995,7 @@ pub(crate) fn show_interface_page(
             catalog,
         );
 
-        let used_h = (c0.min_rect().max.y.max(c1.min_rect().max.y) - top).max(0.0);
-        let _ = ui.allocate_exact_size(Vec2::new(inner_w, used_h), Sense::hover());
+        cols.finish(ui);
     });
 
     if any_popup_open && !popup_ids.any_open(ui.ctx()) {
@@ -3099,7 +3081,7 @@ pub(crate) fn show_spelling_page(
         .get("prefs-spell-section-general")
         .unwrap_or("Spell Checker");
     cyber_card_group_box(ui, palette, sec_spell, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut settings.spellcheck.enabled,
                 catalog
@@ -3119,7 +3101,7 @@ pub(crate) fn show_spelling_page(
             );
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-spell-tone-style")
@@ -3136,12 +3118,13 @@ pub(crate) fn show_spelling_page(
             );
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-spell-dict-dir")
                     .unwrap_or("Custom Hunspell dictionary folder (.aff/.dic):"),
             );
+            ui.end_row();
             // A space at the end of this frame can be in the middle of the final path.
             let draft = state
                 .dict_dir_draft
@@ -3350,7 +3333,7 @@ pub(crate) fn show_spelling_page(
 }
 
 // ---------------------------------------------------------------------------
-// Page 6: Advanced (3 compact groups, non-scrolling, native folder Browse...)
+// Page 6: Advanced (3 compact groups, native folder Browse...)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
@@ -3368,7 +3351,7 @@ pub(crate) fn show_advanced_page(
         .get("prefs-adv-engine-heading")
         .unwrap_or("Engine, Memory & Diagnostics");
     two_col_group(ui, palette, sec_engine, |left, right| {
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-frame-cache")
@@ -3377,7 +3360,7 @@ pub(crate) fn show_advanced_page(
             ui.add(DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
                 .labelled_by(lbl.id);
         });
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-adv-audio-ram")
@@ -3387,7 +3370,7 @@ pub(crate) fn show_advanced_page(
                 .labelled_by(lbl.id);
         });
 
-        left.horizontal(|ui| {
+        left.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-video-index-cache")
@@ -3396,7 +3379,7 @@ pub(crate) fn show_advanced_page(
             ui.add(DragValue::new(&mut settings.video.index_cache_max_mb).range(128..=65_536))
                 .labelled_by(lbl.id);
         });
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-adv-worker-threads")
@@ -3425,7 +3408,7 @@ pub(crate) fn show_advanced_page(
                 .get("prefs-iface-perf-overlay")
                 .unwrap_or("Show performance overlay in status bar"),
         );
-        right.horizontal(|ui| {
+        right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
                 catalog
                     .get("prefs-adv-log-max-entries")
@@ -3566,45 +3549,48 @@ pub(crate) fn show_advanced_page(
         .unwrap_or("Storage Directories");
     let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
     cyber_card_group_box(ui, palette, sec_paths, |ui| {
-        egui::Grid::new("prefs_adv_paths_grid")
-            .num_columns(3)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                for (salt, key, fb, field) in [
-                    (
-                        "autosave_dir",
-                        "prefs-adv-autosave-dir",
-                        "Autosave folder:",
-                        &mut settings.paths.autosave_dir,
-                    ),
-                    (
-                        "autobackup_dir",
-                        "prefs-adv-autobackup-dir",
-                        "Autobackup folder:",
-                        &mut settings.paths.autobackup_dir,
-                    ),
-                    (
-                        "styles_dir",
-                        "prefs-adv-styles-dir",
-                        "Styles catalog folder:",
-                        &mut settings.paths.styles_catalog_dir,
-                    ),
-                ] {
-                    let lbl_str = catalog.get(key).unwrap_or(fb);
-                    let lbl = ui.label(lbl_str);
-                    ui.add(
-                        egui::TextEdit::singleline(field)
-                            .id_salt(salt)
-                            .desired_width(250.0),
-                    )
-                    .labelled_by(lbl.id);
-                    if ui.push_id(salt, |ui| ui.button(browse_lbl)).inner.clicked()
-                        && let Some(folder) = pick_folder(state, lbl_str)
-                    {
-                        *field = folder.display().to_string();
-                    }
-                    ui.end_row();
+        for (salt, key, fb, field) in [
+            (
+                "autosave_dir",
+                "prefs-adv-autosave-dir",
+                "Autosave folder:",
+                &mut settings.paths.autosave_dir,
+            ),
+            (
+                "autobackup_dir",
+                "prefs-adv-autobackup-dir",
+                "Autobackup folder:",
+                &mut settings.paths.autobackup_dir,
+            ),
+            (
+                "styles_dir",
+                "prefs-adv-styles-dir",
+                "Styles catalog folder:",
+                &mut settings.paths.styles_catalog_dir,
+            ),
+        ] {
+            let lbl_str = catalog.get(key).unwrap_or(fb);
+            ui.horizontal_wrapped(|ui| {
+                let lbl = ui.add_sized(
+                    [185.0, 22.0],
+                    egui::Label::new(lbl_str).halign(egui::Align::Min),
+                );
+                // Unlike Grid's sizing pass (one glyph here), reserve useful input space
+                // even at minimum width and leave room for the localized Browse button.
+                let field_w = (ui.available_width() - 110.0).max(116.0);
+                ui.add(
+                    egui::TextEdit::singleline(field)
+                        .id_salt(salt)
+                        .desired_width(field_w),
+                )
+                .labelled_by(lbl.id)
+                .on_hover_text(field.as_str());
+                if ui.push_id(salt, |ui| ui.button(browse_lbl)).inner.clicked()
+                    && let Some(folder) = pick_folder(state, lbl_str)
+                {
+                    *field = folder.display().to_string();
                 }
             });
+        }
     });
 }
