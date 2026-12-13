@@ -9022,6 +9022,31 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 cmd.id,
                 app.shell.pending_commands
             );
+            // Let an off-thread Karaoke Templater / Automation macro job finish (normal frame
+            // ticks apply its result) before the next command. While its progress overlay is up
+            // `UiShell::execute_command` drops every command, so how fast this machine ran the
+            // job decided which later commands were silently skipped (PR #155 CI: Strip Tags was
+            // dropped on a slow runner and the end state differed).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while app.kara_templater_job.is_some()
+                || app.automation.active_runner.is_some()
+                || app.shell.auto_running_macro.is_some()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "background job started by '{}' never finished",
+                    cmd.id
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.show(ui, &clock),
+                );
+                out.textures_delta.clear();
+            }
         }
 
         // The chained sweep is deterministic: the same per-command line / selection trace was
