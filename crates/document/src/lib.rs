@@ -24,9 +24,11 @@ use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
-use std::io::Read as _;
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+use std::io::{self, Read as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use subtitle_formats::{
@@ -114,27 +116,77 @@ pub trait DocumentListener {
     fn on_document_changed(&mut self, event: ChangeNotification);
 }
 
-/// File metadata snapshot used to detect external modifications on disk.
+/// Metadata plus a process-local fingerprint of the actual file bytes, before decoding.
+/// Sync tools can replace a subtitle while preserving both length and modification time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskStamp {
     pub len: u64,
     pub modified: Option<SystemTime>,
+    fingerprint: u64,
 }
 
-impl DiskStamp {
-    fn from_path(path: &Path) -> Result<Self, std::io::Error> {
-        Ok(Self::from_metadata(&fs::metadata(path)?))
-    }
+// Use the same key and write boundaries for in-memory and streamed hashing. Keeping only
+// the fingerprint avoids retaining another complete copy of each open subtitle.
+static DISK_HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+const DISK_CHUNK: usize = 16 * 1024;
 
-    /// Takes the stamp from the same open file handle used to read the script.
-    /// An atomic replacement may already have changed what the path points to.
+impl DiskStamp {
+    /// Stamp the bytes actually read or published, not a serialization of the parsed script.
     #[must_use]
-    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+    pub fn from_bytes(meta: &fs::Metadata, bytes: &[u8]) -> Self {
+        let mut hash = DISK_HASH.build_hasher();
+        for chunk in bytes.chunks(DISK_CHUNK) {
+            hash.write(chunk);
+        }
         Self {
             len: meta.len(),
-            // Some filesystems supply no modification time. Size remains available.
+            // Some filesystems supply no modification time.
             modified: meta.modified().ok(),
+            fingerprint: hash.finish(),
         }
+    }
+
+    /// Use one handle: an atomic rename can retarget the path while we are reading.
+    pub fn read(path: &Path) -> io::Result<(Vec<u8>, Self)> {
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        // Bound the eager reservation even for sparse or unexpectedly large inputs.
+        let initial = usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(4 * 1024 * 1024);
+        let mut bytes = Vec::with_capacity(initial);
+        file.read_to_end(&mut bytes)?;
+        let stamp = Self::from_bytes(&meta, &bytes);
+        Ok((bytes, stamp))
+    }
+
+    #[must_use]
+    pub fn matches_metadata(self, meta: &fs::Metadata) -> bool {
+        self.len == meta.len() && self.modified == meta.modified().ok()
+    }
+
+    /// Compare under the caller's destination lock. Do not treat I/O failure as safe to overwrite.
+    pub fn matches_path(self, path: &Path) -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        if !self.matches_metadata(&file.metadata()?) {
+            return Ok(false);
+        }
+        let mut hash = DISK_HASH.build_hasher();
+        let mut buf = [0_u8; DISK_CHUNK];
+        let mut remaining = self.len;
+        while remaining > 0 {
+            let n = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            hash.write(&buf[..n]);
+            remaining -= n as u64;
+        }
+        if hash.finish() != self.fingerprint {
+            return Ok(false);
+        }
+        // Catch metadata changes at the path while the previous handle was being read.
+        Ok(self.matches_metadata(&fs::metadata(path)?))
     }
 }
 
@@ -380,10 +432,7 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Io`] if reading the file fails.
     pub fn open_file(path: &Path) -> Result<Self, DocumentError> {
-        let mut file = fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
+        let (bytes, stamp) = DiskStamp::read(path)?;
         let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
         let mut ctrl = Self::new(outcome.value);
         ctrl.path = Some(path.to_path_buf());
@@ -391,7 +440,7 @@ impl DocumentController {
         enc.name.clone_into(&mut ctrl.detected_encoding);
         ctrl.has_bom = enc.has_bom;
         ctrl.script.has_bom = enc.has_bom;
-        ctrl.last_disk_stamp = stamp;
+        ctrl.last_disk_stamp = Some(stamp);
         ctrl.last_load_warnings = outcome.warnings;
         Ok(ctrl)
     }
@@ -1419,7 +1468,7 @@ impl DocumentController {
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
+        self.last_disk_stamp = Some(DiskStamp::from_bytes(&meta, &bytes));
         Ok(())
     }
 
@@ -1545,7 +1594,7 @@ impl DocumentController {
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
+        self.last_disk_stamp = Some(DiskStamp::from_bytes(&meta, bytes));
         Ok(())
     }
 
@@ -1572,9 +1621,7 @@ impl DocumentController {
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        if let Some(st) = stamp {
-            self.last_disk_stamp = Some(st);
-        }
+        self.last_disk_stamp = stamp;
     }
 
     /// Marks a crash-recovered document as dirty with no saved backing file so `Save` prompts
@@ -1592,17 +1639,13 @@ impl DocumentController {
         self.autosave_dirty = true;
     }
 
-    /// Returns `true` if the backing file on disk has changed size or mtime since it was last
-    /// opened or saved by this controller (mirrors Aegisub external-change reload detection).
+    /// Returns true if the backing file changed or its current contents cannot be verified.
     #[must_use]
     pub fn needs_reload_from_disk(&self) -> bool {
-        let (Some(path), Some(saved_stamp)) = (&self.path, self.last_disk_stamp) else {
+        let (Some(path), Some(stamp)) = (&self.path, self.last_disk_stamp) else {
             return false;
         };
-        match DiskStamp::from_path(path) {
-            Ok(cur) => cur != saved_stamp,
-            Err(_) => false,
-        }
+        !matches!(stamp.matches_path(path), Ok(true))
     }
 
     /// Reloads the script from its current path on disk, resetting undo/redo and dirty state.
@@ -1613,10 +1656,7 @@ impl DocumentController {
         let Some(path) = self.path.clone() else {
             return Err(DocumentError::NoPath);
         };
-        let mut file = fs::File::open(&path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
+        let (bytes, stamp) = DiskStamp::read(&path)?;
         let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
         enc.name.clone_into(&mut self.encoding);
         enc.name.clone_into(&mut self.detected_encoding);
@@ -1643,9 +1683,7 @@ impl DocumentController {
         self.saved_undo_depth = Some(0);
         self.dirty = false;
         self.autosave_dirty = false;
-        if let Some(stamp) = stamp {
-            self.last_disk_stamp = Some(stamp);
-        }
+        self.last_disk_stamp = Some(stamp);
         self.notify(CommitType::EVERYTHING, false);
         Ok(())
     }
@@ -2136,7 +2174,7 @@ mod tests {
 
         let mut doc = DocumentController::new(script);
         doc.save_as(&file).expect("initial save_as");
-        let real_stamp = DiskStamp::from_path(&file).expect("real stamp");
+        let (_, real_stamp) = DiskStamp::read(&file).expect("real stamp");
         assert_eq!(doc.last_disk_stamp, Some(real_stamp));
         assert!(!doc.needs_reload_from_disk());
 
@@ -2167,7 +2205,7 @@ mod tests {
         #[cfg(not(windows))]
         doc.save_as(&file).expect("save_as");
 
-        let post_stamp = DiskStamp::from_path(&file).expect("post stamp");
+        let (_, post_stamp) = DiskStamp::read(&file).expect("post stamp");
         assert_eq!(doc.last_disk_stamp, Some(post_stamp));
         assert!(!doc.needs_reload_from_disk());
     }
@@ -2250,7 +2288,7 @@ mod tests {
         assert_eq!(doc.encoding(), "Shift_JIS");
         assert!(!doc.has_bom());
         assert!(!doc.is_dirty());
-        let stamp = DiskStamp::from_path(&path).expect("stamp");
+        let (_, stamp) = DiskStamp::read(&path).expect("stamp");
         doc.associate_open_file_with_metadata(
             &path,
             stamp,

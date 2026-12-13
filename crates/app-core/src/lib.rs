@@ -1326,6 +1326,52 @@ impl EditorApp {
         self.save_as_with_encoding(dest, &enc, has_bom)
     }
 
+    /// All save paths must check the version under the same lock held through publication.
+    /// A different Save As destination is intentional and has no prior version to compare.
+    fn lock_save_destination(
+        &self,
+        dest: &Path,
+        second: bool,
+    ) -> Result<(autosave::SaveLockGuard, bool), AppError> {
+        let Some(guard) =
+            autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
+                .map_err(|e| AppError::Autosave(e.to_string()))?
+        else {
+            let key = "save-document-busy";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        };
+        let current = if second {
+            self.second_sub
+                .as_ref()
+                .and_then(|s| s.path.as_deref().map(|p| (p, &s.doc)))
+        } else {
+            self.current_path.as_deref().map(|p| (p, &self.shell.doc))
+        };
+        let Some((path, doc)) = current else {
+            return Ok((guard, true));
+        };
+        let path_changed = path != dest
+            && autosave::canonical_path_hash(path) != autosave::canonical_path_hash(dest);
+        if path_changed {
+            return Ok((guard, true));
+        }
+        let unchanged = match doc.disk_stamp() {
+            Some(stamp) => stamp.matches_path(dest)?,
+            // An imported track can have a suggested filename but no version on disk.
+            // Allow creation, never overwrite an existing file we have not read.
+            None => !dest.try_exists()?,
+        };
+        if !unchanged {
+            let key = "save-document-changed";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        }
+        Ok((guard, false))
+    }
+
     pub(crate) fn save_as_with_encoding(
         &mut self,
         dest: &Path,
@@ -1335,27 +1381,7 @@ impl EditorApp {
         self.flush_pending_post_open();
         self.commit_pending_editbox_time_if_needed();
         let _ = self.commit_pending_karaoke_if_dirty()?;
-        let dest_key = autosave::canonical_path_hash(dest);
-        let Some(_save_guard) =
-            autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
-                .map_err(|e| AppError::Autosave(e.to_string()))?
-        else {
-            let key = "save-document-busy";
-            return Err(AppError::Document(
-                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
-            ));
-        };
-        if self
-            .current_path
-            .as_deref()
-            .is_some_and(|path| path == dest || autosave::canonical_path_hash(path) == dest_key)
-            && self.shell.doc.needs_reload_from_disk()
-        {
-            let key = "save-document-changed";
-            return Err(AppError::Document(
-                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
-            ));
-        }
+        let (_save_guard, path_changed) = self.lock_save_destination(dest, false)?;
         self.shell
             .doc
             .flush_amend()
@@ -1390,10 +1416,6 @@ impl EditorApp {
         if let Some(msg) = autobackup_err {
             self.notify_error(msg);
         }
-        let path_changed = self
-            .current_path
-            .as_deref()
-            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
         self.current_path = Some(dest.to_path_buf());
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);

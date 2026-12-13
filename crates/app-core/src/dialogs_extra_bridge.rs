@@ -298,17 +298,6 @@ fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
         .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)))
 }
 
-/// A path can be replaced while the dialog is open. The preview and its stamp must
-/// come from one handle, not from two lookups on opposite sides of the dialog.
-fn read_charset_snapshot(path: &Path) -> Result<(Vec<u8>, DiskStamp), AppError> {
-    let mut file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    let stamp = DiskStamp::from_metadata(&meta);
-    Ok((bytes, stamp))
-}
-
 fn show_charset_preview(
     app: &mut EditorApp,
     path: &Path,
@@ -323,7 +312,7 @@ fn show_charset_preview(
 }
 
 pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
-    let (bytes, stamp) = read_charset_snapshot(path)?;
+    let (bytes, stamp) = DiskStamp::read(path)?;
     let inspection = inspect_charset(&bytes);
     show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
     Ok(())
@@ -333,7 +322,7 @@ pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Resu
 // Only the interactive confirm path needs this extra read; never allocate another file-sized buffer.
 fn preview_still_matches(path: &Path, stamp: DiskStamp, preview: &[u8]) -> Result<bool, AppError> {
     let mut file = fs::File::open(path)?;
-    if stamp != DiskStamp::from_metadata(&file.metadata()?) || stamp.len != preview.len() as u64 {
+    if !stamp.matches_metadata(&file.metadata()?) || stamp.len != preview.len() as u64 {
         return Ok(false);
     }
     let mut buf = [0_u8; 8192];
@@ -345,7 +334,7 @@ fn preview_still_matches(path: &Path, stamp: DiskStamp, preview: &[u8]) -> Resul
         }
     }
     // A replacement may have changed the path while this handle was being read.
-    Ok(stamp == DiskStamp::from_metadata(&fs::metadata(path)?))
+    Ok(stamp.matches_metadata(&fs::metadata(path)?))
 }
 
 fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, AppError> {
@@ -450,7 +439,7 @@ pub fn open_subtitle_with_charset_check(
     app: &mut EditorApp,
     path: &Path,
 ) -> Result<bool, AppError> {
-    let (bytes, stamp) = read_charset_snapshot(path)?;
+    let (bytes, stamp) = DiskStamp::read(path)?;
     app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): reject NUL-containing
     // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
@@ -486,7 +475,7 @@ pub fn load_decoded_subtitle(
         app,
         path,
         decoded_text,
-        DiskStamp::from_metadata(&fs::metadata(path)?),
+        DiskStamp::from_bytes(&fs::metadata(path)?, decoded_text.as_bytes()),
     )
 }
 
@@ -981,10 +970,9 @@ mod tests {
             .expect("open B")
             .set_modified(stamp.modified.expect("mtime"))
             .expect("preserve mtime");
-        assert_eq!(
-            DiskStamp::from_metadata(&fs::metadata(&path).expect("B")),
-            stamp
-        );
+        let meta = fs::metadata(&path).expect("B");
+        assert!(stamp.matches_metadata(&meta));
+        assert_ne!(stamp, DiskStamp::from_bytes(&meta, replacement.as_bytes()));
 
         confirm_utf8(&mut app);
         assert!(matches!(

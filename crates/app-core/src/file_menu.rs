@@ -399,8 +399,7 @@ fn open_subtitle_any_format_inner(
         return Ok(true);
     }
 
-    let bytes = fs::read(path)?;
-    let stamp = DiskStamp::from_metadata(&fs::metadata(path)?);
+    let (bytes, stamp) = DiskStamp::read(path)?;
     let (script, format, detected_encoding, warnings) = if ext == "srt" && bytes.is_empty() {
         (
             ScriptFile::new_default(),
@@ -681,37 +680,7 @@ pub fn save_subtitle_any_format_for(
         encoding: norm_enc.to_owned(),
         microdvd_fps: microdvd_fps.unwrap_or(23.976),
     };
-    let Some(_save_guard) =
-        autosave::SaveLockGuard::try_acquire(&app.autosave_cfg.autosave_dir, dest)
-            .map_err(|e| AppError::Autosave(e.to_string()))?
-    else {
-        let key = "save-document-busy";
-        return Err(AppError::Document(
-            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
-        ));
-    };
-    let dest_key = autosave::canonical_path_hash(dest);
-    let stale_disk = if is_second {
-        app.second_sub
-            .as_ref()
-            .and_then(|s| s.path.as_deref())
-            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
-            && app
-                .second_sub
-                .as_ref()
-                .is_some_and(|s| s.doc.needs_reload_from_disk())
-    } else {
-        app.current_path
-            .as_deref()
-            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
-            && app.shell.doc.needs_reload_from_disk()
-    };
-    if stale_disk {
-        let key = "save-document-changed";
-        return Err(AppError::Document(
-            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
-        ));
-    }
+    let (_save_guard, second_path_changed) = app.lock_save_destination(dest, is_second)?;
     let mut autobackup_err: Option<String> = None;
     if app.shell.applied_settings().autosave.backup_enabled
         && fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -786,13 +755,7 @@ pub fn save_subtitle_any_format_for(
     if let Some(msg) = autobackup_err {
         app.notify_error(msg);
     }
-    let stamp = Some(DiskStamp::from_metadata(&fs::metadata(dest)?));
-    let second_path_changed = is_second
-        && app
-            .second_sub
-            .as_ref()
-            .and_then(|s| s.path.as_deref())
-            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
+    let stamp = Some(DiskStamp::from_bytes(&fs::metadata(dest)?, &bytes));
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
