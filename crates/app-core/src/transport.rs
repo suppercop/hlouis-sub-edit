@@ -2339,7 +2339,7 @@ impl EditorApp {
 
     fn apply_audio_lead(&mut self, action: AudioPanelAction) -> Result<(), AppError> {
         if self.shell.apply_audio_lead(action) && self.shell.audio.auto_commit {
-            self.execute_command("audio/commit")?;
+            self.execute_command("audio/commit/stay")?;
         }
         Ok(())
     }
@@ -2366,22 +2366,15 @@ impl EditorApp {
             }
             AudioPanelAction::Stop => self.stop_playback(),
             AudioPanelAction::Commit => {
-                if let Err(e) = self.execute_command("audio/commit") {
+                if let Err(e) = self.execute_command("audio/commit/stay") {
                     self.notify_error(format!("Commit failed: {e}"));
                 } else {
                     self.sync_active_line_play_end(clock);
                 }
             }
             AudioPanelAction::CommitAndNext => {
-                let cur = self.shell.doc.active_line().unwrap_or(0);
-                let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
-                if let Err(e) = self.execute_command("audio/commit") {
+                if let Err(e) = self.execute_command("audio/commit/next") {
                     self.notify_error(format!("Commit failed: {e}"));
-                    return;
-                }
-                if let Some(next_idx) = self.shell.grid.model.next_visible_row(cur) {
-                    self.select_line(next_idx);
-                    self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
                 }
             }
             AudioPanelAction::PrevLine => {
@@ -2423,7 +2416,7 @@ impl EditorApp {
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
                     && self.shell.audio.dragging.is_none()
-                    && let Err(e) = self.execute_command("audio/commit")
+                    && let Err(e) = self.execute_command("audio/commit/stay")
                 {
                     self.notify_error(format!("Commit failed: {e}"));
                 }

@@ -245,3 +245,78 @@ fn video_standard_mode_crosshair_only_shows_while_hovering() {
         "crosshair hover_script_pos should clear when pointer leaves video"
     );
 }
+
+#[test]
+fn audio_commit_shortcuts_follow_auto_next_but_automatic_commits_stay() {
+    use commands::{HotkeyContext, KeyChord};
+    use ui_audio::AudioPanelAction;
+
+    let ctx = egui::Context::default();
+    let setup = |auto_next, auto_commit| {
+        let mut app = EditorApp::new_without_demo_media(make_script(
+            "Dialogue: 0,0:00:03.25,0:00:03.80,Default,,0,0,0,,First\n\
+             Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Next\n",
+        ));
+        app.select_line(0);
+        app.media_post_show(&ctx, &ZeroClock);
+        app.shell.audio.auto_commit = auto_commit;
+        app.shell.dialogue_timing.set_audio_duration_ms(12_000);
+        app.shell.settings.audio.lead_in_ms = 120;
+        if auto_next {
+            app.execute_command("audio/opt/next_line_commit")
+                .expect("toggle");
+        }
+        app.execute_command("audio/lead_in/add").expect("lead in");
+        app
+    };
+    let start = |app: &EditorApp| {
+        app.shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("first")
+            .start()
+            .as_cs()
+    };
+    for (key, auto_next, expected) in [
+        ("G", false, 0),
+        ("Return", false, 0),
+        ("G", true, 1),
+        ("Return", true, 1),
+        ("KP_Enter", true, 1),
+        ("audio/commit/default", true, 1),
+        ("audio/commit/stay", true, 0),
+        ("audio/commit/prev", true, 0),
+        ("audio/commit/next", false, 1),
+    ] {
+        let mut app = setup(auto_next, false);
+        assert_eq!(start(&app), 325);
+        let cmd = if key.starts_with("audio/") {
+            key
+        } else {
+            let chord = KeyChord::from_parts(0, key).expect("key");
+            app.shell
+                .commands
+                .lookup(HotkeyContext::Audio, chord)
+                .expect("binding")
+        }
+        .to_owned();
+        app.shell.execute_command(&cmd);
+        app.media_post_show(&ctx, &ZeroClock);
+        assert_eq!(start(&app), 313, "{key}");
+        assert_eq!(app.shell.doc.active_line(), Some(expected), "{key}");
+        assert_eq!(app.shell.grid.model.active_row(), Some(expected), "{key}");
+    }
+
+    let mut app = setup(true, true);
+    assert_eq!(app.shell.doc.active_line(), Some(0));
+    assert_eq!(start(&app), 313);
+    app.shell.audio.active_selection.start_ms = 3000;
+    app.shell.last_audio_action = Some(AudioPanelAction::SelectionChanged(
+        app.shell.audio.active_selection,
+    ));
+    app.media_post_show(&ctx, &ZeroClock);
+    assert_eq!(app.shell.doc.active_line(), Some(0));
+    assert_eq!(start(&app), 300);
+}

@@ -4670,19 +4670,19 @@ impl EditorApp {
                     &format!("Removed {cnt_s} fx line(s)"),
                 );
             }
-            "audio/commit" | "audio/commit/stay" | "audio/commit/default" => {
-                self.commit_audio_karaoke_and_selection(active)?;
-            }
-            "audio/commit/next" => {
+            "audio/commit" | "audio/commit/default" | "audio/commit/next" => {
+                let advance = cmd_id == "audio/commit/next"
+                    || (self.shell.audio.auto_next && !self.shell.audio.karaoke_mode);
                 let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
-                self.execute_command("audio/commit")?;
-                if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
+                self.commit_audio_karaoke_and_selection(active)?;
+                if advance && let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
                     self.select_line(next_idx);
                     self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
                 }
             }
+            "audio/commit/stay" => self.commit_audio_karaoke_and_selection(active)?,
             "audio/commit/prev" => {
-                self.execute_command("audio/commit")?;
+                self.commit_audio_karaoke_and_selection(active)?;
                 if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(active) {
                     self.select_line(prev_idx);
                 }
