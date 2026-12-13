@@ -830,7 +830,10 @@ const fn help_topic_content(
                 (
                     "dlg-help-prefs-video-view",
                     "Playback & Viewport: Choose the initial zoom, fast-jump step, automatic \
-                     audio loading, keyframe ticks, visual tools on hover and screenshot folder.",
+                     audio loading, keyframe ticks and screenshot folder. In hover-only mode, \
+                     move over the video or left toolbar to see the active tool’s handles and \
+                     paths. They stay visible while dragging. This setting never hides toolbars, \
+                     script guides or the tracking box.",
                 ),
                 (
                     "dlg-help-prefs-video-engine",

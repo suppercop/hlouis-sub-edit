@@ -544,7 +544,7 @@ pub(crate) fn show_video_page(
             &mut settings.video.visual_tools_on_hover_only,
             catalog
                 .get("prefs-video-vis-hover-only")
-                .unwrap_or("Show visual tools toolbar only when hovering video"),
+                .unwrap_or("Show editing overlays only on hover"),
         );
         right.horizontal_wrapped(|ui| {
             let lbl = ui.label(
