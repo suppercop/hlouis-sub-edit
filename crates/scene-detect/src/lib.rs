@@ -920,13 +920,22 @@ impl SceneDetector {
                 strong_cut || adaptive_cut || extreme_sad_cut
             }
             DetectionMode::Hybrid => {
-                let hard = self.hard_change(sad_norm, hist_diff, intra_ratio);
+                let wwxd = SceneDetectConfig::wwxd();
+                // A large change can still mark a cut out of an action shot.
+                // Keep tighter isolation for dim transitions only.
+                let prior_limit =
+                    if sad_norm >= wwxd.sad_threshold && hist_diff >= wwxd.hist_threshold {
+                        0.6
+                    } else {
+                        PREVIOUS_CEL_RATIO
+                    };
+                let strong = self.hard_change(sad_norm, hist_diff, intra_ratio)
+                    && sad_norm >= wwxd.sad_threshold * 1.8;
                 let isolated = sad_norm >= baseline * self.config.adaptive_ratio
-                    && sad_norm * PREVIOUS_CEL_RATIO >= self.recent_peak();
-                (hard && sad_norm >= SceneDetectConfig::wwxd().sad_threshold * 1.8)
-                    || (isolated
-                        && intra_ratio > 0.0
-                        && intra_ratio >= self.config.scxvid_intra_ratio)
+                    && sad_norm * prior_limit >= self.recent_peak();
+                intra_ratio > 0.0
+                    && intra_ratio >= self.config.scxvid_intra_ratio
+                    && (strong || isolated)
             }
             DetectionMode::ScxvidBlockSad => {
                 // `SCXvid`-style decision: majority of macroblocks prefer intra over motion-comp inter,

@@ -93,3 +93,19 @@ fn bright_flash_returning_to_a_slightly_changed_background_is_not_a_cut() {
     }
     assert_eq!(d.finish(), [0]);
 }
+
+#[test]
+fn strong_cut_out_of_action_is_not_mistaken_for_another_cel() {
+    // The previous cel accounts for about 55% of each jump. On a held
+    // background that is too close for a dim candidate but not a hard cut.
+    for (cel, last, expected) in [(85, 123, &[0, 8][..]), (78, 104, &[0][..])] {
+        let mut d = SceneDetector::new(SceneDetectConfig::hybrid());
+        for (luma, len) in [(64, 6), (cel, 2), (last, 5)] {
+            for _ in 0..len {
+                d.push_downscaled_frame(&[luma; 32 * 32], 32, 32, 32)
+                    .unwrap();
+            }
+        }
+        assert_eq!(d.finish(), expected);
+    }
+}
