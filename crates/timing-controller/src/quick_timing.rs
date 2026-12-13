@@ -211,7 +211,26 @@ fn compute_end_boundary(
 /// non-overlapping interval fits before `next_line_start_ms`).
 #[must_use]
 pub fn compute_quick_timing_next_speech(
-    segments: &[SpeechSegment],
+    mut segments: &[SpeechSegment],
+    prev_end_ms: i64,
+    next_line_start_ms: Option<i64>,
+    snap_index: &SnapIndex,
+    audio_duration_ms: i64,
+    cfg: QuickTimingConfig,
+) -> Option<QuickTimingResult> {
+    take_next_speech(
+        &mut segments,
+        prev_end_ms,
+        next_line_start_ms,
+        snap_index,
+        audio_duration_ms,
+        cfg,
+    )
+}
+
+// Consume the selected source island independently of its snapped subtitle end.
+fn take_next_speech(
+    segments: &mut &[SpeechSegment],
     prev_end_ms: i64,
     next_line_start_ms: Option<i64>,
     snap_index: &SnapIndex,
@@ -234,7 +253,8 @@ pub fn compute_quick_timing_next_speech(
     // Find the first speech segment whose end extends meaningfully past `prev` (> prev + 50 ms).
     let threshold = prev.saturating_add(50);
     let idx = segments.partition_point(|s| s.end_ms <= threshold);
-    let seg = *segments.get(idx)?;
+    let (&seg, rest) = segments[idx..].split_first()?;
+    *segments = rest;
 
     if audio_duration_ms > 0 && seg.start_ms >= audio_duration_ms {
         return None;
@@ -271,7 +291,7 @@ pub fn compute_quick_timing_next_speech(
     // Rules (1) & (3): Compute END.
     let (mut end_ms, mut end_kf, mut end_continuous) = compute_end_boundary(
         seg,
-        segments.get(idx + 1).copied(),
+        rest.first().copied(),
         start_ms,
         next_bound,
         snap_index,
@@ -318,7 +338,7 @@ pub fn compute_quick_timing_next_speech(
 }
 
 /// Computes fallback `(start_ms, end_ms)` timings for `remaining` lines when VAD speech segments
-/// are exhausted, maintaining strictly positive durations and zero overlaps.
+/// are exhausted. When no room remains, use a zero-width sentinel at the hard limit.
 fn append_fallback_alignments(
     out: &mut Vec<(i64, i64)>,
     remaining: usize,
@@ -370,14 +390,13 @@ fn append_fallback_alignments(
 /// starting at or after `initial_prev_end_ms`, applying [`compute_quick_timing_next_speech`]'s
 /// 5-rule timing and keyframe/ruler snapping.
 ///
-/// Advances the search cursor to each committed line's `end_ms` so consecutive lines never
-/// overlap. Once VAD speech segments are exhausted (or bounded space leaves no speech span), falls
-/// back smoothly using `default_duration_ms` and guarantees every returned pair satisfies
-/// `end_ms > start_ms` and `next.start_ms >= prev.end_ms`.
+/// Each source island is used at most once, even when its end snaps backward. Skip collapsed
+/// candidates and use `default_duration_ms` only when no usable islands remain. A hard limit
+/// can leave zero-width fallback rows; callers must validate durations at commit precision.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn align_lines_to_consecutive_speech(
-    segments: &[SpeechSegment],
+    mut segments: &[SpeechSegment],
     count: usize,
     initial_prev_end_ms: i64,
     next_bound_ms: Option<i64>,
@@ -387,36 +406,33 @@ pub fn align_lines_to_consecutive_speech(
     cfg: QuickTimingConfig,
 ) -> Vec<(i64, i64)> {
     let mut out = Vec::with_capacity(count);
-    if count == 0 {
-        return out;
-    }
-
-    let mut search_after_ms = initial_prev_end_ms.max(0);
-    for idx in 0..count {
-        let Some(res) = compute_quick_timing_next_speech(
-            segments,
-            search_after_ms,
+    let mut prev_end_ms = initial_prev_end_ms.max(0);
+    while out.len() < count {
+        let Some(res) = take_next_speech(
+            &mut segments,
+            prev_end_ms,
             next_bound_ms,
             snap_index,
             audio_duration_ms,
             cfg,
-        )
-        .filter(|r| r.range.end_ms > r.range.start_ms) else {
-            append_fallback_alignments(
-                &mut out,
-                count - idx,
-                search_after_ms,
-                next_bound_ms,
-                default_duration_ms,
-                audio_duration_ms,
-            );
+        ) else {
             break;
         };
-        let start_ms = res.range.start_ms.max(search_after_ms);
-        let end_ms = res.range.end_ms.max(start_ms + 1);
-        out.push((start_ms, end_ms));
-        search_after_ms = end_ms;
+        let TimeRangeMs { start_ms, end_ms } = res.range;
+        if end_ms > start_ms {
+            out.push((start_ms, end_ms));
+            prev_end_ms = end_ms;
+        }
     }
+    let remaining = count - out.len();
+    append_fallback_alignments(
+        &mut out,
+        remaining,
+        prev_end_ms,
+        next_bound_ms,
+        default_duration_ms,
+        audio_duration_ms,
+    );
     out
 }
 
@@ -744,6 +760,57 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn consecutive_speech_consumes_an_island_even_if_its_end_snaps_back() {
+        let segments = [(110, 622), (1_170, 2_802), (3_180, 3_652)]
+            .map(|(start_ms, end_ms)| SpeechSegment { start_ms, end_ms });
+        let tc = keyframes::Timecodes::from_cfr(25, 1).expect("25 fps");
+        let align = |frames: &[u32]| {
+            let index =
+                SnapIndex::build_with_timecodes(&ass_core::ScriptFile::default(), frames, &tc);
+            align_lines_to_consecutive_speech(
+                &segments,
+                3,
+                0,
+                None,
+                1_245,
+                &index,
+                12_000,
+                QuickTimingConfig::default(),
+            )
+        };
+        // At f68 the second end snaps to 2700, leaving 102 ms of already used speech.
+        assert_eq!(
+            align(&[0, 30, 68, 120, 154, 188, 241, 290]),
+            [(0, 900), (1_180, 2_700), (3_100, 3_900)]
+        );
+        // An off-tick snap used to reuse the same island with nonzero width instead.
+        assert_eq!(align(&[0, 30, 67])[2], (3_100, 3_900));
+        assert_eq!(align(&[0, 290]), [(0, 900), (1_100, 3_100), (3_100, 3_900)]);
+    }
+
+    #[test]
+    fn consecutive_speech_skips_collapsed_candidates_before_fallback() {
+        let segments = [(910, 1_090), (1_910, 2_090), (3_180, 3_652)]
+            .map(|(start_ms, end_ms)| SpeechSegment { start_ms, end_ms });
+        let snap = SnapIndex::from_raw(vec![1_000, 2_000], vec![]);
+        let align = |bound| {
+            align_lines_to_consecutive_speech(
+                &segments,
+                2,
+                0,
+                bound,
+                1_245,
+                &snap,
+                12_000,
+                QuickTimingConfig::default(),
+            )
+        };
+        // The first two islands snap both edges to the same keyframe.
+        assert_eq!(align(None), [(3_100, 3_900), (3_900, 5_145)]);
+        assert_eq!(align(Some(3_000)), [(0, 1_245), (1_245, 2_490)]);
     }
 
     #[test]
