@@ -174,15 +174,7 @@ fn violations(case: Case) -> Vec<String> {
         .memory(|m| m.area_rect(win_id))
         .expect("modal window rect");
     errs.extend(check_geometry(case, &last, screen, win));
-    let last_key = match case.page {
-        PrefsPage::General => "prefs-import-aegisub",
-        PrefsPage::Audio => "prefs-audio-draw-video-pos",
-        PrefsPage::Video => "prefs-video-check-res",
-        PrefsPage::InterfaceColours => "prefs-iface-linenum-tint",
-        PrefsPage::Spelling => "prefs-spell-user-dict-clear",
-        PrefsPage::Advanced => "prefs-adv-styles-dir",
-        PrefsPage::Hotkeys => unreachable!(),
-    };
+    let last_key = last_control_key(case.page);
     let texts = collect_text(&last);
     for key in [last_key, "btn-help"] {
         let label = cat.get(key).expect("localized Preferences control");
@@ -194,6 +186,19 @@ fn violations(case: Case) -> Vec<String> {
         }
     }
     errs
+}
+
+/// Catalog key of the bottom-most control of each page.
+fn last_control_key(page: PrefsPage) -> &'static str {
+    match page {
+        PrefsPage::General => "prefs-import-aegisub",
+        PrefsPage::Audio => "prefs-audio-draw-video-pos",
+        PrefsPage::Video => "prefs-video-check-res",
+        PrefsPage::InterfaceColours => "prefs-iface-header-tint",
+        PrefsPage::Spelling => "prefs-spell-user-dict-clear",
+        PrefsPage::Advanced => "prefs-adv-styles-dir",
+        PrefsPage::Hotkeys => unreachable!(),
+    }
 }
 
 fn check_geometry(case: Case, shapes: &[ClippedShape], screen: Rect, win: Rect) -> Vec<String> {
@@ -345,4 +350,77 @@ fn w21_all_pages_fit_with_accesskit_active() {
         }
     }
     run_matrix(cases);
+}
+
+/// When the app window has room, the dialog grows to show the whole page as on main: the last
+/// control of every page (in particular the Interface page's two Grid tint rows) and the footer
+/// must be fully visible without scrolling. Only a page taller than the screen allows may scroll.
+#[test]
+fn w21_pages_need_no_scrolling_when_the_screen_has_room() {
+    let mut report = String::new();
+    for page in PrefsPage::ALL {
+        for locale in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(locale);
+            let ctx = egui::Context::default();
+            let mut theme_ctl = ThemeController::new(ThemeSpec::Light, FontConfig::default());
+            theme_ctl.install_fonts(&ctx);
+            theme_ctl.apply_style(&ctx);
+            let mut state = PreferencesDialogState::default();
+            state.active_page = page;
+            let mut settings = settings_for_test();
+            let mut cmds = CommandRegistry::new_default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+            let win_id = Id::unique("w21_prefs_room");
+            let mut shapes = Vec::new();
+            for _ in 0..5 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let pal = theme_ctl.palette().clone();
+                        let _ = ui_theme::show_modal_dialog_window_with_min(
+                            ui.ctx(),
+                            win_id,
+                            "Preferences",
+                            "Close",
+                            Vec2::new(880.0, 495.0),
+                            PREFERENCES_MIN_SIZE,
+                            true,
+                            &pal,
+                            |ui| {
+                                let _ = show_preferences_dialog(
+                                    ui,
+                                    &mut state,
+                                    &mut settings,
+                                    &mut theme_ctl,
+                                    &mut cmds,
+                                    &cat,
+                                );
+                            },
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            let texts = collect_text(&shapes);
+            for key in [last_control_key(page), "btn-help"] {
+                let label = cat.get(key).expect("localized Preferences control");
+                let rows: Vec<&TextRun> = texts.iter().filter(|t| t.text == label).collect();
+                if rows.is_empty()
+                    || rows
+                        .iter()
+                        .any(|t| !t.clip.expand(1.0).contains_rect(t.rect))
+                {
+                    let _ = writeln!(
+                        report,
+                        "{page:?} {locale:?}: {key} is cut off or hidden without scrolling"
+                    );
+                }
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
 }

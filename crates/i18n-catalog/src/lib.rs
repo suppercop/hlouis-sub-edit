@@ -407,7 +407,7 @@ mod tests {
             ] {
                 let help = cat.get(&format!("dlg-help-prefs-{topic}")).expect("help");
                 let path = format!(
-                    "{} → {}",
+                    "{} -> {}",
                     cat.get(menu).expect("menu"),
                     cat.get(item).expect("item")
                 );

@@ -793,8 +793,8 @@ const fn help_topic_content(
                 (
                     "dlg-help-prefs-general-startup",
                     "General: Configure update checks, saved script UI state and linked file \
-                     loading (Never / Ask / Always). To change the interface language, use View → \
-                     Language. For saving on close, use File → Auto-Save on Close.",
+                     loading (Never / Ask / Always). To change the interface language, use View -> \
+                     Language. For saving on close, use File -> Auto-Save on Close.",
                 ),
                 (
                     "dlg-help-prefs-general-recovery",
@@ -818,7 +818,7 @@ const fn help_topic_content(
                 (
                     "dlg-help-prefs-audio-timing",
                     "Timing & Overlays: Set the default line duration, snapping, mouse controls \
-                     and timeline overlays. To choose the spatial sound mode, use Audio → Spatial \
+                     and timeline overlays. To choose the spatial sound mode, use Audio -> Spatial \
                      Sound.",
                 ),
             ],
@@ -835,8 +835,8 @@ const fn help_topic_content(
                 (
                     "dlg-help-prefs-video-engine",
                     "Script resolution: Set the default resolution, match it to the first video \
-                     or choose how to handle a mismatch. For HDR, use Video → HDR Mode. Frame and \
-                     index cache limits are under Preferences → Advanced.",
+                     or choose how to handle a mismatch. For HDR, use Video -> HDR Mode. Frame and \
+                     index cache limits are under Preferences -> Advanced.",
                 ),
             ],
         ),
@@ -848,7 +848,7 @@ const fn help_topic_content(
                     "dlg-help-prefs-interface-theme",
                     "Eye Comfort & Fonts: Schedule the start and end of Eye Comfort, then choose \
                      separate fonts and sizes for the Edit Box and Subtitle Grid. To switch \
-                     themes, use View → Theme.",
+                     themes, use View -> Theme.",
                 ),
                 (
                     "dlg-help-prefs-interface-grid",

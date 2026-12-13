@@ -79,6 +79,9 @@ pub(crate) struct ChromeGalleyCache {
     generation: u64,
     modal_settled: bool,
     sidebar_settled_page: Option<PrefsPage>,
+    /// Page whose content was taller than the body on the last frame: only that page is
+    /// wrapped in a `ScrollArea` (its per-frame state costs allocations short pages skip).
+    body_scroll_page: Option<PrefsPage>,
     locale: Option<Locale>,
     font_sizes: (u32, u32, u32),
     sidebar: Option<[Arc<Galley>; 6]>,
@@ -1791,8 +1794,7 @@ pub fn show_preferences_dialog(
             pal
         });
         // Leave the sidebar and actions reachable while only the selected page scrolls.
-        // Footer: two 6 pt gaps, a separator, three item gaps and the 27 pt button row.
-        let body_h = (ui.available_height() - 45.0 - 4.0 * ui.spacing().item_spacing.y).max(0.0);
+        let body_h = prefs_body_max_height(ui);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), body_h),
             egui::Layout::left_to_right(egui::Align::Min),
@@ -1818,75 +1820,93 @@ pub fn show_preferences_dialog(
                     );
                 }
 
-                ui.separator();
+                // Hand-painted divider: `ui.separator()` would span the whole `body_h` and grow
+                // the dialog to the screen-sized scroll cap even when the page is short.
+                let sep_w = ui.spacing().item_spacing.x;
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_w, 0.0), Sense::hover());
+                let sep_painter = ui.painter().clone();
 
-                ui.vertical(|ui| {
-                    let page = state.active_page;
-                    egui::ScrollArea::vertical()
-                        .id_salt(("prefs_body", page as u8))
-                        .max_height(body_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match page {
-                            PrefsPage::General => {
-                                let pal =
-                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                                if show_general_page(
-                                    ui,
-                                    state,
-                                    settings,
-                                    commands,
-                                    pal,
-                                    ppp,
-                                    catalog,
-                                    has_accesskit,
-                                    any_popup_open,
-                                ) {
-                                    apply_live_theme(state, ui, settings, theme_ctl);
-                                }
+                let page = state.active_page;
+                let scrolls = state.chrome_cache.body_scroll_page == Some(page);
+                let mut content_h = 0.0_f32;
+                let page_resp = ui.vertical(|ui| {
+                    let mut show_page = |ui: &mut Ui| match page {
+                        PrefsPage::General => {
+                            let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                            if show_general_page(
+                                ui,
+                                state,
+                                settings,
+                                commands,
+                                pal,
+                                ppp,
+                                catalog,
+                                has_accesskit,
+                                any_popup_open,
+                            ) {
+                                apply_live_theme(state, ui, settings, theme_ctl);
                             }
-                            PrefsPage::Audio => {
-                                let pal =
-                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                                pages::show_audio_page(ui, settings, pal, catalog);
-                            }
-                            PrefsPage::Video => {
-                                let pal =
-                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                                pages::show_video_page(ui, settings, pal, catalog);
-                            }
-                            PrefsPage::InterfaceColours => {
-                                pages::show_interface_page(
-                                    ui,
-                                    state,
-                                    settings,
-                                    theme_ctl,
-                                    catalog,
-                                    ppp,
-                                    has_accesskit,
-                                    any_popup_open,
-                                );
-                            }
-                            PrefsPage::Hotkeys => {
-                                hotkeys_editor::show_hotkeys_editor_page(
-                                    ui,
-                                    &mut state.hotkey_filter,
-                                    &mut state.hotkey_editor,
-                                    commands,
-                                    catalog,
-                                );
-                            }
-                            PrefsPage::Spelling => {
-                                let pal =
-                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                                pages::show_spelling_page(ui, state, settings, pal, catalog);
-                            }
-                            PrefsPage::Advanced => {
-                                let pal =
-                                    pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
-                                pages::show_advanced_page(ui, state, settings, pal, catalog);
-                            }
-                        });
+                        }
+                        PrefsPage::Audio => {
+                            let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                            pages::show_audio_page(ui, settings, pal, catalog);
+                        }
+                        PrefsPage::Video => {
+                            let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                            pages::show_video_page(ui, settings, pal, catalog);
+                        }
+                        PrefsPage::InterfaceColours => {
+                            pages::show_interface_page(
+                                ui,
+                                state,
+                                settings,
+                                theme_ctl,
+                                catalog,
+                                ppp,
+                                has_accesskit,
+                                any_popup_open,
+                            );
+                        }
+                        PrefsPage::Hotkeys => {
+                            hotkeys_editor::show_hotkeys_editor_page(
+                                ui,
+                                &mut state.hotkey_filter,
+                                &mut state.hotkey_editor,
+                                commands,
+                                catalog,
+                            );
+                        }
+                        PrefsPage::Spelling => {
+                            let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                            pages::show_spelling_page(ui, state, settings, pal, catalog);
+                        }
+                        PrefsPage::Advanced => {
+                            let pal = pal_override.as_ref().unwrap_or_else(|| theme_ctl.palette());
+                            pages::show_advanced_page(ui, state, settings, pal, catalog);
+                        }
+                    };
+                    content_h = if scrolls {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("prefs_body", page as u8))
+                            .max_height(body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| show_page(ui))
+                            .content_size
+                            .y
+                    } else {
+                        // No extra child `Ui` (each one allocates): the vertical holds only the page.
+                        show_page(ui);
+                        ui.min_rect().height()
+                    };
                 });
+                // Decide for the next frame; the page always gets its full height when it fits.
+                state.chrome_cache.body_scroll_page = (content_h > body_h + 0.5).then_some(page);
+                let sep_bottom = page_resp.response.rect.bottom().max(sep_rect.top());
+                sep_painter.vline(
+                    sep_rect.center().x,
+                    sep_rect.top()..=sep_bottom,
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
             },
         );
 
@@ -2016,6 +2036,27 @@ pub fn show_preferences_dialog(
     }
 
     action
+}
+
+/// Tallest the page body may grow before it scrolls: the modal may grow up to the app window
+/// (`ui_theme::clamped_modal_max_size`), minus the window chrome above this content, the modal's
+/// bottom margin and the footer. A page that fits keeps the dialog growing to show it whole
+/// (no scroll bar on large screens, as before); only a page taller than the screen allows scrolls,
+/// so its last controls and the footer stay reachable.
+fn prefs_body_max_height(ui: &Ui) -> f32 {
+    // Footer: two 6 pt gaps, a separator, three item gaps and the 27 pt button row.
+    let footer_h = 45.0 + 4.0 * ui.spacing().item_spacing.y;
+    let Some(area) = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id)) else {
+        // Outside a window (tests, a plain panel): the parent's height is the limit.
+        return (ui.available_height() - footer_h).max(0.0);
+    };
+    // Title bar + inner margin above this content, as laid out on the previous frame.
+    let chrome_above = (ui.max_rect().top() - area.top()).clamp(0.0, 80.0);
+    // Bottom inner margin (10 pt) plus the frame stroke.
+    let chrome_below = 12.0;
+    let max_win_h = ui_theme::modal::clamped_modal_max_size(ui.ctx().content_rect()).y;
+    let cap = max_win_h - chrome_above - chrome_below - footer_h;
+    cap.max(0.0)
 }
 
 /// Renders a labeled numeric `DragValue` row with zero child `Ui` scopes and zero per-frame
