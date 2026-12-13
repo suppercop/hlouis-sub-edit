@@ -608,7 +608,7 @@ fn load_with_stamp_meta(
         .editbox
         .rollback_font_dialog_on(&mut app.shell.doc);
     app.clear_second_subtitle_state();
-    app.shell.doc = document;
+    app.shell.install_doc(document);
     if warn_count > 0 {
         let count_s = warn_count.to_string();
         let path_s = path.display().to_string();

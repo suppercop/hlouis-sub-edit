@@ -788,6 +788,12 @@ impl DocumentController {
         self.undo.max_bytes()
     }
 
+    /// Configured minimum number of undo steps kept even when the memory cap is exceeded.
+    #[must_use]
+    pub const fn undo_min_steps(&self) -> usize {
+        self.undo_min_steps
+    }
+
     /// Persists Aegisub-compatible `_aegi_folddata` folds into `[Aegisub Extradata]` and event
     /// `{=<id>}` prefixes on the live script, marking the document modified and notifying listeners.
     ///
