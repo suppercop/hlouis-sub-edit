@@ -713,7 +713,7 @@ pub fn save_subtitle_any_format_for(
         ));
     }
     let mut autobackup_err: Option<String> = None;
-    if app.shell.settings.autosave.backup_enabled
+    if app.shell.applied_settings().autosave.backup_enabled
         && fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
         && let Err(err) = autosave::create_autobackup_namespaced(dest, &app.autosave_cfg.backup_dir)
     {

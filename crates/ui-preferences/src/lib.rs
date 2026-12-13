@@ -399,6 +399,15 @@ impl PreferencesDialogState {
         }
     }
 
+    /// Last applied settings while an editing session holds an unapplied draft (`None` when no
+    /// session is active). Runtime consumers that must not act on a draft (autosave writing and
+    /// pruning, settings persistence) read this instead of the live draft (`[UPGRADE]` W20).
+    #[inline]
+    #[must_use]
+    pub fn applied_settings(&self) -> Option<&AppSettings> {
+        self.session_snapshot.as_ref().map(|(settings, _)| settings)
+    }
+
     /// Commits the active Preferences session and discards its rollback snapshot.
     pub fn commit_session(&mut self) {
         self.session_snapshot = None;

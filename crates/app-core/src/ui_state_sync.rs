@@ -1230,6 +1230,11 @@ impl EditorApp {
     /// Synchronously flushes any pending UI-state changes to `self.settings_path` (call on close
     /// or in deterministic tests).
     pub fn flush_ui_state_save(&mut self) {
+        // Every caller is an app-close path: an unapplied Preferences draft is discarded like
+        // Cancel so it is never persisted and cannot take effect on restart (`[UPGRADE]` W20).
+        // The draft never reached `apply_prefs_to_shell`, so app-core runtime state is already
+        // the applied state; only the shell's settings need the rollback.
+        self.shell.discard_unapplied_preferences();
         self.snapshot_ui_state_into_settings();
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
         self.ui_state_persist.dirty_since = None;

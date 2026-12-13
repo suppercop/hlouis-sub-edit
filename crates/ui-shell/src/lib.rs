@@ -2201,27 +2201,54 @@ impl AppShell {
         }
     }
 
-    /// Synchronizes `autosave_interval_ns` from `settings.autosave`.
+    /// Settings the runtime must obey: the last APPLIED preferences while Preferences holds an
+    /// unapplied draft in `settings`, otherwise `settings` itself (`[UPGRADE]` W20: recovery
+    /// snapshots are never written or pruned from a draft that Cancel would discard).
+    #[inline]
+    #[must_use]
+    pub fn applied_settings(&self) -> &AppSettings {
+        if self.dialogs.open == Some(ActiveDialog::Preferences)
+            && let Some(applied) = self.prefs_dialog.applied_settings()
+        {
+            applied
+        } else {
+            &self.settings
+        }
+    }
+
+    /// Discards an unapplied Preferences draft exactly like Cancel and closes the dialog. Returns
+    /// `true` if a draft session was open. Used before settings are persisted on app exit so a
+    /// draft never survives a restart.
+    pub fn discard_unapplied_preferences(&mut self) -> bool {
+        if self.dialogs.open != Some(ActiveDialog::Preferences) {
+            return false;
+        }
+        self.rollback_preferences_session();
+        self.cleanup_active_dialog_on_close();
+        self.dialogs.open = None;
+        true
+    }
+
+    /// Synchronizes `autosave_interval_ns` from the applied `settings.autosave`.
     pub fn sync_autosave_interval_from_settings(&mut self) {
-        self.autosave_interval_ns = if self.settings.autosave.enabled {
-            self.settings
-                .autosave
-                .interval_seconds
-                .saturating_mul(1_000_000_000)
+        let auto = &self.applied_settings().autosave;
+        self.autosave_interval_ns = if auto.enabled {
+            auto.interval_seconds.saturating_mul(1_000_000_000)
         } else {
             0
         };
     }
 
     /// Returns `true` when the autosave timer interval has elapsed and the document has unsaved
-    /// changes (0 heap allocations).
+    /// changes (0 heap allocations). Reads the applied settings, never a Preferences draft.
     #[inline]
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
-        if !self.settings.autosave.enabled || !self.doc.is_autosave_dirty() {
+        let auto = &self.applied_settings().autosave;
+        if !auto.enabled || !self.doc.is_autosave_dirty() {
             return false;
         }
-        if self.settings.autosave.on_every_change {
+        if auto.on_every_change {
             return self.last_autosave_ns == 0
                 || now_ns.saturating_sub(self.last_autosave_ns) >= ON_EVERY_CHANGE_MIN_GAP_NS;
         }
