@@ -1278,6 +1278,18 @@ fn render_new_catalog_prompt(
     );
 }
 
+fn conflict_label(catalog: &Catalog, policy: ConflictPolicy) -> &str {
+    match policy {
+        ConflictPolicy::Overwrite => catalog
+            .get("dlg-styles-conflict-overwrite")
+            .unwrap_or("Overwrite"),
+        ConflictPolicy::RenameWithSuffix => catalog
+            .get("dlg-styles-conflict-rename")
+            .unwrap_or("Rename with suffix"),
+        ConflictPolicy::Skip => catalog.get("dlg-styles-conflict-skip").unwrap_or("Skip"),
+    }
+}
+
 fn render_catalog_group(
     ui: &mut Ui,
     state: &mut StyleManagerState,
@@ -1362,34 +1374,20 @@ fn render_catalog_group(
                     .get("dlg-styles-on-conflict")
                     .unwrap_or("On conflict:"),
             );
-            let cur_lbl = match state.conflict_policy {
-                ConflictPolicy::Overwrite => catalog
-                    .get("dlg-styles-conflict-overwrite")
-                    .unwrap_or("Overwrite"),
-                ConflictPolicy::RenameWithSuffix => catalog
-                    .get("dlg-styles-conflict-rename")
-                    .unwrap_or("Rename with suffix"),
-                ConflictPolicy::Skip => catalog.get("dlg-styles-conflict-skip").unwrap_or("Skip"),
-            };
             egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict_policy")
-                .selected_text(cur_lbl)
+                .selected_text(conflict_label(catalog, state.conflict_policy))
                 .width((avail_w - pol_lbl.rect.width() - gap * 2.0).clamp(130.0, 220.0))
                 .show_ui(ui, |ui| {
-                    for (pol, key, fb) in [
-                        (
-                            ConflictPolicy::RenameWithSuffix,
-                            "dlg-styles-conflict-rename",
-                            "Rename with suffix",
-                        ),
-                        (
-                            ConflictPolicy::Overwrite,
-                            "dlg-styles-conflict-overwrite",
-                            "Overwrite",
-                        ),
-                        (ConflictPolicy::Skip, "dlg-styles-conflict-skip", "Skip"),
+                    for pol in [
+                        ConflictPolicy::RenameWithSuffix,
+                        ConflictPolicy::Overwrite,
+                        ConflictPolicy::Skip,
                     ] {
-                        let txt = catalog.get(key).unwrap_or(fb);
-                        let _ = ui.selectable_value(&mut state.conflict_policy, pol, txt);
+                        let _ = ui.selectable_value(
+                            &mut state.conflict_policy,
+                            pol,
+                            conflict_label(catalog, pol),
+                        );
                     }
                 })
                 .response
@@ -2512,8 +2510,8 @@ mod tests {
                 "không thể đọc"
             }));
             assert_eq!(state.import_panel.source_path, b.display().to_string());
-            assert!(state.import_panel.loaded_styles.is_empty());
-            assert!(state.import_panel.selected.is_empty());
+            assert_eq!(state.import_panel.loaded_styles, [] as [AssStyle; 0]);
+            assert_eq!(state.import_panel.selected, [] as [bool; 0]);
             assert!(state.build_import_command(&doc).is_none());
         }
         fs::write(&b, raw).expect("repair B");
@@ -2619,13 +2617,13 @@ mod tests {
         let mut owner = StyleManagerState::with_storage_dir(dir.path().to_owned());
         assert!(owner.create_catalog("Other"));
         assert!(owner.create_catalog("Shared"));
-        let mut style = AssStyle::default();
-        style.set_name("Alpha");
+        let mut sample = AssStyle::default();
+        sample.set_name("Alpha");
         owner
             .active_catalog_mut()
             .expect("active")
             .styles
-            .push(style.clone());
+            .push(sample.clone());
         owner
             .try_persist_active_catalog(None)
             .expect("seed catalog");
@@ -2633,17 +2631,17 @@ mod tests {
         stale.active_catalog = "Shared".into();
         let path = dir.path().join("Shared.sty");
         let before = fs::read(&path).expect("get bytes");
-        style.set_name("Bravo");
+        sample.set_name("Bravo");
         owner
-            .try_update_storage_style("Shared", 0, style.clone())
+            .try_update_storage_style("Shared", 0, sample.clone())
             .expect("owner update");
         let saved = fs::read(&path).expect("get bytes");
         assert_eq!(before.len(), saved.len());
         assert_ne!(before, saved);
         let vi = Catalog::for_locale(i18n_catalog::Locale::Vi);
-        style.set_name("Delta");
+        sample.set_name("Delta");
         let err = stale
-            .try_update_storage_style_localized("Shared", 0, style.clone(), &vi)
+            .try_update_storage_style_localized("Shared", 0, sample.clone(), &vi)
             .expect_err("stale save");
         assert!(err.contains("Tải lại"));
         assert_eq!(
@@ -2654,7 +2652,7 @@ mod tests {
         assert_eq!(fs::read(&path).expect("no stale deletion"), saved);
         stale.reload_catalogs_from_disk_localized(&vi);
         stale
-            .try_update_storage_style("Shared", 0, style)
+            .try_update_storage_style("Shared", 0, sample)
             .expect("after reload");
         assert_ne!(fs::read(path).expect("updated"), saved);
     }

@@ -415,6 +415,7 @@ pub fn save_catalog_checked(
     )
 }
 
+#[derive(Clone, Copy)]
 enum WriteMode<'a> {
     Create,
     Update(&'a CatalogRevision),

@@ -857,7 +857,7 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
             .is_some_and(|sec| sec.path.is_none());
     let mut filters = subtitle_save_filters_localized(&app.shell.catalog);
     if reference_save {
-        filters.retain(|(_, exts)| matches!(*exts, ["ass"] | ["ssa"] | ["srt"] | ["vtt"]));
+        filters.retain(|(_, exts)| matches!(*exts, ["ass" | "ssa" | "srt" | "vtt"]));
     }
     let Some(dest) = app
         .file_dialogs
