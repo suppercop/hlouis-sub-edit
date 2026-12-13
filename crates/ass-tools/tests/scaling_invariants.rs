@@ -88,16 +88,10 @@ fn build_script(n: usize) -> ScriptFile {
     script
 }
 
-fn min_resample_time(s: &ScriptFile, opts: &ResampleOptions) -> Duration {
+fn resample_time(s: &ScriptFile, opts: &ResampleOptions) -> Duration {
+    let t = Instant::now();
     let _ = std::hint::black_box(resample_resolution(s, opts));
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            let _ = std::hint::black_box(resample_resolution(s, opts));
-            t.elapsed()
-        })
-        .min()
-        .unwrap_or_default()
+    t.elapsed()
 }
 
 #[test]
@@ -197,10 +191,15 @@ fn core_tools_scale_linearly_from_10k_to_40k() {
     let r_opts = ResampleOptions::new(1920, 1080);
     let (_, resamp_alloc_10) = ffi::measure(|| resample_resolution(&s10, &r_opts));
     let (_, resamp_alloc_40) = ffi::measure(|| resample_resolution(&s40, &r_opts));
-    // Min-of-3 wall times (after the allocation-counting warm-up above) so one
-    // scheduler hiccup on a shared runner cannot fail the O(N) check.
-    let d10 = min_resample_time(&s10, &r_opts);
-    let d40 = min_resample_time(&s40, &r_opts);
+    // Keep the same warm-up and min-of-five for each size, but interleave them
+    // so a change in machine load doesn't affect only the larger input.
+    let _ = std::hint::black_box(resample_resolution(&s10, &r_opts));
+    let _ = std::hint::black_box(resample_resolution(&s40, &r_opts));
+    let (mut d10, mut d40) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        d10 = d10.min(resample_time(&s10, &r_opts));
+        d40 = d40.min(resample_time(&s40, &r_opts));
+    }
     assert!(resamp_alloc_40 * 10 <= resamp_alloc_10 * 44 + 64);
     assert!(
         d40 <= d10.max(Duration::from_millis(2)) * 8,
