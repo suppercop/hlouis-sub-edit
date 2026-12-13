@@ -105,3 +105,37 @@ fn short_mono_is_not_silently_padded_in_sync_or_background_export() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"previous export");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn cancelled_export_cannot_publish_over_a_newer_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clip.wav");
+    let old_cancel = AtomicBool::new(false);
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let old = scope.spawn(|| {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            write_wav_atomic(&dest, spec, &old_cancel, |writer| {
+                writer.write_sample(1i16).unwrap();
+                gate.wait();
+                gate.wait();
+                Ok(())
+            })
+        });
+        gate.wait();
+        old_cancel.store(true, Ordering::Release);
+        let current = write_mono_samples_wav(&dest, 48_000, &[2], &AtomicBool::new(false));
+        gate.wait();
+        current.unwrap();
+        assert!(old.join().unwrap().is_err());
+    });
+    let mut wav = hound::WavReader::open(&dest).unwrap();
+    assert_eq!(wav.duration(), 1);
+    assert_eq!(wav.samples::<i16>().next().unwrap().unwrap(), 2);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

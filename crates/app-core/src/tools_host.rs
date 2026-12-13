@@ -205,11 +205,17 @@ fn create_unique_temp_wav(path: &Path) -> Result<(std::path::PathBuf, File), App
 pub(crate) fn write_wav_atomic<F>(
     path: &Path,
     spec: hound::WavSpec,
+    cancel: &AtomicBool,
     write_body: F,
 ) -> Result<(), AppError>
 where
     F: FnOnce(&mut hound::WavWriter<&mut BufWriter<File>>) -> Result<(), String>,
 {
+    // A new job cancels its predecessor *before* starting. Serializing the
+    // final cancellation check + rename prevents the retired job from racing
+    // past that check and overwriting an already-published newer result.
+    // No decoder work, flush, fsync, cleanup or UI-side cancellation under lock.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let (tmp_path, tmp_file) = create_unique_temp_wav(path)?;
     let write_res = (|| -> Result<(), AppError> {
         let mut bw = BufWriter::new(tmp_file);
@@ -232,11 +238,20 @@ where
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    let publish = {
+        let _guard = PUBLISH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancel.load(Ordering::Acquire) {
+            Err(AppError::Audio("WAV export cancelled.".to_owned()))
+        } else {
+            std::fs::rename(&tmp_path, path).map_err(AppError::Io)
+        }
+    };
+    if publish.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
     }
-    Ok(())
+    publish
 }
 
 /// Maximum PCM payload bytes representable inside a standard 4 GiB RIFF WAV chunk.
@@ -294,7 +309,7 @@ pub fn write_audio_clip_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    write_wav_atomic(path, spec, |writer| {
+    write_wav_atomic(path, spec, &AtomicBool::new(false), |writer| {
         let mut buf = Vec::with_capacity(16_384);
         let mut offset = 0usize;
         while offset < total {
@@ -346,7 +361,7 @@ fn write_mono_samples_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    write_wav_atomic(path, spec, |writer| {
+    write_wav_atomic(path, spec, cancel, |writer| {
         for (i, &s) in samples.iter().enumerate() {
             if i.trailing_zeros() >= 14 && cancel.load(Ordering::Relaxed) {
                 return Err("WAV export cancelled.".to_owned());
@@ -506,7 +521,7 @@ fn write_clip_reader_wav_cancellable(
         sample_format,
     };
     reader.seek(start_sample).map_err(AppError::Audio)?;
-    write_wav_atomic(path, wav_spec, |writer| {
+    write_wav_atomic(path, wav_spec, cancel, |writer| {
         let mut raw = Vec::new();
         let mut remaining = total;
         while remaining > 0 {
@@ -949,7 +964,7 @@ pub(crate) fn start_background_wav_export(
     wake: Option<egui::Context>,
 ) -> Result<(), AppError> {
     if let Some(mut prev) = app.transport.wav_export_job.take() {
-        prev.cancel.store(true, Ordering::Relaxed);
+        prev.cancel.store(true, Ordering::Release);
         if let Some(h) = prev.join_handle.take() {
             app.transport
                 .retired_wav_handles

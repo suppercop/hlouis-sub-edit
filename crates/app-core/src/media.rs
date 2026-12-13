@@ -1337,7 +1337,7 @@ impl WavSourcePcm {
             bits_per_sample,
             sample_format,
         };
-        crate::tools_host::write_wav_atomic(path, spec, |writer| {
+        crate::tools_host::write_wav_atomic(path, spec, cancel, |writer| {
             let check_cancel = || -> Result<(), String> {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     Err("WAV export cancelled.".to_owned())
