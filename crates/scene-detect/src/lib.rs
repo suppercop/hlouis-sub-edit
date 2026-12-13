@@ -194,6 +194,7 @@ const ROLLING_WINDOW: usize = 16;
 // Low-contrast transitions must stand out on both sides of the boundary.
 const PREVIOUS_CEL_RATIO: f32 = 0.5;
 const NEXT_FRAME_RATIO: f32 = 0.4;
+const ACTION_CEL_RATIO: f32 = 0.6;
 const INITIAL_KEYFRAME_CAP: usize = 512;
 
 /// Streaming pure-Rust scene-cut detector.
@@ -223,6 +224,7 @@ pub struct SceneDetector {
     pending_age: u8,
     pending_sad: f32,
     pending_hard_hist: f32,
+    pending_step_limit: f32,
     keyframes: Vec<u32>,
     has_prev: bool,
     has_full_src: bool,
@@ -255,6 +257,7 @@ impl SceneDetector {
             pending_age: 0,
             pending_sad: 0.0,
             pending_hard_hist: 0.0,
+            pending_step_limit: 0.0,
             keyframes: Vec::with_capacity(INITIAL_KEYFRAME_CAP),
             has_prev: false,
             has_full_src: false,
@@ -765,14 +768,7 @@ impl SceneDetector {
 
         if is_candidate {
             if self.config.suppress_flashes {
-                self.pending_candidate = Some(frame_idx);
-                self.pending_sad = sad_norm;
-                self.pending_hard_hist = if self.hard_change(sad_norm, hist_diff, intra_ratio) {
-                    hist_diff
-                } else {
-                    0.0
-                };
-                self.pending_age = 0;
+                self.begin_pending(frame_idx, sad_norm, hist_diff, intra_ratio);
             } else {
                 self.keyframes.push(frame_idx);
                 self.last_keyframe = frame_idx;
@@ -792,6 +788,30 @@ impl SceneDetector {
             intra_ratio,
             confirmed_keyframe,
         }
+    }
+
+    fn begin_pending(&mut self, frame_idx: u32, sad_norm: f32, hist_diff: f32, intra_ratio: f32) {
+        self.pending_candidate = Some(frame_idx);
+        self.pending_sad = sad_norm;
+        self.pending_hard_hist = if self.hard_change(sad_norm, hist_diff, intra_ratio) {
+            hist_diff
+        } else {
+            0.0
+        };
+        // A WWXD-scale change can cut directly into camera movement
+        // from a quiet cel; do not relax both sides of a moving shot.
+        let wwxd = SceneDetectConfig::wwxd();
+        let action = self.pending_hard_hist == 0.0
+            && self.recent_peak() <= sad_norm * NEXT_FRAME_RATIO
+            && sad_norm >= wwxd.sad_threshold
+            && (hist_diff >= wwxd.hist_threshold * 0.75 || sad_norm >= wwxd.sad_threshold * 2.5);
+        self.pending_step_limit = sad_norm
+            * if action {
+                ACTION_CEL_RATIO
+            } else {
+                NEXT_FRAME_RATIO
+            };
+        self.pending_age = 0;
     }
 
     /// Returns `true` if `finalize_frame` should return early without evaluating a new cut
@@ -820,7 +840,7 @@ impl SceneDetector {
         let hybrid = self.config.mode == DetectionMode::Hybrid;
         let is_flash = is_flash || hybrid && back_sad < self.pending_sad * 0.4;
         let continuing_motion = hybrid
-            && sad_norm > self.pending_sad * NEXT_FRAME_RATIO
+            && sad_norm > self.pending_step_limit
             && (self.pending_hard_hist == 0.0
                 || back_sad > self.pending_sad * 1.75
                 || (self.recent_peak() > self.pending_sad / 3.0
@@ -925,7 +945,7 @@ impl SceneDetector {
                 // Keep tighter isolation for dim transitions only.
                 let prior_limit =
                     if sad_norm >= wwxd.sad_threshold && hist_diff >= wwxd.hist_threshold {
-                        0.6
+                        ACTION_CEL_RATIO
                     } else {
                         PREVIOUS_CEL_RATIO
                     };

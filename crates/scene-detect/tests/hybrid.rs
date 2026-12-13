@@ -109,3 +109,20 @@ fn strong_cut_out_of_action_is_not_mistaken_for_another_cel() {
         assert_eq!(d.finish(), expected);
     }
 }
+
+#[test]
+fn established_cut_can_lead_a_pan_without_relaxing_dim_changes() {
+    // Half the blocks change. The new shot moves by half the initial jump on
+    // the next frame; the dim case still needs a quiet successor.
+    for (first, expected) in [(112, &[0, 8][..]), (72, &[0][..])] {
+        let mut d = SceneDetector::new(SceneDetectConfig::hybrid());
+        for (luma, len) in [(32, 8), (first, 1), (first + (first - 32) / 2, 6)] {
+            let mut y = [32; 32 * 32];
+            y[..16 * 32].fill(luma);
+            for _ in 0..len {
+                d.push_downscaled_frame(&y, 32, 32, 32).unwrap();
+            }
+        }
+        assert_eq!(d.finish(), expected);
+    }
+}
