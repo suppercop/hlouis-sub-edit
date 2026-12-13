@@ -82,6 +82,9 @@ pub(crate) struct ChromeGalleyCache {
     /// Page whose content was taller than the body on the last frame: only that page is
     /// wrapped in a `ScrollArea` (its per-frame state costs allocations short pages skip).
     body_scroll_page: Option<PrefsPage>,
+    /// Set once the user resizes the dialog by its edge or corner: from then on the page body
+    /// keeps the height the user chose and scrolls, instead of the dialog growing to the page.
+    user_sized: bool,
     locale: Option<Locale>,
     font_sizes: (u32, u32, u32),
     sidebar: Option<[Arc<Galley>; 6]>,
@@ -1762,7 +1765,11 @@ pub fn show_preferences_dialog(
         let modal_spring_id = ui.make_persistent_id("hlouis_prefs_modal_open");
         state.chrome_cache.modal_settled = false;
         state.chrome_cache.sidebar_settled_page = None;
+        state.chrome_cache.user_sized = false;
         let _ = ui_theme::eval_modal_open_spring(ui.ctx(), modal_spring_id, false);
+    }
+    if !state.chrome_cache.user_sized && !ui.is_sizing_pass() {
+        state.chrome_cache.user_sized = resize_grab_pressed(ui);
     }
     let modal_accent_alpha: Option<u8> = if state.chrome_cache.modal_settled {
         None
@@ -1794,7 +1801,7 @@ pub fn show_preferences_dialog(
             pal
         });
         // Leave the sidebar and actions reachable while only the selected page scrolls.
-        let body_h = prefs_body_max_height(ui);
+        let body_h = prefs_body_max_height(ui, state.chrome_cache.user_sized);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), body_h),
             egui::Layout::left_to_right(egui::Align::Min),
@@ -2038,16 +2045,40 @@ pub fn show_preferences_dialog(
     action
 }
 
+/// True while the primary button is held after a press on the dialog's resize edge or corner
+/// (within egui's grab radius of the window border), i.e. the user is resizing the dialog.
+fn resize_grab_pressed(ui: &Ui) -> bool {
+    let Some(win) = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id)) else {
+        return false;
+    };
+    let Some(origin) = ui.ctx().input(|i| {
+        i.pointer
+            .primary_down()
+            .then(|| i.pointer.press_origin())
+            .flatten()
+    }) else {
+        return false;
+    };
+    let style = ui.style();
+    let grab = style
+        .interaction
+        .resize_grab_radius_side
+        .max(style.interaction.resize_grab_radius_corner);
+    win.expand(grab).contains(origin) && !win.shrink(grab).contains(origin)
+}
+
 /// Tallest the page body may grow before it scrolls: the modal may grow up to the app window
 /// (`ui_theme::clamped_modal_max_size`), minus the window chrome above this content, the modal's
 /// bottom margin and the footer. A page that fits keeps the dialog growing to show it whole
 /// (no scroll bar on large screens, as before); only a page taller than the screen allows scrolls,
 /// so its last controls and the footer stay reachable.
-fn prefs_body_max_height(ui: &Ui) -> f32 {
+fn prefs_body_max_height(ui: &Ui, user_sized: bool) -> f32 {
     // Footer: two 6 pt gaps, a separator, three item gaps and the 27 pt button row.
     let footer_h = 45.0 + 4.0 * ui.spacing().item_spacing.y;
-    let Some(area) = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id)) else {
-        // Outside a window (tests, a plain panel): the parent's height is the limit.
+    let area = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id));
+    let Some(area) = area.filter(|_| !user_sized) else {
+        // Outside a window (tests, a plain panel), or a dialog the user resized: the height
+        // it has now is the limit, and a taller page scrolls.
         return (ui.available_height() - footer_h).max(0.0);
     };
     // Title bar + inner margin above this content, as laid out on the previous frame.
@@ -2716,7 +2747,10 @@ fn show_two_col_general_group<const ROWS: usize>(
     let top_pad = (title_h + 4.0).ceil();
 
     let avail = ui.available_rect_before_wrap();
-    let stacked = col0_nat + col_gap + col1_nat + 16.0 > avail.width();
+    let sizing = ui.is_sizing_pass() || !avail.right().is_finite();
+    // A sizing pass (egui runs one when a resize drag starts) asks for the narrowest layout:
+    // report the stacked width so the user can drag the dialog down to its minimum size.
+    let stacked = sizing || col0_nat + col_gap + col1_nat + 16.0 > avail.width();
     let mut row_ys_rel = [0.0_f32; ROWS];
     let mut inner_h = 0.0_f32;
     for r in 0..ROWS {
@@ -2734,7 +2768,7 @@ fn show_two_col_general_group<const ROWS: usize>(
     } else {
         col0_nat + col_gap + col1_nat
     });
-    let outer_w = if ui.is_sizing_pass() || !avail.right().is_finite() {
+    let outer_w = if sizing {
         min_inner_w + 16.0
     } else {
         avail.width().max(min_inner_w + 16.0)
