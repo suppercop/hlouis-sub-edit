@@ -625,6 +625,39 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
 }
 
 #[test]
+fn quick_timing_batch_never_commits_an_invisible_ass_row() {
+    let times = |shell: &AppShell| {
+        shell
+            .doc
+            .script()
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect::<Vec<_>>()
+    };
+    // Speech takes 100..900ms. A 0ms or 4ms fallback would be 90..90cs in ASS.
+    for cap in [900, 904, 910] {
+        let mut shell = make_w14_test_shell(2);
+        shell.set_locale(Locale::En);
+        shell.audio.viewport.total_duration_ms = cap;
+        shell.audio.vad_segments = vec![SpeechSegment {
+            start_ms: 110,
+            end_ms: 622,
+        }];
+        shell.doc.set_selection(Some(0), &[0, 1]);
+        let original = times(&shell);
+        shell.execute_command("timing/jump_to_next_speech");
+        if cap == 910 {
+            assert_eq!(times(&shell), [(10, 90), (90, 91)]);
+            shell.doc.undo().expect("single undo");
+        } else {
+            assert_eq!(shell.status_message, "No lines updated.", "cap={cap}");
+        }
+        assert_eq!(times(&shell), original, "cap={cap}");
+        assert!(!shell.doc.can_undo(), "cap={cap}");
+    }
+}
+
+#[test]
 fn quick_timing_jump_to_next_speech_moves_viewport_playhead_and_preselects_uncommitted() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();

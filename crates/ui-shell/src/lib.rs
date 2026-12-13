@@ -1627,6 +1627,10 @@ impl AppShell {
                 if let Some(ev) = sec.get_event(row_idx) {
                     let new_start = AssTime::from_ms_rounded(s_ms.max(0).cast_unsigned());
                     let new_end = AssTime::from_ms_rounded(e_ms.max(s_ms).max(0).cast_unsigned());
+                    // No space left at ASS precision: keep the entire batch unchanged.
+                    if new_end <= new_start {
+                        return Ok(0);
+                    }
                     if ev.start() != new_start || ev.end() != new_end {
                         let before = ev.clone();
                         let mut after = ev.clone();
