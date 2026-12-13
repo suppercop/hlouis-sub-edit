@@ -7555,12 +7555,8 @@ impl EditorApp {
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.set_keyframes(kfs.to_vec());
         }
-        self.keyframe_ms = kfs
-            .iter()
-            .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Start))
-            .collect();
         self.shell.video_details.keyframe_count = kfs.len();
-        self.rebuild_markers();
+        self.refresh_markers(kfs, &tc);
     }
 
     /// Snaps a boundary timestamp using [`Self::snap_index`] (built with `SnapIndex::build_with_timecodes`

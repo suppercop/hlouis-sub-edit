@@ -1287,7 +1287,25 @@ impl EditorApp {
         }
     }
 
+    // A cache hit can precede VideoReady, and further index refinements can arrive
+    // after detection. Neither should displace a manual file or current scene cuts.
+    fn timeline_keyframes(&self, provider: &[u32]) -> Vec<u32> {
+        if self.shell.keyframes_path.is_some() {
+            return self.shell.loaded_keyframes.clone();
+        }
+        let cuts = self.scene_detect.keyframes();
+        if self.shell.settings.video.scene_detection
+            && self.scene_detect.is_active()
+            && !cuts.is_empty()
+        {
+            cuts.to_vec()
+        } else {
+            provider.to_vec()
+        }
+    }
+
     fn apply_refined_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>) {
+        let kfs = self.timeline_keyframes(&meta.keyframes);
         let Some(pb) = self.shell.playback.as_mut() else {
             return;
         };
@@ -1302,22 +1320,13 @@ impl EditorApp {
             self.shell.loaded_timecodes = Some(meta.timecodes.clone());
             meta.timecodes.clone()
         };
-        if self.shell.keyframes_path.is_none() {
-            self.shell.loaded_keyframes.clone_from(&meta.keyframes);
-        }
-        pb.replace_timeline(
-            effective_tc,
-            meta.frame_count,
-            self.shell.loaded_keyframes.clone(),
-            pts_ms,
-            frame,
-        );
+        self.shell.loaded_keyframes.clone_from(&kfs);
+        pb.replace_timeline(effective_tc, meta.frame_count, kfs.clone(), pts_ms, frame);
         self.shell.editbox.invalidate_cache();
         let cur_frame = pb.current_frame();
         let cur_ms = pb.current_time_ms();
         self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.shell.set_video_marker_for_current_frame(cur_ms);
-        let kfs = self.shell.loaded_keyframes.clone();
         let tc = self.active_video_timecodes();
         self.refresh_markers(&kfs, &tc);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
@@ -1337,11 +1346,7 @@ impl EditorApp {
         } else {
             meta.timecodes.clone()
         };
-        let effective_kf = if self.shell.keyframes_path.is_some() {
-            self.shell.loaded_keyframes.clone()
-        } else {
-            meta.keyframes.clone()
-        };
+        let effective_kf = self.timeline_keyframes(&meta.keyframes);
         self.shell.attach_video(
             effective_tc.clone(),
             meta.frame_count,
@@ -1389,7 +1394,8 @@ impl EditorApp {
         }
     }
 
-    fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
+    pub(super) fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
+        self.shell.invalidate_timing_cache();
         let kf_ms: Vec<i64> = keyframes
             .iter()
             .map(|&f| tc.frame_to_time_ms(f, TimeType::Start))
@@ -3298,10 +3304,16 @@ impl EditorApp {
                 }
             }
             "keyframe/close" | "video/keyframes/close" => {
-                self.shell.close_keyframes();
-                let tc = self.active_video_timecodes();
-                let kfs = self.active_video_keyframes();
-                self.refresh_markers(&kfs, &tc);
+                if self.shell.keyframes_path.is_some() && self.shell.playback.is_some() {
+                    self.shell.keyframes_path = None;
+                    let kfs = self.timeline_keyframes(self.video.keyframes());
+                    self.apply_detected_keyframes(&kfs);
+                } else {
+                    self.shell.close_keyframes();
+                    let tc = self.active_video_timecodes();
+                    let kfs = self.active_video_keyframes();
+                    self.refresh_markers(&kfs, &tc);
+                }
                 self.notify_cat("status-keyframes-closed", "Closed keyframes.");
             }
             "video/focus_seek" => {
@@ -6052,6 +6064,154 @@ mod debounce_tests {
         }
         assert!(!is_video_path(Path::new("subs.ass")));
         assert!(!is_audio_path(Path::new("frame.png")));
+    }
+
+    fn indexed_video(dir: &Path) -> EditorApp {
+        let path = dir.join("video.mkv");
+        std::fs::write(&path, b"scene cache fixture").unwrap();
+        let key = crate::scene_detection::scene_cache_key_for_file_track(&path, None).unwrap();
+        crate::scene_detection::save_cached_keyframes(dir, &key, &[0, 25, 75], Some(25.0)).unwrap();
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.scene_detect.set_cache_dir(Some(dir.to_owned()));
+        let provider = DummyVideoProvider::with_timecodes(
+            64,
+            64,
+            Timecodes::from_cfr(25, 1).unwrap(),
+            vec![0, 20, 70],
+        );
+        app.attach_video_provider(Box::new(provider), Some(path));
+        app
+    }
+
+    fn indexed_meta(fps: u64, keyframes: Vec<u32>) -> VideoMeta {
+        VideoMeta {
+            width: 64,
+            height: 64,
+            sar: (1, 1),
+            frame_count: 120,
+            keyframes,
+            timecodes: Timecodes::from_cfr(fps, 1).unwrap(),
+        }
+    }
+
+    fn manual_keyframes(app: &mut EditorApp, dir: &Path) {
+        let path = dir.join("manual.txt");
+        std::fs::write(&path, "# keyframe format v1\nfps 0\n0\n15\n45\n").unwrap();
+        app.load_aux_keyframes_file(&path).unwrap();
+    }
+
+    fn assert_timing_source(app: &mut EditorApp, frames: &[u32], boundary: i64) {
+        assert_eq!(app.shell.loaded_keyframes, frames, "export source");
+        assert_eq!(app.shell.playback.as_ref().unwrap().keyframes(), frames);
+        assert_eq!(app.shell.audio_markers.keyframes_ms[1], boundary);
+        app.shell.ensure_snap_index();
+        for (name, index) in [("core", &app.snap_index), ("shell", &app.shell.snap_index)] {
+            assert_eq!(
+                index.nearest_keyframe_start(boundary + 2, 4),
+                Some(boundary),
+                "{name} snap index"
+            );
+            assert_eq!(index.nearest_keyframe_end(boundary - 2, 4), Some(boundary));
+        }
+    }
+
+    #[test]
+    fn w21_kf_cached_scene_toggle_refreshes_equal_length_audio_snap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.from_cache());
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        app.set_scene_detection_enabled(false);
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+    }
+
+    #[test]
+    fn w21_kf_refinement_retimes_audio_snap_without_changing_frame_indices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+        let meta = indexed_meta(50, vec![0, 20, 70]);
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 20, 70], 390);
+    }
+
+    #[test]
+    fn w21_kf_scene_cache_arriving_before_video_ready_survives_attach() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        // Opening a video starts scene detection before VideoReady attaches playback.
+        app.shell.detach_video();
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.from_cache());
+        app.handle_media_event(MediaEvent::VideoReady(indexed_meta(25, vec![0, 20, 70])));
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+    }
+
+    #[test]
+    fn w21_kf_refinement_keeps_completed_scene_cuts_and_manual_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.is_completed());
+        let meta = indexed_meta(25, vec![0, 10]);
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        manual_keyframes(&mut app, tmp.path());
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+    }
+
+    #[test]
+    fn w21_kf_menu_close_manual_returns_to_completed_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        manual_keyframes(&mut app, tmp.path());
+        app.set_scene_detection_enabled(true);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+        app.shell.execute_command("video/keyframes/close");
+        app.handle_pending_commands(&egui::Context::default(), &crate::FallbackClock);
+        assert!(app.shell.keyframes_path.is_none());
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        app.shell.playback.as_mut().unwrap().seek_frame(10);
+        app.execute_command("video/frame/next/keyframe").unwrap();
+        assert_eq!(app.shell.playback.as_ref().unwrap().current_frame(), 25);
+        let saved = tmp.path().join("saved.txt");
+        app.shell.save_keyframes_to_path(&saved).unwrap();
+        let text = std::fs::read_to_string(saved).unwrap();
+        assert_eq!(keyframes::parse_keyframes(&text).unwrap().0, [0, 25, 75]);
+    }
+
+    #[test]
+    fn w21_kf_direct_close_manual_returns_to_provider_when_detection_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        app.set_scene_detection_enabled(true);
+        manual_keyframes(&mut app, tmp.path());
+        app.set_scene_detection_enabled(false);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+        app.execute_command("keyframe/close").unwrap();
+        assert!(app.shell.keyframes_path.is_none());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+    }
+
+    #[test]
+    fn w21_kf_menu_close_timecodes_restores_provider_timing_for_manual_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        manual_keyframes(&mut app, tmp.path());
+        let tc = tmp.path().join("times.txt");
+        let stamps: Vec<_> = (0..120)
+            .map(|i| i * 20 + if i > 12 { 6 } else { 0 })
+            .collect();
+        let vfr = Timecodes::from_vfr_ms(stamps).unwrap();
+        std::fs::write(&tc, vfr.write_v2(120)).unwrap();
+        app.load_aux_timecodes_file(&tc).unwrap();
+        assert_timing_source(&mut app, &[0, 15, 45], 296);
+        app.shell.execute_command("video/timecodes/close");
+        app.handle_pending_commands(&egui::Context::default(), &crate::FallbackClock);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
     }
 
     #[test]

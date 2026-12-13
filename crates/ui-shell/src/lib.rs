@@ -1417,6 +1417,13 @@ impl AppShell {
         out
     }
 
+    /// The host may replace keyframes or refine timecodes without changing their count.
+    /// Refresh drag targets, but don't move a paused sub-frame playhead.
+    pub const fn invalidate_timing_cache(&mut self) {
+        self.snap_index_key = None;
+        self.last_video_marker_key = None;
+    }
+
     /// Lazily rebuilds [`Self::snap_index`] only when the script's non-text revision, keyframes,
     /// or timecodes change.
     pub fn ensure_snap_index(&mut self) {
@@ -3169,6 +3176,11 @@ impl AppShell {
                     }
                 }
             }
+            "video/keyframes/close" | "keyframe/close"
+                if self.hosted_by_app_core && self.keyframes_path.is_some() =>
+            {
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             "video/keyframes/close" | "keyframe/close" => self.close_keyframes(),
             "video/timecodes/open" => {
                 if self.hosted_by_app_core {
@@ -3226,6 +3238,9 @@ impl AppShell {
                         }
                     }
                 }
+            }
+            "video/timecodes/close" if self.hosted_by_app_core && self.timecodes_path.is_some() => {
+                self.pending_commands.push(cmd_id.to_owned());
             }
             "video/timecodes/close" => self.close_timecodes(),
             "subtitle/open/video" => {
