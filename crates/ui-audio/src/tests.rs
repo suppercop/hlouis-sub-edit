@@ -7001,3 +7001,86 @@ fn t19_plan_gpu_tile_draws_reuses_scratch_buffer() {
         "T19: plan_gpu_tile_draws must reuse a persistent scratch Vec (0 allocation per frame)"
     );
 }
+
+#[test]
+fn w19_a05_insane_spectrum_counts_textures_not_draws_and_preserves_right_edge() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.set_spectrum_quality(SpectrumQuality::Insane.as_u8());
+    let sr = 48_000;
+    let bucket = spectrum::zoom_bucket_for(5.0, sr);
+    for tile_idx in 0..42 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: bucket,
+                tile_idx,
+            },
+            revision: 1,
+            cols: spectrum::GPU_TILE_COLS,
+            bins: SpectrumQuality::Insane.freq_bins(),
+            rg8: vec![42; gpu_tile_bytes_for_quality(SpectrumQuality::Insane)],
+        });
+    }
+
+    // All three views span the same time. At 5 ms/point, widths 5450/5500/5600
+    // need 40/41/42 half-MiB textures; zooming out splits them into child slices.
+    for (width, count) in [(5450.0, 40), (5500.0, 41), (5600.0, 42)] {
+        for (zoom, scale) in [(5.0, 1.0), (10.0, 0.5), (2.5, 2.0)] {
+            state.viewport.ms_per_px = zoom;
+            state.viewport.width_px = width * scale;
+            let vis = state.viewport.visible_range_ms();
+            let plan = plan_gpu_tile_draws(&mut state, vis, sr, None);
+            if count > 40 {
+                assert!(
+                    plan.is_none(),
+                    "{count} textures at {zoom} ms/point exceed 20 MiB"
+                );
+            } else {
+                let plan = plan.expect("40 textures must fit even with shared parent slices");
+                assert!(plan.full_coverage);
+                assert!((plan.draws.last().expect("right edge").x1_frac - 1.0).abs() < 1e-5);
+                if zoom < 5.0 {
+                    assert!(plan.draws.len() > 40);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w19_a05_oversize_gpu_view_activates_background_spectrum() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.set_spectrum_quality(SpectrumQuality::Insane.as_u8());
+    state.viewport.ms_per_px = 5.0;
+    let provider = DynamicSpectrumProvider {
+        sample_rate: 48_000.into(),
+        has_background: true.into(),
+        reader: Arc::new(|_, count, out| out.resize(count, 0)),
+    };
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(5700.0, 180.0))),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = show_audio_panel(
+                ui,
+                &mut state,
+                &provider,
+                &TimelineMarkerIndex::default(),
+                None,
+                None,
+                &theme::palette(ThemeSpec::Dark),
+                1,
+                &Catalog::for_locale(Locale::En),
+            );
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        state.spectrum_worker.busy() || state.texture.is_some(),
+        "Over-budget GPU planning must not suppress CPU spectrum rendering"
+    );
+}
