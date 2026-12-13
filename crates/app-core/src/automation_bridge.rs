@@ -446,26 +446,12 @@ fn restore_progress_overlay(app: &mut EditorApp) {
 /// Starts running macro `macro_id` on a dedicated background worker thread without blocking UI.
 pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppError> {
     ensure_loaded(app);
-    let _ = poll_running_macro(app);
-    if app.automation.active_runner.is_some() {
-        return Err(AppError::Edit(
-            app.shell
-                .catalog
-                .get("err-auto-already-running")
-                .unwrap_or("Another Automation macro is already running")
-                .to_owned(),
-        ));
-    }
+    app.prepare_automation_job()?;
     if app.automation.wakeup.is_none()
         && let Some(wake) = app.wake_ctx.clone()
     {
         app.automation.wakeup = Some(Arc::new(move || wake.request_repaint()));
     }
-    app.commit_pending_editbox_time_if_needed();
-    app.shell
-        .doc
-        .flush_amend()
-        .map_err(|e| AppError::Document(e.to_string()))?;
     let start_commit_id = app.shell.doc.commit_id();
     let video_ctx = build_video_context(app);
     let paths = path_context_for_app(
