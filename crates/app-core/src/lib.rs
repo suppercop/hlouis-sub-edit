@@ -6733,11 +6733,13 @@ impl EditorApp {
         match choice {
             UnsavedModalChoice::Save => {
                 self.second_sub_close_prompt_open = false;
+                // Keep the action visible while Save As chooses its allowed formats.
+                let result = self.save_second_subtitle_or_save_as();
                 let act = self
                     .pending_second_sub_action
                     .take()
                     .unwrap_or(second_sub_bridge::PendingSecondSubAction::Close);
-                match self.save_second_subtitle_or_save_as() {
+                match result {
                     Ok(true) => {
                         self.pending_second_sub_action = Some(act);
                         self.complete_pending_second_sub_action();
@@ -6752,6 +6754,7 @@ impl EditorApp {
                         self.pending_lossy_continuation =
                             Some(LossySaveContinuation::SecondSubAction(act));
                     }
+                    Err(AppError::Document(msg)) if switching => self.notify_error(msg),
                     Err(e) => {
                         if self.notice.is_none() {
                             self.notify_error(format!("Save second subtitle failed: {e}"));
@@ -11551,6 +11554,94 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert_eq!(sec.path.as_deref(), Some(dest.as_path()));
         assert!(fs::read_to_string(&dest).expect("saved").contains("Line"));
         assert!(!app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn w19_reference_only_rejects_export_before_notice_or_fps_and_keeps_edits() {
+        use second_sub::{EditTarget, SecondSubMode, VideoSubTarget};
+        let dir = tempfile::tempdir().expect("tempdir");
+        for suppress in [false, true] {
+            for name in ["copy.txt", "copy.sub"] {
+                let mut app = w19_app(dir.path());
+                let dest = dir.path().join(name);
+                app.recover_from_path_bytes(&dest, W19_ASS.as_bytes(), true);
+                app.set_second_subtitle_edit_target(EditTarget::Second);
+                app.set_second_subtitle_video_target(VideoSubTarget::Second);
+                app.second_sub
+                    .as_mut()
+                    .expect("second")
+                    .doc
+                    .amend_text(0, "edit", "Keep me")
+                    .expect("edit");
+                app.shell.file_menu.suppress_non_ass_save_notice = suppress;
+                app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+                app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+                w19_answer_second_prompt(&mut app, "Save");
+
+                assert_eq!(
+                    app.notice.as_deref(),
+                    Some(
+                        app.shell
+                            .catalog
+                            .get("err-second-reference-save-format")
+                            .expect("localized")
+                    )
+                );
+                assert!(!dest.exists());
+                assert!(app.shell.file_menu.modal.is_none());
+                assert!(app.pending_non_ass_continuation.is_none());
+                assert!(app.pending_lossy_continuation.is_none());
+                assert!(app.second_sub_session_lock.is_none());
+                assert!(app.second_sub_editable_by_recovery);
+                let sec = app.second_sub.as_ref().expect("second");
+                assert!(sec.path.is_none() && sec.has_unsaved_changes());
+                assert_eq!(sec.mode, SecondSubMode::Editable);
+                assert_eq!(sec.edit_target, EditTarget::Second);
+                assert_eq!(sec.video_target, VideoSubTarget::Second);
+                assert_eq!(sec.doc.effective_event_text(0), Some("Keep me"));
+            }
+        }
+    }
+
+    #[test]
+    fn w19_reference_only_recovers_to_srt_after_notice_and_switches_once() {
+        use second_sub::SecondSubMode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(dir.path());
+        let dest = dir.path().join("recovered.SRT");
+        app.recover_from_path_bytes(&dest, W19_ASS.as_bytes(), true);
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+        app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+        w19_answer_second_prompt(&mut app, "Save");
+        assert!(!dest.exists());
+        assert!(app.has_unsaved_changes());
+        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice {
+            dest: path,
+            encoding,
+            is_second,
+            microdvd_fps,
+        }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected the non-ASS notice before saving");
+        };
+        app.shell.file_menu.confirmed_non_ass_save =
+            Some((path, encoding, is_second, microdvd_fps));
+        file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .expect("save SRT");
+
+        let sec = app.second_sub.as_ref().expect("second");
+        assert_eq!(sec.mode, SecondSubMode::ReferenceOnly);
+        assert_eq!(sec.path.as_deref(), Some(dest.as_path()));
+        assert!(fs::read_to_string(&dest).expect("SRT").contains("-->"));
+        assert!(app.second_sub_session_lock.is_some());
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.second_sub_close_prompt_open);
+        assert!(app.pending_second_sub_action.is_none());
+        assert!(app.pending_non_ass_continuation.is_none());
     }
 
     #[test]

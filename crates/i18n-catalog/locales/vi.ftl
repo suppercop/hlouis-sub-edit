@@ -750,6 +750,7 @@ btn-no = Không
 dlg-second-close-title = Phụ đề phụ chưa lưu
 dlg-second-close-msg = Lưu thay đổi vào '{ $name }' trước khi đóng?
 dlg-second-reference-msg = Lưu thay đổi vào '{ $name }' trước khi chuyển sang chế độ chỉ tham khảo?
+err-second-reference-save-format = Hãy lưu phụ đề thứ hai dưới dạng ASS, SSA, SRT hoặc WebVTT trước khi chuyển sang chế độ chỉ tham khảo. Xuất bản sao không lưu các chỉnh sửa.
 dlg-remembered-video-title = Mở video?
 dlg-remembered-video-msg = Mở video gắn với phụ đề này?
 dlg-unsaved-changes-title = Thay đổi chưa lưu
