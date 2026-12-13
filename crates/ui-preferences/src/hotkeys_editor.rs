@@ -1587,11 +1587,15 @@ impl StandaloneHotkeysState {
     }
 
     fn effective_target(&self) -> (HotkeyContext, Option<&'static str>) {
-        match (self.selected_context, self.selected_row) {
-            (_, Some((ctx, cmd_id))) => (ctx, Some(cmd_id)),
-            (Some(ctx), None) => (ctx, None),
-            (None, None) => (HotkeyContext::Default, None),
+        if let Some((ctx, cmd_id)) = self.selected_row
+            && self.selected_context.is_none_or(|selected| selected == ctx)
+        {
+            return (ctx, Some(cmd_id));
         }
+        (
+            self.selected_context.unwrap_or(HotkeyContext::Default),
+            None,
+        )
     }
 
     fn select_row(&mut self, ctx: HotkeyContext, cmd_id: &'static str, commands: &CommandRegistry) {
@@ -1812,6 +1816,16 @@ impl StandaloneHotkeysState {
                     push_row(HotkeyContext::Default, cmd);
                 }
             }
+        }
+        // Keep the same binding across filters only while its exact row remains visible.
+        if let Some(selected) = self.selected_row
+            && !self
+                .cached_rows
+                .iter()
+                .any(|row| (row.context, row.command_id) == selected)
+        {
+            self.selected_row = None;
+            self.capturing = false;
         }
         self.cache_valid = true;
     }
@@ -2303,7 +2317,9 @@ fn show_standalone_personalization_card(
                 ui.set_min_height(20.0);
                 // Keep long import paths in this slot; egui shows the full label on hover.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                if let Some(conflict_cmd) = state.preview_conflict(target_ctx, target_cmd, commands) {
+                if has_cmd
+                    && let Some(conflict_cmd) = state.preview_conflict(target_ctx, target_cmd, commands)
+                {
                     let chord_disp = state
                         .build_chord()
                         .map_or_else(String::new, |c| format_chord(c, loc));
@@ -2381,9 +2397,6 @@ pub fn show_hotkeys_dialog(
 ) -> HotkeysDialogAction {
     state.begin_session(commands);
     let search_id = ui.make_persistent_id("standalone_hotkeys_search");
-    poll_standalone_hotkey_capture(ui, search_id, state, catalog.locale());
-    state.sync_rows(commands, catalog);
-
     let mut import_clicked = false;
     ui.horizontal_top(|ui| {
         show_standalone_context_sidebar(ui, state, catalog);
@@ -2393,6 +2406,8 @@ pub fn show_hotkeys_dialog(
         ui.vertical(|ui| {
             ui.set_min_width(480.0);
             show_standalone_filter_bar(ui, search_id, state, catalog);
+            state.sync_rows(commands, catalog);
+            poll_standalone_hotkey_capture(ui, search_id, state, catalog.locale());
             ui.add_space(4.0);
             show_standalone_command_table(ui, state, commands, catalog);
             ui.add_space(6.0);
@@ -2657,6 +2672,44 @@ mod tests {
             !st.capturing,
             "focusing filter must disarm hotkey capture cleanly"
         );
+    }
+
+    #[test]
+    fn standalone_hotkeys_drop_hidden_target_and_capture_without_rebinding() {
+        let mut commands = CommandRegistry::new_default();
+        let catalog = Catalog::for_locale(Locale::En);
+        let global = HotkeyContext::Default;
+        let chord = KeyChord::from_parts(KeyChord::ALT, "O").unwrap();
+        let mut state = StandaloneHotkeysState {
+            selected_context: Some(global),
+            ..Default::default()
+        };
+        state.select_row(global, "app/options", &commands);
+        state.capturing = true;
+
+        state.sync_rows(&commands, &catalog);
+        // A visible row keeps its real context in All Contexts.
+        state.selected_context = None;
+        state.sync_rows(&commands, &catalog);
+        assert_eq!(state.effective_target(), (global, Some("app/options")));
+
+        // The Always row has the same ID but isn't the selected binding.
+        state.selected_context = Some(HotkeyContext::Always);
+        state.sync_rows(&commands, &catalog);
+        assert!(!state.clear_selected(&mut commands, &catalog));
+        assert!(!state.assign_selected(&mut commands, &catalog));
+        assert!(!state.reset_selected(&mut commands, &catalog));
+        assert!(!state.capture_chord(chord, Locale::En));
+        assert_eq!(
+            commands.lookup_in_context(global, chord),
+            Some("app/options")
+        );
+
+        state.selected_context = Some(global);
+        state.select_row(global, "app/options", &commands);
+        state.search = "subtitle/save".to_owned();
+        state.sync_rows(&commands, &catalog);
+        assert_eq!(state.selected_row, None);
     }
 
     #[test]
