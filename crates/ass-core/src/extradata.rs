@@ -151,6 +151,22 @@ pub fn event_extradata_prefix_len(text: &str) -> usize {
     if any_id { 2 + close_idx + 1 } else { 0 }
 }
 
+/// Splits all consecutive numeric metadata blocks from the visible body, without allocating.
+/// A literal or malformed block belongs to the body, even when it starts with "{=".
+#[inline]
+#[must_use]
+pub fn split_event_extradata_prefixes(text: &str) -> (&str, &str) {
+    let mut body = text;
+    while body.as_bytes().starts_with(b"{=") {
+        let len = event_extradata_prefix_len(body);
+        if len == 0 {
+            break;
+        }
+        body = &body[len..];
+    }
+    text.split_at(text.len() - body.len())
+}
+
 /// Extracts leading `{=<id1>=<id2>...}` extradata IDs from an ASS event text and returns
 /// `(ids, rest_of_text)`.
 #[must_use]
@@ -739,6 +755,14 @@ Data: 10,custom_plugin,ehello#2Cworld
     fn fold_id_zero_avoids_collision_and_pipe_is_escaped() {
         assert_eq!(encode_inline_string("a|b"), "a#7Cb");
         assert_eq!(decode_inline_string("a#7Cb"), "a|b");
+        assert_eq!(
+            split_event_extradata_prefixes("{=1=23}{=4}{=literal}Hello"),
+            ("{=1=23}{=4}", "{=literal}Hello")
+        );
+        assert_eq!(
+            split_event_extradata_prefixes("{=1}{=4294967296}Hello"),
+            ("{=1}", "{=4294967296}Hello")
+        );
         assert_eq!(event_extradata_prefix_len("{=1=23}Hello"), 7);
         assert_eq!(event_extradata_prefix_len("{\\pos(1,2)}Hi"), 0);
 

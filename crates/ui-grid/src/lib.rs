@@ -1862,37 +1862,15 @@ fn push_truncated_segment(
 
 #[cold]
 #[inline(never)]
-fn strip_extradata_prefix_slow(mut raw: &str) -> &str {
-    while raw.as_bytes().starts_with(b"{=") {
-        let len = ass_core::extradata::event_extradata_prefix_len(raw);
-        if len == 0 {
-            break;
-        }
-        raw = &raw[len..];
-    }
-    raw
-}
-
-/// Strips leading Aegisub `{=<id>}` extradata prefixes without allocating (`Opus #59`).
-#[inline(always)]
-#[allow(clippy::inline_always)]
-pub(crate) fn strip_extradata_prefix(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'{' && bytes[1] == b'=' {
-        strip_extradata_prefix_slow(raw)
-    } else {
-        raw
-    }
-}
-
-#[cold]
-#[inline(never)]
 fn matches_event_text_after_extradata(
     needle: &FilterNeedle,
     raw: &str,
     scratch: &mut String,
 ) -> bool {
-    needle.matches_with_scratch(strip_extradata_prefix_slow(raw), scratch)
+    needle.matches_with_scratch(
+        ass_core::extradata::split_event_extradata_prefixes(raw).1,
+        scratch,
+    )
 }
 
 #[inline]
@@ -1923,7 +1901,7 @@ pub fn format_grid_row_text(
     if max_chars == 0 {
         return;
     }
-    let raw = strip_extradata_prefix(raw);
+    let (_, raw) = ass_core::extradata::split_event_extradata_prefixes(raw);
 
     if cfg.mode == TagDisplayMode::Show {
         for (idx, ch) in raw.chars().enumerate() {
@@ -2104,7 +2082,7 @@ fn hydrate_row_text_with_options(
 ) -> (u32, bool) {
     out.clear();
     marker_offsets.clear();
-    let raw = strip_extradata_prefix(raw);
+    let (_, raw) = ass_core::extradata::split_event_extradata_prefixes(raw);
     if out.capacity() == 0 && !raw.is_empty() {
         out.reserve(raw.len());
     }

@@ -600,7 +600,7 @@ impl SecondSubController {
     }
 
     /// Incrementally updates a single edited row in the second subtitle (reclassifies via
-    /// [`LineClassIndex::update_line_fields`] and updates [`IntervalIndex::update_row_classified`])
+    /// [`LineClassIndex::update_line_fields_with_times`] and updates [`IntervalIndex::update_row_classified`])
     /// with **zero heap allocations** and no full rebuild.
     #[inline]
     pub fn update_second_row(&mut self, row: usize) {
@@ -614,8 +614,13 @@ impl SecondSubController {
         let start_cs = ev.start().as_cs();
         let end_cs = ev.end().as_cs();
         if let Some(ref mut sec_cls) = self.second_class {
-            let class_changed =
-                sec_cls.update_line_fields(row, ev.style(), ev.effect(), effective_text);
+            let class_changed = sec_cls.update_line_fields_with_times(
+                row,
+                ev.style(),
+                ev.effect(),
+                effective_text,
+                Some((start_cs, end_cs)),
+            );
             let cls = sec_cls.class_of(row).unwrap_or(LineClass::Dialogue);
             let sh = style_name_hash(ev.style());
             self.index
@@ -880,13 +885,11 @@ impl SecondSubController {
             .doc
             .effective_event_text(sec_row)
             .unwrap_or_else(|| sec_ev.text());
-        if main_ev.text() == sec_text {
-            return None;
-        }
+        let after = edit_ops::copy_text_body(main_ev.text(), sec_text)?;
         Some(EditCommand::ModifyEventText {
             index: main_row,
             before: main_ev.text().to_owned(),
-            after: sec_text.to_owned(),
+            after,
         })
     }
 
@@ -1529,6 +1532,65 @@ mod tests {
         assert!(raw.contains("[V4 Styles]"), "expected SSA v4 header: {raw}");
         assert!(raw.contains("ScriptType: v4.00\n") || raw.contains("ScriptType: v4.00\r\n"));
         assert!(!raw.contains("ScriptType: v4.00+"));
+    }
+
+    #[test]
+    fn copy_second_text_keeps_only_destination_metadata_through_undo_redo() {
+        let second = sample_script(&[(100, 180, "Old")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        let source = "{=91}{=99}{=literal}Translated";
+        ctrl.doc.amend_text(0, "edit", source).unwrap();
+        for prefix in ["", "{=17=10}", "{=17}{=10}"] {
+            let original = format!("{prefix}Original");
+            let expected = format!("{prefix}{{=literal}}Translated");
+            let mut main = DocumentController::new(sample_script(&[(100, 180, &original)]));
+            let cmd = ctrl
+                .build_copy_text_to_main_cmd(main.script(), 0, Some(0))
+                .unwrap();
+            main.commit("Copy text", cmd, CommitType::TEXT).unwrap();
+            assert_eq!(script_get_event(main.script(), 0).unwrap().text(), expected);
+            assert!(
+                ctrl.build_copy_text_to_main_cmd(main.script(), 0, Some(0))
+                    .is_none()
+            );
+            main.undo().unwrap();
+            assert_eq!(script_get_event(main.script(), 0).unwrap().text(), original);
+            main.redo().unwrap();
+            assert_eq!(script_get_event(main.script(), 0).unwrap().text(), expected);
+        }
+        assert_eq!(ctrl.doc.effective_event_text(0), Some(source));
+    }
+
+    #[test]
+    fn retiming_either_second_row_refreshes_karaoke_pairing_and_matches() {
+        let main = sample_script(&[(500, 580, "Main")]);
+        let mut second = sample_script(&[(100, 180, r"{\k20}OP"), (100, 180, "Translation")]);
+        let sec = second.ensure_events_section_mut();
+        sec.get_event_mut(0).unwrap().set_style_str("OP-Romaji");
+        sec.get_event_mut(1).unwrap().set_style_str("OP-VI");
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        let check = |ctrl: &SecondSubController, expected| {
+            let fresh = LineClassIndex::from_script(ctrl.doc.script());
+            assert_eq!(
+                ctrl.second_class_index().unwrap().classes(),
+                fresh.classes()
+            );
+            let hit = ctrl.best_match_text_for_main_event(0, script_get_event(&main, 0).unwrap());
+            assert_eq!(hit.map(|(row, _)| row), expected);
+        };
+        ctrl.apply_main_timing_to_second(&main, 0, Some(1)).unwrap();
+        check(&ctrl, Some(1));
+        assert!(ctrl.undo().unwrap());
+        check(&ctrl, None);
+        assert!(ctrl.redo().unwrap());
+        check(&ctrl, Some(1));
+        ctrl.commit_row_timing_ms(0, 5000, 5800).unwrap();
+        check(&ctrl, None);
+        ctrl.commit_row_timing_ms(0, 1000, 1800).unwrap();
+        check(&ctrl, Some(1));
     }
 
     #[test]
