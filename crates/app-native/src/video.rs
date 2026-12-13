@@ -753,7 +753,11 @@ impl NativeVideo {
         }
     }
 
-    fn wait_exact_frame_for_snapshot(&mut self, frame: u32) {
+    fn snapshot_ready(&self, frame: u32, raw: bool) -> bool {
+        self.presented_frame_exact(frame) && (raw || self.snapshot_overlay_current())
+    }
+
+    fn wait_exact_frame_for_snapshot(&mut self, frame: u32, raw: bool) {
         self.send_frame_request(frame, false, false);
         let _ = self.handle.wait_frame_arrival(
             frame as usize,
@@ -767,7 +771,7 @@ impl NativeVideo {
         }
         self.adopt_uploaded_frame();
         self.deferred_events = deferred;
-        if !self.presented_frame_exact(frame)
+        if !self.snapshot_ready(frame, raw)
             && let Some(outcome) = self.gpu.as_mut().and_then(|gpu| {
                 gpu.wait_completed(
                     self.min_accepted_request,
@@ -2280,13 +2284,12 @@ impl VideoProvider for NativeVideo {
             .map(ReadyFrame::software_rgba)
     }
     fn capture_snapshot_rgba(&mut self, frame: u32, raw: bool) -> Option<(u32, u32, Vec<u8>)> {
-        if !self.presented_frame_exact(frame) {
-            self.wait_exact_frame_for_snapshot(frame);
+        if !self.snapshot_ready(frame, raw) {
+            self.wait_exact_frame_for_snapshot(frame, raw);
         }
         let rot_deg = self.effective_rotation_deg();
         if let Some(ref f) = self.latest
-            && f.exact
-            && f.frame_index == frame as usize
+            && self.snapshot_ready(frame, raw)
         {
             if let Some(ref yuv) = f.yuv {
                 let w = usize::try_from(f.width).ok()?;
@@ -2350,6 +2353,11 @@ impl VideoProvider for NativeVideo {
         self.latest
             .as_ref()
             .is_some_and(|f| f.exact && f.frame_index == frame as usize)
+    }
+    fn snapshot_overlay_current(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|f| self.handle.snapshot_overlay_current(f.generation))
     }
     fn note_activity(&mut self) {
         self.handle.note_activity();

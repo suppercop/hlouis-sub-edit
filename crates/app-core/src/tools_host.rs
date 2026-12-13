@@ -607,13 +607,14 @@ fn read_fallback_frame_rgba(
         .video
         .presented_frame()
         .is_none_or(|p| p == frame && app.video.presented_frame_exact(frame));
+    let overlay_matches = frame_matches && !raw && app.video.snapshot_overlay_current();
     let exact_rgba = |slice: Option<&[u8]>| -> Option<Vec<u8>> {
         slice
             .filter(|b| b.len() == expected_bytes)
             .map(<[u8]>::to_vec)
     };
     let exact_image = |video: &dyn crate::media::VideoProvider| -> Option<Vec<u8>> {
-        frame_matches
+        overlay_matches
             .then(|| {
                 video
                     .frame_image(frame)
@@ -632,7 +633,7 @@ fn read_fallback_frame_rgba(
     }
 
     let _ = app.composite_dummy_video_if_needed();
-    if let Some(px) = frame_matches
+    if let Some(px) = overlay_matches
         .then(|| exact_rgba(app.video.frame_rgba(frame)))
         .flatten()
     {
@@ -660,6 +661,10 @@ pub(crate) fn capture_video_frame_rgba(
         .playback
         .as_ref()
         .map_or(0, playback::PlaybackController::current_frame);
+    if !raw {
+        // A capture command can run before this UI frame's normal subtitle push.
+        app.sync_video_subtitles();
+    }
     if let Some(snap) = app.video.capture_snapshot_rgba(frame, raw) {
         return Ok(snap);
     }
@@ -1514,6 +1519,7 @@ mod tests {
         struct PendingRedraw {
             tc: keyframes::Timecodes,
             exact: bool,
+            overlay_current: bool,
             image: Option<Arc<egui::ColorImage>>,
         }
         impl crate::media::VideoProvider for PendingRedraw {
@@ -1544,6 +1550,9 @@ mod tests {
             fn presented_frame_exact(&self, _: u32) -> bool {
                 self.exact
             }
+            fn snapshot_overlay_current(&self) -> bool {
+                self.overlay_current
+            }
         }
 
         let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).unwrap();
@@ -1556,15 +1565,16 @@ mod tests {
                 egui::Color32::WHITE,
             ))),
         ] {
-            for exact in [false, true] {
+            for (exact, overlay_current) in [(false, true), (true, false), (true, true)] {
                 app.video = Box::new(PendingRedraw {
                     tc: tc.clone(),
                     exact,
+                    overlay_current,
                     image: image.clone(),
                 });
                 assert!(capture_video_frame_rgba(&mut app, true).is_err());
                 let snapshot = capture_video_frame_rgba(&mut app, false);
-                if exact {
+                if exact && overlay_current {
                     let expected = if image.is_some() { 0xFF } else { 0xDD };
                     assert_eq!(snapshot.expect("exact preview").2, vec![expected; 32]);
                 } else {

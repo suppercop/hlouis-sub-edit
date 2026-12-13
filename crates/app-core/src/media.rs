@@ -138,6 +138,12 @@ pub trait VideoProvider {
     fn presented_frame_exact(&self, _frame: u32) -> bool {
         true
     }
+
+    /// A preview can be at the correct timestamp but still carry old subtitles.
+    /// Async providers must reject that overlay for export, not for playback.
+    fn snapshot_overlay_current(&self) -> bool {
+        true
+    }
     /// Reports foreground interaction to the background verifier.
     fn note_activity(&mut self) {}
     /// Reports whether the transport is playing video.

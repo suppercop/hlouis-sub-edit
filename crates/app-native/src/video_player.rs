@@ -298,6 +298,14 @@ struct PendingAssState {
     last_events_epoch: Option<u64>,
     trailing_edit: PendingAssEdit,
     notified: bool,
+    min_snapshot_generation: u64,
+    snapshot_failed: bool,
+}
+
+impl PendingAssState {
+    fn accepts_overlay(&self, generation: u64) -> bool {
+        !self.notified && !self.snapshot_failed && generation >= self.min_snapshot_generation
+    }
 }
 
 type PendingAssSlot = Arc<Mutex<PendingAssState>>;
@@ -502,6 +510,13 @@ impl VideoPlayerHandle {
                 cancel,
             })
         }
+    }
+
+    pub(crate) fn snapshot_overlay_current(&self, generation: u64) -> bool {
+        self.pending_ass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .accepts_overlay(generation)
     }
 
     /// Queues an ASS text snapshot into the bounded latest-overwrite slot.
@@ -1475,6 +1490,15 @@ impl WorkerState {
             },
             AssContent::Memory(_) | AssContent::File(_) => None,
         };
+    }
+
+    fn report_ass_error(&self, evt_tx: &mpsc::Sender<PlayerEvent>, err: String) {
+        // Retrying a seek may reuse the old track if loading its replacement failed.
+        self.pending_ass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_failed = true;
+        let _ = evt_tx.send(PlayerEvent::AssError(err));
     }
 
     fn reload_ass(&mut self) -> Result<(), String> {
@@ -3015,7 +3039,7 @@ fn worker_loop(
             }
             Ok(false) => {}
             Err(err) => {
-                let _ = evt_tx.send(PlayerEvent::AssError(err));
+                state.report_ass_error(evt_tx, err);
                 ctx.request_repaint();
             }
         }
@@ -3534,7 +3558,7 @@ fn handle_open_video(
                 Ok(renderer) => prebuilt_renderer = Some(renderer),
                 Err(err) => {
                     if open_id == latest_open_id.load(Ordering::Acquire) {
-                        let _ = evt_tx.send(PlayerEvent::AssError(err));
+                        state.report_ass_error(evt_tx, err);
                         ctx.request_repaint();
                     }
                 }
@@ -4096,7 +4120,7 @@ fn reload_ass_content(
                 .replace_events_raw(&events_only)
                 .map_err(|e| e.to_string())
             {
-                let _ = evt_tx.send(PlayerEvent::AssError(err));
+                state.report_ass_error(evt_tx, err);
             } else {
                 state.subtitle_redraw_pending = true;
                 if redraw_now {
@@ -4124,7 +4148,7 @@ fn replace_ass_events_raw(
     ctx: &egui::Context,
 ) {
     if let Err(err) = state.replace_events_raw(events) {
-        let _ = evt_tx.send(PlayerEvent::AssError(err));
+        state.report_ass_error(evt_tx, err);
     } else {
         state.subtitle_redraw_pending = true;
         if redraw_now {
@@ -4160,7 +4184,7 @@ fn amend_ass_content(
                     .replace_events_raw(&events_only)
                     .map_err(|e| e.to_string())
                 {
-                    let _ = evt_tx.send(PlayerEvent::AssError(err));
+                    state.report_ass_error(evt_tx, err);
                 } else {
                     state.subtitle_redraw_pending = true;
                     if redraw_now {
@@ -4173,7 +4197,7 @@ fn amend_ass_content(
             render_updated_subtitles(state, redraw_now, evt_tx, queued_frames, ctx);
         }
         Err(err) => {
-            let _ = evt_tx.send(PlayerEvent::AssError(err));
+            state.report_ass_error(evt_tx, err);
             ctx.request_repaint();
         }
     }
@@ -4191,6 +4215,11 @@ fn apply_pending_ass_slot(
             .pending_ass
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Before consumption, notified blocks export. After consumption even an
+        // in-flight frame at the same timestamp must predate this generation.
+        state.generation = state.generation.wrapping_add(1);
+        guard.min_snapshot_generation = state.generation;
+        guard.snapshot_failed = false;
         guard.notified = false;
         (
             guard.snapshot.take(),
@@ -4290,7 +4319,7 @@ fn render_updated_subtitles(
     ctx: &egui::Context,
 ) {
     if let Err(err) = state.reload_ass() {
-        let _ = evt_tx.send(PlayerEvent::AssError(err));
+        state.report_ass_error(evt_tx, err);
     } else {
         state.subtitle_redraw_pending = true;
         if redraw_now {
@@ -5240,8 +5269,24 @@ mod tests {
             guard.snapshot = Some(PendingAssSnapshot::Script(Arc::new(script.clone()), None));
             guard.trailing_edit = PendingAssEdit::Edit(Some((0, "latest_line".to_owned())));
             guard.notified = true;
+            assert!(!guard.accepts_overlay(state.generation));
         }
+        let old = state.generation;
         apply_pending_ass_slot(&mut state, false, &tx, &queued, &ctx);
+        assert!(!handle_slot.lock().unwrap().accepts_overlay(old));
+        assert!(
+            handle_slot
+                .lock()
+                .unwrap()
+                .accepts_overlay(state.generation)
+        );
+        state.report_ass_error(&tx, "track failed".to_owned());
+        assert!(
+            !handle_slot
+                .lock()
+                .unwrap()
+                .accepts_overlay(state.generation + 1)
+        );
         assert!(state.pending_ass.lock().unwrap().snapshot.is_none());
         assert!(!state.pending_ass.lock().unwrap().notified);
         assert!(matches!(

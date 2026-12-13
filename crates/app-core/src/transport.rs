@@ -4030,6 +4030,11 @@ impl EditorApp {
             }
         }
 
+        let _ = (ctx, clock);
+        self.sync_video_subtitles();
+    }
+
+    pub(crate) fn sync_video_subtitles(&mut self) {
         // Push subtitles to the renderer only when needed:
         // - On playback start (or doc edit during playback): push the full script once, never on
         //   every frame while playing.
@@ -4037,7 +4042,6 @@ impl EditorApp {
         // - On paused document edits: push events-only via `set_subtitles_events_raw_with_epoch`
         //   when static headers are unchanged (falling back to full snippet only if unsupported).
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
-        let _ = (ctx, clock);
         let commit = self.active_video_doc().commit_id();
         let preview_rev = self
             .visual_preview_rev_for_video(crate::second_sub_bridge::video_target_is_second(self));
