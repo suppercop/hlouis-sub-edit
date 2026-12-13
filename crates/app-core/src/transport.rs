@@ -5425,7 +5425,7 @@ mod debounce_tests {
     fn jump_to_speech(app: &mut EditorApp) {
         app.shell.execute_command("timing/jump_to_next_speech");
         app.handle_pending_commands(&egui::Context::default(), &ManualClock(AtomicU64::new(0)));
-        assert!(app.shell.pending_commands.is_empty());
+        assert_eq!(app.shell.pending_commands, Vec::<String>::new());
     }
 
     #[test]
