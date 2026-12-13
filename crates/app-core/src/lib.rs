@@ -3553,6 +3553,8 @@ impl EditorApp {
             && dict_enabled
             && !dir_path.is_dir()
         {
+            // Forget even a deleted same-path override, but keep the preference for retry.
+            self.spellcheck.sync_user_dir_if_needed(None, dict_enabled);
             let dir_s = dir_path.to_string_lossy().into_owned();
             self.notify_error(self.fmt_msg(
                 "err-spellcheck-dict-dir-missing",

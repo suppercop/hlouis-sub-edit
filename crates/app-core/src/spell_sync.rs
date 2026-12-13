@@ -847,6 +847,80 @@ mod w14_6b_spell_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn w21_spelling_apply_drops_missing_override_and_retries_the_saved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let profile = dir.path().join("settings.json");
+        let install = |path: &std::path::Path, word: &str| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("en_US.aff"), "").unwrap();
+            std::fs::write(path.join("en_US.dic"), format!("1\n{word}\n")).unwrap();
+        };
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.settings_path = Some(profile.clone());
+        app.shell.settings.spellcheck.enabled = true;
+        app.shell.settings.spellcheck.user_dictionary = vec!["personalword".into()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.spellcheck
+            .set_on_results_ready(Some(std::sync::Arc::new(move || {
+                let _ = tx.send(());
+            })));
+        let mut apply = |path: &std::path::Path| {
+            app.shell.settings.spellcheck.dict_dir = Some(path.to_string_lossy().into_owned());
+            app.notice = None;
+            app.execute_command("app/prefs/applied").unwrap();
+            app.flush_ui_state_save();
+            assert_eq!(app.notice.is_some(), !path.is_dir());
+            let saved =
+                settings::AppSettings::load_json(&std::fs::read_to_string(&profile).unwrap())
+                    .unwrap();
+            assert_eq!(
+                saved.spellcheck.dict_dir,
+                app.shell.settings.spellcheck.dict_dir
+            );
+
+            // Wait for a checked line, not just the worker's directory-change notification.
+            let text = "hello customalpha custombeta personalword";
+            loop {
+                app.spellcheck.poll_results();
+                if let Some(spans) =
+                    app.spellcheck
+                        .get_or_queue_ready(0, text, &SpellLanguage::En, 0)
+                {
+                    break spans
+                        .iter()
+                        .map(|s| s.word.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("spellcheck result");
+            }
+        };
+        install(&a, "customalpha");
+        let first = apply(&a);
+        let missing = apply(&b);
+        install(&b, "custombeta");
+        let retry = apply(&b);
+        std::fs::rename(&b, dir.path().join("removed")).unwrap();
+        let removed = apply(&b);
+        install(&b, "customalpha");
+        let recreated = apply(&b);
+        assert_eq!(
+            [first, missing, retry, removed, recreated],
+            [
+                "hello custombeta",
+                "customalpha custombeta",
+                "hello customalpha",
+                "customalpha custombeta",
+                "hello custombeta",
+            ]
+        );
+    }
+
+    #[test]
     fn w14_mode_b_spell_sync_tracks_second_sub_active_line_key_and_debounce_wait() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sec_path = dir.path().join("sec.ass");
