@@ -301,19 +301,19 @@ fn load_system_font(
     }
     None
 }
-type LazyFontCache = Mutex<HashMap<(String, u16, bool), Option<Arc<Vec<u8>>>>>;
+type LazyFontCache = Mutex<HashMap<(String, u16, bool), Option<crate::FontFace>>>;
 
 #[derive(Clone)]
 struct YutilsFontStore {
     custom_fonts: Arc<HashMap<String, Vec<u8>>>,
-    font_loader: Option<crate::FontBytesLoader>,
+    font_loader: Option<crate::FontFaceLoader>,
     loader_cache: Arc<LazyFontCache>,
 }
 
 impl YutilsFontStore {
     fn new(
         custom_fonts: Arc<HashMap<String, Vec<u8>>>,
-        font_loader: Option<crate::FontBytesLoader>,
+        font_loader: Option<crate::FontFaceLoader>,
     ) -> Self {
         Self {
             custom_fonts,
@@ -322,7 +322,12 @@ impl YutilsFontStore {
         }
     }
 
-    fn resolve_lazy_font(&self, family: &str, weight: u16, italic: bool) -> Option<Arc<Vec<u8>>> {
+    fn resolve_lazy_font(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<crate::FontFace> {
         let loader = self.font_loader.as_ref()?;
         let fam_lower = family.trim().trim_start_matches('@').to_ascii_lowercase();
         if fam_lower.is_empty() {
@@ -355,8 +360,8 @@ impl YutilsFontStore {
             return Some(f(&face));
         }
         let weight = effective_font_weight(bold, bold_weight);
-        if let Some(arc) = self.resolve_lazy_font(font_name, weight, italic)
-            && let Ok(face) = Face::parse(&arc, 0)
+        if let Some((bytes, face_idx)) = self.resolve_lazy_font(font_name, weight, italic)
+            && let Ok(face) = Face::parse(&bytes, face_idx)
         {
             return Some(f(&face));
         }
@@ -1762,7 +1767,7 @@ end
 pub(crate) fn install_yutils(
     lua: &Lua,
     custom_fonts: &Arc<HashMap<String, Vec<u8>>>,
-    font_loader: Option<&crate::FontBytesLoader>,
+    font_loader: Option<&crate::FontFaceLoader>,
 ) -> Result<Table, mlua::Error> {
     let globals = lua.globals();
     let yutils_tbl = lua.create_table_with_capacity(0, 6)?;
@@ -2035,6 +2040,47 @@ pub(crate) fn install_yutils(
 #[cfg(test)]
 mod w14_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn lazy_collection_uses_selected_face_for_metrics_and_outlines() {
+        let path = PathBuf::from(std::env::var_os("WINDIR").expect("Windows directory"))
+            .join("Fonts/msgothic.ttc");
+        if !path.exists() {
+            return; // Optional Japanese language pack.
+        }
+        let bytes = Arc::new(std::fs::read(path).expect("read TTC"));
+        let shared = Arc::clone(&bytes);
+        let store = YutilsFontStore::new(
+            Arc::default(),
+            Some(Arc::new(move |_, _, _| Some((Arc::clone(&shared), 1)))),
+        );
+        let spec = FontSpec {
+            bold: false,
+            bold_weight: None,
+            italic: false,
+            underline: false,
+            strikeout: false,
+            size: 48.0,
+            xscale: 100.0,
+            yscale: 100.0,
+            spacing: 0.0,
+        };
+        let expected = Face::parse(&bytes, 1).expect("MS UI Gothic");
+        let metric = |face: &Face<'_>| measure_with_face(face, "WWWW", spec);
+        assert_ne!(
+            metric(&expected),
+            metric(&Face::parse(&bytes, 0).expect("MS Gothic"))
+        );
+        assert_eq!(
+            store.with_face("Test TTC", false, None, false, metric),
+            Some(metric(&expected))
+        );
+        assert_eq!(
+            generate_text_shape(&store, "Test TTC", "WWWW", spec).expect("shape"),
+            text_to_shape_with_face(&expected, "WWWW", spec).expect("outline")
+        );
+    }
 
     #[test]
     fn safe_font_family_and_dir_containment_block_path_traversal() {

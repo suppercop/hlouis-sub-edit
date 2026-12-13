@@ -2125,7 +2125,7 @@ const KARA_TEMPLATER_TIMEOUT_SECS: u64 = 10;
 pub(crate) fn build_kara_font_loader(
     target: &ass_core::ScriptFile,
     fonts: &dyn crate::media::FontProvider,
-) -> kara_templater::FontBytesLoader {
+) -> kara_templater::FontFaceLoader {
     let mut attached_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for name in fonts::collect_attached_fonts(target) {
@@ -2148,16 +2148,13 @@ pub(crate) fn build_kara_font_loader(
             fonts_only.line_endings.clone_from(&target.line_endings);
             Some(std::sync::Arc::new(fonts_only))
         };
-    let mut style_paths: std::collections::HashMap<(String, u16, bool), std::path::PathBuf> =
-        std::collections::HashMap::new();
-    let mut bucket_paths: std::collections::HashMap<(String, bool, bool), std::path::PathBuf> =
-        std::collections::HashMap::new();
-    let mut family_paths: std::collections::HashMap<String, std::path::PathBuf> =
-        std::collections::HashMap::new();
+    let mut style_paths = std::collections::HashMap::new();
+    let mut bucket_paths = std::collections::HashMap::new();
+    let mut family_paths = std::collections::HashMap::new();
     for st in target.styles() {
         let spec = fonts::FontSpec::from_style(st);
         let fam_lower = spec.family.to_ascii_lowercase();
-        if let Some(path) = fonts.font_file(&spec.family, spec.weight, spec.italic) {
+        if let Some(path) = fonts.font_file_with_index(&spec.family, spec.weight, spec.italic) {
             let bold = spec.weight >= 700;
             style_paths
                 .entry((fam_lower.clone(), spec.weight, spec.italic))
@@ -2168,6 +2165,8 @@ pub(crate) fn build_kara_font_loader(
             family_paths.entry(fam_lower).or_insert(path);
         }
     }
+    // One lazy read per installed file per job, even when a TTC serves several faces.
+    let files = std::sync::Mutex::new(std::collections::HashMap::new());
     std::sync::Arc::new(move |fam_lower: &str, weight: u16, italic: bool| {
         if let Some(att_name) = attached_map.get(fam_lower)
             && let Some(ref fscript) = attached_fonts_script
@@ -2177,23 +2176,28 @@ pub(crate) fn build_kara_font_loader(
                 att_name,
             )
         {
-            return Some(std::sync::Arc::new(bytes));
+            return Some((std::sync::Arc::new(bytes), 0));
         }
         let fam_key = fam_lower.to_owned();
         let bold = weight >= 700;
-        let path = style_paths
+        let (path, index) = style_paths
             .get(&(fam_key.clone(), weight, italic))
             .or_else(|| bucket_paths.get(&(fam_key, bold, italic)))
             .or_else(|| family_paths.get(fam_lower))?;
-        std::fs::read(path).ok().map(std::sync::Arc::new)
+        let mut files = files.lock().ok()?;
+        let bytes = files
+            .entry(path.clone())
+            // An unavailable file must fall through to the Yutils system fallback.
+            .or_insert_with(|| std::fs::read(path).ok().map(std::sync::Arc::new));
+        Some((bytes.clone()?, *index))
     })
 }
 
-/// Executes Karaoke Templater with a prebuilt [`kara_templater::FontBytesLoader`], cooperative
+/// Executes Karaoke Templater with a prebuilt [`kara_templater::FontFaceLoader`], cooperative
 /// external `cancel` signal, and in-hook `timeout` (zero extra watchdog thread, `Opus #47`).
 pub(crate) fn run_karaoke_templater_prepared(
     target: &mut ass_core::ScriptFile,
-    font_loader: kara_templater::FontBytesLoader,
+    font_loader: kara_templater::FontFaceLoader,
     video_ctx: Option<kara_templater::VideoContext>,
     abort_on_lint_errors: bool,
     keep_templates: bool,
@@ -2204,8 +2208,7 @@ pub(crate) fn run_karaoke_templater_prepared(
         timeout,
         abort_on_lint_errors,
         video: video_ctx,
-        font_bytes: std::collections::HashMap::new(),
-        font_loader: Some(font_loader),
+        font_face_loader: Some(font_loader),
         cancel: cancel.clone(),
         ..kara_templater::EngineConfig::default()
     };
@@ -2595,37 +2598,58 @@ Style: Bold,InterTest,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,700,0,0,0,1
 ";
         let script = ass_core::parse_ass(raw).value;
         let loader = build_kara_font_loader(&script, &provider);
+        for (weight, expected) in [
+            (400, b"REGULAR400".as_slice()),
+            (600, b"SEMIBOLD600"),
+            (700, b"BOLD700"),
+            // Unlisted weights use the matching bold bucket.
+            (300, b"REGULAR400"),
+            (900, b"BOLD700"),
+        ] {
+            let (bytes, index) = loader("intertest", weight, false).expect("font");
+            assert_eq!(bytes.as_slice(), expected);
+            assert_eq!(index, 0);
+        }
+    }
 
-        assert_eq!(
-            loader("intertest", 400, false)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"REGULAR400".as_slice())
-        );
-        assert_eq!(
-            loader("intertest", 600, false)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"SEMIBOLD600".as_slice())
-        );
-        assert_eq!(
-            loader("intertest", 700, false)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"BOLD700".as_slice())
-        );
-        // Unlisted intermediate weight falls back gracefully to matching bold bucket.
-        assert_eq!(
-            loader("intertest", 300, false)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"REGULAR400".as_slice())
-        );
-        assert_eq!(
-            loader("intertest", 900, false)
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(b"BOLD700".as_slice())
-        );
+    #[test]
+    fn karaoke_collection_shares_file_bytes_without_losing_face_index() {
+        struct Collection(std::path::PathBuf);
+        impl crate::media::FontProvider for Collection {
+            fn has_font(&self, _: &str) -> bool {
+                true
+            }
+            fn available_fonts(&self) -> Vec<String> {
+                vec!["First".into(), "Second".into()]
+            }
+            fn font_file_with_index(
+                &self,
+                family: &str,
+                _: u16,
+                _: bool,
+            ) -> Option<(std::path::PathBuf, u32)> {
+                Some((self.0.clone(), u32::from(family == "Second")))
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("collection.ttc");
+        let mut script = ass_core::ScriptFile::new_default();
+        for family in ["First", "Second"] {
+            let mut st = script.styles().next().expect("default style").clone();
+            st.set_name(family);
+            st.set_fontname(family);
+            script
+                .styles_section_mut()
+                .expect("styles")
+                .entries
+                .push(ass_core::StyleEntry::Style(Box::new(st)));
+        }
+        let loader = build_kara_font_loader(&script, &Collection(path.clone()));
+        std::fs::write(&path, b"shared").expect("late write");
+        let (first, a) = loader("first", 400, false).expect("first");
+        std::fs::remove_file(&path).expect("remove fixture");
+        let (second, b) = loader("second", 400, false).expect("cached second");
+        assert_eq!((a, b), (0, 1));
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }

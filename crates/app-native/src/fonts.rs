@@ -110,9 +110,19 @@ impl FontProvider for NativeFontProvider {
     }
 
     fn font_file(&self, family: &str, weight: u16, italic: bool) -> Option<PathBuf> {
+        self.font_file_with_index(family, weight, italic)
+            .map(|(path, _)| path)
+    }
+
+    fn font_file_with_index(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<(PathBuf, u32)> {
         self.with_provider(|p| {
             p.matched_face(&FontSpec::new(family, weight, italic))
-                .and_then(|matched| matched.file.map(|(path, _)| path))
+                .and_then(|matched| matched.file)
         })
         .flatten()
     }

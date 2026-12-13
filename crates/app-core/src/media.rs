@@ -726,6 +726,15 @@ pub trait FontProvider {
     fn font_file(&self, _family: &str, _weight: u16, _italic: bool) -> Option<std::path::PathBuf> {
         None
     }
+    /// Like [`Self::font_file`], retaining the selected face within a font collection.
+    fn font_file_with_index(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<(std::path::PathBuf, u32)> {
+        self.font_file(family, weight, italic).map(|path| (path, 0))
+    }
 }
 
 /// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter)

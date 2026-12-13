@@ -184,6 +184,11 @@ impl VideoContext {
 /// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, weight, italic)`).
 pub type FontBytesLoader = Arc<dyn Fn(&str, u16, bool) -> Option<Arc<Vec<u8>>> + Send + Sync>;
 
+/// Shared font file bytes and the selected face index (zero for single-face files).
+pub type FontFace = (Arc<Vec<u8>>, u32);
+/// Lazy collection-aware loader with the same lookup key as [`FontBytesLoader`].
+pub type FontFaceLoader = Arc<dyn Fn(&str, u16, bool) -> Option<FontFace> + Send + Sync>;
+
 /// Configuration & sandbox limits for [`KaraTemplater`].
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -203,6 +208,8 @@ pub struct EngineConfig {
     pub font_bytes: HashMap<String, Vec<u8>>,
     /// Optional lazy callback to load font bytes only when `Yutils` looks up a font.
     pub font_loader: Option<FontBytesLoader>,
+    /// Collection-aware alternative, preferred over [`Self::font_loader`] when supplied.
+    pub font_face_loader: Option<FontFaceLoader>,
     /// Optional external cancellation signal checked in Lua hooks, stdlib loops, and line loops.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -217,7 +224,10 @@ impl std::fmt::Debug for EngineConfig {
             .field("generate_furigana", &self.generate_furigana)
             .field("video", &self.video)
             .field("font_bytes_len", &self.font_bytes.len())
-            .field("has_font_loader", &self.font_loader.is_some())
+            .field(
+                "has_font_loader",
+                &(self.font_loader.is_some() || self.font_face_loader.is_some()),
+            )
             .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
@@ -234,6 +244,7 @@ impl Default for EngineConfig {
             video: None,
             font_bytes: HashMap::new(),
             font_loader: None,
+            font_face_loader: None,
             cancel: None,
         }
     }
