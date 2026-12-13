@@ -3348,9 +3348,7 @@ impl EditorApp {
         self.shell.record_recent_audio(wav_path.to_path_buf());
         self.rebuild_markers();
         self.sync_audio_selection_after_attach();
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
-        self.vad_cache.clear();
+        self.reset_source_vad();
         self.maybe_kickoff_vad_for_audio();
         Ok(())
     }

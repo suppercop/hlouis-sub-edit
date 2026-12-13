@@ -574,9 +574,7 @@ impl EditorApp {
         self.stop_audio_only();
         self.audio = Some(audio);
         self.audio_path = Some(path.to_path_buf());
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
-        self.vad_cache.clear();
+        self.reset_source_vad();
         self.detach_audio_preserving_view_prefs();
         if let Some(entry) = track {
             let resolved = self
@@ -997,9 +995,7 @@ impl EditorApp {
                 .collect();
         }
         self.audio_path = Some(path);
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
-        self.vad_cache.clear();
+        self.reset_source_vad();
         let tracks = std::mem::take(&mut self.shell.audio_tracks);
         self.detach_audio_preserving_view_prefs();
         self.shell.audio_tracks = tracks;
@@ -2523,6 +2519,14 @@ impl EditorApp {
         self.rebuild_markers();
     }
 
+    /// View-only reattaches preserve speech overlays. A new source or track must not.
+    pub(crate) fn reset_source_vad(&mut self) {
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
+        self.vad_cache.clear();
+        self.shell.audio.vad_segments.clear();
+    }
+
     /// Detaches any loaded audio provider and track state while preserving open video playback.
     pub fn close_audio(&mut self) {
         self.dismiss_audio_choice();
@@ -2531,9 +2535,7 @@ impl EditorApp {
         self.audio_path = None;
         self.shell.audio_indexing_progress = None;
         self.shell.audio_indexing_ratio = None;
-        self.vad_cache.clear();
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
+        self.reset_source_vad();
         self.detach_audio_preserving_view_prefs();
     }
 
@@ -2676,7 +2678,12 @@ impl EditorApp {
                     self.shell.audio.vad_segments = segs.to_vec();
                 }
                 self.stop_playback();
-                if self.shell.quick_timing_jump_to_next_speech() {
+                if self.shell.doc.selection().len() >= 2
+                    && !self.shell.audio.vad_segments.is_empty()
+                {
+                    // With speech now available the shell aligns the batch without requeueing.
+                    self.shell.execute_command(cmd);
+                } else if self.shell.quick_timing_jump_to_next_speech() {
                     let active = self.shell.doc.active_line();
                     self.sync_transport_active_line_marker(active);
                     let msg = self
@@ -5392,6 +5399,78 @@ mod debounce_tests {
             Ok(Box::new(crate::media::WavAudioProvider::synthetic(
                 250, 48_000,
             )))
+        }
+    }
+
+    fn jump_to_speech(app: &mut EditorApp) {
+        app.shell.execute_command("timing/jump_to_next_speech");
+        app.handle_pending_commands(&egui::Context::default(), &ManualClock(AtomicU64::new(0)));
+        assert!(app.shell.pending_commands.is_empty());
+    }
+
+    #[test]
+    fn w21_vad_first_multiselect_aligns_both_rows_in_one_undo() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell
+            .attach_audio(6_000, TimelineMarkerIndex::new(vec![], vec![]));
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        let before = serialize_ass(app.shell.doc.script());
+        app.vad_cache.set_ready(
+            "speech".into(),
+            vec![
+                timing_controller::SpeechSegment {
+                    start_ms: 1230,
+                    end_ms: 2100,
+                },
+                timing_controller::SpeechSegment {
+                    start_ms: 3650,
+                    end_ms: 4500,
+                },
+            ],
+        );
+        jump_to_speech(&mut app);
+        assert_eq!(app.shell.doc.undo_len(), 1);
+        assert_eq!(app.shell.grid.model.row_timing(0).start_cs, 120);
+        assert_eq!(app.shell.grid.model.row_timing(1).start_cs, 360);
+        app.shell.doc.undo().unwrap();
+        assert_eq!(serialize_ass(app.shell.doc.script()), before);
+    }
+
+    #[test]
+    fn w21_vad_source_switch_never_reuses_old_speech_for_alignment() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.factory = Some(Box::new(FastAudioProbe::default()));
+        app.open_audio(Path::new("multi.mkv"), &ctx).unwrap();
+        app.select_audio_track(4, &ctx).unwrap();
+        for change in ["track", "file", "close"] {
+            app.handle_audio_ready(250);
+            app.shell.doc.set_selection(Some(0), &[0]);
+            app.vad_cache.set_ready(
+                app.vad_cache_key(app.audio_path.as_ref().unwrap()),
+                vec![timing_controller::SpeechSegment {
+                    start_ms: 120,
+                    end_ms: 190,
+                }],
+            );
+            jump_to_speech(&mut app);
+            assert_eq!(app.shell.audio.vad_segments.len(), 1);
+            match change {
+                "track" => app.select_audio_track(3, &ctx).unwrap(),
+                "file" => app.open_audio(Path::new("mono.wav"), &ctx).unwrap(),
+                _ => app.close_audio(),
+            }
+            if app.audio.is_some() {
+                app.handle_audio_ready(250);
+            }
+            app.shell.doc.set_selection(Some(0), &[0, 1]);
+            jump_to_speech(&mut app);
+            assert_eq!(
+                app.shell.doc.undo_len(),
+                0,
+                "{change}: stale timing committed"
+            );
+            assert!(app.shell.audio.vad_segments.is_empty(), "{change}");
         }
     }
 
