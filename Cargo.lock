@@ -2407,6 +2407,7 @@ dependencies = [
  "subtitle-formats",
  "tracing",
  "tracing-subscriber",
+ "ui-dialogs",
  "ui-dialogs-extra",
  "ui-theme",
  "ui-video",

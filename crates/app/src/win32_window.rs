@@ -256,6 +256,25 @@ pub const fn is_blocked_modal_hit(hit: isize) -> bool {
     )
 }
 
+/// Returns `true` when a non-client hit / button message `hit` must be swallowed while a modal
+/// dialog is open. `close_allowed` keeps the close button live when the open modals are ones a
+/// close request dismisses itself (the Preferences draft is discarded like Cancel, W20).
+#[must_use]
+pub const fn is_blocked_modal_hit_for(hit: isize, close_allowed: bool) -> bool {
+    if close_allowed && hit == HTCLOSE {
+        return false;
+    }
+    is_blocked_modal_hit(hit)
+}
+
+/// Returns `true` when a masked `WM_SYSCOMMAND` (`wparam & 0xFFF0`) is a close request
+/// (`Alt+F4`, system menu Close). While a modal is open it is routed to the app's close handler
+/// as `WM_CLOSE` instead of being swallowed, so the request is never silently ignored (W20).
+#[must_use]
+pub const fn is_close_syscommand(cmd: usize) -> bool {
+    cmd == 0xF060 /* SC_CLOSE */
+}
+
 /// Returns `true` when a masked `WM_SYSCOMMAND` (`wparam & 0xFFF0`) must be suppressed while a
 /// modal dialog is open (`H05-06`: blocks `Alt+Space` sysmenu, move, size, min/max/restore/close).
 #[must_use]
@@ -729,6 +748,9 @@ mod native {
     static ACTIVE_SUBCLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static ACTIVE_DETACHED_SUBCLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
+    /// While a modal is open: `true` when a close request dismisses the open modals itself
+    /// (Preferences draft like Cancel), so the close button stays live (W20).
+    static MODAL_CLOSE_ALLOWED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
     static NUMPAD_CHORDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
@@ -967,9 +989,24 @@ mod native {
             lp_caption: *const u16,
             u_type: u32,
         ) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn MessageBeep(u_type: u32) -> i32;
+        fn FlashWindowEx(pfwi: *const FlashWindowInfo) -> i32;
         #[cfg(test)]
         fn GetSystemMetrics(n_index: i32) -> i32;
     }
+
+    #[repr(C)]
+    struct FlashWindowInfo {
+        cb_size: u32,
+        hwnd: isize,
+        dw_flags: u32,
+        u_count: u32,
+        dw_timeout: u32,
+    }
+
+    const WM_CLOSE: u32 = 0x0010;
+    const FLASHW_ALL: u32 = 0x0000_0003;
 
     #[link(name = "comctl32")]
     unsafe extern "system" {
@@ -1728,10 +1765,6 @@ mod native {
         (target_width, target_height)
     }
 
-    const fn is_blocked_caption_hit(hit: isize) -> bool {
-        super::is_blocked_modal_hit(hit)
-    }
-
     fn monitor_work_top(hwnd: isize) -> Option<i32> {
         let mi_len = u32::try_from(std::mem::size_of::<MonitorInfo>()).ok()?;
         let mut mi = MonitorInfo {
@@ -1894,7 +1927,9 @@ mod native {
             }
             // SAFETY: Forwards hit-test outside custom caption strip through `DefSubclassProc`.
             let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            if blocked && is_blocked_caption_hit(hit) {
+            if blocked
+                && super::is_blocked_modal_hit_for(hit, MODAL_CLOSE_ALLOWED.load(Ordering::Acquire))
+            {
                 return super::HTNOWHERE;
             }
             return hit;
@@ -1919,12 +1954,24 @@ mod native {
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN =>
                 {
                     #[allow(clippy::cast_possible_wrap)]
-                    if is_blocked_caption_hit(wparam as isize) {
+                    if super::is_blocked_modal_hit_for(
+                        wparam as isize,
+                        MODAL_CLOSE_ALLOWED.load(Ordering::Acquire),
+                    ) {
                         return 0;
                     }
                 }
                 WM_SYSCOMMAND => {
                     let cmd = wparam & 0xFFF0;
+                    if super::is_close_syscommand(cmd) {
+                        // W20: route Alt+F4 / system-menu Close to the app's close handler, which
+                        // dismisses a Preferences draft like Cancel or says why it cannot close.
+                        // SAFETY: Posts a parameterless `WM_CLOSE` to our own live window.
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                        return 0;
+                    }
                     if super::is_blocked_modal_syscommand(cmd) {
                         return 0;
                     }
@@ -2107,8 +2154,16 @@ mod native {
     }
 
     /// Synchronizes Win32 title-bar dimming and close/caption button blocking with modal state.
-    pub fn sync_modal_caption_state(hwnd: isize, blocked: bool, is_dark: bool) {
+    /// `close_allowed` keeps Close enabled while the only open modals are ones a close request
+    /// dismisses itself (Preferences draft discarded like Cancel, W20).
+    pub fn sync_modal_caption_state(
+        hwnd: isize,
+        blocked: bool,
+        close_allowed: bool,
+        is_dark: bool,
+    ) {
         MODAL_CAPTION_BLOCKED.store(blocked, Ordering::Release);
+        MODAL_CLOSE_ALLOWED.store(blocked && close_allowed, Ordering::Release);
         if hwnd == 0 {
             return;
         }
@@ -2128,10 +2183,36 @@ mod native {
             );
             let hmenu = GetSystemMenu(hwnd, 0);
             if hmenu != 0 {
-                let flag = if blocked { MF_GRAYED } else { MF_ENABLED };
+                let flag = if blocked && !close_allowed {
+                    MF_GRAYED
+                } else {
+                    MF_ENABLED
+                };
                 EnableMenuItem(hmenu, SC_CLOSE, MF_BYCOMMAND | flag);
                 DrawMenuBar(hwnd);
             }
+        }
+    }
+
+    /// Native "cannot do that now" feedback when a close request is refused because a modal
+    /// dialog holds user input (W20): the default system sound plus a short taskbar / frame flash,
+    /// like Windows does for a click on the owner of a native modal dialog.
+    pub fn signal_close_blocked(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let info = FlashWindowInfo {
+            cb_size: u32::try_from(std::mem::size_of::<FlashWindowInfo>()).unwrap_or(0),
+            hwnd,
+            dw_flags: FLASHW_ALL,
+            u_count: 3,
+            dw_timeout: 0,
+        };
+        // SAFETY: `MessageBeep` takes a plain sound id; `FlashWindowEx` reads a fully initialised
+        // stack `FLASHWINFO` for our own live top-level window.
+        unsafe {
+            let _ = MessageBeep(MB_OK);
+            let _ = FlashWindowEx(&raw const info);
         }
     }
 
@@ -2533,9 +2614,9 @@ pub use native::{
     harden_dll_search_order, install_caption_subclass, install_detached_numpad_subclass,
     is_window_iconic, is_window_maximized, minimize_window, place_detached_video,
     primary_work_area, remove_caption_subclass, remove_detached_numpad_subclass,
-    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
-    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
-    window_dpi_scale,
+    set_fast_play_control, show_crash_recovery_message_box, signal_close_blocked,
+    sync_fast_play_target, sync_global_hotkeys, sync_modal_caption_state, take_display_changed,
+    toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -2646,7 +2727,16 @@ mod stub {
     pub const fn sync_fast_play_target(_target: Option<FastPlayTargetConfig>) {}
 
     /// No-op on non-Windows hosts.
-    pub const fn sync_modal_caption_state(_hwnd: isize, _blocked: bool, _is_dark: bool) {}
+    pub const fn sync_modal_caption_state(
+        _hwnd: isize,
+        _blocked: bool,
+        _close_allowed: bool,
+        _is_dark: bool,
+    ) {
+    }
+
+    /// No-op on non-Windows hosts (W20).
+    pub const fn signal_close_blocked(_hwnd: isize) {}
 
     /// No-op on non-Windows hosts (`#61-app`).
     #[must_use]
@@ -2674,8 +2764,9 @@ pub use stub::{
     harden_dll_search_order, install_caption_subclass, install_detached_numpad_subclass,
     is_window_iconic, is_window_maximized, minimize_window, primary_work_area,
     remove_caption_subclass, remove_detached_numpad_subclass, set_fast_play_control,
-    show_crash_recovery_message_box, sync_fast_play_target, sync_global_hotkeys,
-    sync_modal_caption_state, take_display_changed, toggle_maximize_restore, window_dpi_scale,
+    show_crash_recovery_message_box, signal_close_blocked, sync_fast_play_target,
+    sync_global_hotkeys, sync_modal_caption_state, take_display_changed, toggle_maximize_restore,
+    window_dpi_scale,
 };
 
 #[cfg(test)]
@@ -3384,6 +3475,34 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         native::run_detached_numpad_subclass_tests();
+    }
+
+    #[test]
+    fn w20_close_allowed_unblocks_only_close_hit_and_routes_sc_close() {
+        // Close allowed (Preferences only): the close hit is live, every other caption control
+        // stays blocked exactly as before.
+        assert!(!is_blocked_modal_hit_for(HTCLOSE, true));
+        assert!(is_blocked_modal_hit_for(HTCLOSE, false));
+        for hit in [
+            HTCAPTION,
+            HTSYSMENU,
+            HTMINBUTTON,
+            HTMAXBUTTON,
+            HTLEFT,
+            HTTOP,
+            HTBOTTOMRIGHT,
+        ] {
+            assert!(
+                is_blocked_modal_hit_for(hit, true),
+                "hit {hit} stays blocked"
+            );
+        }
+        assert!(!is_blocked_modal_hit_for(HTCLIENT, false));
+        // Alt+F4 / system-menu Close is routed to the app's close handler, nothing else is.
+        assert!(is_close_syscommand(0xF060));
+        for cmd in [0xF000, 0xF010, 0xF020, 0xF030, 0xF100, 0xF120] {
+            assert!(!is_close_syscommand(cmd));
+        }
     }
 
     #[test]

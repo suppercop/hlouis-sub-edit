@@ -290,6 +290,25 @@ fn parse_pos_in_script(text: &str) -> Option<[f64; 2]> {
     found
 }
 
+/// Half-extent of the default tracker box: `value` kept at least `min`, but never more than
+/// `max_in_frame` (a fraction of the frame), which wins for frames smaller than the minimum box.
+/// Unlike `f64::clamp` it never panics when `min > max_in_frame`, e.g. for the 2x2 no-video
+/// placeholder or a tiny dummy video (`vw * 0.45 < 16`).
+fn box_half_extent(value: f64, min: f64, max_in_frame: f64) -> f64 {
+    value.max(min).min(max_in_frame)
+}
+
+/// Centre of the default tracker box on one axis: `value` kept `margin` away from the frame
+/// edges. Frames narrower than two margins (or a non-finite `\pos`, e.g. `NaN`) use the frame
+/// centre, so the box never lands outside the frame (the old clamp pinned it at `margin`).
+fn box_center(value: f64, margin: f64, extent: f64) -> f64 {
+    if value.is_finite() && extent > 2.0 * margin {
+        value.clamp(margin, extent - margin)
+    } else {
+        extent * 0.5
+    }
+}
+
 fn compute_selection_quad_in_video(app: &EditorApp) -> [[f64; 2]; 4] {
     let (uw, uh) = app.upright_video_dimensions();
     let vw = f64::from(uw.max(1));
@@ -314,10 +333,10 @@ fn compute_selection_quad_in_video(app: &EditorApp) -> [[f64; 2]; 4] {
             ];
         }
         if let Some([px, py]) = parse_pos_in_script(ev.text()) {
-            let cx = (px * sx).clamp(24.0, (vw - 24.0).max(24.0));
-            let cy = (py * sy).clamp(16.0, (vh - 16.0).max(16.0));
-            let hw = (vw * 0.14).clamp(16.0, vw * 0.45);
-            let hh = (vh * 0.10).clamp(12.0, vh * 0.45);
+            let cx = box_center(px * sx, 24.0, vw);
+            let cy = box_center(py * sy, 16.0, vh);
+            let hw = box_half_extent(vw * 0.14, 16.0, vw * 0.45);
+            let hh = box_half_extent(vh * 0.10, 12.0, vh * 0.45);
             return [
                 [(cx - hw).max(0.0), (cy - hh).max(0.0)],
                 [(cx + hw).min(vw), (cy - hh).max(0.0)],
@@ -1160,6 +1179,50 @@ mod w14_6b_unit_tests {
             done_signal.load(Ordering::Acquire),
             "Drop for SignTrackerHostState must join retired handles cleanly"
         );
+    }
+
+    /// PR #150 CI: opening the Motion Tracker (or "region from selection") with the active line at
+    /// `\pos` and no video (2x2 placeholder) or a tiny dummy video panicked in `f64::clamp`
+    /// ("min > max ... min = 16.0, max = 0.9"). The default box now stays inside the frame.
+    #[test]
+    fn w20_default_tracker_quad_never_panics_on_tiny_or_missing_video() {
+        let script = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(1440,1080)}synthetic\n";
+        for (w, h) in [(2u32, 2u32), (1, 1), (30, 400), (400, 20), (35, 26)] {
+            let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(script).value);
+            app.shell.doc.set_selection(Some(0), &[0]);
+            if (w, h) == (2, 2) {
+                app.close_video(); // the real "no video" state
+            } else {
+                app.video = Box::new(crate::media::DummyVideoProvider::new(w, h, 10, 2));
+            }
+            let (vw, vh) = app.upright_video_dimensions();
+            let (vw, vh) = (f64::from(vw.max(1)), f64::from(vh.max(1)));
+            let quad = compute_selection_quad_in_video(&app);
+            for [x, y] in quad {
+                assert!(x.is_finite() && y.is_finite(), "{w}x{h}: {quad:?}");
+                assert!(
+                    (0.0..=vw).contains(&x) && (0.0..=vh).contains(&y),
+                    "{w}x{h}: {quad:?}"
+                );
+            }
+            sync_motion_tracker_on_open(&mut app);
+            set_region_from_selection(&mut app);
+            // Blur sampling falls back to the same default box; it may report "no frame".
+            if let Err(e) = estimate_blur_for_app(&mut app) {
+                assert!(!e.to_string().is_empty(), "{w}x{h}: error has a reason");
+            }
+        }
+        // Normal frames keep the exact previous box (16 px / 12 px minimum, 14% / 10% size).
+        assert!((box_half_extent(1920.0 * 0.14, 16.0, 1920.0 * 0.45) - 268.8).abs() < 1e-9);
+        assert!((box_half_extent(100.0 * 0.14, 16.0, 100.0 * 0.45) - 16.0).abs() < 1e-9);
+        assert!((box_half_extent(2.0 * 0.14, 16.0, 2.0 * 0.45) - 0.9).abs() < 1e-9);
+        assert!((box_center(1440.0, 24.0, 1920.0) - 1440.0).abs() < 1e-9);
+        assert!((box_center(1919.0, 24.0, 1920.0) - 1896.0).abs() < 1e-9);
+        assert!((box_center(5.0, 24.0, 1920.0) - 24.0).abs() < 1e-9);
+        assert!((box_center(1440.0, 24.0, 2.0) - 1.0).abs() < 1e-9);
+        assert!((box_center(f64::NAN, 16.0, 1080.0) - 540.0).abs() < 1e-9);
     }
 
     #[test]

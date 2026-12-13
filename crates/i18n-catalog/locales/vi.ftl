@@ -2184,6 +2184,7 @@ err-read-svg-failed = Không thể đọc tệp SVG '{ $path }': { $error }
 status-style-selected-count = Đã chọn { $count } dòng theo kiểu
 status-style-select-none = Chọn theo Kiểu: không có dòng phù hợp.
 err-save-autosave-close-failed = Tự động lưu khi đóng thất bại: { $error }
+status-close-blocked-by-dialog = Hãy đóng hộp thoại đang mở trước, rồi mới đóng ứng dụng.
 err-save-second-autosave-close-failed = Tự động lưu phụ đề phụ thất bại: { $error }
 err-spellcheck-dict-dir-missing = Không đọc được thư mục từ điển chính tả '{ $dir }': thư mục không tồn tại
 err-autobackup-failed = Sao lưu tự động thất bại: { $error }

@@ -268,6 +268,9 @@ pub struct EditorApp {
     clipboard_reader: Option<fn() -> Option<String>>,
     pub close_prompt_open: bool,
     pub close_confirmed: bool,
+    /// Set when a close request was refused because a modal holds user input; the host takes it
+    /// to add native feedback (W20: a close request is never silently ignored).
+    close_blocked_feedback: bool,
     /// Optional remembered/referenced video path awaiting user confirmation in a centred modal.
     pub pending_remembered_video: Option<PathBuf>,
     pub first_run_import: owner_defaults::FirstRunImportState,
@@ -718,6 +721,7 @@ impl EditorApp {
             clipboard: String::new(),
             clipboard_reader: None,
             close_prompt_open: false,
+            close_blocked_feedback: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -826,6 +830,7 @@ impl EditorApp {
             clipboard: String::new(),
             clipboard_reader: None,
             close_prompt_open: false,
+            close_blocked_feedback: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -2870,24 +2875,76 @@ impl EditorApp {
         self.has_open_modal_dialog()
     }
 
+    /// `true` when at least one modal is open and every open modal is one a close request
+    /// dismisses on its own (Preferences, whose draft is discarded like Cancel; a read-only Help
+    /// page; the command palette). The host keeps the window close button live in that case.
+    #[must_use]
+    pub fn close_request_dismisses_modals(&self) -> bool {
+        let dialog_ok = matches!(
+            self.shell.dialogs.open,
+            None | Some(ActiveDialog::Preferences)
+        );
+        let any_dismissible = self.shell.dialogs.open.is_some()
+            || self.shell.dialogs.open_help.is_some()
+            || self.shell.command_palette_open;
+        dialog_ok
+            && any_dismissible
+            && self.notice.is_none()
+            && !self.first_run_import.prompt_open
+            && self.pending_remembered_video.is_none()
+            && !self.second_sub_close_prompt_open
+            && !self.close_prompt_open
+            && self.shell.file_menu.modal.is_none()
+            && self.shell.auto_running_macro.is_none()
+    }
+
+    /// Dismisses the modals [`Self::close_request_dismisses_modals`] allows: the Preferences
+    /// draft is discarded exactly like Cancel (applied settings and hotkeys stay in force).
+    fn dismiss_modals_for_close(&mut self) {
+        self.shell.dialogs.open_help = None;
+        self.shell.command_palette_open = false;
+        self.shell.discard_unapplied_preferences();
+    }
+
+    /// Reports a close request refused because a modal dialog holds user input (status bar + log)
+    /// and arms [`Self::take_close_blocked_feedback`] for the host's native feedback.
+    fn signal_close_blocked_by_modal(&mut self) {
+        self.close_blocked_feedback = true;
+        let msg = self
+            .shell
+            .catalog
+            .get("status-close-blocked-by-dialog")
+            .unwrap_or("Close the open dialog first, then close the app.")
+            .to_owned();
+        self.notify_status(msg);
+    }
+
+    /// Returns and clears the "close refused by an open modal" flag (one bool swap per frame).
+    #[inline]
+    pub const fn take_close_blocked_feedback(&mut self) -> bool {
+        std::mem::replace(&mut self.close_blocked_feedback, false)
+    }
+
     /// Handles a window close request:
     /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
     /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
     /// - With Auto Save off: opens the Save / Discard / Cancel prompt covering both main and
     ///   second subtitles so unsaved edits are never silently discarded.
+    ///
+    /// Open modals (`[UPGRADE]` W20; Aegisub 3.5.1 just refuses while its modal Preferences is up):
+    /// - Preferences, a Help page and the command palette hold no user data beyond an unapplied
+    ///   Preferences draft, so a close request dismisses them (the draft exactly like Cancel, the
+    ///   applied settings stay) and the normal flow above continues.
+    /// - Any other modal (prompts, notices, editing dialogs, running macro) may hold input or be
+    ///   mid-operation: the app stays open and the refusal is reported in the status bar plus
+    ///   native feedback, never silently ignored.
     pub fn request_close(&mut self) -> bool {
-        let blocking_modal_open = self.notice.is_some()
-            || self.first_run_import.prompt_open
-            || self.pending_remembered_video.is_some()
-            || self.second_sub_close_prompt_open
-            || self.close_prompt_open
-            || self.shell.dialogs.open.is_some()
-            || self.shell.dialogs.open_help.is_some()
-            || self.shell.file_menu.modal.is_some()
-            || self.shell.command_palette_open
-            || self.shell.auto_running_macro.is_some();
-        if !self.close_confirmed && blocking_modal_open {
-            return false;
+        if !self.close_confirmed && self.has_open_modal_dialog() {
+            if !self.close_request_dismisses_modals() {
+                self.signal_close_blocked_by_modal();
+                return false;
+            }
+            self.dismiss_modals_for_close();
         }
         self.commit_pending_editbox_time_if_needed();
         let karaoke_dirty = self
@@ -3557,7 +3614,7 @@ impl EditorApp {
         self.sync_custom_hotkeys_into_settings();
         self.apply_prefs_to_shell();
         self.spell_sync.reset_keys();
-        self.ui_state_persist.mark_dirty_for_persist();
+        self.persist_applied_settings_now();
     }
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.

@@ -2280,6 +2280,18 @@ impl AppShell {
         true
     }
 
+    /// Re-bases an open Preferences session on the current settings right after they were
+    /// applied and the host snapshotted UI state into them, so Cancel rolls back to exactly the
+    /// state that was just persisted (W20). No-op without an open Preferences session.
+    pub fn rebase_open_preferences_session(&mut self) {
+        if self.dialogs.open == Some(ActiveDialog::Preferences)
+            && self.prefs_dialog.applied_settings().is_some()
+        {
+            self.prefs_dialog
+                .apply_session(&self.settings, &self.commands);
+        }
+    }
+
     /// Synchronizes `autosave_interval_ns` from the applied `settings.autosave`.
     pub fn sync_autosave_interval_from_settings(&mut self) {
         let auto = &self.applied_settings().autosave;
