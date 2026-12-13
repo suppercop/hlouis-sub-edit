@@ -636,8 +636,8 @@ pub struct NativeAudio {
     play_control_gen: u64,
     reported_duration_ms: i64,
     fast_play_owner: u64,
+    // For the current generation: false while opening; true + no output means failure.
     output_init_done: bool,
-    pending_error: Option<String>,
 }
 
 struct PendingPlay {
@@ -2088,7 +2088,6 @@ impl NativeAudio {
             reported_duration_ms: 0,
             fast_play_owner,
             output_init_done: false,
-            pending_error: None,
         })
     }
 
@@ -2119,7 +2118,7 @@ impl NativeAudio {
         let Some(loaded) = &self.loaded else {
             return;
         };
-        self.output_init_done = true;
+        self.output_init_done = false;
         let spatial_ver = self.control.spatial_version();
         self.applied_spatial_version = spatial_ver;
         let generation = self
@@ -2192,9 +2191,12 @@ impl NativeAudio {
                 self.hotswap_thread = Some(handle);
             }
             Err(err) => {
-                self.pending_error = Some(format!(
-                    "Audio output unavailable (async init unavailable: {err}); waveform works but nothing will play"
-                ));
+                // Use the same generation check and pending-play cleanup as a device error.
+                let _ = self.tx.send(Msg::OutputReady {
+                    generation,
+                    output: Box::new(Err(format!("async init unavailable: {err}"))),
+                    resume: None,
+                });
                 self.ctx.request_repaint();
             }
         }
@@ -2216,7 +2218,7 @@ impl NativeAudio {
         let spatial_ver = self.control.spatial_version();
         if spatial_ver != self.applied_spatial_version
             && self.loaded.is_some()
-            && (self.out.is_some() || self.output_init_done)
+            && (self.out.is_some() || self.output_init_done || self.hotswap_thread.is_some())
         {
             self.hotswap_spatial_output_with(open_output);
             return;
@@ -2411,7 +2413,6 @@ impl NativeAudio {
         self.output_init_done = true;
         match output {
             Ok(o) => {
-                self.pending_error = None;
                 let speed = self.control.playback_speed();
                 let vol = self.control.volume();
                 let eq = self.control.eq_snapshot();
@@ -2932,15 +2933,16 @@ impl AudioProvider for NativeAudio {
             loaded.pyramid_generation = new_gen;
         }
         self.sync_control_to_output(false);
-        if let Some(err) = self.pending_error.take() {
-            out.push(MediaEvent::Error(err));
-        }
         self.poll_pending_play();
     }
     fn play(&mut self, start_ms: i64, end_ms: i64) {
         let _trace = perf_metrics::frame_trace::span("ui.audio_play");
         self.play_control_gen = self.play_control_gen.wrapping_add(1);
         self.sync_control_to_output(false);
+        if self.out.is_none() && self.output_init_done {
+            // A failed output cannot service this request. A later switch must not replay it.
+            return;
+        }
         let s = self.frames_for_ms(start_ms);
         let Some(loaded) = &self.loaded else {
             return;
@@ -3729,7 +3731,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
             audio_provider: crate::ProviderPreference::BestSource,
@@ -4037,7 +4038,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -4189,7 +4189,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -4263,7 +4262,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -4558,7 +4556,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -4760,7 +4757,6 @@ mod tests {
                 reported_duration_ms: 0,
                 fast_play_owner: owner_id,
                 output_init_done: false,
-                pending_error: None,
                 resolved_track: Arc::new(AtomicI32::new(-1)),
                 spectrum_quality: SpectrumQuality::Better,
                 audio_provider: crate::ProviderPreference::BestSource,
@@ -4984,7 +4980,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -5124,7 +5119,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -5248,7 +5242,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
@@ -5337,7 +5330,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: ctrl.alloc_fast_play_owner(),
             output_init_done: true,
-            pending_error: None,
             resolved_track: Arc::new(AtomicI32::new(-1)),
             spectrum_quality: SpectrumQuality::Better,
             audio_provider: crate::ProviderPreference::BestSource,
@@ -5467,6 +5459,15 @@ mod tests {
             "expected MediaEvent::Error from failed hotswap, got {events:?}"
         );
 
+        audio.play(20, 100);
+        audio.poll(&mut events);
+        assert!(
+            !audio.play_pending(),
+            "failed generation must not queue playback"
+        );
+        assert_eq!(audio.active_play_end, 0);
+        assert!(audio.position_ms().is_none());
+
         // Switching spatial mode back while `self.out.is_none()` MUST still attempt async recovery.
         ctrl.set_spatial_mode(SpatialMode::Off);
         let recovery_attempted = Arc::new(AtomicBool::new(false));
@@ -5477,6 +5478,15 @@ mod tests {
         });
         assert_eq!(audio.applied_spatial_version, ctrl.spatial_version());
         events.clear();
+        assert!(!audio.play_pending(), "old Play must not resume");
+        audio.play(30, 120);
+        assert!(
+            audio.play_pending(),
+            "fresh Play is allowed while reopening"
+        );
+        audio.on_output_ready(1, Err("stale".into()), None, &mut events);
+        assert!(audio.play_pending(), "ignore a stale generation");
+        assert!(events.is_empty());
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while events.is_empty() && Instant::now() < deadline2 {
             audio.poll(&mut events);
@@ -5487,6 +5497,8 @@ mod tests {
             "sync_control_to_output must attempt spatial recovery even when self.out is None"
         );
         assert_eq!(events.len(), 1);
+        assert!(!audio.play_pending());
+        assert_eq!(audio.active_play_end, 0);
     }
 
     #[test]
@@ -5733,7 +5745,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
         }
     }
 
@@ -6014,7 +6025,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: true,
-            pending_error: None,
         };
 
         let pcm1 = vec![8_000i16; BLOCK_FRAMES * 2];
@@ -6180,7 +6190,6 @@ mod tests {
             reported_duration_ms: 0,
             fast_play_owner: 0,
             output_init_done: false,
-            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
             resolved_track: Arc::new(AtomicI32::new(-1)),
