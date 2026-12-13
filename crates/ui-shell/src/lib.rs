@@ -4402,6 +4402,12 @@ impl AppShell {
                     rects.edit_box = Some(er);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
                     child.set_clip_rect(er);
+                    // egui keeps a tooltip alive under a stationary pointer even after
+                    // Ctrl+I opens a modal. Block the editor, leaving dimming to the backdrop.
+                    if self.any_modal_open() {
+                        child.disable();
+                        child.set_opacity(ui.opacity());
+                    }
                     let edit_tc = self
                         .loaded_timecodes
                         .as_ref()

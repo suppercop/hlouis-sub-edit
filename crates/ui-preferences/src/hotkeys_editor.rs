@@ -2300,6 +2300,9 @@ fn show_standalone_personalization_card(
             Vec2::new(slot_w, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                ui.set_min_height(20.0);
+                // Keep long import paths in this slot; egui shows the full label on hover.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if let Some(conflict_cmd) = state.preview_conflict(target_ctx, target_cmd, commands) {
                     let chord_disp = state
                         .build_chord()

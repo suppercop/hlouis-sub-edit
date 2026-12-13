@@ -6063,13 +6063,49 @@ fn w17_h02_06_save_on_pending_time_and_app_exit() {
 }
 
 #[test]
+fn w21_shift_times_hides_stale_editbox_tooltip() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell = Rc::new(RefCell::new(make_w14_test_shell(1)));
+    let app = Rc::clone(&shell);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            app.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    let italic_tip = |out: &egui::FullOutput| {
+        ui_theme::galley_check::text_galleys(&out.shapes)
+            .iter()
+            .any(|g| g.job.text == r"Italic (\i1)")
+    };
+    h.run();
+    h.get_by_label("Italic").hover();
+    h.run_steps(6);
+    assert!(italic_tip(h.output()));
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::I);
+    h.run_steps(6);
+    assert_eq!(shell.borrow().dialogs.open, Some(ActiveDialog::ShiftTimes));
+    assert!(!italic_tip(h.output()), "tooltip leaked over Shift Times");
+    h.get_by_label("Cancel").click();
+    h.run();
+    h.get_by_label("Italic").hover();
+    h.run_steps(6);
+    assert!(italic_tip(h.output()));
+}
+
+#[test]
 fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
     use egui_kittest::kittest::Queryable as _;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let tmp_dir = tempfile::tempdir().expect("tempdir");
-    let hk_path = tmp_dir.path().join("hotkey.json");
+    let tmp_dir = tempfile::tempdir().expect("create temp dir");
+    // Force an overlong import status even on machines with a short TEMP path.
+    let hk_path = tmp_dir.path().join("W".repeat(100)).with_extension("json");
     std::fs::write(
         &hk_path,
         r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}],"grid/tag_cycle_hiding":[{"modifiers":["Ctrl","Alt"],"key":"T"}]}}"#,
@@ -6105,6 +6141,7 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
         .with_accessibility_check(false)
         .build_ui(move |ui| hk_ui.borrow_mut().show(ui, None, None, &ZeroClock));
     hk_h.run();
+    let cancel_before = hk_h.get_by_label("Cancel").rect();
     hk_h.get_by_label("Import Aegisub Hotkeys...").click();
     hk_h.run();
     {
@@ -6121,6 +6158,7 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
             before_cycle
         );
     }
+    assert_eq!(hk_h.get_by_label("Cancel").rect(), cancel_before);
     hk_h.get_by_label("Cancel").click();
     hk_h.run();
     {
