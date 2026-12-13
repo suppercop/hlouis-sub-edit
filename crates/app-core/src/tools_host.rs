@@ -626,13 +626,8 @@ fn read_fallback_frame_rgba(
         let px = frame_matches
             .then(|| exact_rgba(app.video.raw_frame_rgba(frame)))
             .flatten()
-            .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))
-            .or_else(|| {
-                frame_matches
-                    .then(|| exact_rgba(app.video.frame_rgba(frame)))
-                    .flatten()
-            })
-            .or_else(|| exact_image(&*app.video))?;
+            // Even an exact preview may already have subtitles burned into it.
+            .or_else(|| read_raw_source_rgba(app, frame, expected_bytes))?;
         return Some((px, false));
     }
 
@@ -680,7 +675,15 @@ pub(crate) fn capture_video_frame_rgba(
         .ok_or_else(|| AppError::Media("video frame dimensions overflow".to_owned()))?;
     let (coded_rgba, needs_compositing) =
         read_fallback_frame_rgba(app, frame, w, h, expected_bytes, raw).ok_or_else(|| {
-            AppError::Media("current video frame RGBA pixels are unavailable".to_owned())
+            let message = if raw {
+                app.shell
+                    .catalog
+                    .get("error-raw-frame-unavailable")
+                    .unwrap_or("No frame without subtitles is available.")
+            } else {
+                "current video frame RGBA pixels are unavailable"
+            };
+            AppError::Media(message.to_owned())
         })?;
     let rot_deg = app.effective_display_rotation_deg();
     let (w, h, mut rgba) = if rot_deg == 0 {
@@ -1508,7 +1511,11 @@ mod tests {
 
     #[test]
     fn w19_snapshot_fallback_never_exports_pre_change_preview() {
-        struct PendingRedraw(keyframes::Timecodes);
+        struct PendingRedraw {
+            tc: keyframes::Timecodes,
+            exact: bool,
+            image: Option<Arc<egui::ColorImage>>,
+        }
         impl crate::media::VideoProvider for PendingRedraw {
             fn width(&self) -> u32 {
                 4
@@ -1520,28 +1527,50 @@ mod tests {
                 1
             }
             fn timecodes(&self) -> &keyframes::Timecodes {
-                &self.0
+                &self.tc
             }
             fn keyframes(&self) -> &[u32] {
                 &[0]
             }
             fn frame_rgba(&self, _: u32) -> Option<&[u8]> {
-                Some(&[0xDD; 32])
+                self.image.is_none().then_some(&[0xDD; 32])
+            }
+            fn frame_image(&self, _: u32) -> Option<&Arc<egui::ColorImage>> {
+                self.image.as_ref()
             }
             fn presented_frame(&self) -> Option<u32> {
                 Some(0)
             }
             fn presented_frame_exact(&self, _: u32) -> bool {
-                false
+                self.exact
             }
         }
 
         let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).unwrap();
         let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
         app.shell.attach_video(tc.clone(), 1, vec![0], 4, 2);
-        app.video = Box::new(PendingRedraw(tc));
-        for raw in [true, false] {
-            assert!(capture_video_frame_rgba(&mut app, raw).is_err());
+        for image in [
+            None,
+            Some(Arc::new(egui::ColorImage::filled(
+                [4, 2],
+                egui::Color32::WHITE,
+            ))),
+        ] {
+            for exact in [false, true] {
+                app.video = Box::new(PendingRedraw {
+                    tc: tc.clone(),
+                    exact,
+                    image: image.clone(),
+                });
+                assert!(capture_video_frame_rgba(&mut app, true).is_err());
+                let snapshot = capture_video_frame_rgba(&mut app, false);
+                if exact {
+                    let expected = if image.is_some() { 0xFF } else { 0xDD };
+                    assert_eq!(snapshot.expect("exact preview").2, vec![expected; 32]);
+                } else {
+                    assert!(snapshot.is_err());
+                }
+            }
         }
     }
 
@@ -1733,6 +1762,12 @@ mod tests {
         app.shell.attach_video(tc.clone(), 4, vec![0], 4, 2);
         app.video = Box::new(RawFallbackVideo(tc));
         app.renderer = Box::new(FailingSubRenderer);
+        assert_eq!(
+            capture_video_frame_rgba(&mut app, true)
+                .expect("clean raw")
+                .2,
+            vec![0xAA; 32]
+        );
         let err = capture_video_frame_rgba(&mut app, false)
             .expect_err("Opus #21: render error must propagate instead of saving raw frame");
         assert!(err.to_string().contains("simulated libass render failure"));
