@@ -110,7 +110,19 @@ pub enum AutosaveError {
     },
     #[error("the system clock is set before 1970-01-01; cannot name the autosave file")]
     ClockBeforeEpoch,
+    #[error(
+        "timed out waiting for save lock {path}; another program may still be using it, try again shortly: {source}"
+    )]
+    SaveLockBusy {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
+
+/// Longest time a save waits for an old `.save.lock` that another program keeps delete-pending.
+#[cfg(windows)]
+const SAVE_LOCK_DELETE_PENDING_BUDGET: Duration = Duration::from_secs(1);
 
 pub(crate) fn classify_io_err(path: PathBuf, err: std::io::Error) -> AutosaveError {
     match err.kind() {
@@ -160,7 +172,11 @@ impl AutosaveConfig {
 /// basename in different directories never collide in the autosave directory.
 #[must_use]
 pub fn canonical_path_hash(path: &Path) -> u64 {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| {
+    hash_path(&canonical_destination(path).to_string_lossy())
+}
+
+fn canonical_destination(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
         // Walk up to the nearest existing ancestor so paths in not-yet-created subdirectories
         // produce the exact same hash before and after directory/file creation.
         let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
@@ -185,8 +201,10 @@ pub fn canonical_path_hash(path: &Path) -> u64 {
             cur = parent;
         }
         path.to_path_buf()
-    });
-    let lossy = canonical.to_string_lossy();
+    })
+}
+
+fn hash_path(lossy: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in lossy.bytes() {
         let norm = if b == b'\\' {
@@ -839,11 +857,57 @@ pub fn create_autobackup_namespaced(
     Ok(dest)
 }
 
+#[cfg(windows)]
+fn windows_save_key(dest: &Path) -> u64 {
+    let Some(leaf) = dest.file_name() else {
+        return canonical_path_hash(dest);
+    };
+    // Lock the directory entry, not a replaceable file handle: during atomic replacement
+    // canonicalizing the old handle can return a unique NTFS deletion path instead.
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut path = canonical_destination(parent);
+    // An existing DOS short name may alias a long filename. Never accept a name relocated
+    // to the deletion directory, even when the destination contains a tilde.
+    if leaf.as_encoded_bytes().contains(&b'~')
+        && let Ok(long) = fs::canonicalize(dest)
+        && long.parent() == Some(&path)
+    {
+        path = long;
+    } else {
+        path.push(leaf);
+    }
+    // Windows normalizes trailing dots and spaces and folds non-ASCII case, even before
+    // Save As publishes a new file. Keep persisted recovery/backup hashes unchanged.
+    let spelling = path.to_string_lossy();
+    let spelling = spelling.trim_end_matches(['.', ' ']);
+    if spelling.is_ascii() {
+        hash_path(spelling)
+    } else {
+        hash_path(&spelling.to_uppercase())
+    }
+}
+
+fn save_lock_path(dir: &Path, dest: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let key = windows_save_key(dest);
+    #[cfg(not(windows))]
+    let key = canonical_path_hash(dest);
+    dir.join(format!("{key:016x}.save.lock"))
+}
+
 /// Exclusive per-destination save lock held during `save_as` and automatically unlocked & cleaned up
 /// on drop (`<hash16>.save.lock` inside `autosave_dir`).
 pub struct SaveLockGuard {
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "closing the handle releases the lock")
+    )]
+    file: fs::File,
+    #[cfg(not(windows))]
     path: PathBuf,
-    file: Option<fs::File>,
 }
 
 fn open_save_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
@@ -852,10 +916,14 @@ fn open_save_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // Omit `FILE_SHARE_DELETE` (0x4): kernel rejects `DeleteFile` while any saver or contender
-        // holds a handle, preventing lock-stealing and `STATUS_DELETE_PENDING` races across writers.
-        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
-        opts.share_mode(FILE_SHARE_READ_WRITE);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        // One exclusive Windows handle owns both the claim and its cleanup. A separate
+        // close-then-delete races the next saver, including in a different process. Do not
+        // follow a reparse point when opening a marker for automatic deletion.
+        opts.share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(lock_path)
 }
@@ -878,78 +946,110 @@ fn is_windows_lock_contention(err: &std::io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33 | 303))
 }
 
+#[cfg(windows)]
+fn is_delete_pending(err: &std::io::Error, path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    if err.raw_os_error() == Some(303) {
+        return true; // ERROR_DELETE_PENDING
+    }
+    // Windows also reports ERROR_ACCESS_DENIED for a marker pending deletion. Its directory
+    // entry is still visible, but even opening with zero data access and full sharing fails.
+    // A read-only file, a directory or a denied create must not consume the pending budget.
+    ffi::is_access_denied_err(err)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
+        && OpenOptions::new()
+            .access_mode(0)
+            .open(path)
+            .is_err_and(|e| matches!(e.raw_os_error(), Some(5 | 303)))
+}
+
 impl SaveLockGuard {
     /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
     /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
     ///
+    /// An active writer never waits for another writer. A previous lock left delete-pending
+    /// by an external handle is retried with bounded backoff for up to one second.
+    ///
     /// # Errors
-    /// Returns [`AutosaveError`] if creating/opening or locking the marker fails with a real I/O error.
+    /// Returns [`AutosaveError::SaveLockBusy`] when the old lock file stays delete-pending past the
+    /// retry budget, [`AutosaveError::ReadOnlyTarget`] when the lock file is read-only or denied,
+    /// or another [`AutosaveError`] on a real I/O error.
     pub fn try_acquire(autosave_dir: &Path, dest: &Path) -> Result<Option<Self>, AutosaveError> {
         fs::create_dir_all(autosave_dir)
             .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
-        let dest_key = canonical_path_hash(dest);
-        let lock_path = autosave_dir.join(format!("{dest_key:016x}.save.lock"));
-        for attempt in 0..8u8 {
-            let file = match open_save_lock_file(&lock_path) {
-                Ok(f) => f,
-                Err(e) if attempt < 7 && is_windows_lock_contention(&e) => {
-                    if attempt < 3 {
-                        thread::yield_now();
-                    } else {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    continue;
-                }
-                Err(e)
-                    if attempt < 7
-                        && cfg!(windows)
-                        && matches!(e.raw_os_error(), Some(5))
-                        && !matches!(
-                            fs::symlink_metadata(&lock_path),
-                            Ok(meta) if meta.permissions().readonly()
-                        ) =>
-                {
-                    if attempt < 3 {
-                        thread::yield_now();
-                    } else {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    continue;
-                }
-                Err(e) if is_windows_lock_contention(&e) => return Ok(None),
-                Err(e) => return Err(classify_io_err(lock_path, e)),
-            };
-            match file.try_lock() {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    if !same_lock_inode(&file, &lock_path) {
-                        drop(file);
-                        continue;
-                    }
-                    return Ok(Some(Self {
-                        path: lock_path,
-                        file: Some(file),
-                    }));
-                }
-                Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) if is_windows_lock_contention(&e) => {
-                    return Ok(None);
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(classify_io_err(lock_path, e)),
-            }
-        }
-        // Final retry exhausted on unlinked-inode race: conservatively treat as contended.
-        Ok(None)
+        let path = save_lock_path(autosave_dir, dest);
+        Ok(acquire_save_lock_file(&path)?.map(|file| Self {
+            file,
+            #[cfg(not(windows))]
+            path,
+        }))
     }
 }
 
+fn acquire_save_lock_file(lock_path: &Path) -> Result<Option<fs::File>, AutosaveError> {
+    #[cfg(windows)]
+    let (mut started, mut delay) = (None, Duration::from_millis(1));
+    #[cfg(windows)]
+    let mut denied = 0;
+    #[cfg(unix)]
+    let mut stale = 0;
+    loop {
+        let file = match open_save_lock_file(lock_path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(e) if is_delete_pending(&e, lock_path) => {
+                let waited = started.get_or_insert_with(Instant::now).elapsed();
+                let remaining = SAVE_LOCK_DELETE_PENDING_BUDGET.saturating_sub(waited);
+                if remaining.is_zero() {
+                    return Err(AutosaveError::SaveLockBusy {
+                        path: lock_path.to_path_buf(),
+                        source: e,
+                    });
+                }
+                thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(32));
+                continue;
+            }
+            #[cfg(windows)]
+            Err(e) if ffi::is_access_denied_err(&e) && denied < 3 => {
+                // The last owner may have finished deleting the marker between open and probe.
+                denied += 1;
+                thread::yield_now();
+                continue;
+            }
+            Err(e) if is_windows_lock_contention(&e) => return Ok(None),
+            Err(e) => return Err(classify_io_err(lock_path.to_path_buf(), e)),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                #[cfg(unix)]
+                if !same_lock_inode(&file, lock_path) {
+                    stale += 1;
+                    if stale >= 8 {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                return Ok(Some(file));
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) if is_windows_lock_contention(&e) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(classify_io_err(lock_path.to_path_buf(), e));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
 impl Drop for SaveLockGuard {
     fn drop(&mut self) {
-        // Closing `file` releases the OS file lock atomically with closing the handle; we never
-        // unlock before dropping so no contender can steal the lock prior to handle close. On
-        // Windows, opening without `FILE_SHARE_DELETE` also ensures `remove_file` fails harmlessly
-        // if another saver already holds a handle to the same `.save.lock`.
-        drop(self.file.take());
+        // Unlink only the inode we own, before releasing its lock. A contender that already
+        // opened the unlinked inode rechecks its identity after locking and retries.
+        #[cfg(unix)]
+        if !same_lock_inode(&self.file, &self.path) {
+            return;
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -2834,8 +2934,7 @@ mod tests {
         assert_eq!(fs::read(&out_bak).expect("read"), b"[Script Info]\n");
 
         // 2. SaveLockGuard blocks concurrent acquisition and deletes `.save.lock` on drop (#155).
-        let dest_key = canonical_path_hash(&saved);
-        let lock_file = as_dir_1.join(format!("{dest_key:016x}.save.lock"));
+        let lock_file = save_lock_path(&as_dir_1, &saved);
         {
             let guard = SaveLockGuard::try_acquire(&as_dir_1, &saved)
                 .expect("acquire")
@@ -2923,14 +3022,332 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Puts `lock_path` into the Windows `STATUS_DELETE_PENDING` state and returns the handle that
+    /// keeps it there: a saver mid-`DeleteFile` (or classic delete semantics on FAT/exFAT/SMB)
+    /// while an antivirus scanner / indexer still holds the file open with `FILE_SHARE_DELETE`.
+    /// While it is held, every `CreateFileW` on the name fails with `ERROR_ACCESS_DENIED` (5).
+    #[cfg(windows)]
+    fn make_lock_delete_pending(lock_path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        let deleter = fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .create(true)
+            .open(lock_path)
+            .expect("open lock with delete-on-close");
+        let scanner = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(lock_path)
+            .expect("scanner-style open of the save lock");
+        drop(deleter);
+        let probe = fs::OpenOptions::new().read(true).open(lock_path);
+        assert_eq!(
+            probe.as_ref().err().and_then(std::io::Error::raw_os_error),
+            Some(5),
+            "lock must now be delete-pending (ERROR_ACCESS_DENIED): {probe:?}"
+        );
+        scanner
+    }
+
+    /// W21 regression (W19 QA item 5): while the previous saver's `.save.lock` is delete-pending
+    /// (its `DeleteFile` is in flight, or an AV scanner / indexer handle keeps it pending), Windows
+    /// fails `CreateFileW` with `ERROR_ACCESS_DENIED` (5). The next save must wait it out with bounded
+    /// backoff instead of reporting the folder as read-only.
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_reacquire_waits_out_delete_pending_lock_from_external_handle() {
+        let dir = temp_test_dir("save_lock_delete_pending");
+        let target = dir.join("shared.ass");
+        let lock_path = save_lock_path(&dir, &target);
+        let scanner = make_lock_delete_pending(&lock_path);
+        let start = Instant::now();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(scanner);
+        });
+        let second = SaveLockGuard::try_acquire(&dir, &target);
+        let waited = start.elapsed();
+        release.join().expect("scanner thread");
+        let second = second
+            .expect("a delete-pending save lock must be retried, not reported as read-only")
+            .expect("lock acquired once the external handle closes");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "acquired while the old lock was still delete-pending: {waited:?}"
+        );
+        drop(second);
+        fs::remove_dir(dir).expect("no lock or temporary files left");
+    }
+
+    /// W21: when an external handle keeps the old lock delete-pending past the retry budget, the
+    /// save reports a clear "lock busy" error (not "read-only") and leaves nothing behind.
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_reports_busy_error_when_delete_pending_outlasts_retry_budget() {
+        let dir = temp_test_dir("save_lock_delete_pending_forever");
+        let target = dir.join("shared.ass");
+        let lock_path = save_lock_path(&dir, &target);
+        let scanner = make_lock_delete_pending(&lock_path);
+        let start = Instant::now();
+        let res = SaveLockGuard::try_acquire(&dir, &target);
+        let waited = start.elapsed();
+        assert!(
+            matches!(res, Err(AutosaveError::SaveLockBusy { .. })),
+            "{:?}",
+            res.as_ref().map(Option::is_some)
+        );
+        let msg = res.err().expect("timeout").to_string();
+        assert!(msg.contains("another program"), "{msg}");
+        assert!(waited >= SAVE_LOCK_DELETE_PENDING_BUDGET, "{waited:?}");
+        assert!(
+            waited < SAVE_LOCK_DELETE_PENDING_BUDGET * 3,
+            "retry must stay bounded: {waited:?}"
+        );
+        drop(scanner);
+        let again = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("acquire after scanner closed")
+            .expect("acquired");
+        drop(again);
+        fs::remove_dir(dir).expect("no lock or temporary files left");
+    }
+
+    /// W21: a real refusal (read-only lock file) is still reported at once as `ReadOnlyTarget`,
+    /// without waiting for the delete-pending budget, and can be retried once writable.
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_read_only_lock_file_fails_fast_and_allows_retry() {
+        let dir = temp_test_dir("save_lock_read_only");
+        let target = dir.join("shared.ass");
+        let lock_path = save_lock_path(&dir, &target);
+        fs::write(&lock_path, b"").expect("seed lock");
+        let mut perms = fs::metadata(&lock_path).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms.clone()).expect("set read-only");
+        let start = Instant::now();
+        let res = SaveLockGuard::try_acquire(&dir, &target);
+        assert!(
+            matches!(res, Err(AutosaveError::ReadOnlyTarget { .. })),
+            "{:?}",
+            res.as_ref().map(Option::is_some)
+        );
+        assert!(
+            start.elapsed() < SAVE_LOCK_DELETE_PENDING_BUDGET / 2,
+            "{:?}",
+            start.elapsed()
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&lock_path, perms).expect("clear read-only");
+        let ok = SaveLockGuard::try_acquire(&dir, &target)
+            .expect("acquire after clearing read-only")
+            .expect("retry after the failed attempt");
+        drop(ok);
+        fs::remove_dir(dir).expect("no lock or temporary files left");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_directory_is_not_delete_pending() {
+        let dir = temp_test_dir("lock_dir");
+        let dest = dir.join("existing.ass");
+        let marker = save_lock_path(&dir, &dest);
+        fs::create_dir(&marker).expect("directory instead of lock file");
+        let result = SaveLockGuard::try_acquire(&dir, &dest);
+        assert!(
+            matches!(
+                result,
+                Err(AutosaveError::Io { .. } | AutosaveError::ReadOnlyTarget { .. })
+            ),
+            "{:?}",
+            result.as_ref().map(Option::is_some)
+        );
+        assert!(marker.is_dir());
+        fs::remove_dir(&marker).expect("remove test marker");
+        fs::remove_dir(dir).expect("no leftovers");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_aliases_contend_before_and_after_publication() {
+        let dir = temp_test_dir("alias");
+        let dest = dir.join("ĐỀ.ass");
+        let alias = dir.join(".").join("đề.ASS");
+        let held = SaveLockGuard::try_acquire(&dir, &dest)
+            .expect("open")
+            .expect("owner");
+        assert!(
+            SaveLockGuard::try_acquire(&dir, &alias)
+                .expect("before publish")
+                .is_none()
+        );
+        write_atomic_fast(&dest, b"published").expect("publish");
+        assert!(
+            SaveLockGuard::try_acquire(&dir, &alias)
+                .expect("after publish")
+                .is_none()
+        );
+        for spelling in ["đề.ass.", "Đề.Ass "] {
+            assert!(
+                SaveLockGuard::try_acquire(&dir, &dir.join(spelling))
+                    .expect("Win32 alias")
+                    .is_none()
+            );
+        }
+        drop(held);
+        let next = SaveLockGuard::try_acquire(&dir, &alias)
+            .expect("reopen")
+            .expect("new owner");
+        drop(next);
+        assert_eq!(fs::read(&dest).expect("read"), b"published");
+        fs::remove_file(&dest).expect("remove test document");
+        fs::remove_dir(dir).expect("no leftovers");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w21_save_lock_stays_exclusive_during_atomic_replacements() {
+        let dir = temp_test_dir("replacing");
+        let dest = dir.join("same.ass");
+        let owner = SaveLockGuard::try_acquire(&dir, &dest)
+            .expect("open")
+            .expect("owner");
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..128 {
+                    write_atomic_fast(&dest, b"published").expect("publish");
+                }
+            });
+            start.wait();
+            for _ in 0..512 {
+                assert!(
+                    SaveLockGuard::try_acquire(&dir, &dest)
+                        .expect("probe")
+                        .is_none()
+                );
+            }
+        });
+        drop(owner);
+        assert_eq!(fs::read(&dest).expect("read"), b"published");
+        fs::remove_file(dest).expect("remove test document");
+        fs::remove_dir(dir).expect("no leftovers");
+    }
+
+    #[test]
+    fn w21_save_lock_os_handle_contends_until_release() {
+        let dir = temp_test_dir("os_lock");
+        let dest = dir.join("shared.ass");
+        let marker = save_lock_path(&dir, &dest);
+        let external = open_save_lock_file(&marker).expect("independent marker");
+        external.try_lock().expect("OS lock");
+        assert!(
+            SaveLockGuard::try_acquire(&dir, &dest)
+                .expect("probe")
+                .is_none()
+        );
+        assert!(
+            marker.exists(),
+            "contender must not unlink an active marker"
+        );
+        drop(external);
+        let guard = SaveLockGuard::try_acquire(&dir, &dest)
+            .expect("retry")
+            .expect("next owner");
+        drop(guard);
+        fs::remove_dir(dir).expect("no leftovers");
+    }
+
+    /// W21 stress: many in-process savers (save, Save As, second subtitle, styles catalog) race on
+    /// one destination while an external scanner keeps poking the lock file. Mutual exclusion holds,
+    /// no attempt errors, and no lock or temp file survives.
+    #[test]
+    fn w21_save_lock_stress_many_threads_with_external_scanner_never_errors() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = temp_test_dir("save_lock_stress_w21");
+        let target = dir.join("shared.ass");
+        let lock_path = save_lock_path(&dir, &target);
+        let active = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+        let total = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let threads = 6;
+        let barrier = std::sync::Barrier::new(threads + 1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                while !stop.load(Ordering::Acquire) {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        if let Ok(f) = fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(0x1 | 0x2 | 0x4)
+                            .open(&lock_path)
+                        {
+                            thread::yield_now();
+                            drop(f);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    if let Ok(f) = fs::File::open(&lock_path) {
+                        drop(f);
+                    }
+                    thread::yield_now();
+                }
+            });
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..200 {
+                            match SaveLockGuard::try_acquire(&dir, &target) {
+                                Ok(Some(guard)) => {
+                                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                    max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                                    total.fetch_add(1, Ordering::SeqCst);
+                                    thread::yield_now();
+                                    active.fetch_sub(1, Ordering::SeqCst);
+                                    drop(guard);
+                                }
+                                Ok(None) => thread::yield_now(),
+                                Err(e) => panic!("try_acquire failed under contention: {e:?}"),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let results: Vec<_> = workers
+                .into_iter()
+                .map(thread::ScopedJoinHandle::join)
+                .collect();
+            // Stop the scanner before reporting, so a failing worker cannot hang the scope.
+            stop.store(true, Ordering::Release);
+            for r in results {
+                if let Err(panic) = r {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        });
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert!(total.load(Ordering::SeqCst) > 0);
+        fs::remove_dir(dir).expect("no lock or temporary files left");
+    }
+
     #[cfg(windows)]
     #[test]
     fn save_lock_guard_treats_windows_sharing_violation_as_contended() {
         use std::os::windows::fs::OpenOptionsExt as _;
         let dir = temp_test_dir("save_lock_sharing_violation");
         let target = dir.join("shared.ass");
-        let dest_key = canonical_path_hash(&target);
-        let lock_path = dir.join(format!("{dest_key:016x}.save.lock"));
+        let lock_path = save_lock_path(&dir, &target);
         let exclusive = fs::OpenOptions::new()
             .read(true)
             .write(true)
