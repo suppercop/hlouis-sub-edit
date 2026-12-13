@@ -229,9 +229,7 @@ impl std::fmt::Debug for CachedGridRowGalleys {
 #[derive(Clone)]
 struct CachedSecondRowGalley {
     row_idx: usize,
-    row_start_cs: u32,
-    row_end_cs: u32,
-    row_is_comment: bool,
+    row_meta_rev: u64,
     second_index_rev: u64,
     second_commit_id: u64,
     font_bits: u32,
@@ -252,9 +250,7 @@ impl Default for CachedSecondRowGalley {
     fn default() -> Self {
         Self {
             row_idx: usize::MAX,
-            row_start_cs: 0,
-            row_end_cs: 0,
-            row_is_comment: false,
+            row_meta_rev: 0,
             second_index_rev: 0,
             second_commit_id: 0,
             font_bits: 0,
@@ -288,9 +284,7 @@ impl CachedSecondRowGalley {
         hide_karaoke_only: bool,
     ) -> bool {
         self.row_idx == row_idx
-            && self.row_start_cs == row.start_cs
-            && self.row_end_cs == row.end_cs
-            && self.row_is_comment == row.is_comment
+            && self.row_meta_rev == row.meta_rev
             && self.second_index_rev == second_sub.index.revision()
             && self.second_commit_id == second_sub.doc.commit_id()
             && self.font_bits == font_bits
@@ -306,8 +300,7 @@ impl std::fmt::Debug for CachedSecondRowGalley {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedSecondRowGalley")
             .field("row_idx", &self.row_idx)
-            .field("row_start_cs", &self.row_start_cs)
-            .field("row_end_cs", &self.row_end_cs)
+            .field("row_meta_rev", &self.row_meta_rev)
             .field("second_index_rev", &self.second_index_rev)
             .field("second_commit_id", &self.second_commit_id)
             .field("matched", &self.matched)
@@ -1748,7 +1741,7 @@ impl SubtitleGridState {
     }
 
     /// Returns `Some((matched, galley))` if the cached second-subtitle cell galley for `row_idx`
-    /// is valid for the current row timing, second-subtitle index/commit revision, font size, and
+    /// is valid for the current row metadata, second-subtitle index/commit revision, font size, and
     /// atlas generation. Performs **0 heap allocations**.
     #[inline]
     #[must_use]

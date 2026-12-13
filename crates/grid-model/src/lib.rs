@@ -1189,22 +1189,30 @@ impl GridModel {
     #[inline]
     #[must_use]
     pub fn fold_header_at(&self, row: usize) -> Option<(bool, usize)> {
-        if self.folds.is_empty() {
-            return None;
-        }
-        let mut best: Option<(bool, usize)> = None;
-        for f in &self.folds {
+        let f = &self.folds[self.fold_header_index(row)?];
+        Some((f.collapsed, f.end.saturating_sub(f.start) + 1))
+    }
+
+    // Match the gutter: prefer a collapsed sibling, otherwise the outermost header.
+    fn fold_header_index(&self, row: usize) -> Option<usize> {
+        let mut first = None;
+        for (i, f) in self.folds.iter().enumerate() {
             if f.start == row {
-                let count = f.end.saturating_sub(f.start) + 1;
                 if f.collapsed {
-                    return Some((true, count));
+                    return Some(i);
                 }
-                if best.is_none() {
-                    best = Some((false, count));
-                }
+                first.get_or_insert(i);
             }
         }
-        best
+        first
+    }
+
+    fn fold_target_at(&self, row: usize) -> Option<usize> {
+        self.fold_header_index(row).or_else(|| {
+            self.folds
+                .iter()
+                .rposition(|f| row > f.start && row <= f.end)
+        })
     }
 
     /// Returns `Some((start, end))` for the outermost collapsed fold starting at `row`.
@@ -1400,24 +1408,7 @@ impl GridModel {
 
     /// Toggles collapse/expand on the fold starting at `row` (or innermost fold containing `row`).
     pub fn toggle_fold_at(&mut self, row: usize) -> bool {
-        if self.folds.is_empty() {
-            return false;
-        }
-        let target = self
-            .folds
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.start == row && f.collapsed)
-            .or_else(|| self.folds.iter().enumerate().find(|(_, f)| f.start == row))
-            .or_else(|| {
-                self.folds
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, f)| row >= f.start && row <= f.end)
-            })
-            .map(|(i, _)| i);
-        let Some(idx) = target else {
+        let Some(idx) = self.fold_target_at(row) else {
             return false;
         };
         self.folds[idx].collapsed = !self.folds[idx].collapsed;
@@ -1432,24 +1423,7 @@ impl GridModel {
 
     /// Removes the fold starting at `row` (or innermost fold containing `row`).
     pub fn remove_fold_at(&mut self, row: usize) -> bool {
-        if self.folds.is_empty() {
-            return false;
-        }
-        let target = self
-            .folds
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, f)| f.start == row)
-            .or_else(|| {
-                self.folds
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, f)| row >= f.start && row <= f.end)
-            })
-            .map(|(i, _)| i);
-        let Some(idx) = target else {
+        let Some(idx) = self.fold_target_at(row) else {
             return false;
         };
         self.folds.remove(idx);
