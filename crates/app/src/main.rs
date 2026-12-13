@@ -391,7 +391,8 @@ struct EditorShell {
     crashed: bool,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
-    last_modal_caption_state: Option<(bool, bool)>,
+    /// Last synced `(modal_open, close_allowed, is_dark)` caption state.
+    last_modal_caption_state: Option<(bool, bool, bool)>,
     last_fast_play_control_hwnd: isize,
     last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
     pending_numpad_chords: Vec<u32>,
@@ -934,8 +935,7 @@ impl EditorShell {
         &mut self,
         ctx: &egui::Context,
         frame: &eframe::Frame,
-        initial_modal_open: bool,
-        initial_is_dark: bool,
+        initial_caption: (bool, bool, bool),
     ) {
         // Track the APPLIED autosave settings only: a Preferences draft must not retime or prune
         // recovery snapshots before Apply (`[UPGRADE]` W20).
@@ -991,10 +991,18 @@ impl EditorShell {
         }
         self.ensure_win32_hwnd(ctx, frame);
         let modal_open = self.app.has_any_modal_open();
-        if self.win32_hwnd != 0 && self.last_modal_caption_state != Some((modal_open, is_dark)) {
-            self.last_modal_caption_state = Some((modal_open, is_dark));
-            win32_window::sync_modal_caption_state(self.win32_hwnd, modal_open, is_dark);
-            if modal_open != initial_modal_open || is_dark != initial_is_dark {
+        let close_allowed = self.app.close_request_dismisses_modals();
+        if self.win32_hwnd != 0
+            && self.last_modal_caption_state != Some((modal_open, close_allowed, is_dark))
+        {
+            self.last_modal_caption_state = Some((modal_open, close_allowed, is_dark));
+            win32_window::sync_modal_caption_state(
+                self.win32_hwnd,
+                modal_open,
+                close_allowed,
+                is_dark,
+            );
+            if (modal_open, close_allowed, is_dark) != initial_caption {
                 ctx.request_repaint();
             }
         }
@@ -1067,15 +1075,21 @@ impl EditorShell {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.ensure_win32_hwnd(&ctx, frame);
+        // W20: a close refused because a modal holds user input is never silent (status text is
+        // set by `request_close`; this adds the native beep + flash). Also covers `app/exit`.
+        if self.app.take_close_blocked_feedback() {
+            win32_window::signal_close_blocked(self.win32_hwnd);
+        }
         let initial_is_dark = self.app.is_dark_theme();
         let initial_modal_open = self.app.has_any_modal_open();
-        if self.win32_hwnd != 0
-            && self.last_modal_caption_state != Some((initial_modal_open, initial_is_dark))
-        {
-            self.last_modal_caption_state = Some((initial_modal_open, initial_is_dark));
+        let initial_close_allowed = self.app.close_request_dismisses_modals();
+        let initial_caption = (initial_modal_open, initial_close_allowed, initial_is_dark);
+        if self.win32_hwnd != 0 && self.last_modal_caption_state != Some(initial_caption) {
+            self.last_modal_caption_state = Some(initial_caption);
             win32_window::sync_modal_caption_state(
                 self.win32_hwnd,
                 initial_modal_open,
+                initial_close_allowed,
                 initial_is_dark,
             );
         }
@@ -1092,7 +1106,7 @@ impl EditorShell {
                 self.win32_hwnd,
                 self.normal_rect,
                 self.initial_maximized,
-                initial_modal_open,
+                CaptionBlock::from_flags(initial_modal_open, initial_close_allowed),
                 initial_is_dark,
             );
         }
@@ -1136,7 +1150,7 @@ impl EditorShell {
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
         self.sync_audio_and_playback_speed();
         self.capture_viewport_geometry(&ctx);
-        self.sync_autosave_and_chrome(&ctx, frame, initial_modal_open, initial_is_dark);
+        self.sync_autosave_and_chrome(&ctx, frame, initial_caption);
     }
 
     fn on_exit_inner(&mut self) {
@@ -1179,6 +1193,7 @@ impl EditorShell {
             let _ = win32_window::sync_global_hotkeys(self.win32_hwnd, false);
             win32_window::sync_modal_caption_state(
                 self.win32_hwnd,
+                false,
                 false,
                 self.app.is_dark_theme(),
             );
@@ -1296,6 +1311,30 @@ fn compute_fast_play_target(
     })
 }
 
+/// Which caption controls an open modal blocks.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptionBlock {
+    /// No modal: every caption control is live.
+    None,
+    /// W20: only modals a close request dismisses itself are open (Preferences draft discarded
+    /// like Cancel), so Close stays live; minimize / maximize / drag stay blocked.
+    AllButClose,
+    /// A modal holding user input is open: every caption control is blocked.
+    All,
+}
+
+#[cfg(windows)]
+impl CaptionBlock {
+    const fn from_flags(modal_open: bool, close_allowed: bool) -> Self {
+        match (modal_open, close_allowed) {
+            (false, _) => Self::None,
+            (true, true) => Self::AllButClose,
+            (true, false) => Self::All,
+        }
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_windows_caption_bar(
@@ -1308,9 +1347,11 @@ fn render_windows_caption_bar(
     win32_hwnd: isize,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
-    modal_open: bool,
+    block: CaptionBlock,
     is_dark: bool,
 ) -> f32 {
+    let modal_open = block != CaptionBlock::None;
+    let close_live = block != CaptionBlock::All;
     let ctx = ui.ctx().clone();
     let pal = app.shell.theme.palette();
     let bg = egui::Color32::from_rgba_unmultiplied(
@@ -1514,11 +1555,6 @@ fn render_windows_caption_bar(
             );
 
             // Right-aligned 3 caption buttons: Minimize (—), Maximize/Restore (□/❐), Close (✕).
-            let sense = if modal_open {
-                egui::Sense::hover()
-            } else {
-                egui::Sense::click()
-            };
             let buttons = [
                 (
                     "hlouis_cap_min",
@@ -1550,12 +1586,20 @@ fn render_windows_caption_bar(
             ];
 
             for (id_tag, kind, label, btn_rect) in buttons {
-                let resp = ui.interact(btn_rect, ui.make_persistent_id(id_tag), sense);
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, !modal_open, label)
-                });
-                let hovered = !modal_open && resp.hovered();
-                let pressed = !modal_open && resp.is_pointer_button_down_on();
+                let blocked = if kind == win32_window::CaptionButtonKind::Close {
+                    !close_live
+                } else {
+                    modal_open
+                };
+                let btn_sense = if blocked {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                };
+                let resp = ui.interact(btn_rect, ui.make_persistent_id(id_tag), btn_sense);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !blocked, label));
+                let hovered = !blocked && resp.hovered();
+                let pressed = !blocked && resp.is_pointer_button_down_on();
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
                 }
@@ -1563,7 +1607,7 @@ fn render_windows_caption_bar(
                 let colors = win32_window::caption_button_colors(
                     kind,
                     is_dark,
-                    win32_window::CaptionInteraction::from_flags(modal_open, hovered, pressed),
+                    win32_window::CaptionInteraction::from_flags(blocked, hovered, pressed),
                     text_primary,
                     text_disabled,
                 );
@@ -1653,7 +1697,7 @@ fn render_windows_caption_bar(
                     }
                 }
 
-                if !modal_open && resp.clicked() {
+                if !blocked && resp.clicked() {
                     match kind {
                         win32_window::CaptionButtonKind::Minimize => {
                             if win32_hwnd != 0 {
@@ -1985,6 +2029,7 @@ mod tests {
         let mut caption_epoch = ui_theme::GalleyEpoch::default();
         let mut caption_cache = None;
         let mut caption_logo = None;
+        let close_allowed = std::cell::Cell::new(false);
         let mut run_bar = |events: Vec<egui::Event>, modal_open: bool| -> egui::FullOutput {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -2003,7 +2048,7 @@ mod tests {
                         0,
                         normal,
                         false,
-                        modal_open,
+                        CaptionBlock::from_flags(modal_open, close_allowed.get()),
                         false,
                     );
                 },
@@ -2112,6 +2157,44 @@ mod tests {
             sent_close_normal,
             "expected Close command when modal is closed"
         );
+
+        // 5. W20: modal OPEN but close allowed (Preferences draft is dismissed like Cancel) ->
+        //    Close still emits ViewportCommand::Close; Minimize stays blocked.
+        close_allowed.set(true);
+        let click = |pos: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let sends_close = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close))
+        };
+        let sends_minimize = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Minimized(true)))
+        };
+        let _ = run_bar(vec![egui::Event::PointerMoved(close_center)], true);
+        let _ = run_bar(click(close_center, true), true);
+        let allowed_release = run_bar(click(close_center, false), true);
+        assert!(
+            sends_close(&allowed_release),
+            "close allowed while modal: caption Close must request close"
+        );
+        let _ = run_bar(click(min_center, true), true);
+        let min_release = run_bar(click(min_center, false), true);
+        assert!(
+            !sends_minimize(&min_release),
+            "close allowed must not unblock Minimize while modal"
+        );
     }
 
     #[cfg(windows)]
@@ -2147,7 +2230,7 @@ mod tests {
                         0,
                         normal,
                         false,
-                        false,
+                        CaptionBlock::None,
                         false,
                     );
                 },
@@ -2171,7 +2254,7 @@ mod tests {
                     0,
                     normal,
                     false,
-                    false,
+                    CaptionBlock::None,
                     false,
                 );
             },
@@ -2229,7 +2312,7 @@ mod tests {
                     0,
                     normal,
                     false,
-                    false,
+                    CaptionBlock::None,
                     false,
                 );
             },

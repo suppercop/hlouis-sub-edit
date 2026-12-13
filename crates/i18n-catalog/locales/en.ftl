@@ -2184,6 +2184,7 @@ err-read-svg-failed = Failed to read SVG '{ $path }': { $error }
 status-style-selected-count = Selected { $count } line(s) by style
 status-style-select-none = Select by Style: no matching lines.
 err-save-autosave-close-failed = Auto-save on close failed: { $error }
+status-close-blocked-by-dialog = Close the open dialog first, then close the app.
 err-save-second-autosave-close-failed = Auto-save second subtitle failed: { $error }
 err-spellcheck-dict-dir-missing = Failed to read spellcheck dictionary directory '{ $dir }': directory does not exist
 err-autobackup-failed = Autobackup failed: { $error }

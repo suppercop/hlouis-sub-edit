@@ -1227,6 +1227,32 @@ impl EditorApp {
         (self.settings_path.clone(), base, live)
     }
 
+    /// Persists the settings that were JUST applied (Preferences Apply / OK, Hotkeys OK) without
+    /// waiting for the debounced poll, which is paused while Preferences is open (`[UPGRADE]` W20;
+    /// Aegisub 3.5.1 also flushes its config on Apply). Called in the same frame as the Apply /
+    /// OK click, so `shell.settings` holds exactly the applied values, never a draft. The write is
+    /// the existing merge + atomic temp-file / fsync / rename on the settings worker thread: the
+    /// UI thread only clones the settings once per click.
+    pub(crate) fn persist_applied_settings_now(&mut self) {
+        if self.settings_path.is_none() {
+            // No settings file (tests / headless): keep the old "save on next poll" behaviour.
+            self.ui_state_persist.mark_dirty_for_persist();
+            return;
+        }
+        self.snapshot_ui_state_into_settings();
+        // Cancel after Apply must roll back to exactly what is persisted now.
+        self.shell.rebase_open_preferences_session();
+        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
+        self.ui_state_persist.dirty_since = None;
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self
+                .ui_state_persist
+                .save(path, &self.shell.settings, false)
+        {
+            self.notify_error(e.to_string());
+        }
+    }
+
     /// Synchronously flushes any pending UI-state changes to `self.settings_path` (call on close
     /// or in deterministic tests).
     pub fn flush_ui_state_save(&mut self) {
