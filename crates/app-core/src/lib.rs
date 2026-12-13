@@ -4097,18 +4097,15 @@ impl EditorApp {
                     .events_section()
                     .map_or(0, ass_core::EventsSection::event_count);
                 let target_idx = if count == 0 { 0 } else { active.min(count - 1) };
-                let mut ev = build_inserted_event(
-                    self.shell.doc.script(),
-                    target_idx,
-                    after,
-                    self.shell.settings.timing.default_duration_ms,
-                );
+                let default_ms = self.shell.settings.timing.default_duration_ms;
+                let mut ev =
+                    build_inserted_event(self.shell.doc.script(), target_idx, after, default_ms);
                 if let Some(pb) = self.shell.playback.as_ref() {
                     let tc = self.active_video_timecodes();
                     let s_cs = tc.frame_to_time_cs(pb.current_frame(), keyframes::TimeType::Start);
+                    // Use the full rounded duration, not the gap-limited neighbour interval.
                     let dur_cs =
-                        u32::try_from(self.shell.settings.timing.default_duration_ms.max(0) / 10)
-                            .unwrap_or(300);
+                        AssTime::from_ms_rounded(default_ms.max(0).cast_unsigned()).as_cs();
                     ev.set_start(AssTime::from_cs(s_cs));
                     ev.set_end(AssTime::from_cs(s_cs.saturating_add(dur_cs)));
                 }

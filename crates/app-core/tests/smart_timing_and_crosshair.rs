@@ -31,6 +31,34 @@ fn make_script(lines: &str) -> ass_core::ScriptFile {
 }
 
 #[test]
+fn insert_at_video_rounds_default_duration_like_regular_insert() {
+    let script = make_script(
+        "Dialogue: 0,0:00:10.00,0:00:11.00,Default,,0,0,0,,First\n\
+         Dialogue: 0,0:00:11.20,0:00:11.95,Default,,0,0,0,,Last\n",
+    );
+    let mut app = EditorApp::new(script);
+    app.shell.settings.audio.smart_timing = false;
+    app.shell.loaded_timecodes = Some(keyframes::Timecodes::from_cfr(25, 1).expect("25 fps"));
+    app.shell.playback.as_mut().expect("video").seek_frame(280);
+    for (ms, cs) in [(100, 10), (1244, 124), (1245, 125), (60_000, 6000)] {
+        app.shell.settings.timing.default_duration_ms = ms;
+        // At video time, use the full duration even when neighbours are only 20 cs apart.
+        for (cmd, active, row, start) in [
+            ("subtitle/insert/after", 1, 2, 1195),
+            ("subtitle/insert/after/videotime", 0, 1, 1118),
+            ("subtitle/insert/before/videotime", 1, 1, 1118),
+        ] {
+            app.select_line(active);
+            app.execute_command(cmd).expect("insert");
+            let ev = app.shell.doc.script().events().nth(row).expect("inserted");
+            assert_eq!(ev.start().as_cs(), start, "{cmd} at {ms} ms");
+            assert_eq!(ev.end().as_cs(), start + cs, "{cmd} at {ms} ms");
+            app.execute_command("edit/undo").expect("undo");
+        }
+    }
+}
+
+#[test]
 fn smart_timing_snaps_insert_after_and_respects_off_switch() {
     let script = make_script("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n");
     let mut app = EditorApp::new(script);
