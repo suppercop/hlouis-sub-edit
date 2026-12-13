@@ -802,3 +802,44 @@ fn r14_frame_check_runs_on_the_upright_size_with_the_pending_text() {
         "frame check pending"
     );
 }
+
+#[test]
+fn newer_ass_overrides_win_before_initial_and_refined_video_metadata() {
+    let mut t = setup(settings::LinkedFilesMode::Always);
+    let root = t.dir.path();
+    for (name, delta, frame) in [("a", 40, 1), ("b", 50, 2)] {
+        let sub = write_linked_sub(root, &format!("{name}.ass"), Some("ep01.mkv"), 0, 0);
+        let script = std::fs::read_to_string(&sub).unwrap();
+        std::fs::write(
+            &sub,
+            format!("{script}Timecodes File: {name}.tc\nKeyframes File: {name}.kf\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(format!("{name}.tc")),
+            format!(
+                "# timestamp format v2\n0\n{delta}\n{}\n{}\n",
+                delta * 2,
+                delta * 3
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(format!("{name}.kf")),
+            format!("# keyframe format v1\nfps 25\n0\n{frame}\n"),
+        )
+        .unwrap();
+        t.app.open_file(&sub).unwrap();
+    }
+    for refined in [false, true] {
+        t.app.apply_meta(&meta(), None, refined);
+        assert_eq!(t.app.shell.loaded_keyframes, [0, 2]);
+        assert_eq!(
+            t.app
+                .active_video_timecodes()
+                .frame_to_time_ms(2, TimeType::Exact),
+            100
+        );
+        assert_eq!(t.app.shell.audio_markers.keyframes_ms, [0, 75]);
+    }
+}

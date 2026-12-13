@@ -143,6 +143,8 @@ pub struct TransportState {
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
     pub(crate) seek_drag_resume: bool,
+    /// Extra links awaiting the same decision as the project video.
+    pub(crate) pending_sidecars: crate::linked_inputs::Sidecars,
     /// Pending `[Aegisub Project Garbage]` `Video Position` frame restored when `save_ui_state_in_script` is enabled.
     pub(crate) pending_project_video_pos: Option<u32>,
     /// Pending `[Aegisub Project Garbage]` `Video Zoom Percent` scale restored when `save_ui_state_in_script` is enabled.
@@ -218,6 +220,7 @@ impl Default for TransportState {
             vad_scan_pending_key: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
+            pending_sidecars: crate::linked_inputs::Sidecars::default(),
             pending_project_video_pos: None,
             pending_project_video_zoom: None,
             pending_project_video_target: None,
@@ -422,6 +425,15 @@ impl EditorApp {
     /// Opens `path` as a video through the native media factory (asynchronous; the first frame
     /// appears as soon as the provider reports it). Also starts decoding its audio track.
     pub fn open_video(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
+        self.open_video_with_audio(path, ctx, true)
+    }
+
+    pub(super) fn open_video_with_audio(
+        &mut self,
+        path: &Path,
+        ctx: &egui::Context,
+        use_embedded: bool,
+    ) -> Result<(), AppError> {
         let ass_text = self.render_ass_text();
         let Some(factory) = self.factory.as_mut() else {
             return Err(AppError::Media(
@@ -449,6 +461,7 @@ impl EditorApp {
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
         self.pending_remembered_video = None;
+        self.transport.pending_sidecars = crate::linked_inputs::Sidecars::default();
         self.shell.file_menu.video_path_loaded = true;
         self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
@@ -473,7 +486,9 @@ impl EditorApp {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_log_only(format!("Opening video {name} ..."));
         }
-        self.attach_video_audio_tracks(path, ctx);
+        if use_embedded {
+            self.attach_video_audio_tracks(path, ctx);
+        }
         Ok(())
     }
 
@@ -1379,7 +1394,12 @@ impl EditorApp {
             .iter()
             .map(|&f| tc.frame_to_time_ms(f, TimeType::Start))
             .collect();
-        self.keyframe_ms = kf_ms;
+        // External frame numbers survive a timecode change; their audio offsets do not.
+        if self.shell.keyframes_path.is_some() {
+            self.shell.audio_markers.keyframes_ms = kf_ms;
+        } else {
+            self.keyframe_ms = kf_ms;
+        }
         self.rebuild_markers();
     }
 

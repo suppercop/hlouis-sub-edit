@@ -11,6 +11,7 @@ pub mod automation_bridge;
 pub mod bench_scenarios;
 mod dialogs_exec;
 pub mod dialogs_extra_bridge;
+mod linked_inputs;
 pub mod media;
 pub mod mkv_host;
 pub mod owner_defaults;
@@ -1200,48 +1201,6 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Checks `[Aegisub Project Garbage] Video File` and `settings.ui_state.recent_video_for_sub`
-    /// for a remembered video associated with `sub_path` and queues the centred confirmation prompt
-    /// (or opens directly when `autoload_linked_files == LinkedFilesMode::Always`), skipping unsafe
-    /// remote/UNC/WebDAV/device targets that do not share a root with `sub_path` (`Opus #16`).
-    pub fn check_remembered_video_for_subtitle(&mut self, sub_path: &Path) {
-        if matches!(
-            self.shell.settings.general.autoload_linked_files,
-            LinkedFilesMode::Never
-        ) {
-            return;
-        }
-        let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
-        for w in warnings {
-            self.notify_status(format!("Project metadata: {w}"));
-        }
-        let (candidate, skipped_remote, _) = self.linked_video_candidate(sub_path, &links);
-        if let Some(resolved) = skipped_remote {
-            self.notify_log_only(format!(
-                "Skipped remote linked video outside subtitle root: {}",
-                resolved.display()
-            ));
-        }
-        if let Some(cand) = candidate
-            && self.video_path.as_ref() != Some(&cand)
-        {
-            if matches!(
-                self.shell.settings.general.autoload_linked_files,
-                LinkedFilesMode::Always
-            ) && self.factory.is_some()
-            {
-                let ctx = self.wake_ctx.clone().unwrap_or_default();
-                if let Err(err) = self.open_video(&cand, &ctx) {
-                    self.notify_error(format!("Auto-load linked video failed: {err}"));
-                } else {
-                    self.pending_remembered_video = None;
-                }
-            } else {
-                self.pending_remembered_video = Some(cand);
-            }
-        }
-    }
-
     /// Resolves the video linked to `sub_path` (`[Aegisub Project Garbage] Video File` first, then
     /// `recent_video_for_sub`), without side effects. Returns `(candidate, skipped_remote)` where
     /// `skipped_remote` is a linked video rejected for being a remote/device path outside the
@@ -1922,6 +1881,7 @@ impl EditorApp {
     // A fresh ASS open stages its own view later, after the document has been installed.
     fn clear_pending_project_video(&mut self) {
         self.pending_remembered_video = None;
+        self.transport.pending_sidecars = linked_inputs::Sidecars::default();
         self.transport.pending_project_video_pos = None;
         self.transport.pending_project_video_zoom = None;
         self.transport.pending_project_video_target = None;
@@ -2859,7 +2819,7 @@ impl EditorApp {
     pub fn has_open_modal_dialog(&self) -> bool {
         self.notice.is_some()
             || self.first_run_import.prompt_open
-            || self.pending_remembered_video.is_some()
+            || self.has_link_prompt()
             || self.second_sub_close_prompt_open
             || self.close_prompt_open
             || self.shell.dialogs.open.is_some()
@@ -2893,7 +2853,7 @@ impl EditorApp {
             && any_dismissible
             && self.notice.is_none()
             && !self.first_run_import.prompt_open
-            && self.pending_remembered_video.is_none()
+            && !self.has_link_prompt()
             && !self.second_sub_close_prompt_open
             && !self.close_prompt_open
             && self.shell.file_menu.modal.is_none()
@@ -6407,7 +6367,7 @@ impl EditorApp {
         let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
         self.shell.external_modal_open = self.notice.is_some()
             || self.first_run_import.prompt_open
-            || self.pending_remembered_video.is_some()
+            || self.has_link_prompt()
             || self.second_sub_close_prompt_open
             || self.close_prompt_open;
         let fonts_ref = self.fonts.as_ref();
@@ -6580,7 +6540,7 @@ impl EditorApp {
             self.show_second_sub_close_prompt(ctx);
         } else if self.first_run_import.prompt_open {
             self.show_first_run_import_modal(ctx, &close_label, &pal);
-        } else if self.pending_remembered_video.is_some() {
+        } else if self.has_link_prompt() {
             self.show_remembered_video_dialog(ctx);
         }
     }
@@ -6841,12 +6801,9 @@ impl EditorApp {
     }
 
     fn show_remembered_video_dialog(&mut self, ctx: &egui::Context) {
-        let Some(vid_path) = self.pending_remembered_video.clone() else {
-            return;
-        };
         let mut open_it = false;
         let mut dismiss = false;
-        let vid_display = vid_path.display().to_string();
+        let link_display = self.link_prompt_paths();
         let pal = self.shell.theme.palette().clone();
         let accent = ui_theme::rgba(pal.focus_ring);
         let close_label = self
@@ -6859,13 +6816,13 @@ impl EditorApp {
             .shell
             .catalog
             .get("dlg-remembered-video-title")
-            .unwrap_or("Open Video?")
+            .unwrap_or("Open linked files?")
             .to_owned();
         let msg = self
             .shell
             .catalog
             .get("dlg-remembered-video-msg")
-            .unwrap_or("Open the video associated with this subtitle?")
+            .unwrap_or("Open the following files linked to this subtitle?")
             .to_owned();
         let yes_lbl = self
             .shell
@@ -6879,7 +6836,7 @@ impl EditorApp {
             egui::Id::unique("hlouis_remembered_video_modal"),
             &title,
             &close_label,
-            egui::Vec2::new(420.0, 195.0),
+            egui::Vec2::new(510.0, 270.0),
             false,
             &pal,
             |ui| {
@@ -6887,15 +6844,19 @@ impl EditorApp {
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new(msg).size(13.5));
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(vid_display)
-                                .size(13.0)
-                                .strong()
-                                .color(accent),
-                        )
-                        .wrap(),
-                    );
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 50.).max(36.))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(link_display)
+                                        .size(13.)
+                                        .strong()
+                                        .color(accent),
+                                )
+                                .wrap(),
+                            );
+                        });
                 });
                 let [yes_c, no_c] = ui_theme::dialog_footer_buttons(
                     ui,
@@ -6920,12 +6881,11 @@ impl EditorApp {
             },
         );
         if open_it {
-            self.pending_remembered_video = None;
-            if let Err(err) = self.open_video(&vid_path, ctx) {
-                self.notify_error(format!("Open video failed: {err}"));
-            }
+            let mut errors = Vec::new();
+            self.open_pending_links(ctx, &mut errors);
+            self.report_link_errors(&errors);
         } else if dismiss || closed_x {
-            self.pending_remembered_video = None;
+            self.clear_pending_project_video();
         }
     }
 
