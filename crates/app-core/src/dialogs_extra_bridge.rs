@@ -863,6 +863,79 @@ mod tests {
         }
     }
 
+    fn open_manual_charset(app: &mut EditorApp, path: &Path) {
+        app.file_dialogs = Some(Box::new(FixedSubDialogProvider(Some(path.to_path_buf()))));
+        crate::file_menu::run_file_menu_host_command(
+            app,
+            "subtitle/open/charset",
+            &egui::Context::default(),
+        )
+        .expect("open charset dialog");
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::ChooseEncoding));
+    }
+
+    fn confirm_utf8(app: &mut EditorApp) {
+        "UTF-8".clone_into(&mut app.shell.choose_encoding.selected_encoding);
+        let ui_dialogs_extra::ChooseEncodingAction::Confirm {
+            path, decoded_text, ..
+        } = app.shell.choose_encoding.confirm()
+        else {
+            panic!("expected encoding confirmation");
+        };
+        app.shell.pending_encoding_open = Some((path, decoded_text));
+        app.shell.dialogs.open = None;
+        process_pending_extra_actions(app);
+    }
+
+    #[test]
+    fn w19_manual_charset_rejects_external_replacement_during_preview() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("preview.ass");
+        let original = "[Script Info]\nTitle: A\nScriptType: v4.00+\n";
+        let replacement = "[Script Info]\nTitle: B saved elsewhere\nScriptType: v4.00+\n";
+        fs::write(&path, original).expect("write A");
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.autosave_cfg.backup_dir = dir.path().join("backup");
+        let previous_doc = app.shell.doc.instance_id();
+        open_manual_charset(&mut app, &path);
+        autosave::write_atomic(&path, replacement.as_bytes()).expect("replace with B");
+        confirm_utf8(&mut app);
+        assert!(matches!(
+            app.shell.file_menu.modal,
+            Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+        ));
+        assert_eq!(app.shell.doc.instance_id(), previous_doc);
+        assert!(app.current_path.is_none());
+        assert!(app.pending_encoding_stamp.is_none());
+        assert_eq!(fs::read(&path).expect("read B"), replacement.as_bytes());
+
+        // Reopening after the conflict must use B, then guard against later external saves.
+        app.shell.file_menu.modal = None;
+        open_manual_charset(&mut app, &path);
+        confirm_utf8(&mut app);
+        assert_eq!(app.current_path.as_deref(), Some(path.as_path()));
+        assert!(!app.shell.doc.needs_reload_from_disk());
+        fs::write(&path, original).expect("external save after confirmation");
+        assert!(app.save().is_err());
+        assert_eq!(fs::read(&path).expect("read latest"), original.as_bytes());
+    }
+
+    #[test]
+    fn w19_manual_charset_cancel_discards_preview_stamp() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("cancel.ass");
+        fs::write(&path, "[Script Info]\nTitle: Cancel\n").expect("write sample");
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        open_manual_charset(&mut app, &path);
+        process_pending_extra_actions(&mut app);
+        assert!(app.pending_encoding_stamp.is_some());
+        app.shell.dialogs.open = None;
+        process_pending_extra_actions(&mut app);
+        assert!(app.pending_encoding_stamp.is_none());
+        assert!(app.current_path.is_none());
+    }
+
     #[test]
     fn h10b_04_h03_02_v01_new_02_and_v02_new_02_extra_bridge_regressions() {
         let provider = StyledMockFontProvider;
