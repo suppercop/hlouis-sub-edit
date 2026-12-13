@@ -174,7 +174,10 @@ fn zero_alloc_steady_frame_preferences_interface_narrow() {
         collect_galley_ptrs(&out.shapes, &mut baseline_galleys);
         out.textures_delta.clear();
     }
-    assert!(!baseline_galleys.is_empty());
+    assert!(
+        !baseline_galleys.is_empty(),
+        "expected rendered text galleys in the Interface page"
+    );
 
     let mut frame_galleys = Vec::new();
     let mut total_dialog_allocs = 0usize;
@@ -200,10 +203,10 @@ fn zero_alloc_steady_frame_preferences_interface_narrow() {
         out.textures_delta.clear();
     }
     let per_frame = total_dialog_allocs / frames;
-    // The stacked page is taller than this 520 pt panel, so it scrolls: egui's ScrollArea
-    // state costs 6 of these (main: 7/frame, but the page was cut off instead of scrolling).
+    // Same as main (7/frame): only the rows that do not fit stack, so the page still fits this
+    // 520 pt panel and no ScrollArea (6 more allocations per frame) is created.
     assert!(
-        per_frame <= 16,
-        "Interface page allocated {per_frame}/frame ({total_dialog_allocs} over {frames} frames); expected <= 16"
+        per_frame <= 7,
+        "Interface page allocated {per_frame}/frame ({total_dialog_allocs} over {frames} frames); expected <= 7"
     );
 }

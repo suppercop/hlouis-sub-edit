@@ -1345,32 +1345,39 @@ fn show_fast_eye_group(
     let (outer_rect, resp) = ui.allocate_exact_size(outer_size, Sense::click_and_drag());
 
     let seg_origin = |i: usize| {
-        let (dx, l) = seg_at[i];
+        let (dx, line_idx) = seg_at[i];
         egui::pos2(
             outer_rect.min.x + 8.0 + dx,
-            outer_rect.min.y + top_pad + f32::from(l) * (row_h + line_gap),
+            outer_rect.min.y + top_pad + f32::from(line_idx) * (row_h + line_gap),
         )
     };
-    let o = seg_origin(0);
-    let chk_rect = egui::Rect::from_min_size(o, Vec2::new(chk_w, row_h));
-    let o = seg_origin(1);
-    let (mut x, y0) = (o.x, o.y);
-    let from_lbl_pos = egui::pos2(x, y0 + (row_h - cache.eye_from.size().y) * 0.5);
-    x += cache.eye_from.size().x + gap_x;
-    let fh_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_fh.y) * 0.5), box_fh);
-    x += box_fh.x + 2.0;
-    let colon1_pos = egui::pos2(x, y0 + (row_h - cache.colon.size().y) * 0.5);
-    x += cache.colon.size().x + 2.0;
-    let fm_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_fm.y) * 0.5), box_fm);
-    let o = seg_origin(2);
-    let (mut x, y0) = (o.x, o.y);
-    let to_lbl_pos = egui::pos2(x, y0 + (row_h - cache.eye_to.size().y) * 0.5);
-    x += cache.eye_to.size().x + gap_x;
-    let th_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_th.y) * 0.5), box_th);
-    x += box_th.x + 2.0;
-    let colon2_pos = egui::pos2(x, y0 + (row_h - cache.colon.size().y) * 0.5);
-    x += cache.colon.size().x + 2.0;
-    let tm_rect = egui::Rect::from_min_size(egui::pos2(x, y0 + (row_h - box_tm.y) * 0.5), box_tm);
+    let chk_rect = egui::Rect::from_min_size(seg_origin(0), Vec2::new(chk_w, row_h));
+    let egui::Pos2 {
+        x: mut cur_x,
+        y: y0,
+    } = seg_origin(1);
+    let from_lbl_pos = egui::pos2(cur_x, y0 + (row_h - cache.eye_from.size().y) * 0.5);
+    cur_x += cache.eye_from.size().x + gap_x;
+    let fh_rect =
+        egui::Rect::from_min_size(egui::pos2(cur_x, y0 + (row_h - box_fh.y) * 0.5), box_fh);
+    cur_x += box_fh.x + 2.0;
+    let colon1_pos = egui::pos2(cur_x, y0 + (row_h - cache.colon.size().y) * 0.5);
+    cur_x += cache.colon.size().x + 2.0;
+    let fm_rect =
+        egui::Rect::from_min_size(egui::pos2(cur_x, y0 + (row_h - box_fm.y) * 0.5), box_fm);
+    let egui::Pos2 {
+        x: mut cur_x,
+        y: y0,
+    } = seg_origin(2);
+    let to_lbl_pos = egui::pos2(cur_x, y0 + (row_h - cache.eye_to.size().y) * 0.5);
+    cur_x += cache.eye_to.size().x + gap_x;
+    let th_rect =
+        egui::Rect::from_min_size(egui::pos2(cur_x, y0 + (row_h - box_th.y) * 0.5), box_th);
+    cur_x += box_th.x + 2.0;
+    let colon2_pos = egui::pos2(cur_x, y0 + (row_h - cache.colon.size().y) * 0.5);
+    cur_x += cache.colon.size().x + 2.0;
+    let tm_rect =
+        egui::Rect::from_min_size(egui::pos2(cur_x, y0 + (row_h - box_tm.y) * 0.5), box_tm);
 
     let sched_on = settings.appearance.eye_comfort_schedule_enabled;
     let hover_pos = resp.hover_pos();
@@ -1568,8 +1575,6 @@ fn show_fast_iface_two_col<const ROWS: usize>(
 
     let mut row_hs = [0.0_f32; ROWS];
     let mut cell_ws = [[0.0_f32; 2]; ROWS];
-    let mut col0_nat = 0.0_f32;
-    let mut col1_nat = 0.0_f32;
 
     for (r, row) in grid.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
@@ -1637,11 +1642,6 @@ fn show_fast_iface_two_col<const ROWS: usize>(
             };
             cell_ws[r][c] = w;
             row_hs[r] = row_hs[r].max(h);
-            if c == 0 {
-                col0_nat = col0_nat.max(w);
-            } else {
-                col1_nat = col1_nat.max(w);
-            }
         }
     }
 
@@ -1649,25 +1649,55 @@ fn show_fast_iface_two_col<const ROWS: usize>(
     let top_pad = (title_h + 4.0).ceil();
     let avail = ui.available_rect_before_wrap();
     let sizing = ui.is_sizing_pass() || !avail.right().is_finite();
-    // Narrow page: one column, each row's right cell under its left cell (same tab order).
-    let stacked = !sizing && col0_nat + col_gap + col1_nat + 16.0 > avail.width();
+    // Narrow page: a row whose two cells do not fit side by side puts its right cell under its
+    // left cell (same tab order); the other rows keep the Aegisub two-column layout. Rows are
+    // stacked widest-first until the remaining columns fit. A row with an empty right cell spans
+    // the card and never constrains the columns. Fixed-size arrays only: no allocation.
+    let solo = |r: usize| matches!(grid[r][1], IfaceCell::Empty);
+    let mut row_st = [false; ROWS];
+    let (mut c0_w, mut c1_w);
+    loop {
+        (c0_w, c1_w) = (0.0_f32, 0.0_f32);
+        for r in 0..ROWS {
+            if !row_st[r] && !solo(r) {
+                c0_w = c0_w.max(cell_ws[r][0]);
+                c1_w = c1_w.max(cell_ws[r][1]);
+            }
+        }
+        if sizing || c0_w + col_gap + c1_w + 16.0 <= avail.width() {
+            break;
+        }
+        let widest = (0..ROWS)
+            .filter(|&r| !row_st[r] && !solo(r))
+            .max_by(|&p, &q| {
+                (cell_ws[p][0] + cell_ws[p][1]).total_cmp(&(cell_ws[q][0] + cell_ws[q][1]))
+            });
+        match widest {
+            Some(r) => row_st[r] = true,
+            None => break,
+        }
+    }
     let mut row_ys_rel = [0.0_f32; ROWS];
     let mut inner_h = 0.0_f32;
+    let mut span_w = 0.0_f32;
     for r in 0..ROWS {
         if r > 0 {
             inner_h += gap_y;
         }
         row_ys_rel[r] = inner_h;
         inner_h += row_hs[r];
-        if stacked && !matches!(grid[r][1], IfaceCell::Empty) {
+        if row_st[r] {
             inner_h += gap_y + row_hs[r];
+            span_w = span_w.max(cell_ws[r][0]).max(cell_ws[r][1]);
+        } else if solo(r) {
+            span_w = span_w.max(cell_ws[r][0]);
         }
     }
 
-    let min_inner_w = title_galley.size().x.max(if stacked {
-        col0_nat.max(col1_nat)
+    let min_inner_w = title_galley.size().x.max(span_w).max(if c0_w + c1_w > 0.0 {
+        c0_w + col_gap + c1_w
     } else {
-        col0_nat + col_gap + col1_nat
+        0.0
     });
     let outer_w = if sizing {
         min_inner_w + 16.0
@@ -1675,50 +1705,40 @@ fn show_fast_iface_two_col<const ROWS: usize>(
         avail.width().max(min_inner_w + 16.0)
     };
     let inner_w = outer_w - 16.0;
-    let col_w = if stacked {
-        inner_w
-    } else {
-        ((inner_w - col_gap) * 0.5)
-            .max(col0_nat)
-            .min((inner_w - col_gap - col1_nat).max(col0_nat))
-    };
+    let col_w = ((inner_w - col_gap) * 0.5)
+        .max(c0_w)
+        .min((inner_w - col_gap - c1_w).max(c0_w));
     let col0_off = 8.0_f32;
-    let col1_off = if stacked {
-        col0_off
-    } else {
-        8.0 + col_w + col_gap
-    };
-    // Let combo boxes use the width their column really has (the full card when stacked)
-    // instead of the caller's estimate, so long font names are not cut off. A box only grows
-    // when its text is wider than the estimate, and never past its column.
-    {
-        let col_ws = if stacked {
+    let col1_off = 8.0 + col_w + col_gap;
+    // Let combo boxes use the width their cell really has (the full card when the row is
+    // stacked or spans) instead of the caller's estimate, so long font names are not cut off.
+    // A box only grows when its text is wider than the estimate, and never past its cell.
+    for (r, row) in grid.iter_mut().enumerate() {
+        let full = row_st[r] || matches!(row[1], IfaceCell::Empty);
+        let col_ws = if full {
             [inner_w; 2]
         } else {
             [col_w, inner_w - col_gap - col_w]
         };
-        for row in &mut grid {
-            for (cell, &cw) in row.iter_mut().zip(col_ws.iter()) {
-                let inner_w = cw;
-                match cell {
-                    IfaceCell::Combo {
-                        label, max_box_w, ..
-                    } => {
-                        *max_box_w = max_box_w.max(inner_w - label.size().x - gap_x);
-                    }
-                    IfaceCell::ComboDragU32 {
-                        c_label,
-                        c_max_box_w,
-                        d_label,
-                        d_num_galley,
-                        ..
-                    } => {
-                        let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
-                        let rest = gap_x + d_label.size().x + gap_x + dw;
-                        *c_max_box_w = c_max_box_w.max(inner_w - c_label.size().x - gap_x - rest);
-                    }
-                    _ => {}
+        for (cell, &cell_w) in row.iter_mut().zip(col_ws.iter()) {
+            match cell {
+                IfaceCell::Combo {
+                    label, max_box_w, ..
+                } => {
+                    *max_box_w = max_box_w.max(cell_w - label.size().x - gap_x);
                 }
+                IfaceCell::ComboDragU32 {
+                    c_label,
+                    c_max_box_w,
+                    d_label,
+                    d_num_galley,
+                    ..
+                } => {
+                    let dw = (d_num_galley.size().x + pad.x * 2.0).max(interact_sz.x);
+                    let rest = gap_x + d_label.size().x + gap_x + dw;
+                    *c_max_box_w = c_max_box_w.max(cell_w - c_label.size().x - gap_x - rest);
+                }
+                _ => {}
             }
         }
     }
@@ -1749,16 +1769,13 @@ fn show_fast_iface_two_col<const ROWS: usize>(
     let mut hovered_part: Option<(usize, usize, u8)> = None;
 
     let origin_at = |r: usize, c: usize| {
+        let under = c == 1 && row_st[r];
         egui::pos2(
-            outer_rect.min.x + if c == 0 { col0_off } else { col1_off },
+            outer_rect.min.x + if c == 0 || under { col0_off } else { col1_off },
             outer_rect.min.y
                 + top_pad
                 + row_ys_rel[r]
-                + if c == 1 && stacked {
-                    row_hs[r] + gap_y
-                } else {
-                    0.0
-                },
+                + if under { row_hs[r] + gap_y } else { 0.0 },
         )
     };
 
@@ -3661,8 +3678,8 @@ pub(crate) fn show_advanced_page(
         .fold(0.0_f32, f32::max)
         .ceil();
         let browse_w = text_w(ui, browse_lbl) + 2.0 * ui.spacing().button_padding.x;
-        const MIN_FIELD_W: f32 = 160.0;
-        let stacked = ui.available_width() - label_w - browse_w - 2.0 * gap < MIN_FIELD_W;
+        let min_field_w = 160.0_f32;
+        let stacked = ui.available_width() - label_w - browse_w - 2.0 * gap < min_field_w;
         for (salt, key, fb, field) in [
             (
                 "autosave_dir",
@@ -3705,7 +3722,7 @@ pub(crate) fn show_advanced_page(
                     .inner
                     .id
                 };
-                let field_w = (ui.available_width() - browse_w - gap).max(MIN_FIELD_W.min(116.0));
+                let field_w = (ui.available_width() - browse_w - gap).max(min_field_w.min(116.0));
                 ui.add(
                     egui::TextEdit::singleline(field)
                         .id_salt(salt)
