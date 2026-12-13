@@ -161,6 +161,17 @@ fn install_tracing_ring_layer(ring_log: &log_window::RingLogBuffer) {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
+/// Applied autosave settings `(enabled, interval s, keep, max age days)` the frame loop watches.
+fn applied_autosave_key(app: &EditorApp) -> (bool, u64, usize, u32) {
+    let auto = &app.shell.applied_settings().autosave;
+    (
+        auto.enabled,
+        auto.interval_seconds,
+        auto.keep_count,
+        auto.max_age_days,
+    )
+}
+
 fn write_recovery_ass_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -450,12 +461,7 @@ impl EditorShell {
         let eq_bands = app.shell.settings.audio_eq_bands_db;
         let spatial_mode = app.shell.settings.audio.effective_spatial_mode();
         app.shell.settings.audio.set_spatial_mode(spatial_mode);
-        let last_autosave_prefs = (
-            app.shell.settings.autosave.enabled,
-            app.shell.settings.autosave.interval_seconds,
-            app.shell.settings.autosave.keep_count,
-            app.shell.settings.autosave.max_age_days,
-        );
+        let last_autosave_prefs = applied_autosave_key(&app);
         app.shell.sync_autosave_interval_from_settings();
         audio_ctrl.set_playback_speed(speed);
         audio_ctrl.set_volume(volume);
@@ -931,18 +937,15 @@ impl EditorShell {
         initial_modal_open: bool,
         initial_is_dark: bool,
     ) {
-        let cur_autosave = (
-            self.app.shell.settings.autosave.enabled,
-            self.app.shell.settings.autosave.interval_seconds,
-            self.app.shell.settings.autosave.keep_count,
-            self.app.shell.settings.autosave.max_age_days,
-        );
+        // Track the APPLIED autosave settings only: a Preferences draft must not retime or prune
+        // recovery snapshots before Apply (`[UPGRADE]` W20).
+        let cur_autosave = applied_autosave_key(&self.app);
         if cur_autosave != self.last_autosave_prefs {
             self.last_autosave_prefs = cur_autosave;
             self.app.shell.sync_autosave_interval_from_settings();
         }
         let now = playback::Clock::now_ns(&self.clock);
-        if !self.app.shell.settings.autosave.enabled {
+        if !self.app.shell.applied_settings().autosave.enabled {
             self.last_autosave_err = None;
         }
         match self.app.poll_autosave(now) {
@@ -1906,6 +1909,28 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ass_core::ScriptFile;
+
+    #[test]
+    fn w20_frame_loop_autosave_key_ignores_unapplied_preferences_draft() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.shell.settings.autosave.enabled = true;
+        app.shell.settings.autosave.interval_seconds = 300;
+        app.shell.settings.autosave.keep_count = 10;
+        app.shell.settings.autosave.max_age_days = 30;
+        app.shell.sync_autosave_interval_from_settings();
+        let applied = applied_autosave_key(&app);
+        app.shell.execute_command("app/options");
+        app.shell.settings.autosave.enabled = false;
+        app.shell.settings.autosave.interval_seconds = 5;
+        app.shell.settings.autosave.keep_count = 1;
+        app.shell.settings.autosave.max_age_days = 1;
+        assert_eq!(applied_autosave_key(&app), applied);
+        app.shell.sync_autosave_interval_from_settings();
+        assert_eq!(app.shell.autosave_interval_ns, 300_000_000_000);
+        // Cancel (same path as Esc / window X) keeps the applied key.
+        assert!(app.shell.discard_unapplied_preferences());
+        assert_eq!(applied_autosave_key(&app), applied);
+    }
 
     #[test]
     fn startup_load_failure_leaves_settings_unbound() {

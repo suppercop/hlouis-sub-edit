@@ -1397,7 +1397,7 @@ impl EditorApp {
         let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
         let payload = self.encode_save_payload(dest, enc, has_bom, garbage_patch)?;
         let mut autobackup_err: Option<String> = None;
-        if self.shell.settings.autosave.backup_enabled
+        if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
             && let Err(err) =
                 autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
@@ -1707,13 +1707,15 @@ impl EditorApp {
     /// zero timer wakeups.
     #[must_use]
     pub fn next_autosave_repaint_delay(&self, now_ns: u64) -> Option<std::time::Duration> {
-        if !self.shell.settings.autosave.enabled {
+        let auto = &self.shell.applied_settings().autosave;
+        if !auto.enabled {
             return None;
         }
         if self.autosave_slice.active {
             return Some(std::time::Duration::from_millis(1));
         }
-        if self.shell.autosave_interval_ns == 0 && !self.shell.settings.autosave.on_every_change {
+        let on_every_change = auto.on_every_change;
+        if self.shell.autosave_interval_ns == 0 && !on_every_change {
             return if self.autosave_in_flight > 0 {
                 Some(std::time::Duration::from_millis(25))
             } else {
@@ -1725,7 +1727,7 @@ impl EditorApp {
         let main_rem = (self.shell.doc.is_autosave_dirty()
             && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
         .then(|| {
-            let due_rem = if self.shell.settings.autosave.on_every_change {
+            let due_rem = if on_every_change {
                 if self.shell.last_autosave_ns == 0 {
                     0
                 } else {
@@ -1745,7 +1747,7 @@ impl EditorApp {
                     && s.autosave_enqueued_commit != Some(s.doc.commit_id())
             })
             .map(|_| {
-                let due_rem = if self.shell.settings.autosave.on_every_change {
+                let due_rem = if on_every_change {
                     if self.second_sub_last_autosave_ns == 0 {
                         0
                     } else {
@@ -1775,8 +1777,10 @@ impl EditorApp {
     }
 
     pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
-        self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
-        self.autosave_cfg.max_keep = self.shell.settings.autosave.keep_count.max(1);
+        // Prune with the APPLIED keep count / max age, never an unapplied Preferences draft (W20).
+        let auto = &self.shell.applied_settings().autosave;
+        self.autosave_cfg.max_age_days = auto.max_age_days;
+        self.autosave_cfg.max_keep = auto.keep_count.max(1);
         let desired_dir = self.autosave_cfg.autosave_dir.clone();
         if self.autosave_worker.is_none() || self.autosave_worker_dir.as_ref() != Some(&desired_dir)
         {
@@ -3478,7 +3482,7 @@ impl EditorApp {
         }
         self.shell.file_menu.max_recent_files =
             self.shell.settings.general.clamped_max_recent_files();
-        self.autosave_cfg = resolve_autosave_config(&self.shell.settings);
+        self.autosave_cfg = resolve_autosave_config(self.shell.applied_settings());
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.init_style_catalog_storage_dir();
         let sc = &self.shell.settings.spellcheck;

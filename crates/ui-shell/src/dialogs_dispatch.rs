@@ -817,6 +817,9 @@ impl AppShell {
             }
             DialogAction::ApplyJumpTo => self.forward_dialog_command("dialog/jump_to/apply", true),
             DialogAction::SavePreferences => {
+                // Saving commits the draft: drop the rollback snapshot so it is never read as
+                // the "applied" settings after the dialog is gone.
+                self.prefs_dialog.commit_session();
                 self.sync_runtime_from_prefs();
                 self.pending_commands.push("app/prefs/applied".to_owned());
                 self.pending_error = None;
