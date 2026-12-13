@@ -4087,6 +4087,12 @@ impl EditorApp {
                 self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
                 self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
+                if use_smart && self.vad_scan_pending() {
+                    self.notify_cat(
+                        "status-smart-insert-pending",
+                        "Detecting speech. Used default timing; undo and retry when ready.",
+                    );
+                }
             }
             "subtitle/insert/before/videotime" | "subtitle/insert/after/videotime" => {
                 let after = cmd_id == "subtitle/insert/after/videotime";

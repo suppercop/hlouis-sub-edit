@@ -2702,6 +2702,11 @@ impl EditorApp {
                 {
                     // With speech now available the shell aligns the batch without requeueing.
                     self.shell.execute_command(cmd);
+                } else if self.shell.audio.vad_segments.is_empty() && self.vad_scan_pending() {
+                    self.notify_cat(
+                        "status-jump-speech-pending",
+                        "Detecting speech. Try again when ready.",
+                    );
                 } else if self.shell.quick_timing_jump_to_next_speech() {
                     let active = self.shell.doc.active_line();
                     self.sync_transport_active_line_marker(active);
@@ -4183,6 +4188,12 @@ impl EditorApp {
         self.kickoff_vad_for_current_audio(key);
     }
 
+    pub(super) fn vad_scan_pending(&self) -> bool {
+        self.shell.settings.audio.smart_timing
+            && self.transport.vad_scan_rx.is_some()
+            && self.vad_cache.segments().is_none()
+    }
+
     fn poll_vad_scan_rx(&mut self) {
         if let Some(rx) = self.transport.vad_scan_rx.take() {
             match rx.try_recv() {
@@ -5431,6 +5442,52 @@ mod debounce_tests {
         app.shell.execute_command("timing/jump_to_next_speech");
         app.handle_pending_commands(&egui::Context::default(), &ManualClock(AtomicU64::new(0)));
         assert_eq!(app.shell.pending_commands, Vec::<String>::new());
+    }
+
+    #[test]
+    fn w21_vad_pending_feedback_distinguishes_silence_and_never_retimes_an_insert() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        app.shell.settings.audio.smart_timing = true;
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        app.audio_path = Some("waiting.wav".into());
+        app.audio = Some(Box::new(crate::media::WavAudioProvider::synthetic(
+            10_000, 48_000,
+        )));
+        let key = app.vad_cache_key(app.audio_path.as_ref().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.transport.vad_scan_rx = Some(rx);
+        app.transport.vad_scan_pending_key = Some(key.clone());
+        jump_to_speech(&mut app);
+        assert!(
+            app.shell.status_message.contains("Đang dò"),
+            "{}",
+            app.shell.status_message
+        );
+        assert_eq!(app.shell.doc.undo_len(), 0);
+
+        let insert = "subtitle/insert/after/smart";
+        for (enabled, command) in [
+            (false, insert),
+            (true, "subtitle/insert/after"),
+            (true, insert),
+        ] {
+            app.shell.status_message.clear();
+            app.shell.settings.audio.smart_timing = enabled;
+            app.execute_command(command).unwrap();
+            assert_eq!(
+                app.shell.status_message.contains("Đang dò"),
+                enabled && command == insert
+            );
+        }
+        let before = serialize_ass(app.shell.doc.script());
+        let edits = app.shell.doc.undo_len();
+        tx.send((key, vec![])).unwrap();
+        jump_to_speech(&mut app);
+        assert!(app.shell.status_message.contains("Không tìm thấy"));
+        assert_eq!(serialize_ass(app.shell.doc.script()), before);
+        assert_eq!(app.shell.doc.undo_len(), edits);
+        app.execute_command(insert).unwrap();
+        assert!(!app.shell.status_message.contains("Đang dò"));
     }
 
     #[test]
