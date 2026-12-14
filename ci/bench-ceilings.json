@@ -578,8 +578,8 @@
       "owner_max_ns": null
     },
     "grid_200k_scroll_frame_with_second_column_scrolling": {
-      "ci_median_ns": 71891.04,
-      "ci_max_ns": 93459,
+      "ci_median_ns": 68134.31,
+      "ci_max_ns": 88575,
       "owner_max_ns": null
     },
     "grid_model_click_200k": {
@@ -1343,13 +1343,13 @@
       "owner_max_ns": null
     },
     "theme_eye_comfort_full_palette_dark_100": {
-      "ci_median_ns": 1862.75,
-      "ci_max_ns": 2422,
+      "ci_median_ns": 6.79,
+      "ci_max_ns": 11,
       "owner_max_ns": null
     },
     "theme_eye_comfort_full_palette_light_100": {
-      "ci_median_ns": 1718.51,
-      "ci_max_ns": 2235,
+      "ci_median_ns": 6.82,
+      "ci_max_ns": 11,
       "owner_max_ns": null
     },
     "theme_mean_linear_blue": {
@@ -1360,6 +1360,41 @@
     "theme_nudge_contrast": {
       "ci_median_ns": 120.56,
       "ci_max_ns": 181,
+      "owner_max_ns": null
+    },
+    "theme_w22_pipeline_full_palette_aqua_100": {
+      "ci_median_ns": 8627.91,
+      "ci_max_ns": 11217,
+      "owner_max_ns": null
+    },
+    "theme_w22_pipeline_full_palette_dark_100": {
+      "ci_median_ns": 4161.31,
+      "ci_max_ns": 5410,
+      "owner_max_ns": null
+    },
+    "theme_w22_pipeline_full_palette_light_100": {
+      "ci_median_ns": 8289.86,
+      "ci_max_ns": 10777,
+      "owner_max_ns": null
+    },
+    "theme_w22_uncached_aqua_splash": {
+      "ci_median_ns": 34.27,
+      "ci_max_ns": 52,
+      "owner_max_ns": null
+    },
+    "theme_w22_uncached_full_palette_aqua_100": {
+      "ci_median_ns": 34.36,
+      "ci_max_ns": 52,
+      "owner_max_ns": null
+    },
+    "theme_w22_uncached_full_palette_dark_100": {
+      "ci_median_ns": 34.53,
+      "ci_max_ns": 52,
+      "owner_max_ns": null
+    },
+    "theme_w22_uncached_full_palette_light_100": {
+      "ci_median_ns": 34.57,
+      "ci_max_ns": 52,
       "owner_max_ns": null
     },
     "theme_warm_single_color": {
@@ -1485,6 +1520,11 @@
     "ui_grid_frame_200k_key_end_jump": {
       "ci_median_ns": 52128.87,
       "ci_max_ns": 67768,
+      "owner_max_ns": null
+    },
+    "ui_grid_frame_200k_long_style_actor_cut": {
+      "ci_median_ns": 14054.64,
+      "ci_max_ns": 18272,
       "owner_max_ns": null
     },
     "ui_grid_frame_200k_scroll_uncached": {
