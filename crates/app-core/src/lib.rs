@@ -797,9 +797,7 @@ impl EditorApp {
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
         dialogs_exec::sync_properties_from_script(&mut app);
-        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        app.init_style_catalog_storage_dir();
-        app.init_ui_state_fingerprint();
+        app.init_document_storage();
         app
     }
 
@@ -905,10 +903,14 @@ impl EditorApp {
         };
         app.shell.ring_log.set_capacity(prefs_log_max);
         dialogs_exec::sync_properties_from_script(&mut app);
-        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        app.init_style_catalog_storage_dir();
-        app.init_ui_state_fingerprint();
+        app.init_document_storage();
         app
+    }
+
+    fn init_document_storage(&mut self) {
+        self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
+        self.init_style_catalog_storage_dir();
+        self.init_ui_state_fingerprint();
     }
 
     /// Returns a fresh untitled ASS script pre-populated with one blank `0:00:00.00 -> 0:00:05.00`
