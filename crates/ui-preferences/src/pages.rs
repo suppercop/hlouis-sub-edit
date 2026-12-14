@@ -3553,7 +3553,9 @@ pub(crate) fn show_advanced_page(
             );
             let spacing = ui.spacing();
             let combo_w = 108.0 + spacing.button_padding.x * 2.0 + spacing.icon_width;
-            if trace_galley.size().x + spacing.item_spacing.x + combo_w > ui.available_width() {
+            if trace_galley.size().x + spacing.item_spacing.x + combo_w
+                > ui.available_size_before_wrap().x
+            {
                 ui.end_row();
             }
             let lbl = ui.label(trace_galley);

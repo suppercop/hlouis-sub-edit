@@ -544,16 +544,20 @@ fn w21_dialog_shrinks_to_min_size_when_dragged() {
     assert!(report.is_empty(), "{report}");
 }
 
-/// W21 GUI QA L2: on the Advanced page the "Automation log trace level:" label must stay on one
-/// line (moving to the next row together with its combo box when it does not fit), not break
-/// in two. Checked at the QA's 725 lp window (1450×970 at 200 %) and the other scales.
+/// Keep the trace label and its combo together, including the 842x550 Windows case where
+/// only the label fit beside the sandbox checkbox and the value wrapped to the far left.
 #[test]
 fn w21_trace_level_label_never_breaks() {
     let mut report = String::new();
     for locale in [Locale::En, Locale::Vi] {
         let cat = Catalog::for_locale(locale);
         let label = cat.get("prefs-adv-trace-level").expect("trace level label");
-        for ppp in SCALES {
+        let value = cat.get("prefs-adv-trace-3").expect("default trace level");
+        for (ppp, size_px) in SCALES
+            .map(|ppp| (ppp, Vec2::new(1450.0, 970.0)))
+            .into_iter()
+            .chain([(1.0, Vec2::new(842.0, 550.0))])
+        {
             for size in [DialogSize::Default, DialogSize::Minimum] {
                 let ctx = egui::Context::default();
                 let mut theme_ctl = ThemeController::new(ThemeSpec::Light, FontConfig::default());
@@ -564,7 +568,7 @@ fn w21_trace_level_label_never_breaks() {
                 state.active_page = PrefsPage::Advanced;
                 let mut settings = settings_for_test();
                 let mut cmds = CommandRegistry::new_default();
-                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1450.0 / ppp, 970.0 / ppp));
+                let screen = Rect::from_min_size(Pos2::ZERO, size_px / ppp);
                 let def = match size {
                     DialogSize::Default => Vec2::new(880.0, 495.0),
                     DialogSize::Minimum => PREFERENCES_MIN_SIZE,
@@ -604,14 +608,18 @@ fn w21_trace_level_label_never_breaks() {
                     out.textures_delta.clear();
                     shapes = out.shapes;
                 }
-                let rows = collect_text(&shapes)
-                    .iter()
-                    .filter(|t| t.text == label)
-                    .count();
-                if rows != 1 {
+                let texts = collect_text(&shapes);
+                let mut labels = texts.iter().filter(|t| t.text == label);
+                let combo = texts.iter().find(|t| t.text == value).expect("trace combo");
+                let lbl = labels.next().expect("trace label");
+                if labels.next().is_some()
+                    || lbl.rect.right() > combo.rect.left()
+                    || !lbl.rect.y_range().intersects(combo.rect.y_range())
+                {
                     let _ = writeln!(
                         report,
-                        "{locale:?} {ppp} {size:?}: {label:?} drawn on {rows} rows"
+                        "{locale:?} {size_px:?} {ppp} {size:?}: trace label {:?}, value {:?}",
+                        lbl.rect, combo.rect
                     );
                 }
             }
