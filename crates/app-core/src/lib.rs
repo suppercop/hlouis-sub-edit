@@ -1406,7 +1406,7 @@ impl EditorApp {
         if let Err(e) = self
             .shell
             .doc
-            .save_encoded_bytes_with_durability(dest, &payload, enc, has_bom, false)
+            .save_encoded_bytes_with_durability(dest, payload, enc, has_bom, false)
         {
             if let Some(msg) = autobackup_err {
                 self.push_log_line(format!("ERROR {msg}"));

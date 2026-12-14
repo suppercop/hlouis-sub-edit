@@ -755,7 +755,7 @@ pub fn save_subtitle_any_format_for(
     if let Some(msg) = autobackup_err {
         app.notify_error(msg);
     }
-    let stamp = Some(DiskStamp::from_bytes(&fs::metadata(dest)?, &bytes));
+    let stamp = Some(DiskStamp::from_bytes(&fs::metadata(dest)?, bytes));
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {

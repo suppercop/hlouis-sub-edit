@@ -59,11 +59,11 @@ fn open_20k_per_step_timing_breakdown() {
     let dt_read = t0.elapsed();
 
     let t1 = Instant::now();
-    let text = String::from_utf8(bytes).expect("utf8");
+    let text = std::str::from_utf8(&bytes).expect("utf8");
     let dt_decode = t1.elapsed();
 
     let t2 = Instant::now();
-    let script = parse_ass(&text).value;
+    let script = parse_ass(text).value;
     let dt_parse = t2.elapsed();
 
     let t3 = Instant::now();

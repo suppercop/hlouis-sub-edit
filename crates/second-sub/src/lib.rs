@@ -1038,7 +1038,7 @@ impl SecondSubController {
     /// Last observed file metadata stamp on disk, if opened or saved on disk.
     #[inline]
     #[must_use]
-    pub const fn disk_stamp(&self) -> Option<DiskStamp> {
+    pub const fn disk_stamp(&self) -> Option<&DiskStamp> {
         self.doc.disk_stamp()
     }
 
@@ -1097,7 +1097,7 @@ impl SecondSubController {
                 dest,
                 eff_enc,
                 saved_bom,
-                Some(DiskStamp::from_bytes(&meta, &bytes)),
+                Some(DiskStamp::from_bytes(&meta, bytes)),
             );
         }
         self.path = Some(dest.to_path_buf());
