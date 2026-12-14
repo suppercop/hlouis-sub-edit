@@ -42,30 +42,13 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
     app.last_open_dialog = open;
     match open {
         Some(ActiveDialog::KaraokeTemplater) => sync_karaoke_counts_on_open(app),
-        Some(ActiveDialog::Properties) => {
-            let video_loaded = app.shell.has_loaded_video();
-            app.shell.dialogs.properties_extra.video_loaded = video_loaded;
-            if video_loaded {
-                let (vw, vh) = app.upright_video_dimensions();
-                app.shell.dialogs.properties_extra.video_width = vw;
-                app.shell.dialogs.properties_extra.video_height = vh;
-                app.shell
-                    .video_details
-                    .ycbcr_matrix
-                    .as_str()
-                    .clone_into(&mut app.shell.dialogs.properties_extra.video_ycbcr_matrix);
-            } else {
-                app.shell.dialogs.properties_extra.video_width = 0;
-                app.shell.dialogs.properties_extra.video_height = 0;
-                app.shell
-                    .dialogs
-                    .properties_extra
-                    .video_ycbcr_matrix
-                    .clear();
-            }
-        }
+        Some(ActiveDialog::Properties) => sync_properties_video_info(app),
         Some(ActiveDialog::JumpTo) => {
-            app.shell.dialogs.models.jump_to.total_frames = app.video.frame_count();
+            app.shell.dialogs.models.jump_to.total_frames = app
+                .shell
+                .playback
+                .as_ref()
+                .map_or(0, |_| app.video.frame_count());
         }
         Some(ActiveDialog::Resample) => {
             app.shell.sync_resample_extra_from_doc();
@@ -132,6 +115,29 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             app.shell.request_custom_font_sync();
         }
         _ => {}
+    }
+}
+
+fn sync_properties_video_info(app: &mut EditorApp) {
+    let video_loaded = app.shell.has_loaded_video();
+    app.shell.dialogs.properties_extra.video_loaded = video_loaded;
+    if video_loaded {
+        let (vw, vh) = app.upright_video_dimensions();
+        app.shell.dialogs.properties_extra.video_width = vw;
+        app.shell.dialogs.properties_extra.video_height = vh;
+        app.shell
+            .video_details
+            .ycbcr_matrix
+            .as_str()
+            .clone_into(&mut app.shell.dialogs.properties_extra.video_ycbcr_matrix);
+    } else {
+        app.shell.dialogs.properties_extra.video_width = 0;
+        app.shell.dialogs.properties_extra.video_height = 0;
+        app.shell
+            .dialogs
+            .properties_extra
+            .video_ycbcr_matrix
+            .clear();
     }
 }
 
@@ -356,6 +362,20 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     .to_owned()
             };
             app.shell.dialogs.open = None;
+            Ok(true)
+        }
+        "dialog/jump_to/apply" | "dialog/mismatch/resample" | "dialog/mismatch/header_only"
+            if app.shell.playback.is_none() =>
+        {
+            // A stale Apply after Close Video must not change the audio marker, selection,
+            // or script, or dismiss another dialog that opened in the meantime.
+            if matches!(
+                app.shell.dialogs.open,
+                Some(ActiveDialog::JumpTo | ActiveDialog::MismatchPrompt)
+            ) {
+                app.shell.dialogs.open = None;
+            }
+            app.notify_cat("status-no-video-loaded", "No video loaded");
             Ok(true)
         }
         "dialog/jump_to/apply" => {
@@ -1179,17 +1199,14 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let d = app.shell.dialogs.models.jump_to;
     d.validate().map_err(|e| AppError::Edit(e.to_string()))?;
     // Borrow the same live timeline as the preview; do not copy all indexed PTS.
+    let Some(pb) = app.shell.playback.as_mut() else {
+        return Err(app.no_video_error());
+    };
     let tc = app
         .shell
         .loaded_timecodes
         .as_ref()
-        .or_else(|| {
-            app.shell
-                .playback
-                .as_ref()
-                .map(playback::PlaybackController::timecodes)
-        })
-        .unwrap_or_else(|| app.video.timecodes());
+        .unwrap_or_else(|| pb.timecodes());
     let (target_frame, target_ms) = match d.mode {
         JumpToMode::Frame => {
             let ms = tc
@@ -1202,31 +1219,19 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             (tc.time_ms_to_frame(ms, keyframes::TimeType::Exact), ms)
         }
     };
-    let marker_ms = if let Some(pb) = app.shell.playback.as_mut() {
-        pb.seek_frame(target_frame);
-        let target_frame = pb.current_frame();
-        let ms = match d.mode {
-            JumpToMode::Frame => pb.current_time_ms(),
-            JumpToMode::Time => target_ms,
-        };
-        app.stop_audio_only();
-        let f_s = target_frame.to_string();
-        app.shell.status_message = app.fmt_msg(
-            "status-jumped-to-frame",
-            &[("frame", &f_s)],
-            &format!("Jumped to frame {target_frame}"),
-        );
-        ms
-    } else {
-        app.stop_audio_only();
-        app.shell.status_message = app
-            .shell
-            .catalog
-            .get("status-jumped-no-video")
-            .unwrap_or("Jump To: no video loaded.")
-            .to_owned();
-        target_ms
+    pb.seek_frame(target_frame);
+    let target_frame = pb.current_frame();
+    let marker_ms = match d.mode {
+        JumpToMode::Frame => pb.current_time_ms(),
+        JumpToMode::Time => target_ms,
     };
+    app.stop_audio_only();
+    let f_s = target_frame.to_string();
+    app.shell.status_message = app.fmt_msg(
+        "status-jumped-to-frame",
+        &[("frame", &f_s)],
+        &format!("Jumped to frame {target_frame}"),
+    );
     app.shell.set_video_marker_for_current_frame(marker_ms);
     let matching_row = app
         .shell

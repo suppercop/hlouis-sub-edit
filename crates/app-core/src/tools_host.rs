@@ -60,6 +60,12 @@ pub fn fps_to_timecodes(fps: f64) -> Result<Timecodes, AppError> {
 
 pub(crate) fn apply_transform_framerate_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let tf = app.shell.dialogs.transform_fps.clone();
+    if (tf.use_video_vfr_input || tf.use_video_vfr_output)
+        && app.shell.playback.is_none()
+        && app.shell.loaded_timecodes.is_none()
+    {
+        return Err(app.no_video_error());
+    }
     let video_tc = app.active_video_timecodes();
     let src_tc = if tf.use_video_vfr_input {
         video_tc.clone()

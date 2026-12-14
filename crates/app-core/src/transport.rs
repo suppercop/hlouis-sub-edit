@@ -3006,6 +3006,18 @@ impl EditorApp {
                     self.start_audio(s, e);
                 }
             }
+            "video/frame/next"
+            | "video/frame/prev"
+            | "video/frame/next/large"
+            | "video/frame/prev/large"
+            | "video/frame/next/keyframe"
+            | "video/frame/prev/keyframe"
+            | "video/frame/next/boundary"
+            | "video/frame/prev/boundary"
+                if self.shell.playback.is_none() =>
+            {
+                self.notify_cat("status-no-video-loaded", "No video loaded");
+            }
             "video/frame/next" => {
                 let stepped = self.shell.playback.as_mut().map(|pb| {
                     pb.step_frame(1);

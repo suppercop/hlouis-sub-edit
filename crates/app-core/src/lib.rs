@@ -983,6 +983,16 @@ impl EditorApp {
         }
     }
 
+    fn no_video_error(&self) -> AppError {
+        AppError::Media(
+            self.shell
+                .catalog
+                .get("status-no-video-loaded")
+                .unwrap_or("No video loaded")
+                .to_owned(),
+        )
+    }
+
     pub(crate) fn notify_cat(&mut self, key: &str, fallback: &str) {
         let msg = self.shell.catalog.get(key).unwrap_or(fallback).to_owned();
         self.notify_status(msg);
@@ -3858,6 +3868,26 @@ impl EditorApp {
             );
             return Ok(());
         }
+        // [UPGRADE] Refuse before flushing a live edit or reading the 2x2 placeholder.
+        // External keyframes and timecodes still enable their own timing operations.
+        if self.shell.playback.is_none()
+            && match cmd_id {
+                "video/align"
+                | "video/ycbcr_check"
+                | "video/jump/start"
+                | "video/jump/end"
+                | "subtitle/insert/before/videotime"
+                | "subtitle/insert/after/videotime" => true,
+                "edit/line/duplicate/shift" | "edit/line/duplicate/shift_back" => {
+                    self.shell.loaded_timecodes.is_none()
+                }
+                "time/snap/scene" => self.shell.loaded_keyframes.is_empty(),
+                _ => false,
+            }
+        {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
+            return Ok(());
+        }
         if !ui_shell::command_keeps_colour_preview(cmd_id) {
             self.shell.rollback_main_colour_preview();
             if let Some(ref mut sec) = self.second_sub
@@ -4516,6 +4546,8 @@ impl EditorApp {
                     if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
                         self.commit_and_sync("split line at video", cmd, CommitType::ORDER)?;
                     }
+                } else {
+                    self.notify_cat("status-no-video-loaded", "No video loaded");
                 }
             }
             "edit/line/split/by_newline" => {
@@ -5262,6 +5294,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -5659,10 +5692,12 @@ impl EditorApp {
     }
 
     fn active_video_keyframes(&self) -> Vec<u32> {
-        if self.shell.loaded_keyframes.is_empty() {
+        if !self.shell.loaded_keyframes.is_empty() {
+            self.shell.loaded_keyframes.clone()
+        } else if self.shell.playback.is_some() {
             self.video.keyframes().to_vec()
         } else {
-            self.shell.loaded_keyframes.clone()
+            Vec::new()
         }
     }
 
@@ -5678,6 +5713,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -5779,6 +5815,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -7781,7 +7818,8 @@ impl EditorApp {
             .shell
             .playback
             .as_ref()
-            .map_or(0, playback::PlaybackController::current_frame);
+            .ok_or_else(|| self.no_video_error())?
+            .current_frame();
         let rot_deg = self.effective_display_rotation_deg();
         let mut owned_buf = Vec::new();
         let Some((rgba, w, h)) =
@@ -9069,21 +9107,55 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert_eq!(
             events,
             [
-                "0-2 {\\pos(1440,1080)} 1",
+                "153-263  1",
                 "153-263 ne",
                 "153-453 ",
-                "453-753 ",
-                "753-863 ",
-                "753-863 ",
-                "753-863 ",
-                "753-863 Li",
+                "453-563 ",
+                "453-563 ",
+                "453-563 Li",
             ]
         );
-        assert_eq!(app.shell.doc.active_line(), Some(1));
-        assert_eq!(app.shell.doc.selection(), &[1, 2, 4, 5, 6, 7]);
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .script_info()
+                .and_then(|s| s.get("YCbCr Matrix")),
+            None,
+            "video/ycbcr_check without video must not write placeholder YCbCr Matrix"
+        );
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(app.shell.doc.selection(), &[0, 1, 2, 3, 4, 5]);
+        assert_pr150_motion_tracker_with_pos_without_video(&mut app, &ctx, screen, &clock);
+    }
 
-        // PR #150 CI panic, pinned instead of left to command order: the `\pos` line active with
-        // no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+    /// PR #150 CI panic, pinned instead of left to command order: a `\pos` line active with
+    /// no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+    fn assert_pr150_motion_tracker_with_pos_without_video(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        clock: &DummyTestClock,
+    ) {
+        let before_text = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .map_or_else(String::new, |e| e.text().to_owned());
+        app.shell
+            .doc
+            .commit(
+                "set pos for PR #150 check",
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: before_text,
+                    after: r"{\pos(1440,1080)} 1".to_owned(),
+                },
+                CommitType::TEXT,
+            )
+            .expect("commit pos line");
         app.close_video();
         app.shell.dialogs.open = None;
         app.shell.doc.set_selection(Some(0), &[0]);
@@ -9093,7 +9165,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| app.show(ui, &clock),
+            |ui| app.show(ui, clock),
         );
         out.textures_delta.clear();
         assert_eq!(app.shell.pending_commands, Vec::<String>::new());

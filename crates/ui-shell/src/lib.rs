@@ -1839,6 +1839,14 @@ impl AppShell {
         self.video = VideoPanelState::new(0, 0);
         // The old video's details must not outlive it (the next attach re-syncs them).
         self.video_details = VideoDetailsInfo::default();
+        self.dialogs.video_loaded = false;
+        self.dialogs.frame_check.video_loaded = false;
+        if matches!(
+            self.dialogs.open,
+            Some(ActiveDialog::MismatchPrompt | ActiveDialog::VideoDetails | ActiveDialog::JumpTo)
+        ) {
+            self.dialogs.open = None;
+        }
         self.sync_video_prefs();
         self.audio.video_marker_ms = None;
         self.video_tracks.clear();
@@ -2942,6 +2950,11 @@ impl AppShell {
                 self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::Export);
             }
+            "video/details" | "video/jump"
+                if !self.has_loaded_video() && self.playback.is_none() =>
+            {
+                self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
+            }
             "video/details" => self.dialogs.open = Some(ActiveDialog::VideoDetails),
             "video/open/dummy" => self.dialogs.open = Some(ActiveDialog::DummyVideo),
             "video/hdr_mode/auto" => {
@@ -2979,6 +2992,10 @@ impl AppShell {
             "subtitle/second/mode_editable" => {
                 self.second_sub_ui.editable = true;
                 self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/align" | "video/ycbcr_check" if self.playback.is_none() => {
+                // Never queue an alignment or offer the placeholder TV.709 matrix.
+                self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
             }
             "video/ycbcr_check" => {
                 if self.hosted_by_app_core {
@@ -3069,6 +3086,8 @@ impl AppShell {
                         );
                         self.sync_grid_after_structural_edit();
                     }
+                } else {
+                    self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
                 }
             }
             "edit/line/split/by_newline"
@@ -3147,10 +3166,8 @@ impl AppShell {
             "video/jump" => {
                 let total_frames = if self.loaded_video_frames > 0 {
                     self.loaded_video_frames
-                } else if self.playback.is_some() {
-                    self.video_details.frame_count
                 } else {
-                    0
+                    self.video_details.frame_count
                 };
                 self.dialogs.models.jump_to.total_frames = total_frames;
                 if let Some(pb) = self.playback.as_ref() {

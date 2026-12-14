@@ -3547,7 +3547,7 @@ impl AppShell {
                         Some(MenuIcon::CheckYcbcrMatrix),
                         ycbcr_lbl,
                         "",
-                        true,
+                        has_video,
                         video_inner_w,
                     )
                     .clicked()
@@ -3863,7 +3863,7 @@ impl AppShell {
                         Some(MenuIcon::AlignSubtitleToVideo),
                         align_lbl,
                         "",
-                        true,
+                        has_video && has_active,
                         video_inner_w,
                     )
                     .clicked()
