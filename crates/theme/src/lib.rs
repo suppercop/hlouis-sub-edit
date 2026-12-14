@@ -1067,6 +1067,9 @@ fn over_gamma(src: Rgba8, alpha: u8, dst: Rgba8) -> Rgba8 {
     Rgba8::rgb(mix(src.r, dst.r), mix(src.g, dst.g), mix(src.b, dst.b))
 }
 
+/// Largest CIELAB `L*` lift searched for the CPS error tint (see [`lighten_cps_tint_for_text`]).
+const CPS_TINT_MAX_LIFT: f64 = 20.0;
+
 /// Raises the `L*` of the CPS error status (hue and chroma kept) until `text_primary` reads at
 /// [`TEXT_MIN`] on the tinted CPS cell over `row`, never letting the status drop below 3:1 on the
 /// grid (WCAG 1.4.11) and never closer than dE76 20.5 to another CPS status (`others`), in normal,
@@ -1079,14 +1082,6 @@ fn lighten_cps_tint_for_text(
     others: [Rgba8; 3],
     luts: &SrgbLuts,
 ) -> Rgba8 {
-    let separated = |c: Rgba8| {
-        others.iter().all(|&o| {
-            delta_e_lab(c, o) >= 20.5
-                && [CvdKind::Deuteranopia, CvdKind::Protanopia]
-                    .into_iter()
-                    .all(|k| delta_e_lab(simulate_cvd(c, k), simulate_cvd(o, k)) >= 20.5)
-        })
-    };
     let passes = |c: Rgba8| {
         let cell = over_gamma(c, CPS_ERROR_TINT_ALPHA_LIGHT, row);
         contrast_from_luminance(text_lum, relative_luminance_with_lut(cell, luts)) >= TEXT_MIN
@@ -1094,22 +1089,73 @@ fn lighten_cps_tint_for_text(
     if passes(err) {
         return err;
     }
-    let mut lab = rgba_to_lab_with_lut(err, luts);
-    let mut best = err;
-    for _ in 0..80 {
-        lab.l += 0.25;
-        let cand = lab_to_rgba_with_lut(lab, err.a, luts);
-        if contrast_from_luminance(relative_luminance_with_lut(cand, luts), grid_lum) < 3.05
-            || !separated(cand)
-        {
-            break;
+    // Lab of every other status in normal / deuteranopia / protanopia vision, computed once.
+    let cvd_labs = |c: Rgba8| {
+        [
+            rgba_to_lab_with_lut(c, luts),
+            rgba_to_lab_with_lut(simulate_cvd(c, CvdKind::Deuteranopia), luts),
+            rgba_to_lab_with_lut(simulate_cvd(c, CvdKind::Protanopia), luts),
+        ]
+    };
+    let others = others.map(cvd_labs);
+    let de2 = |a: Lab, b: Lab| {
+        let (dl, da, db) = (a.l - b.l, a.a - b.a, a.b - b.b);
+        dl.mul_add(dl, da.mul_add(da, db * db))
+    };
+    let allowed = |c: Rgba8| {
+        if contrast_from_luminance(relative_luminance_with_lut(c, luts), grid_lum) < 3.05 {
+            return false;
         }
-        best = cand;
-        if passes(cand) {
-            break;
+        let mine = cvd_labs(c);
+        others
+            .iter()
+            .all(|o| (0..3).all(|k| de2(mine[k], o[k]) >= 20.5 * 20.5))
+    };
+    let lab = rgba_to_lab_with_lut(err, luts);
+    let at = |dl: f64| {
+        lab_to_rgba_with_lut(
+            Lab {
+                l: lab.l + dl,
+                ..lab
+            },
+            err.a,
+            luts,
+        )
+    };
+    // Both constraints only tighten as the tint gets lighter and the text check only loosens, so
+    // two bisections (about 0.16 L* precision) replace a 0.25 L* linear walk: first the largest
+    // allowed lift, then the smallest lift inside it that makes the CPS number readable.
+    let limit = if allowed(at(CPS_TINT_MAX_LIFT)) {
+        CPS_TINT_MAX_LIFT
+    } else {
+        let (mut lo, mut hi) = (0.0, CPS_TINT_MAX_LIFT);
+        for _ in 0..7 {
+            let mid = f64::midpoint(lo, hi);
+            if allowed(at(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if limit <= 0.0 {
+        return err;
+    }
+    let top = at(limit);
+    if !passes(top) {
+        return top;
+    }
+    let (mut lo, mut hi) = (0.0, limit);
+    for _ in 0..7 {
+        let mid = f64::midpoint(lo, hi);
+        if passes(at(mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    best
+    at(hi)
 }
 
 /// Share of a row tint's `L*` step from its surface kept under Eye Comfort (see
