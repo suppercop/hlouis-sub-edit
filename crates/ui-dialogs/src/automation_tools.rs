@@ -33,6 +33,27 @@ pub struct AutoMacroProgress {
 
 /// Renders the modal progress window for a background Automation 4 macro (`W18-UI-01`, `W18-UI-02`).
 ///
+/// Dims and shields the whole window (`full`, caption bar included) behind the progress modal.
+fn paint_macro_progress_backdrop(ctx: &egui::Context, win_id: egui::Id, full: egui::Rect) {
+    if !(full.is_finite() && full.width() > 0.0 && full.height() > 0.0) {
+        return;
+    }
+    let is_light = !ctx.global_style().visuals.dark_mode;
+    egui::Area::new(win_id.with("backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(full.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
+            let dim = if is_light {
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 48)
+            };
+            ui.painter().rect_filled(full, 0.0, dim);
+        });
+}
+
 /// Returns `true` if the user clicks Cancel, presses `Escape`, or closes the window via `[X]`.
 pub fn show_auto_macro_progress_modal(
     ctx: &egui::Context,
@@ -48,7 +69,9 @@ pub fn show_auto_macro_progress_modal(
     let win_id = egui::Id::unique("hlouis_auto_macro_progress");
     let open_t = eval_modal_open_spring(ctx, win_id, true);
     let ppp = ctx.pixels_per_point();
-    let screen = ctx.content_rect();
+    // W22 K2: placed under the app caption bar; the backdrop still shields the whole window.
+    let full = ctx.content_rect();
+    let screen = ui_theme::modal::client_rect(ctx);
     let def_size = Vec2::new(350.0, 126.0);
     let raw_pos = if screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
         screen.center() - def_size * 0.5
@@ -64,22 +87,7 @@ pub fn show_auto_macro_progress_modal(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(10));
 
-    if screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
-        let is_light = !ctx.global_style().visuals.dark_mode;
-        egui::Area::new(win_id.with("backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                let dim = if is_light {
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 22)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 48)
-                };
-                ui.painter().rect_filled(screen, 0.0, dim);
-            });
-    }
+    paint_macro_progress_backdrop(ctx, win_id, full);
 
     let resp = egui::Window::new(&st.title)
         .id(win_id)

@@ -138,6 +138,16 @@ impl InlineMarkerXs {
     }
 }
 
+/// A grid name galley cut to a column width with a trailing "…" (W22 D19).
+#[derive(Clone, Debug)]
+struct CutGalley {
+    /// Full-name galley the cut was made from (also the cache key, by address).
+    src: Arc<Galley>,
+    /// `f32::to_bits` of the text width the cut fits.
+    width_bits: u32,
+    cut: Arc<Galley>,
+}
+
 /// Deferred clipped cell galley collected during Pass 3 so overflowing cells never split the
 /// unclipped frame shape batch mid-loop.
 #[derive(Clone)]
@@ -639,6 +649,11 @@ pub struct SubtitleGridState {
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
     style_galley_cache: Vec<(Arc<str>, u32, u64, Arc<Galley>)>,
+    /// W22 D19: Style / Actor / Effect names cut to their column with a trailing "…", keyed by
+    /// the full-name galley (kept alive here, so its address stays unique) and the width.
+    cut_galley_cache: Vec<CutGalley>,
+    /// Galley epoch of `cut_galley_cache`; cleared whenever the font atlas / DPI changes.
+    cut_galley_gen: u64,
     /// Pre-shaped single-char galleys for printable ASCII `0x20..=0x7E` (0 layout calls on jumps!).
     ascii_galleys: AsciiGalleyCache,
     /// Previous frame's first visible row index (`usize::MAX` before first frame).
@@ -758,6 +773,8 @@ impl Default for SubtitleGridState {
             header_galleys: std::array::from_fn(|_| None),
             row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
             style_galley_cache: Vec::with_capacity(64),
+            cut_galley_cache: Vec::with_capacity(64),
+            cut_galley_gen: 0,
             ascii_galleys: AsciiGalleyCache::default(),
             last_vis_start: usize::MAX,
             paint_scratch: Vec::with_capacity(2048),

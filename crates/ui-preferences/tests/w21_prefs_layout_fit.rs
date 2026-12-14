@@ -169,7 +169,9 @@ fn violations(case: Case) -> Vec<String> {
             source: egui::MouseWheelSource::Unknown,
         },
     ]);
-    let last = render(Vec::new());
+    // The pointer leaves after the wheel so a hover tooltip (e.g. the undo-steps hint) is not
+    // taken for page text; every check below still runs on the scrolled page.
+    let last = render(vec![egui::Event::PointerGone]);
     let win = ctx
         .memory(|m| m.area_rect(win_id))
         .expect("modal window rect");

@@ -180,6 +180,98 @@ pub struct SecondSubShellUi {
     pub styles_need_second_sync: bool,
 }
 
+/// Narrowest video panel the edit box takes width from (W22 D6, = `MinPanelSizes::video_w`).
+const VIDEO_FLOOR_FOR_EDIT_W: f32 = 240.0;
+/// Lowest height the audio panel gives up to the edit box (W22 D7): its toolbar plus a short
+/// waveform stay usable.
+const AUDIO_FLOOR_FOR_EDIT_H: f32 = 84.0;
+/// Lowest height the grid gives up to the edit box (W22 D7): header plus two rows, the same
+/// floor the layout keeps for a fixed video zoom (`grid_h.min(72.0)`).
+const GRID_FLOOR_FOR_EDIT_H: f32 = 72.0;
+
+/// Positive shortfall `need - have`, or `0.0` (also for `NaN`).
+#[inline]
+fn shortfall(need: f32, have: f32) -> f32 {
+    let s = need - have;
+    if s > 0.5 { s } else { 0.0 }
+}
+
+/// W22 D6 / D7: in a small window the proportional split left the edit box too narrow for its
+/// toolbar rows (they ran past its right edge) and too low for them (the subtitle text area
+/// shrank to one cut line). Like Aegisub, whose edit box keeps its natural size while the
+/// video / audio / grid take the rest, the edit box takes what it measured it needs
+/// (`need_w`, `need_h`): width from the video panel (down to [`VIDEO_FLOOR_FOR_EDIT_W`]; not
+/// at a fixed video zoom, `video_width_free == false`), then height from the audio panel
+/// (down to [`AUDIO_FLOOR_FOR_EDIT_H`]) and last from the grid (down to
+/// [`GRID_FLOOR_FOR_EDIT_H`]). Layouts that already give the edit box enough are unchanged.
+#[must_use]
+fn grow_edit_box(
+    mut c: layout::ComputedLayout,
+    need_w: f32,
+    need_h: f32,
+    video_width_free: bool,
+) -> layout::ComputedLayout {
+    // Width: move the video | right-column splitter left.
+    let short_w = shortfall(need_w, c.edit_box.w);
+    if short_w > 0.0
+        && video_width_free
+        && let (Some(mut video), Some(mut tv)) = (c.video, c.top_v_splitter)
+        && tv.x + tv.w <= c.edit_box.x + 0.5
+    {
+        let give = short_w.min(video.w - VIDEO_FLOOR_FOR_EDIT_W);
+        if give > 0.0 {
+            video.w -= give;
+            tv.x -= give;
+            c.edit_box.x -= give;
+            c.edit_box.w += give;
+            if let Some(a) = c.audio.as_mut() {
+                a.x -= give;
+                a.w += give;
+            }
+            if let Some(s) = c.audio_edit_splitter.as_mut() {
+                s.x -= give;
+                s.w += give;
+            }
+            c.video = Some(video);
+            c.top_v_splitter = Some(tv);
+        }
+    }
+    // Height, first from the audio panel above the edit box.
+    let short_h = shortfall(need_h, c.edit_box.h);
+    if short_h > 0.0
+        && let (Some(mut audio), Some(mut split)) = (c.audio, c.audio_edit_splitter)
+        && split.y + split.h <= c.edit_box.y + 0.5
+    {
+        let give = short_h.min(audio.h - AUDIO_FLOOR_FOR_EDIT_H);
+        if give > 0.0 {
+            audio.h -= give;
+            split.y -= give;
+            c.edit_box.y -= give;
+            c.edit_box.h += give;
+            c.audio = Some(audio);
+            c.audio_edit_splitter = Some(split);
+        }
+    }
+    // Then from the grid below the top row (the whole top row grows).
+    let short_h = shortfall(need_h, c.edit_box.h);
+    if short_h > 0.0 {
+        let give = short_h.min(c.grid.h - GRID_FLOOR_FOR_EDIT_H);
+        if give > 0.0 {
+            c.edit_box.h += give;
+            if let Some(v) = c.video.as_mut() {
+                v.h += give;
+            }
+            if let Some(tv) = c.top_v_splitter.as_mut() {
+                tv.h += give;
+            }
+            c.main_h_splitter.y += give;
+            c.grid.y += give;
+            c.grid.h -= give;
+        }
+    }
+    c
+}
+
 #[inline]
 fn palette_is_light(pal: &Palette) -> bool {
     u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384
@@ -1747,6 +1839,14 @@ impl AppShell {
         self.video = VideoPanelState::new(0, 0);
         // The old video's details must not outlive it (the next attach re-syncs them).
         self.video_details = VideoDetailsInfo::default();
+        self.dialogs.video_loaded = false;
+        self.dialogs.frame_check.video_loaded = false;
+        if matches!(
+            self.dialogs.open,
+            Some(ActiveDialog::MismatchPrompt | ActiveDialog::VideoDetails | ActiveDialog::JumpTo)
+        ) {
+            self.dialogs.open = None;
+        }
         self.sync_video_prefs();
         self.audio.video_marker_ms = None;
         self.video_tracks.clear();
@@ -2198,6 +2298,20 @@ impl AppShell {
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect(),
         });
+    }
+
+    /// Clears [`Self::status_message`] only when it still shows the localized status stored for
+    /// `key` (leaving any newer status untouched). Returns `true` if a message was cleared.
+    pub fn clear_status_localized(&mut self, key: &str) -> bool {
+        let matches = self
+            .status_template
+            .as_ref()
+            .is_some_and(|tmpl| tmpl.key == key && self.status_message == tmpl.rendered);
+        if matches {
+            self.status_message.clear();
+            self.status_template = None;
+        }
+        matches
     }
 
     /// Sets [`Self::status_message`] to a plain (non-templated) string and clears any stored
@@ -2836,6 +2950,11 @@ impl AppShell {
                 self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::Export);
             }
+            "video/details" | "video/jump"
+                if !self.has_loaded_video() && self.playback.is_none() =>
+            {
+                self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
+            }
             "video/details" => self.dialogs.open = Some(ActiveDialog::VideoDetails),
             "video/open/dummy" => self.dialogs.open = Some(ActiveDialog::DummyVideo),
             "video/hdr_mode/auto" => {
@@ -2873,6 +2992,10 @@ impl AppShell {
             "subtitle/second/mode_editable" => {
                 self.second_sub_ui.editable = true;
                 self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/align" | "video/ycbcr_check" if self.playback.is_none() => {
+                // Never queue an alignment or offer the placeholder TV.709 matrix.
+                self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
             }
             "video/ycbcr_check" => {
                 if self.hosted_by_app_core {
@@ -2963,6 +3086,8 @@ impl AppShell {
                         );
                         self.sync_grid_after_structural_edit();
                     }
+                } else {
+                    self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
                 }
             }
             "edit/line/split/by_newline"
@@ -3041,10 +3166,8 @@ impl AppShell {
             "video/jump" => {
                 let total_frames = if self.loaded_video_frames > 0 {
                     self.loaded_video_frames
-                } else if self.playback.is_some() {
-                    self.video_details.frame_count
                 } else {
-                    0
+                    self.video_details.frame_count
                 };
                 self.dialogs.models.jump_to.total_frames = total_frames;
                 if let Some(pb) = self.playback.as_ref() {
@@ -3653,6 +3776,9 @@ impl AppShell {
         export_runners: ExportFilterRunners<'_>,
         clock: &dyn Clock,
     ) {
+        // W22 K2: dialogs and menus stay inside what the shell gets, i.e. under the host's
+        // caption bar (drawn as a top panel before `show`), never over its native buttons.
+        ui_theme::modal::set_client_rect(ui.ctx(), ui.available_rect_before_wrap());
         let frame_now_ns = clock.now_ns();
         let dt_ms = if self.perf_last_frame_ns > 0 && frame_now_ns > self.perf_last_frame_ns {
             ((frame_now_ns - self.perf_last_frame_ns) as f32 * 1.0e-6).clamp(0.1, 2_000.0)
@@ -4213,6 +4339,13 @@ impl AppShell {
                         computed
                     }
                 };
+                let (need_w, need_h) = self.editbox.min_panel_size();
+                let comp = grow_edit_box(
+                    comp,
+                    need_w,
+                    need_h,
+                    effective_layout.preferred_video_size.is_none(),
+                );
 
                 let mut rects = LastPaneRects {
                     workspace: avail,
@@ -4974,8 +5107,11 @@ impl AppShell {
                     && self.dialogs.motion_tracker.active_tab == TrackerTab::VideoTrack);
             let win_size = Vec2::new(dv.w.max(240.0), dv.h.max(180.0));
             if ui.ctx().embed_viewports() {
-                let clamped_pos =
-                    clamp_window_pos(ui.ctx().content_rect(), Pos2::new(dv.x, dv.y), win_size);
+                let clamped_pos = clamp_window_pos(
+                    ui_theme::modal::client_rect(ui.ctx()),
+                    Pos2::new(dv.x, dv.y),
+                    win_size,
+                );
                 let mut detached_open = true;
                 let frame = egui::Frame::window(ui.style())
                     .fill(rgba(pal.dialog_bg))
@@ -5633,7 +5769,8 @@ impl AppShell {
                         PrefsPage::Video => HelpTopic::PrefsVideo,
                         PrefsPage::InterfaceColours => HelpTopic::PrefsInterface,
                         PrefsPage::Spelling => HelpTopic::PrefsSpelling,
-                        PrefsPage::Advanced | PrefsPage::Hotkeys => HelpTopic::PrefsAdvanced,
+                        PrefsPage::Advanced => HelpTopic::PrefsAdvanced,
+                        PrefsPage::Hotkeys => HelpTopic::Hotkeys,
                     };
                     self.dialogs.open_help = Some(topic);
                 }
@@ -5659,7 +5796,7 @@ impl AppShell {
                     );
                 }
                 HotkeysDialogAction::Help => {
-                    self.dialogs.open_help = Some(HelpTopic::Overview);
+                    self.dialogs.open_help = Some(HelpTopic::Hotkeys);
                 }
                 HotkeysDialogAction::ImportAegisub => {
                     let chosen = if self.headless_no_rfd {

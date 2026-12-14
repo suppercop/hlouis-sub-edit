@@ -687,3 +687,48 @@ fn w14_6b_ui_31_auto_macro_progress_modal_emits_cancel_on_button() {
     assert!(g.1, "Cancel button must trigger cancel return value");
     assert!(g.0.cancel_requested);
 }
+
+/// W22 D17: the YCbCr "None" entry is shown in the UI language ("Không dùng"); the value
+/// written to the script stays the ASS keyword "None".
+#[test]
+fn w22_d17_properties_ycbcr_none_is_localised_but_stored_as_none() {
+    let cat = Catalog::for_locale(Locale::Vi);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::Properties);
+        g.0.models.properties.play_res_x = 1280;
+        g.0.models.properties.play_res_y = 720;
+        g.0.models.properties.ycbcr_matrix = "TV.709".to_owned();
+    }
+    let state_ui = Rc::clone(&state);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 620.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s) = *g;
+            let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+        });
+    harness.run();
+    let ycbcr_lbl = Catalog::for_locale(Locale::Vi)
+        .get("dlg-props-ycbcr")
+        .expect("vi ycbcr label")
+        .to_owned();
+    harness.get_by_label(&ycbcr_lbl).click();
+    harness.run();
+    assert!(
+        harness.query_by_label("None").is_none(),
+        "the untranslated ASS keyword must not be shown in Vietnamese"
+    );
+    harness.get_by_label("Không dùng").click();
+    harness.run();
+    assert_eq!(state.borrow().0.models.properties.ycbcr_matrix, "None");
+}

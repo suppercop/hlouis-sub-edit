@@ -565,3 +565,36 @@ fn opus_20_ui_dialogs_extra_has_no_unparented_rfd_calls_and_routes_export_throug
         Some(&ExportDialogAction::RequestSavePath)
     );
 }
+
+/// W22 D17: the Export "Local" encoding is shown in the UI language ("Mặc định hệ thống");
+/// the stored choice stays "Local" so the export path resolves it as before.
+#[test]
+fn w22_d17_export_local_encoding_is_localised_but_stored_as_local() {
+    let script = sample_script();
+    let cat = Catalog::for_locale(Locale::Vi);
+    let state = Rc::new(RefCell::new(ExportDialogState {
+        headless_no_rfd: true,
+        ..ExportDialogState::default()
+    }));
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 560.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let _ = show_export_dialog(ui, &mut state_ui.borrow_mut(), &script, None, &cat_c);
+        });
+    harness.run();
+    let enc_lbl = cat.get("dlg-export-encoding").expect("vi label").to_owned();
+    harness.get_by_label(&enc_lbl).click();
+    harness.run();
+    assert!(
+        harness.query_by_label("Local").is_none(),
+        "the untranslated stored value must not be shown in Vietnamese"
+    );
+    harness.get_by_label("Mặc định hệ thống").click();
+    harness.run();
+    assert_eq!(state.borrow().text_encoding, "Local");
+}

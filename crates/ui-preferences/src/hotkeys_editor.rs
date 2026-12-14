@@ -2373,6 +2373,8 @@ fn show_standalone_personalization_card(
     import_clicked
 }
 
+// The standalone dialog already reserves space for its footer outside its own body scroll.
+// Keep this inline so the outer modal's pinned footer cannot overlap its editor controls.
 fn show_standalone_footer(ui: &mut Ui, catalog: &Catalog) -> HotkeysDialogAction {
     ui.add_space(6.0);
     ui.separator();

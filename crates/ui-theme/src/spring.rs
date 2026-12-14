@@ -1091,7 +1091,9 @@ mod tests {
             sum > 600,
             "Aqua Splash active pill must use sunlit light fill for dark icons, got {fill_col:?}"
         );
-        assert_eq!(fill_col, rgba(pal.grid_selected_bg));
+        // W22 Aqua Splash redesign: the text-selection fill is itself a calm light teal tint, so
+        // the pill uses it directly (the dark-selection fallback to `grid_selected_bg` is not hit).
+        assert_eq!(fill_col, rgba(pal.selection_bg));
     }
 
     #[test]

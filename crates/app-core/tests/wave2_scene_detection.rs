@@ -581,3 +581,273 @@ fn w15_editor_app_editbox_time_and_frame_edit_updates_audio_markers_and_selectio
         );
     }
 }
+
+struct W22ZeroClock;
+impl playback::Clock for W22ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+fn assert_no_video_direct_commands(app: &mut EditorApp, label: &str, before: &str) {
+    const NO_OP_CMDS: [&str; 29] = [
+        "video/align",
+        "video/ycbcr_check",
+        "video/details",
+        "video/jump",
+        "video/frame/copy",
+        "video/frame/copy/raw",
+        "video/jump/start",
+        "video/jump/end",
+        "video/frame/next",
+        "video/frame/prev",
+        "video/frame/next/keyframe",
+        "video/frame/prev/keyframe",
+        "video/frame/next/large",
+        "video/frame/prev/large",
+        "video/frame/next/boundary",
+        "video/frame/prev/boundary",
+        "time/snap/scene",
+        "time/snap/start_video",
+        "time/snap/end_video",
+        "time/frame/current",
+        "edit/line/split/before",
+        "edit/line/split/after",
+        "edit/line/split/video",
+        "edit/line/duplicate/shift",
+        "edit/line/duplicate/shift_back",
+        "subtitle/insert/before/videotime",
+        "subtitle/insert/after/videotime",
+        "dialog/mismatch/resample",
+        "dialog/mismatch/header_only",
+    ];
+    let undo_before = app.shell.doc.undo_len();
+    for cmd in NO_OP_CMDS {
+        app.shell.status_message.clear();
+        app.shell.dialogs.open = None;
+        app.execute_command(cmd)
+            .unwrap_or_else(|e| panic!("{label}: `{cmd}` must not fail: {e}"));
+        assert_eq!(
+            ass_core::serialize_ass(app.shell.doc.script()),
+            before,
+            "{label}: `{cmd}` must not modify the script without video"
+        );
+        assert_eq!(app.shell.doc.undo_len(), undo_before, "{label}: `{cmd}`");
+        assert_eq!(
+            app.shell.dialogs.open, None,
+            "{label}: `{cmd}` must not open a dialog without video"
+        );
+        assert_eq!(
+            app.shell.status_message, "No video loaded",
+            "{label}: `{cmd}` must report the missing video"
+        );
+    }
+}
+
+fn assert_no_video_palette_err_and_dialogs(app: &mut EditorApp, label: &str, before: &str) {
+    // UI / Command Palette / shortcut path (`shell.execute_command` + host tick).
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    for cmd in [
+        "video/align",
+        "video/ycbcr_check",
+        "video/details",
+        "video/jump",
+        "time/snap/scene",
+    ] {
+        app.shell.status_message.clear();
+        app.shell.dialogs.open = None;
+        app.shell.execute_command(cmd);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.show(ui, &W22ZeroClock),
+        );
+        out.textures_delta.clear();
+        assert!(
+            app.shell.pending_commands.is_empty(),
+            "{label}: `{cmd}` must drain pending_commands"
+        );
+        assert_eq!(
+            ass_core::serialize_ass(app.shell.doc.script()),
+            before,
+            "{label}: palette/hotkey `{cmd}` must not modify the script without video"
+        );
+        assert_eq!(app.shell.dialogs.open, None, "{label}: palette `{cmd}`");
+        assert_eq!(
+            app.shell.status_message, "No video loaded",
+            "{label}: palette `{cmd}` must report missing video"
+        );
+    }
+
+    for cmd in [
+        "video/frame/save",
+        "video/frame/save/raw",
+        "dialog/automation/sample_blur",
+    ] {
+        app.shell.dialogs.blur_sampled_sigma = None;
+        assert!(
+            app.execute_command(cmd).is_err(),
+            "{label}: `{cmd}` must return Err without video"
+        );
+        assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+        assert_eq!(app.shell.dialogs.blur_sampled_sigma, None);
+    }
+
+    let opts = align_to_video::AlignOptions::default();
+    assert!(
+        app.apply_align_to_video(1, 1, opts, None).is_err(),
+        "{label}: apply_align_to_video must refuse without video"
+    );
+
+    // Transform Framerate in video VFR mode must refuse without video or timecodes.
+    app.shell.dialogs.transform_fps.use_video_vfr_input = true;
+    assert!(
+        app.execute_command("dialog/transform_framerate/apply")
+            .is_err(),
+        "{label}: VFR transform framerate must refuse without video/timecodes"
+    );
+    app.shell.dialogs.transform_fps.use_video_vfr_input = false;
+
+    // TPP keyframe snapping must NOT see the 2x2 placeholder's fake keyframe 0.
+    app.shell.dialogs.models.tpp.enable_lead_in = false;
+    app.shell.dialogs.models.tpp.enable_lead_out = false;
+    app.shell.dialogs.models.tpp.enable_adjacent = false;
+    app.shell.dialogs.models.tpp.enable_keyframes = true;
+    app.shell.dialogs.models.tpp.kf_start_before_ms = 2000;
+    app.shell.dialogs.models.tpp.kf_start_after_ms = 2000;
+    app.execute_command("dialog/tpp/apply")
+        .expect("tpp without video");
+    assert_eq!(
+        ass_core::serialize_ass(app.shell.doc.script()),
+        before,
+        "{label}: TPP must not snap to placeholder keyframe 0 without video or keyframes"
+    );
+}
+
+/// W22: with no video loaded (fresh session or after Close Video), video-dependent commands must
+/// leave the script and video-only dialogs untouched and say "No video loaded".
+#[test]
+fn w22_video_commands_without_video_leave_script_untouched() {
+    let check = |app: &mut EditorApp, label: &str| {
+        assert!(app.shell.playback.is_none(), "{label}: no video expected");
+        app.select_line(0);
+        let before = ass_core::serialize_ass(app.shell.doc.script());
+        assert_no_video_direct_commands(app, label, &before);
+        assert_no_video_palette_err_and_dialogs(app, label, &before);
+    };
+
+    let mut fresh = EditorApp::new_without_demo_media(sample_script());
+    check(&mut fresh, "fresh session");
+
+    let mut closed = EditorApp::new(sample_script());
+    closed.attach_video_provider(Box::new(DummyVideoProvider::new(64, 64, 20, 2)), None);
+    closed
+        .execute_command("video/details")
+        .expect("open details");
+    assert_eq!(closed.shell.dialogs.open, Some(ActiveDialog::VideoDetails));
+    closed.execute_command("video/close").expect("close video");
+    assert_eq!(
+        closed.shell.dialogs.open, None,
+        "Close Video must dismiss stale VideoDetails dialog"
+    );
+    check(&mut closed, "after Close Video");
+}
+
+/// W22: a queued dialog action cannot target placeholder media after Close Video.
+#[test]
+fn w22_stale_video_actions_leave_new_dialog_and_markers_intact() {
+    for cmd in [
+        "dialog/jump_to/apply",
+        "dialog/mismatch/resample",
+        "dialog/mismatch/header_only",
+    ] {
+        let mut app = EditorApp::new_without_demo_media(sample_script());
+        app.select_line(1);
+        app.attach_video_provider(Box::new(DummyVideoProvider::new(64, 64, 100, 2)), None);
+        app.execute_command("video/jump").expect("open jump");
+        app.shell.dialogs.models.jump_to.frame = 30;
+        app.execute_command("video/close").expect("close");
+        assert_eq!(app.shell.dialogs.open, None);
+        let before = ass_core::serialize_ass(app.shell.doc.script());
+        app.shell.dialogs.open = Some(ActiveDialog::Preferences);
+        app.execute_command(cmd).expect("stale action");
+        assert_eq!(app.shell.audio.video_marker_ms, None, "{cmd}");
+        assert_eq!(app.shell.doc.active_line(), Some(1), "{cmd}");
+        assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::Preferences),
+            "{cmd}"
+        );
+        assert_eq!(app.shell.status_message, "No video loaded", "{cmd}");
+    }
+}
+
+/// W22: an unavailable command is a no-op, even in the middle of a typing session.
+#[test]
+fn w22_rejected_align_preserves_uncommitted_text() {
+    let mut app = EditorApp::new_without_demo_media(sample_script());
+    app.select_line(0);
+    app.shell.set_locale(i18n_catalog::Locale::Vi);
+    app.shell
+        .doc
+        .amend_text(0, "typing", "Draft")
+        .expect("amend");
+    let undo_before = app.shell.doc.undo_len();
+    let before = ass_core::serialize_ass(app.shell.doc.script());
+    app.execute_command("video/align")
+        .expect("align without video");
+    assert_eq!(app.shell.status_message, "Chưa nạp video");
+    assert_eq!(app.shell.doc.amended_text_line(), Some((0, "Draft")));
+    assert_eq!(app.shell.doc.undo_len(), undo_before);
+    assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+}
+
+/// W22: external keyframes / timecodes files without video still unlock their respective tools.
+#[test]
+fn w22_external_keyframes_and_timecodes_work_without_video() {
+    let mut kf_only = EditorApp::new_without_demo_media(sample_script());
+    kf_only.select_line(0);
+    let dir = tempfile::tempdir().expect("timing files");
+    let ctx = egui::Context::default();
+    let kf = dir.path().join("cuts.keyframes.txt");
+    std::fs::write(&kf, "# keyframe format v1\nfps 23.976\n0\n48\n96\n").expect("write cuts");
+    kf_only.open_any(&kf, &ctx).expect("open keyframes");
+    assert!(kf_only.shell.playback.is_none());
+    kf_only
+        .execute_command("time/snap/scene")
+        .expect("snap to loaded keyframes");
+    let ev0 = kf_only.shell.doc.script().events().next().expect("ev0");
+    assert_eq!(ev0.start().as_cs(), 0);
+    assert!(ev0.end().as_cs() > 100);
+
+    let mut tc_only = EditorApp::new_without_demo_media(sample_script());
+    tc_only.select_line(0);
+    let tc = dir.path().join("timeline.timecodes.txt");
+    let mut timeline = String::from("# timecode format v2\n");
+    for frame in 0..=160 {
+        timeline.push_str(&(frame * 40).to_string());
+        timeline.push('\n');
+    }
+    std::fs::write(&tc, timeline).expect("write timecodes");
+    tc_only.open_any(&tc, &ctx).expect("open timecodes");
+    assert!(tc_only.shell.playback.is_none());
+    tc_only
+        .execute_command("edit/line/duplicate/shift")
+        .expect("duplicate/shift with loaded timecodes");
+    assert_eq!(tc_only.shell.doc.script().events().count(), 4);
+    let shifted = tc_only.shell.doc.script().events().nth(1).expect("copy");
+    // 25 fps, shifted from frames 25..=49 to 26..=50. ASS boundaries are midpoints.
+    assert_eq!(shifted.start().as_cs(), 102);
+    assert_eq!(shifted.end().as_cs(), 202);
+    for app in [&mut kf_only, &mut tc_only] {
+        let before = ass_core::serialize_ass(app.shell.doc.script());
+        app.execute_command("video/align")
+            .expect("align without video");
+        assert_eq!(app.shell.status_message, "No video loaded");
+        assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+    }
+}

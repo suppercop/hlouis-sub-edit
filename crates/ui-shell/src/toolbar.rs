@@ -57,8 +57,9 @@ impl ToolbarContextFlags {
     pub(crate) const fn disabled_and_active_masks(self) -> (u32, u32) {
         let mut disabled = 0u32;
         if !self.has_video {
-            disabled |=
-                (1 << ToolbarIcon::SaveSnapshot as u32) | (1 << ToolbarIcon::SaveRawFrame as u32);
+            disabled |= (1 << ToolbarIcon::JumpTo as u32)
+                | (1 << ToolbarIcon::SaveSnapshot as u32)
+                | (1 << ToolbarIcon::SaveRawFrame as u32);
         }
         if !self.has_video || !self.has_active_line {
             disabled |= (1 << ToolbarIcon::JumpStart as u32)
@@ -1087,7 +1088,7 @@ impl ToolbarStripCache {
                 .align(egui::RectAlign::BOTTOM_END)
                 .show(|ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(ui.ctx().content_rect().height() * 0.75)
+                        .max_height(ui_theme::modal::client_rect(ui.ctx()).height() * 0.75)
                         .show(ui, |ui| {
                             for (i, def) in TOOLBAR_BUTTONS.iter().enumerate().skip(first) {
                                 if i > first && def.sep_before {

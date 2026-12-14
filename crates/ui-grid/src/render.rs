@@ -2,19 +2,55 @@
 
 use super::{
     Align, Arc, CELL_LEFT_PAD, CachedGridRowGalleys, CachedHeaderGalley, CachedRow,
-    CachedSecondRowGalley, Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn,
-    GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, MenuIcon, Palette, Popup,
-    PopupAnchor, PopupKind, Pos2, Rect, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape,
-    Stroke, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
-    fill_spell_underlines, format_ass_time_bytes, format_i32_bytes, format_u32_bytes,
-    is_light_color32, is_light_palette, marker_advance, marker_diameter, marker_text_job,
-    one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px, snap_rect_px,
+    CachedSecondRowGalley, Catalog, ClippedCellGalley, Color32, CutGalley, FontId, GridAction,
+    GridColumn, GridDisplayConfig, HiddenTagMarker, Key, KeyNav, Layout, LineFilter, MenuIcon,
+    Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect, ScriptFile, ScrollArea, Sense,
+    SetOpenCommand, Shape, Stroke, SubtitleGridState, Ui, Vec2, a11y,
+    fast_ascii::is_printable_ascii, fill_spell_underlines, format_ass_time_bytes, format_i32_bytes,
+    format_u32_bytes, is_light_color32, is_light_palette, marker_advance, marker_diameter,
+    marker_text_job, one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
+    snap_rect_px,
 };
 use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
 use egui::{
     CornerRadius, FocusDirection, Frame, PointerButton, PopupCloseBehavior, RectAlign, Response,
     Role, TextStyle, TextureId, UiKind, UiStackInfo, WidgetInfo,
 };
+
+/// Returns `src` (a one-line Style / Actor / Effect name) cut to `max_w` on a whole glyph with a
+/// trailing "…" (W22 D19). Cached per (`src`, width): a miss lays out once, a hit is a pointer
+/// compare, so the grid frame pays nothing per cell after the first frame.
+fn cut_name_galley(
+    ctx: &egui::Context,
+    cache: &mut Vec<CutGalley>,
+    src: &Arc<egui::Galley>,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let width_bits = max_w.to_bits();
+    if let Some(e) = cache
+        .iter()
+        .find(|e| e.width_bits == width_bits && Arc::ptr_eq(&e.src, src))
+    {
+        return Arc::clone(&e.cut);
+    }
+    let mut job = (*src.job).clone();
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    let cut = ctx.fonts_mut(|f| f.layout_job(job));
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.push(CutGalley {
+        src: Arc::clone(src),
+        width_bits,
+        cut: Arc::clone(&cut),
+    });
+    cut
+}
 
 /// Blends an alpha-pre-specified palette tint over opaque `bg` (`0` allocations).
 #[inline]
@@ -787,6 +823,10 @@ pub fn show_subtitle_grid_with_second_sub(
     // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
     // new fonts / pixels-per-point); see `GalleyEpoch`.
     let generation = state.galley_epoch.sync(&ctx);
+    if state.cut_galley_gen != generation {
+        state.cut_galley_cache.clear();
+        state.cut_galley_gen = generation;
+    }
     let use_custom_grid_font = if let Some((g, avail)) = state.custom_font_avail_cache
         && g == generation
     {
@@ -2597,7 +2637,29 @@ pub fn show_subtitle_grid_with_second_sub(
                         {
                             let gsize = cell_galley.size();
                             let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
-                            if gsize.x + CELL_LEFT_PAD > col_w {
+                            if gsize.x + CELL_LEFT_PAD > col_w && gsize.y <= row_height {
+                                // W22 D19: a cut name ends in "…" inside the cell, like
+                                // Aegisub's grid. When the cut galley fits the cell it joins the
+                                // unclipped batch (no per-cell clip); ultra-narrow columns still
+                                // clip so "…" cannot bleed into the neighbour.
+                                let cut = cut_name_galley(
+                                    ui.ctx(),
+                                    &mut state.cut_galley_cache,
+                                    cell_galley,
+                                    col_w - CELL_LEFT_PAD,
+                                );
+                                if cut.size().x + CELL_LEFT_PAD <= col_w + 0.5 {
+                                    shapes.push(Shape::galley(pos, cut, text_col));
+                                } else {
+                                    clipped_cells.push(ClippedCellGalley {
+                                        col_idx,
+                                        tall_clip: None,
+                                        pos,
+                                        galley: cut,
+                                        color: text_col,
+                                    });
+                                }
+                            } else if gsize.x + CELL_LEFT_PAD > col_w {
                                 let cell_rect = Rect::from_min_max(
                                     Pos2::new(cx, y_top),
                                     Pos2::new(cx + col_w, y_bot),
@@ -3235,7 +3297,8 @@ pub fn show_subtitle_grid_with_second_sub(
         #[allow(clippy::cast_precision_loss)]
         let est_content_h = (GRID_CTX_MAIN_ROW_COUNT as f32) * GRID_CTX_ROW_HEIGHT
             + (GRID_CTX_MAIN_SEP_COUNT as f32) * GRID_CTX_SEP_HEIGHT;
-        let content_rect = ctx.content_rect();
+        // W22: under the app caption bar, not the whole window.
+        let content_rect = ui_theme::modal::client_rect(&ctx);
         let max_menu_h = (content_rect.height() - 8.0).max(GRID_CTX_ROW_HEIGHT * 2.0);
         let max_inner_h = (max_menu_h - menu_frame_margin.y).max(GRID_CTX_ROW_HEIGHT);
         let needs_scroll = est_content_h > max_inner_h;

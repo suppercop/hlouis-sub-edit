@@ -246,6 +246,9 @@ pub(crate) struct TrackedAutosaveJob {
     pub(crate) cancelled: bool,
 }
 
+/// Catalog key of the status shown when a close request is refused by an open dialog.
+const CLOSE_BLOCKED_STATUS_KEY: &str = "status-close-blocked-by-dialog";
+
 /// Complete wired desktop editor application controller.
 #[allow(clippy::struct_excessive_bools)]
 pub struct EditorApp {
@@ -274,6 +277,9 @@ pub struct EditorApp {
     /// Set when a close request was refused because a modal holds user input; the host takes it
     /// to add native feedback (W20: a close request is never silently ignored).
     close_blocked_feedback: bool,
+    /// The status bar shows the "close the open dialog first" refusal; it is cleared as soon as
+    /// no blocking dialog remains (W22: it used to stay after the dialog closed).
+    close_blocked_status: bool,
     /// Optional remembered/referenced video path awaiting user confirmation in a centred modal.
     pub pending_remembered_video: Option<PathBuf>,
     pub first_run_import: owner_defaults::FirstRunImportState,
@@ -725,6 +731,7 @@ impl EditorApp {
             clipboard_reader: None,
             close_prompt_open: false,
             close_blocked_feedback: false,
+            close_blocked_status: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -790,9 +797,7 @@ impl EditorApp {
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
         dialogs_exec::sync_properties_from_script(&mut app);
-        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        app.init_style_catalog_storage_dir();
-        app.init_ui_state_fingerprint();
+        app.init_document_storage();
         app
     }
 
@@ -834,6 +839,7 @@ impl EditorApp {
             clipboard_reader: None,
             close_prompt_open: false,
             close_blocked_feedback: false,
+            close_blocked_status: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -897,10 +903,14 @@ impl EditorApp {
         };
         app.shell.ring_log.set_capacity(prefs_log_max);
         dialogs_exec::sync_properties_from_script(&mut app);
-        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        app.init_style_catalog_storage_dir();
-        app.init_ui_state_fingerprint();
+        app.init_document_storage();
         app
+    }
+
+    fn init_document_storage(&mut self) {
+        self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
+        self.init_style_catalog_storage_dir();
+        self.init_ui_state_fingerprint();
     }
 
     /// Returns a fresh untitled ASS script pre-populated with one blank `0:00:00.00 -> 0:00:05.00`
@@ -973,6 +983,16 @@ impl EditorApp {
         } else {
             fallback.to_owned()
         }
+    }
+
+    fn no_video_error(&self) -> AppError {
+        AppError::Media(
+            self.shell
+                .catalog
+                .get("status-no-video-loaded")
+                .unwrap_or("No video loaded")
+                .to_owned(),
+        )
     }
 
     pub(crate) fn notify_cat(&mut self, key: &str, fallback: &str) {
@@ -2892,15 +2912,29 @@ impl EditorApp {
 
     /// Reports a close request refused because a modal dialog holds user input (status bar + log)
     /// and arms [`Self::take_close_blocked_feedback`] for the host's native feedback.
+    /// The status text is localized through the catalog and kept as a template, so a later
+    /// EN <-> VI switch translates it, and it is cleared once no modal blocks the close (W22).
     fn signal_close_blocked_by_modal(&mut self) {
         self.close_blocked_feedback = true;
-        let msg = self
-            .shell
-            .catalog
-            .get("status-close-blocked-by-dialog")
-            .unwrap_or("Close the open dialog first, then close the app.")
-            .to_owned();
-        self.notify_status(msg);
+        self.close_blocked_status = true;
+        self.shell.set_status_localized(
+            CLOSE_BLOCKED_STATUS_KEY,
+            &[],
+            "Close the open dialog first, then close the app.",
+        );
+        let msg = self.shell.status_message.clone();
+        self.notify_log_only(msg);
+    }
+
+    /// Clears the close-refused status once no modal dialog is open any more (one bool test per
+    /// frame while nothing was refused). Returns `true` when the status bar was updated.
+    #[inline]
+    fn clear_close_blocked_status_when_free(&mut self) -> bool {
+        if self.close_blocked_status && !self.has_open_modal_dialog() {
+            self.close_blocked_status = false;
+            return self.shell.clear_status_localized(CLOSE_BLOCKED_STATUS_KEY);
+        }
+        false
     }
 
     /// Returns and clears the "close refused by an open modal" flag (one bool swap per frame).
@@ -3836,6 +3870,26 @@ impl EditorApp {
             );
             return Ok(());
         }
+        // [UPGRADE] Refuse before flushing a live edit or reading the 2x2 placeholder.
+        // External keyframes and timecodes still enable their own timing operations.
+        if self.shell.playback.is_none()
+            && match cmd_id {
+                "video/align"
+                | "video/ycbcr_check"
+                | "video/jump/start"
+                | "video/jump/end"
+                | "subtitle/insert/before/videotime"
+                | "subtitle/insert/after/videotime" => true,
+                "edit/line/duplicate/shift" | "edit/line/duplicate/shift_back" => {
+                    self.shell.loaded_timecodes.is_none()
+                }
+                "time/snap/scene" => self.shell.loaded_keyframes.is_empty(),
+                _ => false,
+            }
+        {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
+            return Ok(());
+        }
         if !ui_shell::command_keeps_colour_preview(cmd_id) {
             self.shell.rollback_main_colour_preview();
             if let Some(ref mut sec) = self.second_sub
@@ -4494,6 +4548,8 @@ impl EditorApp {
                     if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
                         self.commit_and_sync("split line at video", cmd, CommitType::ORDER)?;
                     }
+                } else {
+                    self.notify_cat("status-no-video-loaded", "No video loaded");
                 }
             }
             "edit/line/split/by_newline" => {
@@ -5240,6 +5296,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -5637,10 +5694,12 @@ impl EditorApp {
     }
 
     fn active_video_keyframes(&self) -> Vec<u32> {
-        if self.shell.loaded_keyframes.is_empty() {
+        if !self.shell.loaded_keyframes.is_empty() {
+            self.shell.loaded_keyframes.clone()
+        } else if self.shell.playback.is_some() {
             self.video.keyframes().to_vec()
         } else {
-            self.shell.loaded_keyframes.clone()
+            Vec::new()
         }
     }
 
@@ -5656,6 +5715,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -5757,6 +5817,7 @@ impl EditorApp {
             .as_ref()
             .map(playback::PlaybackController::current_frame)
         else {
+            self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
         };
         let tc = self.active_video_timecodes();
@@ -6253,6 +6314,7 @@ impl EditorApp {
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
         self.sync_editbox_dialogs_pre_show();
+        let _ = self.clear_close_blocked_status_when_free();
         self.show_shell_with_bridges(ui, clock);
         self.shell.external_modal_open = false;
         self.process_editbox_dialogs_post_show(ui.ctx());
@@ -6274,6 +6336,9 @@ impl EditorApp {
         }
         self.media_post_show(&ctx, clock);
         self.show_modal_prompts(&ctx);
+        if self.clear_close_blocked_status_when_free() {
+            ctx.request_repaint();
+        }
         if let Some(ref mut pending) = self.pending_post_open {
             pending.frame_rendered = true;
             ctx.request_repaint();
@@ -7755,7 +7820,8 @@ impl EditorApp {
             .shell
             .playback
             .as_ref()
-            .map_or(0, playback::PlaybackController::current_frame);
+            .ok_or_else(|| self.no_video_error())?
+            .current_frame();
         let rot_deg = self.effective_display_rotation_deg();
         let mut owned_buf = Vec::new();
         let Some((rgba, w, h)) =
@@ -9043,21 +9109,55 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert_eq!(
             events,
             [
-                "0-2 {\\pos(1440,1080)} 1",
+                "153-263  1",
                 "153-263 ne",
                 "153-453 ",
-                "453-753 ",
-                "753-863 ",
-                "753-863 ",
-                "753-863 ",
-                "753-863 Li",
+                "453-563 ",
+                "453-563 ",
+                "453-563 Li",
             ]
         );
-        assert_eq!(app.shell.doc.active_line(), Some(1));
-        assert_eq!(app.shell.doc.selection(), &[1, 2, 4, 5, 6, 7]);
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .script_info()
+                .and_then(|s| s.get("YCbCr Matrix")),
+            None,
+            "video/ycbcr_check without video must not write placeholder YCbCr Matrix"
+        );
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(app.shell.doc.selection(), &[0, 1, 2, 3, 4, 5]);
+        assert_pr150_motion_tracker_with_pos_without_video(&mut app, &ctx, screen, &clock);
+    }
 
-        // PR #150 CI panic, pinned instead of left to command order: the `\pos` line active with
-        // no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+    /// PR #150 CI panic, pinned instead of left to command order: a `\pos` line active with
+    /// no video (2x2 placeholder) while the Motion Tracker opens must not panic in `clamp`.
+    fn assert_pr150_motion_tracker_with_pos_without_video(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        clock: &DummyTestClock,
+    ) {
+        let before_text = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(0))
+            .map_or_else(String::new, |e| e.text().to_owned());
+        app.shell
+            .doc
+            .commit(
+                "set pos for PR #150 check",
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: before_text,
+                    after: r"{\pos(1440,1080)} 1".to_owned(),
+                },
+                CommitType::TEXT,
+            )
+            .expect("commit pos line");
         app.close_video();
         app.shell.dialogs.open = None;
         app.shell.doc.set_selection(Some(0), &[0]);
@@ -9067,7 +9167,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ui| app.show(ui, &clock),
+            |ui| app.show(ui, clock),
         );
         out.textures_delta.clear();
         assert_eq!(app.shell.pending_commands, Vec::<String>::new());

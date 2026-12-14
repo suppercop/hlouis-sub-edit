@@ -6,8 +6,11 @@ use egui::{
     Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect, Response, Role,
     Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
 };
+use std::cell::Cell;
 use std::sync::Arc;
 use theme::Palette;
+
+const MODAL_BODY_SPACING: Vec2 = Vec2::new(6.0, 5.0);
 
 /// Guard dialog shortcuts against stacked Help and child popups. Capture the popup
 /// state *before* drawing the dialog: egui may close it without consuming Escape.
@@ -27,6 +30,171 @@ struct ModalPosState {
     open_frames: u32,
     pos: Pos2,
     size: Vec2,
+    /// Body scrolls along x / y: set when the window outgrew the client area (W22).
+    scroll: [bool; 2],
+    /// Client area the position was computed for, and whether the user moved the dialog.
+    screen: Rect,
+    moved: bool,
+    /// Height of the footer row (separator + buttons) measured last frame; while the body
+    /// scrolls the footer is pinned under the scrolled part, so this is reserved for it (W22).
+    footer_h: f32,
+    /// Scrolled body content size of the last frame (lays out a body that scrolls on x only).
+    body_content: Vec2,
+    /// The body scroll area was shown during this opening (its offset is reset once per opening).
+    scroll_shown: bool,
+}
+
+/// Per-modal footer hand-off between [`show_modal_with_colors`] and the footer helpers
+/// ([`dialog_footer_buttons`], [`dialog_footer_right`], [`fast_dialog_footer_buttons_a11y`],
+/// [`fast_dialog_footer_right`]). While a modal body scrolls, `slot` is the strip under the
+/// scrolled part where the first footer of the body is drawn, so OK / Cancel / Help stay visible
+/// and never scroll away (W22). Every footer helper reports its height in `measured_h`.
+#[derive(Clone, Copy)]
+struct ModalFooterCtx {
+    slot: Option<Rect>,
+    /// Clip of the modal window content: the pinned footer is drawn outside the scroll clip.
+    clip: Rect,
+    measured_h: f32,
+    taken: bool,
+}
+
+thread_local! {
+    /// Active modal's footer hand-off on the UI thread (zero heap allocations, zero locks).
+    static MODAL_FOOTER: Cell<Option<ModalFooterCtx>> = const { Cell::new(None) };
+}
+
+/// Restores the enclosing modal's footer hand-off on drop (panic-safe for stacked sub-modals).
+struct FooterCtxGuard {
+    outer: Option<ModalFooterCtx>,
+}
+
+impl FooterCtxGuard {
+    fn enter() -> Self {
+        let outer = MODAL_FOOTER.replace(Some(ModalFooterCtx {
+            slot: None,
+            clip: Rect::EVERYTHING,
+            measured_h: 0.0,
+            taken: false,
+        }));
+        Self { outer }
+    }
+
+    fn measured_h() -> f32 {
+        MODAL_FOOTER
+            .get()
+            .filter(|f| f.taken)
+            .map_or(0.0, |f| f.measured_h)
+    }
+}
+
+impl Drop for FooterCtxGuard {
+    fn drop(&mut self) {
+        MODAL_FOOTER.set(self.outer);
+    }
+}
+
+/// Runs a footer helper's body: pinned into the modal's footer slot while the modal body
+/// scrolls, inline otherwise. Either way the footer height is reported to the modal.
+#[inline]
+pub fn modal_footer<R>(ui: &mut Ui, add_footer: impl FnOnce(&mut Ui) -> R) -> R {
+    let Some(mut fctx) = MODAL_FOOTER.get() else {
+        return add_footer(ui);
+    };
+    if fctx.taken {
+        return add_footer(ui);
+    }
+    fctx.taken = true;
+    MODAL_FOOTER.set(Some(fctx));
+    let out = if let Some(slot) = fctx.slot {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_clip_rect(fctx.clip);
+        let out = add_footer(&mut child);
+        fctx.measured_h = (child.min_rect().bottom() - slot.top()).max(0.0);
+        out
+    } else {
+        let top = ui.cursor().top();
+        let out = add_footer(ui);
+        fctx.measured_h = (ui.min_rect().bottom() - top).max(0.0);
+        out
+    };
+    MODAL_FOOTER.set(Some(fctx));
+    out
+}
+
+/// Turns body scrolling on along an axis when the window outgrew `max_win` on it, and off
+/// again once the scrolled content fits the body (e.g. the app window was enlarged).
+/// `footer_h` is the pinned footer's height: while the body scrolls the content must fit
+/// `body_max` less the footer (on y) before scrolling turns off again.
+fn next_body_scroll(
+    scroll: [bool; 2],
+    win_size: Vec2,
+    max_win: Vec2,
+    body_content: Option<Vec2>,
+    body_max: Vec2,
+    footer_h: f32,
+    bar: f32,
+) -> [bool; 2] {
+    let mut next = scroll;
+    let room = Vec2::new(body_max.x, (body_max.y - footer_h).max(1.0));
+    for d in 0..2 {
+        if win_size[d] > max_win[d] + 0.5 {
+            next[d] = true;
+        } else if let Some(content) = body_content
+            && scroll[d]
+            && content[d] + 0.5 < room[d]
+        {
+            next[d] = false;
+        }
+    }
+    // An x-only scroll area adds a horizontal scrollbar of height `bar`: if content + bar no
+    // longer fits `room.y`, enable vertical scrolling too instead of clipping the bottom.
+    if next[0]
+        && !next[1]
+        && let Some(content) = body_content
+        && content.y + bar > room.y + 0.5
+    {
+        next[1] = true;
+    }
+    next
+}
+
+fn client_rect_id() -> Id {
+    Id::unique("hlouis_modal_client_rect")
+}
+
+/// Records the part of the window that floating dialogs and menus may use: the area under the
+/// app's own caption bar (W22 K2). The shell calls this once per frame before any dialog shows.
+/// Without a record (tests, other hosts) [`client_rect`] falls back to the whole content rect.
+pub fn set_client_rect(ctx: &egui::Context, rect: Rect) {
+    let id = client_rect_id();
+    ctx.data_mut(|d| {
+        if d.get_temp::<Rect>(id) != Some(rect) {
+            d.insert_temp(id, rect);
+        }
+    });
+}
+
+/// The rect floating dialogs and menus must stay inside: the window content area minus the
+/// app's own caption bar (see [`set_client_rect`]). Dialog X buttons, footers and menus placed
+/// here never land on the caption bar, whose min / max / close buttons take the click natively.
+#[must_use]
+pub fn client_rect(ctx: &egui::Context) -> Rect {
+    let content = ctx.content_rect();
+    match ctx.data(|d| d.get_temp::<Rect>(client_rect_id())) {
+        Some(r) if r.is_finite() => {
+            let r = r.intersect(content);
+            if r.width() > 0.0 && r.height() > 0.0 {
+                r
+            } else {
+                content
+            }
+        }
+        _ => content,
+    }
 }
 
 /// Clamps a floating window's top-left corner within `screen`.
@@ -387,11 +555,22 @@ fn load_modal_pos_state(
         open_frames: 0,
         pos: clamped_default,
         size: init_size,
+        scroll: [false; 2],
+        screen: Rect::NOTHING,
+        moved: false,
+        footer_h: 0.0,
+        body_content: Vec2::ZERO,
+        scroll_shown: false,
     });
     if is_new_open {
         pos_state.open_frames = 0;
         pos_state.pos = clamped_default;
         pos_state.size = init_size;
+        pos_state.scroll = [false; 2];
+        pos_state.moved = false;
+        pos_state.footer_h = 0.0;
+        pos_state.body_content = Vec2::ZERO;
+        pos_state.scroll_shown = false;
     } else {
         pos_state.open_frames = pos_state.open_frames.saturating_add(1);
     }
@@ -420,6 +599,165 @@ fn compute_modal_layout(
     (max_win, eff_min, init_size, clamped_default)
 }
 
+/// Modal body with the shared spacing. A body taller or wider than the client area scrolls
+/// instead of running off the window, so no control is ever out of reach (W22). Only a body
+/// that overflowed scrolls; one that fits lays out exactly as before. While it scrolls:
+/// - the footer row (OK / Cancel / Help) is pinned under the scrolled part, never scrolled away;
+/// - the scroll bar is a solid bar beside the content, so it never covers a control;
+/// - the offset starts at the top on each opening (`reset_offset`).
+///
+/// Returns the body result and, when it scrolled, the scrolled content size.
+fn show_modal_body<R>(
+    ui: &mut Ui,
+    scroll: [bool; 2],
+    body_max: Vec2,
+    pos_state: &mut ModalPosState,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, Option<Vec2>) {
+    Frame::NONE
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            let spacing = ui.spacing_mut();
+            spacing.button_padding = Vec2::new(10.0, 4.0);
+            spacing.item_spacing = MODAL_BODY_SPACING;
+            spacing.interact_size = Vec2::new(26.0, 22.0);
+            let top_left = ui.cursor().min;
+            if !(scroll[0] || scroll[1]) {
+                let out = add_contents(ui);
+                let measured_footer = MODAL_FOOTER
+                    .get()
+                    .filter(|f| f.taken)
+                    .map_or(0.0, |f| f.measured_h);
+                let used = (ui.min_rect().max - top_left).max(Vec2::ZERO);
+                // Seed `body_content` before scrolling starts so an x-only scroll area does not
+                // collapse `view_h` to 0 on its first frame and draw the footer over the top row.
+                pos_state.body_content = Vec2::new(used.x, (used.y - measured_footer).max(0.0));
+                return (out, None);
+            }
+            let footer_gap = if pos_state.footer_h > 0.0 {
+                ui.spacing().item_spacing.y
+            } else {
+                0.0
+            };
+            let footer_h = pos_state.footer_h;
+            let scroll_room = (body_max.y - footer_h - footer_gap).max(1.0);
+            let view_w = ui.available_width().min(body_max.x).max(1.0);
+            let inner_style = ui.spacing().scroll;
+            let solid = egui::style::ScrollStyle::solid();
+            let bar = solid.allocated_width();
+            let view_h = if scroll[1] {
+                scroll_room
+            } else {
+                // Scrolls on x only: as tall as the content (and the bar) last frame.
+                (pos_state.body_content.y + bar).min(scroll_room).max(1.0)
+            };
+            let slot = Rect::from_min_size(
+                Pos2::new(top_left.x, top_left.y + view_h + footer_gap),
+                Vec2::new(view_w, footer_h.max(1.0)),
+            );
+            let clip = ui.clip_rect();
+            MODAL_FOOTER.set(Some(ModalFooterCtx {
+                slot: Some(slot),
+                clip,
+                measured_h: 0.0,
+                taken: false,
+            }));
+            ui.spacing_mut().scroll = solid;
+            let mut area = egui::ScrollArea::new(scroll)
+                .id_salt("hlouis_modal_body")
+                .auto_shrink([false, false])
+                .min_scrolled_width(view_w)
+                .max_width(view_w)
+                .min_scrolled_height(view_h)
+                .max_height(view_h);
+            if !pos_state.scroll_shown {
+                area = area.scroll_offset(Vec2::ZERO);
+                pos_state.scroll_shown = true;
+            }
+            let out = area.show(ui, |ui| {
+                // Nested scroll areas keep the app's own scroll style.
+                ui.spacing_mut().scroll = inner_style;
+                add_contents(ui)
+            });
+            ui.spacing_mut().scroll = inner_style;
+            // Reserve the pinned footer's strip in the window (drawn into `slot` above).
+            let measured = MODAL_FOOTER
+                .get()
+                .filter(|f| f.taken)
+                .map_or(0.0, |f| f.measured_h);
+            if measured > 0.0 {
+                // ScrollArea can settle to less than its reserved viewport. Include the footer at its actual position, not relative to the settled scroll area.
+                ui.advance_cursor_after_rect(Rect::from_min_size(
+                    slot.min,
+                    Vec2::new(view_w, measured),
+                ));
+            }
+            (out.inner, Some(out.content_size))
+        })
+        .inner
+}
+
+impl ModalPosState {
+    fn record_body_layout(
+        &mut self,
+        actual_size: Vec2,
+        max_win: Vec2,
+        body_max: Vec2,
+        body_content: Option<Vec2>,
+        footer_h: f32,
+    ) -> bool {
+        let mut repaint = false;
+        // Ignore egui's opening auto-size pass, before the initial width is clamped.
+        if self.open_frames >= 1 {
+            let footer_reserve = if footer_h > 0.0 {
+                footer_h + MODAL_BODY_SPACING.y
+            } else {
+                0.0
+            };
+            let next_scroll = next_body_scroll(
+                self.scroll,
+                actual_size,
+                max_win,
+                body_content,
+                body_max,
+                footer_reserve,
+                egui::style::ScrollStyle::solid().allocated_width(),
+            );
+            repaint = next_scroll != self.scroll;
+            self.scroll = next_scroll;
+        }
+        if (self.footer_h - footer_h).abs() > 0.25 {
+            self.footer_h = footer_h;
+            repaint = true;
+        }
+        if let Some(content) = body_content {
+            self.body_content = content;
+        }
+        repaint
+    }
+}
+
+fn initial_modal_position(
+    state: &mut ModalPosState,
+    screen: Rect,
+    has_screen: bool,
+    min_size: Vec2,
+    max_size: Vec2,
+    ppp: f32,
+) -> (Pos2, Vec2) {
+    let size = state.size.max(min_size).min(max_size);
+    if has_screen {
+        // Keep a moved dialog in place; recenter untouched dialogs on maximise/restore.
+        if !state.moved && state.open_frames > 0 && state.screen != screen {
+            state.pos = screen.center() - size * 0.5;
+        }
+        // A minimised client is empty; retain the last real client until restore.
+        state.screen = screen;
+    }
+    let pos = clamp_window_pos(screen, state.pos, size);
+    (Pos2::new(snap_px(pos.x, ppp), snap_px(pos.y, ppp)), size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -438,12 +776,13 @@ fn show_modal_with_colors<R>(
     header_accent: Color32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (Option<R>, bool) {
-    let screen = ctx.content_rect();
-    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
-
-    if has_screen {
-        paint_modal_backdrop(ctx, id, screen, is_light);
+    // The backdrop shields the whole window; the dialog itself stays under the caption bar.
+    let full = ctx.content_rect();
+    if full.is_finite() && full.width() > 0.0 && full.height() > 0.0 {
+        paint_modal_backdrop(ctx, id, full, is_light);
     }
+    let screen = client_rect(ctx);
+    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
 
     let ppp = ctx.pixels_per_point();
     let (max_win, eff_min, init_size, clamped_default) =
@@ -451,16 +790,25 @@ fn show_modal_with_colors<R>(
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
     let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
-    let clamp_size = pos_state.size.max(eff_min).min(max_win);
-    let raw_win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
-    let win_pos = Pos2::new(snap_px(raw_win_pos.x, ppp), snap_px(raw_win_pos.y, ppp));
+    let (win_pos, clamp_size) =
+        initial_modal_position(&mut pos_state, screen, has_screen, eff_min, max_win, ppp);
 
     let frame = build_modal_window_frame(ctx, is_light, dialog_bg, border_col);
+    // egui's Resize bounds are for the area inside the window frame. Geometry checks
+    // below use the outer frame, so account for the stroke on both sides.
+    let chrome = Vec2::splat(frame.stroke.width * 2.0);
+    let init_inner = (init_size - chrome).max(Vec2::splat(1.0));
 
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
     let clamp_initial_width = !resizable || pos_state.open_frames <= 1;
     let min_bar_width = eff_min.x.max(180.0_f32.min(init_size.x));
+    let mut body_max = Vec2::ZERO;
+    let scroll = pos_state.scroll;
+    let mut body_content: Option<Vec2> = None;
+    // Footer hand-off for this modal; a modal shown inside another modal's body (a stacked
+    // sub-dialog) saves and restores the outer one's via RAII drop guard.
+    let footer_guard = FooterCtxGuard::enter();
 
     let mut win = egui::Window::new(title)
         .id(id)
@@ -470,11 +818,14 @@ fn show_modal_with_colors<R>(
         .movable(false)
         .order(Order::Foreground)
         .current_pos(win_pos)
-        .default_size(init_size)
-        .max_size(max_win)
+        .default_size(init_inner)
+        .max_size((max_win - chrome).max(Vec2::splat(1.0)))
         .frame(frame);
+    if has_screen {
+        win = win.constrain_to(screen);
+    }
     if eff_min.x > 0.0 || eff_min.y > 0.0 {
-        win = win.min_size(eff_min);
+        win = win.min_size((eff_min - chrome).max(Vec2::ZERO));
     }
     let win_resp = win.show(ctx, |ui| {
         ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
@@ -482,7 +833,7 @@ fn show_modal_with_colors<R>(
         // egui measuring the narrowest content when a resize drag starts: widening it to the
         // default width made fill-width content report that width as its minimum.
         if clamp_initial_width {
-            ui.set_max_width(init_size.x);
+            ui.set_max_width(init_inner.x);
         }
 
         let (x_hit, bar_drag) = paint_modal_title_bar(
@@ -490,7 +841,7 @@ fn show_modal_with_colors<R>(
             id,
             title,
             close_label,
-            init_size.x,
+            init_inner.x,
             min_bar_width,
             clamp_initial_width,
             header_bg,
@@ -502,17 +853,16 @@ fn show_modal_with_colors<R>(
         closed_x = x_hit;
         drag_delta = bar_drag;
 
-        Frame::NONE
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                let spacing = ui.spacing_mut();
-                spacing.button_padding = Vec2::new(10.0, 4.0);
-                spacing.item_spacing = Vec2::new(6.0, 5.0);
-                spacing.interact_size = Vec2::new(26.0, 22.0);
-                add_contents(ui)
-            })
-            .inner
+        // The cursor includes title-to-body spacing, unlike the painted title height.
+        // Subtract it as well as the body margins and window stroke before sizing the scroll area.
+        let title_chrome = ui.cursor().top() - ui.min_rect().top();
+        body_max = (max_win - Vec2::new(22.0, title_chrome + 22.0)).max(Vec2::splat(1.0));
+        let (out, content) = show_modal_body(ui, scroll, body_max, &mut pos_state, add_contents);
+        body_content = content;
+        out
     });
+    let footer_h = FooterCtxGuard::measured_h();
+    drop(footer_guard);
 
     if closed_x {
         ctx.data_mut(|d| d.remove::<ModalPosState>(pos_id));
@@ -521,8 +871,14 @@ fn show_modal_with_colors<R>(
             .as_ref()
             .map_or(clamp_size, |r| r.response.rect.size().max(Vec2::splat(1.0)));
         pos_state.last_pass = cur_pass;
-        pos_state.size = actual_size;
-        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, actual_size);
+        if pos_state.record_body_layout(actual_size, max_win, body_max, body_content, footer_h) {
+            ctx.request_repaint();
+        }
+        if has_screen {
+            pos_state.size = actual_size;
+            pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, actual_size);
+        }
+        pos_state.moved |= drag_delta != Vec2::ZERO;
         ctx.data_mut(|d| d.insert_temp(pos_id, pos_state));
     }
 
@@ -633,34 +989,39 @@ pub fn fast_dialog_button(
 /// Renders a horizontal separator followed by a bottom-right aligned horizontal button strip
 /// (`[OK] [Cancel] [Help]` left-to-right anchored at the dialog's right edge).
 pub fn dialog_footer_right<R>(ui: &mut Ui, add_buttons: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let avail = ui.available_width().max(180.0);
-    let cache_id = ui.scope_id().with("dlg_footer_strip_w");
-    let cached_w = ui.ctx().data(|d| d.get_temp::<f32>(cache_id));
-    let strip_w = cached_w
-        .unwrap_or_else(|| (avail * 0.4).clamp(78.0, 220.0))
-        .min(avail);
-    let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
-    let outer =
-        ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(strip_w, 27.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let ret = add_buttons(ui);
-                    (ret, ui.min_rect().width().max(78.0))
-                },
-            )
-            .inner
-        });
-    let (ret, actual_w) = outer.inner;
-    if cached_w.is_none_or(|prev| (prev - actual_w).abs() > 0.5) {
-        ui.ctx().data_mut(|d| d.insert_temp(cache_id, actual_w));
-        ui.ctx().request_repaint();
-    }
-    ret
+    modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let avail = ui.available_width().max(180.0);
+        let cache_id = ui.scope_id().with("dlg_footer_strip_w");
+        let cached_w = ui.ctx().data(|d| d.get_temp::<f32>(cache_id));
+        let strip_w = cached_w
+            .unwrap_or_else(|| (avail * 0.4).clamp(78.0, 220.0))
+            .min(avail);
+        let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
+        let outer = ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 27.0),
+            Layout::top_down(Align::Max),
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(strip_w, 27.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let ret = add_buttons(ui);
+                        (ret, ui.min_rect().width().max(78.0))
+                    },
+                )
+                .inner
+            },
+        );
+        let (ret, actual_w) = outer.inner;
+        if cached_w.is_none_or(|prev| (prev - actual_w).abs() > 0.5) {
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, actual_w));
+            ui.ctx().request_repaint();
+        }
+        ret
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -710,63 +1071,66 @@ pub fn dialog_footer_buttons<const N: usize>(
     ui: &mut Ui,
     buttons: [(&str, bool, bool); N],
 ) -> [bool; N] {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let avail = ui.available_width().max(78.0);
-    let font = TextStyle::Button.resolve(ui.style());
-    let pad_x = ui.spacing().button_padding.x * 2.0;
-    let gap = ui.spacing().item_spacing.x;
-    let sig = footer_buttons_sig(&buttons, ui.ctx().pixels_per_point(), &font, pad_x, gap);
-    let cache_id = ui.scope_id().with("dlg_footer_btn_w");
-    let strip_w = if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedFooterStrip>(cache_id))
-        && cached.sig == sig
-    {
-        cached.strip_w
-    } else {
-        let mut measured = 0.0_f32;
-        ui.fonts_mut(|f| {
-            for (idx, (label, _, _)) in buttons.iter().enumerate() {
-                if idx > 0 {
-                    measured += gap;
+    modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let avail = ui.available_width().max(78.0);
+        let font = TextStyle::Button.resolve(ui.style());
+        let pad_x = ui.spacing().button_padding.x * 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let sig = footer_buttons_sig(&buttons, ui.ctx().pixels_per_point(), &font, pad_x, gap);
+        let cache_id = ui.scope_id().with("dlg_footer_btn_w");
+        let strip_w = if let Some(cached) =
+            ui.ctx().data(|d| d.get_temp::<CachedFooterStrip>(cache_id))
+            && cached.sig == sig
+        {
+            cached.strip_w
+        } else {
+            let mut measured = 0.0_f32;
+            ui.fonts_mut(|f| {
+                for (idx, (label, _, _)) in buttons.iter().enumerate() {
+                    if idx > 0 {
+                        measured += gap;
+                    }
+                    let text_w = f
+                        .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    measured += (text_w + pad_x).max(78.0);
                 }
-                let text_w = f
-                    .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x;
-                measured += (text_w + pad_x).max(78.0);
-            }
-        });
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                cache_id,
-                CachedFooterStrip {
-                    sig,
-                    strip_w: measured,
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    CachedFooterStrip {
+                        sig,
+                        strip_w: measured,
+                    },
+                );
+            });
+            measured
+        };
+        // Keep a single right-aligned row when it fits, otherwise wrap instead of
+        // letting trailing actions (notably VI mismatch) spill outside the dialog.
+        let wrap = strip_w > avail;
+        let strip_w = strip_w.min(avail);
+        let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
+        let mut clicked = [false; N];
+        ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(strip_w, 27.0),
+                Layout::left_to_right(Align::Center).with_main_wrap(wrap),
+                |ui| {
+                    for (idx, (label, enabled, is_primary)) in buttons.iter().enumerate() {
+                        clicked[idx] =
+                            dialog_button_enabled(ui, *enabled, label, *is_primary).clicked();
+                    }
                 },
             );
         });
-        measured
-    };
-    // Keep a single right-aligned row when it fits, otherwise wrap instead of
-    // letting trailing actions (notably VI mismatch) spill outside the dialog.
-    let wrap = strip_w > avail;
-    let strip_w = strip_w.min(avail);
-    let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
-    let mut clicked = [false; N];
-    ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(strip_w, 27.0),
-            Layout::left_to_right(Align::Center).with_main_wrap(wrap),
-            |ui| {
-                for (idx, (label, enabled, is_primary)) in buttons.iter().enumerate() {
-                    clicked[idx] =
-                        dialog_button_enabled(ui, *enabled, label, *is_primary).clicked();
-                }
-            },
-        );
-    });
-    clicked
+        clicked
+    })
 }
 
 /// Zero-child-`Ui` right-aligned footer strip for Criterion-guarded dialogs (`[galley, enabled, primary]`).
@@ -776,45 +1140,47 @@ pub fn fast_dialog_footer_buttons_a11y<const N: usize>(
     a11y: bool,
     buttons: [(&Arc<egui::Galley>, bool, bool); N],
 ) -> [bool; N] {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let pad = ui.spacing().button_padding;
-    let pad_x = pad.x * 2.0;
-    let pad_y = pad.y * 2.0;
-    let gap = ui.spacing().item_spacing.x;
-    let mut widths = [0.0_f32; N];
-    let mut strip_w = 0.0_f32;
-    let mut btn_h = 25.0_f32;
-    for (idx, (galley, _, _)) in buttons.iter().enumerate() {
-        if idx > 0 {
-            strip_w += gap;
+    modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let pad = ui.spacing().button_padding;
+        let pad_x = pad.x * 2.0;
+        let pad_y = pad.y * 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let mut widths = [0.0_f32; N];
+        let mut strip_w = 0.0_f32;
+        let mut btn_h = 25.0_f32;
+        for (idx, (galley, _, _)) in buttons.iter().enumerate() {
+            if idx > 0 {
+                strip_w += gap;
+            }
+            let bw = (galley.size().x + pad_x).max(78.0);
+            widths[idx] = bw;
+            strip_w += bw;
+            btn_h = btn_h.max(galley.size().y + pad_y);
         }
-        let bw = (galley.size().x + pad_x).max(78.0);
-        widths[idx] = bw;
-        strip_w += bw;
-        btn_h = btn_h.max(galley.size().y + pad_y);
-    }
-    let row_h = btn_h.max(27.0);
-    let avail = if ui.is_sizing_pass() {
-        strip_w
-    } else {
-        ui.available_width().max(strip_w)
-    };
-    let (_, strip) = ui.allocate_space(Vec2::new(avail, row_h));
-    let mut x = (strip.right() - strip_w).max(strip.left());
-    let top = strip.center().y - btn_h * 0.5;
-    let mut clicked = [false; N];
-    for (idx, (galley, enabled, is_primary)) in buttons.iter().enumerate() {
-        let bw = widths[idx];
-        let btn_rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, btn_h));
-        let id = ui.auto_id_with(idx);
-        clicked[idx] =
-            fast_dialog_button_in_rect(ui, btn_rect, id, *enabled, galley, *is_primary, a11y)
-                .clicked();
-        x += bw + gap;
-    }
-    clicked
+        let row_h = btn_h.max(27.0);
+        let avail = if ui.is_sizing_pass() {
+            strip_w
+        } else {
+            ui.available_width().max(strip_w)
+        };
+        let (_, strip) = ui.allocate_space(Vec2::new(avail, row_h));
+        let mut x = (strip.right() - strip_w).max(strip.left());
+        let top = strip.center().y - btn_h * 0.5;
+        let mut clicked = [false; N];
+        for (idx, (galley, enabled, is_primary)) in buttons.iter().enumerate() {
+            let bw = widths[idx];
+            let btn_rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, btn_h));
+            let id = ui.auto_id_with(idx);
+            clicked[idx] =
+                fast_dialog_button_in_rect(ui, btn_rect, id, *enabled, galley, *is_primary, a11y)
+                    .clicked();
+            x += bw + gap;
+        }
+        clicked
+    })
 }
 
 /// Zero-allocation right-aligned footer for Criterion-guarded dialogs whose button labels are
@@ -825,31 +1191,33 @@ pub fn fast_dialog_footer_right<R>(
     galleys: &[&Arc<egui::Galley>],
     add_buttons: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let pad_x = ui.spacing().button_padding.x * 2.0;
-    let gap = ui.spacing().item_spacing.x;
-    let mut strip_w = 0.0_f32;
-    for (idx, galley) in galleys.iter().enumerate() {
-        if idx > 0 {
-            strip_w += gap;
+    modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let pad_x = ui.spacing().button_padding.x * 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let mut strip_w = 0.0_f32;
+        for (idx, galley) in galleys.iter().enumerate() {
+            if idx > 0 {
+                strip_w += gap;
+            }
+            strip_w += (galley.size().x + pad_x).max(78.0);
         }
-        strip_w += (galley.size().x + pad_x).max(78.0);
-    }
-    let avail = if ui.is_sizing_pass() {
-        strip_w
-    } else {
-        ui.available_width()
-    };
-    ui.horizontal(|ui| {
-        let lead = (avail - strip_w).max(0.0);
-        if lead > 0.0 {
-            ui.add_space(lead);
-        }
-        add_buttons(ui)
+        let avail = if ui.is_sizing_pass() {
+            strip_w
+        } else {
+            ui.available_width()
+        };
+        ui.horizontal(|ui| {
+            let lead = (avail - strip_w).max(0.0);
+            if lead > 0.0 {
+                ui.add_space(lead);
+            }
+            add_buttons(ui)
+        })
+        .inner
     })
-    .inner
 }
 
 /// Sunken bordered list/description/log box matching Aegisub 3.5.1 / Windows 11 inset panels.

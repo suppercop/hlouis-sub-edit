@@ -2,7 +2,7 @@ use super::*;
 use ass_core::{AssEvent, AssTime};
 use audio_peaks::PeakBucket;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use theme::BaseTheme;
 use timing_controller::SpeechSegment;
 
@@ -1298,6 +1298,21 @@ fn assert_subtitle_and_video_menu_w8_structure(harness: &mut Harness<'_>) {
     assert!(harness.query_by_label("Zoom 100%").is_none());
     assert!(harness.query_by_label("Zoom 150%").is_none());
     assert!(harness.query_by_label("Zoom 200%").is_none());
+    // W22 [UPGRADE]: like Aegisub, the video-dependent items are greyed out without video.
+    for label in [
+        "Close Video",
+        "Show Video Details",
+        "Jump to...",
+        "Jump Video to Start",
+        "Jump Video to End",
+        "Align Subtitle to Video",
+        "Check YCbCr Matrix...",
+    ] {
+        assert!(
+            harness.get_by_label(label).accesskit_node().is_disabled(),
+            "`{label}` must be disabled without video"
+        );
+    }
     harness.key_press(Key::Escape);
     harness.run();
 }
@@ -7715,4 +7730,117 @@ fn w19_p2_glue_storage_style_update_error_uses_active_locale_catalog() {
         Some(expected_vi.as_str()),
         "CommitStorageEdit must pass active catalog to try_update_storage_style_localized"
     );
+}
+
+/// W22: without video loaded, standalone shell video-requiring commands must not mutate the
+/// script or open video-only dialogs (placeholder details like TV.709 must never leak), and
+/// toolbar enabled state must match the Video menu.
+#[test]
+fn w22_ycbcr_check_without_video_reports_no_video_and_opens_no_prompt() {
+    use crate::toolbar::{ToolbarContextFlags, ToolbarIcon};
+
+    let script = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n\
+         Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Second\n",
+    )
+    .value;
+    let mut shell = AppShell::new(script);
+    assert!(!shell.hosted_by_app_core);
+    assert!(shell.playback.is_none());
+    shell.doc.set_selection(Some(0), &[0]);
+    let before = ass_core::serialize_ass(shell.doc.script());
+    for cmd in [
+        "video/ycbcr_check",
+        "video/align",
+        "video/details",
+        "video/jump",
+        "edit/line/split/video",
+    ] {
+        shell.status_message.clear();
+        shell.dialogs.open = None;
+        shell.execute_command(cmd);
+        assert_eq!(
+            shell.dialogs.open, None,
+            "`{cmd}` must not open a dialog without video"
+        );
+        assert_eq!(
+            shell.status_message, "No video loaded",
+            "`{cmd}` must report missing video"
+        );
+        assert_eq!(
+            ass_core::serialize_ass(shell.doc.script()),
+            before,
+            "`{cmd}` must not modify script without video"
+        );
+    }
+
+    // Toolbar JumpTo matches Video -> Jump to... enabled state.
+    let no_vid_flags = ToolbarContextFlags {
+        can_undo: false,
+        can_redo: false,
+        has_video: false,
+        has_keyframes: false,
+        has_active_line: true,
+        spellcheck_enabled: false,
+        hide_overrides_mode: 1,
+        target_second: false,
+    };
+    let (no_vid_disabled, _) = no_vid_flags.disabled_and_active_masks();
+    assert_ne!(
+        no_vid_disabled & (1 << ToolbarIcon::JumpTo as u32),
+        0,
+        "Toolbar JumpTo must be disabled without video"
+    );
+    let with_vid_flags = ToolbarContextFlags {
+        has_video: true,
+        ..no_vid_flags
+    };
+    let (with_vid_disabled, _) = with_vid_flags.disabled_and_active_masks();
+    assert_eq!(
+        with_vid_disabled & (1 << ToolbarIcon::JumpTo as u32),
+        0,
+        "Toolbar JumpTo must be enabled with video"
+    );
+}
+
+/// W22: once video is attached, video-dependent Video menu items become enabled again.
+#[test]
+fn w22_video_menu_items_re_enable_when_video_attached() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let script = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n",
+    )
+    .value;
+    let mut shell = AppShell::new(script);
+    shell.doc.set_selection(Some(0), &[0]);
+    let tc = keyframes::Timecodes::from_cfr(24, 1).expect("cfr");
+    shell.attach_video(tc, 240, vec![0], 1280, 720);
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    harness.run();
+    harness.get_by_label("Video").click();
+    harness.run();
+    for label in [
+        "Align Subtitle to Video",
+        "Check YCbCr Matrix...",
+        "Show Video Details",
+        "Jump to...",
+    ] {
+        assert!(
+            !harness.get_by_label(label).accesskit_node().is_disabled(),
+            "`{label}` must be enabled with video"
+        );
+    }
 }

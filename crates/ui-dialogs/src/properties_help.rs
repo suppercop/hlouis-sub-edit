@@ -22,6 +22,8 @@ pub enum HelpTopic {
     FontsCollector,
     Export,
     StylesManager,
+    StyleEditor,
+    Hotkeys,
     StylingAssistant,
     TranslationAssistant,
     ResampleResolution,
@@ -184,6 +186,20 @@ const WRAP_STYLES: [(u8, &str, &str); 4] = [
     ),
 ];
 
+/// Marks a widget completely outside its vertical scroll viewport as hidden with zero-area bounds
+/// in AccessKit so off-screen scrolled controls never report coordinates over the pinned footer or
+/// outside the dialog frame (W22 G2). Horizontal overflow and visible controls are untouched.
+#[inline]
+fn clip_offscreen_scroll_a11y(ui: &Ui, resp: &egui::Response) {
+    let clip = ui.clip_rect();
+    if resp.rect.max.y <= clip.min.y || resp.rect.min.y >= clip.max.y {
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_hidden();
+            node.set_bounds(egui::accesskit::Rect::default());
+        });
+    }
+}
+
 /// Renders the Aegisub 3.5.1 Script Properties dialog.
 #[allow(clippy::too_many_lines)]
 pub fn show_properties_dialog(
@@ -195,260 +211,323 @@ pub fn show_properties_dialog(
 ) -> Option<DialogAction> {
     let mut out = None;
 
-    // 1. Script section (all 8 Aegisub Script Info fields)
-    cyber_card(
-        ui,
-        palette,
-        catalog.get("dlg-props-section-script").unwrap_or("Script"),
-        |ui| {
-            let field_w = (ui.available_width() - 120.0).clamp(240.0, 340.0);
-            egui::Grid::new("props_script_fields_grid")
-                .num_columns(2)
-                .spacing([10.0, 5.0])
-                .show(ui, |ui| {
-                    let rows: [(&str, &str, &mut String); 8] = [
-                        ("dlg-props-script-title", "Title:", &mut d.title),
-                        (
-                            "dlg-props-original-script",
-                            "Original script:",
-                            &mut extra.original_script,
-                        ),
-                        (
-                            "dlg-props-translation",
-                            "Translation:",
-                            &mut extra.translation,
-                        ),
-                        ("dlg-props-editing", "Editing:", &mut extra.editing),
-                        ("dlg-props-timing", "Timing:", &mut extra.timing),
-                        (
-                            "dlg-props-synch-point",
-                            "Synch point:",
-                            &mut extra.synch_point,
-                        ),
-                        ("dlg-props-updated-by", "Updated by:", &mut extra.updated_by),
-                        (
-                            "dlg-props-update-details",
-                            "Update details:",
-                            &mut extra.update_details,
-                        ),
-                    ];
-                    for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
-                        let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
-                        let resp = ui
-                            .add(egui::TextEdit::singleline(value).desired_width(field_w))
-                            .labelled_by(lbl.id);
-                        if idx == 0 {
-                            crate::focus_first_on_open(ui, crate::ActiveDialog::Properties, &resp);
-                        }
-                        ui.end_row();
-                    }
-                });
-        },
-    );
+    // W22 G2: keep the 3 property cards in a vertical scroll body capped to the available modal
+    // height so the status line and OK / Cancel / Help footer stay pinned inside small windows
+    // (725x485 / 840x520). Roomy windows shrink-wrap the whole form with no scrollbar.
+    let max_win_h =
+        ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).y;
+    // Title bar (30) + body margins (20) + border (2) + status slot (18) + footer (~44) + gaps (16).
+    let body_max_h = (max_win_h - 130.0).max(120.0);
 
-    ui.add_space(6.0);
-
-    // 2. Resolution section (Script PlayRes, Layout LayoutRes, YCbCr Matrix + From video buttons)
-    cyber_card(
-        ui,
-        palette,
-        catalog
-            .get("dlg-props-resolution-group")
-            .unwrap_or("Resolution"),
-        |ui| {
-            let from_video_lbl = catalog.get("dlg-props-from-video").unwrap_or("From video");
-            let vid_ready = extra.video_loaded;
-
-            egui::Grid::new("props_resolution_grid")
-                .num_columns(2)
-                .spacing([10.0, 5.0])
-                .show(ui, |ui| {
-                    ui.label(catalog.get("dlg-props-script-res").unwrap_or("Script:"));
-                    ui.horizontal(|ui| {
-                        let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(0..=16384));
-                        rx.widget_info(|| {
-                            labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
+    ScrollArea::vertical()
+        .id_salt("props_body_scroll")
+        .max_height(body_max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            // 1. Script section (all 8 Aegisub Script Info fields)
+            cyber_card(
+                ui,
+                palette,
+                catalog.get("dlg-props-section-script").unwrap_or("Script"),
+                |ui| {
+                    let field_w = (ui.available_width() - 125.0).clamp(180.0, 340.0);
+                    egui::Grid::new("props_script_fields_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 5.0])
+                        .show(ui, |ui| {
+                            let rows: [(&str, &str, &mut String); 8] = [
+                                ("dlg-props-script-title", "Title:", &mut d.title),
+                                (
+                                    "dlg-props-original-script",
+                                    "Original script:",
+                                    &mut extra.original_script,
+                                ),
+                                (
+                                    "dlg-props-translation",
+                                    "Translation:",
+                                    &mut extra.translation,
+                                ),
+                                ("dlg-props-editing", "Editing:", &mut extra.editing),
+                                ("dlg-props-timing", "Timing:", &mut extra.timing),
+                                (
+                                    "dlg-props-synch-point",
+                                    "Synch point:",
+                                    &mut extra.synch_point,
+                                ),
+                                ("dlg-props-updated-by", "Updated by:", &mut extra.updated_by),
+                                (
+                                    "dlg-props-update-details",
+                                    "Update details:",
+                                    &mut extra.update_details,
+                                ),
+                            ];
+                            for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
+                                let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
+                                let resp = ui
+                                    .add(egui::TextEdit::singleline(value).desired_width(field_w))
+                                    .labelled_by(lbl.id);
+                                if idx == 0 {
+                                    crate::focus_first_on_open(
+                                        ui,
+                                        crate::ActiveDialog::Properties,
+                                        &resp,
+                                    );
+                                }
+                                clip_offscreen_scroll_a11y(ui, &resp);
+                                ui.end_row();
+                            }
                         });
-                        ui.label("x");
-                        let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(0..=16384));
-                        ry.widget_info(|| {
-                            labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // 2. Resolution section (Script PlayRes, Layout LayoutRes, YCbCr Matrix + From video buttons)
+            cyber_card(
+                ui,
+                palette,
+                catalog
+                    .get("dlg-props-resolution-group")
+                    .unwrap_or("Resolution"),
+                |ui| {
+                    let from_video_lbl =
+                        catalog.get("dlg-props-from-video").unwrap_or("From video");
+                    let vid_ready = extra.video_loaded;
+
+                    egui::Grid::new("props_resolution_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(catalog.get("dlg-props-script-res").unwrap_or("Script:"));
+                            ui.horizontal(|ui| {
+                                let rx = ui.add(
+                                    egui::DragValue::new(&mut d.play_res_x).range(0..=16384),
+                                );
+                                rx.widget_info(|| {
+                                    labeled_drag_info(
+                                        ui.is_enabled(),
+                                        f64::from(d.play_res_x),
+                                        "PlayResX",
+                                    )
+                                });
+                                clip_offscreen_scroll_a11y(ui, &rx);
+                                ui.label("x");
+                                let ry = ui.add(
+                                    egui::DragValue::new(&mut d.play_res_y).range(0..=16384),
+                                );
+                                ry.widget_info(|| {
+                                    labeled_drag_info(
+                                        ui.is_enabled(),
+                                        f64::from(d.play_res_y),
+                                        "PlayResY",
+                                    )
+                                });
+                                clip_offscreen_scroll_a11y(ui, &ry);
+                                let btn = ui
+                                    .add_enabled(vid_ready, egui::Button::new(from_video_lbl));
+                                if btn.clicked() {
+                                    d.play_res_x = extra.video_width;
+                                    d.play_res_y = extra.video_height;
+                                }
+                                clip_offscreen_scroll_a11y(ui, &btn);
+                            });
+                            ui.end_row();
+
+                            ui.label(catalog.get("dlg-props-layout-res").unwrap_or("Layout:"));
+                            ui.horizontal(|ui| {
+                                let lx = ui.add(
+                                    egui::DragValue::new(&mut extra.layout_res_x).range(0..=16384),
+                                );
+                                lx.widget_info(|| {
+                                    labeled_drag_info(
+                                        ui.is_enabled(),
+                                        f64::from(extra.layout_res_x),
+                                        "LayoutResX",
+                                    )
+                                });
+                                clip_offscreen_scroll_a11y(ui, &lx);
+                                ui.label("x");
+                                let ly = ui.add(
+                                    egui::DragValue::new(&mut extra.layout_res_y).range(0..=16384),
+                                );
+                                ly.widget_info(|| {
+                                    labeled_drag_info(
+                                        ui.is_enabled(),
+                                        f64::from(extra.layout_res_y),
+                                        "LayoutResY",
+                                    )
+                                });
+                                clip_offscreen_scroll_a11y(ui, &ly);
+                                let btn = ui
+                                    .add_enabled(vid_ready, egui::Button::new(from_video_lbl));
+                                if btn.clicked() {
+                                    extra.layout_res_x = extra.video_width;
+                                    extra.layout_res_y = extra.video_height;
+                                }
+                                clip_offscreen_scroll_a11y(ui, &btn);
+                            });
+                            ui.end_row();
+
+                            let ycbcr_lbl = ui.label(
+                                catalog.get("dlg-props-ycbcr").unwrap_or("YCbCr Matrix:"),
+                            );
+                            ui.horizontal(|ui| {
+                                // W22 D17: "None" is the stored ASS value; show it in the UI language.
+                                let none_lbl =
+                                    catalog.get("dlg-props-ycbcr-none").unwrap_or("None");
+                                let shown = |m: &str| -> String {
+                                    if m.is_empty() || m.eq_ignore_ascii_case("None") {
+                                        none_lbl.to_owned()
+                                    } else {
+                                        m.to_owned()
+                                    }
+                                };
+                                let combo_resp = egui::ComboBox::from_id_salt("props_ycbcr_matrix")
+                                    .selected_text(shown(&d.ycbcr_matrix))
+                                    .show_ui(ui, |ui| {
+                                        for m in YCBCR_MATRICES {
+                                            ui.selectable_value(
+                                                &mut d.ycbcr_matrix,
+                                                m.to_owned(),
+                                                shown(m),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(ycbcr_lbl.id);
+                                clip_offscreen_scroll_a11y(ui, &combo_resp);
+                                let btn = ui
+                                    .add_enabled(vid_ready, egui::Button::new(from_video_lbl));
+                                if btn.clicked() {
+                                    if extra.video_ycbcr_matrix.trim().is_empty() {
+                                        "None".clone_into(&mut d.ycbcr_matrix);
+                                    } else {
+                                        d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
+                                    }
+                                }
+                                clip_offscreen_scroll_a11y(ui, &btn);
+                            });
+                            ui.end_row();
                         });
-                        if ui
-                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                            .clicked()
-                        {
-                            d.play_res_x = extra.video_width;
-                            d.play_res_y = extra.video_height;
-                        }
+
+                    let res_mismatch = extra.has_resolution_mismatch(d);
+                    let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
+                    ui.add_space(4.0);
+                    cyber_well(ui, palette, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("props_mismatch_warning_slot")
+                            .min_scrolled_height(36.0)
+                            .max_height(36.0)
+                            .show(ui, |ui| {
+                                ui.set_min_height(36.0);
+                                if res_mismatch || ycbcr_mismatch {
+                                    let mut parts = Vec::new();
+                                    if res_mismatch {
+                                        let script_res =
+                                            format!("{}x{}", d.play_res_x, d.play_res_y);
+                                        let video_res = format!(
+                                            "{}x{}",
+                                            extra.video_width, extra.video_height
+                                        );
+                                        let mut part = String::new();
+                                        if !catalog.format_into(
+                                            "dlg-props-warn-res",
+                                            &[("script", &script_res), ("video", &video_res)],
+                                            &mut part,
+                                        ) {
+                                            part = format!(
+                                                "Script resolution ({script_res}) does not match loaded video ({video_res})"
+                                            );
+                                        }
+                                        parts.push(part);
+                                    }
+                                    if ycbcr_mismatch {
+                                        let mut part = String::new();
+                                        if !catalog.format_into(
+                                            "dlg-props-warn-ycbcr",
+                                            &[
+                                                ("script", d.ycbcr_matrix.as_str()),
+                                                ("video", extra.video_ycbcr_matrix.as_str()),
+                                            ],
+                                            &mut part,
+                                        ) {
+                                            part = format!(
+                                                "YCbCr Matrix ({}) does not match loaded video ({})",
+                                                d.ycbcr_matrix, extra.video_ycbcr_matrix
+                                            );
+                                        }
+                                        parts.push(part);
+                                    }
+                                    let prefix = catalog
+                                        .get("dlg-props-warn-prefix")
+                                        .unwrap_or("Warning: ");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{prefix}{}",
+                                                parts.join("; ")
+                                            ))
+                                            .color(rgba(palette.warning))
+                                            .small(),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(properties_status_message(
+                                            extra.video_loaded,
+                                            catalog,
+                                        ))
+                                        .small()
+                                        .color(rgba(palette.text_secondary)),
+                                    );
+                                }
+                            });
                     });
-                    ui.end_row();
+                },
+            );
 
-                    ui.label(catalog.get("dlg-props-layout-res").unwrap_or("Layout:"));
-                    ui.horizontal(|ui| {
-                        let lx =
-                            ui.add(egui::DragValue::new(&mut extra.layout_res_x).range(0..=16384));
-                        lx.widget_info(|| {
-                            labeled_drag_info(
-                                ui.is_enabled(),
-                                f64::from(extra.layout_res_x),
-                                "LayoutResX",
-                            )
-                        });
-                        ui.label("x");
-                        let ly =
-                            ui.add(egui::DragValue::new(&mut extra.layout_res_y).range(0..=16384));
-                        ly.widget_info(|| {
-                            labeled_drag_info(
-                                ui.is_enabled(),
-                                f64::from(extra.layout_res_y),
-                                "LayoutResY",
-                            )
-                        });
-                        if ui
-                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                            .clicked()
-                        {
-                            extra.layout_res_x = extra.video_width;
-                            extra.layout_res_y = extra.video_height;
-                        }
-                    });
-                    ui.end_row();
+            ui.add_space(6.0);
 
-                    let ycbcr_lbl =
-                        ui.label(catalog.get("dlg-props-ycbcr").unwrap_or("YCbCr Matrix:"));
+            // 3. Options section (Wrap Style + Scale Border and Shadow)
+            cyber_card(
+                ui,
+                palette,
+                catalog
+                    .get("dlg-props-section-options")
+                    .unwrap_or("Options"),
+                |ui| {
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("props_ycbcr_matrix")
-                            .selected_text(if d.ycbcr_matrix.is_empty() {
-                                "None"
-                            } else {
-                                d.ycbcr_matrix.as_str()
-                            })
+                        let wrap_lbl = ui.label(
+                            catalog.get("dlg-props-wrap-style").unwrap_or("Wrap Style:"),
+                        );
+                        let selected_idx = usize::from(d.wrap_style.min(3));
+                        let (_, sel_key, sel_fallback) = WRAP_STYLES[selected_idx];
+                        let selected_text = catalog.get(sel_key).unwrap_or(sel_fallback);
+                        let combo_resp = egui::ComboBox::from_id_salt("props_wrap_style")
+                            .selected_text(selected_text)
+                            .width((ui.available_width() - 96.0).clamp(180.0, 320.0))
                             .show_ui(ui, |ui| {
-                                for m in YCBCR_MATRICES {
-                                    ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
+                                for (code, key, fallback) in WRAP_STYLES {
+                                    let text = catalog.get(key).unwrap_or(fallback);
+                                    ui.selectable_value(&mut d.wrap_style, code, text);
                                 }
                             })
                             .response
-                            .labelled_by(ycbcr_lbl.id);
-                        if ui
-                            .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
-                            .clicked()
-                        {
-                            if extra.video_ycbcr_matrix.trim().is_empty() {
-                                "None".clone_into(&mut d.ycbcr_matrix);
-                            } else {
-                                d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
-                            }
-                        }
+                            .labelled_by(wrap_lbl.id);
+                        clip_offscreen_scroll_a11y(ui, &combo_resp);
                     });
-                    ui.end_row();
-                });
-
-            let res_mismatch = extra.has_resolution_mismatch(d);
-            let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
-            ui.add_space(4.0);
-            cyber_well(ui, palette, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("props_mismatch_warning_slot")
-                    .min_scrolled_height(36.0)
-                    .max_height(36.0)
-                    .show(ui, |ui| {
-                        ui.set_min_height(36.0);
-                        if res_mismatch || ycbcr_mismatch {
-                            let mut parts = Vec::new();
-                            if res_mismatch {
-                                let script_res = format!("{}x{}", d.play_res_x, d.play_res_y);
-                                let video_res =
-                                    format!("{}x{}", extra.video_width, extra.video_height);
-                                let mut part = String::new();
-                                if !catalog.format_into(
-                                    "dlg-props-warn-res",
-                                    &[("script", &script_res), ("video", &video_res)],
-                                    &mut part,
-                                ) {
-                                    part = format!(
-                                        "Script resolution ({script_res}) does not match loaded video ({video_res})"
-                                    );
-                                }
-                                parts.push(part);
-                            }
-                            if ycbcr_mismatch {
-                                let mut part = String::new();
-                                if !catalog.format_into(
-                                    "dlg-props-warn-ycbcr",
-                                    &[
-                                        ("script", d.ycbcr_matrix.as_str()),
-                                        ("video", extra.video_ycbcr_matrix.as_str()),
-                                    ],
-                                    &mut part,
-                                ) {
-                                    part = format!(
-                                        "YCbCr Matrix ({}) does not match loaded video ({})",
-                                        d.ycbcr_matrix, extra.video_ycbcr_matrix
-                                    );
-                                }
-                                parts.push(part);
-                            }
-                            let prefix =
-                                catalog.get("dlg-props-warn-prefix").unwrap_or("Warning: ");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{prefix}{}", parts.join("; ")))
-                                        .color(rgba(palette.warning))
-                                        .small(),
-                                )
-                                .wrap(),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new(properties_status_message(extra.video_loaded, catalog))
-                                    .small()
-                                    .color(rgba(palette.text_secondary)),
-                            );
-                        }
-                    });
-            });
-        },
-    );
-
-    ui.add_space(6.0);
-
-    // 3. Options section (Wrap Style + Scale Border and Shadow)
-    cyber_card(
-        ui,
-        palette,
-        catalog
-            .get("dlg-props-section-options")
-            .unwrap_or("Options"),
-        |ui| {
-            ui.horizontal(|ui| {
-                let wrap_lbl =
-                    ui.label(catalog.get("dlg-props-wrap-style").unwrap_or("Wrap Style:"));
-                let selected_idx = usize::from(d.wrap_style.min(3));
-                let (_, sel_key, sel_fallback) = WRAP_STYLES[selected_idx];
-                let selected_text = catalog.get(sel_key).unwrap_or(sel_fallback);
-                egui::ComboBox::from_id_salt("props_wrap_style")
-                    .selected_text(selected_text)
-                    .width((ui.available_width() - 96.0).clamp(240.0, 320.0))
-                    .show_ui(ui, |ui| {
-                        for (code, key, fallback) in WRAP_STYLES {
-                            let text = catalog.get(key).unwrap_or(fallback);
-                            ui.selectable_value(&mut d.wrap_style, code, text);
-                        }
-                    })
-                    .response
-                    .labelled_by(wrap_lbl.id);
-            });
-            ui.add_space(3.0);
-            ui.checkbox(
-                &mut d.scaled_border_and_shadow,
-                catalog
-                    .get("dlg-props-scaled-border")
-                    .unwrap_or("Scale Border and Shadow"),
+                    ui.add_space(3.0);
+                    let chk_resp = ui.checkbox(
+                        &mut d.scaled_border_and_shadow,
+                        catalog
+                            .get("dlg-props-scaled-border")
+                            .unwrap_or("Scale Border and Shadow"),
+                    );
+                    clip_offscreen_scroll_a11y(ui, &chk_resp);
+                },
             );
-        },
-    );
+        });
 
     let valid = d.validate().is_ok();
     crate::reserved_status_slot(ui, 18.0, |ui| {
@@ -606,6 +685,43 @@ const fn help_topic_content(
                     "Double-click or press Edit to open the Style Editor for font face, size, \
                      colors & alpha, borders/shadows, alignment, and margins. Deleting an in-use \
                      style confirms before removing it.",
+                ),
+            ],
+        ),
+        HelpTopic::StyleEditor => (
+            "dlg-help-style-editor-heading",
+            "Style Editor Help",
+            &[
+                (
+                    "dlg-help-style-editor-font",
+                    "Font & Colors: Choose the font face, size, bold/italic/underline/strikeout, \
+                     and Primary/Secondary/Outline/Shadow colors with per-channel alpha \
+                     (0 = opaque, 255 = transparent).",
+                ),
+                (
+                    "dlg-help-style-editor-layout",
+                    "Layout & Preview: Adjust Left/Right/Vertical margins, \\an alignment, \
+                     outline/shadow width, border style, scale/rotation/spacing, and encoding. \
+                     Use the live preview with custom sample text and backdrop, then press Apply \
+                     or OK.",
+                ),
+            ],
+        ),
+        HelpTopic::Hotkeys => (
+            "dlg-help-hotkeys-heading",
+            "Hotkeys Editor Help",
+            &[
+                (
+                    "dlg-help-hotkeys-edit",
+                    "Editing shortcuts: Pick a context on the left or filter commands by name or \
+                     key. Select a command, press your new shortcut in the capture box, and click \
+                     Assign (conflicts are highlighted immediately), Clear, or Reset to Default.",
+                ),
+                (
+                    "dlg-help-hotkeys-import",
+                    "Migration & saving: Use Import Aegisub Hotkeys to bring in an existing \
+                     hotkey.json file. Press Apply to save without closing, OK to save and close, \
+                     or Cancel to revert unapplied edits.",
                 ),
             ],
         ),
@@ -933,18 +1049,19 @@ pub(crate) fn show_help_dialog_with_focus(
         },
     );
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let avail = ui.available_width().max(78.0);
-    let row_w = if ui.is_sizing_pass() { 78.0 } else { avail };
-    let close_resp = ui
-        .allocate_ui_with_layout(
+    let close_resp = ui_theme::modal::modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let avail = ui.available_width().max(78.0);
+        let row_w = if ui.is_sizing_pass() { 78.0 } else { avail };
+        ui.allocate_ui_with_layout(
             egui::Vec2::new(row_w, 27.0),
             egui::Layout::top_down(egui::Align::Max),
             |ui| ui_theme::dialog_button(ui, close_lbl, true),
         )
-        .inner;
+        .inner
+    });
     if focus_close {
         close_resp.request_focus();
     }

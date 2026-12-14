@@ -3087,15 +3087,27 @@ pub fn show_export_dialog_with_runners(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let enc_id = paint_galley_label_id(ui, &st.encoding_label, text_color);
+                        // W22 D17: "Local" is a stored value; show it in the UI language.
+                        let shown = |v: &'static str| -> &str {
+                            if v.eq_ignore_ascii_case("Local") {
+                                catalog.get("dlg-encoding-local").unwrap_or(v)
+                            } else {
+                                v
+                            }
+                        };
+                        let selected = EXPORT_ENCODINGS
+                            .iter()
+                            .find(|&&(d, _)| d == state.text_encoding)
+                            .map_or(state.text_encoding.as_str(), |&(d, _)| shown(d));
                         egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
-                            .selected_text(state.text_encoding.as_str())
+                            .selected_text(selected)
                             .width(210.0)
                             .show_ui(ui, |ui| {
                                 for &(display, _) in EXPORT_ENCODINGS {
                                     ui.selectable_value(
                                         &mut state.text_encoding,
                                         display.to_owned(),
-                                        display,
+                                        shown(display),
                                     );
                                 }
                             })

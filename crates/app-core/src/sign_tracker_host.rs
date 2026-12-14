@@ -452,7 +452,8 @@ pub(crate) fn estimate_blur_for_app(app: &mut EditorApp) -> Result<(), AppError>
         .shell
         .playback
         .as_ref()
-        .map_or(0, playback::PlaybackController::current_frame);
+        .ok_or_else(|| app.no_video_error())?
+        .current_frame();
     let (rgba, w, h) = capture_raw_frame_rgba(app, frame)
         .ok_or_else(|| AppError::Media("current video frame is not available".to_owned()))?;
     let vw = f64::from(w.max(1));
