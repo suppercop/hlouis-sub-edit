@@ -2085,7 +2085,8 @@ fn prefs_body_max_height(ui: &Ui, user_sized: bool) -> f32 {
     let chrome_above = (ui.max_rect().top() - area.top()).clamp(0.0, 80.0);
     // Bottom inner margin (10 pt) plus the frame stroke.
     let chrome_below = 12.0;
-    let max_win_h = ui_theme::modal::clamped_modal_max_size(ui.ctx().content_rect()).y;
+    let max_win_h =
+        ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).y;
     let cap = max_win_h - chrome_above - chrome_below - footer_h;
     cap.max(0.0)
 }

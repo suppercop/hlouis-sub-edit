@@ -3235,7 +3235,8 @@ pub fn show_subtitle_grid_with_second_sub(
         #[allow(clippy::cast_precision_loss)]
         let est_content_h = (GRID_CTX_MAIN_ROW_COUNT as f32) * GRID_CTX_ROW_HEIGHT
             + (GRID_CTX_MAIN_SEP_COUNT as f32) * GRID_CTX_SEP_HEIGHT;
-        let content_rect = ctx.content_rect();
+        // W22: under the app caption bar, not the whole window.
+        let content_rect = ui_theme::modal::client_rect(&ctx);
         let max_menu_h = (content_rect.height() - 8.0).max(GRID_CTX_ROW_HEIGHT * 2.0);
         let max_inner_h = (max_menu_h - menu_frame_margin.y).max(GRID_CTX_ROW_HEIGHT);
         let needs_scroll = est_content_h > max_inner_h;

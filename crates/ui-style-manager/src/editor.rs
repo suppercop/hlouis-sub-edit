@@ -1056,6 +1056,16 @@ fn show_preview_group(
     );
 }
 
+/// W22 D5: the cards draw their margin and stroke outside the column width they are given
+/// (measured: left +18, right +6 points). The Style Editor budgets for it, so the two columns
+/// and the footer fit the dialog instead of running past its right edge (Help button cut).
+const CARD_OVERRUN: f32 = 24.0;
+/// Modal frame around the editor body (margins and stroke). The width budget comes from the
+/// widest the dialog may be (client area less this frame), not from `available_width`: in an
+/// auto-sized window that width is last frame's content, and feeding it back made the editor
+/// creep wider frame after frame, so its buttons moved under the pointer.
+const MODAL_CHROME_W: f32 = 22.0;
+
 /// Renders the full Aegisub-style 2-column non-scrolling Style Editor dialog contents into `ui`.
 pub fn show_style_editor(
     ui: &mut Ui,
@@ -1074,10 +1084,14 @@ pub fn show_style_editor(
     let trimmed_name = state.draft.name.trim();
     let name_valid = !trimmed_name.is_empty() && !trimmed_name.contains(',');
 
-    let avail_w = ui.available_width().clamp(560.0, 720.0);
+    // W22 D5: budget the cards' overrun; the width comes from the widest the dialog may be.
+    let max_inner_w =
+        ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).x
+            - MODAL_CHROME_W;
+    let avail_w = (max_inner_w - CARD_OVERRUN).clamp(536.0, 720.0);
     let col_gap = 10.0;
-    let left_w = ((avail_w - col_gap) * 0.42).clamp(260.0, 320.0);
-    let right_w = (avail_w - col_gap - left_w).clamp(290.0, 400.0);
+    let left_w = ((avail_w - col_gap) * 0.42).clamp(250.0, 320.0);
+    let right_w = (avail_w - col_gap - left_w).clamp(276.0, 400.0);
     let script_play_res_y = script
         .script_info()
         .and_then(|s| s.get("PlayResY"))

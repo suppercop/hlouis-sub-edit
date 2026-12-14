@@ -1093,6 +1093,7 @@ fn show_side_submenu<R>(
     response.interact_rect = response.interact_rect.expand2(expand);
 
     let content_rect = ui.ctx().content_rect();
+    let client_h = ui_theme::modal::client_rect(ui.ctx()).height();
     let btn_global = ui
         .ctx()
         .layer_transform_to_global(response.layer_id)
@@ -1162,7 +1163,10 @@ fn show_side_submenu<R>(
                 // Reserve a point for pixel snapping at fractional DPI.
                 ui.set_max_width((side_w - margin - 1.0).max(0.0));
             }
-            let out = content(ui);
+            // W22 K1: a submenu taller than the client area scrolls; egui then shifts it up or
+            // down so it fits, and it can never cover the caption bar.
+            let max_h = menu_body_max_height(ui, client_h);
+            let out = menu_scroll_body(ui, max_h, content);
             let menu_rect = ui_theme::snap_rect_px(ui.min_rect(), ui.ctx().pixels_per_point());
             ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, pal, 3, 4.0);
             out
@@ -1307,12 +1311,49 @@ fn styled_submenu_button(
     styled_submenu_button_w(ui, pal, tex_id, icon, label, enabled, None, add_contents);
 }
 
-fn wrap_top_menu_popup(ui: &mut Ui, pal: &theme::Palette, add_contents: impl FnOnce(&mut Ui)) {
+/// Height a menu popup body may use so the popup frame stays inside `space` (W22 K1).
+#[inline]
+fn menu_body_max_height(ui: &Ui, space: f32) -> f32 {
+    let margin = Frame::menu(ui.style()).total_margin().sum().y;
+    (space - margin).max(ui.spacing().interact_size.y * 2.0)
+}
+
+/// Menu body that scrolls when it is taller than `max_h`, so every item stays reachable in a
+/// short window instead of being cut at the window bottom (W22 K1).
+#[inline]
+fn menu_scroll_body<R>(ui: &mut Ui, max_h: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt("hlouis_menu_scroll")
+        // Wheel and scroll bar only: a press on a menu item must stay a click, never a drag.
+        .scroll_source(egui::containers::scroll_area::ScrollSource {
+            scroll_bar: true,
+            drag: egui::containers::scroll_area::DragScroll::Never,
+            mouse_wheel: true,
+        })
+        .max_height(max_h)
+        // The popup area's first (sizing) pass caps the available height at egui's default area
+        // size (400 pt); later frames reuse that size. Without this floor a tall menu in a large
+        // window stayed 400 pt high and its lower items sat outside the clip (clicks missed).
+        // `auto_shrink` still fits a short menu to its content.
+        .min_scrolled_height(max_h)
+        .auto_shrink([true, true])
+        .show(ui, add_contents)
+        .inner
+}
+
+/// `space_below` is the height from the menu bar bottom to the bottom of the client area.
+fn wrap_top_menu_popup(
+    ui: &mut Ui,
+    pal: &theme::Palette,
+    space_below: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     let open_t = ui_theme::eval_popup_open_spring(ui.ctx(), ui.scope_id(), true);
     if open_t < 0.999 {
         ui.set_opacity(0.65 + 0.35 * open_t);
     }
-    add_contents(ui);
+    let max_h = menu_body_max_height(ui, space_below);
+    menu_scroll_body(ui, max_h, add_contents);
     let menu_rect = ui_theme::snap_rect_px(ui.min_rect(), ui.ctx().pixels_per_point());
     ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, pal, 3, 4.0);
 }
@@ -1688,6 +1729,9 @@ impl AppShell {
                 ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
                 ui.spacing_mut().interact_size.y = menu_h;
                 ui.add_space(3.0);
+                // W22 K1: a top menu opens below the bar and scrolls inside the client area.
+                let top_menu_space =
+                    ui_theme::modal::client_rect(ui.ctx()).bottom() - bar_rect.bottom();
                 egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut sort_second_clicked = false;
@@ -1715,7 +1759,7 @@ impl AppShell {
             self.menu_bar_btn_rects[0] = Some(
                 ui.menu_button(self.cached_menu_labels.title(0), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(file_inner_w);
                     ui.set_max_width(file_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -2018,7 +2062,7 @@ impl AppShell {
             self.menu_bar_btn_rects[1] = Some(
                 ui.menu_button(self.cached_menu_labels.title(1), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(edit_inner_w);
                     ui.set_max_width(edit_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -2279,7 +2323,7 @@ impl AppShell {
             self.menu_bar_btn_rects[2] = Some(
                 ui.menu_button(self.cached_menu_labels.title(2), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(sub_inner_w);
                     ui.set_max_width(sub_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -2809,7 +2853,7 @@ impl AppShell {
             self.menu_bar_btn_rects[3] = Some(
                 ui.menu_button(self.cached_menu_labels.title(3), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(timing_inner_w);
                     ui.set_max_width(timing_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -3040,7 +3084,7 @@ impl AppShell {
             self.menu_bar_btn_rects[4] = Some(
                 ui.menu_button(self.cached_menu_labels.title(4), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(video_inner_w);
                     ui.set_max_width(video_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -3815,7 +3859,7 @@ impl AppShell {
             self.menu_bar_btn_rects[5] = Some(
                 ui.menu_button(self.cached_menu_labels.title(5), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(audio_inner_w);
                     ui.set_max_width(audio_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -4131,7 +4175,7 @@ impl AppShell {
             self.menu_bar_btn_rects[6] = Some(
                 ui.menu_button(self.cached_menu_labels.title(6), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     auto_menu_open = true;
                     ui.set_min_width(auto_inner_w);
                     ui.set_max_width(auto_inner_w);
@@ -4419,7 +4463,7 @@ impl AppShell {
             self.menu_bar_btn_rects[7] = Some(
                 ui.menu_button(self.cached_menu_labels.title(7), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
-                    wrap_top_menu_popup(ui, &pal, |ui| {
+                    wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                     ui.set_min_width(view_inner_w);
                     ui.set_max_width(view_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -5040,7 +5084,7 @@ impl AppShell {
             self.menu_bar_btn_rects[8] = Some(
                 ui.menu_button(self.cached_menu_labels.title(8), |ui| {
                 let pal = Arc::clone(&self.cached_palette);
-                wrap_top_menu_popup(ui, &pal, |ui| {
+                wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
                 ui.set_min_width(help_inner_w);
                 ui.set_max_width(help_inner_w);
                 ui.spacing_mut().item_spacing.y = 1.0;

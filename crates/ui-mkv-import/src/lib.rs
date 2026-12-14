@@ -555,7 +555,8 @@ pub fn show_mkv_import_window(
         })
         .inner_margin(Margin::same(10));
 
-    let screen = ctx.content_rect();
+    // W22 K2: under the app caption bar.
+    let screen = ui_theme::modal::client_rect(ctx);
     let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
     // Window sizes exclude the frame, title bar and resize border.
     let max_size = (ui_theme::modal::clamped_modal_max_size(screen) - Vec2::new(24.0, 54.0))
@@ -784,8 +785,8 @@ pub fn show_mkv_import_dialog(
     let select_prefix = catalog.get("mkv-import-select-prefix").unwrap_or("Select");
 
     // Reserve the actual footer and mode controls before sizing the two scroll panes.
-    let list_height =
-        (ui.ctx().content_rect().bottom() - ui.cursor().top() - 155.0).clamp(48.0, 260.0);
+    let list_height = (ui_theme::modal::client_rect(ui.ctx()).bottom() - ui.cursor().top() - 155.0)
+        .clamp(48.0, 260.0);
     let list_col_w = (total_avail_w * 0.64).min(520.0);
     let small_list_h = if visible_count <= 8 {
         let row_spacing = ui.spacing().item_spacing.y;

@@ -2905,7 +2905,9 @@ pub fn show_help_overlay_modal(
         host.help_overlay_topic = Some(topic);
     }
 
-    let screen = ctx.content_rect();
+    // W22 K2: the scrim covers the whole window, the Help window stays under the caption bar.
+    let full = ctx.content_rect();
+    let screen = ui_theme::modal::client_rect(ctx);
     let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
     let is_light = palette.dialog_bg.r > 128;
     let win_id = egui::Id::unique("hlouis_stacked_help_win");
@@ -2913,15 +2915,15 @@ pub fn show_help_overlay_modal(
     if has_screen {
         let scrim_resp = egui::Area::new(egui::Id::unique("hlouis_stacked_help_scrim"))
             .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
+            .fixed_pos(full.min)
             .interactable(true)
             .show(ctx, |ui| {
-                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let _ = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
                 let base_alpha = if is_light { 26.0 } else { 56.0 };
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let a = (base_alpha * open_t).round().clamp(0.0, 255.0) as u8;
                 ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, a));
+                    .rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, a));
             });
         ctx.move_to_top(scrim_resp.response.layer_id);
     }

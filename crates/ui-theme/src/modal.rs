@@ -27,6 +27,69 @@ struct ModalPosState {
     open_frames: u32,
     pos: Pos2,
     size: Vec2,
+    /// Body scrolls along x / y: set when the window outgrew the client area (W22).
+    scroll: [bool; 2],
+    /// Client area the position was computed for, and whether the user moved the dialog.
+    screen: Rect,
+    moved: bool,
+}
+
+/// Turns body scrolling on along an axis when the window outgrew `max_win` on it, and off
+/// again once the scrolled content fits the body (e.g. the app window was enlarged).
+fn next_body_scroll(
+    scroll: [bool; 2],
+    win_size: Vec2,
+    max_win: Vec2,
+    body_content: Option<Vec2>,
+    body_max: Vec2,
+) -> [bool; 2] {
+    let mut next = scroll;
+    for d in 0..2 {
+        if win_size[d] > max_win[d] + 0.5 {
+            next[d] = true;
+        } else if let Some(content) = body_content
+            && scroll[d]
+            && content[d] + 0.5 < body_max[d]
+        {
+            next[d] = false;
+        }
+    }
+    next
+}
+
+fn client_rect_id() -> Id {
+    Id::unique("hlouis_modal_client_rect")
+}
+
+/// Records the part of the window that floating dialogs and menus may use: the area under the
+/// app's own caption bar (W22 K2). The shell calls this once per frame before any dialog shows.
+/// Without a record (tests, other hosts) [`client_rect`] falls back to the whole content rect.
+pub fn set_client_rect(ctx: &egui::Context, rect: Rect) {
+    let id = client_rect_id();
+    ctx.data_mut(|d| {
+        if d.get_temp::<Rect>(id) != Some(rect) {
+            d.insert_temp(id, rect);
+        }
+    });
+}
+
+/// The rect floating dialogs and menus must stay inside: the window content area minus the
+/// app's own caption bar (see [`set_client_rect`]). Dialog X buttons, footers and menus placed
+/// here never land on the caption bar, whose min / max / close buttons take the click natively.
+#[must_use]
+pub fn client_rect(ctx: &egui::Context) -> Rect {
+    let content = ctx.content_rect();
+    match ctx.data(|d| d.get_temp::<Rect>(client_rect_id())) {
+        Some(r) if r.is_finite() => {
+            let r = r.intersect(content);
+            if r.width() > 0.0 && r.height() > 0.0 {
+                r
+            } else {
+                content
+            }
+        }
+        _ => content,
+    }
 }
 
 /// Clamps a floating window's top-left corner within `screen`.
@@ -387,11 +450,16 @@ fn load_modal_pos_state(
         open_frames: 0,
         pos: clamped_default,
         size: init_size,
+        scroll: [false; 2],
+        screen: Rect::NOTHING,
+        moved: false,
     });
     if is_new_open {
         pos_state.open_frames = 0;
         pos_state.pos = clamped_default;
         pos_state.size = init_size;
+        pos_state.scroll = [false; 2];
+        pos_state.moved = false;
     } else {
         pos_state.open_frames = pos_state.open_frames.saturating_add(1);
     }
@@ -420,6 +488,38 @@ fn compute_modal_layout(
     (max_win, eff_min, init_size, clamped_default)
 }
 
+/// Modal body with the shared spacing. A body taller or wider than the client area scrolls
+/// instead of running off the window, so no control or footer button is ever out of reach
+/// (W22). Only a body that overflowed scrolls; one that fits lays out exactly as before.
+/// Returns the body result and, when it scrolled, the scrolled content size.
+fn show_modal_body<R>(
+    ui: &mut Ui,
+    scroll: [bool; 2],
+    body_max: Vec2,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, Option<Vec2>) {
+    Frame::NONE
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            let spacing = ui.spacing_mut();
+            spacing.button_padding = Vec2::new(10.0, 4.0);
+            spacing.item_spacing = Vec2::new(6.0, 5.0);
+            spacing.interact_size = Vec2::new(26.0, 22.0);
+            if scroll[0] || scroll[1] {
+                let out = egui::ScrollArea::new(scroll)
+                    .id_salt("hlouis_modal_body")
+                    .max_width(body_max.x)
+                    .max_height(body_max.y)
+                    .auto_shrink([true, true])
+                    .show(ui, add_contents);
+                (out.inner, Some(out.content_size))
+            } else {
+                (add_contents(ui), None)
+            }
+        })
+        .inner
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -438,12 +538,13 @@ fn show_modal_with_colors<R>(
     header_accent: Color32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (Option<R>, bool) {
-    let screen = ctx.content_rect();
-    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
-
-    if has_screen {
-        paint_modal_backdrop(ctx, id, screen, is_light);
+    // The backdrop shields the whole window; the dialog itself stays under the caption bar.
+    let full = ctx.content_rect();
+    if full.is_finite() && full.width() > 0.0 && full.height() > 0.0 {
+        paint_modal_backdrop(ctx, id, full, is_light);
     }
+    let screen = client_rect(ctx);
+    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
 
     let ppp = ctx.pixels_per_point();
     let (max_win, eff_min, init_size, clamped_default) =
@@ -451,6 +552,13 @@ fn show_modal_with_colors<R>(
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
     let mut pos_state = load_modal_pos_state(ctx, pos_id, cur_pass, clamped_default, init_size);
+    // W22 D15: a dialog the user has not moved re-centres when the client area changes
+    // (maximise / restore), instead of staying stuck where the smaller window put it.
+    if has_screen && !pos_state.moved && pos_state.open_frames > 0 && pos_state.screen != screen {
+        let size = pos_state.size.max(eff_min).min(max_win);
+        pos_state.pos = clamp_window_pos(screen, screen.center() - size * 0.5, size);
+    }
+    pos_state.screen = screen;
     let clamp_size = pos_state.size.max(eff_min).min(max_win);
     let raw_win_pos = clamp_window_pos(screen, pos_state.pos, clamp_size);
     let win_pos = Pos2::new(snap_px(raw_win_pos.x, ppp), snap_px(raw_win_pos.y, ppp));
@@ -461,6 +569,10 @@ fn show_modal_with_colors<R>(
     let mut drag_delta = Vec2::ZERO;
     let clamp_initial_width = !resizable || pos_state.open_frames <= 1;
     let min_bar_width = eff_min.x.max(180.0_f32.min(init_size.x));
+    // Title bar (30) + body margins (2 x 10) + frame stroke.
+    let body_max = (max_win - Vec2::new(22.0, 52.0)).max(Vec2::splat(1.0));
+    let scroll = pos_state.scroll;
+    let mut body_content: Option<Vec2> = None;
 
     let mut win = egui::Window::new(title)
         .id(id)
@@ -473,6 +585,9 @@ fn show_modal_with_colors<R>(
         .default_size(init_size)
         .max_size(max_win)
         .frame(frame);
+    if has_screen {
+        win = win.constrain_to(screen);
+    }
     if eff_min.x > 0.0 || eff_min.y > 0.0 {
         win = win.min_size(eff_min);
     }
@@ -502,16 +617,9 @@ fn show_modal_with_colors<R>(
         closed_x = x_hit;
         drag_delta = bar_drag;
 
-        Frame::NONE
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                let spacing = ui.spacing_mut();
-                spacing.button_padding = Vec2::new(10.0, 4.0);
-                spacing.item_spacing = Vec2::new(6.0, 5.0);
-                spacing.interact_size = Vec2::new(26.0, 22.0);
-                add_contents(ui)
-            })
-            .inner
+        let (out, content) = show_modal_body(ui, scroll, body_max, add_contents);
+        body_content = content;
+        out
     });
 
     if closed_x {
@@ -521,8 +629,14 @@ fn show_modal_with_colors<R>(
             .as_ref()
             .map_or(clamp_size, |r| r.response.rect.size().max(Vec2::splat(1.0)));
         pos_state.last_pass = cur_pass;
+        // The first frame is egui's auto-size pass, before the width is clamped: ignore it.
+        if pos_state.open_frames >= 1 {
+            pos_state.scroll =
+                next_body_scroll(scroll, actual_size, max_win, body_content, body_max);
+        }
         pos_state.size = actual_size;
         pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, actual_size);
+        pos_state.moved |= drag_delta != Vec2::ZERO;
         ctx.data_mut(|d| d.insert_temp(pos_id, pos_state));
     }
 

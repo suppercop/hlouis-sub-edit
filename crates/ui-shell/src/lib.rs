@@ -3653,6 +3653,9 @@ impl AppShell {
         export_runners: ExportFilterRunners<'_>,
         clock: &dyn Clock,
     ) {
+        // W22 K2: dialogs and menus stay inside what the shell gets, i.e. under the host's
+        // caption bar (drawn as a top panel before `show`), never over its native buttons.
+        ui_theme::modal::set_client_rect(ui.ctx(), ui.available_rect_before_wrap());
         let frame_now_ns = clock.now_ns();
         let dt_ms = if self.perf_last_frame_ns > 0 && frame_now_ns > self.perf_last_frame_ns {
             ((frame_now_ns - self.perf_last_frame_ns) as f32 * 1.0e-6).clamp(0.1, 2_000.0)
@@ -4974,8 +4977,11 @@ impl AppShell {
                     && self.dialogs.motion_tracker.active_tab == TrackerTab::VideoTrack);
             let win_size = Vec2::new(dv.w.max(240.0), dv.h.max(180.0));
             if ui.ctx().embed_viewports() {
-                let clamped_pos =
-                    clamp_window_pos(ui.ctx().content_rect(), Pos2::new(dv.x, dv.y), win_size);
+                let clamped_pos = clamp_window_pos(
+                    ui_theme::modal::client_rect(ui.ctx()),
+                    Pos2::new(dv.x, dv.y),
+                    win_size,
+                );
                 let mut detached_open = true;
                 let frame = egui::Frame::window(ui.style())
                     .fill(rgba(pal.dialog_bg))

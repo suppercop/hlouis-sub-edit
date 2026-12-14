@@ -1087,7 +1087,7 @@ impl ToolbarStripCache {
                 .align(egui::RectAlign::BOTTOM_END)
                 .show(|ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(ui.ctx().content_rect().height() * 0.75)
+                        .max_height(ui_theme::modal::client_rect(ui.ctx()).height() * 0.75)
                         .show(ui, |ui| {
                             for (i, def) in TOOLBAR_BUTTONS.iter().enumerate().skip(first) {
                                 if i > first && def.sep_before {
