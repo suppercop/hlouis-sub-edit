@@ -10,6 +10,17 @@ use std::path::Path;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 #[test]
+fn keyframe_writers_preserve_order_duplicates_and_full_u32_range() {
+    let frames = [u32::MAX, 0, 10, 9, 10];
+    let rows = "4294967295\n0\n10\n9\n10\n";
+    assert_eq!(write_plain_keyframes(&frames), rows);
+    assert_eq!(
+        write_aegisub_keyframes(&frames, Some(23.976)),
+        format!("# keyframe format v1\nfps 23.976\n{rows}")
+    );
+}
+
+#[test]
 fn parses_all_four_keyframe_formats_and_round_trips() {
     let aeg = std::fs::read_to_string(Path::new(FIXTURES).join("aegisub_v1.txt")).expect("aeg");
     let (kfs, fmt) = parse_keyframes(&aeg).expect("parse aeg");

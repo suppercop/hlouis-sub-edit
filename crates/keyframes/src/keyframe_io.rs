@@ -74,9 +74,7 @@ pub fn write_aegisub_keyframes(keyframes: &[u32], fps: Option<f64>) -> String {
         _ => 0.0,
     };
     let _ = writeln!(out, "fps {fps_val}");
-    for &kf in keyframes {
-        let _ = writeln!(out, "{kf}");
-    }
+    push_frame_numbers(&mut out, keyframes);
     out
 }
 
@@ -84,10 +82,16 @@ pub fn write_aegisub_keyframes(keyframes: &[u32], fps: Option<f64>) -> String {
 #[must_use]
 pub fn write_plain_keyframes(keyframes: &[u32]) -> String {
     let mut out = String::with_capacity(keyframes.len() * 8);
-    for &kf in keyframes {
-        let _ = writeln!(out, "{kf}");
-    }
+    push_frame_numbers(&mut out, keyframes);
     out
+}
+
+fn push_frame_numbers(out: &mut String, keyframes: &[u32]) {
+    let mut digits = std::fmt::NumBuffer::new();
+    for &kf in keyframes {
+        out.push_str(kf.format_into(&mut digits));
+        out.push('\n');
+    }
 }
 
 fn detect_format(body: &str) -> Result<KeyframeFormat, KeyframeError> {
