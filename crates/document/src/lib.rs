@@ -147,6 +147,9 @@ impl fmt::Debug for DiskStamp {
 const MAX_STAMP_BYTES: usize = 4 * 1024 * 1024;
 static DISK_HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 const DISK_CHUNK: usize = 64 * 1024;
+// Fewer read_exact calls on the common same-destination save. The scratch buffer is
+// transient and capped to the actual file length for smaller documents.
+const COMPARE_CHUNK: usize = 512 * 1024;
 
 impl DiskStamp {
     fn new(meta: &fs::Metadata, content: DiskContent) -> Self {
@@ -207,8 +210,8 @@ impl DiskStamp {
         if bytes.len() as u64 != self.len || !self.matches_metadata(&file.metadata()?) {
             return Ok(false);
         }
-        let mut buf = vec![0; bytes.len().min(DISK_CHUNK)];
-        for chunk in bytes.chunks(DISK_CHUNK) {
+        let mut buf = vec![0; bytes.len().min(COMPARE_CHUNK)];
+        for chunk in bytes.chunks(COMPARE_CHUNK) {
             let part = &mut buf[..chunk.len()];
             file.read_exact(part)?;
             if part != chunk {
@@ -2221,7 +2224,13 @@ mod tests {
     fn disk_stamp_shares_bounded_bytes_and_checks_same_stamp_edits_on_both_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("same-stamp.ass");
-        for len in [0, DISK_CHUNK + 1, MAX_STAMP_BYTES, MAX_STAMP_BYTES + 1] {
+        for len in [
+            0,
+            COMPARE_CHUNK,
+            COMPARE_CHUNK + 1,
+            MAX_STAMP_BYTES,
+            MAX_STAMP_BYTES + 1,
+        ] {
             // Include non-UTF-8 bytes: the stamp must refer to the encoded file, not decoded text.
             fs::write(&path, vec![0x82; len]).expect("seed");
             let (bytes, stamp) = DiskStamp::read(&path).expect("read");

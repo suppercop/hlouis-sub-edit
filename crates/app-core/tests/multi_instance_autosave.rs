@@ -226,7 +226,7 @@ fn exercise_stale_save(second: bool) {
         "\u{feff}[Script Info]\nScriptType: v4.00+\n;{}\n\n[Events]\n\
         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,LOCAL_00\n",
-        "x".repeat(70_000)
+        "x".repeat(600_000)
     );
     fs::write(&path, seed).expect("seed");
     let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
