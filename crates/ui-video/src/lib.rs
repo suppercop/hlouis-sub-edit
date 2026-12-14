@@ -1232,10 +1232,10 @@ fn playback_atlas_button(
     slot: usize,
     active: bool,
     pal: &Palette,
-    btn_h: f32,
+    btn_size: Vec2,
     tooltip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, btn_h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let enabled = ui.is_enabled();
     let hovered = enabled && resp.hovered();
@@ -1869,7 +1869,27 @@ pub fn show_video_panel(
 
     let _ = overlay::handle_visual_tool_hotkeys(ui, state);
     let extra_vclip_h = state.extra_subtoolbar_height();
-    let bottom_bars_h = 48.0 + extra_vclip_h;
+    // Reserve complete transport rows before sizing the canvas. Base the breaks on panel
+    // width, not on the current frame's digits, so controls never move during playback.
+    let control_h = ui.spacing().interact_size.y.clamp(22.0, 23.0);
+    let transport_w = ui.available_width().max(80.0);
+    let gap_x = 3.0;
+    let second_sub_w = 40.0;
+    let switch_w = if state.second_sub_switch_visible {
+        second_sub_w + gap_x
+    } else {
+        0.0
+    };
+    let selectors_w = switch_w + 62.0 * 2.0 + gap_x;
+    let button_w = 20.0;
+    let play_w = 4.0 * (button_w + gap_x);
+    // Allow six frame digits and signed, seven-digit millisecond offsets at 11 pt.
+    let wrap_time = transport_w < play_w + 144.0;
+    let wrap_offset = transport_w < play_w + 2.0 * (164.0 + gap_x) + selectors_w;
+    let wrap_selectors = transport_w < 164.0 + gap_x + selectors_w;
+    let extra_rows = u8::from(wrap_time) + u8::from(wrap_offset) + u8::from(wrap_selectors);
+    let extra_h = f32::from(extra_rows) * (control_h + ui.spacing().item_spacing.y);
+    let bottom_bars_h = 48.0 + extra_vclip_h + extra_h;
     let canvas_h = (ui.available_height() - bottom_bars_h).max(72.0);
     let left_w = if state.left_toolbar_width.is_finite() {
         state.left_toolbar_width.clamp(16.0, 36.0)
@@ -2366,13 +2386,9 @@ pub fn show_video_panel(
 
     // Elevate seek + playback transport area to Tier 2 Cyber-HUD bar while keeping seek groove Tier 0.
     let seek_w = (ui.available_width() - 4.0).max(80.0);
-    let control_h = ui.spacing().interact_size.y.clamp(22.0, 23.0);
-    let transport_strip_h = 16.0 + ui.spacing().item_spacing.y + control_h;
+    let transport_strip_h = 16.0 + ui.spacing().item_spacing.y + control_h + extra_h;
     let transport_strip_rect = snap_rect_px(
-        Rect::from_min_size(
-            ui.cursor().min,
-            Vec2::new(ui.available_width().max(80.0), transport_strip_h),
-        ),
+        Rect::from_min_size(ui.cursor().min, Vec2::new(transport_w, transport_strip_h)),
         ppp,
     );
     state.seek_transport_rect = Some(transport_strip_rect);
@@ -2616,16 +2632,26 @@ pub fn show_video_panel(
 
     // Row 2 below seek bar: Play | Play line | Pause | AUTO | equal-height time & offset boxes | combos.
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width().max(80.0), control_h),
-        egui::Layout::left_to_right(egui::Align::Center),
+        Vec2::new(transport_w, control_h),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(wrap_offset),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().item_spacing.x = gap_x;
             ui.spacing_mut().interact_size.y = control_h;
             ui.spacing_mut().button_padding.y = 2.0;
 
+            // In two rows the play group and the selectors get equal space. Keep the
+            // two readouts equally wide and fill the rest with larger button hit targets.
+            let play_size = Vec2::new(
+                if wrap_offset && !wrap_selectors {
+                    ((selectors_w - 3.0 * gap_x) * 0.25).floor()
+                } else {
+                    button_w
+                },
+                control_h,
+            );
             let play_tip = catalog.get("vid-play-tip").unwrap_or("Play video");
             if playback_atlas_button(
-                ui, atlas_id, cell_px, SLOT_PLAY, false, palette, control_h, play_tip,
+                ui, atlas_id, cell_px, SLOT_PLAY, false, palette, play_size, play_tip,
             ) {
                 pb.toggle_play(clock);
                 action = Some(VideoPanelAction::PlayToggle);
@@ -2640,14 +2666,14 @@ pub fn show_video_panel(
                 SLOT_PLAY_LINE,
                 false,
                 palette,
-                control_h,
+                play_size,
                 play_line_tip,
             ) {
                 action = Some(VideoPanelAction::PlayLine);
             }
             let pause_tip = catalog.get("vid-pause-tip").unwrap_or("Pause / Stop video");
             if playback_atlas_button(
-                ui, atlas_id, cell_px, SLOT_PAUSE, false, palette, control_h, pause_tip,
+                ui, atlas_id, cell_px, SLOT_PAUSE, false, palette, play_size, pause_tip,
             ) {
                 if pb.is_playing() {
                     pb.toggle_play(clock);
@@ -2669,24 +2695,28 @@ pub fn show_video_panel(
                 auto_slot,
                 state.auto_scroll_video,
                 palette,
-                control_h,
+                play_size,
                 autoscroll_tip,
             ) {
                 state.auto_scroll_video = !state.auto_scroll_video;
             }
 
-            let gap = ui.spacing().item_spacing.x;
-            let combo_w = 62.0_f32;
-            let second_sub_w = 40.0_f32;
-            let right_controls_w = if state.second_sub_switch_visible {
-                second_sub_w + gap
+            if wrap_time {
+                ui.end_row();
+            }
+            // Leave a small rounding allowance at the right edge on fractional DPI.
+            let (time_w, offset_w) = if wrap_selectors {
+                (
+                    ui.available_rect_before_wrap().width() - 2.0,
+                    transport_w - 2.0,
+                )
+            } else if wrap_offset {
+                let available = transport_w - selectors_w - gap_x - 2.0;
+                (available, available)
             } else {
-                0.0
-            } + combo_w
-                + gap
-                + combo_w;
-            let boxes_total_w = (ui.available_width() - right_controls_w - gap).max(88.0);
-            let each_box_w = ((boxes_total_w - gap) * 0.5).floor().max(44.0);
+                let half = ((ui.available_width() - selectors_w - 2.0 * gap_x) * 0.5).floor();
+                (half, half)
+            };
             let box_h = control_h;
 
             let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
@@ -2729,7 +2759,7 @@ pub fn show_video_panel(
                 .unwrap_or("Video position and frame number");
             let tf_resp = ui
                 .allocate_ui_with_layout(
-                    Vec2::new(each_box_w, box_h),
+                    Vec2::new(time_w, box_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.add_enabled(
@@ -2737,7 +2767,7 @@ pub fn show_video_panel(
                             egui::TextEdit::singleline(&mut state.frame_time_buf)
                                 .id(time_box_id)
                                 .font(FontId::proportional(11.0))
-                                .min_size(Vec2::new(each_box_w, box_h))
+                                .min_size(Vec2::new(time_w, box_h))
                                 .align(egui::Align2::LEFT_CENTER)
                                 .margin(Margin::symmetric(6, 2))
                                 .desired_width(f32::INFINITY),
@@ -2777,10 +2807,12 @@ pub fn show_video_panel(
                 state.last_readout_key = None;
             }
 
-            // Right read-only box (`offset_buf`): raised 3D surface readout card (exact same
-            // dimensions & vertical alignment as `frame_time_buf`, crisp readable tabular text).
+            // Offset readout shares the time box height, even on its own row.
+            if wrap_offset {
+                ui.end_row();
+            }
             let (off_rect, off_resp) =
-                ui.allocate_exact_size(Vec2::new(each_box_w, box_h), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(offset_w, box_h), Sense::hover());
             let offset_tip = catalog
                 .get("vid-offset-subs-tip")
                 .unwrap_or("Time of this frame relative to start and end of current subs");
@@ -2855,10 +2887,12 @@ pub fn show_video_panel(
                     state.offset_galley_key = Some(gkey);
                     built
                 };
-                let text_clip = off_rect.shrink2(Vec2::new(6.0, 2.0));
+                // At the fixed-zoom pane floor (160 pt), reclaim padding, not font size.
+                let inset = if offset_w < 168.0 { 2.0 } else { 6.0 };
+                let text_clip = off_rect.shrink2(Vec2::new(inset, 2.0));
                 let ty = off_rect.center().y - galley.size().y * 0.5;
                 p.with_clip_rect(text_clip).galley(
-                    Pos2::new(off_rect.left() + 6.0, ty),
+                    Pos2::new(off_rect.left() + inset, ty),
                     galley,
                     text_col,
                 );
@@ -2867,6 +2901,13 @@ pub fn show_video_panel(
                 let _ = off_resp.on_hover_text(offset_tip);
             }
 
+            let combo_w = if wrap_selectors {
+                ui.end_row();
+                ui.spacing_mut().button_padding.x = 2.0;
+                ((transport_w - switch_w - gap_x - 2.0) * 0.5).floor()
+            } else {
+                62.0
+            };
             if state.second_sub_switch_visible {
                 let active = state.show_second_sub_on_video;
                 let sec_t = if active == state.second_sub_spring_target
