@@ -614,6 +614,111 @@ impl Palette {
     }
 }
 
+/// Number of colour tokens of a [`Palette`] (59 single tokens + 5 `spectrum_stops`), in
+/// [`Palette::all_tokens`] order.
+pub const PALETTE_TOKEN_COUNT: usize = 64;
+
+/// Number of distinct palettes: 3 base themes + 3 x 101 Eye Comfort strengths.
+const PALETTE_SPEC_COUNT: usize = 3 + 3 * 101;
+
+/// Every palette the pipeline can produce, precomputed by `examples/gen_palette_table.rs` from
+/// [`palette_computed`] (RGBA bytes, [`Palette::all_tokens`] order, specs in `spec_index`
+/// order). The `w22_palette_table_matches_pipeline_*` test proves it byte-identical to the
+/// pipeline for all 306 specs, so the runtime never pays the CIELAB pipeline (W22 perf).
+static PALETTE_TABLE: &[u8; PALETTE_SPEC_COUNT * PALETTE_TOKEN_COUNT * 4] =
+    include_bytes!("palette_table.bin");
+
+/// Position of `theme` in [`PALETTE_TABLE`] (strengths above 100 clamp to 100).
+const fn spec_index(theme: ThemeSpec) -> usize {
+    match theme {
+        ThemeSpec::Light => 0,
+        ThemeSpec::Dark => 1,
+        ThemeSpec::AquaSplash => 2,
+        ThemeSpec::EyeComfort { base, strength } => {
+            let s = if strength > 100 { 100 } else { strength };
+            3 + base as usize * 101 + s as usize
+        }
+    }
+}
+
+/// Rebuilds a [`Palette`] from its RGBA token bytes in [`Palette::all_tokens`] order.
+fn palette_from_tokens(bytes: &[u8; PALETTE_TOKEN_COUNT * 4]) -> Palette {
+    let t = |i: usize| {
+        Rgba8::rgba(
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        )
+    };
+    let mut p = Palette {
+        window_bg: t(0),
+        panel_bg: t(1),
+        menu_bg: t(2),
+        toolbar_bg: t(3),
+        dialog_bg: t(4),
+        border: t(5),
+        control_border: t(6),
+        hover: t(7),
+        focus_ring: t(8),
+        well_bg: t(9),
+        well_inner_shadow: t(10),
+        elevated_card_bg: t(11),
+        elevated_top_highlight: t(12),
+        cyber_header_accent: t(13),
+        text_primary: t(14),
+        text_secondary: t(15),
+        text_disabled: t(16),
+        text_inverse: t(17),
+        selection_bg: t(18),
+        selection_text: t(19),
+        active_line_bg: t(20),
+        grid_bg: t(21),
+        grid_zebra_bg: t(22),
+        grid_comment_bg: t(23),
+        grid_selected_bg: t(24),
+        grid_selected_comment_bg: t(25),
+        grid_active_bg: t(26),
+        grid_fold_collapsed_bg: t(27),
+        grid_fold_expanded_tint: t(28),
+        grid_fold_frame_border: t(29),
+        grid_overlap: t(30),
+        grid_cps_ok: t(31),
+        grid_cps_warn: t(32),
+        grid_cps_error: t(33),
+        syntax_plain: t(34),
+        syntax_brace: t(35),
+        syntax_tag_name: t(36),
+        syntax_tag_value: t(37),
+        syntax_karaoke: t(38),
+        syntax_escape: t(39),
+        syntax_comment: t(40),
+        syntax_drawing: t(41),
+        syntax_error: t(42),
+        audio_bg: t(43),
+        audio_waveform: t(44),
+        audio_waveform_selected: t(45),
+        audio_selection: t(46),
+        audio_inactive: t(47),
+        audio_inactive_border: t(48),
+        audio_keyframe: t(49),
+        audio_line_boundary: t(50),
+        audio_play_cursor: t(51),
+        audio_video_marker: t(52),
+        audio_karaoke_label: t(53),
+        overlay_handle: t(54),
+        overlay_cross: t(55),
+        overlay_clip_outline: t(56),
+        warning: t(57),
+        error: t(58),
+        spectrum_stops: [t(59), t(60), t(61), t(62), t(63)],
+        blue_snapshot_words: [0; 8],
+        cached_mean_blue_bits: 0,
+    };
+    p.refresh_mean_blue_cache();
+    p
+}
+
 /// Builds the complete validated [`Palette`] for `theme`.
 ///
 /// A palette is a pure function of `theme` (3 base themes + 3 x 101 Eye Comfort strengths), so
@@ -635,11 +740,20 @@ pub fn palette(theme: ThemeSpec) -> Palette {
     slot.get_or_init(|| palette_uncached(theme)).clone()
 }
 
-/// Computes the palette for `theme` without the process-wide cache used by [`palette`]
-/// (for benchmarks and cache-consistency tests).
+/// Builds the palette for `theme` without the process-wide cache used by [`palette`]: decodes it
+/// from the precomputed table (for benchmarks and cache-consistency tests).
 #[doc(hidden)]
 #[must_use]
 pub fn palette_uncached(theme: ThemeSpec) -> Palette {
+    let (palettes, _) = PALETTE_TABLE.as_chunks::<{ PALETTE_TOKEN_COUNT * 4 }>();
+    palette_from_tokens(&palettes[spec_index(theme)])
+}
+
+/// Runs the full CIELAB rule pipeline for `theme` (the source of truth of the precomputed table;
+/// used by `examples/gen_palette_table.rs` and the table-consistency test).
+#[doc(hidden)]
+#[must_use]
+pub fn palette_computed(theme: ThemeSpec) -> Palette {
     let luts = srgb_luts();
     match theme {
         ThemeSpec::Light => enforce_rules(base_light(), BaseTheme::Light, false, 0, luts),

@@ -659,3 +659,32 @@ fn w22_d9_cps_warning_cell_number_readable_on_tinted_cell() {
         fails.join("\n")
     );
 }
+
+/// W22 perf: the runtime decodes palettes from `palette_table.bin` instead of running the CIELAB
+/// pipeline. The table must stay byte-identical to the pipeline for every spec (3 base themes and
+/// 3 x 101 Eye Comfort strengths), including the derived blue-light cache. If this fails after a
+/// palette change, regenerate: `cargo run -p theme --example gen_palette_table`.
+#[test]
+fn w22_palette_table_matches_pipeline_for_every_spec() {
+    let mut stale = Vec::new();
+    for spec in all_specs() {
+        let table = theme::palette_uncached(spec);
+        let computed = theme::palette_computed(spec);
+        if table.all_tokens() != computed.all_tokens()
+            || table.mean_linear_blue().to_bits() != computed.mean_linear_blue().to_bits()
+        {
+            stale.push(format!("{spec:?}"));
+        }
+        assert_eq!(table, computed, "{spec:?}");
+    }
+    assert!(
+        stale.is_empty(),
+        "palette_table.bin is stale for {} specs (run `cargo run -p theme --example gen_palette_table`): {}",
+        stale.len(),
+        stale.join(", ")
+    );
+    assert_eq!(
+        theme::PALETTE_TOKEN_COUNT,
+        palette(ThemeSpec::Light).all_tokens().len()
+    );
+}
