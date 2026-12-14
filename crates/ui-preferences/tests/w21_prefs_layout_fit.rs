@@ -424,3 +424,198 @@ fn w21_pages_need_no_scrolling_when_the_screen_has_room() {
     }
     assert!(report.is_empty(), "{report}");
 }
+
+/// Presses the primary button at `grip`, drags to `target` over several frames and releases.
+fn drag_corner(frame: &mut impl FnMut(Vec<egui::Event>), grip: Pos2, target: Pos2) {
+    frame(vec![egui::Event::PointerMoved(grip)]);
+    frame(vec![egui::Event::PointerButton {
+        pos: grip,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    for step in 1..=8_u8 {
+        let t = f32::from(step) / 8.0;
+        frame(vec![egui::Event::PointerMoved(grip + (target - grip) * t)]);
+    }
+    frame(vec![egui::Event::PointerButton {
+        pos: target,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+}
+
+/// W21 GUI QA L1: dragging the dialog's bottom-right corner inward must shrink it down to
+/// `PREFERENCES_MIN_SIZE` (the page reflows) instead of jumping back to the two-column width.
+/// Checks every page in English and Vietnamese, with the window first opened wide.
+#[test]
+fn w21_dialog_shrinks_to_min_size_when_dragged() {
+    let mut report = String::new();
+    for page in PrefsPage::ALL {
+        if page == PrefsPage::Hotkeys {
+            continue;
+        }
+        for locale in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(locale);
+            let ctx = egui::Context::default();
+            let mut theme_ctl = ThemeController::new(ThemeSpec::Light, FontConfig::default());
+            theme_ctl.install_fonts(&ctx);
+            theme_ctl.apply_style(&ctx);
+            let mut state = PreferencesDialogState::default();
+            state.active_page = page;
+            let mut settings = settings_for_test();
+            let mut cmds = CommandRegistry::new_default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1300.0, 800.0));
+            let win_id = Id::unique("w21_prefs_drag");
+            let mut shapes = Vec::new();
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let pal = theme_ctl.palette().clone();
+                        let _ = ui_theme::show_modal_dialog_window_with_min(
+                            ui.ctx(),
+                            win_id,
+                            "Preferences",
+                            "Close",
+                            Vec2::new(880.0, 495.0),
+                            PREFERENCES_MIN_SIZE,
+                            true,
+                            &pal,
+                            |ui| {
+                                let _ = show_preferences_dialog(
+                                    ui,
+                                    &mut state,
+                                    &mut settings,
+                                    &mut theme_ctl,
+                                    &mut cmds,
+                                    &cat,
+                                );
+                            },
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            };
+            for _ in 0..4 {
+                frame(Vec::new());
+            }
+            let win_rect = || ctx.memory(|m| m.area_rect(win_id)).expect("modal rect");
+            let start = win_rect();
+            drag_corner(
+                &mut frame,
+                start.max - Vec2::splat(3.0),
+                start.min + Vec2::new(300.0, 200.0),
+            );
+            for _ in 0..4 {
+                frame(Vec::new());
+            }
+            let end = win_rect();
+            // The window frame adds its margins around the minimum content size.
+            if end.width() > PREFERENCES_MIN_SIZE.x + 40.0
+                || end.height() > PREFERENCES_MIN_SIZE.y + 80.0
+            {
+                let _ = writeln!(
+                    report,
+                    "{page:?} {locale:?}: dragged from {:?} but stayed {:?}",
+                    start.size(),
+                    end.size()
+                );
+            }
+            let case = Case {
+                page,
+                locale,
+                ppp: 1.0,
+                phys: (1300.0, 800.0),
+                size: DialogSize::Minimum,
+                a11y: false,
+            };
+            for e in check_geometry(case, &shapes, screen, end) {
+                let _ = writeln!(report, "{page:?} {locale:?} after shrink: {e}");
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// W21 GUI QA L2: on the Advanced page the "Automation log trace level:" label must stay on one
+/// line (moving to the next row together with its combo box when it does not fit), not break
+/// in two. Checked at the QA's 725 lp window (1450×970 at 200 %) and the other scales.
+#[test]
+fn w21_trace_level_label_never_breaks() {
+    let mut report = String::new();
+    for locale in [Locale::En, Locale::Vi] {
+        let cat = Catalog::for_locale(locale);
+        let label = cat.get("prefs-adv-trace-level").expect("trace level label");
+        for ppp in SCALES {
+            for size in [DialogSize::Default, DialogSize::Minimum] {
+                let ctx = egui::Context::default();
+                let mut theme_ctl = ThemeController::new(ThemeSpec::Light, FontConfig::default());
+                theme_ctl.install_fonts(&ctx);
+                theme_ctl.apply_style(&ctx);
+                ctx.set_pixels_per_point(ppp);
+                let mut state = PreferencesDialogState::default();
+                state.active_page = PrefsPage::Advanced;
+                let mut settings = settings_for_test();
+                let mut cmds = CommandRegistry::new_default();
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1450.0 / ppp, 970.0 / ppp));
+                let def = match size {
+                    DialogSize::Default => Vec2::new(880.0, 495.0),
+                    DialogSize::Minimum => PREFERENCES_MIN_SIZE,
+                };
+                let win_id = Id::unique("w21_trace_label");
+                let mut shapes = Vec::new();
+                for _ in 0..5 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let pal = theme_ctl.palette().clone();
+                            let _ = ui_theme::show_modal_dialog_window_with_min(
+                                ui.ctx(),
+                                win_id,
+                                "Preferences",
+                                "Close",
+                                def,
+                                PREFERENCES_MIN_SIZE,
+                                true,
+                                &pal,
+                                |ui| {
+                                    let _ = show_preferences_dialog(
+                                        ui,
+                                        &mut state,
+                                        &mut settings,
+                                        &mut theme_ctl,
+                                        &mut cmds,
+                                        &cat,
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                }
+                let rows = collect_text(&shapes)
+                    .iter()
+                    .filter(|t| t.text == label)
+                    .count();
+                if rows != 1 {
+                    let _ = writeln!(
+                        report,
+                        "{locale:?} {ppp} {size:?}: {label:?} drawn on {rows} rows"
+                    );
+                }
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}

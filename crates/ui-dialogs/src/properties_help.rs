@@ -794,7 +794,7 @@ const fn help_topic_content(
                     "dlg-help-prefs-general-startup",
                     "General: Configure update checks, saved script UI state and linked file \
                      loading (Never / Ask / Always). To change the interface language, use View -> \
-                     Language. For saving on close, use File -> Auto-Save on Close.",
+                     Language. For saving on close, use Edit -> Auto-Save on Close.",
                 ),
                 (
                     "dlg-help-prefs-general-recovery",

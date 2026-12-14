@@ -1302,11 +1302,8 @@ fn show_fast_eye_group(
     // next line(s) instead of running past the card (no allocation, three fixed segments).
     let seg_w = [chk_w, from_w, to_w];
     let seg_gap = [0.0_f32, 14.0, 10.0];
-    let flow_w = if sizing {
-        f32::INFINITY
-    } else {
-        avail.width() - 16.0
-    };
+    // A sizing pass asks for the narrowest layout: one segment per line.
+    let flow_w = if sizing { 0.0 } else { avail.width() - 16.0 };
     let mut seg_at = [(0.0_f32, 0_u8); 3];
     let mut line = 0_u8;
     let mut line_x = 0.0_f32;
@@ -1324,11 +1321,7 @@ fn show_fast_eye_group(
         widest = widest.max(line_x);
     }
     let lines = f32::from(line + 1);
-    let min_inner_w = cache.theme_group.size().x.max(if sizing {
-        widest
-    } else {
-        chk_w.max(from_w).max(to_w)
-    });
+    let min_inner_w = cache.theme_group.size().x.max(widest);
     let outer_w = if sizing {
         min_inner_w + 16.0
     } else {
@@ -1664,7 +1657,9 @@ fn show_fast_iface_two_col<const ROWS: usize>(
                 c1_w = c1_w.max(cell_ws[r][1]);
             }
         }
-        if sizing || c0_w + col_gap + c1_w + 16.0 <= avail.width() {
+        // A sizing pass (egui runs one when a resize drag starts) asks for the narrowest
+        // layout: keep stacking until every row is stacked so the dialog can shrink.
+        if !sizing && c0_w + col_gap + c1_w + 16.0 <= avail.width() {
             break;
         }
         let widest = (0..ROWS)
@@ -3546,11 +3541,22 @@ pub(crate) fn show_advanced_page(
                     .unwrap_or("Safe Lua sandbox"),
             );
             ui.add_space(8.0);
-            let lbl = ui.label(
+            // Keep the label on one line and next to its combo box: when the pair does not fit
+            // the rest of the row, start a new row instead of letting the label break in two.
+            let trace_galley = ui.painter().layout_no_wrap(
                 catalog
                     .get("prefs-adv-trace-level")
-                    .unwrap_or("Automation log trace level:"),
+                    .unwrap_or("Automation log trace level:")
+                    .to_owned(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().text_color(),
             );
+            let spacing = ui.spacing();
+            let combo_w = 108.0 + spacing.button_padding.x * 2.0 + spacing.icon_width;
+            if trace_galley.size().x + spacing.item_spacing.x + combo_w > ui.available_width() {
+                ui.end_row();
+            }
+            let lbl = ui.label(trace_galley);
             let trace_levels = [
                 (0u8, catalog.get("prefs-adv-trace-0").unwrap_or("0 - Fatal")),
                 (1u8, catalog.get("prefs-adv-trace-1").unwrap_or("1 - Error")),

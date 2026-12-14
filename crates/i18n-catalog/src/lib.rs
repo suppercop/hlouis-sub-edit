@@ -399,7 +399,7 @@ mod tests {
             let cat = Catalog::for_locale(locale);
             for (topic, menu, item) in [
                 ("general-startup", "menu-view", "menu-view-language"),
-                ("general-startup", "menu-file", "menu-file-auto-save"),
+                ("general-startup", "menu-edit", "menu-file-auto-save"),
                 ("audio-timing", "menu-audio", "menu-aud-spatial-sound"),
                 ("video-engine", "menu-video", "menu-vid-hdr-mode"),
                 ("video-engine", "prefs-title", "prefs-page-advanced"),

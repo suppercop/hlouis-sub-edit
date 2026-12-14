@@ -11,3 +11,9 @@ test-isolation = []
 
 [lints]
 workspace = true
+
+[[test]]
+name = "w21_stale_test_roots"
+# Exercises the test-isolation-only pruning; `cargo test --workspace` enables the feature through
+# the other crates' dev-dependencies, `cargo test -p user-dirs --features test-isolation` alone.
+required-features = ["test-isolation"]
