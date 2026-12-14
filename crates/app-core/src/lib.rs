@@ -246,6 +246,9 @@ pub(crate) struct TrackedAutosaveJob {
     pub(crate) cancelled: bool,
 }
 
+/// Catalog key of the status shown when a close request is refused by an open dialog.
+const CLOSE_BLOCKED_STATUS_KEY: &str = "status-close-blocked-by-dialog";
+
 /// Complete wired desktop editor application controller.
 #[allow(clippy::struct_excessive_bools)]
 pub struct EditorApp {
@@ -274,6 +277,9 @@ pub struct EditorApp {
     /// Set when a close request was refused because a modal holds user input; the host takes it
     /// to add native feedback (W20: a close request is never silently ignored).
     close_blocked_feedback: bool,
+    /// The status bar shows the "close the open dialog first" refusal; it is cleared as soon as
+    /// no blocking dialog remains (W22: it used to stay after the dialog closed).
+    close_blocked_status: bool,
     /// Optional remembered/referenced video path awaiting user confirmation in a centred modal.
     pub pending_remembered_video: Option<PathBuf>,
     pub first_run_import: owner_defaults::FirstRunImportState,
@@ -725,6 +731,7 @@ impl EditorApp {
             clipboard_reader: None,
             close_prompt_open: false,
             close_blocked_feedback: false,
+            close_blocked_status: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -834,6 +841,7 @@ impl EditorApp {
             clipboard_reader: None,
             close_prompt_open: false,
             close_blocked_feedback: false,
+            close_blocked_status: false,
             close_confirmed: false,
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
@@ -2892,15 +2900,29 @@ impl EditorApp {
 
     /// Reports a close request refused because a modal dialog holds user input (status bar + log)
     /// and arms [`Self::take_close_blocked_feedback`] for the host's native feedback.
+    /// The status text is localized through the catalog and kept as a template, so a later
+    /// EN <-> VI switch translates it, and it is cleared once no modal blocks the close (W22).
     fn signal_close_blocked_by_modal(&mut self) {
         self.close_blocked_feedback = true;
-        let msg = self
-            .shell
-            .catalog
-            .get("status-close-blocked-by-dialog")
-            .unwrap_or("Close the open dialog first, then close the app.")
-            .to_owned();
-        self.notify_status(msg);
+        self.close_blocked_status = true;
+        self.shell.set_status_localized(
+            CLOSE_BLOCKED_STATUS_KEY,
+            &[],
+            "Close the open dialog first, then close the app.",
+        );
+        let msg = self.shell.status_message.clone();
+        self.notify_log_only(msg);
+    }
+
+    /// Clears the close-refused status once no modal dialog is open any more (one bool test per
+    /// frame while nothing was refused). Returns `true` when the status bar was updated.
+    #[inline]
+    fn clear_close_blocked_status_when_free(&mut self) -> bool {
+        if self.close_blocked_status && !self.has_open_modal_dialog() {
+            self.close_blocked_status = false;
+            return self.shell.clear_status_localized(CLOSE_BLOCKED_STATUS_KEY);
+        }
+        false
     }
 
     /// Returns and clears the "close refused by an open modal" flag (one bool swap per frame).
@@ -6253,6 +6275,7 @@ impl EditorApp {
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
         self.sync_editbox_dialogs_pre_show();
+        let _ = self.clear_close_blocked_status_when_free();
         self.show_shell_with_bridges(ui, clock);
         self.shell.external_modal_open = false;
         self.process_editbox_dialogs_post_show(ui.ctx());
@@ -6274,6 +6297,9 @@ impl EditorApp {
         }
         self.media_post_show(&ctx, clock);
         self.show_modal_prompts(&ctx);
+        if self.clear_close_blocked_status_when_free() {
+            ctx.request_repaint();
+        }
         if let Some(ref mut pending) = self.pending_post_open {
             pending.frame_rendered = true;
             ctx.request_repaint();

@@ -1,1 +1,2 @@
 crates/ass-core/tests/fixtures/** -text
+crates/theme/src/palette_table.bin binary

@@ -794,6 +794,10 @@ impl ActiveDialog {
             Self::Help(HelpTopic::StylesManager) => {
                 ("dlg-help-styles-title", "Help · Styles Manager")
             }
+            Self::Help(HelpTopic::StyleEditor) => {
+                ("dlg-help-style-editor-title", "Help · Style Editor")
+            }
+            Self::Help(HelpTopic::Hotkeys) => ("dlg-help-hotkeys-title", "Help · Hotkeys Editor"),
             Self::Help(HelpTopic::StylingAssistant) => {
                 ("dlg-help-styling-title", "Help · Styling Assistant")
             }
@@ -5796,6 +5800,8 @@ mod tests {
             ActiveDialog::Help(HelpTopic::FontsCollector),
             ActiveDialog::Help(HelpTopic::Export),
             ActiveDialog::Help(HelpTopic::StylesManager),
+            ActiveDialog::Help(HelpTopic::StyleEditor),
+            ActiveDialog::Help(HelpTopic::Hotkeys),
             ActiveDialog::Help(HelpTopic::StylingAssistant),
             ActiveDialog::Help(HelpTopic::TranslationAssistant),
             ActiveDialog::Help(HelpTopic::ResampleResolution),

@@ -301,13 +301,15 @@ fn show_color_column(
     catalog: &Catalog,
 ) {
     ui.vertical_centered(|ui| {
-        ui.label(title);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        // W22: a header never breaks mid-word ("Secondar/y"); the column budget fits it.
+        ui.add(egui::Label::new(title).wrap_mode(egui::TextWrapMode::Extend));
         let mut rgb = [col.r, col.g, col.b];
         if exact_color_edit_button_srgb_sized_localized(
             ui,
             title,
             &mut rgb,
-            Vec2::new(swatch_w, 22.0),
+            Vec2::new(swatch_w, 20.0),
             catalog,
         )
         .changed()
@@ -317,7 +319,7 @@ fn show_color_column(
             col.b = rgb[2];
         }
         let alpha_resp = ui.add_sized(
-            Vec2::new(swatch_w, 20.0),
+            Vec2::new(swatch_w, 19.0),
             egui::DragValue::new(&mut col.alpha).range(0..=255),
         );
         alpha_resp.widget_info(|| {
@@ -382,7 +384,7 @@ fn show_left_column(
     available_fonts: &[String],
     name_valid: bool,
 ) {
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().item_spacing.y = 3.0;
     show_name_group(
         ui,
         state,
@@ -718,6 +720,8 @@ fn show_alignment_group(
             .get("dlg-style-ed-align-group")
             .unwrap_or("Alignment"),
         |ui, _| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 18.0;
             for row in ALIGNMENT_GRID {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1090,7 +1094,8 @@ pub fn show_style_editor(
             - MODAL_CHROME_W;
     let avail_w = (max_inner_w - CARD_OVERRUN).clamp(536.0, 720.0);
     let col_gap = 10.0;
-    let left_w = ((avail_w - col_gap) * 0.42).clamp(250.0, 320.0);
+    // W22: 45 % keeps the four colour columns wide enough for their headers at 725 lp.
+    let left_w = ((avail_w - col_gap) * 0.45).clamp(250.0, 320.0);
     let right_w = (avail_w - col_gap - left_w).clamp(276.0, 400.0);
     let script_play_res_y = script
         .script_info()

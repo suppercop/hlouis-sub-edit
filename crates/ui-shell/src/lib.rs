@@ -2200,6 +2200,20 @@ impl AppShell {
         });
     }
 
+    /// Clears [`Self::status_message`] only when it still shows the localized status stored for
+    /// `key` (leaving any newer status untouched). Returns `true` if a message was cleared.
+    pub fn clear_status_localized(&mut self, key: &str) -> bool {
+        let matches = self
+            .status_template
+            .as_ref()
+            .is_some_and(|tmpl| tmpl.key == key && self.status_message == tmpl.rendered);
+        if matches {
+            self.status_message.clear();
+            self.status_template = None;
+        }
+        matches
+    }
+
     /// Sets [`Self::status_message`] to a plain (non-templated) string and clears any stored
     /// localization template so a later locale switch cannot overwrite it with a stale key.
     pub fn set_status_plain(&mut self, msg: impl Into<String>) {
@@ -5639,7 +5653,8 @@ impl AppShell {
                         PrefsPage::Video => HelpTopic::PrefsVideo,
                         PrefsPage::InterfaceColours => HelpTopic::PrefsInterface,
                         PrefsPage::Spelling => HelpTopic::PrefsSpelling,
-                        PrefsPage::Advanced | PrefsPage::Hotkeys => HelpTopic::PrefsAdvanced,
+                        PrefsPage::Advanced => HelpTopic::PrefsAdvanced,
+                        PrefsPage::Hotkeys => HelpTopic::Hotkeys,
                     };
                     self.dialogs.open_help = Some(topic);
                 }
@@ -5665,7 +5680,7 @@ impl AppShell {
                     );
                 }
                 HotkeysDialogAction::Help => {
-                    self.dialogs.open_help = Some(HelpTopic::Overview);
+                    self.dialogs.open_help = Some(HelpTopic::Hotkeys);
                 }
                 HotkeysDialogAction::ImportAegisub => {
                     let chosen = if self.headless_no_rfd {

@@ -10,6 +10,8 @@
 
 pub mod color;
 
+use std::sync::OnceLock;
+
 pub use color::{
     CvdKind, Lab, OkLab, Rgba8, cap_chroma, cct_kelvin_for_strength, contrast, delta_e_lab,
     lab_to_rgba, nudge_contrast, oklab_to_rgba, relative_luminance, rgba_to_lab, rgba_to_oklab,
@@ -146,7 +148,12 @@ pub struct Palette {
     pub menu_bg: Rgba8,
     pub toolbar_bg: Rgba8,
     pub dialog_bg: Rgba8,
+    /// Decorative separators, panel frames and grid column lines (WCAG 1.4.11 exempt: they do
+    /// not identify a control). Kept soft like Aegisub's grid lines.
     pub border: Rgba8,
+    /// Idle outline of an interactive control (text field, check box, button, combo box,
+    /// slider rail edge): `>= 3:1` against every surface a control sits on (WCAG 2.2 SC 1.4.11).
+    pub control_border: Rgba8,
     pub hover: Rgba8,
     pub focus_ring: Rgba8,
     // 4-tier Cyber-HUD elevation tokens (W18-UI-01)
@@ -218,7 +225,7 @@ pub struct Palette {
     pub warning: Rgba8,
     pub error: Rgba8,
 
-    // Lossless 63-byte packed snapshot cache for O(1) verified `mean_linear_blue()` fast path.
+    // Lossless 64-byte packed snapshot cache for O(1) verified `mean_linear_blue()` fast path.
     blue_snapshot_words: [u64; 8],
     cached_mean_blue_bits: u64,
 }
@@ -231,6 +238,7 @@ impl PartialEq for Palette {
             && self.toolbar_bg == other.toolbar_bg
             && self.dialog_bg == other.dialog_bg
             && self.border == other.border
+            && self.control_border == other.control_border
             && self.hover == other.hover
             && self.focus_ring == other.focus_ring
             && self.well_bg == other.well_bg
@@ -291,7 +299,7 @@ impl Eq for Palette {}
 
 impl Palette {
     #[inline]
-    const fn token_blue_channels(&self) -> [u8; 63] {
+    const fn token_blue_channels(&self) -> [u8; 64] {
         [
             self.window_bg.b,
             self.panel_bg.b,
@@ -356,6 +364,7 @@ impl Palette {
             self.overlay_clip_outline.b,
             self.warning.b,
             self.error.b,
+            self.control_border.b,
         ]
     }
 
@@ -370,6 +379,7 @@ impl Palette {
             ("toolbar_bg", self.toolbar_bg),
             ("dialog_bg", self.dialog_bg),
             ("border", self.border),
+            ("control_border", self.control_border),
             ("hover", self.hover),
             ("focus_ring", self.focus_ring),
             ("well_bg", self.well_bg),
@@ -517,7 +527,7 @@ impl Palette {
                 self.overlay_clip_outline.b,
                 self.warning.b,
                 self.error.b,
-                0,
+                self.control_border.b,
             ),
         ]
     }
@@ -544,24 +554,17 @@ impl Palette {
     }
 
     #[inline]
-    fn compute_mean_linear_blue_from_bytes(blues: &[u8; 63]) -> f64 {
+    fn compute_mean_linear_blue_from_bytes(blues: &[u8; 64]) -> f64 {
         let lut = &SRGB_TO_LINEAR;
-        let (chunks, rem) = blues.as_chunks::<6>();
-        let mut s0 = lut[usize::from(rem[0])];
-        let mut s1 = lut[usize::from(rem[1])];
-        let mut s2 = lut[usize::from(rem[2])];
-        let mut s3 = 0.0_f64;
-        let mut s4 = 0.0_f64;
-        let mut s5 = 0.0_f64;
-        for &[b0, b1, b2, b3, b4, b5] in chunks {
-            s0 += lut[usize::from(b0)];
-            s1 += lut[usize::from(b1)];
-            s2 += lut[usize::from(b2)];
-            s3 += lut[usize::from(b3)];
-            s4 += lut[usize::from(b4)];
-            s5 += lut[usize::from(b5)];
+        let (chunks, _) = blues.as_chunks::<8>();
+        let mut acc = [0.0_f64; 8];
+        for chunk in chunks {
+            for (a, &b) in acc.iter_mut().zip(chunk) {
+                *a += lut[usize::from(b)];
+            }
         }
-        (((s0 + s1) + (s2 + s3)) + (s4 + s5)) * (1.0 / 63.0)
+        (((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])))
+            * (1.0 / 64.0)
     }
 
     #[cold]
@@ -603,16 +606,154 @@ impl Palette {
                 blues[55],
             ]),
             u64::from_le_bytes([
-                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62], 0,
+                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62],
+                blues[63],
             ]),
         ];
         self.cached_mean_blue_bits = Self::compute_mean_linear_blue_from_bytes(&blues).to_bits();
     }
 }
 
+/// Number of colour tokens of a [`Palette`] (59 single tokens + 5 `spectrum_stops`), in
+/// [`Palette::all_tokens`] order.
+pub const PALETTE_TOKEN_COUNT: usize = 64;
+
+/// Number of distinct palettes: 3 base themes + 3 x 101 Eye Comfort strengths.
+const PALETTE_SPEC_COUNT: usize = 3 + 3 * 101;
+
+/// Every palette the pipeline can produce, precomputed by `examples/gen_palette_table.rs` from
+/// [`palette_computed`] (RGBA bytes, [`Palette::all_tokens`] order, specs in `spec_index`
+/// order). The `w22_palette_table_matches_pipeline_*` test proves it byte-identical to the
+/// pipeline for all 306 specs, so the runtime never pays the CIELAB pipeline (W22 perf).
+static PALETTE_TABLE: &[u8; PALETTE_SPEC_COUNT * PALETTE_TOKEN_COUNT * 4] =
+    include_bytes!("palette_table.bin");
+
+/// Position of `theme` in [`PALETTE_TABLE`] (strengths above 100 clamp to 100).
+const fn spec_index(theme: ThemeSpec) -> usize {
+    match theme {
+        ThemeSpec::Light => 0,
+        ThemeSpec::Dark => 1,
+        ThemeSpec::AquaSplash => 2,
+        ThemeSpec::EyeComfort { base, strength } => {
+            let s = if strength > 100 { 100 } else { strength };
+            3 + base as usize * 101 + s as usize
+        }
+    }
+}
+
+/// Rebuilds a [`Palette`] from its RGBA token bytes in [`Palette::all_tokens`] order.
+fn palette_from_tokens(bytes: &[u8; PALETTE_TOKEN_COUNT * 4]) -> Palette {
+    let t = |i: usize| {
+        Rgba8::rgba(
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        )
+    };
+    let mut p = Palette {
+        window_bg: t(0),
+        panel_bg: t(1),
+        menu_bg: t(2),
+        toolbar_bg: t(3),
+        dialog_bg: t(4),
+        border: t(5),
+        control_border: t(6),
+        hover: t(7),
+        focus_ring: t(8),
+        well_bg: t(9),
+        well_inner_shadow: t(10),
+        elevated_card_bg: t(11),
+        elevated_top_highlight: t(12),
+        cyber_header_accent: t(13),
+        text_primary: t(14),
+        text_secondary: t(15),
+        text_disabled: t(16),
+        text_inverse: t(17),
+        selection_bg: t(18),
+        selection_text: t(19),
+        active_line_bg: t(20),
+        grid_bg: t(21),
+        grid_zebra_bg: t(22),
+        grid_comment_bg: t(23),
+        grid_selected_bg: t(24),
+        grid_selected_comment_bg: t(25),
+        grid_active_bg: t(26),
+        grid_fold_collapsed_bg: t(27),
+        grid_fold_expanded_tint: t(28),
+        grid_fold_frame_border: t(29),
+        grid_overlap: t(30),
+        grid_cps_ok: t(31),
+        grid_cps_warn: t(32),
+        grid_cps_error: t(33),
+        syntax_plain: t(34),
+        syntax_brace: t(35),
+        syntax_tag_name: t(36),
+        syntax_tag_value: t(37),
+        syntax_karaoke: t(38),
+        syntax_escape: t(39),
+        syntax_comment: t(40),
+        syntax_drawing: t(41),
+        syntax_error: t(42),
+        audio_bg: t(43),
+        audio_waveform: t(44),
+        audio_waveform_selected: t(45),
+        audio_selection: t(46),
+        audio_inactive: t(47),
+        audio_inactive_border: t(48),
+        audio_keyframe: t(49),
+        audio_line_boundary: t(50),
+        audio_play_cursor: t(51),
+        audio_video_marker: t(52),
+        audio_karaoke_label: t(53),
+        overlay_handle: t(54),
+        overlay_cross: t(55),
+        overlay_clip_outline: t(56),
+        warning: t(57),
+        error: t(58),
+        spectrum_stops: [t(59), t(60), t(61), t(62), t(63)],
+        blue_snapshot_words: [0; 8],
+        cached_mean_blue_bits: 0,
+    };
+    p.refresh_mean_blue_cache();
+    p
+}
+
 /// Builds the complete validated [`Palette`] for `theme`.
+///
+/// A palette is a pure function of `theme` (3 base themes + 3 x 101 Eye Comfort strengths), so
+/// each one is computed once per process and then cloned from a lock-free cache: a theme switch,
+/// schedule tick or Eye Comfort slider drag never recomputes the CIELAB pipeline twice.
 #[must_use]
 pub fn palette(theme: ThemeSpec) -> Palette {
+    static STANDARD: [OnceLock<Palette>; 3] = [const { OnceLock::new() }; 3];
+    static EYE_COMFORT: [[OnceLock<Palette>; 101]; 3] =
+        [const { [const { OnceLock::new() }; 101] }; 3];
+    let slot = match theme {
+        ThemeSpec::Light => &STANDARD[0],
+        ThemeSpec::Dark => &STANDARD[1],
+        ThemeSpec::AquaSplash => &STANDARD[2],
+        ThemeSpec::EyeComfort { base, strength } => {
+            &EYE_COMFORT[base as usize][usize::from(strength.min(100))]
+        }
+    };
+    slot.get_or_init(|| palette_uncached(theme)).clone()
+}
+
+/// Builds the palette for `theme` without the process-wide cache used by [`palette`]: decodes it
+/// from the precomputed table (for benchmarks and cache-consistency tests).
+#[doc(hidden)]
+#[must_use]
+pub fn palette_uncached(theme: ThemeSpec) -> Palette {
+    let (palettes, _) = PALETTE_TABLE.as_chunks::<{ PALETTE_TOKEN_COUNT * 4 }>();
+    palette_from_tokens(&palettes[spec_index(theme)])
+}
+
+/// Runs the full CIELAB rule pipeline for `theme` (the source of truth of the precomputed table;
+/// used by `examples/gen_palette_table.rs` and the table-consistency test).
+#[doc(hidden)]
+#[must_use]
+pub fn palette_computed(theme: ThemeSpec) -> Palette {
     let luts = srgb_luts();
     match theme {
         ThemeSpec::Light => enforce_rules(base_light(), BaseTheme::Light, false, 0, luts),
@@ -644,6 +785,7 @@ const fn base_light() -> Palette {
         toolbar_bg: Rgba8::rgb(238, 237, 234),
         dialog_bg: Rgba8::rgb(244, 243, 240),
         border: Rgba8::rgb(198, 196, 190),
+        control_border: Rgba8::rgb(122, 124, 128),
         hover: Rgba8::rgb(226, 232, 238),
         focus_ring: Rgba8::rgb(30, 102, 178),
         well_bg: Rgba8::rgb(235, 234, 230),
@@ -728,6 +870,7 @@ const fn base_dark() -> Palette {
         toolbar_bg: Rgba8::rgb(30, 32, 36),
         dialog_bg: Rgba8::rgb(35, 37, 42),
         border: Rgba8::rgb(64, 68, 76),
+        control_border: Rgba8::rgb(118, 124, 134),
         hover: Rgba8::rgb(48, 52, 60),
         focus_ring: Rgba8::rgb(106, 174, 238),
         well_bg: Rgba8::rgb(26, 28, 32),
@@ -737,8 +880,8 @@ const fn base_dark() -> Palette {
         cyber_header_accent: Rgba8::rgb(88, 174, 244),
 
         text_primary: Rgba8::rgb(212, 214, 218),
-        text_secondary: Rgba8::rgb(168, 172, 180),
-        text_disabled: Rgba8::rgb(138, 142, 150),
+        text_secondary: Rgba8::rgb(180, 184, 192),
+        text_disabled: Rgba8::rgb(148, 152, 160),
         text_inverse: Rgba8::rgb(26, 28, 32),
 
         selection_bg: Rgba8::rgb(42, 74, 64),
@@ -748,7 +891,7 @@ const fn base_dark() -> Palette {
         grid_bg: Rgba8::rgb(30, 32, 36),
         grid_zebra_bg: Rgba8::rgb(37, 39, 44),
         grid_comment_bg: Rgba8::rgb(44, 48, 68),
-        grid_selected_bg: Rgba8::rgb(34, 60, 52),
+        grid_selected_bg: Rgba8::rgb(40, 76, 64),
         grid_selected_comment_bg: Rgba8::rgb(30, 48, 68),
         grid_active_bg: Rgba8::rgb(36, 46, 60),
         grid_fold_collapsed_bg: Rgba8::rgb(58, 48, 36),
@@ -802,84 +945,88 @@ const fn base_dark() -> Palette {
     }
 }
 
-/// Pantone 2027 Aqua Splash theme (sunlit coastal ivory surfaces + calm aqua/teal accents).
+/// Aqua Splash (W22 owner redesign): grey-leaning blue surfaces, dark navy text and a
+/// teal / sea-blue accent. Grid background, borders, selected / active / comment rows and the
+/// warning colours are re-balanced as one set (calm tints, chroma-capped surfaces), not only the
+/// accent.
 const fn base_aqua_splash() -> Palette {
     Palette {
-        window_bg: Rgba8::rgb(245, 249, 247),
-        panel_bg: Rgba8::rgb(252, 251, 246),
-        menu_bg: Rgba8::rgb(233, 241, 240),
-        toolbar_bg: Rgba8::rgb(236, 243, 242),
-        dialog_bg: Rgba8::rgb(246, 249, 247),
-        border: Rgba8::rgb(184, 210, 209),
-        hover: Rgba8::rgb(218, 239, 239),
-        focus_ring: Rgba8::rgb(22, 118, 124),
-        well_bg: Rgba8::rgb(229, 237, 236),
-        well_inner_shadow: Rgba8::rgba(20, 56, 60, 22),
-        elevated_card_bg: Rgba8::rgb(249, 254, 252),
-        elevated_top_highlight: Rgba8::rgba(254, 254, 251, 210),
-        cyber_header_accent: Rgba8::rgb(20, 134, 142),
+        window_bg: Rgba8::rgb(226, 233, 240),
+        panel_bg: Rgba8::rgb(232, 238, 244),
+        menu_bg: Rgba8::rgb(218, 226, 235),
+        toolbar_bg: Rgba8::rgb(221, 229, 237),
+        dialog_bg: Rgba8::rgb(230, 236, 242),
+        border: Rgba8::rgb(176, 190, 206),
+        control_border: Rgba8::rgb(98, 118, 140),
+        hover: Rgba8::rgb(206, 226, 234),
+        focus_ring: Rgba8::rgb(0, 106, 118),
+        well_bg: Rgba8::rgb(219, 227, 236),
+        well_inner_shadow: Rgba8::rgba(16, 32, 56, 22),
+        elevated_card_bg: Rgba8::rgb(238, 242, 247),
+        elevated_top_highlight: Rgba8::rgba(250, 252, 254, 200),
+        cyber_header_accent: Rgba8::rgb(0, 116, 128),
 
-        text_primary: Rgba8::rgb(22, 44, 45),
-        text_secondary: Rgba8::rgb(64, 96, 98),
-        text_disabled: Rgba8::rgb(112, 134, 134),
-        text_inverse: Rgba8::rgb(252, 251, 246),
+        text_primary: Rgba8::rgb(26, 44, 72),
+        text_secondary: Rgba8::rgb(58, 78, 106),
+        text_disabled: Rgba8::rgb(110, 124, 144),
+        text_inverse: Rgba8::rgb(244, 248, 251),
 
-        selection_bg: Rgba8::rgb(34, 126, 132),
-        selection_text: Rgba8::rgb(252, 251, 246),
-        active_line_bg: Rgba8::rgb(220, 242, 243),
+        selection_bg: Rgba8::rgb(182, 222, 228),
+        selection_text: Rgba8::rgb(26, 44, 72),
+        active_line_bg: Rgba8::rgb(212, 231, 238),
 
-        grid_bg: Rgba8::rgb(252, 251, 246),
-        grid_zebra_bg: Rgba8::rgb(241, 245, 243),
-        grid_comment_bg: Rgba8::rgb(226, 234, 244),
-        grid_selected_bg: Rgba8::rgb(206, 236, 238),
-        grid_selected_comment_bg: Rgba8::rgb(210, 227, 246),
-        grid_active_bg: Rgba8::rgb(218, 242, 243),
-        grid_fold_collapsed_bg: Rgba8::rgb(244, 232, 204),
-        grid_fold_expanded_tint: Rgba8::rgba(24, 126, 134, 24),
-        grid_fold_frame_border: Rgba8::rgb(24, 126, 134),
+        grid_bg: Rgba8::rgb(240, 244, 248),
+        grid_zebra_bg: Rgba8::rgb(231, 236, 242),
+        grid_comment_bg: Rgba8::rgb(226, 226, 242),
+        grid_selected_bg: Rgba8::rgb(176, 222, 228),
+        grid_selected_comment_bg: Rgba8::rgb(212, 216, 246),
+        grid_active_bg: Rgba8::rgb(176, 200, 240),
+        grid_fold_collapsed_bg: Rgba8::rgb(236, 228, 206),
+        grid_fold_expanded_tint: Rgba8::rgba(0, 112, 124, 24),
+        grid_fold_frame_border: Rgba8::rgb(0, 106, 118),
 
-        // Tuned via CVD-safe Lab coordinates inside `enforce_rules`.
-        grid_cps_ok: Rgba8::rgb(86, 108, 22),
-        grid_cps_warn: Rgba8::rgb(168, 104, 18),
-        grid_cps_error: Rgba8::rgb(121, 14, 30),
-        grid_overlap: Rgba8::rgb(82, 60, 156),
+        // Replaced by the CVD-safe Lab status colours inside `enforce_rules`.
+        grid_cps_ok: Rgba8::rgb(0, 112, 100),
+        grid_cps_warn: Rgba8::rgb(150, 92, 0),
+        grid_cps_error: Rgba8::rgb(160, 24, 40),
+        grid_overlap: Rgba8::rgb(84, 60, 156),
 
-        syntax_plain: Rgba8::rgb(22, 44, 45),
-        syntax_brace: Rgba8::rgb(106, 68, 144),
-        syntax_tag_name: Rgba8::rgb(18, 96, 152),
-        syntax_tag_value: Rgba8::rgb(22, 118, 86),
-        syntax_karaoke: Rgba8::rgb(162, 82, 14),
-        syntax_escape: Rgba8::rgb(142, 46, 116),
-        syntax_comment: Rgba8::rgb(94, 114, 114),
-        syntax_drawing: Rgba8::rgb(14, 112, 126),
-        syntax_error: Rgba8::rgb(178, 28, 38),
+        syntax_plain: Rgba8::rgb(26, 44, 72),
+        syntax_brace: Rgba8::rgb(104, 64, 150),
+        syntax_tag_name: Rgba8::rgb(20, 86, 160),
+        syntax_tag_value: Rgba8::rgb(0, 110, 96),
+        syntax_karaoke: Rgba8::rgb(158, 74, 10),
+        syntax_escape: Rgba8::rgb(140, 40, 116),
+        syntax_comment: Rgba8::rgb(78, 94, 116),
+        syntax_drawing: Rgba8::rgb(0, 102, 118),
+        syntax_error: Rgba8::rgb(176, 24, 36),
 
-        audio_bg: Rgba8::rgb(22, 34, 36),
-        audio_waveform: Rgba8::rgb(64, 186, 148),
+        audio_bg: Rgba8::rgb(20, 30, 44),
+        audio_waveform: Rgba8::rgb(64, 190, 176),
         audio_waveform_selected: Rgba8::rgb(236, 178, 72),
-        audio_selection: Rgba8::rgba(48, 156, 154, 72),
-        audio_inactive: Rgba8::rgba(88, 124, 166, 104),
-        audio_inactive_border: Rgba8::rgba(130, 178, 222, 210),
+        audio_selection: Rgba8::rgba(48, 156, 164, 72),
+        audio_inactive: Rgba8::rgba(88, 118, 166, 104),
+        audio_inactive_border: Rgba8::rgba(130, 170, 222, 210),
         audio_keyframe: Rgba8::rgb(228, 96, 198),
-        audio_line_boundary: Rgba8::rgb(98, 156, 206),
-        audio_play_cursor: Rgba8::rgb(245, 240, 224),
+        audio_line_boundary: Rgba8::rgb(104, 156, 214),
+        audio_play_cursor: Rgba8::rgb(240, 242, 236),
         audio_video_marker: Rgba8::rgb(242, 196, 68),
-        audio_karaoke_label: Rgba8::rgb(40, 56, 58),
+        audio_karaoke_label: Rgba8::rgb(36, 50, 68),
 
         spectrum_stops: [
-            Rgba8::rgb(18, 26, 30),
-            Rgba8::rgb(24, 84, 116),
-            Rgba8::rgb(38, 152, 156),
+            Rgba8::rgb(16, 24, 36),
+            Rgba8::rgb(22, 74, 120),
+            Rgba8::rgb(32, 150, 160),
             Rgba8::rgb(214, 168, 56),
-            Rgba8::rgb(246, 240, 208),
+            Rgba8::rgb(244, 240, 214),
         ],
 
         overlay_handle: Rgba8::rgb(42, 172, 186),
         overlay_cross: Rgba8::rgb(242, 196, 68),
         overlay_clip_outline: Rgba8::rgb(236, 96, 156),
 
-        warning: Rgba8::rgb(154, 92, 0),
-        error: Rgba8::rgb(176, 28, 38),
+        warning: Rgba8::rgb(138, 78, 0),
+        error: Rgba8::rgb(170, 24, 36),
 
         blue_snapshot_words: [0; 8],
         cached_mean_blue_bits: 0,
@@ -889,6 +1036,12 @@ const fn base_aqua_splash() -> Palette {
 fn apply_warm_to_palette(p: &mut Palette, strength: u8, luts: &SrgbLuts) {
     let tf = WarmTransform::new(strength);
     let w = |c: Rgba8| tf.apply_with_lut(c, luts);
+    // W22 (D12): small accents (focus ring / links, header accent, fold frame, syntax, status
+    // text) warm at half strength like the CPS statuses, so teal stays teal and red stays red
+    // instead of every accent collapsing into one sepia; their area is tiny, so the blue-light
+    // target (<= 50 % at 100 %) still holds with a wide margin.
+    let tf_accent = WarmTransform::new(strength / 2);
+    let wa = |c: Rgba8| tf_accent.apply_with_lut(c, luts);
     let orig_panel = p.panel_bg;
     let orig_toolbar = p.toolbar_bg;
     let orig_sel = p.selection_bg;
@@ -899,13 +1052,14 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8, luts: &SrgbLuts) {
     p.toolbar_bg = w(p.toolbar_bg);
     p.dialog_bg = w(p.dialog_bg);
     p.border = w(p.border);
+    p.control_border = w(p.control_border);
     p.hover = w(p.hover);
-    p.focus_ring = w(p.focus_ring);
+    p.focus_ring = wa(p.focus_ring);
     p.well_bg = w(p.well_bg);
     p.well_inner_shadow = w(p.well_inner_shadow);
     p.elevated_card_bg = w(p.elevated_card_bg);
     p.elevated_top_highlight = w(p.elevated_top_highlight);
-    p.cyber_header_accent = w(p.cyber_header_accent);
+    p.cyber_header_accent = wa(p.cyber_header_accent);
     p.text_primary = w(p.text_primary);
     p.text_secondary = w(p.text_secondary);
     p.text_disabled = w(p.text_disabled);
@@ -934,18 +1088,18 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8, luts: &SrgbLuts) {
     p.grid_selected_comment_bg = w(p.grid_selected_comment_bg);
     p.grid_active_bg = w(p.grid_active_bg);
     p.grid_fold_collapsed_bg = w(p.grid_fold_collapsed_bg);
-    p.grid_fold_expanded_tint = w(p.grid_fold_expanded_tint);
-    p.grid_fold_frame_border = w(p.grid_fold_frame_border);
+    p.grid_fold_expanded_tint = wa(p.grid_fold_expanded_tint);
+    p.grid_fold_frame_border = wa(p.grid_fold_frame_border);
     // Note: `grid_overlap` and `grid_cps_*` are synthesized with CVD-safe Lab coordinates in
     // `enforce_rules`, so we skip redundant warming here.
-    p.syntax_brace = w(p.syntax_brace);
-    p.syntax_tag_name = w(p.syntax_tag_name);
-    p.syntax_tag_value = w(p.syntax_tag_value);
-    p.syntax_karaoke = w(p.syntax_karaoke);
-    p.syntax_escape = w(p.syntax_escape);
-    p.syntax_comment = w(p.syntax_comment);
-    p.syntax_drawing = w(p.syntax_drawing);
-    p.syntax_error = w(p.syntax_error);
+    p.syntax_brace = wa(p.syntax_brace);
+    p.syntax_tag_name = wa(p.syntax_tag_name);
+    p.syntax_tag_value = wa(p.syntax_tag_value);
+    p.syntax_karaoke = wa(p.syntax_karaoke);
+    p.syntax_escape = wa(p.syntax_escape);
+    p.syntax_comment = wa(p.syntax_comment);
+    p.syntax_drawing = wa(p.syntax_drawing);
+    p.syntax_error = wa(p.syntax_error);
     p.audio_bg = w(p.audio_bg);
     p.audio_waveform = w(p.audio_waveform);
     p.audio_waveform_selected = w(p.audio_waveform_selected);
@@ -963,8 +1117,246 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8, luts: &SrgbLuts) {
     p.overlay_handle = w(p.overlay_handle);
     p.overlay_cross = w(p.overlay_cross);
     p.overlay_clip_outline = w(p.overlay_clip_outline);
-    p.warning = w(p.warning);
-    p.error = w(p.error);
+    p.warning = wa(p.warning);
+    p.error = wa(p.error);
+}
+
+/// The un-adjusted base palette of `base` (before warming and rule enforcement).
+const fn base_palette(base: BaseTheme) -> Palette {
+    match base {
+        BaseTheme::Light => base_light(),
+        BaseTheme::Dark => base_dark(),
+        BaseTheme::AquaSplash => base_aqua_splash(),
+    }
+}
+
+/// Moves `raw` by the same CIELAB offset its base surface `raw_ref` moved to `warm_ref`: the row /
+/// hover tint keeps its hue and lightness *relative to* the warmed surface instead of being warmed
+/// as an absolute colour (which turned every Eye Comfort row tint into the same orange).
+fn shift_with_surface(raw: Rgba8, raw_ref: Lab, warm_ref: Lab, luts: &SrgbLuts) -> Rgba8 {
+    let s = rgba_to_lab_with_lut(raw, luts);
+    lab_to_rgba_with_lut(
+        Lab {
+            // Eye Comfort compresses the luminance range (body text <= 9.8:1), so the tint keeps
+            // only part of its lightness step; hue / chroma offsets are kept in full.
+            l: (s.l - raw_ref.l).mul_add(ROW_TINT_L_SCALE, warm_ref.l),
+            a: warm_ref.a + (s.a - raw_ref.a),
+            b: warm_ref.b + (s.b - raw_ref.b),
+        },
+        raw.a,
+        luts,
+    )
+}
+
+/// Eye Comfort (strength > 0): re-derives grid row states, hover, active line and selection from
+/// the base palette as offsets of the warmed grid / panel surface (W22 D12).
+fn retint_states(p: &mut Palette, base: BaseTheme, luts: &SrgbLuts) {
+    let raw = base_palette(base);
+    let lab = |c: Rgba8| rgba_to_lab_with_lut(c, luts);
+    let (rg, g) = (lab(raw.grid_bg), lab(p.grid_bg));
+    let (rp, pn) = (lab(raw.panel_bg), lab(p.panel_bg));
+    p.grid_selected_bg = shift_with_surface(raw.grid_selected_bg, rg, g, luts);
+    p.grid_active_bg = shift_with_surface(raw.grid_active_bg, rg, g, luts);
+    p.grid_comment_bg = shift_with_surface(raw.grid_comment_bg, rg, g, luts);
+    p.grid_selected_comment_bg = shift_with_surface(raw.grid_selected_comment_bg, rg, g, luts);
+    p.hover = shift_with_surface(raw.hover, rp, pn, luts);
+    p.active_line_bg = shift_with_surface(raw.active_line_bg, rp, pn, luts);
+    p.selection_bg = if raw.selection_bg == raw.grid_selected_bg {
+        p.grid_selected_bg
+    } else {
+        shift_with_surface(raw.selection_bg, rp, pn, luts)
+    };
+}
+
+/// Alpha `ui-grid` paints the over-limit CPS cell tint with on light grids (`render.rs`).
+pub const CPS_ERROR_TINT_ALPHA_LIGHT: u8 = 96;
+
+/// `src` at `alpha` over opaque `dst`, blended in gamma (sRGB) space like egui's painter.
+fn over_gamma(src: Rgba8, alpha: u8, dst: Rgba8) -> Rgba8 {
+    let a = u32::from(alpha);
+    let mix = |s: u8, d: u8| {
+        let v = (u32::from(s) * a + u32::from(d) * (255 - a) + 127) / 255;
+        u8::try_from(v).unwrap_or(u8::MAX)
+    };
+    Rgba8::rgb(mix(src.r, dst.r), mix(src.g, dst.g), mix(src.b, dst.b))
+}
+
+/// Largest CIELAB `L*` lift searched for the CPS error tint (see [`lighten_cps_tint_for_text`]).
+const CPS_TINT_MAX_LIFT: f64 = 20.0;
+
+/// Raises the `L*` of the CPS error status (hue and chroma kept) until `text_primary` reads at
+/// [`TEXT_MIN`] on the tinted CPS cell over `row`, never letting the status drop below 3:1 on the
+/// grid (WCAG 1.4.11) and never closer than dE76 20.5 to another CPS status (`others`), in normal,
+/// deuteranopia and protanopia vision. Returns `err` unchanged when it already passes.
+fn lighten_cps_tint_for_text(
+    err: Rgba8,
+    row: Rgba8,
+    text_lum: f64,
+    grid_lum: f64,
+    others: [Rgba8; 3],
+    luts: &SrgbLuts,
+) -> Rgba8 {
+    let passes = |c: Rgba8| {
+        let cell = over_gamma(c, CPS_ERROR_TINT_ALPHA_LIGHT, row);
+        contrast_from_luminance(text_lum, relative_luminance_with_lut(cell, luts)) >= TEXT_MIN
+    };
+    if passes(err) {
+        return err;
+    }
+    // Lab of every other status in normal / deuteranopia / protanopia vision, computed once.
+    let cvd_labs = |c: Rgba8| {
+        [
+            rgba_to_lab_with_lut(c, luts),
+            rgba_to_lab_with_lut(simulate_cvd(c, CvdKind::Deuteranopia), luts),
+            rgba_to_lab_with_lut(simulate_cvd(c, CvdKind::Protanopia), luts),
+        ]
+    };
+    let others = others.map(cvd_labs);
+    let de2 = |a: Lab, b: Lab| {
+        let (dl, da, db) = (a.l - b.l, a.a - b.a, a.b - b.b);
+        dl.mul_add(dl, da.mul_add(da, db * db))
+    };
+    let allowed = |c: Rgba8| {
+        if contrast_from_luminance(relative_luminance_with_lut(c, luts), grid_lum) < 3.05 {
+            return false;
+        }
+        let mine = cvd_labs(c);
+        others
+            .iter()
+            .all(|o| (0..3).all(|k| de2(mine[k], o[k]) >= 20.5 * 20.5))
+    };
+    let lab = rgba_to_lab_with_lut(err, luts);
+    let at = |dl: f64| {
+        lab_to_rgba_with_lut(
+            Lab {
+                l: lab.l + dl,
+                ..lab
+            },
+            err.a,
+            luts,
+        )
+    };
+    // Both constraints only tighten as the tint gets lighter and the text check only loosens, so
+    // two bisections (about 0.16 L* precision) replace a 0.25 L* linear walk: first the largest
+    // allowed lift, then the smallest lift inside it that makes the CPS number readable.
+    let limit = if allowed(at(CPS_TINT_MAX_LIFT)) {
+        CPS_TINT_MAX_LIFT
+    } else {
+        let (mut lo, mut hi) = (0.0, CPS_TINT_MAX_LIFT);
+        for _ in 0..7 {
+            let mid = f64::midpoint(lo, hi);
+            if allowed(at(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if limit <= 0.0 {
+        return err;
+    }
+    let top = at(limit);
+    if !passes(top) {
+        return top;
+    }
+    let (mut lo, mut hi) = (0.0, limit);
+    for _ in 0..7 {
+        let mid = f64::midpoint(lo, hi);
+        if passes(at(mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    at(hi)
+}
+
+/// Share of a row tint's `L*` step from its surface kept under Eye Comfort (see
+/// [`shift_with_surface`]).
+const ROW_TINT_L_SCALE: f64 = 0.6;
+
+/// Minimum luminance ratio between the selected / active grid row and a normal or zebra row
+/// (W22 D8 / D12: Dark selected row was 1.19:1, Aqua + Eye Comfort 100 % 1.11:1). Light themes
+/// also carry a hue cue and must keep >= 7:1 body text on the selected row, so they use 1.2.
+const ROW_STATE_MIN_RATIO_DARK: f64 = 1.3;
+const ROW_STATE_MIN_RATIO_LIGHT: f64 = 1.2;
+
+/// WCAG 2.2 SC 1.4.3 minimum for normal text plus a hair of margin for 8-bit rounding.
+const TEXT_MIN: f64 = 4.52;
+
+/// Minimum CIELAB dE76 kept between a grid row / hover state and the surface it sits on.
+const STATE_MIN_DE: f64 = 4.5;
+/// dE76 aimed for when a state has to be moved (margin above [`STATE_MIN_DE`]).
+const STATE_TARGET_DE: f64 = 5.4;
+
+/// Moves `state`'s CIELAB `L*` (hue and chroma kept) until its dE76 from `reference` is at least
+/// [`STATE_MIN_DE`]. The move is always away from the surfaces (darker on light themes, lighter on
+/// Dark), so separating from one state never pulls a row back towards the grid background.
+/// Returns the (possibly unchanged) colour and its Lab.
+fn separate_from(
+    state: Rgba8,
+    s: Lab,
+    reference: Lab,
+    dark: bool,
+    luts: &SrgbLuts,
+) -> (Rgba8, Lab) {
+    let (dl, da, db) = (s.l - reference.l, s.a - reference.a, s.b - reference.b);
+    let de2 = dl.mul_add(dl, da.mul_add(da, db * db));
+    if de2 >= STATE_MIN_DE * STATE_MIN_DE {
+        return (state, s);
+    }
+    let need = da
+        .mul_add(-da, db.mul_add(-db, STATE_TARGET_DE * STATE_TARGET_DE))
+        .max(0.0)
+        .sqrt();
+    let l = if dark {
+        s.l.max(reference.l + need)
+    } else {
+        s.l.min(reference.l - need)
+    }
+    .clamp(2.0, 98.0);
+    let lab = Lab { l, a: s.a, b: s.b };
+    (lab_to_rgba_with_lut(lab, state.a, luts), lab)
+}
+
+/// Eye Comfort only: keeps selected / active / comment rows, hover and selection visibly apart
+/// from their surfaces and from each other after warming (see `enforce_rules` step 2c).
+fn separate_states(p: &mut Palette, base: BaseTheme, luts: &SrgbLuts) {
+    let dark = base == BaseTheme::Dark;
+    let lab = |c: Rgba8| rgba_to_lab_with_lut(c, luts);
+    // Lab of the final 8-bit surfaces (not the pre-rounding targets) so the check matches what
+    // is painted.
+    let grid = lab(p.grid_bg);
+    let zebra = lab(p.grid_zebra_bg);
+
+    let (mut sel, mut sel_lab) = (p.grid_selected_bg, lab(p.grid_selected_bg));
+    for r in [grid, zebra] {
+        (sel, sel_lab) = separate_from(sel, sel_lab, r, dark, luts);
+    }
+    let (mut act, mut act_lab) = (p.grid_active_bg, lab(p.grid_active_bg));
+    for r in [grid, zebra, sel_lab] {
+        (act, act_lab) = separate_from(act, act_lab, r, dark, luts);
+    }
+    let (mut com, mut com_lab) = (p.grid_comment_bg, lab(p.grid_comment_bg));
+    for r in [grid, zebra, sel_lab] {
+        (com, com_lab) = separate_from(com, com_lab, r, dark, luts);
+    }
+    let sel_com_lab = lab(p.grid_selected_comment_bg);
+    let (sel_com, _) = separate_from(p.grid_selected_comment_bg, sel_com_lab, com_lab, dark, luts);
+    let shared_selection = p.selection_bg == p.grid_selected_bg;
+    p.grid_selected_bg = sel;
+    p.grid_active_bg = act;
+    p.grid_comment_bg = com;
+    p.grid_selected_comment_bg = sel_com;
+
+    let panel = lab(p.panel_bg);
+    p.hover = separate_from(p.hover, lab(p.hover), panel, dark, luts).0;
+    p.selection_bg = if shared_selection {
+        sel
+    } else {
+        separate_from(p.selection_bg, lab(p.selection_bg), panel, dark, luts).0
+    };
 }
 
 /// Enforces every readability, chroma, zebra, and CVD-separation invariant via CIELAB nudging.
@@ -1081,6 +1473,39 @@ fn enforce_rules(
         }
     }
 
+    // 2c. W22: Eye Comfort warming collapses the hue cues that separate grid row states and
+    // hover / selection from their surfaces (e.g. Light 45 %: active row dE 1.5 from the grid).
+    // Restore a visible CIELAB dE (>= 4.5, about 2x JND) by moving only L*, away from the surface, so selected,
+    // active, comment and hover states stay distinguishable at every strength.
+    if eye_comfort && strength > 0 {
+        retint_states(&mut p, base, luts);
+    }
+    // Plain Light paints the grid with Aegisub's classic colours (`classic_light_colors`), so its
+    // palette rows are only used through Eye Comfort.
+    if base != BaseTheme::Light || eye_comfort {
+        let zebra_lum = relative_luminance_with_lut(p.grid_zebra_bg, luts);
+        let row_ref = if base == BaseTheme::Dark {
+            grid_lum.max(zebra_lum)
+        } else {
+            grid_lum.min(zebra_lum)
+        };
+        let pre_row_selected = p.grid_selected_bg;
+        for row in [&mut p.grid_selected_bg, &mut p.grid_active_bg] {
+            let min = if base == BaseTheme::Dark {
+                ROW_STATE_MIN_RATIO_DARK
+            } else {
+                ROW_STATE_MIN_RATIO_LIGHT
+            };
+            *row = nudge_contrast_with_bg_lum(*row, row_ref, min, min + 0.04, luts);
+        }
+        if p.selection_bg == pre_row_selected {
+            p.selection_bg = p.grid_selected_bg;
+        }
+    }
+    if eye_comfort {
+        separate_states(&mut p, base, luts);
+    }
+
     // 3. Body text contrast band: 7..=13 normal, 7..=10 in EyeComfort.
     let body_max = if eye_comfort { 9.8 } else { 12.5 };
     p.text_primary = nudge_contrast_with_bg_lum(p.text_primary, win_lum, 7.2, body_max, luts);
@@ -1095,46 +1520,68 @@ fn enforce_rules(
         p.grid_selected_comment_bg =
             nudge_contrast_with_bg_lum(p.grid_selected_comment_bg, text_lum, 7.2, 13.0, luts);
     }
-    let (sec_lum, dis_lum, sec_max, dis_max) = if base == BaseTheme::Dark {
-        // Dark second-sub columns (`text_secondary`/`text_disabled`) sit above dark backgrounds;
-        // passing WCAG contrast against the single brightest dark surface among `window_bg`,
-        // `grid_selected_bg`, and `grid_active_bg` satisfies all three in one nudge pass.
-        let ls = relative_luminance_with_lut(p.grid_selected_bg, luts);
-        let la = relative_luminance_with_lut(p.grid_active_bg, luts);
-        let brightest = win_lum.max(ls).max(la);
-        (brightest, brightest, 9.5, 7.0)
+    // W22: secondary / disabled / status text sits on every text surface (menus, dialogs, wells,
+    // cards, zebra / selected / active grid rows). Passing WCAG against the single worst surface
+    // (darkest for light themes, brightest for Dark) satisfies all of them in one nudge pass.
+    let dark = base == BaseTheme::Dark;
+    let worst = |acc: f64, l: f64| if dark { acc.max(l) } else { acc.min(l) };
+    let lum = |c: Rgba8| relative_luminance_with_lut(c, luts);
+    let control_worst_lum = [
+        lum(p.panel_bg),
+        lum(p.menu_bg),
+        lum(p.toolbar_bg),
+        lum(p.dialog_bg),
+        lum(p.grid_zebra_bg),
+    ]
+    .into_iter()
+    .fold(worst(win_lum, grid_lum), worst);
+    let text_worst_lum = [
+        lum(p.well_bg),
+        lum(p.elevated_card_bg),
+        lum(p.grid_selected_bg),
+        lum(p.grid_active_bg),
+    ]
+    .into_iter()
+    .fold(control_worst_lum, worst);
+    // Aqua Splash selected grid rows keep AAA body text (existing Aqua rule): when the
+    // row-visibility step and the Eye Comfort text compression meet, readable text wins over the
+    // last hundredths of row ratio.
+    if base == BaseTheme::AquaSplash
+        && contrast_from_luminance(
+            text_lum,
+            relative_luminance_with_lut(p.grid_selected_bg, luts),
+        ) < 7.1
+    {
+        let shared = p.selection_bg == p.grid_selected_bg;
+        p.grid_selected_bg =
+            nudge_contrast_with_bg_lum(p.grid_selected_bg, text_lum, 7.12, 7.3, luts);
+        if shared {
+            p.selection_bg = p.grid_selected_bg;
+        }
+    }
+    let (sec_lum, dis_lum, sec_max, dis_max) = if dark {
+        (text_worst_lum, text_worst_lum, 9.5, 7.0)
     } else {
-        (win_lum, win_lum, 7.5, 4.4)
+        (text_worst_lum, text_worst_lum, 7.5, 4.4)
     };
     p.text_secondary = nudge_contrast_with_bg_lum(p.text_secondary, sec_lum, 4.7, sec_max, luts);
     p.text_disabled = nudge_contrast_with_bg_lum(p.text_disabled, dis_lum, 3.2, dis_max, luts);
-    if base == BaseTheme::AquaSplash {
-        // Aqua Splash pairs light `#FFFEF9` selection text on mid-teal `#227E84`, while light
-        // `grid_selected_bg` (`#CEECEE`) renders grid text with `text_primary`.
-        let sel_bg_lum = relative_luminance_with_lut(p.selection_bg, luts);
-        p.selection_text =
-            nudge_contrast_with_bg_lum(p.selection_text, sel_bg_lum, 4.7, 13.0, luts);
-        let sel_txt_lum = relative_luminance_with_lut(p.selection_text, luts);
-        if contrast_from_luminance(sel_txt_lum, sel_bg_lum) < 4.55 {
-            p.selection_bg =
-                nudge_contrast_with_bg_lum(p.selection_bg, sel_txt_lum, 4.7, 13.0, luts);
-        }
-    } else {
-        p.selection_text = nudge_contrast_with_bg_lum(
-            p.selection_text,
-            relative_luminance_with_lut(p.selection_bg, luts),
-            7.2,
-            13.0,
-            luts,
-        );
-        p.selection_text = nudge_contrast_with_bg_lum(
-            p.selection_text,
-            relative_luminance_with_lut(p.grid_selected_bg, luts),
-            7.2,
-            13.0,
-            luts,
-        );
-    }
+    // Selection text must read on the text-selection fill and on selected grid rows (all themes,
+    // including the W22 Aqua Splash light-teal selection).
+    p.selection_text = nudge_contrast_with_bg_lum(
+        p.selection_text,
+        relative_luminance_with_lut(p.selection_bg, luts),
+        7.2,
+        13.0,
+        luts,
+    );
+    p.selection_text = nudge_contrast_with_bg_lum(
+        p.selection_text,
+        relative_luminance_with_lut(p.grid_selected_bg, luts),
+        7.2,
+        13.0,
+        luts,
+    );
 
     // 4. All syntax tokens & accents >= 3.2:1 on their background.
     let panel_lum = if p.panel_bg == p.window_bg {
@@ -1142,6 +1589,8 @@ fn enforce_rules(
     } else {
         relative_luminance_with_lut(p.panel_bg, luts)
     };
+    // W22: syntax tokens are text in the edit box (`grid_bg`) and code panels (`panel_bg`).
+    let syntax_lum = worst(panel_lum, grid_lum);
     for tok in [
         &mut p.syntax_brace,
         &mut p.syntax_tag_name,
@@ -1152,9 +1601,29 @@ fn enforce_rules(
         &mut p.syntax_drawing,
         &mut p.syntax_error,
     ] {
-        *tok = nudge_contrast_with_bg_lum(*tok, panel_lum, 3.3, 12.0, luts);
+        *tok = nudge_contrast_with_bg_lum(*tok, syntax_lum, TEXT_MIN, 12.0, luts);
     }
-    p.focus_ring = nudge_contrast_with_bg_lum(p.focus_ring, win_lum, 3.3, 12.0, luts);
+    // `focus_ring` is also egui's `hyperlink_color` (text), so it needs the text minimum.
+    p.focus_ring = nudge_contrast_with_bg_lum(p.focus_ring, text_worst_lum, TEXT_MIN, 12.0, luts);
+    // W22: idle control outline >= 3:1 on every surface a control sits on (WCAG 1.4.11).
+    p.control_border = nudge_contrast_with_bg_lum(
+        cap_chroma_with_lut(p.control_border, 11.2, luts),
+        control_worst_lum,
+        3.1,
+        12.0,
+        luts,
+    );
+    if eye_comfort {
+        // Warming pushed the soft separator to an orange line as bright as the window (EC Light
+        // 1.1:1); keep it a calm, visible, chroma-capped separator.
+        p.border = nudge_contrast_with_bg_lum(
+            cap_chroma_with_lut(p.border, 11.2, luts),
+            control_worst_lum,
+            1.3,
+            2.6,
+            luts,
+        );
+    }
     let dialog_lum = if p.dialog_bg == p.window_bg {
         win_lum
     } else {
@@ -1198,6 +1667,10 @@ fn enforce_rules(
     if contrast_from_luminance(text_lum, resolved_well_lum) < 4.7 {
         p.well_bg = nudge_contrast_with_bg_lum(p.well_bg, text_lum, 4.8, 13.5, luts);
     }
+    // Tier 2 cards must never sink below the window after warm white-point clipping (W22 Aqua).
+    if eye_comfort && base != BaseTheme::Dark && lum(p.elevated_card_bg) < win_lum {
+        p.elevated_card_bg = p.window_bg;
+    }
     if p.elevated_card_bg != p.window_bg
         && contrast_from_luminance(
             text_lum,
@@ -1215,8 +1688,9 @@ fn enforce_rules(
         p.grid_fold_collapsed_bg =
             nudge_contrast_with_bg_lum(p.grid_fold_collapsed_bg, text_lum, 4.8, 13.0, luts);
     }
-    p.warning = nudge_contrast_with_bg_lum(p.warning, win_lum, 3.3, 12.0, luts);
-    p.error = nudge_contrast_with_bg_lum(p.error, win_lum, 3.3, 12.0, luts);
+    // Warning / error are status text (`colored_label`, `warn_fg_color`, `error_fg_color`).
+    p.warning = nudge_contrast_with_bg_lum(p.warning, text_worst_lum, TEXT_MIN, 12.0, luts);
+    p.error = nudge_contrast_with_bg_lum(p.error, text_worst_lum, TEXT_MIN, 12.0, luts);
 
     // 5. CVD-safe lightness + blue-yellow (b*) separation for CPS ok / warn / error / overlap:
     let base_statuses = match base {
@@ -1237,6 +1711,47 @@ fn enforce_rules(
     for status in [&mut s_ok, &mut s_warn, &mut s_err, &mut s_over] {
         if contrast_from_luminance(relative_luminance_with_lut(*status, luts), grid_lum) < 3.05 {
             *status = nudge_contrast_with_bg_lum(*status, grid_lum, 3.1, 12.0, luts);
+        }
+    }
+    // `grid_cps_ok` doubles as the "OK / success" status text colour in dialogs.
+    let s_ok = nudge_contrast_with_bg_lum(s_ok, control_worst_lum, TEXT_MIN, 12.0, luts);
+    // W22 (D9): `ui-grid` tints an over-limit CPS cell with `grid_cps_error` at
+    // [`CPS_ERROR_TINT_ALPHA_LIGHT`] and draws the CPS number in `text_primary` on top. Under Eye
+    // Comfort the body text is compressed (<= 9.8:1), so on light themes the tinted cell fell to
+    // 4.0-4.4:1. Lighten the error status (L* only, hue kept) while it stays >= 3:1 on the grid.
+    if !dark {
+        let darker_row = if lum(p.grid_zebra_bg) < grid_lum {
+            p.grid_zebra_bg
+        } else {
+            p.grid_bg
+        };
+        s_err = lighten_cps_tint_for_text(
+            s_err,
+            darker_row,
+            relative_luminance_with_lut(p.text_primary, luts),
+            grid_lum,
+            [s_ok, s_warn, s_over],
+            luts,
+        );
+        // When CVD separation stops the tint short (EC Light ~90 %+), darken the body ink by the
+        // last hundredths instead, inside the Eye Comfort body-text band (`7..=10`, documented in
+        // docs/eye-comfort.md; 9.8 is only the soft target of step 3).
+        let cell_lum = lum(over_gamma(s_err, CPS_ERROR_TINT_ALPHA_LIGHT, darker_row));
+        if contrast_from_luminance(lum(p.text_primary), cell_lum) < TEXT_MIN {
+            let hard_max = if eye_comfort { 9.95 } else { body_max };
+            let mut lab = rgba_to_lab_with_lut(p.text_primary, luts);
+            for _ in 0..60 {
+                lab.l -= 0.2;
+                let ink = lab_to_rgba_with_lut(lab, p.text_primary.a, luts);
+                if contrast_from_luminance(lum(ink), win_lum) > hard_max {
+                    break;
+                }
+                p.text_primary = ink;
+                p.syntax_plain = ink;
+                if contrast_from_luminance(lum(ink), cell_lum) >= TEXT_MIN {
+                    break;
+                }
+            }
         }
     }
     p.grid_cps_ok = s_ok;
@@ -1312,7 +1827,8 @@ mod tests {
             }
         }
         if spec.base_theme() == BaseTheme::AquaSplash && !eye_comfort {
-            assert_eq!(p.panel_bg, Rgba8::rgb(252, 251, 246));
+            // W22 owner redesign: grey-leaning blue surfaces.
+            assert_eq!(p.panel_bg, Rgba8::rgb(232, 238, 244));
             assert_ne!(p.text_inverse.r, 255);
             assert_ne!(p.selection_text.r, 255);
         }
@@ -1589,8 +2105,15 @@ mod tests {
                     BaseTheme::AquaSplash => base_aqua_splash().grid_selected_comment_bg,
                 };
                 if spec.strength() > 0 {
-                    raw_sel_comment =
-                        color::WarmTransform::new(spec.strength()).apply(raw_sel_comment);
+                    // W22 (D12): Eye Comfort row tints are the base tint's CIELAB offset from the
+                    // grid, re-applied on the warmed grid (`retint_states`).
+                    let raw_grid = base_palette(base).grid_bg;
+                    raw_sel_comment = shift_with_surface(
+                        raw_sel_comment,
+                        rgba_to_lab(raw_grid),
+                        rgba_to_lab(p.grid_bg),
+                        srgb_luts(),
+                    );
                 }
                 assert_eq!(
                     p.grid_selected_comment_bg, raw_sel_comment,
@@ -1724,6 +2247,7 @@ mod tests {
                 toolbar_bg: c,
                 dialog_bg: c,
                 border: c,
+                control_border: c,
                 hover: c,
                 focus_ring: c,
                 well_bg: c,
@@ -1824,7 +2348,8 @@ mod tests {
             u64::from_le_bytes(blues[40..48].try_into().unwrap_or([0; 8])),
             u64::from_le_bytes(blues[48..56].try_into().unwrap_or([0; 8])),
             u64::from_le_bytes([
-                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62], 0,
+                blues[56], blues[57], blues[58], blues[59], blues[60], blues[61], blues[62],
+                blues[63],
             ]),
         ];
         assert_eq!(p.token_blue_words(), expected_words);
@@ -1835,8 +2360,8 @@ mod tests {
         let base = palette(ThemeSpec::Light);
         assert_eq!(
             base.all_tokens().len(),
-            63,
-            "all_tokens must include 58 single tokens + 5 spectrum_stops"
+            64,
+            "all_tokens must include 59 single tokens + 5 spectrum_stops"
         );
         let base_words = base.token_blue_words();
         let base_mean = base.mean_linear_blue();

@@ -1112,6 +1112,14 @@ dlg-help-styles-title = Trợ giúp · Quản lý Style
 dlg-help-styles-heading = Hướng dẫn Quản lý Style
 dlg-help-styles-catalog = Thư viện lưu trữ chứa các bộ Style dùng lại; Kịch bản hiện tại chứa Style trong tệp phụ đề đang mở. Chép Style qua lại bằng nút chuyển và chọn cách xử lý khi trùng tên.
 dlg-help-styles-editor = Nhấp đúp hoặc bấm Chỉnh sửa để mở Trình sửa Style cho phông chữ, cỡ chữ, màu & alpha, viền/bóng, căn lề và lề. Xóa Style đang được dùng sẽ hỏi xác nhận trước khi gỡ.
+dlg-help-style-editor-title = Trợ giúp · Chỉnh sửa Style
+dlg-help-style-editor-heading = Hướng dẫn Chỉnh sửa Style
+dlg-help-style-editor-font = Phông chữ & Màu sắc: Chọn phông chữ, cỡ chữ, kiểu in đậm/in nghiêng/gạch chân/gạch ngang và màu Chính/Phụ/Viền/Bóng cùng độ trong suốt alpha (0 = đục, 255 = trong suốt).
+dlg-help-style-editor-layout = Bố cục & Xem trước: Chỉnh lề Trái/Phải/Dọc, căn lề \an, độ dày viền/bóng, kiểu viền, tỷ lệ/góc xoay/giãn chữ và bảng mã. Kiểm tra khung xem trước trực tiếp rồi bấm Áp dụng hoặc Đồng ý.
+dlg-help-hotkeys-title = Trợ giúp · Chỉnh sửa phím tắt
+dlg-help-hotkeys-heading = Hướng dẫn Chỉnh sửa phím tắt
+dlg-help-hotkeys-edit = Chỉnh phím tắt: Chọn ngữ cảnh bên trái hoặc lọc lệnh theo tên hay tổ hợp phím. Chọn lệnh, bấm tổ hợp phím mới vào ô ghi nhận rồi chọn Gán (trùng lặp được báo ngay), Xóa hoặc Đặt lại mặc định.
+dlg-help-hotkeys-import = Nhập & lưu: Dùng Nhập phím tắt Aegisub để nạp tệp hotkey.json có sẵn. Bấm Áp dụng để lưu ngay, Đồng ý để lưu và đóng, hoặc Hủy để hoàn lại các thay đổi chưa áp dụng.
 dlg-help-styling-title = Trợ giúp · Trợ lý kiểu dáng
 dlg-help-styling-heading = Hướng dẫn Trợ lý kiểu dáng
 dlg-help-styling-overview = Trợ lý kiểu dáng giúp gán Style nhanh cho từng dòng. Gõ tiền tố tên Style vào 'Đặt Style' rồi nhấn Enter (hoặc nhấp đúp một Style trong danh sách) để áp dụng (có Hoàn tác) và nhảy sang dòng tiếp theo.

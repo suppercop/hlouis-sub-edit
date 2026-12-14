@@ -12,5 +12,9 @@ criterion.workspace = true
 name = "theme"
 harness = false
 
+[[bench]]
+name = "theme_w22"
+harness = false
+
 [lints]
 workspace = true

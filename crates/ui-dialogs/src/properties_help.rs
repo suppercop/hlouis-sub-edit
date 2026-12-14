@@ -22,6 +22,8 @@ pub enum HelpTopic {
     FontsCollector,
     Export,
     StylesManager,
+    StyleEditor,
+    Hotkeys,
     StylingAssistant,
     TranslationAssistant,
     ResampleResolution,
@@ -609,6 +611,43 @@ const fn help_topic_content(
                 ),
             ],
         ),
+        HelpTopic::StyleEditor => (
+            "dlg-help-style-editor-heading",
+            "Style Editor Help",
+            &[
+                (
+                    "dlg-help-style-editor-font",
+                    "Font & Colors: Choose the font face, size, bold/italic/underline/strikeout, \
+                     and Primary/Secondary/Outline/Shadow colors with per-channel alpha \
+                     (0 = opaque, 255 = transparent).",
+                ),
+                (
+                    "dlg-help-style-editor-layout",
+                    "Layout & Preview: Adjust Left/Right/Vertical margins, \\an alignment, \
+                     outline/shadow width, border style, scale/rotation/spacing, and encoding. \
+                     Use the live preview with custom sample text and backdrop, then press Apply \
+                     or OK.",
+                ),
+            ],
+        ),
+        HelpTopic::Hotkeys => (
+            "dlg-help-hotkeys-heading",
+            "Hotkeys Editor Help",
+            &[
+                (
+                    "dlg-help-hotkeys-edit",
+                    "Editing shortcuts: Pick a context on the left or filter commands by name or \
+                     key. Select a command, press your new shortcut in the capture box, and click \
+                     Assign (conflicts are highlighted immediately), Clear, or Reset to Default.",
+                ),
+                (
+                    "dlg-help-hotkeys-import",
+                    "Migration & saving: Use Import Aegisub Hotkeys to bring in an existing \
+                     hotkey.json file. Press Apply to save without closing, OK to save and close, \
+                     or Cancel to revert unapplied edits.",
+                ),
+            ],
+        ),
         HelpTopic::StylingAssistant => (
             "dlg-help-styling-heading",
             "Styling Assistant Help",
@@ -933,18 +972,19 @@ pub(crate) fn show_help_dialog_with_focus(
         },
     );
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let avail = ui.available_width().max(78.0);
-    let row_w = if ui.is_sizing_pass() { 78.0 } else { avail };
-    let close_resp = ui
-        .allocate_ui_with_layout(
+    let close_resp = ui_theme::modal::modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let avail = ui.available_width().max(78.0);
+        let row_w = if ui.is_sizing_pass() { 78.0 } else { avail };
+        ui.allocate_ui_with_layout(
             egui::Vec2::new(row_w, 27.0),
             egui::Layout::top_down(egui::Align::Max),
             |ui| ui_theme::dialog_button(ui, close_lbl, true),
         )
-        .inner;
+        .inner
+    });
     if focus_close {
         close_resp.request_focus();
     }

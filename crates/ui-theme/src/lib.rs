@@ -711,6 +711,10 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     let focus_col = rgba(pal.focus_ring);
     let text_primary_col = rgba(pal.text_primary);
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
+    // W22: idle interactive controls (text fields, check boxes, buttons, combo boxes) are
+    // outlined with the >= 3:1 `control_border` (WCAG 2.2 SC 1.4.11); `border` stays the soft
+    // separator for frames and `noninteractive` widgets.
+    let control_stroke = Stroke::new(1.0, rgba(pal.control_border));
     let focus_stroke = Stroke::new(1.0, focus_col);
     let active_stroke = Stroke::new(1.2, focus_col);
     let text_primary_stroke = Stroke::new(1.0, text_primary_col);
@@ -734,6 +738,11 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.warn_fg_color = rgba(pal.warning);
     v.error_fg_color = rgba(pal.error);
     v.override_text_color = Some(text_primary_col);
+    // W22 (baseline D10 / D14): egui's default "weak" text (placeholders, `.weak()` labels,
+    // Hotkeys Context / Default columns) is the body colour at 60 % alpha (3.4-3.7:1, and 1.7:1
+    // on the Aqua selection). Use the opaque `text_secondary` token (>= 4.5:1 on every surface,
+    // the selection fill and the hover fill).
+    v.weak_text_color = Some(rgba(pal.text_secondary));
 
     v.selection = Selection {
         bg_fill: selection_bg,
@@ -748,12 +757,14 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     let inactive_fill = mix_rgb_color_shift(pal.grid_bg, pal.panel_bg, 1, 1);
     let rail_fill = mix_rgb_color_shift(pal.panel_bg, pal.border, 1, 1);
     let hovered_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 1, 2);
-    let active_fill = mix_rgb_color_shift(pal.hover, pal.selection_bg, 3, 3);
+    // W22: the pressed fill leans a quarter of the way to the accent; the old hover/selection 3/8
+    // blend sat within dE 0.8-2.9 of the hover fill (pressed state invisible, Aqua worst).
+    let active_fill = mix_rgb_color_shift(pal.hover, pal.focus_ring, 1, 2);
 
     let inactive_ctrl = WidgetVisuals {
         bg_fill: rail_fill,
         weak_bg_fill: inactive_fill,
-        bg_stroke: border_stroke,
+        bg_stroke: control_stroke,
         corner_radius: CTRL_ROUNDING,
         fg_stroke: text_primary_stroke,
         expansion: 0.0,

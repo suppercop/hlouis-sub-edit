@@ -3440,6 +3440,36 @@ pub(crate) fn show_spelling_page(
 // Page 6: Advanced (3 compact groups, native folder Browse...)
 // ---------------------------------------------------------------------------
 
+/// Compact labeled numeric row for narrow 2-column Preferences cards: wraps the label cleanly
+/// beside the `DragValue` instead of pushing the `DragValue` onto an orphan line below.
+fn adv_labeled_drag<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label_text: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+) {
+    let drag_w = 50.0_f32;
+    let gap = ui.spacing().item_spacing.x;
+    let lbl_w = (ui.available_width() - drag_w - gap).max(60.0);
+    ui.horizontal_top(|ui| {
+        let lbl = ui
+            .allocate_ui_with_layout(
+                Vec2::new(lbl_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(lbl_w);
+                    ui.add(egui::Label::new(label_text).wrap())
+                },
+            )
+            .inner;
+        ui.add_sized(
+            Vec2::new(drag_w, ui.spacing().interact_size.y),
+            DragValue::new(value).range(range),
+        )
+        .labelled_by(lbl.id);
+    });
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn show_advanced_page(
     ui: &mut Ui,
@@ -3448,50 +3478,46 @@ pub(crate) fn show_advanced_page(
     palette: &theme::Palette,
     catalog: &Catalog,
 ) {
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().item_spacing.y = 3.0;
 
     // Group 1 — Cache, Indexing & Engine
     let sec_engine = catalog
         .get("prefs-adv-engine-heading")
         .unwrap_or("Engine, Memory & Diagnostics");
     two_col_group(ui, palette, sec_engine, |left, right| {
-        left.horizontal_wrapped(|ui| {
-            let lbl = ui.label(
-                catalog
-                    .get("prefs-video-frame-cache")
-                    .unwrap_or("Video frame cache (MiB):"),
-            );
-            ui.add(DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
-                .labelled_by(lbl.id);
-        });
-        right.horizontal_wrapped(|ui| {
-            let lbl = ui.label(
-                catalog
-                    .get("prefs-adv-audio-ram")
-                    .unwrap_or("Audio cache RAM (MiB):"),
-            );
-            ui.add(DragValue::new(&mut settings.audio.cache_ram_mb).range(32..=4096))
-                .labelled_by(lbl.id);
-        });
+        adv_labeled_drag(
+            left,
+            catalog
+                .get("prefs-video-frame-cache")
+                .unwrap_or("Video frame cache (MiB):"),
+            &mut settings.video.frame_cache_max_mb,
+            32..=4096,
+        );
+        adv_labeled_drag(
+            right,
+            catalog
+                .get("prefs-adv-audio-ram")
+                .unwrap_or("Audio cache RAM (MiB):"),
+            &mut settings.audio.cache_ram_mb,
+            32..=4096,
+        );
 
-        left.horizontal_wrapped(|ui| {
-            let lbl = ui.label(
-                catalog
-                    .get("prefs-video-index-cache")
-                    .unwrap_or("Persistent video index cache cap (MiB):"),
-            );
-            ui.add(DragValue::new(&mut settings.video.index_cache_max_mb).range(128..=65_536))
-                .labelled_by(lbl.id);
-        });
-        right.horizontal_wrapped(|ui| {
-            let lbl = ui.label(
-                catalog
-                    .get("prefs-adv-worker-threads")
-                    .unwrap_or("Worker threads (0 = Auto):"),
-            );
-            ui.add(DragValue::new(&mut settings.advanced.worker_threads).range(0..=64))
-                .labelled_by(lbl.id);
-        });
+        adv_labeled_drag(
+            left,
+            catalog
+                .get("prefs-video-index-cache")
+                .unwrap_or("Persistent video index cache cap (MiB):"),
+            &mut settings.video.index_cache_max_mb,
+            128..=65_536,
+        );
+        adv_labeled_drag(
+            right,
+            catalog
+                .get("prefs-adv-worker-threads")
+                .unwrap_or("Worker threads (0 = Auto):"),
+            &mut settings.advanced.worker_threads,
+            0..=64,
+        );
 
         left.checkbox(
             &mut settings.advanced.hardware_decode,
@@ -3512,18 +3538,14 @@ pub(crate) fn show_advanced_page(
                 .get("prefs-iface-perf-overlay")
                 .unwrap_or("Show performance overlay in status bar"),
         );
-        right.horizontal_wrapped(|ui| {
-            let lbl = ui.label(
-                catalog
-                    .get("prefs-adv-log-max-entries")
-                    .unwrap_or("Max log entries:"),
-            );
-            ui.add(
-                DragValue::new(&mut settings.advanced.log_max_entries)
-                    .range(crate::LOG_MAX_ENTRIES_RANGE),
-            )
-            .labelled_by(lbl.id);
-        });
+        adv_labeled_drag(
+            right,
+            catalog
+                .get("prefs-adv-log-max-entries")
+                .unwrap_or("Max log entries:"),
+            &mut settings.advanced.log_max_entries,
+            crate::LOG_MAX_ENTRIES_RANGE,
+        );
     });
 
     ui.add_space(4.0);
@@ -3587,11 +3609,26 @@ pub(crate) fn show_advanced_page(
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                catalog
-                    .get("prefs-adv-autoload-dirs")
-                    .unwrap_or("Extra .lua autoload folders:"),
-            );
+            let dirs_lbl = catalog
+                .get("prefs-adv-autoload-dirs")
+                .unwrap_or("Extra .lua autoload folders:");
+            let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+            let add_lbl = catalog.get("btn-add").unwrap_or("Add");
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let pad_x = 2.0 * ui.spacing().button_padding.x;
+            let gap = ui.spacing().item_spacing.x;
+            let btn_w = |ctx: &egui::Context, s: &str| {
+                ctx.fonts_mut(|f| {
+                    f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                })
+                .size()
+                .x + pad_x
+            };
+            let browse_w = btn_w(ui.ctx(), browse_lbl);
+            let add_w = btn_w(ui.ctx(), add_lbl);
+            let lbl_resp = ui.label(dirs_lbl);
+            let field_w = (ui.available_size_before_wrap().x - browse_w - add_w - 2.0 * gap)
+                .clamp(96.0, 170.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_autoload_dir)
                     .hint_text(
@@ -3599,9 +3636,9 @@ pub(crate) fn show_advanced_page(
                             .get("prefs-adv-autoload-hint")
                             .unwrap_or("Folder path..."),
                     )
-                    .desired_width(170.0),
-            );
-            let browse_lbl = catalog.get("btn-browse").unwrap_or("Browse...");
+                    .desired_width(field_w),
+            )
+            .labelled_by(lbl_resp.id);
             let adv_picker_title = localized_fallback(
                 catalog,
                 "prefs-adv-autoload-picker-title",
@@ -3616,7 +3653,6 @@ pub(crate) fn show_advanced_page(
                     settings.automation.autoload_dirs.push(dir_str);
                 }
             }
-            let add_lbl = catalog.get("btn-add").unwrap_or("Add");
             let trimmed = state.new_autoload_dir.trim();
             if ui
                 .add_enabled(!trimmed.is_empty(), egui::Button::new(add_lbl))

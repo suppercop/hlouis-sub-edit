@@ -1893,13 +1893,14 @@ pub fn show_preferences_dialog(
                         }
                     };
                     content_h = if scrolls {
-                        egui::ScrollArea::vertical()
+                        let mut area = egui::ScrollArea::vertical()
                             .id_salt(("prefs_body", page as u8))
                             .max_height(body_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| show_page(ui))
-                            .content_size
-                            .y
+                            .auto_shrink([false, true]);
+                        if just_opened {
+                            area = area.vertical_scroll_offset(0.0);
+                        }
+                        area.show(ui, |ui| show_page(ui)).content_size.y
                     } else {
                         // No extra child `Ui` (each one allocates): the vertical holds only the page.
                         show_page(ui);
@@ -1907,7 +1908,11 @@ pub fn show_preferences_dialog(
                     };
                 });
                 // Decide for the next frame; the page always gets its full height when it fits.
-                state.chrome_cache.body_scroll_page = (content_h > body_h + 0.5).then_some(page);
+                let next_scroll_page = (content_h > body_h + 0.5).then_some(page);
+                if next_scroll_page != state.chrome_cache.body_scroll_page {
+                    state.chrome_cache.body_scroll_page = next_scroll_page;
+                    ui.ctx().request_repaint();
+                }
                 let sep_bottom = page_resp.response.rect.bottom().max(sep_rect.top());
                 sep_painter.vline(
                     sep_rect.center().x,
@@ -2073,8 +2078,8 @@ fn resize_grab_pressed(ui: &Ui) -> bool {
 /// (no scroll bar on large screens, as before); only a page taller than the screen allows scrolls,
 /// so its last controls and the footer stay reachable.
 fn prefs_body_max_height(ui: &Ui, user_sized: bool) -> f32 {
-    // Footer: two 6 pt gaps, a separator, three item gaps and the 27 pt button row.
-    let footer_h = 45.0 + 4.0 * ui.spacing().item_spacing.y;
+    // Footer: prior item gap + 6 pt + 6 pt separator + item gap + 6 pt + 27 pt button row.
+    let footer_h = 45.0 + 2.0 * ui.spacing().item_spacing.y;
     let area = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id));
     let Some(area) = area.filter(|_| !user_sized) else {
         // Outside a window (tests, a plain panel), or a dialog the user resized: the height
@@ -2083,8 +2088,8 @@ fn prefs_body_max_height(ui: &Ui, user_sized: bool) -> f32 {
     };
     // Title bar + inner margin above this content, as laid out on the previous frame.
     let chrome_above = (ui.max_rect().top() - area.top()).clamp(0.0, 80.0);
-    // Bottom inner margin (10 pt) plus the frame stroke.
-    let chrome_below = 12.0;
+    // Bottom inner margin (10 pt) plus the 1 pt frame stroke.
+    let chrome_below = 11.0;
     let max_win_h =
         ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).y;
     let cap = max_win_h - chrome_above - chrome_below - footer_h;
@@ -3629,7 +3634,7 @@ fn show_general_page(
         group1,
     );
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     let as_en = settings.autosave.enabled;
     let interval_en = as_en && !settings.autosave.on_every_change;
@@ -3716,7 +3721,7 @@ fn show_general_page(
         }
     }
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     let import_clicked = import_btn
         .as_ref()
         .is_some_and(|g| fast_button_a11y(ui, g, has_accesskit));

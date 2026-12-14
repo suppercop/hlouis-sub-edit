@@ -1327,9 +1327,12 @@ enum CaptionBlock {
     /// No modal: every caption control is live.
     None,
     /// W20: only modals a close request dismisses itself are open (Preferences draft discarded
-    /// like Cancel), so Close stays live; minimize / maximize / drag stay blocked.
+    /// like Cancel), so Close stays live; drag stays blocked.
     AllButClose,
-    /// A modal holding user input is open: every caption control is blocked.
+    /// A modal holding user input is open: Close and drag are blocked.
+    ///
+    /// `[UPGRADE]` W22 (owner): with any modal open, Minimize and Maximize / Restore stay live
+    /// (the modal stays open and re-centres in the resized client area).
     All,
 }
 
@@ -1597,19 +1600,21 @@ fn render_windows_caption_bar(
 
             for (id_tag, kind, label, btn_rect) in buttons {
                 let is_close = kind == win32_window::CaptionButtonKind::Close;
-                let blocked = if is_close { !close_live } else { modal_open };
+                // W22 (owner): only Close can be blocked by a modal; Minimize and
+                // Maximize / Restore always work.
+                let blocked = is_close && !close_live;
                 // W20: while a modal is open, its backdrop / scrim (`Order::Middle` /
-                // `Foreground`) and egui's modal layer sit above this panel, so a Close button in
-                // the panel never sees the click. Close lives in a tiny overlay above them: it
-                // closes when the modals allow it and reports a blocked close otherwise.
-                let close_overlay = is_close && modal_open;
-                let btn_sense = if blocked && !close_overlay {
+                // `Foreground`) and egui's modal layer sit above this panel, so a button in the
+                // panel never sees the click. The buttons then live in tiny overlays above them:
+                // Close closes when the modals allow it and reports a blocked close otherwise.
+                let in_overlay = modal_open;
+                let btn_sense = if blocked && !in_overlay {
                     egui::Sense::hover()
                 } else {
                     egui::Sense::click()
                 };
                 let btn_id = ui.make_persistent_id(id_tag);
-                let overlay = close_overlay
+                let overlay = in_overlay
                     .then(|| caption_close_modal_overlay(&ctx, btn_rect, btn_id, btn_sense));
                 let resp = match &overlay {
                     Some((r, _)) => r.clone(),
@@ -1715,7 +1720,7 @@ fn render_windows_caption_bar(
                     }
                 }
 
-                if blocked && close_overlay && resp.clicked() {
+                if blocked && in_overlay && resp.clicked() {
                     close_blocked_click = true;
                 } else if !blocked && resp.clicked() {
                     match kind {
@@ -1759,9 +1764,10 @@ struct CaptionBarOutput {
     close_blocked_click: bool,
 }
 
-/// Interacts with and paints the main caption Close button in an `Order::Tooltip` overlay so
-/// it stays reachable above modal backdrops, scrims and egui's modal layer. Only this
-/// 46 x caption-height rect is covered; everything else under a modal stays blocked.
+/// Interacts with and paints a main caption button in an `Order::Tooltip` overlay so Minimize,
+/// Maximize / Restore and Close stay reachable above modal backdrops, scrims and egui's modal
+/// layer. Only each 46 x caption-height button rect is covered; everything else under a modal
+/// stays blocked.
 #[cfg(windows)]
 fn caption_close_modal_overlay(
     ctx: &egui::Context,
@@ -2251,12 +2257,29 @@ mod tests {
             sends_close(&allowed_release),
             "close allowed while modal: caption Close must request close"
         );
-        let _ = run_bar(click(min_center, true), true);
-        let min_release = run_bar(click(min_center, false), true);
-        assert!(
-            !sends_minimize(&min_release),
-            "close allowed must not unblock Minimize while modal"
-        );
+        let sends_maximize = |out: &egui::FullOutput| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Maximized(true)))
+        };
+        let max_center = egui::Pos2::new(min_center.x + 46.0, min_center.y);
+        // W22 (owner): Minimize and Maximize work while a modal is open, whether or not the
+        // modal lets Close through.
+        for allowed in [true, false] {
+            close_allowed.set(allowed);
+            let _ = run_bar(click(min_center, true), true);
+            let min_release = run_bar(click(min_center, false), true);
+            assert!(
+                sends_minimize(&min_release),
+                "close allowed = {allowed}: caption Minimize must work while a modal is open"
+            );
+            let _ = run_bar(click(max_center, true), true);
+            let max_release = run_bar(click(max_center, false), true);
+            assert!(
+                sends_maximize(&max_release),
+                "close allowed = {allowed}: caption Maximize must work while a modal is open"
+            );
+        }
     }
 
     /// W20 GUI real-run blocker: with a real modal open (backdrop / scrim + egui modal layer
@@ -2378,15 +2401,24 @@ mod tests {
             "caption X over the command palette must request close"
         );
 
-        // Minimize stays blocked under the same modal.
+        // W22 (owner): Minimize works over the modal backdrop; the modal stays open.
         let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
         app.execute_command("app/options")
             .expect("open Preferences");
         let r = drive(&mut app, min_center);
         assert!(
-            !r.minimize && !r.close,
-            "Minimize must stay blocked while a modal is open"
+            r.minimize && !r.close,
+            "Minimize must work while a modal is open"
         );
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::Preferences));
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.execute_command("time/shift");
+        let r = drive(&mut app, min_center);
+        assert!(
+            r.minimize && !r.close && !r.blocked_click,
+            "Minimize must work over a modal that blocks Close"
+        );
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::ShiftTimes));
 
         // A modal holding user input (Shift Times): no close, but the click is reported.
         let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());

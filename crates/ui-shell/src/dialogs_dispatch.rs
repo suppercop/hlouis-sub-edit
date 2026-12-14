@@ -236,7 +236,7 @@ impl AppShell {
                 };
             }
             StyleEditorAction::OpenHelp => {
-                self.dialogs.open_help = Some(HelpTopic::StylesManager);
+                self.dialogs.open_help = Some(HelpTopic::StyleEditor);
             }
         }
     }

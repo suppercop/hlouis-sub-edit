@@ -357,3 +357,86 @@ fn w20_ok_persists_without_waiting_for_more_frames() {
     );
     f.app().shutdown_autosave_worker();
 }
+
+/// W22 fix1: close-blocked status translates live on EN <-> VI switch, clears automatically once
+/// the blocking modal closes (dialog or notice), and never clobbers a newer status message.
+#[test]
+fn w22_fix1_close_blocked_status_translates_and_clears_when_modal_closes() {
+    use i18n_catalog::{Catalog, Locale};
+
+    let en = Catalog::for_locale(Locale::En)
+        .get("status-close-blocked-by-dialog")
+        .expect("en key")
+        .to_owned();
+    let vi = Catalog::for_locale(Locale::Vi)
+        .get("status-close-blocked-by-dialog")
+        .expect("vi key")
+        .to_owned();
+    assert_ne!(en, vi);
+
+    let f = fixture();
+    let mut h = f.harness();
+    {
+        let mut app = f.app();
+        app.shell.set_locale(Locale::En);
+        app.shell.dialogs.open = Some(ActiveDialog::JumpTo);
+        assert!(!app.request_close());
+        assert_eq!(app.shell.status_message, en);
+        // Live locale switch translates the active refusal message to Vietnamese and back.
+        app.shell.set_locale(Locale::Vi);
+        assert_eq!(app.shell.status_message, vi);
+        app.shell.set_locale(Locale::En);
+        assert_eq!(app.shell.status_message, en);
+    }
+    // While the modal stays open, the refusal message remains visible.
+    h.run_steps(2);
+    assert_eq!(f.app().shell.status_message, en);
+
+    // Closing the modal clears the refusal message automatically on the next pass.
+    f.app().shell.dialogs.open = None;
+    h.run_steps(2);
+    assert!(
+        f.app().shell.status_message.is_empty(),
+        "close-blocked status stayed after dialog closed: {:?}",
+        f.app().shell.status_message
+    );
+
+    // Same for an app-core notice modal closed via show_modal_prompts, starting in VI.
+    {
+        let mut app = f.app();
+        app.shell.set_locale(Locale::Vi);
+        app.notice = Some("Synthetic notice".to_owned());
+        assert!(!app.request_close());
+        assert_eq!(app.shell.status_message, vi);
+    }
+    h.run_steps(2);
+    assert_eq!(f.app().shell.status_message, vi);
+    f.app().notice = None;
+    h.run_steps(2);
+    assert!(
+        f.app().shell.status_message.is_empty(),
+        "close-blocked status stayed after notice closed: {:?}",
+        f.app().shell.status_message
+    );
+
+    // If a newer status replaces it while the modal is open, closing the modal preserves the newer one.
+    {
+        let mut app = f.app();
+        app.shell.set_locale(Locale::En);
+        app.shell.dialogs.open = Some(ActiveDialog::JumpTo);
+        assert!(!app.request_close());
+        assert_eq!(app.shell.status_message, en);
+        app.shell
+            .set_status_localized("status-layout-reset", &[], "Restored Classic layout.");
+    }
+    let newer = f.app().shell.status_message.clone();
+    f.app().shell.dialogs.open = None;
+    h.run_steps(2);
+    assert_eq!(
+        f.app().shell.status_message,
+        newer,
+        "clearing close-blocked status must not wipe a newer status message"
+    );
+
+    f.app().shutdown_autosave_worker();
+}

@@ -1319,11 +1319,23 @@ fn menu_body_max_height(ui: &Ui, space: f32) -> f32 {
 }
 
 /// Menu body that scrolls when it is taller than `max_h`, so every item stays reachable in a
-/// short window instead of being cut at the window bottom (W22 K1).
+/// short window instead of being cut at the window bottom (W22 K1). Each opening starts at the
+/// first item: the offset of a previous opening is not kept (W22 GUI QA).
 #[inline]
 fn menu_scroll_body<R>(ui: &mut Ui, max_h: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::ScrollArea::vertical()
-        .id_salt("hlouis_menu_scroll")
+    let pass = ui.ctx().cumulative_pass_nr();
+    let seen_id = ui.scope_id().with("hlouis_menu_scroll_pass");
+    let just_opened = ui.ctx().data_mut(|d| {
+        let last = d.get_temp_mut_or(seen_id, 0_u64);
+        let opened = pass.saturating_sub(*last) > 1;
+        *last = pass;
+        opened
+    });
+    let mut area = egui::ScrollArea::vertical();
+    if just_opened {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.id_salt("hlouis_menu_scroll")
         // Wheel and scroll bar only: a press on a menu item must stay a click, never a drag.
         .scroll_source(egui::containers::scroll_area::ScrollSource {
             scroll_bar: true,
@@ -1730,8 +1742,18 @@ impl AppShell {
                 ui.spacing_mut().interact_size.y = menu_h;
                 ui.add_space(3.0);
                 // W22 K1: a top menu opens below the bar and scrolls inside the client area.
-                let top_menu_space =
-                    ui_theme::modal::client_rect(ui.ctx()).bottom() - bar_rect.bottom();
+                // W22 D2: measured from the lowest menu title (last frame) and one point plus one
+                // pixel short of the bottom: egui places the popup below its title only when it
+                // fits the window there, and a popup that missed it by a rounding fraction went
+                // beside its title, over the menu bar row.
+                let titles_bottom = self
+                    .menu_bar_btn_rects
+                    .iter()
+                    .flatten()
+                    .fold(bar_rect.bottom(), |b, r| b.max(r.bottom()));
+                let top_menu_space = ui_theme::modal::client_rect(ui.ctx()).bottom()
+                    - titles_bottom
+                    - (1.0 + 1.0 / ppp);
                 egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut sort_second_clicked = false;

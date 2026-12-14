@@ -1112,6 +1112,14 @@ dlg-help-styles-title = Help · Styles Manager
 dlg-help-styles-heading = Styles Manager Help
 dlg-help-styles-catalog = Storage holds reusable style catalogs; Current Script holds styles in the active subtitle file. Copy styles left or right using the transfer buttons and choose how naming conflicts are handled.
 dlg-help-styles-editor = Double-click or press Edit to open the Style Editor for font face, size, colors & alpha, borders/shadows, alignment, and margins. Deleting an in-use style confirms before removing it.
+dlg-help-style-editor-title = Help · Style Editor
+dlg-help-style-editor-heading = Style Editor Help
+dlg-help-style-editor-font = Font & Colors: Choose the font face, size, bold/italic/underline/strikeout, and Primary/Secondary/Outline/Shadow colors with per-channel alpha (0 = opaque, 255 = transparent).
+dlg-help-style-editor-layout = Layout & Preview: Adjust Left/Right/Vertical margins, \an alignment, outline/shadow width, border style, scale/rotation/spacing, and encoding. Use the live preview with custom sample text and backdrop, then press Apply or OK.
+dlg-help-hotkeys-title = Help · Hotkeys Editor
+dlg-help-hotkeys-heading = Hotkeys Editor Help
+dlg-help-hotkeys-edit = Editing shortcuts: Pick a context on the left or filter commands by name or key. Select a command, press your new shortcut in the capture box, and click Assign (conflicts are highlighted immediately), Clear, or Reset to Default.
+dlg-help-hotkeys-import = Migration & saving: Use Import Aegisub Hotkeys to bring in an existing hotkey.json file. Press Apply to save without closing, OK to save and close, or Cancel to revert unapplied edits.
 dlg-help-styling-title = Help · Styling Assistant
 dlg-help-styling-heading = Styling Assistant Help
 dlg-help-styling-overview = Styling Assistant lets you rapidly assign styles line by line. Type a style name prefix in 'Set style' and press Enter (or double-click a style in 'Styles available') to apply it with full Undo and jump to the next line.

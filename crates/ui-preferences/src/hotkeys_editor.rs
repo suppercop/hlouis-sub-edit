@@ -2374,36 +2374,38 @@ fn show_standalone_personalization_card(
 }
 
 fn show_standalone_footer(ui: &mut Ui, catalog: &Catalog) -> HotkeysDialogAction {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    let mut action = HotkeysDialogAction::None;
-    let avail = ui.available_width().max(260.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(avail, 27.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let help_lbl = catalog.get("btn-help").unwrap_or("Help");
-            if ui_theme::dialog_button_enabled(ui, true, help_lbl, false).clicked() {
-                action = HotkeysDialogAction::Help;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
-                let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-                let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-                if ui_theme::dialog_button_enabled(ui, true, apply_lbl, false).clicked() {
-                    action = HotkeysDialogAction::Apply;
+    ui_theme::modal::modal_footer(ui, |ui| {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let mut action = HotkeysDialogAction::None;
+        let avail = ui.available_width().max(260.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(avail, 27.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+                if ui_theme::dialog_button_enabled(ui, true, help_lbl, false).clicked() {
+                    action = HotkeysDialogAction::Help;
                 }
-                if ui_theme::dialog_button_enabled(ui, true, cancel_lbl, false).clicked() {
-                    action = HotkeysDialogAction::Cancel;
-                }
-                if ui_theme::dialog_button_enabled(ui, true, ok_lbl, true).clicked() {
-                    action = HotkeysDialogAction::Ok;
-                }
-            });
-        },
-    );
-    action
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
+                    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+                    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+                    if ui_theme::dialog_button_enabled(ui, true, apply_lbl, false).clicked() {
+                        action = HotkeysDialogAction::Apply;
+                    }
+                    if ui_theme::dialog_button_enabled(ui, true, cancel_lbl, false).clicked() {
+                        action = HotkeysDialogAction::Cancel;
+                    }
+                    if ui_theme::dialog_button_enabled(ui, true, ok_lbl, true).clicked() {
+                        action = HotkeysDialogAction::Ok;
+                    }
+                });
+            },
+        );
+        action
+    })
 }
 
 /// Renders the standalone redesigned Hotkeys dialog (~780x540) with left Context sidebar,

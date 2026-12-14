@@ -276,18 +276,19 @@ pub const fn is_close_syscommand(cmd: usize) -> bool {
 }
 
 /// Returns `true` when a masked `WM_SYSCOMMAND` (`wparam & 0xFFF0`) must be suppressed while a
-/// modal dialog is open (`H05-06`: blocks `Alt+Space` sysmenu, move, size, min/max/restore/close).
+/// modal dialog is open (`H05-06`: blocks `Alt+Space` sysmenu, move, size and close).
+///
+/// `[UPGRADE]` W22 (owner): minimize, maximize and restore stay live while a modal is open, as
+/// in any Windows app: the caption buttons, the taskbar button (a minimized window comes back
+/// through `SC_RESTORE`) and Win+Up / Win+Down work; the modal stays open and re-centres.
 #[must_use]
 pub const fn is_blocked_modal_syscommand(cmd: usize) -> bool {
     matches!(
         cmd,
         0xF000 /* SC_SIZE */
             | 0xF010 /* SC_MOVE */
-            | 0xF020 /* SC_MINIMIZE */
-            | 0xF030 /* SC_MAXIMIZE */
             | 0xF060 /* SC_CLOSE */
             | 0xF100 /* SC_KEYMENU */
-            | 0xF120 /* SC_RESTORE */
     )
 }
 
@@ -3532,6 +3533,10 @@ mod tests {
         assert!(is_blocked_modal_syscommand(0xF010)); // SC_MOVE
         assert!(is_blocked_modal_syscommand(0xF000)); // SC_SIZE
         assert!(is_blocked_modal_syscommand(0xF060)); // SC_CLOSE
+        // W22 (owner): minimize / maximize / restore stay live while a modal is open.
+        assert!(!is_blocked_modal_syscommand(0xF020)); // SC_MINIMIZE
+        assert!(!is_blocked_modal_syscommand(0xF030)); // SC_MAXIMIZE
+        assert!(!is_blocked_modal_syscommand(0xF120)); // SC_RESTORE
 
         // H05-05: Aero Snap left half (960x1032 on 1920x1032) is preserved, whereas full bleed is polluted.
         assert!(!is_normal_placement_polluted(960, 1032, 1920, 1032));
