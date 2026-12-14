@@ -1594,18 +1594,6 @@ fn enforce_rules(
             }
         }
     }
-    // A theme whose selection ink is designed as its body ink (W22 Aqua Splash: navy on a light
-    // teal selection) keeps them identical, so the grid's "same polarity -> text_primary" choice
-    // and the text-selection ink never drift apart by a rounding step.
-    let raw = base_palette(base);
-    if raw.selection_text == raw.text_primary {
-        let t = lum(p.text_primary);
-        if contrast_from_luminance(t, lum(p.selection_bg)) >= 7.2
-            && contrast_from_luminance(t, lum(p.grid_selected_bg)) >= 7.2
-        {
-            p.selection_text = p.text_primary;
-        }
-    }
     p.grid_cps_ok = s_ok;
     p.grid_cps_warn = s_warn;
     p.grid_cps_error = s_err;

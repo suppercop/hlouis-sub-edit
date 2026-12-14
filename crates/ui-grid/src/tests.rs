@@ -2458,13 +2458,13 @@ fn aqua_splash_grid_uses_palette_selection_header_and_contrast_safe_text() {
     let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
     let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
 
+    // W22 (G1): Aqua Splash now selects with a light teal fill and dark navy ink (baseline D10 /
+    // D11); the old "== text_primary, != selection_text" check only stood for "dark ink on a light
+    // selection" under the previous dark-teal palette. Assert that meaning on what is painted.
     let mut has_hdr = false;
     let mut has_line_num = false;
-    let mut has_sel_row = false;
-    let mut sel_text_uses_primary = false;
-    let mut sel_text_is_light = false;
-    let primary_c32 = rgba(pal.text_primary);
-    let sel_text_c32 = rgba(pal.selection_text);
+    let mut sel_row_fill: Option<Color32> = None;
+    let mut sel_text_col: Option<Color32> = None;
     let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
     while let Some(shape) = stack.pop() {
         match shape {
@@ -2475,17 +2475,11 @@ fn aqua_splash_grid_uses_palette_selection_header_and_contrast_safe_text() {
                     has_line_num = true;
                 } else if r.fill == rgba(pal.grid_active_bg) || r.fill == rgba(pal.grid_selected_bg)
                 {
-                    has_sel_row = true;
+                    sel_row_fill = Some(r.fill);
                 }
             }
             Shape::Text(t) if t.galley.text() == "Selected \u{00C2}qua" => {
-                let effective_col = t.override_text_color.unwrap_or(t.fallback_color);
-                if effective_col == primary_c32 {
-                    sel_text_uses_primary = true;
-                }
-                if effective_col == sel_text_c32 {
-                    sel_text_is_light = true;
-                }
+                sel_text_col = Some(t.override_text_color.unwrap_or(t.fallback_color));
             }
             Shape::Vec(v) => stack.extend(v.iter()),
             _ => {}
@@ -2493,13 +2487,23 @@ fn aqua_splash_grid_uses_palette_selection_header_and_contrast_safe_text() {
     }
     assert!(has_hdr, "AquaSplash header #BBE4E6 must paint");
     assert!(has_line_num, "AquaSplash line number #E2E9C5 must paint");
+    let fill = sel_row_fill.expect("AquaSplash active/selected row fill must paint");
+    let ink = sel_text_col.expect("selected row text must paint");
+    let to8 = |c: Color32| theme::Rgba8::rgb(c.r(), c.g(), c.b());
+    let ink_lum = theme::relative_luminance(to8(ink));
     assert!(
-        has_sel_row,
-        "AquaSplash active/selected row fill must paint"
+        ink_lum < 0.2,
+        "light grid selection bg must pair with dark ink, got {ink:?} (lum {ink_lum:.3})"
     );
+    let c = theme::contrast(to8(ink), to8(fill));
     assert!(
-        sel_text_uses_primary && !sel_text_is_light,
-        "light grid selection bg must pair with dark text_primary, not light selection_text"
+        c >= 7.0,
+        "selected row ink {ink:?} on painted fill {fill:?} is {c:.2}:1 < 7:1"
+    );
+    assert_eq!(
+        ink,
+        rgba(pal.selection_text),
+        "selected row ink must be the palette selection ink (render.rs selected-row path)"
     );
 }
 
