@@ -51,7 +51,9 @@ video-geometry = { path = "../video-geometry" }
 # Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.
 user-dirs = { path = "../user-dirs", features = ["test-isolation"] }
 criterion.workspace = true
-egui_kittest = "0.38.0"
+egui_kittest = { version = "0.38.0", features = ["wgpu"] }
+# W22 sweep: writes PNG evidence for failing combinations (only when HLOUIS_W22_SWEEP_OUT is set).
+png = "0.18"
 tempfile = "3"
 
 [[bench]]
