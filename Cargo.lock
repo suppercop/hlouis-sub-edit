@@ -5376,6 +5376,7 @@ dependencies = [
  "layout",
  "log-window",
  "playback",
+ "png",
  "recovery",
  "script-props",
  "second-sub",
