@@ -834,7 +834,8 @@ pub fn create_autobackup_namespaced(
     saved_file: &Path,
     backup_dir: &Path,
 ) -> Result<PathBuf, AutosaveError> {
-    let _ = fs::create_dir_all(backup_dir);
+    // write_atomic already creates missing parent directories. Most saves only need
+    // to check an existing .ORIGINAL, not attempt to recreate its directory.
     let stem = namespaced_doc_stem(Some(saved_file), "untitled");
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{stem}.ORIGINAL.{ext}"));
@@ -975,8 +976,10 @@ impl SaveLockGuard {
     /// retry budget, [`AutosaveError::ReadOnlyTarget`] when the lock file is read-only or denied,
     /// or another [`AutosaveError`] on a real I/O error.
     pub fn try_acquire(autosave_dir: &Path, dest: &Path) -> Result<Option<Self>, AutosaveError> {
-        fs::create_dir_all(autosave_dir)
-            .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        if !autosave_dir.is_dir() {
+            fs::create_dir_all(autosave_dir)
+                .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        }
         let path = save_lock_path(autosave_dir, dest);
         Ok(acquire_save_lock_file(&path)?.map(|file| Self {
             file,
@@ -2633,6 +2636,36 @@ mod tests {
         assert_eq!(report.candidates.len(), 1);
         assert_eq!(report.candidates[0].path, aegisub_auto);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_directories_reject_non_directories_and_recover_when_missing() {
+        let base = temp_test_dir("save_dirs");
+        let saved = base.join("episode.ass");
+        let storage = base.join("storage");
+        fs::write(&saved, b"original").expect("source");
+        fs::write(&storage, b"not a directory").expect("block storage");
+        assert!(SaveLockGuard::try_acquire(&storage, &saved).is_err());
+        assert!(create_autobackup_namespaced(&saved, &storage).is_err());
+        assert_eq!(
+            fs::read(&storage).expect("still a file"),
+            b"not a directory"
+        );
+        fs::remove_file(&storage).expect("remove blocker");
+
+        let backup = create_autobackup_namespaced(&saved, &storage.join("backup")).expect("backup");
+        assert_eq!(fs::read(backup).expect("saved original"), b"original");
+        let locks = storage.join("locks");
+        let guard = SaveLockGuard::try_acquire(&locks, &saved)
+            .expect("create lock directory")
+            .expect("acquired");
+        assert!(
+            SaveLockGuard::try_acquire(&locks, &saved)
+                .expect("repeat")
+                .is_none()
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

@@ -9,8 +9,8 @@ use edit_ops::{PasteOverMask, paste_over};
 use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
     ChooseEncodingState, FontAvailability, VideoDetailsInfo, decode_with_encoding, inspect_charset,
@@ -298,21 +298,10 @@ fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
         .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)))
 }
 
-/// A path can be replaced while the dialog is open. The preview and its stamp must
-/// come from one handle, not from two lookups on opposite sides of the dialog.
-fn read_charset_snapshot(path: &Path) -> Result<(Vec<u8>, DiskStamp), AppError> {
-    let mut file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    let stamp = DiskStamp::from_metadata(&meta);
-    Ok((bytes, stamp))
-}
-
 fn show_charset_preview(
     app: &mut EditorApp,
     path: &Path,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     stamp: DiskStamp,
     detected: &str,
 ) {
@@ -323,35 +312,16 @@ fn show_charset_preview(
 }
 
 pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
-    let (bytes, stamp) = read_charset_snapshot(path)?;
+    let (bytes, stamp) = DiskStamp::read(path)?;
     let inspection = inspect_charset(&bytes);
     show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
     Ok(())
 }
 
-// Sync tools may preserve mtime even when replacing the file with same-length text.
-// Only the interactive confirm path needs this extra read; never allocate another file-sized buffer.
-fn preview_still_matches(path: &Path, stamp: DiskStamp, preview: &[u8]) -> Result<bool, AppError> {
-    let mut file = fs::File::open(path)?;
-    if stamp != DiskStamp::from_metadata(&file.metadata()?) || stamp.len != preview.len() as u64 {
-        return Ok(false);
-    }
-    let mut buf = [0_u8; 8192];
-    for chunk in preview.chunks(buf.len()) {
-        let part = &mut buf[..chunk.len()];
-        file.read_exact(part)?;
-        if part != chunk {
-            return Ok(false);
-        }
-    }
-    // A replacement may have changed the path while this handle was being read.
-    Ok(stamp == DiskStamp::from_metadata(&fs::metadata(path)?))
-}
-
 fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, AppError> {
     if let Some((preview_path, stamp)) = app.pending_encoding_stamp.take()
         && preview_path == path
-        && preview_still_matches(path, stamp, &app.shell.choose_encoding.raw_bytes)?
+        && stamp.matches_path_bytes(path, &app.shell.choose_encoding.raw_bytes)?
     {
         return Ok(stamp);
     }
@@ -364,7 +334,7 @@ fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, 
 fn open_with_charset_inspection(
     app: &mut EditorApp,
     path: &Path,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     stamp: DiskStamp,
 ) -> Result<bool, AppError> {
     let ext = path
@@ -450,28 +420,24 @@ pub fn open_subtitle_with_charset_check(
     app: &mut EditorApp,
     path: &Path,
 ) -> Result<bool, AppError> {
-    let (bytes, stamp) = read_charset_snapshot(path)?;
+    let (bytes, stamp) = DiskStamp::read(path)?;
     app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): reject NUL-containing
     // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
-    if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) && !bytes.contains(&0)
+    if !bytes.starts_with(&[0xFF, 0xFE])
+        && !bytes.starts_with(&[0xFE, 0xFF])
+        && !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(&bytes)
     {
         let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        match String::from_utf8(bytes) {
-            Ok(text) => {
-                load_with_stamp_meta(app, path, &text, stamp, "UTF-8", has_utf8_bom)?;
-                let msg = app.fmt_msg(
-                    "status-opened-charset",
-                    &[("name", &app.shell.script_name), ("encoding", "UTF-8")],
-                    &format!("Opened '{}' (UTF-8)", app.shell.script_name),
-                );
-                app.shell.status_message = msg;
-                return Ok(true);
-            }
-            Err(err) => {
-                return open_with_charset_inspection(app, path, err.into_bytes(), stamp);
-            }
-        }
+        load_with_stamp_meta(app, path, text, stamp, "UTF-8", has_utf8_bom)?;
+        let msg = app.fmt_msg(
+            "status-opened-charset",
+            &[("name", &app.shell.script_name), ("encoding", "UTF-8")],
+            &format!("Opened '{}' (UTF-8)", app.shell.script_name),
+        );
+        app.shell.status_message = msg;
+        return Ok(true);
     }
     open_with_charset_inspection(app, path, bytes, stamp)
 }
@@ -486,7 +452,7 @@ pub fn load_decoded_subtitle(
         app,
         path,
         decoded_text,
-        DiskStamp::from_metadata(&fs::metadata(path)?),
+        DiskStamp::from_bytes(&fs::metadata(path)?, decoded_text.as_bytes()),
     )
 }
 
@@ -871,9 +837,14 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 app.shell.status_message = msg;
             }
         }
-    } else if app.shell.dialogs.open != Some(ActiveDialog::ChooseEncoding) {
-        // Cancel/Escape/window close never enqueue a confirmation.
+    }
+    if app.shell.dialogs.open != Some(ActiveDialog::ChooseEncoding) {
+        // Release the preview after confirm, cancel or close. Only the active document
+        // should retain a snapshot; large scripts should no longer be held at all.
         app.pending_encoding_stamp = None;
+        if !app.shell.choose_encoding.raw_bytes.is_empty() {
+            app.shell.choose_encoding.raw_bytes = Arc::default();
+        }
     }
 }
 
@@ -958,6 +929,7 @@ mod tests {
         open_manual_charset(&mut app, &path);
         confirm_utf8(&mut app);
         assert_eq!(app.current_path.as_deref(), Some(path.as_path()));
+        assert!(app.shell.choose_encoding.raw_bytes.is_empty());
         assert!(!app.shell.doc.needs_reload_from_disk());
         fs::write(&path, original).expect("external save after confirmation");
         assert!(app.save().is_err());
@@ -973,7 +945,7 @@ mod tests {
         fs::write(&path, original).expect("write A");
         let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
         open_manual_charset(&mut app, &path);
-        let stamp = app.pending_encoding_stamp.as_ref().expect("preview").1;
+        let stamp = &app.pending_encoding_stamp.as_ref().expect("preview").1;
         fs::write(&path, &replacement).expect("sync B");
         fs::File::options()
             .write(true)
@@ -981,10 +953,9 @@ mod tests {
             .expect("open B")
             .set_modified(stamp.modified.expect("mtime"))
             .expect("preserve mtime");
-        assert_eq!(
-            DiskStamp::from_metadata(&fs::metadata(&path).expect("B")),
-            stamp
-        );
+        let meta = fs::metadata(&path).expect("B");
+        assert!(stamp.matches_metadata(&meta));
+        assert_ne!(stamp, &DiskStamp::from_bytes(&meta, replacement.as_bytes()));
 
         confirm_utf8(&mut app);
         assert!(matches!(
@@ -1004,9 +975,11 @@ mod tests {
         open_manual_charset(&mut app, &path);
         process_pending_extra_actions(&mut app);
         assert!(app.pending_encoding_stamp.is_some());
+        assert!(!app.shell.choose_encoding.raw_bytes.is_empty());
         app.shell.dialogs.open = None;
         process_pending_extra_actions(&mut app);
         assert!(app.pending_encoding_stamp.is_none());
+        assert!(app.shell.choose_encoding.raw_bytes.is_empty());
         assert!(app.current_path.is_none());
     }
 

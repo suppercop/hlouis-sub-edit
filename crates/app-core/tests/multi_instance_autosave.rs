@@ -195,3 +195,160 @@ fn save_preserves_original_backup_across_repeated_saves_and_export_settings_writ
     drop(app);
     let _ = fs::remove_dir_all(&base);
 }
+
+// W21 I08: an external sync tool can replace a file without changing length or mtime.
+fn replace_preserving_stamp(path: &std::path::Path, old: &str, new: &str) -> String {
+    let stamp = fs::metadata(path).expect("stat").modified().expect("mtime");
+    let before = fs::read_to_string(path).expect("read");
+    let replacement = before.replace(old, new);
+    assert_ne!(replacement, before);
+    assert_eq!(replacement.len(), before.len());
+    write_atomic(path, replacement.as_bytes()).expect("external replacement");
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(stamp)
+        .expect("restore mtime");
+    assert_eq!(
+        fs::metadata(path).expect("stat").modified().expect("mtime"),
+        stamp
+    );
+    replacement
+}
+
+fn exercise_stale_save(second: bool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shared.ass");
+    let other = dir.path().join("my-edits.ass");
+    // Force the only difference past the first read buffer, preserving a UTF-8 BOM.
+    let seed = format!(
+        "\u{feff}[Script Info]\nScriptType: v4.00+\n;{}\n\n[Events]\n\
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,LOCAL_00\n",
+        "x".repeat(600_000)
+    );
+    fs::write(&path, seed).expect("seed");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    let doc = if second {
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.open_second_subtitle(&path).expect("open second");
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        &mut app.second_sub.as_mut().expect("second").doc
+    } else {
+        app.open_file(&path).expect("open main");
+        &mut app.shell.doc
+    };
+    assert_eq!(doc.effective_event_text(0), Some("LOCAL_00"));
+    let external = replace_preserving_stamp(&path, "LOCAL_00", "OTHER_01");
+    doc.amend_text(0, "typing", "LOCAL_02").expect("edit");
+    let err = app
+        .execute_command("subtitle/save")
+        .expect_err("reject stale Ctrl+S");
+    assert!(err.to_string().contains("changed on disk"), "{err}");
+    assert_eq!(fs::read_to_string(&path).expect("external file"), external);
+    let doc = if second {
+        &app.second_sub.as_ref().expect("second").doc
+    } else {
+        &app.shell.doc
+    };
+    assert!(doc.is_dirty());
+    assert_eq!(doc.effective_event_text(0), Some("LOCAL_02"));
+
+    // A different destination is safe. Repeated saves must track the newly published bytes.
+    app_core::file_menu::save_subtitle_any_format_for(&mut app, &other, "UTF-8", second, None)
+        .expect("Save As");
+    app.execute_command("subtitle/save")
+        .expect("ordinary repeat save");
+    let saved = fs::read_to_string(&other).expect("saved");
+    assert!(saved.starts_with('\u{feff}') && saved.contains("LOCAL_02"));
+    assert_eq!(
+        fs::read_to_string(&path).expect("unmodified external file"),
+        external
+    );
+    let newer = replace_preserving_stamp(&other, "LOCAL_02", "OTHER_03");
+    let err = app_core::file_menu::save_subtitle_any_format_for(
+        &mut app, &other, "UTF-16LE", second, None,
+    )
+    .expect_err("format menu must also reject stale files");
+    assert!(err.to_string().contains("changed on disk"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&other).expect("external edit after save"),
+        newer
+    );
+}
+
+#[test]
+fn w21_save_guard_rejects_same_size_time_main() {
+    exercise_stale_save(false);
+}
+
+#[test]
+fn w21_save_guard_rejects_same_size_time_second() {
+    exercise_stale_save(true);
+}
+
+#[test]
+fn w21_save_guard_fails_closed_if_the_source_cannot_be_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("editing.ass");
+    let moved = dir.path().join("moved.ass");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "LOCAL_00",
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    app.save_as(&path).expect("initial save");
+    app.shell
+        .doc
+        .amend_text(0, "typing", "LOCAL_02")
+        .expect("edit");
+    fs::rename(&path, &moved).expect("simulate source temporarily unavailable");
+    assert!(matches!(app.save(), Err(app_core::AppError::Io(_))));
+    assert!(app.shell.doc.is_dirty());
+    assert!(!path.exists());
+    fs::rename(&moved, &path).expect("restore source");
+    app.save()
+        .expect("retry after failed read released the lock");
+    assert!(!app.shell.doc.is_dirty());
+    assert!(
+        fs::read_to_string(path)
+            .expect("retry output")
+            .contains("LOCAL_02")
+    );
+}
+
+#[test]
+fn w21_save_guard_never_overwrites_an_unread_suggested_track_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("episode.track2.ass");
+    fs::write(&path, b"OTHER_01").expect("existing subtitle");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    app.open_second_subtitle_script(
+        ScriptFile::new_default(),
+        Some(path.clone()),
+        second_sub::SecondSubFormat::Ass,
+    );
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+    let err = app
+        .save_second_subtitle()
+        .expect_err("unread existing file");
+    assert!(err.to_string().contains("changed on disk"), "{err}");
+    assert_eq!(fs::read(&path).expect("still on disk"), b"OTHER_01");
+    fs::rename(&path, dir.path().join("original.ass")).expect("free the suggested name");
+    app.save_second_subtitle().expect("create new file");
+    assert!(
+        app.second_sub
+            .as_ref()
+            .expect("second")
+            .disk_stamp()
+            .is_some()
+    );
+}

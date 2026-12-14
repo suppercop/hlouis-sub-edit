@@ -25,7 +25,7 @@ use document::{CommitType, DiskStamp, DocumentController, DocumentError};
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks_with_warnings};
 use mkv_subs::MkvError;
 use std::fs::File;
-use std::io::{BufReader, Read as _};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -170,10 +170,7 @@ pub fn open_from_path_with_metadata(
 ) -> Result<LoadedSecondSubWithMeta, SecondSubError> {
     let format = detect_format(path)
         .ok_or_else(|| SecondSubError::UnsupportedFormat(path.display().to_string()))?;
-    let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let disk_stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
+    let (bytes, stamp) = DiskStamp::read(path)?;
 
     let (script, warnings, encoding, has_bom, parse_warnings) = match format {
         SecondSubFormat::Ass => {
@@ -246,7 +243,7 @@ pub fn open_from_path_with_metadata(
         },
         encoding,
         has_bom,
-        disk_stamp,
+        disk_stamp: Some(stamp),
         parse_warnings,
     })
 }
@@ -1041,7 +1038,7 @@ impl SecondSubController {
     /// Last observed file metadata stamp on disk, if opened or saved on disk.
     #[inline]
     #[must_use]
-    pub const fn disk_stamp(&self) -> Option<DiskStamp> {
+    pub const fn disk_stamp(&self) -> Option<&DiskStamp> {
         self.doc.disk_stamp()
     }
 
@@ -1100,7 +1097,7 @@ impl SecondSubController {
                 dest,
                 eff_enc,
                 saved_bom,
-                Some(DiskStamp::from_metadata(&meta)),
+                Some(DiskStamp::from_bytes(&meta, bytes)),
             );
         }
         self.path = Some(dest.to_path_buf());

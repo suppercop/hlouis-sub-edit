@@ -237,8 +237,14 @@ fn paint_modal_title_bar(
 ) -> (bool, Vec2) {
     let ppp = ui.ctx().pixels_per_point();
     let one_px = 1.0 / ppp.clamp(0.5, 16.0);
-    let bar_w = if ui.is_sizing_pass() || clamp_to_def {
+    // `clamp_to_def` covers the opening frames (including egui's first auto-size pass).
+    // After that, egui only runs a sizing pass when the user starts a resize drag, to learn
+    // the narrowest width the content needs: reporting the default width there made it the
+    // drag minimum, so a resizable modal could grow but never shrink below its default size.
+    let bar_w = if clamp_to_def {
         def_width
+    } else if ui.is_sizing_pass() {
+        min_bar_width
     } else {
         ui.available_width().max(min_bar_width)
     };
@@ -472,7 +478,10 @@ fn show_modal_with_colors<R>(
     }
     let win_resp = win.show(ctx, |ui| {
         ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-        if ui.is_sizing_pass() || clamp_initial_width {
+        // Opening frames only (they include egui's first auto-size pass). A later sizing pass is
+        // egui measuring the narrowest content when a resize drag starts: widening it to the
+        // default width made fill-width content report that width as its minimum.
+        if clamp_initial_width {
             ui.set_max_width(init_size.x);
         }
 
@@ -1039,6 +1048,83 @@ mod tests {
         assert!(
             r.width() <= 708.0 && r.width() >= 680.0,
             "resizable modal stretched past default width: rect={r:?}"
+        );
+    }
+
+    /// W21 GUI QA L1: after opening at its default width, a resizable modal must shrink when
+    /// its corner is dragged inward, down to its minimum width, even with fill-width content
+    /// (before: the resize sizing pass measured the default width, so it could only grow).
+    #[test]
+    fn w21_resizable_modal_shrinks_to_min_width_when_corner_dragged() {
+        let pal = theme::palette(theme::ThemeSpec::Light);
+        let ctx = egui::Context::default();
+        let win_id = Id::unique("test_resizable_modal_shrink");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1300.0, 800.0));
+        let min = Vec2::new(420.0, 320.0);
+        let frame = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_modal_dialog_window_with_min(
+                        ui.ctx(),
+                        win_id,
+                        "Style Editor",
+                        "Close",
+                        Vec2::new(700.0, 445.0),
+                        min,
+                        true,
+                        &pal,
+                        |body| {
+                            body.columns(2, |cols| {
+                                cols[0].set_min_width(cols[0].available_width());
+                                cols[0].label("Left pane");
+                                cols[1].set_min_width(cols[1].available_width());
+                                cols[1].label("Right pane");
+                            });
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            frame(Vec::new());
+        }
+        let rect = || ctx.memory(|m| m.area_rect(win_id)).expect("modal rect");
+        let start = rect();
+        let grip = start.max - Vec2::splat(3.0);
+        frame(vec![egui::Event::PointerMoved(grip)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: grip,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for step in 1..=6_u8 {
+            let t = f32::from(step) / 6.0;
+            frame(vec![egui::Event::PointerMoved(
+                grip + Vec2::new(-500.0, 0.0) * t,
+            )]);
+        }
+        frame(vec![egui::Event::PointerButton {
+            pos: grip - Vec2::new(500.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let end = rect();
+        assert!(
+            end.width() <= min.x + 4.0,
+            "modal did not shrink: {:?} -> {:?}",
+            start.size(),
+            end.size()
         );
     }
 

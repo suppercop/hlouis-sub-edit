@@ -7,6 +7,7 @@ use ass_core::charset::{DetectedEncoding, decode_bytes};
 use egui::{Align, Key, Modifiers, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Supported charset list (`(code, display_label)`), defaulting to `Local`.
 pub const ENCODING_CHOICES: &[(&str, &str)] = &[
@@ -221,7 +222,7 @@ pub enum ChooseEncodingAction {
 #[derive(Debug, Clone)]
 pub struct ChooseEncodingState {
     pub file_path: PathBuf,
-    pub raw_bytes: Vec<u8>,
+    pub raw_bytes: Arc<Vec<u8>>,
     pub detected_name: String,
     pub selected_encoding: String,
     pub preview_lines: Vec<String>,
@@ -232,7 +233,7 @@ impl Default for ChooseEncodingState {
     fn default() -> Self {
         Self {
             file_path: PathBuf::new(),
-            raw_bytes: Vec::new(),
+            raw_bytes: Arc::default(),
             detected_name: String::new(),
             selected_encoding: "Local".to_owned(),
             preview_lines: Vec::new(),
@@ -246,10 +247,14 @@ impl ChooseEncodingState {
     /// (always defaulting the listbox selection to `"Local"`, matching Aegisub 3.5.1, while
     /// preserving `detected_name` for informational display).
     #[must_use]
-    pub fn from_bytes(path: PathBuf, raw_bytes: Vec<u8>, detected_name: &str) -> Self {
+    pub fn from_bytes(
+        path: PathBuf,
+        raw_bytes: impl Into<Arc<Vec<u8>>>,
+        detected_name: &str,
+    ) -> Self {
         let mut state = Self {
             file_path: path,
-            raw_bytes,
+            raw_bytes: raw_bytes.into(),
             detected_name: detected_name.to_owned(),
             selected_encoding: "Local".to_owned(),
             preview_lines: Vec::new(),

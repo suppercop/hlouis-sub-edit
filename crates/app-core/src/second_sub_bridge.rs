@@ -1220,31 +1220,7 @@ impl EditorApp {
         encoding_override: Option<(&str, bool)>,
     ) -> Result<(), AppError> {
         self.commit_pending_editbox_time_if_needed();
-        let Some(_save_guard) =
-            autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
-                .map_err(|e| AppError::Autosave(e.to_string()))?
-        else {
-            let key = "save-document-busy";
-            return Err(AppError::Document(
-                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
-            ));
-        };
-        let dest_key = autosave::canonical_path_hash(dest);
-        if self
-            .second_sub
-            .as_ref()
-            .and_then(|s| s.path.as_deref())
-            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
-            && self
-                .second_sub
-                .as_ref()
-                .is_some_and(|s| s.doc.needs_reload_from_disk())
-        {
-            let key = "save-document-changed";
-            return Err(AppError::Document(
-                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
-            ));
-        }
+        let (_save_guard, path_changed) = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -1258,11 +1234,6 @@ impl EditorApp {
             );
             autobackup_err = Some(msg);
         }
-        let path_changed = self
-            .second_sub
-            .as_ref()
-            .and_then(|s| s.path.as_deref())
-            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
         let save_res = {
             let Some(ref mut sec) = self.second_sub else {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));

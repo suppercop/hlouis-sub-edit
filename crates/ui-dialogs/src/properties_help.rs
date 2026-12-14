@@ -792,9 +792,9 @@ const fn help_topic_content(
             &[
                 (
                     "dlg-help-prefs-general-startup",
-                    "General & Startup: Set interface language, update checks, Auto-Save on Close, \
-                     whether UI layout state is stored in scripts, and how linked media files are \
-                     autoloaded (Never / Ask / Always).",
+                    "General: Configure update checks, saved script UI state and linked file \
+                     loading (Never / Ask / Always). To change the interface language, use View -> \
+                     Language. For saving on close, use Edit -> Auto-Save on Close.",
                 ),
                 (
                     "dlg-help-prefs-general-recovery",
@@ -811,16 +811,15 @@ const fn help_topic_content(
             &[
                 (
                     "dlg-help-prefs-audio-display",
-                    "Display & Interaction: Switch between Spectrum and Waveform, pick spectrum \
-                     colour scheme (Icy Blue / Emerald Green / Inferno / Theme), frequency scale, \
-                     quality, and mouse-wheel or drag behavior.",
+                    "Display & Spectrum: Set lead-in and lead-out, frequency cutoff, spectrum \
+                     colours and rendering quality. Set the cutoff to 0 to show the full \
+                     frequency range.",
                 ),
                 (
                     "dlg-help-prefs-audio-timing",
-                    "Timing, Overlays & Spatial Sound: Tune lead-in/lead-out, default line \
-                     duration (3000 ms), Smart Timing speech snapping, keyframe and neighbour \
-                     snapping, inactive line overlays, Timing Post-Processor defaults, and Spatial \
-                     Sound mode.",
+                    "Timing & Overlays: Set the default line duration, snapping, mouse controls \
+                     and timeline overlays. To choose the spatial sound mode, use Audio -> Spatial \
+                     Sound.",
                 ),
             ],
         ),
@@ -830,16 +829,17 @@ const fn help_topic_content(
             &[
                 (
                     "dlg-help-prefs-video-view",
-                    "Playback & Viewport: Pick default video zoom on open (Fit to pane or \
-                     25%\u{2013}100%), fast-jump frame step, automatic audio loading, seek-bar \
-                     keyframe ticks, hover-only visual tools, and detached video window.",
+                    "Playback & Viewport: Choose the initial zoom, fast-jump step, automatic \
+                     audio loading, keyframe ticks and screenshot folder. In hover-only mode, \
+                     move over the video or left toolbar to see the active tool’s handles and \
+                     paths. They stay visible while dragging. This setting never hides toolbars, \
+                     script guides or the tracking box.",
                 ),
                 (
                     "dlg-help-prefs-video-engine",
-                    "Resolution, Capture & Engine: Control script/video resolution mismatch \
-                     handling, default PlayRes for new scripts, screenshot output folder, \
-                     video/subtitle providers, HDR tone-mapping, deinterlacing, background scene \
-                     detection, and frame/index cache limits.",
+                    "Script resolution: Set the default resolution, match it to the first video \
+                     or choose how to handle a mismatch. For HDR, use Video -> HDR Mode. Frame and \
+                     index cache limits are under Preferences -> Advanced.",
                 ),
             ],
         ),
@@ -849,17 +849,15 @@ const fn help_topic_content(
             &[
                 (
                     "dlg-help-prefs-interface-theme",
-                    "Theme & Typography: Choose Light, Dark, Aqua Splash, Follow Windows System, \
-                     or Eye Comfort themes with schedule and warmth strength. Pick custom fonts \
-                     and sizes for the Subtitle Grid and Edit Box (HLouis Sans bundled font uses \
-                     tuned weights for Light and Dark themes).",
+                    "Eye Comfort & Fonts: Schedule the start and end of Eye Comfort, then choose \
+                     separate fonts and sizes for the Edit Box and Subtitle Grid. To switch \
+                     themes, use View -> Theme.",
                 ),
                 (
                     "dlg-help-prefs-interface-grid",
-                    "Edit Box & Subtitle Grid: Configure tag syntax highlighting, call tips, \
-                     time-box overwrite mode, Shift+Enter break style, hidden override tag \
-                     markers, visible columns, header tints, visible-line highlight, and CPS \
-                     warning/error thresholds.",
+                    "Edit Box & Subtitle Grid: Configure syntax highlighting, call tips, time-box \
+                     overwrite, Shift+Enter breaks, hidden tag markers, header and line-number \
+                     colours, visible-line highlighting and CPS thresholds.",
                 ),
             ],
         ),
@@ -869,10 +867,9 @@ const fn help_topic_content(
             &[
                 (
                     "dlg-help-prefs-spelling-overview",
-                    "Spell Checker & Vietnamese Tones: Toggle live spell checking, choose \
-                     Automatic / Vietnamese / English / Off detection, and pick Traditional \
-                     (hòa, thủy), Modern (hoà, thuỷ), or Accept Both Vietnamese tone placement \
-                     styles.",
+                    "Spell Checker: Turn checking on or off with the checkbox. Choose Automatic, \
+                     Vietnamese or English for the language. For Vietnamese tone placement, \
+                     choose Traditional (hòa, thủy), Modern (hoà, thuỷ) or Accept both.",
                 ),
                 (
                     "dlg-help-prefs-spelling-dict",
@@ -894,9 +891,9 @@ const fn help_topic_content(
                 ),
                 (
                     "dlg-help-prefs-advanced-engine",
-                    "Engine & Performance: Enable hardware video decoding (D3D11VA / DXVA2), tune \
-                     background worker thread count (0 = automatic), adjust audio RAM cache size, \
-                     and limit retained Event Log entries.",
+                    "Engine & Performance: Set frame, video index and audio cache limits, \
+                     background indexing, hardware decoding, worker threads (0 = automatic), the \
+                     performance overlay and the event log limit.",
                 ),
             ],
         ),

@@ -4,9 +4,11 @@
 //! `libaegisub/common/keyframe.cpp` workflow in Aegisub 3.5.1) with zero native C dependencies
 //! and zero per-frame heap allocations in the hot path.
 //!
-//! Supports two detection modes:
+//! Supports three detection modes:
 //! - [`DetectionMode::Wwxd`]: fast luma SAD + 64-bin histogram L1 difference with adaptive rolling
 //!   threshold, 1–2 frame flash suppression, and fade rejection.
+//! - [`DetectionMode::Hybrid`]: sparse motion checks on abrupt changes, with adjacent-frame
+//!   confirmation to distinguish cuts from motion, fades and short effects.
 //! - [`DetectionMode::ScxvidBlockSad`]: macroblock motion-compensated SAD vs intra-block variance
 //!   (modelled on Xvid's 2-pass keyframe decision / `SCXvid`).
 //!
@@ -62,6 +64,8 @@ pub enum DetectionMode {
     Wwxd,
     /// `SCXvid`-style macroblock motion-compensated SAD vs intra-block deviation.
     ScxvidBlockSad,
+    /// Motion-verified changes isolated from neighboring frame and animation-cel motion.
+    Hybrid,
 }
 
 /// Configuration for [`SceneDetector`].
@@ -83,7 +87,7 @@ pub struct SceneDetectConfig {
     /// Enable 1–2 frame flash suppression (delays cut confirmation by up to 2 frames so brief
     /// camera flashes returning to the previous scene do not emit false keyframes).
     pub suppress_flashes: bool,
-    /// For [`DetectionMode::ScxvidBlockSad`], fraction of macroblocks preferring intra over
+    /// For motion-aware modes, fraction of macroblocks preferring intra over
     /// motion-compensated inter prediction required to trigger a cut (default `0.55`).
     pub scxvid_intra_ratio: f32,
 }
@@ -110,6 +114,20 @@ impl SceneDetectConfig {
         }
     }
 
+    /// Subtitle timing preset: allow short shots and low-contrast cuts only when supported
+    /// by motion-compensated blocks and a sharp temporal peak.
+    #[must_use]
+    pub const fn hybrid() -> Self {
+        Self {
+            mode: DetectionMode::Hybrid,
+            sad_threshold: 0.055,
+            hist_threshold: 0.275,
+            scxvid_intra_ratio: 0.33,
+            min_scene_len: 3,
+            ..Self::wwxd()
+        }
+    }
+
     /// Returns the default `SCXvid`-style macroblock configuration.
     #[must_use]
     pub const fn scxvid() -> Self {
@@ -129,7 +147,7 @@ pub struct FrameMetrics {
     pub sad_norm: f32,
     /// Normalized 64-bin histogram L1 distance (`0.0..=2.0`) against the previous frame.
     pub hist_diff: f32,
-    /// Fraction of intra-preferred blocks in [`DetectionMode::ScxvidBlockSad`], else `0.0`.
+    /// Fraction of intra-preferred blocks when motion was checked, else `0.0`.
     pub intra_ratio: f32,
     /// Confirmed keyframe emitted on this step (may lag `frame_index` by 1–2 frames when flash
     /// suppression is enabled).
@@ -173,6 +191,10 @@ pub trait SceneFrameFeed {
 }
 
 const ROLLING_WINDOW: usize = 16;
+// Low-contrast transitions must stand out on both sides of the boundary.
+const PREVIOUS_CEL_RATIO: f32 = 0.5;
+const NEXT_FRAME_RATIO: f32 = 0.4;
+const ACTION_CEL_RATIO: f32 = 0.6;
 const INITIAL_KEYFRAME_CAP: usize = 512;
 
 /// Streaming pure-Rust scene-cut detector.
@@ -200,6 +222,9 @@ pub struct SceneDetector {
     last_keyframe: u32,
     pending_candidate: Option<u32>,
     pending_age: u8,
+    pending_sad: f32,
+    pending_hard_hist: f32,
+    pending_step_limit: f32,
     keyframes: Vec<u32>,
     has_prev: bool,
     has_full_src: bool,
@@ -230,6 +255,9 @@ impl SceneDetector {
             last_keyframe: 0,
             pending_candidate: None,
             pending_age: 0,
+            pending_sad: 0.0,
+            pending_hard_hist: 0.0,
+            pending_step_limit: 0.0,
             keyframes: Vec::with_capacity(INITIAL_KEYFRAME_CAP),
             has_prev: false,
             has_full_src: false,
@@ -704,7 +732,13 @@ impl SceneDetector {
 
         let intra_ratio = match self.config.mode {
             DetectionMode::Wwxd => 0.0,
-            DetectionMode::ScxvidBlockSad => scxvid_intra_block_ratio(
+            DetectionMode::Hybrid
+                if sad_norm < self.config.sad_threshold
+                    || (hist_diff < self.config.hist_threshold && sad_norm < 0.35) =>
+            {
+                0.0
+            }
+            DetectionMode::ScxvidBlockSad | DetectionMode::Hybrid => scxvid_intra_block_ratio(
                 &self.cur_plane,
                 &self.prev_plane,
                 self.work_w,
@@ -713,7 +747,13 @@ impl SceneDetector {
         };
 
         let mut confirmed_keyframe = None;
-        if self.resolve_pending_candidate(back_sad, num_px, need_hist, &mut confirmed_keyframe) {
+        if self.resolve_pending_candidate(
+            sad_norm,
+            back_sad,
+            num_px,
+            need_hist,
+            &mut confirmed_keyframe,
+        ) {
             return FrameMetrics {
                 frame_index: frame_idx,
                 sad_norm,
@@ -728,8 +768,7 @@ impl SceneDetector {
 
         if is_candidate {
             if self.config.suppress_flashes {
-                self.pending_candidate = Some(frame_idx);
-                self.pending_age = 0;
+                self.begin_pending(frame_idx, sad_norm, hist_diff, intra_ratio);
             } else {
                 self.keyframes.push(frame_idx);
                 self.last_keyframe = frame_idx;
@@ -751,10 +790,35 @@ impl SceneDetector {
         }
     }
 
+    fn begin_pending(&mut self, frame_idx: u32, sad_norm: f32, hist_diff: f32, intra_ratio: f32) {
+        self.pending_candidate = Some(frame_idx);
+        self.pending_sad = sad_norm;
+        self.pending_hard_hist = if self.hard_change(sad_norm, hist_diff, intra_ratio) {
+            hist_diff
+        } else {
+            0.0
+        };
+        // A WWXD-scale change can cut directly into camera movement
+        // from a quiet cel; do not relax both sides of a moving shot.
+        let wwxd = SceneDetectConfig::wwxd();
+        let action = self.pending_hard_hist == 0.0
+            && self.recent_peak() <= sad_norm * NEXT_FRAME_RATIO
+            && sad_norm >= wwxd.sad_threshold
+            && (hist_diff >= wwxd.hist_threshold * 0.75 || sad_norm >= wwxd.sad_threshold * 2.5);
+        self.pending_step_limit = sad_norm
+            * if action {
+                ACTION_CEL_RATIO
+            } else {
+                NEXT_FRAME_RATIO
+            };
+        self.pending_age = 0;
+    }
+
     /// Returns `true` if `finalize_frame` should return early without evaluating a new cut
     /// (either a 1–2 frame flash was suppressed, or we are waiting 1 more frame to check).
     fn resolve_pending_candidate(
         &mut self,
+        sad_norm: f32,
         back_sad: f32,
         num_px: usize,
         need_hist: bool,
@@ -770,10 +834,28 @@ impl SceneDetector {
         };
         let is_flash = back_sad < self.config.sad_threshold * 0.6
             && (!need_hist || back_hist < self.config.hist_threshold * 0.6);
-        if is_flash {
+        // A cut into a moving shot need not have a quiet successor. For strong
+        // changes, check that the new distribution persists relative to the
+        // pre-cut anchor instead. Reject short returns and continued fades.
+        let hybrid = self.config.mode == DetectionMode::Hybrid;
+        let is_flash = is_flash || hybrid && back_sad < self.pending_sad * 0.4;
+        let continuing_motion = hybrid
+            && sad_norm > self.pending_step_limit
+            && (self.pending_hard_hist == 0.0
+                || back_sad > self.pending_sad * 1.75
+                || (self.recent_peak() > self.pending_sad / 3.0
+                    && back_sad < self.pending_sad
+                    && back_hist < self.pending_hard_hist * 0.8));
+        if is_flash || continuing_motion {
             self.pending_candidate = None;
             self.pending_age = 0;
-            return true;
+            if is_flash {
+                return true;
+            }
+            // Keep rejected motion in the baseline, or the last step of a fast
+            // fade can look like an isolated cut. Evaluate the current frame too.
+            self.push_rolling_sad(self.pending_sad);
+            return false;
         }
         if self.pending_age == 0 {
             self.pending_age = 1;
@@ -812,6 +894,23 @@ impl SceneDetector {
         self.rolling_len = 0;
     }
 
+    // A WWXD-strength jump corroborated by motion-compensated blocks can
+    // lead straight into action; a dimmer change needs a quieter neighborhood.
+    fn hard_change(&self, sad: f32, hist: f32, intra: f32) -> bool {
+        let strong = SceneDetectConfig::wwxd();
+        self.config.mode == DetectionMode::Hybrid
+            && sad >= strong.sad_threshold
+            && hist >= strong.hist_threshold
+            && intra >= 0.6
+    }
+
+    // Looking only at the previous frame misses motion across held animation cels.
+    fn recent_peak(&self) -> f32 {
+        (1..=self.rolling_len.min(3))
+            .map(|i| self.rolling_sad[(self.rolling_pos + ROLLING_WINDOW - i) % ROLLING_WINDOW])
+            .fold(0.0, f32::max)
+    }
+
     fn evaluate_cut(
         &self,
         sad_norm: f32,
@@ -839,6 +938,24 @@ impl SceneDetector {
                 let extreme_sad_cut = sad_norm >= self.config.sad_threshold * 2.5
                     && sad_norm >= baseline * self.config.adaptive_ratio;
                 strong_cut || adaptive_cut || extreme_sad_cut
+            }
+            DetectionMode::Hybrid => {
+                let wwxd = SceneDetectConfig::wwxd();
+                // A large change can still mark a cut out of an action shot.
+                // Keep tighter isolation for dim transitions only.
+                let prior_limit =
+                    if sad_norm >= wwxd.sad_threshold && hist_diff >= wwxd.hist_threshold {
+                        ACTION_CEL_RATIO
+                    } else {
+                        PREVIOUS_CEL_RATIO
+                    };
+                let strong = self.hard_change(sad_norm, hist_diff, intra_ratio)
+                    && sad_norm >= wwxd.sad_threshold * 1.8;
+                let isolated = sad_norm >= baseline * self.config.adaptive_ratio
+                    && sad_norm * prior_limit >= self.recent_peak();
+                intra_ratio > 0.0
+                    && intra_ratio >= self.config.scxvid_intra_ratio
+                    && (strong || isolated)
             }
             DetectionMode::ScxvidBlockSad => {
                 // `SCXvid`-style decision: majority of macroblocks prefer intra over motion-comp inter,

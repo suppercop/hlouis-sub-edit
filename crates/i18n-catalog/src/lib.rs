@@ -394,6 +394,29 @@ mod tests {
     }
 
     #[test]
+    fn preferences_help_uses_the_actual_localized_menu_paths() {
+        for locale in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(locale);
+            for (topic, menu, item) in [
+                ("general-startup", "menu-view", "menu-view-language"),
+                ("general-startup", "menu-edit", "menu-file-auto-save"),
+                ("audio-timing", "menu-audio", "menu-aud-spatial-sound"),
+                ("video-engine", "menu-video", "menu-vid-hdr-mode"),
+                ("video-engine", "prefs-title", "prefs-page-advanced"),
+                ("interface-theme", "menu-view", "menu-view-theme"),
+            ] {
+                let help = cat.get(&format!("dlg-help-prefs-{topic}")).expect("help");
+                let path = format!(
+                    "{} -> {}",
+                    cat.get(menu).expect("menu"),
+                    cat.get(item).expect("item")
+                );
+                assert!(help.contains(&path), "{topic}: missing {path}");
+            }
+        }
+    }
+
+    #[test]
     fn w16_preferences_help_conflict_and_menu_keys_present_in_en_and_vi() {
         let en = Catalog::for_locale(Locale::En);
         let vi = Catalog::for_locale(Locale::Vi);

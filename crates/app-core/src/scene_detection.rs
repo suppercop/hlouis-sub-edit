@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use scene_detect::{SceneDetectConfig, SceneDetector};
 
 const SAMPLE_BYTES: u64 = 64 * 1024;
-const CACHE_SCHEMA: &str = "sd1";
+// sd1 held WWXD-only decisions. Never reuse them as hybrid results.
+const CACHE_SCHEMA: &str = "sd2";
 const CACHE_EXT: &str = "scenekf";
 const PROGRESSIVE_BATCH_FRAMES: u32 = 32;
 const ACTIVITY_YIELD_WINDOW_NS: u64 = 200_000_000;
@@ -237,7 +238,7 @@ impl DetectorConsumer {
         fps: Option<f64>,
     ) -> Self {
         Self {
-            detector: SceneDetector::new(SceneDetectConfig::wwxd()),
+            detector: SceneDetector::new(SceneDetectConfig::hybrid()),
             tx,
             cancel,
             processed_frames,
@@ -871,6 +872,35 @@ mod w14_6b_unit_tests {
         fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
             Some(Arc::clone(&self.cancel))
         }
+    }
+
+    #[test]
+    fn hybrid_consumer_caches_the_first_frame_of_a_dim_cut() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let video = dir.path().join("source");
+        fs::write(&video, b"video identity").unwrap();
+        let key = scene_cache_key_for_file_track(&video, None).unwrap();
+        assert!(key.starts_with("sd2-"));
+        let (tx, rx) = mpsc::channel();
+        let mut consumer = DetectorConsumer::new(
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Some(dir.path().to_owned()),
+            Some(key.clone()),
+            Some(24.0),
+        );
+        // 22/255 is too small for the former WWXD threshold of 0.14.
+        for f in 0..12 {
+            let y = if f < 8 { 26 } else { 48 };
+            assert!(consumer.on_downscaled_y8(f, &[y; 16 * 16], 16, 16, 16));
+        }
+        consumer.finish();
+        let got = load_cached_keyframes(dir.path(), &key).unwrap();
+        assert_eq!(got, [0, 8]);
+        assert!(rx.try_iter().any(|e| matches!(e,
+            SceneDetectEvent::Finished { keyframes, from_cache: false } if keyframes == got
+        )));
     }
 
     #[test]

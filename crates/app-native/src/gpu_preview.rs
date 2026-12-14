@@ -633,9 +633,6 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        let mut gpu =
-            GpuPreview::with_error_flag(render.clone(), ctx.clone(), Arc::clone(&shared_err))
-                .expect("GpuPreview::with_error_flag");
 
         let mk_yuv_frame = |w: u32, h: u32, alloc_planes: bool| {
             let plane_bytes = if alloc_planes {
@@ -679,27 +676,29 @@ mod tests {
             }
         };
 
-        // 1) Oversized frame (> max_texture_dimension_2d) returns explicit FallbackToSoftware.
-        let oversize = mk_yuv_frame(max_dim + 16, 64, false);
-        match gpu.submit(oversize) {
-            GpuSubmitOutcome::FallbackToSoftware { reason, .. } => {
-                assert!(reason.contains("exceeds GPU max texture dimension"));
-            }
-            other => panic!(
-                "expected FallbackToSoftware on oversized frame, got {}",
-                match other {
-                    GpuSubmitOutcome::Queued => "Queued",
-                    GpuSubmitOutcome::Frame { show, .. } =>
-                        if show {
-                            "Frame(show=true)"
-                        } else {
-                            "Frame(show=false)"
-                        },
-                    GpuSubmitOutcome::FallbackToSoftware { .. } => unreachable!(),
-                }
-            ),
+        // 1) Another preview can move uploads to a worker, even on the first submit.
+        // Exercise the normal path and repeat with a peer present.
+        for with_peer in [false, true] {
+            let _peer = with_peer.then(|| media::PreviewPresence::register().expect("peer"));
+            let mut gpu =
+                GpuPreview::with_error_flag(render.clone(), ctx.clone(), Arc::clone(&shared_err))
+                    .expect("GpuPreview::with_error_flag");
+            let oversize = mk_yuv_frame(max_dim + 16, 64, false);
+            let request = oversize.request;
+            let outcome = match gpu.submit(oversize) {
+                GpuSubmitOutcome::Queued => gpu
+                    .wait_completed(request, Duration::from_secs(5))
+                    .expect("oversized upload did not complete"),
+                outcome => outcome,
+            };
+            let GpuSubmitOutcome::FallbackToSoftware { frame, reason } = outcome else {
+                panic!("expected software fallback on oversized frame");
+            };
+            assert_eq!(frame.request, request);
+            assert_eq!((frame.width, frame.height), (max_dim + 16, 64));
+            assert!(reason.contains("exceeds GPU max texture dimension"));
+            assert!(gpu.visible.is_none());
         }
-        assert!(gpu.visible.is_none());
 
         // 2) Device error latch triggers FallbackToSoftware cleanly without panicking or hiding black.
         let mut gpu2 = GpuPreview::with_error_flag(render, ctx, Arc::clone(&shared_err))

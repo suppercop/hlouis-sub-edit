@@ -143,6 +143,8 @@ pub struct TransportState {
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
     pub(crate) seek_drag_resume: bool,
+    /// Extra links awaiting the same decision as the project video.
+    pub(crate) pending_sidecars: crate::linked_inputs::Sidecars,
     /// Pending `[Aegisub Project Garbage]` `Video Position` frame restored when `save_ui_state_in_script` is enabled.
     pub(crate) pending_project_video_pos: Option<u32>,
     /// Pending `[Aegisub Project Garbage]` `Video Zoom Percent` scale restored when `save_ui_state_in_script` is enabled.
@@ -218,6 +220,7 @@ impl Default for TransportState {
             vad_scan_pending_key: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
+            pending_sidecars: crate::linked_inputs::Sidecars::default(),
             pending_project_video_pos: None,
             pending_project_video_zoom: None,
             pending_project_video_target: None,
@@ -422,6 +425,15 @@ impl EditorApp {
     /// Opens `path` as a video through the native media factory (asynchronous; the first frame
     /// appears as soon as the provider reports it). Also starts decoding its audio track.
     pub fn open_video(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
+        self.open_video_with_audio(path, ctx, true)
+    }
+
+    pub(super) fn open_video_with_audio(
+        &mut self,
+        path: &Path,
+        ctx: &egui::Context,
+        use_embedded: bool,
+    ) -> Result<(), AppError> {
         let ass_text = self.render_ass_text();
         let Some(factory) = self.factory.as_mut() else {
             return Err(AppError::Media(
@@ -449,6 +461,7 @@ impl EditorApp {
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
         self.pending_remembered_video = None;
+        self.transport.pending_sidecars = crate::linked_inputs::Sidecars::default();
         self.shell.file_menu.video_path_loaded = true;
         self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
@@ -473,7 +486,9 @@ impl EditorApp {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_log_only(format!("Opening video {name} ..."));
         }
-        self.attach_video_audio_tracks(path, ctx);
+        if use_embedded {
+            self.attach_video_audio_tracks(path, ctx);
+        }
         Ok(())
     }
 
@@ -574,9 +589,7 @@ impl EditorApp {
         self.stop_audio_only();
         self.audio = Some(audio);
         self.audio_path = Some(path.to_path_buf());
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
-        self.vad_cache.clear();
+        self.reset_source_vad();
         self.detach_audio_preserving_view_prefs();
         if let Some(entry) = track {
             let resolved = self
@@ -997,9 +1010,7 @@ impl EditorApp {
                 .collect();
         }
         self.audio_path = Some(path);
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
-        self.vad_cache.clear();
+        self.reset_source_vad();
         let tracks = std::mem::take(&mut self.shell.audio_tracks);
         self.detach_audio_preserving_view_prefs();
         self.shell.audio_tracks = tracks;
@@ -1276,7 +1287,25 @@ impl EditorApp {
         }
     }
 
+    // A cache hit can precede VideoReady, and further index refinements can arrive
+    // after detection. Neither should displace a manual file or current scene cuts.
+    fn timeline_keyframes(&self, provider: &[u32]) -> Vec<u32> {
+        if self.shell.keyframes_path.is_some() {
+            return self.shell.loaded_keyframes.clone();
+        }
+        let cuts = self.scene_detect.keyframes();
+        if self.shell.settings.video.scene_detection
+            && self.scene_detect.is_active()
+            && !cuts.is_empty()
+        {
+            cuts.to_vec()
+        } else {
+            provider.to_vec()
+        }
+    }
+
     fn apply_refined_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>) {
+        let kfs = self.timeline_keyframes(&meta.keyframes);
         let Some(pb) = self.shell.playback.as_mut() else {
             return;
         };
@@ -1291,22 +1320,13 @@ impl EditorApp {
             self.shell.loaded_timecodes = Some(meta.timecodes.clone());
             meta.timecodes.clone()
         };
-        if self.shell.keyframes_path.is_none() {
-            self.shell.loaded_keyframes.clone_from(&meta.keyframes);
-        }
-        pb.replace_timeline(
-            effective_tc,
-            meta.frame_count,
-            self.shell.loaded_keyframes.clone(),
-            pts_ms,
-            frame,
-        );
+        self.shell.loaded_keyframes.clone_from(&kfs);
+        pb.replace_timeline(effective_tc, meta.frame_count, kfs.clone(), pts_ms, frame);
         self.shell.editbox.invalidate_cache();
         let cur_frame = pb.current_frame();
         let cur_ms = pb.current_time_ms();
         self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.shell.set_video_marker_for_current_frame(cur_ms);
-        let kfs = self.shell.loaded_keyframes.clone();
         let tc = self.active_video_timecodes();
         self.refresh_markers(&kfs, &tc);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
@@ -1326,11 +1346,7 @@ impl EditorApp {
         } else {
             meta.timecodes.clone()
         };
-        let effective_kf = if self.shell.keyframes_path.is_some() {
-            self.shell.loaded_keyframes.clone()
-        } else {
-            meta.keyframes.clone()
-        };
+        let effective_kf = self.timeline_keyframes(&meta.keyframes);
         self.shell.attach_video(
             effective_tc.clone(),
             meta.frame_count,
@@ -1378,12 +1394,18 @@ impl EditorApp {
         }
     }
 
-    fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
+    pub(super) fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
+        self.shell.invalidate_timing_cache();
         let kf_ms: Vec<i64> = keyframes
             .iter()
             .map(|&f| tc.frame_to_time_ms(f, TimeType::Start))
             .collect();
-        self.keyframe_ms = kf_ms;
+        // External frame numbers survive a timecode change; their audio offsets do not.
+        if self.shell.keyframes_path.is_some() {
+            self.shell.audio_markers.keyframes_ms = kf_ms;
+        } else {
+            self.keyframe_ms = kf_ms;
+        }
         self.rebuild_markers();
     }
 
@@ -2323,7 +2345,7 @@ impl EditorApp {
 
     fn apply_audio_lead(&mut self, action: AudioPanelAction) -> Result<(), AppError> {
         if self.shell.apply_audio_lead(action) && self.shell.audio.auto_commit {
-            self.execute_command("audio/commit")?;
+            self.execute_command("audio/commit/stay")?;
         }
         Ok(())
     }
@@ -2350,22 +2372,15 @@ impl EditorApp {
             }
             AudioPanelAction::Stop => self.stop_playback(),
             AudioPanelAction::Commit => {
-                if let Err(e) = self.execute_command("audio/commit") {
+                if let Err(e) = self.execute_command("audio/commit/stay") {
                     self.notify_error(format!("Commit failed: {e}"));
                 } else {
                     self.sync_active_line_play_end(clock);
                 }
             }
             AudioPanelAction::CommitAndNext => {
-                let cur = self.shell.doc.active_line().unwrap_or(0);
-                let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
-                if let Err(e) = self.execute_command("audio/commit") {
+                if let Err(e) = self.execute_command("audio/commit/next") {
                     self.notify_error(format!("Commit failed: {e}"));
-                    return;
-                }
-                if let Some(next_idx) = self.shell.grid.model.next_visible_row(cur) {
-                    self.select_line(next_idx);
-                    self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
                 }
             }
             AudioPanelAction::PrevLine => {
@@ -2407,7 +2422,7 @@ impl EditorApp {
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
                     && self.shell.audio.dragging.is_none()
-                    && let Err(e) = self.execute_command("audio/commit")
+                    && let Err(e) = self.execute_command("audio/commit/stay")
                 {
                     self.notify_error(format!("Commit failed: {e}"));
                 }
@@ -2523,6 +2538,14 @@ impl EditorApp {
         self.rebuild_markers();
     }
 
+    /// View-only reattaches preserve speech overlays. A new source or track must not.
+    pub(crate) fn reset_source_vad(&mut self) {
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
+        self.vad_cache.clear();
+        self.shell.audio.vad_segments.clear();
+    }
+
     /// Detaches any loaded audio provider and track state while preserving open video playback.
     pub fn close_audio(&mut self) {
         self.dismiss_audio_choice();
@@ -2531,9 +2554,7 @@ impl EditorApp {
         self.audio_path = None;
         self.shell.audio_indexing_progress = None;
         self.shell.audio_indexing_ratio = None;
-        self.vad_cache.clear();
-        self.transport.vad_scan_rx = None;
-        self.transport.vad_scan_pending_key = None;
+        self.reset_source_vad();
         self.detach_audio_preserving_view_prefs();
     }
 
@@ -2676,7 +2697,17 @@ impl EditorApp {
                     self.shell.audio.vad_segments = segs.to_vec();
                 }
                 self.stop_playback();
-                if self.shell.quick_timing_jump_to_next_speech() {
+                if self.shell.doc.selection().len() >= 2
+                    && !self.shell.audio.vad_segments.is_empty()
+                {
+                    // With speech now available the shell aligns the batch without requeueing.
+                    self.shell.execute_command(cmd);
+                } else if self.shell.audio.vad_segments.is_empty() && self.vad_scan_pending() {
+                    self.notify_cat(
+                        "status-jump-speech-pending",
+                        "Detecting speech. Try again when ready.",
+                    );
+                } else if self.shell.quick_timing_jump_to_next_speech() {
                     let active = self.shell.doc.active_line();
                     self.sync_transport_active_line_marker(active);
                     let msg = self
@@ -3278,10 +3309,16 @@ impl EditorApp {
                 }
             }
             "keyframe/close" | "video/keyframes/close" => {
-                self.shell.close_keyframes();
-                let tc = self.active_video_timecodes();
-                let kfs = self.active_video_keyframes();
-                self.refresh_markers(&kfs, &tc);
+                if self.shell.keyframes_path.is_some() && self.shell.playback.is_some() {
+                    self.shell.keyframes_path = None;
+                    let kfs = self.timeline_keyframes(self.video.keyframes());
+                    self.apply_detected_keyframes(&kfs);
+                } else {
+                    self.shell.close_keyframes();
+                    let tc = self.active_video_timecodes();
+                    let kfs = self.active_video_keyframes();
+                    self.refresh_markers(&kfs, &tc);
+                }
                 self.notify_cat("status-keyframes-closed", "Closed keyframes.");
             }
             "video/focus_seek" => {
@@ -4149,6 +4186,12 @@ impl EditorApp {
         };
         let key = self.vad_cache_key(path);
         self.kickoff_vad_for_current_audio(key);
+    }
+
+    pub(super) fn vad_scan_pending(&self) -> bool {
+        self.shell.settings.audio.smart_timing
+            && self.transport.vad_scan_rx.is_some()
+            && self.vad_cache.segments().is_none()
     }
 
     fn poll_vad_scan_rx(&mut self) {
@@ -5395,6 +5438,124 @@ mod debounce_tests {
         }
     }
 
+    fn jump_to_speech(app: &mut EditorApp) {
+        app.shell.execute_command("timing/jump_to_next_speech");
+        app.handle_pending_commands(&egui::Context::default(), &ManualClock(AtomicU64::new(0)));
+        assert_eq!(app.shell.pending_commands, Vec::<String>::new());
+    }
+
+    #[test]
+    fn w21_vad_pending_feedback_distinguishes_silence_and_never_retimes_an_insert() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        app.shell.settings.audio.smart_timing = true;
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        app.audio_path = Some("waiting.wav".into());
+        app.audio = Some(Box::new(crate::media::WavAudioProvider::synthetic(
+            10_000, 48_000,
+        )));
+        let key = app.vad_cache_key(app.audio_path.as_ref().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.transport.vad_scan_rx = Some(rx);
+        app.transport.vad_scan_pending_key = Some(key.clone());
+        jump_to_speech(&mut app);
+        assert!(
+            app.shell.status_message.contains("Đang dò"),
+            "{}",
+            app.shell.status_message
+        );
+        assert_eq!(app.shell.doc.undo_len(), 0);
+
+        let insert = "subtitle/insert/after/smart";
+        for (enabled, command) in [
+            (false, insert),
+            (true, "subtitle/insert/after"),
+            (true, insert),
+        ] {
+            app.shell.status_message.clear();
+            app.shell.settings.audio.smart_timing = enabled;
+            app.execute_command(command).unwrap();
+            assert_eq!(
+                app.shell.status_message.contains("Đang dò"),
+                enabled && command == insert
+            );
+        }
+        let before = serialize_ass(app.shell.doc.script());
+        let edits = app.shell.doc.undo_len();
+        tx.send((key, vec![])).unwrap();
+        jump_to_speech(&mut app);
+        assert!(app.shell.status_message.contains("Không tìm thấy"));
+        assert_eq!(serialize_ass(app.shell.doc.script()), before);
+        assert_eq!(app.shell.doc.undo_len(), edits);
+        app.execute_command(insert).unwrap();
+        assert!(!app.shell.status_message.contains("Đang dò"));
+    }
+
+    #[test]
+    fn w21_vad_first_multiselect_aligns_both_rows_in_one_undo() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell
+            .attach_audio(6_000, TimelineMarkerIndex::new(vec![], vec![]));
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        let before = serialize_ass(app.shell.doc.script());
+        app.vad_cache.set_ready(
+            "speech".into(),
+            vec![
+                timing_controller::SpeechSegment {
+                    start_ms: 1230,
+                    end_ms: 2100,
+                },
+                timing_controller::SpeechSegment {
+                    start_ms: 3650,
+                    end_ms: 4500,
+                },
+            ],
+        );
+        jump_to_speech(&mut app);
+        assert_eq!(app.shell.doc.undo_len(), 1);
+        assert_eq!(app.shell.grid.model.row_timing(0).start_cs, 120);
+        assert_eq!(app.shell.grid.model.row_timing(1).start_cs, 360);
+        app.shell.doc.undo().unwrap();
+        assert_eq!(serialize_ass(app.shell.doc.script()), before);
+    }
+
+    #[test]
+    fn w21_vad_source_switch_never_reuses_old_speech_for_alignment() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.factory = Some(Box::new(FastAudioProbe::default()));
+        app.open_audio(Path::new("multi.mkv"), &ctx).unwrap();
+        app.select_audio_track(4, &ctx).unwrap();
+        for change in ["track", "file", "close"] {
+            app.handle_audio_ready(250);
+            app.shell.doc.set_selection(Some(0), &[0]);
+            app.vad_cache.set_ready(
+                app.vad_cache_key(app.audio_path.as_ref().unwrap()),
+                vec![timing_controller::SpeechSegment {
+                    start_ms: 120,
+                    end_ms: 190,
+                }],
+            );
+            jump_to_speech(&mut app);
+            assert_eq!(app.shell.audio.vad_segments.len(), 1);
+            match change {
+                "track" => app.select_audio_track(3, &ctx).unwrap(),
+                "file" => app.open_audio(Path::new("mono.wav"), &ctx).unwrap(),
+                _ => app.close_audio(),
+            }
+            if app.audio.is_some() {
+                app.handle_audio_ready(250);
+            }
+            app.shell.doc.set_selection(Some(0), &[0, 1]);
+            jump_to_speech(&mut app);
+            assert_eq!(
+                app.shell.doc.undo_len(),
+                0,
+                "{change}: stale timing committed"
+            );
+            assert!(app.shell.audio.vad_segments.is_empty(), "{change}");
+        }
+    }
+
     #[test]
     fn w19_explicit_audio_choose_before_decoding_preserves_old_source_until_confirm() {
         let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
@@ -5960,6 +6121,154 @@ mod debounce_tests {
         }
         assert!(!is_video_path(Path::new("subs.ass")));
         assert!(!is_audio_path(Path::new("frame.png")));
+    }
+
+    fn indexed_video(dir: &Path) -> EditorApp {
+        let path = dir.join("video.mkv");
+        std::fs::write(&path, b"scene cache fixture").unwrap();
+        let key = crate::scene_detection::scene_cache_key_for_file_track(&path, None).unwrap();
+        crate::scene_detection::save_cached_keyframes(dir, &key, &[0, 25, 75], Some(25.0)).unwrap();
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.scene_detect.set_cache_dir(Some(dir.to_owned()));
+        let provider = DummyVideoProvider::with_timecodes(
+            64,
+            64,
+            Timecodes::from_cfr(25, 1).unwrap(),
+            vec![0, 20, 70],
+        );
+        app.attach_video_provider(Box::new(provider), Some(path));
+        app
+    }
+
+    fn indexed_meta(fps: u64, keyframes: Vec<u32>) -> VideoMeta {
+        VideoMeta {
+            width: 64,
+            height: 64,
+            sar: (1, 1),
+            frame_count: 120,
+            keyframes,
+            timecodes: Timecodes::from_cfr(fps, 1).unwrap(),
+        }
+    }
+
+    fn manual_keyframes(app: &mut EditorApp, dir: &Path) {
+        let path = dir.join("manual.txt");
+        std::fs::write(&path, "# keyframe format v1\nfps 0\n0\n15\n45\n").unwrap();
+        app.load_aux_keyframes_file(&path).unwrap();
+    }
+
+    fn assert_timing_source(app: &mut EditorApp, frames: &[u32], boundary: i64) {
+        assert_eq!(app.shell.loaded_keyframes, frames, "export source");
+        assert_eq!(app.shell.playback.as_ref().unwrap().keyframes(), frames);
+        assert_eq!(app.shell.audio_markers.keyframes_ms[1], boundary);
+        app.shell.ensure_snap_index();
+        for (name, index) in [("core", &app.snap_index), ("shell", &app.shell.snap_index)] {
+            assert_eq!(
+                index.nearest_keyframe_start(boundary + 2, 4),
+                Some(boundary),
+                "{name} snap index"
+            );
+            assert_eq!(index.nearest_keyframe_end(boundary - 2, 4), Some(boundary));
+        }
+    }
+
+    #[test]
+    fn w21_kf_cached_scene_toggle_refreshes_equal_length_audio_snap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.from_cache());
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        app.set_scene_detection_enabled(false);
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+    }
+
+    #[test]
+    fn w21_kf_refinement_retimes_audio_snap_without_changing_frame_indices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+        let meta = indexed_meta(50, vec![0, 20, 70]);
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 20, 70], 390);
+    }
+
+    #[test]
+    fn w21_kf_scene_cache_arriving_before_video_ready_survives_attach() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        // Opening a video starts scene detection before VideoReady attaches playback.
+        app.shell.detach_video();
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.from_cache());
+        app.handle_media_event(MediaEvent::VideoReady(indexed_meta(25, vec![0, 20, 70])));
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+    }
+
+    #[test]
+    fn w21_kf_refinement_keeps_completed_scene_cuts_and_manual_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        app.set_scene_detection_enabled(true);
+        assert!(app.scene_detect.is_completed());
+        let meta = indexed_meta(25, vec![0, 10]);
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        manual_keyframes(&mut app, tmp.path());
+        app.apply_meta(&meta, None, true);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+    }
+
+    #[test]
+    fn w21_kf_menu_close_manual_returns_to_completed_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        manual_keyframes(&mut app, tmp.path());
+        app.set_scene_detection_enabled(true);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+        app.shell.execute_command("video/keyframes/close");
+        app.handle_pending_commands(&egui::Context::default(), &crate::FallbackClock);
+        assert!(app.shell.keyframes_path.is_none());
+        assert_timing_source(&mut app, &[0, 25, 75], 980);
+        app.shell.playback.as_mut().unwrap().seek_frame(10);
+        app.execute_command("video/frame/next/keyframe").unwrap();
+        assert_eq!(app.shell.playback.as_ref().unwrap().current_frame(), 25);
+        let saved = tmp.path().join("saved.txt");
+        app.shell.save_keyframes_to_path(&saved).unwrap();
+        let text = std::fs::read_to_string(saved).unwrap();
+        assert_eq!(keyframes::parse_keyframes(&text).unwrap().0, [0, 25, 75]);
+    }
+
+    #[test]
+    fn w21_kf_direct_close_manual_returns_to_provider_when_detection_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        app.set_scene_detection_enabled(true);
+        manual_keyframes(&mut app, tmp.path());
+        app.set_scene_detection_enabled(false);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
+        app.execute_command("keyframe/close").unwrap();
+        assert!(app.shell.keyframes_path.is_none());
+        assert_timing_source(&mut app, &[0, 20, 70], 780);
+    }
+
+    #[test]
+    fn w21_kf_menu_close_timecodes_restores_provider_timing_for_manual_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = indexed_video(tmp.path());
+        manual_keyframes(&mut app, tmp.path());
+        let tc = tmp.path().join("times.txt");
+        let stamps: Vec<_> = (0..120)
+            .map(|i| i * 20 + if i > 12 { 6 } else { 0 })
+            .collect();
+        let vfr = Timecodes::from_vfr_ms(stamps).unwrap();
+        std::fs::write(&tc, vfr.write_v2(120)).unwrap();
+        app.load_aux_timecodes_file(&tc).unwrap();
+        assert_timing_source(&mut app, &[0, 15, 45], 296);
+        app.shell.execute_command("video/timecodes/close");
+        app.handle_pending_commands(&egui::Context::default(), &crate::FallbackClock);
+        assert_timing_source(&mut app, &[0, 15, 45], 580);
     }
 
     #[test]

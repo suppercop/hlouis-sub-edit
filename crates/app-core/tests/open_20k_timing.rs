@@ -3,7 +3,6 @@ use ass_core::{AssTime, ScriptFile, parse_ass};
 use document::{DiskStamp, DocumentController};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read as _;
 use std::time::Instant;
 
 struct ZeroClock;
@@ -56,19 +55,15 @@ fn open_20k_per_step_timing_breakdown() {
     fs::write(&path, raw.as_bytes()).expect("write 20k fixture");
 
     let t0 = Instant::now();
-    let mut file = fs::File::open(&path).expect("open");
-    let meta = file.metadata().expect("meta");
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes).expect("read");
-    let stamp = DiskStamp::from_metadata(&meta);
+    let (bytes, stamp) = DiskStamp::read(&path).expect("read and fingerprint");
     let dt_read = t0.elapsed();
 
     let t1 = Instant::now();
-    let text = String::from_utf8(bytes).expect("utf8");
+    let text = std::str::from_utf8(&bytes).expect("utf8");
     let dt_decode = t1.elapsed();
 
     let t2 = Instant::now();
-    let script = parse_ass(&text).value;
+    let script = parse_ass(text).value;
     let dt_parse = t2.elapsed();
 
     let t3 = Instant::now();

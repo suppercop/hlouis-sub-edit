@@ -982,6 +982,33 @@ impl AppShell {
         })
     }
 
+    fn tick_eye_comfort(&mut self, ctx: &egui::Context) {
+        let prefs = &self.settings.appearance;
+        if !prefs.eye_comfort_schedule_enabled
+            || prefs.eye_comfort_from_min == prefs.eye_comfort_to_min
+            || !matches!(
+                prefs.theme_mode,
+                ThemeMode::System | ThemeMode::Light | ThemeMode::Dark | ThemeMode::AquaSplash
+            )
+        {
+            return;
+        }
+
+        // Update only the live palette (including a Preferences preview), not saved settings.
+        let minute = self.effective_now_minutes();
+        self.theme
+            .sync_from_prefs(prefs, self.system_is_dark, minute);
+
+        // Wake an idle window on the next minute boundary, not 60 s after the last input.
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            60_000 - (ms % 60_000) as u64,
+        ));
+    }
+
     /// Synchronizes Edit Box & Grid spellcheck enabled state directly from `settings.spellcheck.enabled`.
     pub fn sync_spellcheck_enabled(&mut self) {
         let sc_enabled = self.settings.spellcheck.enabled;
@@ -1390,6 +1417,13 @@ impl AppShell {
         out
     }
 
+    /// The host may replace keyframes or refine timecodes without changing their count.
+    /// Refresh drag targets, but don't move a paused sub-frame playhead.
+    pub const fn invalidate_timing_cache(&mut self) {
+        self.snap_index_key = None;
+        self.last_video_marker_key = None;
+    }
+
     /// Lazily rebuilds [`Self::snap_index`] only when the script's non-text revision, keyframes,
     /// or timecodes change.
     pub fn ensure_snap_index(&mut self) {
@@ -1512,14 +1546,18 @@ impl AppShell {
         self.audio.end_snapped_keyframe_ms =
             res.end_snapped_to_keyframe.then_some(res.range.end_ms);
 
-        let center_ms = i64::midpoint(res.range.start_ms, res.range.end_ms);
+        self.center_audio_on_range(res.range.start_ms, res.range.end_ms);
+        self.audio.play_cursor_ms = Some(res.range.start_ms);
+        true
+    }
+
+    fn center_audio_on_range(&mut self, start_ms: i64, end_ms: i64) {
+        let center_ms = i64::midpoint(start_ms, end_ms);
         let vis_span = f64::from(self.audio.viewport.width_px.max(1.0))
             * self.audio.viewport.ms_per_px.max(0.01);
         self.audio
             .viewport
             .scroll_to_ms((center_ms as f64) - vis_span * 0.5, true);
-        self.audio.play_cursor_ms = Some(res.range.start_ms);
-        true
     }
 
     /// Consecutively aligns all currently selected subtitle rows to sequential VAD speech segments
@@ -1593,6 +1631,10 @@ impl AppShell {
                 if let Some(ev) = sec.get_event(row_idx) {
                     let new_start = AssTime::from_ms_rounded(s_ms.max(0).cast_unsigned());
                     let new_end = AssTime::from_ms_rounded(e_ms.max(s_ms).max(0).cast_unsigned());
+                    // No space left at ASS precision: keep the entire batch unchanged.
+                    if new_end <= new_start {
+                        return Ok(0);
+                    }
                     if ev.start() != new_start || ev.end() != new_end {
                         let before = ev.clone();
                         let mut after = ev.clone();
@@ -1623,12 +1665,7 @@ impl AppShell {
                     end_ms: first_e,
                 };
                 self.audio.play_cursor_ms = Some(first_s);
-                let center_ms = i64::midpoint(first_s, first_e);
-                let vis_span = f64::from(self.audio.viewport.width_px.max(1.0))
-                    * self.audio.viewport.ms_per_px.max(0.01);
-                self.audio
-                    .viewport
-                    .scroll_to_ms((center_ms as f64) - vis_span * 0.5, true);
+                self.center_audio_on_range(first_s, first_e);
             }
         }
         Ok(changed)
@@ -3142,6 +3179,11 @@ impl AppShell {
                     }
                 }
             }
+            "video/keyframes/close" | "keyframe/close"
+                if self.hosted_by_app_core && self.keyframes_path.is_some() =>
+            {
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             "video/keyframes/close" | "keyframe/close" => self.close_keyframes(),
             "video/timecodes/open" => {
                 if self.hosted_by_app_core {
@@ -3199,6 +3241,9 @@ impl AppShell {
                         }
                     }
                 }
+            }
+            "video/timecodes/close" if self.hosted_by_app_core && self.timecodes_path.is_some() => {
+                self.pending_commands.push(cmd_id.to_owned());
             }
             "video/timecodes/close" => self.close_timecodes(),
             "subtitle/open/video" => {
@@ -3657,6 +3702,7 @@ impl AppShell {
         if let Some(ref sec) = second_sub {
             self.second_sub_ui.editable = sec.mode == second_sub::SecondSubMode::Editable;
         }
+        self.tick_eye_comfort(ui.ctx());
         let pal_rev = self.theme.revision();
         if self.last_theme_rev != pal_rev || !ctx_fonts_ready {
             self.theme.apply_style(ui.ctx());
@@ -4402,6 +4448,12 @@ impl AppShell {
                     rects.edit_box = Some(er);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
                     child.set_clip_rect(er);
+                    // egui keeps a tooltip alive under a stationary pointer even after
+                    // Ctrl+I opens a modal. Block the editor, leaving dimming to the backdrop.
+                    if self.any_modal_open() {
+                        child.disable();
+                        child.set_opacity(ui.opacity());
+                    }
                     let edit_tc = self
                         .loaded_timecodes
                         .as_ref()
@@ -5273,6 +5325,7 @@ impl AppShell {
                 self.refresh_hlouis_clean_preview_if_needed();
             }
             let min_size = match active_dlg {
+                ActiveDialog::Preferences => ui_preferences::PREFERENCES_MIN_SIZE,
                 ActiveDialog::Hotkeys => egui::Vec2::new(720.0, 500.0),
                 ActiveDialog::StyleEditor => egui::Vec2::new(600.0, 360.0),
                 ActiveDialog::MkvImport => egui::Vec2::new(480.0, 300.0),

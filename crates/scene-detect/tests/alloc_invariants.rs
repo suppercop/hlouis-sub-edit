@@ -94,7 +94,11 @@ fn push_frame_with_cuts_zero_allocations() {
     let dark = vec![20u8; w * h];
     let bright = vec![220u8; w * h];
 
-    for mode in [DetectionMode::Wwxd, DetectionMode::ScxvidBlockSad] {
+    for mode in [
+        DetectionMode::Wwxd,
+        DetectionMode::ScxvidBlockSad,
+        DetectionMode::Hybrid,
+    ] {
         let mut detector = SceneDetector::new(SceneDetectConfig {
             mode,
             ..SceneDetectConfig::default()

@@ -625,6 +625,39 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
 }
 
 #[test]
+fn quick_timing_batch_never_commits_an_invisible_ass_row() {
+    let times = |shell: &AppShell| {
+        shell
+            .doc
+            .script()
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+            .collect::<Vec<_>>()
+    };
+    // Speech takes 100..900ms. A 0ms or 4ms fallback would be 90..90cs in ASS.
+    for cap in [900, 904, 910] {
+        let mut shell = make_w14_test_shell(2);
+        shell.set_locale(Locale::En);
+        shell.audio.viewport.total_duration_ms = cap;
+        shell.audio.vad_segments = vec![SpeechSegment {
+            start_ms: 110,
+            end_ms: 622,
+        }];
+        shell.doc.set_selection(Some(0), &[0, 1]);
+        let original = times(&shell);
+        shell.execute_command("timing/jump_to_next_speech");
+        if cap == 910 {
+            assert_eq!(times(&shell), [(10, 90), (90, 91)]);
+            shell.doc.undo().expect("single undo");
+        } else {
+            assert_eq!(shell.status_message, "No lines updated.", "cap={cap}");
+        }
+        assert_eq!(times(&shell), original, "cap={cap}");
+        assert!(!shell.doc.can_undo(), "cap={cap}");
+    }
+}
+
+#[test]
 fn quick_timing_jump_to_next_speech_moves_viewport_playhead_and_preselects_uncommitted() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
@@ -3776,6 +3809,80 @@ fn w14_menu_checkbox_and_icon_tick_meet_contrast_on_all_themes() {
 }
 
 #[test]
+fn w21_eye_comfort_ticks_across_midnight_after_apply_and_cancel() {
+    let mut shell = make_w14_test_shell(1);
+    shell.local_now_minutes = Some(23 * 60 + 58);
+    shell.settings.appearance.eye_comfort_from_min = 23 * 60 + 59;
+    shell.settings.appearance.eye_comfort_to_min = 1;
+    let (app, mut h) = build_w12_harness(shell);
+    app.borrow_mut().execute_command("app/options");
+    h.run();
+    h.get_by_label("Interface").click();
+    h.run_steps(8);
+    let schedule = "Schedule Eye Comfort automatically";
+    h.get_by_label(schedule).click();
+    h.run_steps(8);
+    h.get_by_label("Apply").click();
+    h.run_steps(8);
+    h.get_by_label(schedule).click();
+    h.run_steps(8);
+    assert!(
+        app.borrow()
+            .applied_settings()
+            .appearance
+            .eye_comfort_schedule_enabled
+    );
+    assert!(
+        !app.borrow()
+            .settings
+            .appearance
+            .eye_comfort_schedule_enabled
+    );
+    h.get_by_label("Cancel").click();
+    h.run_steps(8);
+    assert_eq!(app.borrow().dialogs.open, None);
+    assert_eq!(app.borrow().theme.spec(), ThemeSpec::Light);
+    let rev = app.borrow().theme.revision();
+    for (minute, active, changes) in [(1439, true, 1), (0, true, 1), (1, false, 2)] {
+        app.borrow_mut().local_now_minutes = Some(minute);
+        h.step();
+        let s = app.borrow();
+        assert_eq!(s.theme.spec().is_eye_comfort(), active, "minute {minute}");
+        assert_eq!(s.theme.revision(), rev + changes);
+        assert_eq!(s.grid.classic_light_colors, !active);
+        assert_eq!(s.settings.appearance.theme_mode, ThemeMode::Light);
+    }
+}
+
+#[test]
+fn w21_eye_comfort_idle_wake_only_for_automatic_themes() {
+    use std::time::Duration;
+
+    let mut shell = make_w14_test_shell(1);
+    shell.local_now_minutes = Some(19 * 60 + 59);
+    shell.settings.appearance.eye_comfort_schedule_enabled = true;
+    let (app, mut h) = build_w12_harness(shell);
+    h.run_steps(12);
+    let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        !delay.is_zero() && delay <= Duration::from_secs(60),
+        "{delay:?}"
+    );
+    let forced = ThemeSpec::EyeComfort {
+        base: BaseTheme::Dark,
+        strength: 73,
+    };
+    app.borrow_mut().set_theme(forced);
+    app.borrow_mut().local_now_minutes = Some(12 * 60);
+    h.run_steps(12);
+    assert_eq!(app.borrow().theme.spec(), forced);
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+}
+
+#[test]
 fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.settings.appearance.theme_mode = settings::ThemeMode::Light;
@@ -6063,13 +6170,49 @@ fn w17_h02_06_save_on_pending_time_and_app_exit() {
 }
 
 #[test]
+fn w21_shift_times_hides_stale_editbox_tooltip() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell = Rc::new(RefCell::new(make_w14_test_shell(1)));
+    let app = Rc::clone(&shell);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            app.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    let italic_tip = |out: &egui::FullOutput| {
+        ui_theme::galley_check::text_galleys(&out.shapes)
+            .iter()
+            .any(|g| g.job.text == r"Italic (\i1)")
+    };
+    h.run();
+    h.get_by_label("Italic").hover();
+    h.run_steps(6);
+    assert!(italic_tip(h.output()));
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::I);
+    h.run_steps(6);
+    assert_eq!(shell.borrow().dialogs.open, Some(ActiveDialog::ShiftTimes));
+    assert!(!italic_tip(h.output()), "tooltip leaked over Shift Times");
+    h.get_by_label("Cancel").click();
+    h.run();
+    h.get_by_label("Italic").hover();
+    h.run_steps(6);
+    assert!(italic_tip(h.output()));
+}
+
+#[test]
 fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
     use egui_kittest::kittest::Queryable as _;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let tmp_dir = tempfile::tempdir().expect("tempdir");
-    let hk_path = tmp_dir.path().join("hotkey.json");
+    let tmp_dir = tempfile::tempdir().expect("create temp dir");
+    // Force an overlong import status even on machines with a short TEMP path.
+    let hk_path = tmp_dir.path().join("W".repeat(100)).with_extension("json");
     std::fs::write(
         &hk_path,
         r#"{"Default":{"subtitle/save":[{"modifiers":["Ctrl","Alt"],"key":"S"}],"grid/tag_cycle_hiding":[{"modifiers":["Ctrl","Alt"],"key":"T"}]}}"#,
@@ -6105,6 +6248,7 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
         .with_accessibility_check(false)
         .build_ui(move |ui| hk_ui.borrow_mut().show(ui, None, None, &ZeroClock));
     hk_h.run();
+    let cancel_before = hk_h.get_by_label("Cancel").rect();
     hk_h.get_by_label("Import Aegisub Hotkeys...").click();
     hk_h.run();
     {
@@ -6121,6 +6265,7 @@ fn w17_h01_10_hotkeys_import_and_cancel_rollback() {
             before_cycle
         );
     }
+    assert_eq!(hk_h.get_by_label("Cancel").rect(), cancel_before);
     hk_h.get_by_label("Cancel").click();
     hk_h.run();
     {

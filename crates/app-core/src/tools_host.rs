@@ -119,7 +119,7 @@ pub(crate) fn open_procedural_audio(app: &mut EditorApp, kind: ProceduralAudioKi
     app.audio_path = None;
     app.shell.audio_tracks.clear();
     app.shell.active_audio_track = None;
-    app.vad_cache.clear();
+    app.reset_source_vad();
     app.rebuild_markers();
     app.sync_audio_selection_after_attach();
     let (key, fallback) = match kind {
