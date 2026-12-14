@@ -928,7 +928,7 @@ impl ActiveDialog {
             Self::StyleEditor => Vec2::new(700.0, 445.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::OpenAutosave => Vec2::new(680.0, 380.0),
-            Self::Properties => Vec2::new(500.0, 520.0),
+            Self::Properties => Vec2::new(500.0, 700.0),
             Self::SelectLines => Vec2::new(360.0, 495.0),
             Self::FrameCheck => Vec2::new(560.0, 380.0),
             Self::UpdateChecker => Vec2::new(480.0, 340.0),

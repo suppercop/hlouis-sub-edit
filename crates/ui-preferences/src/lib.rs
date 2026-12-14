@@ -90,6 +90,9 @@ pub(crate) struct ChromeGalleyCache {
     sidebar: Option<[Arc<Galley>; 6]>,
     general_heading: Option<Arc<Galley>>,
     undo_label: Option<Arc<Galley>>,
+    /// W22 D17: hover hint of the undo row, rebuilt only when the value or locale changes.
+    undo_hint: String,
+    undo_hint_key: Option<(u32, Locale)>,
     undo_memory_label: Option<Arc<Galley>>,
     max_recent_label: Option<Arc<Galley>>,
     autoload_linked_label: Option<Arc<Galley>>,
@@ -172,7 +175,9 @@ impl ChromeGalleyCache {
                 &strong_font,
             ));
             self.undo_label = Some(layout(
-                catalog.get("prefs-undo-levels").unwrap_or("Undo levels:"),
+                catalog
+                    .get("prefs-undo-levels")
+                    .unwrap_or("Minimum undo steps:"),
                 &body_font,
             ));
             self.undo_memory_label = Some(layout(
@@ -1467,6 +1472,21 @@ fn show_prefs_footer_strip(
     clicked
 }
 
+/// Marks a widget completely outside its vertical scroll viewport as hidden with zero-area bounds
+/// in AccessKit so off-screen scrolled controls never report coordinates over the pinned dialog
+/// footer or outside the dialog frame (W22 G2). Horizontal overflow and visible controls are
+/// left untouched.
+#[inline]
+pub(crate) fn clip_offscreen_scroll_a11y(ui: &Ui, resp: &egui::Response) {
+    let clip = ui.clip_rect();
+    if resp.rect.max.y <= clip.min.y || resp.rect.min.y >= clip.max.y {
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_hidden();
+            node.set_bounds(egui::accesskit::Rect::default());
+        });
+    }
+}
+
 /// Renders a cached checkbox directly without `WidgetText` overhead.
 pub(crate) fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
     let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
@@ -1501,6 +1521,9 @@ pub(crate) fn fast_checkbox_a11y(
                 galley.text(),
             )
         });
+        if has_accesskit {
+            clip_offscreen_scroll_a11y(ui, &resp);
+        }
     }
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
@@ -2205,6 +2228,7 @@ pub(crate) fn show_labeled_cached_drag<T: egui::emath::Numeric>(
             }
             builder.set_value(num_galley.text());
         });
+        clip_offscreen_scroll_a11y(ui, &box_resp);
     }
 
     if ui.is_rect_visible(row_rect) {
@@ -2366,6 +2390,8 @@ enum GenCell<'a> {
         min_f64: f64,
         max_f64: f64,
         enabled: bool,
+        /// Hover hint on the label (W22 D17), `None` for most rows.
+        hint: Option<&'a str>,
     },
     LinkedCombo {
         label: Option<&'a Arc<Galley>>,
@@ -2660,6 +2686,33 @@ fn paint_gen_combo(
         [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.5, cy - 1.5)],
         chevron_stroke,
     );
+}
+
+/// Shows the hover hint of every Drag row that has one, over its label (W22 D17).
+fn show_gen_drag_hints<const ROWS: usize>(
+    ui: &Ui,
+    grid: &[[GenCell<'_>; 2]; ROWS],
+    origin_of: impl Fn(usize, usize) -> egui::Pos2,
+    interact_h: f32,
+) {
+    for (r, row) in grid.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if let GenCell::Drag {
+                slot,
+                label: Some(lbl),
+                hint: Some(hint),
+                ..
+            } = cell
+            {
+                let origin = origin_of(r, c);
+                let sz = lbl.size();
+                let y = origin.y + ((interact_h.max(sz.y) - sz.y) * 0.5).floor();
+                let rect = egui::Rect::from_min_size(egui::pos2(origin.x, y), sz);
+                let id = ui.scope_id().with(("pref_drag_hint", *slot));
+                ui.interact(rect, id, Sense::hover()).on_hover_text(*hint);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3068,6 +3121,12 @@ fn show_two_col_general_group<const ROWS: usize>(
                 }
             }
         }
+        show_gen_drag_hints(
+            ui,
+            &grid,
+            |r, c| cell_origin(outer_rect.min, r, c),
+            interact_sz.y,
+        );
         return;
     }
 
@@ -3138,6 +3197,7 @@ fn show_two_col_general_group<const ROWS: usize>(
                     min_f64,
                     max_f64,
                     enabled,
+                    ..
                 } => {
                     let eff_en = *enabled && outer_enabled;
                     let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
@@ -3427,6 +3487,12 @@ fn show_two_col_general_group<const ROWS: usize>(
             }
         }
     }
+    show_gen_drag_hints(
+        ui,
+        &grid,
+        |r, c| cell_origin(outer_rect.min, r, c),
+        interact_sz.y,
+    );
     if has_accesskit
         && let Some(title_g) = title_galley
         && !title_g.text().is_empty()
@@ -3477,11 +3543,27 @@ fn show_general_page(
             (None, None)
         };
 
+    // W22 D17: "Minimum undo steps" hint with the current value; formatted only when the
+    // value or the locale changes, so idle frames stay allocation-free.
+    let undo_key = (settings.general.undo_levels, catalog.locale());
+    if state.chrome_cache.undo_hint_key != Some(undo_key) {
+        let n = settings.general.undo_levels.to_string();
+        let hint = &mut state.chrome_cache.undo_hint;
+        if !catalog.format_into("prefs-undo-levels-hint", &[("count", &n)], hint) {
+            hint.clear();
+            hint.push_str("Always keeps at least ");
+            hint.push_str(&n);
+            hint.push_str(" steps; keeps more while within the memory limit.");
+        }
+        state.chrome_cache.undo_hint_key = Some(undo_key);
+    }
+
     let ChromeGalleyCache {
         ref mut num_galleys,
         ref mut shapes_buf,
         ref general_heading,
         ref undo_label,
+        ref undo_hint,
         ref undo_memory_label,
         ref max_recent_label,
         ref autoload_linked_label,
@@ -3567,6 +3649,7 @@ fn show_general_page(
                 min_f64: 10.0,
                 max_f64: 10_000.0,
                 enabled: true,
+                hint: Some(undo_hint.as_str()),
             },
             GenCell::Drag {
                 slot: 1,
@@ -3576,6 +3659,7 @@ fn show_general_page(
                 min_f64: 16.0,
                 max_f64: 4096.0,
                 enabled: true,
+                hint: None,
             },
         ],
         [
@@ -3587,6 +3671,7 @@ fn show_general_page(
                 min_f64: f64::from(MIN_RECENT_FILES),
                 max_f64: f64::from(MAX_RECENT_FILES),
                 enabled: true,
+                hint: None,
             },
             GenCell::LinkedCombo {
                 label: autoload_linked_label.as_ref(),
@@ -3654,6 +3739,7 @@ fn show_general_page(
                 min_f64: f64::from(MIN_AUTOSAVE_INTERVAL_SECS),
                 max_f64: f64::from(MAX_AUTOSAVE_INTERVAL_SECS),
                 enabled: interval_en,
+                hint: None,
             },
         ],
         [
@@ -3665,6 +3751,7 @@ fn show_general_page(
                 min_f64: f64::from(MIN_AUTOSAVE_KEEP),
                 max_f64: f64::from(MAX_AUTOSAVE_KEEP),
                 enabled: as_en,
+                hint: None,
             },
             GenCell::Drag {
                 slot: 5,
@@ -3674,6 +3761,7 @@ fn show_general_page(
                 min_f64: 0.0,
                 max_f64: f64::from(MAX_AUTOSAVE_AGE_DAYS),
                 enabled: as_en,
+                hint: None,
             },
         ],
         [
@@ -4068,6 +4156,7 @@ pub(crate) fn show_cached_tint_row(
     chk_resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), active, label.text())
     });
+    clip_offscreen_scroll_a11y(ui, &chk_resp);
     if chk_resp.clicked() {
         active = !active;
         *color_opt = if active { Some(default_rgba) } else { None };
@@ -4075,6 +4164,7 @@ pub(crate) fn show_cached_tint_row(
 
     let swatch_id = ui.scope_id().with(("pref_tint_swatch", id_salt));
     let swatch_resp = ui.interact(swatch_rect, swatch_id, Sense::click());
+    clip_offscreen_scroll_a11y(ui, &swatch_resp);
     let reset_id = ui.scope_id().with(("pref_tint_reset", id_salt));
     let reset_resp = ui.interact(
         reset_rect,
@@ -4087,6 +4177,7 @@ pub(crate) fn show_cached_tint_row(
     );
     reset_resp
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, active, reset_lbl.text()));
+    clip_offscreen_scroll_a11y(ui, &reset_resp);
     if active && reset_resp.clicked() {
         *color_opt = None;
         active = false;
@@ -4394,7 +4485,7 @@ mod tests {
 
         // 1. Verify all 4 numeric fields are exposed to AccessKit with their labels & values.
         let expected_fields = [
-            ("Undo levels:", 200.0_f64, 10.0_f64, 10_000.0_f64),
+            ("Minimum undo steps:", 200.0_f64, 10.0_f64, 10_000.0_f64),
             ("Max recent files:", 10.0, 1.0, 64.0),
             ("Autosave interval (seconds):", 30.0, 5.0, 3600.0),
             ("Keep versions per file:", 10.0, 1.0, 200.0),
@@ -4413,7 +4504,7 @@ mod tests {
 
         // 2. Edit each field via click + type + Enter (direct click without prior hover).
         let edits = [
-            ("Undo levels:", "350", 350_u64),
+            ("Minimum undo steps:", "350", 350_u64),
             ("Max recent files:", "22", 22_u64),
             ("Autosave interval (seconds):", "120", 120_u64),
             ("Keep versions per file:", "15", 15_u64),
@@ -4453,7 +4544,7 @@ mod tests {
 
         // 3. Edit each field via Up / Down arrow keys.
         for label in [
-            "Undo levels:",
+            "Minimum undo steps:",
             "Max recent files:",
             "Autosave interval (seconds):",
             "Keep versions per file:",
@@ -4494,7 +4585,7 @@ mod tests {
 
         // 4. Edit each field via mouse drag.
         for label in [
-            "Undo levels:",
+            "Minimum undo steps:",
             "Max recent files:",
             "Autosave interval (seconds):",
             "Keep versions per file:",
@@ -4563,7 +4654,7 @@ mod tests {
 
         assert_eq!(
             harness2
-                .get_by_label("Undo levels:")
+                .get_by_label("Minimum undo steps:")
                 .accesskit_node()
                 .numeric_value(),
             Some(f64::from(expected_undo))
@@ -4667,7 +4758,7 @@ mod tests {
         let mut val_native: u32 = 200;
         let mut out_native = ctx_native.run_ui(raw(), |ui| {
             ui.horizontal(|ui| {
-                let lbl = ui.label("Undo levels:");
+                let lbl = ui.label("Minimum undo steps:");
                 ui.add(egui::DragValue::new(&mut val_native).range(10..=10_000))
                     .labelled_by(lbl.id);
             });
@@ -6744,5 +6835,58 @@ mod tests {
             ThemeSpec::Dark,
             "0-conflict Aegisub config import must call apply_live_theme"
         );
+    }
+
+    /// W22 D17: the undo row is labelled as a minimum, and hovering the label shows the hint
+    /// with the current value (EN and VI). The setting itself is unchanged.
+    #[test]
+    fn w22_d17_undo_row_label_and_hover_hint_show_the_minimum() {
+        use egui_kittest::kittest::Queryable;
+        for (loc, label, hint) in [
+            (
+                Locale::En,
+                "Minimum undo steps:",
+                "Always keeps at least 123 steps; keeps more while within the memory limit.",
+            ),
+            (
+                Locale::Vi,
+                "Số bước Undo tối thiểu:",
+                "Luôn giữ ít nhất 123 bước; nếu còn trong giới hạn bộ nhớ thì giữ thêm.",
+            ),
+        ] {
+            let settings = std::rc::Rc::new(std::cell::RefCell::new(AppSettings::default()));
+            settings.borrow_mut().general.undo_levels = 123;
+            let mut state = PreferencesDialogState::default();
+            let mut theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+            let mut cmds = CommandRegistry::new_default();
+            let cat = Catalog::for_locale(loc);
+            let s_ui = std::rc::Rc::clone(&settings);
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(720.0, 520.0))
+                .build_ui(move |ui| {
+                    ui.ctx()
+                        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                    ui.ctx()
+                        .global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+                    let mut s = s_ui.borrow_mut();
+                    let _ = show_preferences_dialog(
+                        ui, &mut state, &mut s, &mut theme, &mut cmds, &cat,
+                    );
+                });
+            harness.run();
+            assert!(
+                harness.query_by_label(hint).is_none(),
+                "{loc:?}: hint before hover"
+            );
+            // The value box is labelled by the label painted just left of it.
+            let value_box = harness.get_by_label(label).rect();
+            harness.hover_at(egui::pos2(value_box.left() - 12.0, value_box.center().y));
+            harness.run_steps(6);
+            assert!(
+                harness.query_by_label(hint).is_some(),
+                "{loc:?}: hovering {label:?} must show {hint:?}"
+            );
+            assert_eq!(settings.borrow().general.undo_levels, 123);
+        }
     }
 }

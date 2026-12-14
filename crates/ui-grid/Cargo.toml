@@ -27,3 +27,7 @@ egui_kittest = "0.38.0"
 [[bench]]
 name = "ui_grid"
 harness = false
+
+[[bench]]
+name = "ui_grid_w22"
+harness = false

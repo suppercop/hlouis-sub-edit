@@ -4836,3 +4836,79 @@ fn n25_fold_badge_clips_shortens_and_reserves_text_clip_across_widths() {
         "N25(2): collapsed fold row text clip_right ({t_clip_r}) must reserve pill width (pill_left={p_left})"
     );
 }
+
+/// W22 D19: a Style name wider than its column ends in "…" inside the cell (Aegisub's grid
+/// does the same); before W22 it was cut mid-letter at the column edge with no marker.
+#[test]
+fn w22_d19_cut_style_name_ends_in_ellipsis_inside_the_cell() {
+    fn walk(clip: Rect, shape: &Shape, out: &mut Vec<(Rect, egui::epaint::TextShape)>) {
+        match shape {
+            Shape::Text(ts) => out.push((clip, ts.clone())),
+            Shape::Vec(v) => {
+                for s in v {
+                    walk(clip, s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let long = "TieuDe Dai Ten Kieu Rat Dai Rat Rat Dai Nua Cho Chac";
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    let mut ev = AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "hello");
+    ev.set_style(long.to_owned());
+    sec.insert_event(0, ev);
+    let mut state = SubtitleGridState {
+        row_height: 20.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 300.0));
+    let mut out = None;
+    for _ in 0..4 {
+        out = Some(run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat).0);
+    }
+    let out = out.expect("frame");
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        walk(cs.clip_rect, &cs.shape, &mut texts);
+    }
+    // The Style header gives the column's left edge; the Text header its right edge.
+    let header_x = |name: &str| {
+        texts
+            .iter()
+            .find(|(_, t)| t.galley.text() == name)
+            .map_or_else(
+                || panic!("header {name:?} painted"),
+                |(_, t)| t.visual_bounding_rect().left(),
+            )
+    };
+    let (style_left, text_left) = (header_x("Style"), header_x("Text"));
+    let (clip, cell) = texts
+        .iter()
+        .find(|(_, t)| t.galley.text() == long)
+        .cloned()
+        .expect("style cell text painted");
+    let shown: String = cell
+        .galley
+        .rows
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+        .collect();
+    assert!(
+        shown.ends_with('\u{2026}') && shown.len() < long.len(),
+        "a cut style name must end in \u{2026}: shown {shown:?}"
+    );
+    let r = cell.visual_bounding_rect();
+    assert!(
+        r.left() >= style_left - 6.0 && r.right() <= text_left - 2.0,
+        "cut name {r:?} must stay inside the Style cell ({style_left}..{text_left}), clip {clip:?}"
+    );
+    assert_eq!(cell.galley.rows.len(), 1, "the cut name stays on one line");
+}

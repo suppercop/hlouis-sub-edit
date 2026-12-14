@@ -31,7 +31,7 @@ Source: owner's Aegisub 3.5.1 `config.json` / `hotkey.json`, tuned to look like 
 - Aegisub defaults, including Medusa keys and: ←/→ one frame, Shift+←/→ keyframe, Ctrl+←/→ line boundaries, Alt+←/→ large jump.
 
 ## Autosave / undo
-- Autosave every 60 s and after each change, backups on, 50 undo levels.
+- Autosave every 60 s and after each change, backups on, at least 50 undo steps (more are kept while within the undo memory budget).
 
 ## Panel layout (from owner's screenshot)
 (The reference screenshot was removed before the repo went public because it contained a frame from a commercial episode; the layout is described below.)

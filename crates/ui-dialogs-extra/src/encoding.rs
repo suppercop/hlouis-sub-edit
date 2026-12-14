@@ -328,6 +328,8 @@ fn show_encoding_list_and_preview(
     state: &mut ChooseEncodingState,
     catalog: &Catalog,
     just_opened: bool,
+    list_h: f32,
+    preview_h: f32,
 ) -> bool {
     let mut double_clicked = false;
     let enc_hdr = catalog
@@ -350,42 +352,59 @@ fn show_encoding_list_and_preview(
         changed = true;
     }
 
+    // Virtualise the 58-entry list with `show_rows` so only visible rows are laid out and
+    // off-screen rows never poke past the dialog edge in AccessKit (W22 G2).
+    let row_h = ui
+        .text_style_height(&egui::TextStyle::Button)
+        .max(ui.spacing().interact_size.y);
+    let step_y = row_h + ui.spacing().item_spacing.y;
+
     crate::hud::cyber_well_visuals(ui, |ui| {
-        ScrollArea::vertical()
+        let mut scroll = ScrollArea::vertical()
             .id_salt("hlouis_choose_encoding_list")
             .animated(false)
-            .min_scrolled_height(185.0)
-            .max_height(195.0)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for (idx, &(code, label)) in ENCODING_CHOICES.iter().enumerate() {
-                    let disp = if code.eq_ignore_ascii_case("Local") {
-                        catalog.get("dlg-encoding-local").unwrap_or(label)
-                    } else {
-                        label
-                    };
-                    let selected = idx == next_idx;
-                    let resp = ui.selectable_label(selected, disp);
-                    if ui.is_enabled() && (just_opened || moved_by_key) && selected {
-                        resp.request_focus();
-                    }
-                    if resp.gained_focus() || (moved_by_key && selected) {
-                        resp.scroll_to_me(Some(Align::Center));
-                    }
-                    if resp.clicked() && !ui.input(|i| i.key_pressed(Key::Enter)) {
-                        resp.request_focus();
-                        if !selected {
-                            code.clone_into(&mut state.selected_encoding);
-                            changed = true;
-                        }
-                    }
-                    if resp.double_clicked() {
+            .min_scrolled_height(list_h)
+            .max_height(list_h);
+        if moved_by_key || just_opened {
+            #[allow(clippy::cast_precision_loss)]
+            let target = (next_idx as f32 * step_y - (list_h - row_h) * 0.5).max(0.0);
+            scroll = scroll.vertical_scroll_offset(target);
+        }
+        scroll.show_rows(ui, row_h, count, |ui, row_range| {
+            ui.set_min_width(ui.available_width());
+            for idx in row_range {
+                let Some(&(code, label)) = ENCODING_CHOICES.get(idx) else {
+                    continue;
+                };
+                let disp = if code.eq_ignore_ascii_case("Local") {
+                    catalog.get("dlg-encoding-local").unwrap_or(label)
+                } else {
+                    label
+                };
+                let selected = idx == next_idx;
+                let resp = ui.add(
+                    egui::Button::selectable(selected, disp).min_size(egui::Vec2::new(0.0, row_h)),
+                );
+                if ui.is_enabled() && (just_opened || moved_by_key) && selected {
+                    resp.request_focus();
+                }
+                if resp.gained_focus() || (moved_by_key && selected) {
+                    resp.scroll_to_me(Some(Align::Center));
+                }
+                if resp.clicked() && !ui.input(|i| i.key_pressed(Key::Enter)) {
+                    resp.request_focus();
+                    if !selected {
                         code.clone_into(&mut state.selected_encoding);
                         changed = true;
-                        double_clicked = true;
                     }
                 }
-            });
+                if resp.double_clicked() {
+                    code.clone_into(&mut state.selected_encoding);
+                    changed = true;
+                    double_clicked = true;
+                }
+            }
+        });
     });
 
     if changed {
@@ -401,8 +420,8 @@ fn show_encoding_list_and_preview(
     crate::hud::cyber_well_visuals(ui, |ui| {
         ScrollArea::both()
             .id_salt("hlouis_choose_encoding_preview")
-            .min_scrolled_height(72.0)
-            .max_height(96.0)
+            .min_scrolled_height(preview_h)
+            .max_height(preview_h)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for line in &state.preview_lines {
@@ -436,6 +455,28 @@ fn show_encoding_warning_slot(
             );
         }
     });
+}
+
+fn encoding_scroll_heights(ui: &Ui, body_top: f32) -> (f32, f32) {
+    // W22 G2: inside a modal window, adapt the encoding list and preview heights to the
+    // available client height so the dialog and its OK / Cancel footer always fit inside small
+    // windows (725x485 / 840x520) without overflowing or forcing outer dialog scroll.
+    let header_used = (ui.cursor().top() - body_top).max(0.0);
+    let area = ui.ctx().memory(|m| m.area_rect(ui.layer_id().id));
+    if let Some(area) = area
+        && ui.layer_id().order == egui::Order::Foreground
+    {
+        let chrome_above = (body_top - area.top()).clamp(30.0, 60.0);
+        let max_win_h =
+            ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).y;
+        // 2 section headers & well chrome (~68) + warning slot (18) + footer (~44) + spacing (~42).
+        let avail_scroll = (max_win_h - (chrome_above + 12.0) - header_used - 172.0).max(112.0);
+        let lh = (avail_scroll * 0.70).clamp(72.0, 190.0);
+        let ph = (avail_scroll - lh).clamp(40.0, 84.0);
+        (lh, ph)
+    } else {
+        (190.0, 84.0)
+    }
 }
 
 /// Renders the "Choose Encoding" dialog into `ui`.
@@ -476,6 +517,7 @@ pub fn show_choose_encoding(
     ) {
         header = format!("Uncertain character encoding for '{file_name}'.");
     }
+    let body_top = ui.cursor().top();
     crate::hud::cyber_card_visuals(ui, "", |ui| {
         ui.label(RichText::new(header).strong());
         let mut guess = String::new();
@@ -490,12 +532,15 @@ pub fn show_choose_encoding(
     });
     ui.add_space(4.0);
 
+    let (list_h, preview_h) = encoding_scroll_heights(ui, body_top);
+
     let lossy_id = ui.make_persistent_id("hlouis_choose_encoding_lossy_confirm");
     if just_opened {
         ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
     }
 
-    let double_clicked = show_encoding_list_and_preview(ui, state, catalog, just_opened);
+    let double_clicked =
+        show_encoding_list_and_preview(ui, state, catalog, just_opened, list_h, preview_h);
     let lossy_pending = ui
         .ctx()
         .data(|d| d.get_temp::<String>(lossy_id))

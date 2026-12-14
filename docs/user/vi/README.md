@@ -12,4 +12,4 @@ Chào mừng đến với **HLouis Sub Edit** — trình biên tập phụ đề
 ## Mục lục
 
 - [Chỉnh sửa, Timing, Video/Audio & Công cụ](editing-and-timing.md)
-- [Karaoke Templater, Giao diện Bảo vệ mắt & Phím tắt (gồm Medusa)](karaoke-themes-hotkeys.md)
+- [Karaoke Templater, Chủ đề, Bảo vệ mắt & Phím tắt (gồm Medusa)](karaoke-themes-hotkeys.md)

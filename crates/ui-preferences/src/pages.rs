@@ -59,7 +59,7 @@ fn cyber_card_group_box_galley<R>(
     }
     let result = add_contents(&mut child_ui);
     let used = child_ui.min_rect();
-    let outer_w = if ui.layout().cross_justify() && avail.right().is_finite() {
+    let outer_w = if !ui.is_sizing_pass() && avail.right().is_finite() {
         avail.width().max(used.width() + 16.0)
     } else {
         used.width() + 16.0
@@ -432,30 +432,34 @@ pub(crate) fn show_audio_page(
         .get("prefs-audio-section-overlays")
         .unwrap_or("Timeline Overlays");
     two_col_group(ui, palette, sec_overlays, |left, right| {
-        left.checkbox(
+        let r1 = left.checkbox(
             &mut settings.audio.draw_keyframes_dialogue,
             catalog
                 .get("prefs-audio-draw-kf-dialogue")
                 .unwrap_or("Draw keyframes in dialogue mode"),
         );
-        right.checkbox(
+        crate::clip_offscreen_scroll_a11y(left, &r1);
+        let r2 = right.checkbox(
             &mut settings.audio.draw_keyframes_karaoke,
             catalog
                 .get("prefs-audio-draw-kf-karaoke")
                 .unwrap_or("Draw keyframes in karaoke mode"),
         );
-        left.checkbox(
+        crate::clip_offscreen_scroll_a11y(right, &r2);
+        let r3 = left.checkbox(
             &mut settings.audio.draw_cursor_time,
             catalog
                 .get("prefs-audio-draw-cursor-time")
                 .unwrap_or("Draw cursor time label"),
         );
-        right.checkbox(
+        crate::clip_offscreen_scroll_a11y(left, &r3);
+        let r4 = right.checkbox(
             &mut settings.audio.draw_video_position,
             catalog
                 .get("prefs-audio-draw-video-pos")
                 .unwrap_or("Draw current video frame position"),
         );
+        crate::clip_offscreen_scroll_a11y(right, &r4);
     });
 }
 
@@ -1009,7 +1013,7 @@ fn show_cached_closed_combo(
     selected_galley: &Arc<Galley>,
     max_box_w: f32,
     has_accesskit: bool,
-    popup_content: impl FnOnce(&mut Ui),
+    popup_content: impl FnOnce(&mut Ui, f32),
 ) {
     let pad = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
@@ -1051,6 +1055,9 @@ fn show_cached_closed_combo(
                 selected_galley.text(),
             )
         });
+        if has_accesskit {
+            crate::clip_offscreen_scroll_a11y(ui, &resp);
+        }
     }
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
@@ -1089,10 +1096,22 @@ fn show_cached_closed_combo(
             st,
         );
     }
+    // Keep the combo popup below the app's caption bar (`client_rect`) by opening on the side
+    // with more room and capping the inner scroll list to fit that side (W22 G2).
+    let client = ui_theme::modal::client_rect(ui.ctx());
+    let room_below = (client.max.y - box_rect.max.y - 16.0).max(0.0);
+    let room_above = (box_rect.min.y - client.min.y - 16.0).max(0.0);
+    let (popup_align, max_popup_h) = if room_below >= room_above {
+        (egui::RectAlign::BOTTOM_START, room_below.clamp(80.0, 240.0))
+    } else {
+        (egui::RectAlign::TOP_START, room_above.clamp(80.0, 240.0))
+    };
     Popup::menu(&resp)
         .id(popup_id)
+        .align(popup_align)
+        .align_alternatives(&[])
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(popup_content);
+        .show(|ui| popup_content(ui, max_popup_h));
 }
 
 enum IfaceCell<'a> {
@@ -2716,8 +2735,6 @@ pub(crate) fn show_interface_page(
         return;
     }
 
-    // Reserve two 326 pt columns, their 12 pt gutter and 8 pt card padding on each side.
-    let compact = ui.available_width() < 680.0;
     let Some(mut cache) = state.chrome_cache.interface.take() else {
         return;
     };
@@ -2792,9 +2809,26 @@ pub(crate) fn show_interface_page(
     let col_gap = 12.0_f32;
     cyber_card_group_box_galley(ui, &active_pal, Some(&eb_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
-        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
-        let mut cols = FormColumns::new(ui, (!compact).then_some(col_w));
-        let col_w = if compact { inner_w } else { col_w };
+        let spacing = ui.spacing();
+        let chk_extra = spacing.icon_width + spacing.icon_spacing;
+        let gap_x = spacing.item_spacing.x;
+        let pad_x = spacing.button_padding.x;
+        let eb_combo_req = (eb_face_galley.size().x + pad_x * 2.0 + 18.0).max(90.0);
+        let left_req = (chk_extra + cache.call_tips.size().x)
+            .max(chk_extra + cache.shift_enter_soft.size().x)
+            .max(chk_extra + cache.skip_ws_trans.size().x)
+            .max(cache.editbox_font_lbl.size().x + gap_x + eb_combo_req);
+        let right_req = (chk_extra + cache.overwrite_time.size().x)
+            .max(chk_extra + cache.syntax_hl.size().x)
+            .max(cache.editbox_font_size_lbl.size().x + gap_x + 48.0);
+        let split =
+            (!ui.is_sizing_pass() && left_req + col_gap + right_req <= inner_w).then(|| {
+                ((inner_w - col_gap) * 0.5)
+                    .max(left_req)
+                    .min(inner_w - col_gap - right_req)
+            });
+        let mut cols = FormColumns::new(ui, split);
+        let col_w = split.unwrap_or(inner_w);
         fast_checkbox(
             &mut cols.left,
             &mut settings.interface.enable_call_tips,
@@ -2827,11 +2861,11 @@ pub(crate) fn show_interface_page(
             &eb_face_galley,
             (col_w - cache.editbox_font_lbl.size().x - 8.0).max(90.0),
             has_accesskit,
-            |ui| {
+            |ui, max_h| {
                 let families = installed_system_font_families();
                 ScrollArea::vertical()
                     .id_salt("prefs_eb_font_scroll")
-                    .max_height(240.0)
+                    .max_height(max_h)
                     .show(ui, |ui| {
                         for fam in &families {
                             let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
@@ -2886,8 +2920,21 @@ pub(crate) fn show_interface_page(
     let cps_title = Arc::clone(&cache.cps_group);
     cyber_card_group_box_galley(ui, &active_pal, Some(&cps_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
-        let col_w = ((inner_w - col_gap) * 0.5).max(120.0);
-        let mut cols = FormColumns::new(ui, (!compact).then_some(col_w));
+        let spacing = ui.spacing();
+        let chk_extra = spacing.icon_width + spacing.icon_spacing;
+        let gap_x = spacing.item_spacing.x;
+        let left_req =
+            (cache.max_chars_lbl.size().x + gap_x + 48.0).max(chk_extra + cache.ignore_ws.size().x);
+        let right_req =
+            (cache.cps_pair_lbl.size().x + gap_x * 3.0 + cache.cps_slash.size().x + 96.0)
+                .max(chk_extra + cache.ignore_punct.size().x);
+        let split =
+            (!ui.is_sizing_pass() && left_req + col_gap + right_req <= inner_w).then(|| {
+                ((inner_w - col_gap) * 0.5)
+                    .max(left_req)
+                    .min(inner_w - col_gap - right_req)
+            });
+        let mut cols = FormColumns::new(ui, split);
         let v_chars = u64::from(settings.interface.max_chars_per_line);
         show_labeled_cached_drag(
             &mut cols.left,
@@ -2967,19 +3014,57 @@ pub(crate) fn show_interface_page(
     };
     cyber_card_group_box_galley(ui, &active_pal, Some(&grid_title), has_accesskit, |ui| {
         let inner_w = ui.available_width().max(280.0);
+        let spacing = ui.spacing();
+        let chk_extra = spacing.icon_width + spacing.icon_spacing;
+        let gap_x = spacing.item_spacing.x;
+        let pad_x = spacing.button_padding.x;
+        let drag_w = spacing.interact_size.x.max(24.0);
+        let marker_w =
+            (cache.marker_galleys[marker_idx].size().x + pad_x * 2.0 + 14.0).clamp(76.0, 135.0);
+        let tint0_w = chk_extra
+            + cache.header_tint_lbl.size().x
+            + gap_x
+            + 28.0
+            + gap_x
+            + (cache.reset_btn.size().x + pad_x * 2.0);
+        let left_req = (chk_extra + cache.highlight_visible.size().x)
+            .max(cache.hidden_marker_lbl.size().x + gap_x + marker_w)
+            .max(tint0_w);
+        let tint1_w = chk_extra
+            + cache.linenum_tint_lbl.size().x
+            + gap_x
+            + 28.0
+            + gap_x
+            + (cache.reset_btn.size().x + pad_x * 2.0);
+        let grid_font_min = cache.grid_font_lbl.size().x
+            + gap_x
+            + (grid_face_galley.size().x + pad_x * 2.0 + 18.0).max(90.0)
+            + gap_x
+            + cache.grid_size_lbl.size().x
+            + gap_x
+            + 48.0;
+        let right_req = (chk_extra + cache.hide_karaoke_markers.size().x)
+            .max(grid_font_min)
+            .max(tint1_w);
         let (col0_w, _, gr_max_w) = grid_font_col_split(
             inner_w,
             col_gap,
-            ui.spacing(),
+            spacing,
             &cache,
             marker_idx,
             &grid_face_galley,
         );
-        let mut cols = FormColumns::new(ui, (!compact).then_some(col0_w));
-        let gr_max_w = if compact {
-            inner_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 70.0
+        let split = (!ui.is_sizing_pass() && left_req + col_gap + right_req <= inner_w)
+            .then(|| col0_w.max(left_req).min(inner_w - col_gap - right_req));
+        let mut cols = FormColumns::new(ui, split);
+        let gr_max_w = if let Some(c0) = split {
+            let col1_w = (inner_w - col_gap - c0).max(120.0);
+            let overhead = gap_x * 3.0 + drag_w;
+            (col1_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - overhead)
+                .max(85.0)
+                .min(gr_max_w.max(85.0))
         } else {
-            gr_max_w
+            (inner_w - cache.grid_font_lbl.size().x - cache.grid_size_lbl.size().x - 70.0).max(85.0)
         };
         fast_checkbox(
             &mut cols.left,
@@ -3001,7 +3086,7 @@ pub(crate) fn show_interface_page(
             &marker_sel,
             135.0,
             has_accesskit,
-            |ui| {
+            |ui, _max_h| {
                 for (i, m) in [
                     HiddenTagMarker::AegisubCircle,
                     HiddenTagMarker::SmallDot,
@@ -3033,11 +3118,11 @@ pub(crate) fn show_interface_page(
                 &grid_face_galley,
                 gr_max_w,
                 has_accesskit,
-                |ui| {
+                |ui, max_h| {
                     let families = installed_system_font_families();
                     ScrollArea::vertical()
                         .id_salt("prefs_grid_font_scroll")
-                        .max_height(240.0)
+                        .max_height(max_h)
                         .show(ui, |ui| {
                             for fam in &families {
                                 let shown = if fam.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
@@ -3767,14 +3852,23 @@ pub(crate) fn show_advanced_page(
                     .id
                 };
                 let field_w = (ui.available_width() - browse_w - gap).max(min_field_w.min(116.0));
-                ui.add(
-                    egui::TextEdit::singleline(field)
-                        .id_salt(salt)
-                        .desired_width(field_w),
-                )
-                .labelled_by(lbl_id)
-                .on_hover_text(field.as_str());
-                if ui.push_id(salt, |ui| ui.button(browse_lbl)).inner.clicked()
+                let resp = ui
+                    .add(
+                        egui::TextEdit::singleline(field)
+                            .id_salt(salt)
+                            .desired_width(field_w),
+                    )
+                    .labelled_by(lbl_id);
+                crate::clip_offscreen_scroll_a11y(ui, &resp);
+                // W22 D13: the full path as a tooltip only when the field cuts it. A tooltip
+                // that repeated a fully visible path only covered the row below.
+                let inner_w = resp.rect.width() - 2.0 * ui.spacing().button_padding.x;
+                if !field.is_empty() && text_w(ui, field.as_str()) > inner_w {
+                    resp.on_hover_text(field.as_str());
+                }
+                let browse_resp = ui.push_id(salt, |ui| ui.button(browse_lbl)).inner;
+                crate::clip_offscreen_scroll_a11y(ui, &browse_resp);
+                if browse_resp.clicked()
                     && let Some(folder) = pick_folder(state, lbl_str)
                 {
                     *field = folder.display().to_string();

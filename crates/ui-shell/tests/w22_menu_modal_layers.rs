@@ -414,6 +414,42 @@ fn w22_d15_open_preferences_recentres_after_maximise() {
     );
 }
 
+/// W22 D13: Preferences > Advanced. Hovering a folder field whose path is fully visible shows
+/// no tooltip (it only repeated the path and covered the row below); a path the field cuts
+/// still shows the full path.
+#[test]
+fn w22_d13_folder_tooltip_only_when_the_path_is_cut() {
+    let long_path = format!("C:/{}", "very_long_folder_name/".repeat(24));
+    for (path, want_tooltip) in [("C:/subs/backup", false), (long_path.as_str(), true)] {
+        let mut rig = rig(Locale::En, Vec2::new(1280.0, 800.0), 1.0);
+        rig.shell.borrow_mut().settings.paths.autobackup_dir = path.to_owned();
+        rig.shell.borrow_mut().execute_command("app/options");
+        rig.harness.run_steps(8);
+        let advanced = label(&rig, "prefs-page-advanced");
+        rig.harness
+            .query_all_by_label(&advanced)
+            .last()
+            .expect("Advanced page")
+            .click();
+        rig.harness.run_steps(8);
+        let field = rig
+            .harness
+            .query_all_by_value(path)
+            .last()
+            .map(|n| n.rect())
+            .expect("autobackup folder field");
+        for _ in 0..60 {
+            rig.harness.hover_at(field.center());
+            rig.harness.step();
+        }
+        let shown = visible_orders(&rig.harness, Order::Tooltip) > 0;
+        assert_eq!(
+            shown, want_tooltip,
+            "path {path:?}: tooltip shown = {shown}, field {field:?}"
+        );
+    }
+}
+
 /// W22 review: the scroll area that keeps menus and modal bodies inside a short window must
 /// not eat clicks. A large window: the Video menu is full height (egui's 400 pt first-pass
 /// area size must not stick) and the Style Editor holds still, so OK takes the click. A small

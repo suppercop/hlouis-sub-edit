@@ -165,6 +165,7 @@ dlg-props-resolution = Resolution:
 dlg-props-wrap-style = Wrap style:
 dlg-props-scaled-border = Scale Border and Shadow
 dlg-props-ycbcr = YCbCr Matrix:
+dlg-props-ycbcr-none = None
 prefs-title = Preferences
 prefs-page-general = General
 prefs-page-appearance = Appearance & Eye Comfort
@@ -480,7 +481,8 @@ dlg-props-section-options = Options
 
 # W6 File menu (coordinator: keys used by the new dialogs)
 dlg-unsaved-message = The current subtitle file has unsaved changes. Save changes before continuing?
-prefs-undo-levels = Undo levels:
+prefs-undo-levels = Minimum undo steps:
+prefs-undo-levels-hint = Always keeps at least { $count } steps; keeps more while within the memory limit.
 prefs-autosave-heading = Recovery & Backup
 prefs-autosave-retention = Snapshots are kept per file up to keep count (File > Open Autosaved Subtitles).
 

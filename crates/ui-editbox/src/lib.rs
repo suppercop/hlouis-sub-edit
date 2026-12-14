@@ -507,6 +507,56 @@ fn active_spell_errors(
 
 pub const EDITBOX_ROW_GAP_Y: f32 = 6.0;
 
+/// W22 D6: narrowest Style combo (only when even Comment + Style + Edit barely fit).
+const EDITBOX_STYLE_MIN_W: f32 = 64.0;
+/// W22 D6: Style width Row 1 keeps before Actor / Effect move to the next line.
+const EDITBOX_STYLE_KEEP_W: f32 = 100.0;
+/// W22 D6: narrowest Actor / Effect text field before they move to a second line.
+const EDITBOX_COMBO_MIN_W: f32 = 44.0;
+/// Actor / Effect drop-down arrow width before the first frame measured it.
+const EDITBOX_COMBO_ARROW_W: f32 = 34.0;
+/// W22 D6: narrowest Start / End / Duration box (the widest value still fits, see
+/// `time_box_min_w`).
+const EDITBOX_TIME_W: f32 = 82.0;
+
+/// Narrowest Start / End / Duration box that still shows `"0:00:00.00"` whole (W22 D6). One
+/// text layout per galley epoch / font size, a field compare on every other frame.
+fn time_box_min_w(ui: &Ui, state: &mut EditBoxState, bar_h: f32, generation: u64) -> f32 {
+    let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
+    let bits = font_sz.to_bits();
+    if let Some((g, b, w)) = state.row_fit.time_text
+        && g == generation
+        && b == bits
+    {
+        return w;
+    }
+    let text_w = ui
+        .ctx()
+        .fonts_mut(|f| {
+            f.layout_no_wrap(
+                "0:00:00.00".to_owned(),
+                FontId::proportional(font_sz),
+                Color32::WHITE,
+            )
+        })
+        .size()
+        .x;
+    // TextEdit margin (2 + 2) plus room for the caret.
+    let w = (text_w + 6.0).ceil().min(EDITBOX_TIME_W);
+    state.row_fit.time_text = Some((generation, bits, w));
+    w
+}
+
+/// Stores a control size measured this frame for next frame's row fitting (W22 D6), asking
+/// for one more frame only when it changed, so a steady panel never repaints on its own.
+#[inline]
+fn note_size(ui: &Ui, slot: &mut f32, w: f32) {
+    if (*slot - w).abs() > 0.5 {
+        *slot = w;
+        ui.ctx().request_repaint();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditBoxChangeKind {
     #[default]
@@ -552,6 +602,26 @@ impl CachedStyles {
     }
 }
 
+/// W22 D6/D7: sizes measured on the last frame, used to fit the toolbar rows to the panel and
+/// reported to the host (`0.0` / `None` until measured).
+#[derive(Debug, Clone, Default)]
+struct RowFit {
+    /// Edit button width (Row 1).
+    edit_btn: f32,
+    /// Drop-down arrow width of the Actor / Effect combos (Row 1).
+    combo_arrow: f32,
+    /// Time + Frame radios width (Row 3).
+    time_frame: f32,
+    /// Show Original check box width (Row 3).
+    show_orig: f32,
+    /// `(galley epoch, font size bits, width)` of the widest Start / End / Duration text.
+    time_text: Option<(u64, u32, f32)>,
+    /// Narrowest panel that keeps Rows 1 and 2 on one line each (D6).
+    min_panel_w: f32,
+    /// Height the control rows (wrapped to the panel width) plus two text lines need (D7).
+    min_panel_h: f32,
+}
+
 /// Persistent UI state for the subtitle edit box.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -572,6 +642,8 @@ pub struct EditBoxState {
     pub margin_v_buf: String,
     /// Height (in logical points) of the 3 control rows above the multiline text editor (`1.0 * H`).
     pub bar_row_height: f32,
+    /// W22 D6/D7: last frame's measured sizes (see [`EditBoxState::min_panel_size`]).
+    row_fit: RowFit,
     pub style_buf: String,
     pub actor_buf: String,
     pub effect_buf: String,
@@ -677,16 +749,28 @@ pub struct EditBoxState {
     event_lookups: u64,
     max_len_buf: String,
     last_max_len: Option<usize>,
-    max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
     tokenizer_text: String,
     editbox_font_family: FontFamily,
-    custom_font_avail_cache: Option<(u64, bool)>,
     galley_epoch: ui_theme::GalleyEpoch,
-    galley_cache: Option<CachedEditGalley>,
-    ab_galleys: [Option<CachedAbGalley>; 4],
-    biu_cache: Option<BiuCacheEntry>,
-    vis_cps_cache: Option<VisCpsCache>,
     styles_cache: CachedStyles,
+    render_caches: EditBoxRenderCaches,
+}
+
+const DEFAULT_COLOUR_SWATCHES: [Color32; 4] = [
+    Color32::from_rgb(20, 90, 210),
+    Color32::from_rgb(210, 120, 16),
+    Color32::from_rgb(40, 150, 60),
+    Color32::from_rgb(90, 60, 140),
+];
+
+#[derive(Debug, Clone, Default)]
+struct EditBoxRenderCaches {
+    max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
+    custom_font_avail: Option<(u64, bool)>,
+    galley: Option<CachedEditGalley>,
+    ab_galleys: [Option<CachedAbGalley>; 4],
+    biu: Option<BiuCacheEntry>,
+    vis_cps: Option<VisCpsCache>,
     actor_suggestions: ComboSuggestionCache,
     effect_suggestions: ComboSuggestionCache,
 }
@@ -707,6 +791,17 @@ struct ComboSuggestionCache {
     filtered: Vec<String>,
 }
 
+impl EditBoxState {
+    /// W22 D6/D7: smallest panel `(width, height)` in logical points that keeps toolbar Rows 1
+    /// and 2 on one line each and two lines of subtitle text visible, measured on the last
+    /// frame (`0.0` until the first frame with an active line). Below it the rows wrap and the
+    /// host grows the edit box up to this when it can.
+    #[must_use]
+    pub fn min_panel_size(&self) -> (f32, f32) {
+        (self.row_fit.min_panel_w, self.row_fit.min_panel_h)
+    }
+}
+
 impl Default for EditBoxState {
     fn default() -> Self {
         Self {
@@ -725,6 +820,7 @@ impl Default for EditBoxState {
             margin_r_buf: String::with_capacity(8),
             margin_v_buf: String::with_capacity(8),
             bar_row_height: 24.0,
+            row_fit: RowFit::default(),
             style_buf: String::with_capacity(64),
             actor_buf: String::with_capacity(64),
             effect_buf: String::with_capacity(64),
@@ -744,12 +840,7 @@ impl Default for EditBoxState {
             edit_style_requested: false,
             last_committed_time_edit: None,
             request_focus: false,
-            colour_swatches: [
-                Color32::from_rgb(20, 90, 210),
-                Color32::from_rgb(210, 120, 16),
-                Color32::from_rgb(40, 150, 60),
-                Color32::from_rgb(90, 60, 140),
-            ],
+            colour_swatches: DEFAULT_COLOUR_SWATCHES,
             spellcheck_enabled: true,
             spell_errors: Vec::new(),
             spell_errors_key: None,
@@ -795,18 +886,11 @@ impl Default for EditBoxState {
             event_lookups: 0,
             max_len_buf: String::with_capacity(12),
             last_max_len: None,
-            max_len_galley: None,
             tokenizer_text: String::with_capacity(512),
             editbox_font_family: FontFamily::Name(Arc::from(ui_theme::EDIT_BOX_FONT_FAMILY_NAME)),
-            custom_font_avail_cache: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
-            galley_cache: None,
-            ab_galleys: [None, None, None, None],
-            biu_cache: None,
-            vis_cps_cache: None,
             styles_cache: CachedStyles::default(),
-            actor_suggestions: ComboSuggestionCache::default(),
-            effect_suggestions: ComboSuggestionCache::default(),
+            render_caches: EditBoxRenderCaches::default(),
         }
     }
 }
@@ -1207,8 +1291,8 @@ impl EditBoxState {
         self.cached_doc_rev = None;
         self.cached_event_key = None;
         self.cached_tc_sig = None;
-        self.biu_cache = None;
-        self.vis_cps_cache = None;
+        self.render_caches.biu = None;
+        self.render_caches.vis_cps = None;
         self.pending_external_cursor_sync = true;
     }
 
@@ -4400,7 +4484,7 @@ pub fn show_edit_box(
     let doc_rev = doc.revision();
     let ignore_ws = state.ignore_whitespace;
     let ignore_punct = state.ignore_punctuation;
-    let (max_line_len, _cps) = match state.vis_cps_cache {
+    let (max_line_len, _cps) = match state.render_caches.vis_cps {
         Some(c)
             if c.target_doc_slot == state.target_doc_slot
                 && c.line_idx == line_idx
@@ -4418,7 +4502,7 @@ pub fn show_edit_box(
                 ignore_ws,
                 ignore_punct,
             );
-            state.vis_cps_cache = Some(VisCpsCache {
+            state.render_caches.vis_cps = Some(VisCpsCache {
                 target_doc_slot: state.target_doc_slot,
                 line_idx,
                 doc_rev,
@@ -4468,6 +4552,10 @@ pub fn show_edit_box(
     let mut panel_text_changed = false;
     let mut deferred_font_open = false;
     let mut deferred_color_open: Option<u8> = None;
+    // The host's edit box top: a second-subtitle panel above the edit box counts too.
+    let panel_top = ui.max_rect().top();
+    let panel_w = ui.available_width();
+    let mut rows_min_w = [0.0f32; 2];
     let panel_resp = egui::Frame::new()
         .fill(rgba(palette.panel_bg))
         .inner_margin(egui::Margin {
@@ -4489,13 +4577,18 @@ pub fn show_edit_box(
                     if ui.visuals().extreme_bg_color != rgba(palette.grid_bg) {
                         ui.visuals_mut().extreme_bg_color = rgba(palette.grid_bg);
                     }
+                    let row_chrome_w = panel_w - ui.available_width();
                     // ── Row 1 (1.0 * H): Comment | Style combo | Edit | Actor combo | Effect combo | char count
+                    // W22 D6: every row wraps (instead of running past the panel's right edge)
+                    // when the panel is too narrow even for the shrunk combo widths.
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), bar_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().interact_size.y = bar_h;
+                            // Wrapping rows move whole controls; labels never break inside.
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             let comment_resp = ui.checkbox(
                                 &mut is_comment,
                                 catalog.get("panel-edit-comment").unwrap_or("Comment"),
@@ -4519,39 +4612,91 @@ pub fn show_edit_box(
                                 non_text_or_multi_changed = true;
                             }
 
-                            let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
+                            // W22 D6: the Style combo gives way first so Edit, Actor, Effect
+                            // and the length box still fit (Edit's width is last frame's,
+                            // it grows with the label in Vietnamese).
+                            let len_box_w = square_num_box_width(&state.max_len_buf, bar_h);
+                            let row1_avail = ui.available_size_before_wrap().x;
+                            // Width the Actor / Effect drop-down arrows and the gaps before
+                            // Actor, Effect and the length box take (arrow measured last frame).
+                            let combo_arrow_w = if state.row_fit.combo_arrow > 0.0 {
+                                state.row_fit.combo_arrow
+                            } else {
+                                EDITBOX_COMBO_ARROW_W
+                            };
+                            let combo_chrome_w =
+                                2.0 * combo_arrow_w + 3.0 * ui.spacing().item_spacing.x;
+                            let row1_rest = state.row_fit.edit_btn.max(40.0)
+                                + 2.0 * ui.spacing().item_spacing.x
+                                + len_box_w
+                                + combo_chrome_w
+                                + 2.0 * EDITBOX_COMBO_MIN_W;
+                            // When Style cannot keep EDITBOX_STYLE_KEEP_W beside the narrowest Edit / Actor /
+                            // Effect / length box, Actor and Effect go to the next line and Style
+                            // keeps the room beside Comment and Edit. A name wider than its room
+                            // ends in "…".
+                            let combos_wrap = row1_avail - row1_rest < EDITBOX_STYLE_KEEP_W;
+                            let style_room = if combos_wrap {
+                                row1_avail
+                                    - state.row_fit.edit_btn.max(40.0)
+                                    - 2.0 * ui.spacing().item_spacing.x
+                            } else {
+                                row1_avail - row1_rest
+                            };
+                            let style_w = (row1_avail * 0.24)
+                                .clamp(100.0, 160.0)
+                                .min(style_room)
+                                .max(EDITBOX_STYLE_MIN_W);
+                            let style_room = style_room.max(style_w);
                             let mut style_changed = false;
-                            let style_combo_resp = egui::ComboBox::from_id_salt((
-                                "edit_style_combo",
-                                state.target_doc_slot,
-                            ))
-                            .width(style_w)
-                            .selected_text(&state.style_buf)
-                            .show_ui(ui, |ui| {
-                                let mut any_style = false;
-                                for st in doc.script().styles() {
-                                    any_style = true;
-                                    let name = st.name();
-                                    if ui.selectable_label(state.style_buf == name, name).clicked()
-                                        && state.style_buf != name
-                                    {
-                                        state.style_buf.clear();
-                                        state.style_buf.push_str(name);
-                                        style_changed = true;
-                                    }
-                                }
-                                if !any_style
-                                    && ui
-                                        .selectable_label(state.style_buf == "Default", "Default")
-                                        .clicked()
-                                    && state.style_buf != "Default"
-                                {
-                                    state.style_buf.clear();
-                                    state.style_buf.push_str("Default");
-                                    style_changed = true;
-                                }
-                            })
-                            .response;
+                            // W22 D6: the combo is at least `style_w` wide and grows with the name
+                            // up to `style_room` (egui's combo width is only a minimum); a longer
+                            // name ends in "…" instead of widening it past the row.
+                            let style_combo_resp = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(style_room, bar_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt((
+                                            "edit_style_combo",
+                                            state.target_doc_slot,
+                                        ))
+                                        .width(style_w)
+                                        .truncate()
+                                        .selected_text(&state.style_buf)
+                                        .show_ui(ui, |ui| {
+                                            let mut any_style = false;
+                                            for st in doc.script().styles() {
+                                                any_style = true;
+                                                let name = st.name();
+                                                if ui
+                                                    .selectable_label(state.style_buf == name, name)
+                                                    .clicked()
+                                                    && state.style_buf != name
+                                                {
+                                                    state.style_buf.clear();
+                                                    state.style_buf.push_str(name);
+                                                    style_changed = true;
+                                                }
+                                            }
+                                            if !any_style
+                                                && ui
+                                                    .selectable_label(
+                                                        state.style_buf == "Default",
+                                                        "Default",
+                                                    )
+                                                    .clicked()
+                                                && state.style_buf != "Default"
+                                            {
+                                                state.style_buf.clear();
+                                                state.style_buf.push_str("Default");
+                                                style_changed = true;
+                                            }
+                                        })
+                                        .response
+                                    },
+                                )
+                                .inner;
                             if a11y_enabled {
                                 a11y::set_label_and_value(
                                     ui.ctx(),
@@ -4574,7 +4719,7 @@ pub fn show_edit_box(
                                 state.sync_colour_swatches(doc.script(), &new_style);
                                 non_text_or_multi_changed = true;
                             }
-                            if ui
+                            let edit_btn = ui
                                 .add_sized(
                                     Vec2::new(40.0, btn_side),
                                     egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
@@ -4583,21 +4728,41 @@ pub fn show_edit_box(
                                     catalog
                                         .get("editbox-edit-style-tip")
                                         .unwrap_or("Edit active style"),
-                                )
-                                .clicked()
-                            {
+                                );
+                            note_size(ui, &mut state.row_fit.edit_btn, edit_btn.rect.width());
+                            // W22 D6: the narrowest panel that keeps Row 1 on one line.
+                            rows_min_w[0] = row_chrome_w
+                                + comment_resp.rect.width()
+                                + 2.0 * ui.spacing().item_spacing.x
+                                + EDITBOX_STYLE_KEEP_W
+                                + edit_btn.rect.width()
+                                + combo_chrome_w
+                                + 2.0 * EDITBOX_COMBO_MIN_W
+                                + len_box_w
+                                + 4.0;
+                            if edit_btn.clicked() {
                                 state.edit_style_requested = true;
                             }
 
                             // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned square char-count box.
-                            let len_box_w = square_num_box_width(&state.max_len_buf, bar_h);
-                            let rem_for_combos =
-                                (ui.available_width() - len_box_w - 54.0).max(80.0);
-                            let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
-                            let effect_w = (rem_for_combos - actor_w).max(50.0);
+                            // W22 D6: they shrink to EDITBOX_COMBO_MIN_W, then move to a
+                            // second line together with the length box instead of running
+                            // past the panel edge.
+                            let combos_fit = |ui: &Ui| {
+                                ui.available_size_before_wrap().x - len_box_w - combo_chrome_w
+                            };
+                            let mut rem_for_combos = combos_fit(ui);
+                            if combos_wrap || rem_for_combos < 2.0 * EDITBOX_COMBO_MIN_W - 1.0 {
+                                ui.end_row();
+                                rem_for_combos = combos_fit(ui);
+                            }
+                            let rem_for_combos = rem_for_combos.max(2.0 * EDITBOX_COMBO_MIN_W);
+                            let actor_w = (rem_for_combos * 0.46).clamp(EDITBOX_COMBO_MIN_W, 190.0);
+                            let effect_w = (rem_for_combos - actor_w).max(EDITBOX_COMBO_MIN_W);
 
                             let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
                             let non_text_rev = doc.non_text_revision();
+                            let actor_x0 = ui.cursor().left();
                             let (actor_changed, actor_focused, actor_done) = editable_combo(
                                 ui,
                                 ("edit_actor", state.target_doc_slot),
@@ -4609,8 +4774,16 @@ pub fn show_edit_box(
                                 doc.script(),
                                 non_text_rev,
                                 true,
-                                &mut state.actor_suggestions,
+                                &mut state.render_caches.actor_suggestions,
                                 a11y_enabled,
+                            );
+                            note_size(
+                                ui,
+                                &mut state.row_fit.combo_arrow,
+                                ui.cursor().left()
+                                    - ui.spacing().item_spacing.x
+                                    - actor_x0
+                                    - actor_w,
                             );
                             if actor_focused {
                                 doc.break_coalescing();
@@ -4645,7 +4818,7 @@ pub fn show_edit_box(
                                 doc.script(),
                                 non_text_rev,
                                 false,
-                                &mut state.effect_suggestions,
+                                &mut state.render_caches.effect_suggestions,
                                 a11y_enabled,
                             );
                             if effect_focused {
@@ -4720,7 +4893,7 @@ pub fn show_edit_box(
                                 Stroke::new(if over_limit { 1.2 } else { 1.0 }, box_border),
                                 egui::StrokeKind::Inside,
                             );
-                            let cnt_galley = match &state.max_len_galley {
+                            let cnt_galley = match &state.render_caches.max_len_galley {
                                 Some((n, g, c, gal))
                                     if *n == max_line_len && *g == generation && *c == cnt_col =>
                                 {
@@ -4734,7 +4907,7 @@ pub fn show_edit_box(
                                             cnt_col,
                                         )
                                     });
-                                    state.max_len_galley =
+                                    state.render_caches.max_len_galley =
                                         Some((max_line_len, generation, cnt_col, Arc::clone(&gal)));
                                     gal
                                 }
@@ -4753,17 +4926,19 @@ pub fn show_edit_box(
                                     .get("editbox-max-len-tip")
                                     .unwrap_or("Maximum line length (characters)"),
                             );
-                            ui.add_space(4.0);
+                            // (No trailing space: in a wrapping row it would open an empty line.)
                         },
                     );
 
                     // ── Row 2 (1.0 * H): Layer spin box | Start | End | Duration | Margin L R V
+                    let time_min_w = time_box_min_w(ui, state, bar_h, generation);
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), bar_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().interact_size.y = bar_h;
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
                             let layer_ev = layer_spin_box(
                                 ui,
@@ -4781,12 +4956,28 @@ pub fn show_edit_box(
                             if apply_numeric_box_event(doc, state, line_idx, LAYER, layer_ev) {
                                 non_text_or_multi_changed = true;
                             }
+                            // W22 D6: Start / End / Duration narrow down to their widest value
+                            // before the margin boxes move to a second line.
+                            let gap = ui.spacing().item_spacing.x;
+                            let margins_w = square_num_box_width(&state.margin_l_buf, bar_h)
+                                + square_num_box_width(&state.margin_r_buf, bar_h)
+                                + square_num_box_width(&state.margin_v_buf, bar_h)
+                                + 2.0 * gap;
+                            rows_min_w[1] = row_chrome_w
+                                + ui.min_rect().width()
+                                + 4.0 * gap
+                                + 3.0 * time_min_w
+                                + margins_w;
+                            let time_w =
+                                ((ui.available_size_before_wrap().x - margins_w - 3.0 * gap - 1.0)
+                                    / 3.0)
+                                    .clamp(time_min_w, EDITBOX_TIME_W);
                             let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
                             let time_overwrite = state.overwrite_time_boxes && !state.frame_mode;
                             let start_resp = show_overwrite_time_edit(
                                 ui,
                                 &mut state.start_buf,
-                                82.0,
+                                time_w,
                                 bar_h,
                                 ("edit_start", state.target_doc_slot),
                                 time_overwrite,
@@ -4850,7 +5041,7 @@ pub fn show_edit_box(
                             let end_resp = show_overwrite_time_edit(
                                 ui,
                                 &mut state.end_buf,
-                                82.0,
+                                time_w,
                                 bar_h,
                                 ("edit_end", state.target_doc_slot),
                                 time_overwrite,
@@ -4911,7 +5102,7 @@ pub fn show_edit_box(
                             let dur_resp = show_overwrite_time_edit(
                                 ui,
                                 &mut state.dur_buf,
-                                82.0,
+                                time_w,
                                 bar_h,
                                 ("edit_dur", state.target_doc_slot),
                                 time_overwrite,
@@ -4973,6 +5164,9 @@ pub fn show_edit_box(
                             let vert_lbl = catalog
                                 .get("editbox-margin-vertical")
                                 .unwrap_or("Vertical margin");
+                            if ui.available_size_before_wrap().x + 0.5 < margins_w {
+                                ui.end_row();
+                            }
                             let left_ev = show_margin_text_input(
                                 ui,
                                 &mut state.margin_l_buf,
@@ -5024,13 +5218,14 @@ pub fn show_edit_box(
                     // ── Row 3 (1.0 * H): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), bar_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, EDITBOX_ROW_GAP_Y);
                             ui.spacing_mut().interact_size.y = bar_h;
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             let biu_key =
                                 (state.target_doc_slot, doc.revision(), line_idx, sel.start);
-                            let eff_flags = if let Some((k, cached)) = state.biu_cache
+                            let eff_flags = if let Some((k, cached)) = state.render_caches.biu
                                 && k == biu_key
                             {
                                 cached
@@ -5041,7 +5236,7 @@ pub fn show_edit_box(
                                     doc.script(),
                                     sel.start,
                                 );
-                                state.biu_cache = Some((biu_key, computed));
+                                state.render_caches.biu = Some((biu_key, computed));
                                 computed
                             };
                             if tag_toggle_button(
@@ -5200,7 +5395,7 @@ pub fn show_edit_box(
                                 if paint_ab_colour_button(
                                     ui,
                                     state.colour_swatches[idx],
-                                    &mut state.ab_galleys[idx],
+                                    &mut state.render_caches.ab_galleys[idx],
                                     generation,
                                     palette,
                                     tip,
@@ -5246,17 +5441,31 @@ pub fn show_edit_box(
                                 non_text_or_multi_changed = true;
                             }
 
-                            ui.add_space(6.0);
+                            // W22 D6: Time / Frame (kept together) and Show Original move to
+                            // the next line when the rest of this one cannot hold them.
+                            let gap = ui.spacing().item_spacing.x;
+                            if ui.available_size_before_wrap().x
+                                < 6.0 + gap + state.row_fit.time_frame
+                            {
+                                ui.end_row();
+                            } else {
+                                ui.add_space(6.0);
+                            }
                             let prev_frame_mode = state.frame_mode;
-                            ui.radio_value(
+                            let time_radio = ui.radio_value(
                                 &mut state.frame_mode,
                                 false,
                                 catalog.get("editbox-time").unwrap_or("Time"),
                             );
-                            ui.radio_value(
+                            let frame_radio = ui.radio_value(
                                 &mut state.frame_mode,
                                 true,
                                 catalog.get("editbox-frame").unwrap_or("Frame"),
+                            );
+                            note_size(
+                                ui,
+                                &mut state.row_fit.time_frame,
+                                time_radio.rect.width() + gap + frame_radio.rect.width(),
                             );
                             if state.frame_mode != prev_frame_mode {
                                 state.dirty_time_field = None;
@@ -5268,12 +5477,16 @@ pub fn show_edit_box(
                                 sync_time_buffers(state, cur_start, cur_end, timecodes);
                             }
 
-                            ui.checkbox(
+                            if ui.available_size_before_wrap().x < state.row_fit.show_orig {
+                                ui.end_row();
+                            }
+                            let show_orig = ui.checkbox(
                                 &mut state.show_original,
                                 catalog
                                     .get("editbox-show-original")
                                     .unwrap_or("Show Original"),
                             );
+                            note_size(ui, &mut state.row_fit.show_orig, show_orig.rect.width());
                         },
                     );
                 });
@@ -5335,7 +5548,8 @@ pub fn show_edit_box(
 
             let use_monospace = state.use_monospace;
             let enable_syntax = state.enable_syntax_highlighting;
-            let use_custom_editbox_font = if let Some((g, avail)) = state.custom_font_avail_cache
+            let use_custom_editbox_font = if let Some((g, avail)) =
+                state.render_caches.custom_font_avail
                 && g == generation
             {
                 avail
@@ -5345,7 +5559,7 @@ pub fn show_edit_box(
                         .families
                         .contains_key(&state.editbox_font_family)
                 });
-                state.custom_font_avail_cache = Some((generation, avail));
+                state.render_caches.custom_font_avail = Some((generation, avail));
                 avail
             };
             let edit_px = ui_theme::edit_box_font_size(ui);
@@ -5357,12 +5571,23 @@ pub fn show_edit_box(
             } else {
                 FontId::proportional(edit_px)
             };
+            // W22 D7: what the panel needs so the text area keeps two whole lines under the
+            // (possibly wrapped) control rows: rows + text frame margin (6 + 6) + TextEdit
+            // margin (2 + 2) + 2 lines + the panel's bottom margin (6).
+            let line_h = ui.fonts_mut(|f| f.row_height(&edit_font));
+            let need_h = (ui.cursor().top() - panel_top) + 12.0 + 4.0 + 2.0 * line_h + 6.0;
+            note_size(ui, &mut state.row_fit.min_panel_h, need_h.ceil());
+            note_size(
+                ui,
+                &mut state.row_fit.min_panel_w,
+                rows_min_w[0].max(rows_min_w[1]).ceil(),
+            );
             let outer_h = ui.available_height().max(38.0);
             let inner_h = (outer_h - 12.0).max(26.0);
             let _outer_w = ui.available_width().max(80.0);
             let bg_fill = rgba(palette.grid_bg);
             let pal_sig = palette_syntax_sig(palette);
-            let mut galley_cache = state.galley_cache.take();
+            let mut galley_cache = state.render_caches.galley.take();
             let mut tokenizer = std::mem::take(&mut state.tokenizer);
             let mut tokenizer_text = std::mem::take(&mut state.tokenizer_text);
             let spell_needed = state.spellcheck_enabled
@@ -5487,7 +5712,7 @@ pub fn show_edit_box(
             let output = frame_resp.inner;
             let text_box_rect = frame_resp.response.rect;
             state.last_text_edit_rect = Some(text_box_rect);
-            state.galley_cache = galley_cache;
+            state.render_caches.galley = galley_cache;
             state.tokenizer = tokenizer;
             state.tokenizer_text = tokenizer_text;
             state.text_has_focus = output.response.has_focus();

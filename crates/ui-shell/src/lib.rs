@@ -180,6 +180,98 @@ pub struct SecondSubShellUi {
     pub styles_need_second_sync: bool,
 }
 
+/// Narrowest video panel the edit box takes width from (W22 D6, = `MinPanelSizes::video_w`).
+const VIDEO_FLOOR_FOR_EDIT_W: f32 = 240.0;
+/// Lowest height the audio panel gives up to the edit box (W22 D7): its toolbar plus a short
+/// waveform stay usable.
+const AUDIO_FLOOR_FOR_EDIT_H: f32 = 84.0;
+/// Lowest height the grid gives up to the edit box (W22 D7): header plus two rows, the same
+/// floor the layout keeps for a fixed video zoom (`grid_h.min(72.0)`).
+const GRID_FLOOR_FOR_EDIT_H: f32 = 72.0;
+
+/// Positive shortfall `need - have`, or `0.0` (also for `NaN`).
+#[inline]
+fn shortfall(need: f32, have: f32) -> f32 {
+    let s = need - have;
+    if s > 0.5 { s } else { 0.0 }
+}
+
+/// W22 D6 / D7: in a small window the proportional split left the edit box too narrow for its
+/// toolbar rows (they ran past its right edge) and too low for them (the subtitle text area
+/// shrank to one cut line). Like Aegisub, whose edit box keeps its natural size while the
+/// video / audio / grid take the rest, the edit box takes what it measured it needs
+/// (`need_w`, `need_h`): width from the video panel (down to [`VIDEO_FLOOR_FOR_EDIT_W`]; not
+/// at a fixed video zoom, `video_width_free == false`), then height from the audio panel
+/// (down to [`AUDIO_FLOOR_FOR_EDIT_H`]) and last from the grid (down to
+/// [`GRID_FLOOR_FOR_EDIT_H`]). Layouts that already give the edit box enough are unchanged.
+#[must_use]
+fn grow_edit_box(
+    mut c: layout::ComputedLayout,
+    need_w: f32,
+    need_h: f32,
+    video_width_free: bool,
+) -> layout::ComputedLayout {
+    // Width: move the video | right-column splitter left.
+    let short_w = shortfall(need_w, c.edit_box.w);
+    if short_w > 0.0
+        && video_width_free
+        && let (Some(mut video), Some(mut tv)) = (c.video, c.top_v_splitter)
+        && tv.x + tv.w <= c.edit_box.x + 0.5
+    {
+        let give = short_w.min(video.w - VIDEO_FLOOR_FOR_EDIT_W);
+        if give > 0.0 {
+            video.w -= give;
+            tv.x -= give;
+            c.edit_box.x -= give;
+            c.edit_box.w += give;
+            if let Some(a) = c.audio.as_mut() {
+                a.x -= give;
+                a.w += give;
+            }
+            if let Some(s) = c.audio_edit_splitter.as_mut() {
+                s.x -= give;
+                s.w += give;
+            }
+            c.video = Some(video);
+            c.top_v_splitter = Some(tv);
+        }
+    }
+    // Height, first from the audio panel above the edit box.
+    let short_h = shortfall(need_h, c.edit_box.h);
+    if short_h > 0.0
+        && let (Some(mut audio), Some(mut split)) = (c.audio, c.audio_edit_splitter)
+        && split.y + split.h <= c.edit_box.y + 0.5
+    {
+        let give = short_h.min(audio.h - AUDIO_FLOOR_FOR_EDIT_H);
+        if give > 0.0 {
+            audio.h -= give;
+            split.y -= give;
+            c.edit_box.y -= give;
+            c.edit_box.h += give;
+            c.audio = Some(audio);
+            c.audio_edit_splitter = Some(split);
+        }
+    }
+    // Then from the grid below the top row (the whole top row grows).
+    let short_h = shortfall(need_h, c.edit_box.h);
+    if short_h > 0.0 {
+        let give = short_h.min(c.grid.h - GRID_FLOOR_FOR_EDIT_H);
+        if give > 0.0 {
+            c.edit_box.h += give;
+            if let Some(v) = c.video.as_mut() {
+                v.h += give;
+            }
+            if let Some(tv) = c.top_v_splitter.as_mut() {
+                tv.h += give;
+            }
+            c.main_h_splitter.y += give;
+            c.grid.y += give;
+            c.grid.h -= give;
+        }
+    }
+    c
+}
+
 #[inline]
 fn palette_is_light(pal: &Palette) -> bool {
     u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384
@@ -4230,6 +4322,13 @@ impl AppShell {
                         computed
                     }
                 };
+                let (need_w, need_h) = self.editbox.min_panel_size();
+                let comp = grow_edit_box(
+                    comp,
+                    need_w,
+                    need_h,
+                    effective_layout.preferred_video_size.is_none(),
+                );
 
                 let mut rects = LastPaneRects {
                     workspace: avail,

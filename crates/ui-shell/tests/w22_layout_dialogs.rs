@@ -292,3 +292,184 @@ fn w22_main_dialogs_fit_at_every_size_and_scale() {
     }
     assert!(report.is_empty(), "{report}");
 }
+
+/// Sweep finding (G3): Choose Encoding ran past an 840x520 window (footer OK / Cancel cut, top
+/// on the caption bar). It opens from file loading, so the test opens it directly.
+#[test]
+fn w22_choose_encoding_fits_every_size_and_scale() {
+    let mut report = String::new();
+    for size in [OWNER_MIN, APP_MIN, WORKING] {
+        for ppp in SCALES {
+            for locale in [Locale::En, Locale::Vi] {
+                let mut rig = rig(locale, size, ppp);
+                let before = ids(&rig.harness);
+                {
+                    let mut s = rig.shell.borrow_mut();
+                    s.choose_encoding.raw_bytes = std::sync::Arc::new(
+                        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,xin chao\n"
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                    s.dialogs.open = Some(ui_dialogs::ActiveDialog::ChooseEncoding);
+                }
+                rig.harness.run_steps(16);
+                let win = dialog_rect(&rig.harness).expect("choose-encoding dialog window");
+                let cat = rig.shell.borrow().catalog.clone();
+                // OK / Cancel must already be inside the dialog before any outer scroll.
+                for key in ["btn-ok", "btn-cancel"] {
+                    let lbl = cat.get(key).unwrap_or(key).to_owned();
+                    let Some(btn) = rig.harness.query_all_by_label(&lbl).next() else {
+                        let _ = writeln!(report, "{} choose-encoding: {lbl:?} missing", rig.tag);
+                        continue;
+                    };
+                    if !win.expand(1.0).contains_rect(btn.rect()) {
+                        let _ = writeln!(
+                            report,
+                            "{} choose-encoding: {lbl:?} {:?} outside {win:?} before scroll",
+                            rig.tag,
+                            btn.rect()
+                        );
+                    }
+                }
+                check_open_dialog(&mut rig, &before, "choose-encoding", &mut report);
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// W22 G2: Script Properties keeps its OK / Cancel / Help footer pinned inside the dialog without
+/// outer scrolling at 725x485, 840x520 and 1280x800 across scales in EN and VI.
+#[test]
+fn w22_properties_keeps_footer_pinned_at_every_size_and_scale() {
+    let mut report = String::new();
+    for size in [OWNER_MIN, APP_MIN, WORKING] {
+        for ppp in SCALES {
+            for locale in [Locale::En, Locale::Vi] {
+                let mut rig = rig(locale, size, ppp);
+                let before = ids(&rig.harness);
+                rig.shell
+                    .borrow_mut()
+                    .execute_command("subtitle/properties");
+                rig.harness.run_steps(16);
+                let Some(win) = dialog_rect(&rig.harness) else {
+                    let _ = writeln!(report, "{} properties: no dialog window", rig.tag);
+                    continue;
+                };
+                if win.top() < rig.caption_bottom - 0.75
+                    || win.left() < -0.75
+                    || win.right() > size.x + 0.75
+                    || win.bottom() > size.y + 0.75
+                {
+                    let _ = writeln!(
+                        report,
+                        "{} properties: window {win:?} leaves client area",
+                        rig.tag
+                    );
+                }
+                let cat = rig.shell.borrow().catalog.clone();
+                for key in ["btn-ok", "btn-cancel", "btn-help"] {
+                    let lbl = cat.get(key).unwrap_or(key).to_owned();
+                    let Some(btn) = rig.harness.query_all_by_label(&lbl).last() else {
+                        let _ = writeln!(report, "{} properties: {lbl:?} missing", rig.tag);
+                        continue;
+                    };
+                    if !win.expand(1.0).contains_rect(btn.rect()) {
+                        let _ = writeln!(
+                            report,
+                            "{} properties: footer {lbl:?} {:?} outside {win:?} before scroll",
+                            rig.tag,
+                            btn.rect()
+                        );
+                    }
+                }
+                check_open_dialog(&mut rig, &before, "properties", &mut report);
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// W22 G2: Preferences > Interface checkboxes never straddle the dialog bottom, and the Edit Box
+/// font dropdown stays under the caption bar.
+#[test]
+fn w22_preferences_interface_checkboxes_and_font_popup_stay_in_bounds() {
+    let mut report = String::new();
+    for size in [OWNER_MIN, APP_MIN] {
+        for ppp in [1.0_f32, 1.25, 2.0] {
+            for locale in [Locale::En, Locale::Vi] {
+                let mut rig = rig(locale, size, ppp);
+                rig.shell.borrow_mut().execute_command("app/options");
+                rig.harness.run_steps(8);
+                let iface = rig
+                    .shell
+                    .borrow()
+                    .catalog
+                    .get("prefs-page-interface")
+                    .unwrap_or("Interface")
+                    .to_owned();
+                if let Some(n) = rig.harness.query_all_by_label(&iface).last() {
+                    n.click();
+                }
+                rig.harness.run_steps(8);
+                let Some(win) = dialog_rect(&rig.harness) else {
+                    let _ = writeln!(report, "{} prefs-iface: no dialog window", rig.tag);
+                    continue;
+                };
+                for n in rig.harness.query_all(By::new()) {
+                    let a = n.accesskit_node();
+                    if a.role() == egui::accesskit::Role::CheckBox
+                        && let Some(bb) = a.bounding_box()
+                    {
+                        #[expect(clippy::cast_possible_truncation)]
+                        let r = Rect::from_min_max(
+                            egui::Pos2::new(bb.x0 as f32 / ppp, bb.y0 as f32 / ppp),
+                            egui::Pos2::new(bb.x1 as f32 / ppp, bb.y1 as f32 / ppp),
+                        );
+                        if r.area() > 0.0 && r.intersects(win) && !win.expand(1.0).contains_rect(r)
+                        {
+                            let _ = writeln!(
+                                report,
+                                "{} prefs-iface: checkbox {:?} {r:?} straddles {win:?}",
+                                rig.tag,
+                                a.label().unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                // Open the first ComboBox (Edit Box font) and ensure its popup stays under the caption bar.
+                let combo_clicked = {
+                    if let Some(combo) = rig.harness.query_all(By::new()).find(|n| {
+                        n.accesskit_node().role() == egui::accesskit::Role::ComboBox
+                            && win.contains(n.rect().center())
+                    }) {
+                        combo.click();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if combo_clicked {
+                    let before_layers: HashSet<egui::LayerId> =
+                        rig.harness.ctx.memory(|m| m.layer_ids().collect());
+                    rig.harness.run_steps(6);
+                    rig.harness.ctx.memory(|m| {
+                        for lid in m.layer_ids() {
+                            if !before_layers.contains(&lid)
+                                && let Some(area) = m.area_rect(lid.id)
+                                && area.top() < rig.caption_bottom - 0.75
+                            {
+                                let _ = writeln!(
+                                    report,
+                                    "{} prefs-iface: combo popup {area:?} covers caption bar (< {:.1})",
+                                    rig.tag, rig.caption_bottom
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
