@@ -358,7 +358,12 @@ impl SessionSentinel {
 
     /// Attempts to atomically claim an absent lock file without overwriting an existing one.
     /// Returns `Ok(true)` if claimed, `Ok(false)` if another file already exists at `marker_path`.
-    fn try_claim_absent_lock(&self) -> Result<bool, RecoveryError> {
+    /// The parent directory must already exist. Unlike startup, this never replaces a stale
+    /// marker or removes other session evidence.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the marker could not be written.
+    pub fn try_claim_absent_lock(&self) -> Result<bool, RecoveryError> {
         let parent = self.marker_path.parent().unwrap_or_else(|| Path::new("."));
         let seq = RECOVERY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();

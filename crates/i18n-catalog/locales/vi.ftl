@@ -2295,6 +2295,10 @@ caption-btn-close = Đóng cửa sổ
 err-startup-settings-load = Không thể nạp cài đặt: { $error }
 err-startup-open-file = Không thể mở { $path }: { $error }
 err-autosave-failed = Tự động lưu thất bại: { $error }
+err-autosave-directory-unchanged = Thư mục tự động lưu chưa đổi: { $error }
+err-autosave-directory-settings-write = Không thể ghi thư mục tự động lưu mới vào cài đặt: { $error }
+err-autosave-directory-unsaved = Hãy lưu các chỉnh sửa phụ đề đang dở trước khi đổi thư mục tự động lưu.
+err-autosave-directory-occupied = Hãy chọn thư mục khác. Thư mục đã chọn có bản tự động lưu hoặc dấu phiên làm việc.
 err-open-subtitles-from-video-missing = Video hiện tại không có rãnh phụ đề nào.
 err-unknown-command = Lệnh không xác định: { $cmd }
 

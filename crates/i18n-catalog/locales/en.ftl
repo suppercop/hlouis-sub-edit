@@ -2295,6 +2295,10 @@ caption-btn-close = Close
 err-startup-settings-load = Settings could not be loaded: { $error }
 err-startup-open-file = Cannot open { $path }: { $error }
 err-autosave-failed = Autosave failed: { $error }
+err-autosave-directory-unchanged = Autosave folder unchanged: { $error }
+err-autosave-directory-settings-write = Could not save the new autosave folder in settings: { $error }
+err-autosave-directory-unsaved = Save the pending subtitle edits before changing the autosave folder.
+err-autosave-directory-occupied = Choose another folder. The selected folder already has autosave history or an editor session.
 err-open-subtitles-from-video-missing = Current video has no subtitle tracks.
 err-unknown-command = Unknown command: { $cmd }
 
