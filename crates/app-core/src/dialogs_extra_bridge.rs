@@ -149,6 +149,7 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
         source_name,
         width: w,
         height: h,
+        display_size: Some(app.video_script_dimensions()),
         frame_count: frames,
         duration_ms,
         fps_label: format!("{fps:.3}"),

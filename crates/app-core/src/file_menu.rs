@@ -937,7 +937,7 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
 
 fn apply_video_attachment_script_props(app: &mut EditorApp) {
     let video_mat = app.shell.video_details.ycbcr_matrix;
-    let (vw, vh) = app.upright_video_dimensions();
+    let (vw, vh) = app.video_script_dimensions();
     let policy = ResCheckPolicy::from_pref_value(app.shell.settings.video.check_script_res);
     let mut props = ScriptProperties::from_script(app.shell.doc.script());
     let res_decision =
@@ -1950,6 +1950,116 @@ mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
     use tempfile::tempdir;
+
+    fn w23_video_case(
+        source: (u32, u32),
+        coded: (u32, u32),
+        sar: (u32, u32),
+        rotation: i32,
+    ) -> EditorApp {
+        let raw = format!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nYCbCr Matrix: TV.601\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{{\\pos(240,120)}}Probe\n",
+            source.0, source.1
+        );
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(&raw).value);
+        app.shell.settings.video.check_script_res = 0;
+        app.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(
+                coded.0, coded.1, 24, 1,
+            )),
+            Some(PathBuf::from("probe.mp4")),
+        );
+        app.shell.set_video_sar(sar.0, sar.1);
+        app.apply_auto_display_rotation(rotation);
+        crate::dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
+        app.shell.settings.video.check_script_res = 2;
+        apply_video_attachment_script_props(&mut app);
+        app
+    }
+
+    #[test]
+    fn w23_sar_upright_targets_and_square_controls() {
+        for (coded, sar, angle, target) in [
+            ((1920, 1080), (1, 1), 0, (1920, 1080)),
+            ((720, 576), (0, 45), 90, (576, 720)),
+            ((720, 576), (64, 0), 180, (720, 576)),
+            ((720, 576), (64, 45), 0, (1024, 576)),
+            ((720, 576), (64, 45), 90, (576, 1024)),
+            ((720, 576), (64, 45), 270, (576, 1024)),
+            ((720, 480), (8, 9), 180, (640, 480)),
+            ((720, 480), (32, 27), 0, (853, 480)),
+            ((1440, 1080), (4, 3), 0, (1920, 1080)),
+        ] {
+            let mut app = w23_video_case((3840, 2160), coded, sar, angle);
+            assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MismatchPrompt));
+            assert_eq!(
+                app.shell.ycbcr_mismatch.video_res,
+                format!("{}x{}", target.0, target.1),
+                "{coded:?} {sar:?} {angle}"
+            );
+            app.shell.sync_resample_extra_from_doc();
+            let re = &app.shell.dialogs.resample_extra;
+            assert_eq!((re.video_width, re.video_height), target);
+            assert_eq!((re.script_width, re.script_height), (3840, 2160));
+            assert_eq!(
+                (
+                    app.shell.video_details.width,
+                    app.shell.video_details.height
+                ),
+                coded
+            );
+            assert_eq!(app.shell.doc.undo_len(), 0);
+        }
+    }
+
+    #[test]
+    fn w23_sar_header_and_resample_do_not_double_pixel_aspect() {
+        for (command, marker) in [
+            ("dialog/mismatch/resample", r"\pos(128,64)"),
+            ("dialog/mismatch/header_only", r"\pos(240,120)"),
+        ] {
+            let mut app = w23_video_case((1920, 1080), (720, 576), (64, 45), 0);
+            app.execute_command(command).unwrap();
+            let props = ScriptProperties::from_script(app.shell.doc.script());
+            assert_eq!((props.play_res_x, props.play_res_y), (1024, 576));
+            let text = app.shell.doc.script().events().next().unwrap().text();
+            assert!(text.contains(marker), "{text}");
+            assert_eq!(app.shell.doc.undo_len(), 1);
+        }
+    }
+
+    #[test]
+    fn w23_sar_quarter_turn_uses_logical_height_once_and_resets_on_switch() {
+        for angle in [90, 270] {
+            let mut app = w23_video_case((1080, 1920), (720, 576), (64, 45), angle);
+            app.shell.video.display.aspect_mode = video_geometry::AspectRatioMode::Fullscreen4x3;
+            app.shell.video.display.zoom = 2.0;
+            app.shell.video.display.pan.x = 20.0;
+            app.execute_command("dialog/mismatch/resample").unwrap();
+            let props = ScriptProperties::from_script(app.shell.doc.script());
+            assert_eq!((props.play_res_x, props.play_res_y), (576, 1024));
+            assert!(
+                app.shell
+                    .doc
+                    .script()
+                    .events()
+                    .next()
+                    .unwrap()
+                    .text()
+                    .contains(r"\pos(128,64)")
+            );
+            assert_eq!(app.upright_video_dimensions(), (576, 720));
+            app.attach_video_provider(
+                Box::new(crate::media::DummyVideoProvider::new(1280, 720, 24, 1)),
+                Some(PathBuf::from("next.mp4")),
+            );
+            assert_eq!(app.shell.ycbcr_mismatch.video_res, "1280x720");
+            assert_eq!(app.shell.video_details.display_size, Some((1280, 720)));
+            app.shell.sync_resample_extra_from_doc();
+            let re = &app.shell.dialogs.resample_extra;
+            assert_eq!((re.video_width, re.video_height), (1280, 720));
+        }
+    }
 
     #[test]
     fn opus5_h00_08_h01_09_h08_01_video_attachment_res_and_ycbcr_rules() {

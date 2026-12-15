@@ -617,6 +617,7 @@ dlg-sort-selected-only = Selected lines only ({ $count })
 dlg-video-details-title = Video Details
 dlg-vdetails-heading = Loaded Video Properties
 dlg-vdetails-source = Source:
+dlg-vdetails-coded-display = Coded → display:
 dlg-vdetails-resolution = Resolution:
 dlg-vdetails-aspect-ratio = Aspect Ratio:
 dlg-vdetails-framerate = Frame Rate:

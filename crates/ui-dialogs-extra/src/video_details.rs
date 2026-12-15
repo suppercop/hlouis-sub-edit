@@ -12,6 +12,8 @@ pub struct VideoDetailsInfo {
     pub source_name: String,
     pub width: u32,
     pub height: u32,
+    /// Upright, square-pixel script canvas; width/height above remain coded.
+    pub display_size: Option<(u32, u32)>,
     pub frame_count: u32,
     pub duration_ms: i64,
     pub fps_label: String,
@@ -35,6 +37,7 @@ impl Default for VideoDetailsInfo {
             source_name: "Dummy Video".to_owned(),
             width: 1920,
             height: 1080,
+            display_size: None,
             frame_count: 24_000,
             duration_ms: 1_001_000,
             fps_label: "23.976".to_owned(),
@@ -68,25 +71,27 @@ impl VideoDetailsInfo {
     /// Formats the reduced integer aspect ratio (e.g. `"16:9"`).
     #[must_use]
     pub fn short_aspect_label(&self) -> String {
-        if self.width == 0 || self.height == 0 {
+        let (w, h) = self.display_size.unwrap_or((self.width, self.height));
+        if w == 0 || h == 0 {
             return "N/A".to_owned();
         }
-        let g = gcd(self.width, self.height).max(1);
-        let rw = self.width / g;
-        let rh = self.height / g;
+        let g = gcd(w, h).max(1);
+        let rw = w / g;
+        let rh = h / g;
         format!("{rw}:{rh}")
     }
 
     /// Formats the reduced integer aspect ratio and decimal ratio (e.g. `"16:9 (1.778)"`).
     #[must_use]
     pub fn aspect_ratio_label(&self) -> String {
-        if self.width == 0 || self.height == 0 {
+        let (w, h) = self.display_size.unwrap_or((self.width, self.height));
+        if w == 0 || h == 0 {
             return "N/A".to_owned();
         }
-        let g = gcd(self.width, self.height).max(1);
-        let rw = self.width / g;
-        let rh = self.height / g;
-        let dec = f64::from(self.width) / f64::from(self.height);
+        let g = gcd(w, h).max(1);
+        let rw = w / g;
+        let rh = h / g;
+        let dec = f64::from(w) / f64::from(h);
         format!("{rw}:{rh} ({dec:.3})")
     }
 
@@ -145,17 +150,15 @@ fn non_empty_or<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
 }
 
 fn format_resolution_label(info: &VideoDetailsInfo) -> String {
-    if info.width > 0 && info.height > 0 {
-        let g = gcd(info.width, info.height).max(1);
-        format!(
-            "{}x{} ({}:{})",
-            info.width,
-            info.height,
-            info.width / g,
-            info.height / g
-        )
+    let (w, h) = info.display_size.unwrap_or((info.width, info.height));
+    if w == 0 || h == 0 || info.width == 0 || info.height == 0 {
+        return "N/A".to_owned();
+    }
+    let aspect = info.short_aspect_label();
+    if (w, h) == (info.width, info.height) {
+        format!("{w}x{h} ({aspect})")
     } else {
-        "N/A".to_owned()
+        format!("{}x{} → {w}x{h} ({aspect})", info.width, info.height)
     }
 }
 
@@ -194,7 +197,18 @@ fn paint_video_details_core_group(
             info.source_name.as_str(),
         ),
         ("dlg-vdetails-fps", "FPS:", info.fps_label.as_str()),
-        ("dlg-vdetails-resolution", "Resolution:", res_buf.as_str()),
+        if info
+            .display_size
+            .is_some_and(|d| d != (info.width, info.height))
+        {
+            (
+                "dlg-vdetails-coded-display",
+                "Coded → display:",
+                res_buf.as_str(),
+            )
+        } else {
+            ("dlg-vdetails-resolution", "Resolution:", res_buf.as_str())
+        },
         ("dlg-vdetails-length", "Length:", length_buf.as_str()),
         (
             "dlg-vdetails-actual-matrix",
@@ -349,11 +363,27 @@ mod tests {
     use i18n_catalog::Locale;
 
     #[test]
+    fn w23_sar_details_distinguish_coded_from_display() {
+        let mut info = VideoDetailsInfo {
+            width: 720,
+            height: 576,
+            display_size: Some((1024, 576)),
+            ..VideoDetailsInfo::default()
+        };
+        assert_eq!(format_resolution_label(&info), "720x576 → 1024x576 (16:9)");
+        info.display_size = Some((576, 1024));
+        assert_eq!(format_resolution_label(&info), "720x576 → 576x1024 (9:16)");
+        info.display_size = None;
+        assert_eq!(format_resolution_label(&info), "720x576 (5:4)");
+    }
+
+    #[test]
     fn video_details_renders_nine_aegisub_fields_and_ok_footer() {
         let info = VideoDetailsInfo {
             source_name: "sample_clip.mkv".to_owned(),
             width: 1920,
             height: 1080,
+            display_size: None,
             frame_count: 35751,
             duration_ms: 1_491_073,
             fps_label: "23.976".to_owned(),

@@ -52,7 +52,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         }
         Some(ActiveDialog::Resample) => {
             app.shell.sync_resample_extra_from_doc();
-            let (vw, vh) = app.upright_video_dimensions();
+            let (vw, vh) = app.video_script_dimensions();
             if app.shell.playback.is_some() && vw > 0 && vh > 0 {
                 let re = &mut app.shell.dialogs.resample_extra;
                 re.video_loaded = true;
@@ -122,7 +122,7 @@ fn sync_properties_video_info(app: &mut EditorApp) {
     let video_loaded = app.shell.has_loaded_video();
     app.shell.dialogs.properties_extra.video_loaded = video_loaded;
     if video_loaded {
-        let (vw, vh) = app.upright_video_dimensions();
+        let (vw, vh) = app.video_script_dimensions();
         app.shell.dialogs.properties_extra.video_width = vw;
         app.shell.dialogs.properties_extra.video_height = vh;
         app.shell
@@ -479,7 +479,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/mismatch/resample" => {
-            let (vw, vh) = app.upright_video_dimensions();
+            let (vw, vh) = app.video_script_dimensions();
             let vmat = app.shell.video_details.ycbcr_matrix;
             let opts = ResampleOptions {
                 dest_x: vw.max(1),
@@ -508,7 +508,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/mismatch/header_only" => {
-            let (vw, vh) = app.upright_video_dimensions();
+            let (vw, vh) = app.video_script_dimensions();
             let vmat = app.shell.video_details.ycbcr_matrix;
             let mut props = ScriptProperties::from_script(app.shell.doc.script());
             props.play_res_x = vw.max(1);

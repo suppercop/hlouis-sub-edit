@@ -790,6 +790,7 @@ impl EditorApp {
             return;
         }
         self.shell.video.display.rotation = deg_to_rotation(deg);
+        self.shell.video_details.display_size = Some(self.video_script_dimensions());
     }
 
     /// Sets manual display rotation and blocks automatic Display Matrix updates until the next
@@ -797,6 +798,7 @@ impl EditorApp {
     pub fn set_manual_video_rotation(&mut self, rotation: Rotation) {
         self.transport.manual_rotation_override = true;
         self.shell.video.display.rotation = rotation;
+        self.shell.video_details.display_size = Some(self.video_script_dimensions());
         let deg = self.effective_display_rotation_deg();
         self.video.set_manual_rotation_override(Some(deg));
         self.transport.invalidate();
@@ -811,6 +813,15 @@ impl EditorApp {
             Rotation::Deg180 => 180,
             Rotation::Deg270 => 270,
         }
+    }
+
+    /// Square-pixel destination for ASS. Keep coded dimensions for raster and tracker tools.
+    #[must_use]
+    pub(crate) fn video_script_dimensions(&self) -> (u32, u32) {
+        self.shell
+            .video
+            .display
+            .script_dimensions(self.video.width(), self.video.height())
     }
 
     /// Returns the upright post-rotation video dimensions `(width, height)` in pixels (`H08-01`).

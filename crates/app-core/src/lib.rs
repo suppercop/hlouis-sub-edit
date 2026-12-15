@@ -4877,7 +4877,10 @@ impl EditorApp {
                             script_matrix,
                             video_matrix,
                             script_res: format!("{}x{}", props.play_res_x, props.play_res_y),
-                            video_res: format!("{}x{}", self.video.width(), self.video.height()),
+                            video_res: {
+                                let (w, h) = self.video_script_dimensions();
+                                format!("{w}x{h}")
+                            },
                         };
                         self.shell.dialogs.open = Some(ActiveDialog::MismatchPrompt);
                     }

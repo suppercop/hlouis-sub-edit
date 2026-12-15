@@ -617,6 +617,7 @@ dlg-sort-selected-only = Chỉ các dòng đã chọn ({ $count })
 dlg-video-details-title = Chi tiết video
 dlg-vdetails-heading = Thuộc tính video đang mở
 dlg-vdetails-source = Nguồn:
+dlg-vdetails-coded-display = Mã hóa → hiển thị:
 dlg-vdetails-resolution = Độ phân giải:
 dlg-vdetails-aspect-ratio = Tỷ lệ khung hình:
 dlg-vdetails-framerate = Tốc độ khung hình:

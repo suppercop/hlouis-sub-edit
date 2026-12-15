@@ -1480,20 +1480,12 @@ impl AppShell {
                 .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
     }
 
-    /// Returns upright `(width, height)` for the loaded video (swapping coded axes on `90°`/`270°`
-    /// display rotation, `Opus #28`).
+    /// Upright square-pixel target for script properties and resampling.
     #[must_use]
-    pub const fn upright_video_details_dimensions(&self) -> (u32, u32) {
-        let w = self.video_details.width;
-        let h = self.video_details.height;
-        if matches!(
-            self.video.display.rotation,
-            video_geometry::Rotation::Deg90 | video_geometry::Rotation::Deg270
-        ) {
-            (h, w)
-        } else {
-            (w, h)
-        }
+    pub fn upright_video_details_dimensions(&self) -> (u32, u32) {
+        self.video
+            .display
+            .script_dimensions(self.video_details.width, self.video_details.height)
     }
 
     /// Formats the window title into `out` without allocating intermediate `Vec` or `String`
@@ -1836,6 +1828,7 @@ impl AppShell {
     /// Sets the stream's sample aspect ratio (anamorphic video is displayed at `DAR = w/h * SAR`).
     pub fn set_video_sar(&mut self, num: u32, den: u32) {
         self.video.set_sar(num, den);
+        self.video_details.display_size = Some(self.upright_video_details_dimensions());
     }
 
     /// Detaches the active video source and clears playback state.
@@ -3012,14 +3005,12 @@ impl AppShell {
                 self.set_status_localized("status-no-video-loaded", &[], "No video loaded");
             }
             "video/ycbcr_check" => {
+                let (w, h) = self.upright_video_details_dimensions();
                 if self.hosted_by_app_core {
                     self.pending_commands.push(cmd_id.to_owned());
-                } else if let Some(info) = detect_ycbcr_mismatch(
-                    self.doc.script(),
-                    self.video_details.ycbcr_matrix,
-                    self.video_details.width,
-                    self.video_details.height,
-                ) {
+                } else if let Some(info) =
+                    detect_ycbcr_mismatch(self.doc.script(), self.video_details.ycbcr_matrix, w, h)
+                {
                     self.ycbcr_mismatch = info;
                     self.dialogs.open = Some(ActiveDialog::MismatchPrompt);
                 } else {
