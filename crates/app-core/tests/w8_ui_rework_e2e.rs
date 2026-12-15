@@ -216,6 +216,71 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\blur2.5\\be1\\fs40\\pos(640
 }
 
 #[test]
+fn resample_preserves_explicit_layout_units_templates_and_timing_in_one_undo() {
+    let raw = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 960
+LayoutResX: 1920
+LayoutResY: 960
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+Title: Sample
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,Src,2,3,4,CoDe once,x=[=[{\p1}m 2 4 l 5 8]=]
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,{\pos(30,60)\bord5}!expr()!
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,mixin syl,{\fs41}
+Dialogue: 2,0:00:01.00,0:00:05.00,Default,Test,10,0,25,fx,{=7}{\an8\pos(1100,910)\fs40\fs+2\fs-3\blur2\frx45\fry35\t(000,0500,0.12345678,\fs60\clip(1,2,30,40))}Hi
+Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\move(1,2,4,5,0020,300)\org(3,4)\iclip(2,m 1 2 l 5 6)\p2}m 1 2 l 3 4{\r}plain
+";
+    let app = Rc::new(RefCell::new(EditorApp::new_without_demo_media(
+        parse_ass(raw).value,
+    )));
+    let before = ass_core::serialize_ass(app.borrow().shell.doc.script());
+    {
+        let mut editor = app.borrow_mut();
+        editor.execute_command("tool/resample").expect("open");
+        editor.shell.dialogs.models.resample.dest_x = 3840;
+        editor.shell.dialogs.models.resample.dest_y = 2160;
+    }
+    click_dialog_button(&app, "OK");
+    let mut editor = app.borrow_mut();
+    assert_eq!(
+        editor.notice.take().as_deref(),
+        Some(
+            editor
+                .shell
+                .catalog
+                .get("notice-resample-templates")
+                .expect("localized warning")
+        )
+    );
+    let result = editor.shell.doc.script();
+    let info = result.script_info().expect("info");
+    assert_eq!(info.get("PlayResX"), Some("3840"));
+    assert_eq!(info.get("PlayResY"), Some("2160"));
+    assert_eq!(info.get("LayoutResX"), Some("1920"));
+    assert_eq!(info.get("LayoutResY"), Some("1080"));
+    assert_eq!(info.get("Title"), Some("Sample"));
+    assert_eq!(info.get("YCbCr Matrix"), Some("TV.709"));
+    let after = ass_core::serialize_ass(result);
+    for line in raw.lines().filter(|line| line.starts_with("Comment:")) {
+        assert!(after.contains(line), "template source changed: {line}");
+    }
+    assert!(after.contains(r"Dialogue: 2,0:00:01.00,0:00:05.00,Default,Test,20,0,170,fx,{=7}{\an8\pos(2200,1940)\fs80\fs+2\fs-3\blur2\frx45\fry35\t(000,0500,0.12345678,\fs120\clip(2,124,60,200))}Hi"),"{after}");
+    assert_eq!(
+        event_text(&editor, 4),
+        r"{\move(2,124,8,130,0020,300)\org(6,128)\iclip(2,m 2 244 l 10 252)\p2}m 2 4 l 6 8{\r}plain"
+    );
+    editor.execute_command("edit/undo").expect("undo");
+    assert_eq!(ass_core::serialize_ass(editor.shell.doc.script()), before);
+    editor.execute_command("edit/redo").expect("redo");
+    assert_eq!(ass_core::serialize_ass(editor.shell.doc.script()), after);
+}
+
+#[test]
 fn e2e_styling_assistant_and_translation_assistant_workflows_and_undo() {
     let mut script = ScriptFile::new_default();
     script.ensure_styles_section_mut().entries.push({

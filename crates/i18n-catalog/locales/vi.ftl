@@ -2244,6 +2244,7 @@ status-no-audio-video-only = Chưa nạp âm thanh; chỉ phát video
 status-opened-charset = Đã mở '{ $name }' ({ $encoding })
 status-select-lines-count = Đã chọn { $count } dòng
 status-select-lines-none = Chọn dòng: không có dòng phù hợp
+notice-resample-templates = Mẫu và mã karaoke được giữ nguyên. Áp dụng lại ở đây có thể làm lệch vị trí hoặc kích thước hiệu ứng. Hãy áp dụng mẫu trên bản gốc trước, rồi đổi độ phân giải.
 status-resampled-script = Đã đổi độ phân giải kịch bản thành { $w }x{ $h }
 status-properties-updated = Đã cập nhật thuộc tính kịch bản.
 status-properties-unchanged = Thuộc tính kịch bản không thay đổi.

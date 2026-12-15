@@ -2244,6 +2244,7 @@ status-no-audio-video-only = No audio is loaded; playing video only
 status-opened-charset = Opened '{ $name }' ({ $encoding })
 status-select-lines-count = Selected { $count } line(s)
 status-select-lines-none = Select Lines: no matching lines
+notice-resample-templates = Karaoke templates and code were left unchanged. Reapplying them here may move or resize effects. Apply them in the original script first, then resample.
 status-resampled-script = Resampled script to { $w }x{ $h }
 status-properties-updated = Updated script properties.
 status-properties-unchanged = Script properties unchanged.

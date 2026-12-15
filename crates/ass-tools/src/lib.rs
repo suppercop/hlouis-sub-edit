@@ -27,7 +27,8 @@ pub use karaoke::{
     rebuild_karaoke_line_into, split_syllable,
 };
 pub use resample::{
-    AspectRatioMode, ResampleOptions, resample_resolution, resample_resolution_with_source_matrix,
+    AspectRatioMode, ResampleOptions, VideoResample, resample_resolution,
+    resample_resolution_for_video, resample_resolution_with_source_matrix,
 };
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{

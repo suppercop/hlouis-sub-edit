@@ -36,8 +36,8 @@ use ass_core::{
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
     ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace_filtering,
-    join_lines, resample_resolution, resample_resolution_with_source_matrix, select_lines,
-    shift_times, split_line, split_selected_by_karaoke, timing_post_process_selected,
+    join_lines, resample_resolution_for_video, select_lines, shift_times, split_line,
+    split_selected_by_karaoke, timing_post_process_selected,
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
@@ -5624,27 +5624,33 @@ impl EditorApp {
         Ok(vec_sel.len())
     }
 
-    /// Runs `ass_tools::resample_resolution` and updates the document.
+    /// Resample for the active video layout, including the resolution-mismatch route.
     pub fn apply_resample(&mut self, opts: &ResampleOptions) -> Result<(), AppError> {
-        let cmd = resample_resolution(self.shell.doc.script(), opts)
-            .map_err(|e| AppError::Edit(e.to_string()))?;
-        self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
+        self.apply_resample_with_source_matrix(opts, None)
     }
 
-    /// Runs `ass_tools::resample_resolution_with_source_matrix` honoring `source_ycbcr_matrix`
-    /// override and updates the document.
+    /// Same renderer-aware resample with the source matrix from the dialog.
     pub fn apply_resample_with_source_matrix(
         &mut self,
         opts: &ResampleOptions,
         source_ycbcr_matrix: Option<&str>,
     ) -> Result<(), AppError> {
-        let cmd = resample_resolution_with_source_matrix(
-            self.shell.doc.script(),
-            opts,
-            source_ycbcr_matrix,
-        )
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-        self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
+        let plan =
+            resample_resolution_for_video(self.shell.doc.script(), opts, source_ycbcr_matrix)
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+        self.commit_and_sync("resample resolution", plan.command, CommitType::EVERYTHING)?;
+        if plan.unscaled_templates {
+            let key = "notice-resample-templates";
+            let warning = self.shell.catalog.get(key).unwrap_or(key).to_owned();
+            self.push_log_line(format!("WARN  {warning}"));
+            if let Some(msg) = self.notice.as_mut() {
+                msg.push('\n');
+                msg.push_str(&warning);
+            } else {
+                self.notice = Some(warning);
+            }
+        }
+        Ok(())
     }
 
     fn commit_and_sync(
