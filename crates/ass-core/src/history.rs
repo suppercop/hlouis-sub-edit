@@ -22,6 +22,15 @@ pub struct EventTimeChange {
     pub after_end: AssTime,
 }
 
+/// A single indexed attachment block edit. Existing unrelated sections and event data stay in place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentSectionChange {
+    pub index: usize,
+    /// Absent only when appending a new attachment section.
+    pub before: Option<Section>,
+    pub after: Section,
+}
+
 /// Atomic, reversible edit operation on a [`ScriptFile`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditCommand {
@@ -74,6 +83,8 @@ pub enum EditCommand {
         before_graphics: Option<RawSection>,
         after_graphics: Option<RawSection>,
     },
+    /// Replace or append indexed attachment blocks in one reversible operation.
+    EditAttachmentSections(Vec<AttachmentSectionChange>),
     /// Atomically synchronize `_aegi_folddata` folds in `[Aegisub Extradata]` and event `{=<id>}` prefixes.
     SyncFolds(Box<crate::extradata::FoldEdit>),
     /// Group multiple commands into a single undo/redo step.
@@ -355,6 +366,9 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
+            Self::EditAttachmentSections(changes) => {
+                replay_attachment_sections(script, changes, false)
+            }
             Self::SyncFolds(change) => change.replay(script, false),
             Self::Batch(cmds) => {
                 let start = if matches!(cmds.first(), Some(Self::ModifyEventText { .. })) {
@@ -490,6 +504,9 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
+            Self::EditAttachmentSections(changes) => {
+                replay_attachment_sections(script, changes, true)
+            }
             Self::SyncFolds(change) => change.replay(script, true),
             Self::Batch(cmds) => {
                 let rev_done = if matches!(cmds.last(), Some(Self::ModifyEventText { .. })) {
@@ -555,6 +572,19 @@ impl EditCommand {
                     + raw_section_heap_bytes(after_fonts.as_ref())
                     + raw_section_heap_bytes(before_graphics.as_ref())
                     + raw_section_heap_bytes(after_graphics.as_ref())
+            }
+            Self::EditAttachmentSections(changes) => {
+                changes.capacity() * std::mem::size_of::<AttachmentSectionChange>()
+                    + changes
+                        .iter()
+                        .map(|change| {
+                            attachment_section_heap_bytes(&change.after)
+                                + change
+                                    .before
+                                    .as_ref()
+                                    .map_or(0, attachment_section_heap_bytes)
+                        })
+                        .sum::<usize>()
             }
             Self::SyncFolds(change) => change.heap_bytes(),
             Self::Batch(cmds) => cmds.iter().map(Self::approx_bytes).sum(),
@@ -701,6 +731,69 @@ where
         before_graphics: before_graphics.clone(),
         after_graphics: before_graphics,
     }
+}
+
+fn attachment_section_role(section: &Section) -> Option<bool> {
+    match section {
+        Section::Fonts(_) => Some(true),
+        Section::Graphics(_) => Some(false),
+        _ => None,
+    }
+}
+
+fn attachment_section_heap_bytes(section: &Section) -> usize {
+    match section {
+        Section::Fonts(raw) | Section::Graphics(raw) => raw_section_heap_bytes(Some(raw)),
+        _ => 0,
+    }
+}
+
+fn replay_attachment_sections(
+    script: &mut ScriptFile,
+    changes: &[AttachmentSectionChange],
+    reverting: bool,
+) -> Result<(), AssError> {
+    let mut previous = None;
+    for (offset, change) in changes.iter().enumerate() {
+        let role = attachment_section_role(&change.after);
+        let ordered = previous.is_none_or(|index| index < change.index);
+        let before = change.before.as_ref();
+        let valid = match before {
+            Some(section) => {
+                let expected = if reverting { &change.after } else { section };
+                attachment_section_role(section) == role
+                    && script.sections.get(change.index) == Some(expected)
+            }
+            None => {
+                offset + 1 == changes.len()
+                    && if reverting {
+                        change.index.checked_add(1) == Some(script.sections.len())
+                            && script.sections.get(change.index) == Some(&change.after)
+                    } else {
+                        change.index == script.sections.len()
+                    }
+            }
+        };
+        if !ordered || role.is_none() || !valid {
+            return Err(AssError::StaleAttachmentMetadata);
+        }
+        previous = Some(change.index);
+    }
+    for change in changes {
+        if reverting {
+            if let Some(before) = &change.before {
+                script.sections[change.index].clone_from(before);
+            } else {
+                script.sections.pop();
+            }
+        } else if change.before.is_some() {
+            script.sections[change.index].clone_from(&change.after);
+        } else {
+            script.sections.push(change.after.clone());
+        }
+    }
+    script.line_endings = None;
+    Ok(())
 }
 
 fn replace_or_remove_raw_section(

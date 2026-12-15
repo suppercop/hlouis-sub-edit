@@ -440,6 +440,16 @@ dlg-props-options-group = Tùy chọn
 dlg-props-mismatch-warn = Cảnh báo: Độ phân giải kịch bản không khớp với độ phân giải video đang mở.
 
 # Hộp thoại Danh sách tệp đính kèm
+dlg-attach-conflict-title = Tệp đính kèm trùng tên
+dlg-attach-conflict-body = Các tên này trùng với tệp trong phụ đề hoặc trong đợt đang thêm. Bạn có thể thay thế tệp trùng, giữ cả hai với tên khác nhau hoặc hủy cả đợt.
+dlg-attach-conflict-replace = Thay thế
+dlg-attach-conflict-keep-both = Giữ cả hai
+dlg-attach-conflict-cancel = Hủy
+status-attach-conflict-cancelled = Đã hủy đợt thêm tệp đính kèm.
+status-attach-batch-saved = Đã thêm tệp đính kèm vào phụ đề.
+err-attach-conflict-busy = Hãy xử lý đợt đính kèm đang chờ trước khi thêm đợt khác.
+err-attach-conflict-stale = Phụ đề đã thay đổi khi hộp xác nhận đang mở. Chưa thêm tệp nào. Hãy mở lại hộp chọn tệp để thử lại.
+err-attach-no-filenames = Không có tệp đính kèm nào có tên hợp lệ.
 dlg-attach-title = Danh sách tệp đính kèm
 dlg-attach-col-name = Tên tệp đính kèm
 dlg-attach-col-size = Kích thước

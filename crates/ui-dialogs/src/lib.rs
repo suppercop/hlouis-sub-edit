@@ -716,6 +716,7 @@ pub enum ActiveDialog {
     KaraokeTemplater,
     TemplateDoctor,
     Attachments,
+    AttachmentConflicts,
     ChooseEncoding,
     PasteOver,
     SortLines,
@@ -775,6 +776,10 @@ impl ActiveDialog {
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
             Self::Attachments => ("dlg-attach-title", "Attachment List"),
+            Self::AttachmentConflicts => (
+                "dlg-attach-conflict-title",
+                "Attachment Names Already Exist",
+            ),
             Self::ChooseEncoding => ("dlg-encoding-title", "Choose Encoding"),
             Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
             Self::SortLines => ("dlg-sort-title", "Arrange Lines (Second Subtitles)"),
@@ -918,7 +923,8 @@ impl ActiveDialog {
             | Self::SelectLines
             | Self::ChooseAudioTrack
             | Self::CustomAspectRatio
-            | Self::LossyEncodingPrompt => false,
+            | Self::LossyEncodingPrompt
+            | Self::AttachmentConflicts => false,
         }
     }
 
@@ -955,6 +961,7 @@ impl ActiveDialog {
             Self::ChooseAudioTrack => Vec2::new(440.0, 224.0),
             Self::CustomAspectRatio => Vec2::new(340.0, 145.0),
             Self::LossyEncodingPrompt => Vec2::new(470.0, 268.0),
+            Self::AttachmentConflicts => Vec2::new(490.0, 255.0),
             Self::MismatchPrompt => Vec2::new(640.0, 240.0),
             Self::VideoDetails => Vec2::new(520.0, 500.0),
             Self::ShiftTimes
@@ -1453,6 +1460,7 @@ impl DialogHostState {
                 | ActiveDialog::HlouisCleanWhitespace
                 | ActiveDialog::KaraokeTemplater
                 | ActiveDialog::TemplateDoctor
+                | ActiveDialog::AttachmentConflicts
                 | ActiveDialog::Attachments
                 | ActiveDialog::ChooseEncoding
                 | ActiveDialog::PasteOver
@@ -5111,6 +5119,7 @@ fn show_active_dialog_inner(
             }
         }
         ActiveDialog::Attachments
+        | ActiveDialog::AttachmentConflicts
         | ActiveDialog::ChooseEncoding
         | ActiveDialog::PasteOver
         | ActiveDialog::SortLines
@@ -5597,6 +5606,7 @@ fn show_active_dialog_inner(
                     | ActiveDialog::Preferences
                     | ActiveDialog::MkvImport
                     | ActiveDialog::FontsCheck
+                    | ActiveDialog::AttachmentConflicts
                     | ActiveDialog::Attachments
                     | ActiveDialog::ChooseEncoding
                     | ActiveDialog::PasteOver

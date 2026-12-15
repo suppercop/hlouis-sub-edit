@@ -27,8 +27,8 @@ pub use extradata::{
     wrap_move_command_preserving_folds, wrap_permute_command_preserving_folds, write_folds,
 };
 pub use history::{
-    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand, EventTimeChange,
-    UndoHistory, build_attach_many_command,
+    AttachmentSectionChange, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
+    EventTimeChange, UndoHistory, build_attach_many_command,
 };
 pub use model::{
     AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
@@ -52,6 +52,8 @@ pub use time::AssTime;
 pub enum AssError {
     #[error("fold metadata changed since this edit was prepared")]
     StaleFoldMetadata,
+    #[error("attachment sections changed since this edit was prepared")]
+    StaleAttachmentMetadata,
     #[error("event index {0} is out of range")]
     EventIndexOutOfRange(usize),
     #[error("style index {0} is out of range")]

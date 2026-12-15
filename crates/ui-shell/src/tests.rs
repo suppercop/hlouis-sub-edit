@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use theme::BaseTheme;
 use timing_controller::SpeechSegment;
+use ui_dialogs_extra::AttachmentKind;
 
 struct ZeroClock;
 impl Clock for ZeroClock {
@@ -8193,4 +8194,202 @@ fn w22_video_menu_items_re_enable_when_video_attached() {
             "`{label}` must be enabled with video"
         );
     }
+}
+
+fn f12_attachment_fixture(kind: AttachmentKind, name: &str, payload: &[u8]) -> AppShell {
+    let mut script = ScriptFile::new_default();
+    ui_dialogs_extra::attach_bytes(&mut script, kind, name, payload);
+    let mut shell = AppShell::new(script);
+    shell.dialogs.open = Some(ActiveDialog::Attachments);
+    shell
+}
+
+fn f12_submit(shell: &mut AppShell, action: AttachmentsAction) {
+    shell.handle_extra_dialog_actions(
+        action,
+        &FontsCheckAction::None,
+        ChooseEncodingAction::None,
+        PasteOverAction::None,
+        SortDialogAction::None,
+    );
+}
+
+fn f12_choose(shell: &std::rc::Rc<std::cell::RefCell<AppShell>>, label: &str) {
+    let view = std::rc::Rc::clone(shell);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1000.0, 650.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            view.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(4);
+    harness.get_by_label(label).click();
+    harness.run_steps(4);
+}
+
+fn assert_f12_payloads_after_reopen(
+    shell: &AppShell,
+    kind: AttachmentKind,
+    expect: &[(&str, &[u8])],
+) {
+    let serialized = ass_core::serialize_ass(shell.doc.script());
+    let script = ass_core::parse_ass(&serialized).value;
+    let entries = ui_dialogs_extra::list_attachments(&script);
+    assert_eq!(entries.len(), expect.len(), "{entries:?}");
+    for &(name, payload) in expect {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.kind == kind && entry.filename.eq_ignore_ascii_case(name))
+            .expect("expected embedded file after serialize/reopen");
+        assert_eq!(
+            ui_dialogs_extra::extract_attachment_bytes(&script, kind, &entry.filename).unwrap(),
+            payload
+        );
+    }
+}
+
+#[test]
+fn f12_duplicate_graphic_replace_requires_consent_and_roundtrips_bytes() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Graphic, "qa-graphic.png", &[0x01; 120]);
+    f12_submit(
+        &mut shell,
+        AttachmentsAction::AttachFile {
+            kind: AttachmentKind::Graphic,
+            filename: "qa-graphic.png".to_owned(),
+            bytes: vec![0x02; 80],
+        },
+    );
+    assert!(!shell.doc.is_dirty(), "picker must not edit before consent");
+    assert_f12_payloads_after_reopen(
+        &shell,
+        AttachmentKind::Graphic,
+        &[("qa-graphic.png", &[0x01; 120])],
+    );
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Replace");
+    let shell = shell.borrow();
+    assert_eq!(shell.doc.undo_len(), 1);
+    assert_f12_payloads_after_reopen(
+        &shell,
+        AttachmentKind::Graphic,
+        &[("qa-graphic.png", &[0x02; 80])],
+    );
+}
+
+#[test]
+fn f12_duplicate_graphic_keep_both_case_insensitive_payloads_roundtrip() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Graphic, "qa-graphic.png", &[0x11; 120]);
+    f12_submit(
+        &mut shell,
+        AttachmentsAction::AttachFile {
+            kind: AttachmentKind::Graphic,
+            filename: "QA-GRAPHIC.PNG".to_owned(),
+            bytes: vec![0x22; 80],
+        },
+    );
+    assert!(!shell.doc.is_dirty(), "case-only conflict must still ask");
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Keep both");
+    let shell = shell.borrow();
+    assert_eq!(shell.doc.undo_len(), 1);
+    assert_f12_payloads_after_reopen(
+        &shell,
+        AttachmentKind::Graphic,
+        &[
+            ("qa-graphic.png", &[0x11; 120]),
+            ("QA-GRAPHIC (2).PNG", &[0x22; 80]),
+        ],
+    );
+}
+
+#[test]
+fn f12_duplicate_cancel_in_vietnamese_leaves_batch_entirely_unchanged() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Graphic, "qa-graphic.png", &[0x30; 120]);
+    shell.set_locale(Locale::Vi);
+    let before = ass_core::serialize_ass(shell.doc.script());
+    f12_submit(
+        &mut shell,
+        AttachmentsAction::AttachFiles {
+            kind: AttachmentKind::Graphic,
+            items: vec![
+                ("new.png".to_owned(), vec![0x31; 70]),
+                ("qa-graphic.png".to_owned(), vec![0x32; 80]),
+            ],
+        },
+    );
+    assert!(
+        !shell.doc.is_dirty(),
+        "the entire batch waits for the decision"
+    );
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Hủy");
+    let shell = shell.borrow();
+    assert_eq!(ass_core::serialize_ass(shell.doc.script()), before);
+    assert!(!shell.doc.is_dirty());
+    assert_eq!(shell.doc.undo_len(), 0);
+}
+
+#[test]
+fn f12_font_batch_keep_both_reserves_names_from_the_whole_batch() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Font, "QA.ttf", b"one font");
+    f12_submit(
+        &mut shell,
+        AttachmentsAction::AttachFiles {
+            kind: AttachmentKind::Font,
+            items: vec![
+                ("qa.ttf".to_owned(), b"duplicate font".to_vec()),
+                ("qa (2).ttf".to_owned(), b"another font".to_vec()),
+                ("QA.TTF".to_owned(), b"third duplicate".to_vec()),
+            ],
+        },
+    );
+    assert!(!shell.doc.is_dirty());
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Keep both");
+    let shell = shell.borrow();
+    assert_eq!(shell.doc.undo_len(), 1);
+    assert_f12_payloads_after_reopen(
+        &shell,
+        AttachmentKind::Font,
+        &[
+            ("QA.ttf", b"one font"),
+            ("qa (2).ttf", b"another font"),
+            ("qa (3).ttf", b"duplicate font"),
+            ("qa (4).ttf", b"third duplicate"),
+        ],
+    );
+}
+
+#[test]
+fn f12_unique_attach_preserves_multiple_imported_graphics_sections() {
+    let mut script = ScriptFile::new_default();
+    ui_dialogs_extra::attach_bytes(&mut script, AttachmentKind::Graphic, "first.png", b"one");
+    let mut other = ScriptFile::new_default();
+    ui_dialogs_extra::attach_bytes(&mut other, AttachmentKind::Graphic, "second.png", b"two");
+    script.sections.extend(
+        other
+            .sections
+            .into_iter()
+            .filter(|section| matches!(section, ass_core::Section::Graphics(_))),
+    );
+    let mut shell = AppShell::new(script);
+    shell.dialogs.open = Some(ActiveDialog::Attachments);
+    f12_submit(
+        &mut shell,
+        AttachmentsAction::AttachFile {
+            kind: AttachmentKind::Graphic,
+            filename: "third.png".to_owned(),
+            bytes: b"three".to_vec(),
+        },
+    );
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Attachments));
+    assert_f12_payloads_after_reopen(
+        &shell,
+        AttachmentKind::Graphic,
+        &[
+            ("first.png", b"one"),
+            ("second.png", b"two"),
+            ("third.png", b"three"),
+        ],
+    );
 }
