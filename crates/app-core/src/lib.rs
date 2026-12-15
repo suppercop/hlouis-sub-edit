@@ -65,7 +65,7 @@ use playback::Clock;
 use recovery_draft::{DraftStamp, RecoveryDraft};
 use settings::{AppSettings, LinkedFilesMode};
 pub use sign_tracker_host::wait_for_sign_tracker_job;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -2760,14 +2760,15 @@ impl EditorApp {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
             }
         }
+        let mut seen: HashSet<PathBuf> = self
+            .recovery_candidates
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
         match second_sub_bridge::discover_second_sub_recoveries(self) {
             Ok(cands) => {
                 for cand in cands {
-                    if !self
-                        .recovery_candidates
-                        .iter()
-                        .any(|existing| existing.path == cand.path)
-                    {
+                    if seen.insert(cand.path.clone()) {
                         self.recovery_candidates.push(cand);
                     }
                 }
@@ -2777,7 +2778,7 @@ impl EditorApp {
             }
         }
 
-        self.append_orphan_recovery_candidates();
+        self.append_orphan_recovery_candidates(&mut seen);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -2786,72 +2787,50 @@ impl EditorApp {
         self.recovery_candidates.len()
     }
 
-    fn append_orphan_recovery_candidates(&mut self) {
+    fn append_orphan_recovery_candidates(&mut self, seen: &mut HashSet<PathBuf>) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
             .previous_session_unclean
             .unwrap_or_else(|| sentinel.was_unclean_shutdown());
-        match recovery::scan_recoverable_scripts(&self.autosave_cfg.autosave_dir) {
-            Ok(scan) => {
-                for w in scan.warnings {
-                    self.push_log_line(format!("WARN {w}"));
-                }
-                for entry in scan.entries {
-                    if !recovery::is_recoverable_autosave_or_crash_filename(&entry.display_name) {
-                        continue;
-                    }
-                    let is_crash_dump = autosave::is_crash_recovery_filename(&entry.display_name);
-                    let is_orphan_second = is_second_sub_autosave_filename(&entry.display_name);
-                    let parsed_parts = recover_stem_and_pid(&entry.display_name);
-                    if let Some((_, _, Some(pid))) = parsed_parts
-                        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
-                    {
-                        continue;
-                    }
-                    let mut has_stale_lock = false;
-                    if let Some((_, stem_key, _)) = parsed_parts
-                        && let Ok(disc) =
-                            discover_recoveries(&self.autosave_cfg.autosave_dir, stem_key, None)
-                    {
-                        if disc.locked_by_live_pid.is_some() {
-                            continue;
-                        }
-                        has_stale_lock = disc.unclean_shutdown_detected;
-                    }
-                    let is_untitled_dead_second = is_orphan_second
-                        && matches!(
-                            parsed_parts,
-                            Some((_, stem_key, Some(pid)))
-                                if (stem_key.eq_ignore_ascii_case("untitled.second")
-                                    || stem_key.eq_ignore_ascii_case("second_sub.second"))
-                                    && pid != std::process::id()
-                                    && !autosave::is_process_alive(pid, None)
-                        );
-                    if !unclean_session
-                        && !is_crash_dump
-                        && !has_stale_lock
-                        && !is_untitled_dead_second
-                    {
-                        continue;
-                    }
-                    let modified = std::time::UNIX_EPOCH
-                        + std::time::Duration::from_secs(entry.modified_unix_secs);
-                    let cand = RecoveryCandidate {
-                        path: entry.autosave_path,
-                        modified,
-                    };
-                    if !self
-                        .recovery_candidates
-                        .iter()
-                        .any(|existing| existing.path == cand.path)
-                    {
-                        self.recovery_candidates.push(cand);
-                    }
-                }
-            }
+        let dir = &self.autosave_cfg.autosave_dir;
+        let mut locks = match autosave::RecoveryLockIndex::scan(dir) {
+            Ok(index) => index,
             Err(err) => {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
+                return;
             }
+        };
+        let scan = {
+            // Main/Second discovery already advertised these names. Keep validating
+            // them for the old warnings even when the orphan policy would skip them.
+            let direct_names: HashSet<&str> = seen
+                .iter()
+                .filter_map(|path| path.file_name()?.to_str())
+                .collect();
+            recovery::scan_recoverable_scripts_filtered(dir, |name| {
+                direct_names.contains(name)
+                    || orphan_recovery_snapshot_is_eligible(name, unclean_session, &mut locks)
+            })
+        };
+        for warning in locks.warnings() {
+            self.push_log_line(format!("WARN {warning}"));
+        }
+        match scan {
+            Ok(scan) => {
+                for warning in scan.warnings {
+                    self.push_log_line(format!("WARN {warning}"));
+                }
+                for entry in scan.entries {
+                    if seen.insert(entry.autosave_path.clone()) {
+                        self.recovery_candidates.push(RecoveryCandidate {
+                            path: entry.autosave_path,
+                            modified: std::time::UNIX_EPOCH
+                                + std::time::Duration::from_secs(entry.modified_unix_secs),
+                        });
+                    }
+                }
+            }
+            Err(err) => self.notify_error(format!("Crash recovery scan failed: {err}")),
         }
     }
 
@@ -8476,6 +8455,40 @@ impl EditorApp {
     }
 }
 
+fn orphan_recovery_snapshot_is_eligible(
+    name: &str,
+    unclean_session: bool,
+    locks: &mut autosave::RecoveryLockIndex,
+) -> bool {
+    if !recovery::is_recoverable_autosave_or_crash_filename(name) {
+        return false;
+    }
+    let parsed = recover_stem_and_pid(name);
+    if let Some((_, _, Some(pid))) = parsed
+        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
+    {
+        return false;
+    }
+    if let Some((_, stem, _)) = parsed {
+        match locks.status_for_stem(stem) {
+            autosave::LockStatus::Live { .. } => return false,
+            autosave::LockStatus::Stale => return true,
+            autosave::LockStatus::Absent => {}
+        }
+    }
+    unclean_session
+        || autosave::is_crash_recovery_filename(name)
+        || (is_second_sub_autosave_filename(name)
+            && matches!(
+                parsed,
+                Some((_, stem, Some(pid)))
+                    if (stem.eq_ignore_ascii_case("untitled.second")
+                        || stem.eq_ignore_ascii_case("second_sub.second"))
+                        && pid != std::process::id()
+                        && !autosave::is_process_alive(pid, None)
+            ))
+}
+
 #[inline]
 fn recover_stem_and_pid(file_name: &str) -> Option<(&str, &str, Option<u32>)> {
     if let Some((raw_stem, stem_key, pid, _)) = autosave::parse_crash_recovery_parts(file_name) {
@@ -12971,6 +12984,124 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             app.shell.karaoke.as_ref().expect("kara").is_dirty(),
             "live karaoke must stay dirty"
         );
+    }
+
+    fn w23_core02_assert_direct_warning(app: &mut EditorApp, folder: &Path, stem: &str) {
+        let name = format!("{stem}.AUTOSAVE.1700000080000-00000002.ass");
+        let path = folder.join(&name);
+        // An incomplete UTF-16 code unit pair, as in a truncated snapshot.
+        let truncated = [0xff, 0xfe, 0x00, 0xd8];
+        fs::write(&path, truncated).expect("write truncated snapshot fixture");
+        app.check_crash_recovery();
+        assert!(
+            app.shell
+                .ring_log
+                .snapshot_filtered(log_window::LogLevel::Warn, "", "")
+                .iter()
+                .any(|record| record.message.contains("skipped corrupt autosave")
+                    && record.message.contains(&name))
+        );
+        assert_eq!(
+            fs::read(path).expect("truncated fixture retained"),
+            truncated
+        );
+    }
+
+    #[test]
+    fn w23_core02_preserves_direct_orphan_owner_gates_and_recovery_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(temp.path());
+        let autosaves = app.autosave_cfg.autosave_dir.clone();
+        fs::create_dir_all(&autosaves).expect("create isolated autosave dir");
+        let source = temp.path().join("current.ass");
+        let time = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let write = |path: &Path, text: &str, seconds| {
+            fs::write(path, text).expect("write fixture");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open fixture for mtime")
+                .set_modified(time(seconds))
+                .expect("set distinct modification time");
+        };
+        write(&source, W19_ASS, 1_700_000_000);
+        app.open_file(&source).expect("open source document");
+
+        let main_stem = autosave::namespaced_doc_stem(Some(&source), "current");
+        let current = format!("{main_stem}.AUTOSAVE.1700000010000-00000001.ass");
+        let legacy = "legacy.2023-11-14-22-13-40.AUTOSAVE.ass";
+        let panic = "panic-1700000030000-CRASH-RECOVERY.ass";
+        let stale = "second.0011223344556677.second.2023-11-14-22-14-00.AUTOSAVE.ass";
+        let untitled = "untitled.second.p999999999-1.AUTOSAVE.1700000050000-00000001.ass";
+        let live = "live.AUTOSAVE.1700000060000-00000001.ass";
+        let own = format!(
+            "own.p{}-1.AUTOSAVE.1700000070000-00000001.ass",
+            std::process::id()
+        );
+        let fixtures = [
+            current.as_str(),
+            legacy,
+            panic,
+            stale,
+            untitled,
+            live,
+            own.as_str(),
+            "ordinary.ass",
+        ];
+        for (i, name) in fixtures.iter().enumerate() {
+            write(
+                &autosaves.join(name),
+                W19_ASS,
+                1_700_000_010 + i as u64 * 10,
+            );
+        }
+        autosave::write_lock_file(
+            &autosaves.join(format!("live.p{}-1.session.lock", std::process::id())),
+        )
+        .expect("active secondary-session marker");
+        fs::write(
+            autosaves.join("second.0011223344556677.second.session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("dead-session marker");
+
+        let listed = |app: &EditorApp| {
+            app.recovery_candidates
+                .iter()
+                .map(|entry| {
+                    entry
+                        .path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        app.previous_session_unclean = Some(false);
+        assert_eq!(app.check_crash_recovery(), 4);
+        assert_eq!(
+            listed(&app),
+            [current.as_str(), untitled, stale, panic].map(str::to_owned)
+        );
+        app.previous_session_unclean = Some(true);
+        assert_eq!(app.check_crash_recovery(), 5);
+        assert_eq!(
+            listed(&app),
+            [current.as_str(), untitled, stale, panic, legacy].map(str::to_owned)
+        );
+        w23_core02_assert_direct_warning(&mut app, &autosaves, &main_stem);
+        assert_eq!(app.current_path.as_ref(), Some(&source));
+        assert_eq!(
+            fs::read_to_string(source).expect("source retained"),
+            W19_ASS
+        );
+        for name in fixtures {
+            assert_eq!(
+                fs::read_to_string(autosaves.join(name)).expect("fixture retained"),
+                W19_ASS
+            );
+        }
     }
 
     #[test]

@@ -738,6 +738,7 @@ fn inspect_recoverable_entry(
     dir_entry: &fs::DirEntry,
     read_buf: &mut Vec<u8>,
     warnings: &mut Vec<String>,
+    include_name: &mut impl FnMut(&str) -> bool,
 ) -> Option<RecoverableEntry> {
     let path = dir_entry.path();
     let file_name = path.file_name().map_or_else(
@@ -751,6 +752,7 @@ fn inspect_recoverable_entry(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        || !include_name(&file_name)
     {
         return None;
     }
@@ -823,6 +825,18 @@ fn inspect_recoverable_entry(
 pub fn scan_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<RecoverableScanReport, RecoveryError> {
+    scan_recoverable_scripts_filtered(autosave_dir, |_| true)
+}
+
+/// Like the full recovery scan, but only inspects files whose name passes the filter.
+/// The filter runs before any metadata or payload read for that file.
+///
+/// # Errors
+/// Returns I/O error if the directory cannot be read (missing directories are empty).
+pub fn scan_recoverable_scripts_filtered(
+    autosave_dir: &Path,
+    mut include_name: impl FnMut(&str) -> bool,
+) -> Result<RecoverableScanReport, RecoveryError> {
     let read_dir = match fs::read_dir(autosave_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RecoverableScanReport::default()),
@@ -842,9 +856,12 @@ pub fn scan_recoverable_scripts(
                 continue;
             }
         };
-        if let Some(entry) =
-            inspect_recoverable_entry(&dir_entry, &mut read_buf, &mut report.warnings)
-        {
+        if let Some(entry) = inspect_recoverable_entry(
+            &dir_entry,
+            &mut read_buf,
+            &mut report.warnings,
+            &mut include_name,
+        ) {
             report.entries.push(entry);
         }
     }
@@ -1659,6 +1676,52 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].event_line_count, 2);
+    }
+
+    #[test]
+    fn w23_core02_filtered_scan_does_not_inspect_rejected_ass_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keep = dir.path().join("keep.AUTOSAVE.1700000000000-00000001.ass");
+        let empty = dir.path().join("empty.AUTOSAVE.1700000000000-00000001.ass");
+        let unrelated = dir.path().join("ordinary.ass");
+        let unrelated_empty = dir.path().join("ordinary-empty.ass");
+        fs::write(
+            &keep,
+            b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Keep\n",
+        )
+        .expect("write eligible snapshot");
+        fs::write(&empty, b"").expect("write empty eligible snapshot");
+        fs::write(&unrelated, b"ordinary non-subtitle text").expect("write unrelated file");
+        fs::write(&unrelated_empty, b"").expect("write empty unrelated file");
+
+        let filtered = scan_recoverable_scripts_filtered(
+            dir.path(),
+            is_recoverable_autosave_or_crash_filename,
+        )
+        .expect("scan eligible names");
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].autosave_path, keep);
+        assert_eq!(filtered.entries[0].event_line_count, 1);
+        assert_eq!(filtered.warnings.len(), 1);
+        assert!(filtered.warnings[0].contains("empty.AUTOSAVE."));
+        let unfiltered = scan_recoverable_scripts(dir.path()).expect("unfiltered control");
+        // The unfiltered scanner accepts ordinary text as a zero-event entry.
+        assert!(
+            unfiltered
+                .entries
+                .iter()
+                .any(|entry| { entry.autosave_path == unrelated && entry.event_line_count == 0 })
+        );
+        assert!(
+            unfiltered
+                .warnings
+                .iter()
+                .any(|w| w.contains("ordinary-empty.ass"))
+        );
+        assert_eq!(
+            fs::read(&unrelated).expect("unrelated unchanged"),
+            b"ordinary non-subtitle text"
+        );
     }
 
     #[test]
