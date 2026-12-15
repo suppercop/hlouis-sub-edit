@@ -609,7 +609,10 @@ fn build_bestsource_timeline(
         .try_reserve_exact(num_frames)
         .map_err(|_| MediaError::InvalidMetadata)?;
     let mut keyframes = Vec::new();
+    let mut grid =
+        crate::IndexedCfr::new(i64::from(p.fps_num), i64::from(p.fps_den), tb_num, tb_den);
     for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
+        grid.observe(i, t);
         let norm_t = if t == i64::MIN || pts_origin == 0 {
             t
         } else {
@@ -667,6 +670,11 @@ fn build_bestsource_timeline(
         sar_num: u32::try_from(p.sar_num).unwrap_or(0),
         sar_den: u32::try_from(p.sar_den).unwrap_or(0),
         source: crate::SourceVideoMetadata {
+            verified_cfr: if pts_origin == 0 && key.len() == num_frames {
+                grid.finish(num_frames)
+            } else {
+                None
+            },
             rotation_deg: p.rotation_deg,
             colorspace: p.colorspace,
             color_range: p.color_range,

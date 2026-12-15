@@ -693,6 +693,10 @@ impl NativeVideo {
                 position,
                 timeline_unchanged,
             } => {
+                // A newly proven scalar rate needs no renderer/timeline rebuild.
+                if timeline_unchanged {
+                    self.source.verified_cfr = info.source.verified_cfr;
+                }
                 if timeline_unchanged
                     && self.source == info.source
                     && self.sar == info.sar()
@@ -2279,6 +2283,9 @@ impl VideoProvider for NativeVideo {
     fn timecodes(&self) -> &Timecodes {
         &self.timecodes
     }
+    fn verified_cfr(&self) -> Option<(u64, u64)> {
+        self.source.verified_cfr
+    }
     fn keyframes(&self) -> &[u32] {
         &self.keyframes
     }
@@ -2910,7 +2917,7 @@ mod tests {
         }
     }
 
-    fn color_fixture_decoders(path: &Path) -> [Box<dyn media::VideoProvider>; 3] {
+    fn fixture_decoders(path: &Path) -> [Box<dyn media::VideoProvider>; 3] {
         let opts = media::BestSourceOptions {
             track: -1,
             threads: 1,
@@ -2924,6 +2931,65 @@ mod tests {
                     .unwrap(),
             ),
         ]
+    }
+
+    // Generate each clip with ffmpeg -f lavfi -i color=c=gray:s=320x180:r=RATE:d=3
+    // -pix_fmt yuv420p -c:v libx264 -bf 0 NAME.mp4 using the fractions below.
+    // For vfr.mp4 use RATE=24 and add -vf "select='not(eq(n,50))'" -fps_mode vfr.
+    #[test]
+    #[ignore = "set W23_CFR_FIXTURES to the six synthetic CORE-05 clips"]
+    fn w23_microdvd_verified_index_only_on_real_decoders() {
+        let dir = std::path::PathBuf::from(std::env::var_os("W23_CFR_FIXTURES").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("headerless.sub");
+        std::fs::write(&sub, "{86400}{86424}hour\n").unwrap();
+        let mut errors = Vec::new();
+        for (name, expected) in [
+            ("film", Some((24_u64, 1_u64))),
+            ("pal", Some((25, 1))),
+            ("film-ntsc", Some((24000, 1001))),
+            ("ntsc", Some((30000, 1001))),
+            ("odd", Some((12345, 512))),
+            ("vfr", None),
+        ] {
+            for decoder in fixture_decoders(&dir.join(format!("{name}.mp4"))) {
+                let mut provider = NativeVideo::open(
+                    &tmp.path().join("placeholder.mkv"),
+                    &egui::Context::default(),
+                    String::new(),
+                    Arc::default(),
+                )
+                .unwrap();
+                provider.adopt(decoder.info()).unwrap();
+                // Even true CFR has a dense PTS table; don't change playback classification.
+                assert_eq!(provider.timecodes().cfr_rational(), None);
+                let mut app = app_core::EditorApp::new_without_demo_media(
+                    ass_core::ScriptFile::new_default(),
+                );
+                app.attach_video_provider(Box::new(provider), None);
+                app_core::file_menu::open_subtitle_interactive(&mut app, &sub, None).unwrap();
+                let offered = app.shell.file_menu.microdvd_video_rate;
+                let want = if decoder.kind() == media::ProviderKind::Quick {
+                    None
+                } else {
+                    expected
+                };
+                let ok = match (offered, want) {
+                    (None, None) => true,
+                    (Some((n, d)), Some((a, b))) => n * b == d * a,
+                    _ => false,
+                };
+                if !ok {
+                    errors.push(format!(
+                        "{name} {:?} nominal={}/{} offered={offered:?}, expected={want:?}",
+                        decoder.kind(),
+                        decoder.info().fps_num,
+                        decoder.info().fps_den
+                    ));
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 
     // FFmpeg fixture recipe: docs/w23-media-geometry.md. Use only the first
@@ -2942,7 +3008,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         for (name, deg, size, matrix) in cases {
             let path = dir.join(name);
-            for decoder in color_fixture_decoders(&path) {
+            for decoder in fixture_decoders(&path) {
                 let mut provider = NativeVideo::open(
                     &tmp.path().join("placeholder.mkv"),
                     &egui::Context::default(),
@@ -3000,7 +3066,7 @@ mod tests {
             "unsupported.mkv",
         ] {
             let path = dir.join(name);
-            for decoder in color_fixture_decoders(&path) {
+            for decoder in fixture_decoders(&path) {
                 let info = decoder.info();
                 for command in [
                     "dialog/mismatch/resample",

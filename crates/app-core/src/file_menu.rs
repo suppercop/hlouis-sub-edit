@@ -268,6 +268,68 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
     Ok(())
 }
 
+/// A scalar `MicroDVD` rate cannot represent arbitrary PTS. External
+/// timecodes supersede the provider; never infer FPS from a rounded timestamp.
+fn microdvd_video_rate(app: &EditorApp) -> Option<(u64, u64)> {
+    if !app.shell.has_loaded_video() || app.shell.playback.is_none() {
+        return None;
+    }
+    let tc = app.shell.loaded_timecodes.as_ref()?;
+    let rate = if app.shell.timecodes_path.is_some() {
+        tc.cfr_rational()?
+    } else {
+        app.video.verified_cfr()?
+    };
+    microdvd_fps(rate).map(|_| rate)
+}
+
+fn microdvd_fps((num, den): (u64, u64)) -> Option<f64> {
+    let rate = num as f64 / den as f64;
+    (1.0..=1000.0).contains(&rate).then_some(rate)
+}
+
+pub(crate) fn microdvd_save_rate(app: &EditorApp) -> Result<f64, AppError> {
+    microdvd_video_rate(app)
+        .and_then(microdvd_fps)
+        .ok_or_else(|| {
+            AppError::Document(
+                app.shell
+                    .catalog
+                    .get("err-microdvd-cfr-required")
+                    .unwrap_or("No confirmed constant frame rate. Choose an FPS manually.")
+                    .to_owned(),
+            )
+        })
+}
+
+fn prompt_microdvd(
+    app: &mut EditorApp,
+    path: PathBuf,
+    encoding: Option<String>,
+    is_save: bool,
+    is_second: bool,
+) {
+    app.shell.file_menu.microdvd_video_rate = microdvd_video_rate(app);
+    app.shell.file_menu.modal = Some(FileModal::MicroDvdFps {
+        path,
+        encoding,
+        is_save,
+        is_second,
+    });
+}
+
+/// A quick-open preview may be replaced by the exact index while the
+/// modal is open. Only update the available row; keep confirmed choices frozen.
+pub(crate) fn refresh_microdvd_prompt(app: &mut EditorApp) {
+    if matches!(
+        app.shell.file_menu.modal,
+        Some(FileModal::MicroDvdFps { .. })
+    ) && app.shell.file_menu.confirmed_microdvd.is_none()
+    {
+        app.shell.file_menu.microdvd_video_rate = microdvd_video_rate(app);
+    }
+}
+
 /// Interactive open helper: handles `.sub` missing-FPS prompt and `.txt` import options modal
 /// before delegating to [`open_subtitle_any_format_with_options`].
 pub fn open_subtitle_interactive(
@@ -295,12 +357,13 @@ pub fn open_subtitle_interactive(
         ..OpenOptions::default()
     };
     if !open_subtitle_any_format_inner(app, path, &opts, true)? {
-        app.shell.file_menu.modal = Some(FileModal::MicroDvdFps {
-            path: path.to_path_buf(),
-            encoding: explicit_encoding.map(str::to_owned),
-            is_save: false,
-            is_second: false,
-        });
+        prompt_microdvd(
+            app,
+            path.to_path_buf(),
+            explicit_encoding.map(str::to_owned),
+            false,
+            false,
+        );
     }
     Ok(())
 }
@@ -409,7 +472,23 @@ fn open_subtitle_any_format_inner(
             Vec::new(),
         )
     } else {
-        match open_subtitle_bytes(&bytes, &ext, opts) {
+        // If the file gained a header while the FPS prompt was open, use
+        // that rate, not the video. Read both attempts from the same snapshot.
+        let opened = if defer_microdvd_fps && opts.microdvd_fps.is_some() {
+            let detect = OpenOptions {
+                microdvd_fps: None,
+                ..opts.clone()
+            };
+            match open_subtitle_bytes(&bytes, &ext, &detect) {
+                Err(SubtitleFormatError::MicroDvdFpsRequired) => {
+                    open_subtitle_bytes(&bytes, &ext, opts)
+                }
+                other => other,
+            }
+        } else {
+            open_subtitle_bytes(&bytes, &ext, opts)
+        };
+        match opened {
             Ok(opened) => {
                 if opened.format == SubtitleFormat::Srt && opened.script.events().count() == 0 {
                     let text_only = std::str::from_utf8(&bytes).is_ok_and(|s| !s.trim().is_empty());
@@ -852,12 +931,7 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
         return Ok(true);
     }
     if fmt == SubtitleFormat::MicroDvd {
-        app.shell.file_menu.modal = Some(FileModal::MicroDvdFps {
-            path: dest,
-            encoding: Some("UTF-8".to_owned()),
-            is_save: true,
-            is_second,
-        });
+        prompt_microdvd(app, dest, Some("UTF-8".to_owned()), true, is_second);
         return Ok(false);
     }
     if !app.shell.file_menu.suppress_non_ass_save_notice {
@@ -1645,11 +1719,22 @@ pub(crate) fn run_file_menu_host_command(
             if let Some((path, enc, fps, is_save, is_second)) =
                 app.shell.file_menu.confirmed_microdvd.take()
             {
-                let chosen_fps = fps.or_else(|| {
-                    let tc = app.video.timecodes();
-                    let ms = tc.frame_to_time_ms(1, keyframes::TimeType::Exact);
-                    (ms > 0).then(|| 1000.0 / (ms as f64))
-                });
+                let offered = app.shell.file_menu.microdvd_video_rate.take();
+                let chosen_fps = match fps {
+                    Some(rate) => (1.0..=1000.0).contains(&rate).then_some(rate),
+                    None => offered
+                        .filter(|r| Some(*r) == microdvd_video_rate(app))
+                        .and_then(microdvd_fps),
+                };
+                let Some(rate) = chosen_fps else {
+                    prompt_microdvd(app, path, enc, is_save, is_second);
+                    app.shell.set_status_localized(
+                        "err-microdvd-cfr-required",
+                        &[],
+                        "No confirmed constant frame rate. Choose an FPS manually.",
+                    );
+                    return Ok(());
+                };
                 if is_save {
                     if app.shell.file_menu.suppress_non_ass_save_notice {
                         finish_non_ass_save_and_continue(
@@ -1658,23 +1743,27 @@ pub(crate) fn run_file_menu_host_command(
                             &path,
                             enc.as_deref().unwrap_or("UTF-8"),
                             is_second,
-                            chosen_fps,
+                            Some(rate),
                         )?;
                     } else {
                         app.shell.file_menu.modal = Some(FileModal::NonAssSaveNotice {
                             dest: path,
                             encoding: enc.unwrap_or_else(|| "UTF-8".to_owned()),
                             is_second,
-                            microdvd_fps: chosen_fps,
+                            microdvd_fps: Some(rate),
                         });
                     }
                 } else {
                     let opts = OpenOptions {
                         encoding: enc,
-                        microdvd_fps: Some(chosen_fps.unwrap_or(23.976)),
+                        microdvd_fps: Some(rate),
                         ..OpenOptions::default()
                     };
-                    open_subtitle_any_format_with_options(app, &path, &opts)?;
+                    if fps.is_none() {
+                        open_subtitle_any_format_inner(app, &path, &opts, true)?;
+                    } else {
+                        open_subtitle_any_format_with_options(app, &path, &opts)?;
+                    }
                 }
             }
         }
@@ -2034,6 +2123,237 @@ mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
     use tempfile::tempdir;
+
+    struct MicroDvdSavePath(PathBuf);
+    impl crate::media::FileDialogs for MicroDvdSavePath {
+        fn pick_file(&mut self, _kind: crate::media::PickKind) -> Option<PathBuf> {
+            None
+        }
+        fn pick_save(&mut self, _name: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn microdvd_app(tc: Option<keyframes::Timecodes>) -> EditorApp {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,1:00:00.00,1:00:01.00,Default,,0,0,0,,hour\n";
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+        app.shell.file_menu.suppress_non_ass_save_notice = true;
+        if let Some(tc) = tc {
+            app.attach_video_provider(
+                Box::new(crate::media::DummyVideoProvider::with_timecodes(
+                    16,
+                    16,
+                    tc,
+                    vec![],
+                )),
+                None,
+            );
+        }
+        app
+    }
+
+    fn confirm_microdvd(app: &mut EditorApp, fps: Option<f64>) {
+        let Some(FileModal::MicroDvdFps {
+            path,
+            encoding,
+            is_save,
+            is_second,
+        }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected FPS dialog")
+        };
+        app.shell.file_menu.confirmed_microdvd = Some((path, encoding, fps, is_save, is_second));
+        run_file_menu_host_command(
+            app,
+            "file/microdvd_fps_confirmed",
+            &egui::Context::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn w23_microdvd_hour_uses_exact_rational_not_rounded_first_timestamp() {
+        let tmp = tempdir().unwrap();
+        for (n, d, start) in [
+            (24, 1, 86400),
+            (24000, 1001, 86314),
+            (25, 1, 90000),
+            (30000, 1001, 107893),
+            (12345, 512, 86801),
+        ] {
+            let path = tmp.path().join(format!("hour-{n}.sub"));
+            let mut app = microdvd_app(Some(keyframes::Timecodes::from_cfr(n, d).unwrap()));
+            app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
+            assert!(!save_as_interactive(&mut app, false).unwrap());
+            confirm_microdvd(&mut app, None);
+            let out = std::fs::read_to_string(&path).unwrap();
+            let mut rows = out.trim_start_matches('\u{feff}').lines();
+            assert_eq!(
+                rows.next().unwrap(),
+                format!("{{1}}{{1}}{:.6}", n as f64 / d as f64)
+            );
+            assert!(
+                rows.next().unwrap().starts_with(&format!("{{{start}}}")),
+                "{out}"
+            );
+            assert!(app.current_path.is_none());
+        }
+    }
+
+    #[test]
+    fn w23_microdvd_no_video_or_vfr_keeps_prompt_until_explicit_fps() {
+        let tmp = tempdir().unwrap();
+        for tc in [
+            None,
+            Some(keyframes::Timecodes::from_vfr_ms(vec![0, 42, 83, 153, 195]).unwrap()),
+            Some(keyframes::Timecodes::from_vfr_ms(vec![1000, 1042, 1083]).unwrap()),
+        ] {
+            let path = tmp.path().join("choice.sub");
+            std::fs::write(&path, "original").unwrap();
+            let mut app = microdvd_app(tc);
+            app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
+            assert!(!save_as_interactive(&mut app, false).unwrap());
+            confirm_microdvd(&mut app, None);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+            confirm_microdvd(&mut app, Some(29.97));
+            let out = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                out.contains("{1}{1}29.970000") && out.contains("{107892}"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn w23_microdvd_header_and_manual_precede_video() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("rate.sub");
+        for (header, manual) in [
+            ("{1}{1}25\n", None),
+            ("{0}{0}25\n", None),
+            ("", Some(25.0)),
+            ("", None),
+        ] {
+            let mut app = microdvd_app(Some(keyframes::Timecodes::from_cfr(24, 1).unwrap()));
+            std::fs::write(&path, format!("{header}{{86400}}{{86424}}hour\n")).unwrap();
+            open_subtitle_interactive(&mut app, &path, None).unwrap();
+            if header.is_empty() {
+                confirm_microdvd(&mut app, manual);
+            } else {
+                assert!(app.shell.file_menu.modal.is_none());
+            }
+            let start = app
+                .shell
+                .doc
+                .script()
+                .events()
+                .next()
+                .unwrap()
+                .start()
+                .as_ms();
+            assert_eq!(
+                start,
+                if header.is_empty() && manual.is_none() {
+                    3_599_980
+                } else {
+                    3_455_980
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn w23_microdvd_revalidates_pending_rate_and_new_header() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("pending.sub");
+        let mut app = microdvd_app(Some(keyframes::Timecodes::from_cfr(24, 1).unwrap()));
+        app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
+        assert!(!save_as_interactive(&mut app, false).unwrap());
+        assert_eq!(app.shell.file_menu.microdvd_video_rate, Some((24, 1)));
+        app.shell.timecodes_path = Some(tmp.path().join("external.txt"));
+        app.shell.loaded_timecodes =
+            Some(keyframes::Timecodes::from_vfr_ms(vec![0, 42, 83, 155]).unwrap());
+        confirm_microdvd(&mut app, None);
+        assert_eq!(app.shell.file_menu.microdvd_video_rate, None);
+        assert!(!path.exists());
+        app.shell.loaded_timecodes = Some(keyframes::Timecodes::from_cfr(25, 1).unwrap());
+        confirm_microdvd(&mut app, None);
+        assert!(!path.exists());
+        assert_eq!(app.shell.file_menu.microdvd_video_rate, Some((25, 1)));
+        confirm_microdvd(&mut app, Some(0.0));
+        assert!(!path.exists());
+        confirm_microdvd(&mut app, None);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("{90000}"));
+
+        std::fs::write(&path, "{86400}{86424}hour\n").unwrap();
+        open_subtitle_interactive(&mut app, &path, None).unwrap();
+        std::fs::write(&path, "{1}{1}24\n{86400}{86424}hour\n").unwrap();
+        confirm_microdvd(&mut app, None);
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .events()
+                .next()
+                .unwrap()
+                .start()
+                .as_ms(),
+            3_599_980
+        );
+    }
+
+    #[test]
+    fn w23_microdvd_secondary_save_uses_the_same_verified_rate_and_own_text() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("second.sub");
+        let mut app = microdvd_app(Some(keyframes::Timecodes::from_cfr(24000, 1001).unwrap()));
+        let raw = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,1:00:00.00,1:00:01.00,Default,,0,0,0,,second\n";
+        app.recover_from_path_bytes(&tmp.path().join("recovered.ass"), raw, true);
+        app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
+        assert!(!save_as_interactive(&mut app, true).unwrap());
+        confirm_microdvd(&mut app, None);
+        let out = std::fs::read_to_string(path).unwrap();
+        assert!(
+            out.contains("{1}{1}23.976024") && out.contains("{86314}"),
+            "{out}"
+        );
+        assert!(out.contains("second") && !out.contains("hour"), "{out}");
+    }
+
+    #[test]
+    fn w23_microdvd_save_rejects_missing_rate_and_preserves_pending_choice() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("pending.sub");
+        let mut app = microdvd_app(None);
+        app.current_path = Some(path.clone());
+        assert!(app.save().is_err());
+        assert!(!path.exists());
+        let mut app = microdvd_app(Some(keyframes::Timecodes::from_cfr(30000, 1001).unwrap()));
+        app.shell.file_menu.suppress_non_ass_save_notice = false;
+        app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
+        assert!(!save_as_interactive(&mut app, false).unwrap());
+        confirm_microdvd(&mut app, None);
+        let Some(FileModal::NonAssSaveNotice {
+            dest,
+            encoding,
+            is_second,
+            microdvd_fps,
+        }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected save notice")
+        };
+        assert!(!path.exists());
+        assert_eq!(microdvd_fps, Some(30000.0 / 1001.0));
+        app.shell.file_menu.confirmed_non_ass_save =
+            Some((dest, encoding, is_second, microdvd_fps));
+        run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("{107893}"));
+    }
 
     fn w23_video_case(
         source: (u32, u32),

@@ -1339,9 +1339,7 @@ impl EditorApp {
         if fmt != subtitle_formats::SubtitleFormat::Ass {
             let enc = self.shell.doc.encoding().to_owned();
             let fps = if fmt == subtitle_formats::SubtitleFormat::MicroDvd {
-                let tc = self.video.timecodes();
-                let ms = tc.frame_to_time_ms(1, keyframes::TimeType::Exact);
-                (ms > 0).then(|| 1000.0 / (ms as f64))
+                Some(file_menu::microdvd_save_rate(self)?)
             } else {
                 None
             };
@@ -6410,6 +6408,7 @@ impl EditorApp {
             self.notify_error(err.to_string());
         }
         dialogs_exec::sync_dialog_on_open(self);
+        file_menu::refresh_microdvd_prompt(self);
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;

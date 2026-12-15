@@ -112,6 +112,11 @@ pub trait VideoProvider {
     fn height(&self) -> u32;
     fn frame_count(&self) -> u32;
     fn timecodes(&self) -> &Timecodes;
+    /// Exact configured CFR. Native providers must override this to distinguish
+    /// indexed evidence from approximate playback defaults.
+    fn verified_cfr(&self) -> Option<(u64, u64)> {
+        self.timecodes().cfr_rational()
+    }
     fn keyframes(&self) -> &[u32];
     fn is_keyframe(&self, frame: u32) -> bool {
         self.keyframes().binary_search(&frame).is_ok()
