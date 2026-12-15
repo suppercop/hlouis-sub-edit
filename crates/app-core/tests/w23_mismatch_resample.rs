@@ -24,6 +24,8 @@ fn sign_script() -> ass_core::ScriptFile {
 ScriptType: v4.00+
 PlayResX: 960
 PlayResY: 720
+LayoutResX: 960
+LayoutResY: 720
 YCbCr Matrix: TV.601
 
 [Events]

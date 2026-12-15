@@ -28,7 +28,7 @@ pub mod properties_help;
 pub mod tools_dialogs;
 
 pub use assistants::{
-    ResampleExtraState, StylingAssistantState, TranslationAssistantState,
+    OriginalDisplaySource, ResampleExtraState, StylingAssistantState, TranslationAssistantState,
     split_leading_override_tags, split_translation_segments,
 };
 pub use audio_eq::{
@@ -3184,7 +3184,8 @@ fn show_active_dialog_inner(
 ) -> Option<DialogAction> {
     let enabled = ui.is_enabled();
     // Enter choosing a mode must not also apply it in the same frame.
-    let needs_aspect_choice = host.resample_extra.needs_aspect_choice;
+    let resample_needs_choice =
+        host.resample_extra.needs_aspect_choice || !host.resample_extra.can_apply_source_geometry();
     let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
         ui.input(|i| {
             let esc = i.key_pressed(egui::Key::Escape);
@@ -5535,7 +5536,7 @@ fn show_active_dialog_inner(
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplySelectLines),
-                    ActiveDialog::Resample if needs_aspect_choice => None,
+                    ActiveDialog::Resample if resample_needs_choice => None,
                     ActiveDialog::Resample => host
                         .models
                         .resample

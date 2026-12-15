@@ -56,6 +56,26 @@ fn attach_commit_recorder(app: &mut EditorApp) -> Arc<Mutex<Vec<CommitType>>> {
 }
 
 fn click_button_and_pump(app: EditorApp, button_label: &str) -> EditorApp {
+    click_controls_and_pump(app, &[(egui::accesskit::Role::Button, button_label)])
+}
+
+fn confirm_resample_using_playres(app: EditorApp) -> EditorApp {
+    click_controls_and_pump(
+        app,
+        &[
+            (
+                egui::accesskit::Role::RadioButton,
+                "Use PlayRes as original size",
+            ),
+            (egui::accesskit::Role::Button, "OK"),
+        ],
+    )
+}
+
+fn click_controls_and_pump(
+    app: EditorApp,
+    controls: &[(egui::accesskit::Role, &str)],
+) -> EditorApp {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 800.0))
         .with_accessibility_check(false)
@@ -66,17 +86,17 @@ fn click_button_and_pump(app: EditorApp, button_label: &str) -> EditorApp {
             app,
         );
     harness.step();
-    // The dialog is drawn last, so its button is the last match (AccessKit also exposes
-    // toolbar / menu entries with the same label).
-    harness
-        .get_all_by_role_and_label(egui::accesskit::Role::Button, button_label)
-        .last()
-        .expect("dialog button")
-        .click();
-    // Frame 1: egui registers button click -> ui-shell queues pending_commands -> app-core executes.
-    harness.step();
-    // Frame 2: settle UI state.
-    harness.step();
+    for &(role, label) in controls {
+        // The dialog is drawn last; the toolbar may expose the same label.
+        harness
+            .get_all_by_role_and_label(role, label)
+            .last()
+            .expect("dialog control")
+            .click();
+        // Dispatch through the shell and settle UI state.
+        harness.step();
+        harness.step();
+    }
     // If an off-thread job (e.g. Karaoke Templater under CI load) ran past the sync grace window,
     // pump frames until it reports completion so downstream assertions observe deterministic state.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -316,7 +336,7 @@ fn e2e_tpp_select_resample_properties_jumpto_and_hlouis_select() {
     app.shell.dialogs.models.resample.dest_x = 1280;
     app.shell.dialogs.models.resample.dest_y = 720;
     app.shell.dialogs.open = Some(ActiveDialog::Resample);
-    let mut app = click_button_and_pump(app, "OK");
+    let mut app = confirm_resample_using_playres(app);
     let info = app.shell.doc.script().script_info().expect("info");
     assert_eq!(info.get("PlayResX"), Some("1280"));
     assert_eq!(info.get("PlayResY"), Some("720"));
