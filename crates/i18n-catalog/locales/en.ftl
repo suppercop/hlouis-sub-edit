@@ -2138,6 +2138,7 @@ dlg-vdetails-na = N/A
 dlg-vdetails-auto = Auto
 dlg-fonts-warn-no-events = the script has no [Events] section; no fonts were checked
 dlg-fonts-warn-no-text = no dialogue line contains visible text; no fonts were checked
+dlg-fonts-zip-kept-existing = Kept the existing archive '{ $existing }'. Saved to '{ $output }'.
 dlg-fonts-warn-unknown-style = line { $line } uses undefined style `{ $style }`; the default style's font was assumed
 dlg-export-clean-script-info = Clean Script Info
 dlg-export-fps-input-vfr = Variable (VFR)

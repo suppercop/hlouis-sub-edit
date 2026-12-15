@@ -8,12 +8,17 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ass_core::ScriptFile;
+use i18n_catalog::{Catalog, Locale};
+use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 
-use crate::{FontCheckReport, FontProvider, FontSpec, MockFontProvider, check_fonts};
+use crate::{
+    FontCheckReport, FontCheckWarning, FontProvider, FontSpec, MockFontProvider, check_fonts,
+};
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -205,11 +210,45 @@ fn push_log(log: &mut Vec<CollectorLogEntry>, severity: CollectorLogSeverity, me
     log.push(CollectorLogEntry { severity, message });
 }
 
+fn collector_catalog(vi: bool) -> &'static Catalog {
+    static EN: LazyLock<Catalog> = LazyLock::new(|| Catalog::for_locale(Locale::En));
+    static VI: LazyLock<Catalog> = LazyLock::new(|| Catalog::for_locale(Locale::Vi));
+    if vi { &VI } else { &EN }
+}
+
+fn localized_font_warning(warning: &FontCheckWarning, vi: bool) -> String {
+    if !vi {
+        return warning.to_string();
+    }
+    let catalog = collector_catalog(true);
+    let localized = match warning {
+        FontCheckWarning::NoEventsSection => catalog.get("dlg-fonts-warn-no-events"),
+        FontCheckWarning::NoRenderedText => catalog.get("dlg-fonts-warn-no-text"),
+        FontCheckWarning::UnknownStyle { line, style } => {
+            let line = (line + 1).to_string();
+            let mut message = String::new();
+            if catalog.format_into(
+                "dlg-fonts-warn-unknown-style",
+                &[("line", line.as_str()), ("style", style.as_str())],
+                &mut message,
+            ) {
+                return message;
+            }
+            None
+        }
+    };
+    localized.map_or_else(|| warning.to_string(), str::to_owned)
+}
+
 fn build_collector_diagnostics(report: &FontCheckReport, vi: bool) -> Vec<CollectorLogEntry> {
     let mut log = Vec::new();
 
     for warning in &report.warnings {
-        push_log(&mut log, CollectorLogSeverity::Warning, warning.to_string());
+        push_log(
+            &mut log,
+            CollectorLogSeverity::Warning,
+            localized_font_warning(warning, vi),
+        );
     }
 
     let missing_font_set: HashSet<&FontSpec> =
@@ -854,13 +893,92 @@ fn append_zip_central_directory_entry(
     central_dir.extend_from_slice(name_bytes);
 }
 
+fn create_zip_stage(parent: &Path) -> Result<NamedTempFile, FontsCollectorError> {
+    let parent_error = |source| FontsCollectorError::Io {
+        path: parent.to_path_buf(),
+        source,
+    };
+    fs::create_dir_all(parent).map_err(parent_error)?;
+    // tempfile's Windows publish takes UTF-16 paths directly. A canonical parent provides the
+    // extended-length prefix for long paths and gives staging and publish the same directory.
+    #[cfg(windows)]
+    let canonical = parent.canonicalize().map_err(parent_error)?;
+    #[cfg(windows)]
+    let parent = canonical.as_path();
+
+    tempfile::Builder::new()
+        .prefix(".fonts_zip.")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(parent_error)
+}
+
+fn publish_staged_zip(
+    mut staged: TempPath,
+    requested: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, FontsCollectorError> {
+    const MAX_NAME_ATTEMPTS: usize = 10_000;
+    use std::io::ErrorKind;
+
+    let invalid_path = || FontsCollectorError::Io {
+        path: requested.to_path_buf(),
+        source: ErrorKind::InvalidInput.into(),
+    };
+    let directory = staged.parent().ok_or_else(invalid_path)?.to_path_buf();
+    if requested
+        .file_name()
+        .is_none_or(|name| name.as_encoded_bytes().contains(&0))
+    {
+        return Err(invalid_path());
+    }
+    let mut archive = requested.to_path_buf();
+    let mut index = 1;
+    loop {
+        if index > 1 {
+            let mut filename = requested
+                .file_stem()
+                .ok_or_else(invalid_path)?
+                .to_os_string();
+            filename.push(format!(" ({index})"));
+            if let Some(extension) = requested.extension() {
+                filename.push(".");
+                filename.push(extension);
+            }
+            archive.set_file_name(filename);
+        }
+        // Publish is the commit point. Before it, cancellation only drops the staged path.
+        if is_cancelled(cancel) {
+            return Err(FontsCollectorError::Cancelled);
+        }
+        let name = archive.file_name().ok_or_else(invalid_path)?;
+        // On Windows this uses a same-volume move without replacement; a concurrent winner
+        // cannot be overwritten. A collision gives the same fsynced stage back for the next name.
+        match staged.persist_noclobber(directory.join(name)) {
+            Ok(()) => return Ok(archive),
+            Err(failure)
+                if failure.error.kind() == ErrorKind::AlreadyExists
+                    && index < MAX_NAME_ATTEMPTS =>
+            {
+                staged = failure.path;
+                index += 1;
+            }
+            Err(failure) => {
+                return Err(FontsCollectorError::Io {
+                    path: archive,
+                    source: failure.error,
+                });
+            }
+        }
+    }
+}
 /// Streams a standard uncompressed (STORE, method 0) ZIP archive with UTF-8 filenames and valid
 /// IEEE 802.3 CRC-32 checksums into an atomic temporary file without buffering font payloads.
 fn write_store_zip_streaming(
     zip_dest: &Path,
     planned: &[(PathBuf, String)],
     cancel: Option<&AtomicBool>,
-) -> Result<(), FontsCollectorError> {
+) -> Result<PathBuf, FontsCollectorError> {
     if is_cancelled(cancel) {
         return Err(FontsCollectorError::Cancelled);
     }
@@ -873,8 +991,8 @@ fn write_store_zip_streaming(
             entry: "archive entry count".to_owned(),
         })?;
 
-    let (tmp_file, mut guard) = create_atomic_temp_file(parent_dir, "fonts_zip")?;
-    let tmp_path = guard.path.clone().unwrap_or_else(|| zip_dest.to_path_buf());
+    let (tmp_file, staged) = create_zip_stage(parent_dir)?.into_parts();
+    let tmp_path: &Path = staged.as_ref();
     let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
     let mut central_dir = Vec::with_capacity(planned.len() * 64);
     let mut written_bytes: u64 = 0;
@@ -883,7 +1001,7 @@ fn write_store_zip_streaming(
     {
         let mut state = ZipStreamState {
             writer: &mut writer,
-            tmp_path: &tmp_path,
+            tmp_path,
             central_dir: &mut central_dir,
             written_bytes: &mut written_bytes,
             chunk_buf: &mut chunk_buf,
@@ -907,7 +1025,7 @@ fn write_store_zip_streaming(
     writer
         .write_all(&central_dir)
         .map_err(|source| FontsCollectorError::Io {
-            path: tmp_path.clone(),
+            path: tmp_path.to_path_buf(),
             source,
         })?;
 
@@ -920,29 +1038,40 @@ fn write_store_zip_streaming(
     writer
         .write_all(&eocd)
         .map_err(|source| FontsCollectorError::Io {
-            path: tmp_path.clone(),
+            path: tmp_path.to_path_buf(),
             source,
         })?;
     writer.flush().map_err(|source| FontsCollectorError::Io {
-        path: tmp_path.clone(),
+        path: tmp_path.to_path_buf(),
         source,
     })?;
     writer
         .get_ref()
         .sync_all()
         .map_err(|source| FontsCollectorError::Io {
-            path: tmp_path.clone(),
+            path: tmp_path.to_path_buf(),
             source,
         })?;
     drop(writer);
-    fs::rename(&tmp_path, zip_dest).map_err(|source| FontsCollectorError::Io {
-        path: zip_dest.to_path_buf(),
-        source,
-    })?;
-    guard.path = None;
-    Ok(())
+    publish_staged_zip(staged, zip_dest, cancel)
 }
 
+fn log_numbered_zip(log: &mut Vec<CollectorLogEntry>, requested: &Path, archive: &Path, vi: bool) {
+    if archive == requested {
+        return;
+    }
+    let existing = requested.to_string_lossy();
+    let output = archive.to_string_lossy();
+    let mut message = String::new();
+    if !collector_catalog(vi).format_into(
+        "dlg-fonts-zip-kept-existing",
+        &[("existing", existing.as_ref()), ("output", output.as_ref())],
+        &mut message,
+    ) {
+        message = format!("Kept the existing archive '{existing}'. Saved to '{output}'.");
+    }
+    push_log(log, CollectorLogSeverity::Info, message);
+}
 fn read_font_entries(
     source_files: &[PathBuf],
     cancel: Option<&AtomicBool>,
@@ -970,8 +1099,9 @@ fn read_font_entries(
 /// - [`CollectorAction::CopyToScriptFolder`]: copies required font files to `script_path`'s
 ///   parent folder (returns [`FontsCollectorError::ScriptNotSaved`] if `script_path` is `None`).
 /// - [`CollectorAction::CopyToZip`]: writes a standard uncompressed ZIP archive at `destination`
-///   (or `destination/fonts.zip` if `destination` is an existing directory). If there are no font
-///   files to collect, logs a warning and leaves the destination untouched.
+///   (or `destination/fonts.zip` if `destination` is an existing directory). An occupied filename
+///   is kept; the new ZIP receives a numbered sibling name. If there are no font files to collect,
+///   logs a warning and leaves the destination untouched.
 /// - [`CollectorAction::AttachToSubtitles`]: reads required font bytes into
 ///   [`CollectorResult::attached_fonts`] ready to embed into `[Fonts]`.
 ///
@@ -1099,13 +1229,14 @@ pub fn run_fonts_collector_localized_cancellable(
         }
         CollectorAction::CopyToZip => {
             let dest = destination.ok_or(FontsCollectorError::MissingDestination)?;
-            let archive_path = if dest.is_dir() {
+            let requested_archive = if dest.is_dir() {
                 dest.join("fonts.zip")
             } else {
                 dest.to_path_buf()
             };
             let planned = dedup_target_filenames(&source_files)?;
-            write_store_zip_streaming(&archive_path, &planned, cancel)?;
+            let archive_path = write_store_zip_streaming(&requested_archive, &planned, cancel)?;
+            log_numbered_zip(&mut log, &requested_archive, &archive_path, vi);
             for (_, name) in &planned {
                 let msg = if vi {
                     format!("Đã thêm '{name}' vào '{}'.", archive_path.display())
@@ -1302,6 +1433,276 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn collector_zip_keeps_existing_archive_and_reports_the_new_name() {
+        let base = temp_collector_dir("zip_existing_name");
+        let archive_dir = base.join("archives");
+        fs::create_dir(&archive_dir).expect("create archive directory");
+        let font = base.join("sample.ttf");
+        fs::write(&font, b"FIRST FONT PAYLOAD").expect("seed first font");
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(
+            FontSpec::new("Segoe UI", WEIGHT_NORMAL, false),
+            vec![font.clone()],
+        );
+        let script = sample_script();
+        let old_zip = archive_dir.join("fonts.zip");
+        let seeded = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&archive_dir),
+            None,
+        )
+        .expect("seed a valid ZIP");
+        assert_eq!(seeded.zip_path.as_deref(), Some(old_zip.as_path()));
+        let original = fs::read(&old_zip).expect("read original ZIP");
+        fs::write(&font, b"NEW FICTITIOUS PAYLOAD").expect("change fake font payload");
+
+        let collected = run_fonts_collector_localized(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&archive_dir),
+            None,
+            true,
+        )
+        .expect("collect without replacing an archive");
+        let second_zip = archive_dir.join("fonts (2).zip");
+        assert_eq!(
+            fs::read(&old_zip).expect("read old ZIP after collection"),
+            original
+        );
+        assert_eq!(collected.zip_path.as_deref(), Some(second_zip.as_path()));
+        assert!(collected.log.iter().any(|entry| {
+            entry.severity == CollectorLogSeverity::Info
+                && entry.message.contains("Đã giữ nguyên")
+                && entry.message.contains("fonts.zip")
+                && entry.message.contains("fonts (2).zip")
+        }));
+        let archive = fs::read(&second_zip).expect("read new ZIP");
+        assert!(archive.starts_with(b"PK\x03\x04"));
+        assert!(
+            archive
+                .windows(b"NEW FICTITIOUS PAYLOAD".len())
+                .any(|w| w == b"NEW FICTITIOUS PAYLOAD")
+        );
+
+        let next = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&archive_dir),
+            None,
+        )
+        .expect("skip both reserved ZIP filenames");
+        assert_eq!(next.zip_path, Some(archive_dir.join("fonts (3).zip")));
+        assert!(next.log.iter().any(|entry| {
+            entry.severity == CollectorLogSeverity::Info
+                && entry.message.contains("Kept the existing archive")
+                && entry.message.contains("fonts (3).zip")
+        }));
+        assert_eq!(
+            fs::read(&second_zip).expect("read ZIP after second collision"),
+            archive
+        );
+        assert_eq!(
+            fs::read_dir(&archive_dir)
+                .expect("enumerate outputs")
+                .count(),
+            3
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collector_zip_concurrent_explicit_destination_never_replaces() {
+        let base = temp_collector_dir("zip_concurrent");
+        let archive_dir = base.join("archives");
+        fs::create_dir(&archive_dir).expect("create archive directory");
+        let font = base.join("sample.ttf");
+        fs::write(&font, [42; 128]).expect("seed font bytes");
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(FontSpec::new("Segoe UI", WEIGHT_NORMAL, false), vec![font]);
+        let script = sample_script();
+        let zip = archive_dir.join("Custom Archive.zip");
+
+        let barrier = std::sync::Barrier::new(2);
+        // Both collectors race for the same previously unoccupied filename.
+        let collect = || {
+            barrier.wait();
+            run_fonts_collector(
+                &script,
+                &provider,
+                CollectorAction::CopyToZip,
+                Some(&zip),
+                None,
+            )
+            .expect("publish ZIP")
+            .zip_path
+            .expect("published archive path")
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(collect);
+            let second = collect();
+            (first.join().expect("collector did not panic"), second)
+        });
+        assert_eq!(
+            BTreeSet::from([first, second]),
+            BTreeSet::from([zip.clone(), archive_dir.join("Custom Archive (2).zip")])
+        );
+        assert_eq!(
+            fs::read(&zip).expect("read first ZIP"),
+            fs::read(archive_dir.join("Custom Archive (2).zip")).expect("read second ZIP")
+        );
+        assert_eq!(
+            fs::read_dir(&archive_dir)
+                .expect("enumerate outputs")
+                .count(),
+            2
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collector_zip_stream_error_preserves_old_file_and_cleans_stage() {
+        let base = temp_collector_dir("zip_stream_failure");
+        let dest = base.join("fonts.zip");
+        fs::write(&dest, b"original archive bytes").expect("seed prior bytes");
+        let good = base.join("sample.ttf");
+        fs::write(&good, vec![42; 128 * 1024]).expect("seed fake font");
+        let missing = base.join("missing.ttf");
+        let result = write_store_zip_streaming(
+            &dest,
+            &[
+                (good, "sample.ttf".into()),
+                (missing.clone(), "missing.ttf".into()),
+            ],
+            None,
+        );
+        assert!(
+            matches!(result, Err(FontsCollectorError::Io { path, source })
+            if path == missing && source.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert_eq!(
+            fs::read(&dest).expect("read preserved old bytes"),
+            b"original archive bytes"
+        );
+        assert_eq!(
+            fs::read_dir(&base)
+                .expect("list after write failure")
+                .count(),
+            2
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collector_worker_localizes_empty_and_unknown_style_warnings() {
+        let no_events = parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
+        let no_text = ScriptFile::new_default();
+        let mut unknown_style = sample_script();
+        unknown_style
+            .events_section_mut()
+            .expect("sample contains Events")
+            .events_mut()
+            .next()
+            .expect("sample contains a dialogue")
+            .set_style("Fictitious style");
+        let provider = MockFontFileProvider::default();
+        for (script, en, vi) in [
+            (
+                &no_events,
+                "the script has no [Events] section; no fonts were checked",
+                "tệp phụ đề không có mục [Events]; chưa kiểm tra phông chữ nào",
+            ),
+            (
+                &no_text,
+                "no dialogue line contains visible text; no fonts were checked",
+                "không có dòng thoại nào chứa văn bản hiển thị; chưa kiểm tra phông chữ nào",
+            ),
+            (
+                &unknown_style,
+                "line 1 uses undefined style `Fictitious style`; the default style's font was assumed",
+                "dòng 1 dùng kiểu chưa định nghĩa `Fictitious style`; đã giả định dùng phông của kiểu mặc định",
+            ),
+        ] {
+            for (is_vi, expected) in [(false, en), (true, vi)] {
+                let checked = run_fonts_collector_localized(
+                    script,
+                    &provider,
+                    CollectorAction::CheckOnly,
+                    None,
+                    None,
+                    is_vi,
+                )
+                .expect("check fonts");
+                assert!(
+                    checked.log.iter().any(|entry| {
+                        entry.severity == CollectorLogSeverity::Warning && entry.message == expected
+                    }),
+                    "missing {expected:?} in {:?}",
+                    checked.log,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collector_zip_cancel_at_publish_never_touches_the_old_archive() {
+        let base = temp_collector_dir("zip_cancel_before_publish");
+        let archive = base.join("fonts.zip");
+        fs::write(&archive, b"prior archive bytes").expect("seed old archive");
+        let (mut staged, staged_path) = create_zip_stage(&base)
+            .expect("create staging file")
+            .into_parts();
+        staged
+            .write_all(b"fake synced new ZIP bytes")
+            .expect("write fake bytes");
+        staged.sync_all().expect("sync staging file");
+        drop(staged);
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            publish_staged_zip(staged_path, &archive, Some(&cancelled)),
+            Err(FontsCollectorError::Cancelled)
+        ));
+        assert_eq!(
+            fs::read(&archive).expect("read old archive"),
+            b"prior archive bytes"
+        );
+        assert_eq!(
+            fs::read_dir(&base)
+                .expect("there should be no published or staged copy")
+                .count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collector_zip_windows_name_collision_preserves_original_case_and_bytes() {
+        let base = temp_collector_dir("zip_case_collision");
+        let old = base.join("Phông.ZIP");
+        fs::write(&old, b"existing archive bytes").expect("seed old archive");
+        let font = base.join("sample.ttf");
+        fs::write(&font, b"fake font payload").expect("seed font bytes");
+        let preferred = base.join("phông.zip");
+        let actual = write_store_zip_streaming(&preferred, &[(font, "sample.ttf".into())], None)
+            .expect("publish with the next available Windows filename");
+        assert_eq!(actual, base.join("phông (2).zip"));
+        assert_eq!(
+            fs::read(&old).expect("read old archive"),
+            b"existing archive bytes"
+        );
+        assert!(
+            fs::read(&actual)
+                .expect("read complete new archive")
+                .starts_with(b"PK\x03\x04")
+        );
+        assert_eq!(fs::read_dir(&base).expect("stage was moved").count(), 3);
+        let _ = fs::remove_dir_all(&base);
+    }
     #[test]
     fn collector_empty_zip_leaves_existing_archive_unchanged() {
         let base = temp_collector_dir("zip_empty_existing");

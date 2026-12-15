@@ -2138,6 +2138,7 @@ dlg-vdetails-na = Không có
 dlg-vdetails-auto = Tự động
 dlg-fonts-warn-no-events = tệp phụ đề không có mục [Events]; chưa kiểm tra phông chữ nào
 dlg-fonts-warn-no-text = không có dòng thoại nào chứa văn bản hiển thị; chưa kiểm tra phông chữ nào
+dlg-fonts-zip-kept-existing = Đã giữ nguyên tệp nén '{ $existing }'. Đã lưu vào '{ $output }'.
 dlg-fonts-warn-unknown-style = dòng { $line } dùng kiểu chưa định nghĩa `{ $style }`; đã giả định dùng phông của kiểu mặc định
 dlg-export-clean-script-info = Dọn dẹp Script Info
 dlg-export-fps-input-vfr = Biến thiên (VFR)
