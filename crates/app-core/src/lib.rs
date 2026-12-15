@@ -5640,7 +5640,15 @@ impl EditorApp {
     ) -> Result<(), AppError> {
         let plan =
             resample_resolution_for_video(self.shell.doc.script(), opts, source_ycbcr_matrix)
-                .map_err(|e| AppError::Edit(e.to_string()))?;
+                .map_err(|e| {
+                    if matches!(e, ass_tools::ToolsError::InvalidManualCanvas)
+                        && let Some(message) =
+                            self.shell.catalog.get("error-resample-manual-canvas")
+                    {
+                        return AppError::Edit(message.to_owned());
+                    }
+                    AppError::Edit(e.to_string())
+                })?;
         self.commit_and_sync("resample resolution", plan.command, CommitType::EVERYTHING)?;
         if plan.unscaled_templates {
             let key = "notice-resample-templates";

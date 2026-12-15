@@ -216,6 +216,41 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\blur2.5\\be1\\fs40\\pos(640
 }
 
 #[test]
+fn resample_rejects_empty_manual_canvas_without_losing_draft_or_editing() {
+    let raw = "[Script Info]\nPlayResX: 640\nPlayResY: 360\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Sample\n";
+    for locale in [i18n_catalog::Locale::En, i18n_catalog::Locale::Vi] {
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.set_locale(locale);
+        let before = ass_core::serialize_ass(app.shell.doc.script());
+        app.execute_command("tool/resample").expect("open");
+        let model = &mut app.shell.dialogs.models.resample;
+        model.dest_x = 960;
+        model.dest_y = 540;
+        model.margin_left = -320;
+        model.margin_right = -320;
+        app.shell.dialogs.resample_extra.manual_ar = true;
+        let err = app
+            .execute_command("dialog/resample/apply")
+            .expect_err("zero effective width");
+        let message = app
+            .shell
+            .catalog
+            .get("error-resample-manual-canvas")
+            .expect("localized validation error");
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::Resample));
+        assert_eq!(app.shell.dialogs.models.resample.margin_left, -320);
+        assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+        assert!(!app.shell.doc.can_undo());
+        app.shell.dialogs.models.resample.margin_right = 0;
+        app.execute_command("dialog/resample/apply")
+            .expect("corrected canvas");
+        assert!(app.shell.doc.can_undo());
+        assert_eq!(app.shell.dialogs.open, None);
+    }
+}
+
+#[test]
 fn resample_preserves_explicit_layout_units_templates_and_timing_in_one_undo() {
     let raw = r"[Script Info]
 ScriptType: v4.00+

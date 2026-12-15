@@ -2246,6 +2246,7 @@ status-no-audio-video-only = Chưa nạp âm thanh; chỉ phát video
 status-opened-charset = Đã mở '{ $name }' ({ $encoding })
 status-select-lines-count = Đã chọn { $count } dòng
 status-select-lines-none = Chọn dòng: không có dòng phù hợp
+error-resample-manual-canvas = Sau khi chỉnh lề thủ công, chiều rộng và chiều cao phải lớn hơn 0.
 notice-resample-templates = Mã mẫu karaoke được giữ nguyên. Có thể áp dụng lại mẫu tự chỉnh theo độ phân giải mới. Nếu tọa độ hoặc kích thước cố định, hãy áp dụng mẫu trên bản gốc rồi đổi độ phân giải.
 status-resampled-script = Đã đổi độ phân giải kịch bản thành { $w }x{ $h }
 status-properties-updated = Đã cập nhật thuộc tính kịch bản.

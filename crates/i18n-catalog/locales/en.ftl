@@ -2246,6 +2246,7 @@ status-no-audio-video-only = No audio is loaded; playing video only
 status-opened-charset = Opened '{ $name }' ({ $encoding })
 status-select-lines-count = Selected { $count } line(s)
 status-select-lines-none = Select Lines: no matching lines
+error-resample-manual-canvas = Manual offsets must leave a positive width and height.
 notice-resample-templates = Template code is unchanged. You can reapply karaoke templates that adapt to the new resolution. For fixed positions or sizes, apply them to the original script before resampling.
 status-resampled-script = Resampled script to { $w }x{ $h }
 status-properties-updated = Updated script properties.

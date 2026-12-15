@@ -326,7 +326,7 @@ fn resolve_color_converter(
 /// returned command is executed.
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
 pub fn resample_resolution(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -339,7 +339,7 @@ pub fn resample_resolution(
 /// `[Script Info] YCbCr Matrix` when `None`, empty, or `"None"`).
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
 pub fn resample_resolution_with_source_matrix(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -360,7 +360,7 @@ pub struct VideoResample {
 /// retain the destination-layout convention of the compatibility API.
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
 pub fn resample_resolution_for_video(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -405,7 +405,7 @@ fn build_resample(
         layout_y,
         opts,
         scaled_border_and_shadow,
-    );
+    )?;
     state.color_conv = resolve_color_converter(script, opts, source_ycbcr_matrix);
 
     let ev_cap = script
@@ -723,7 +723,7 @@ fn compute_state(
     layout_y: u32,
     opts: &ResampleOptions,
     scaled_border_and_shadow: bool,
-) -> ResampleState {
+) -> Result<ResampleState, ToolsError> {
     let (margin_left, margin_right, margin_top, margin_bottom) =
         if opts.ar_mode == AspectRatioMode::Manual {
             (
@@ -735,10 +735,11 @@ fn compute_state(
         } else {
             (0, 0, 0, 0)
         };
-    let eff_layout_x =
-        (f64::from(layout_x) + f64::from(margin_left) + f64::from(margin_right)).max(1.0);
-    let eff_layout_y =
-        (f64::from(layout_y) + f64::from(margin_top) + f64::from(margin_bottom)).max(1.0);
+    let eff_layout_x = f64::from(layout_x) + f64::from(margin_left) + f64::from(margin_right);
+    let eff_layout_y = f64::from(layout_y) + f64::from(margin_top) + f64::from(margin_bottom);
+    if eff_layout_x <= 0.0 || eff_layout_y <= 0.0 {
+        return Err(ToolsError::InvalidManualCanvas);
+    }
     let lx = f64::from(opts.dest_x) / eff_layout_x;
     let ly = f64::from(opts.dest_y) / eff_layout_y;
 
@@ -767,7 +768,7 @@ fn compute_state(
         (ar, 1.0)
     };
 
-    ResampleState {
+    Ok(ResampleState {
         rx,
         ry,
         ar,
@@ -778,7 +779,7 @@ fn compute_state(
         shift_y: f64::from(margin_top) * scale_vert + border_y,
         shift_bottom: f64::from(margin_bottom) * scale_vert + border_y,
         color_conv: None,
-    }
+    })
 }
 
 fn resample_style(st: &AssStyle, s: &ResampleState) -> AssStyle {
@@ -2237,5 +2238,40 @@ Dialogue: 1,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\pos(960,480)\bord2\shad3\bl
                 format!(r"{{\pos(2,124)\clip(2,{bad})\p1}}{bad}")
             );
         }
+    }
+
+    #[test]
+    fn manual_offsets_require_positive_effective_layout_before_planning() {
+        // PlayRes is larger and cannot be used to validate the layout-space offsets.
+        let script = video_script("LayoutResX: 640\nLayoutResY: 360\n");
+        let mut opts = ResampleOptions::new(960, 540);
+        for (left, right, top, bottom) in [
+            (-320, -320, 0, 0),
+            (-691, 50, 0, 0),
+            (0, 0, -200, -160),
+            (0, 0, -181, -181),
+            (i32::MIN, i32::MIN, 0, 0),
+        ] {
+            opts.margin_left = left;
+            opts.margin_right = right;
+            opts.margin_top = top;
+            opts.margin_bottom = bottom;
+            opts.ar_mode = AspectRatioMode::AddBorders;
+            assert!(resample_resolution_for_video(&script, &opts, None).is_ok());
+            opts.ar_mode = AspectRatioMode::Manual;
+            assert!(matches!(
+                resample_resolution_for_video(&script, &opts, None),
+                Err(ToolsError::InvalidManualCanvas)
+            ));
+            assert!(matches!(
+                resample_resolution(&script, &opts),
+                Err(ToolsError::InvalidManualCanvas)
+            ));
+        }
+        opts.margin_left = -320;
+        opts.margin_right = -319;
+        opts.margin_top = -180;
+        opts.margin_bottom = -179;
+        assert!(resample_resolution_for_video(&script, &opts, None).is_ok());
     }
 }
