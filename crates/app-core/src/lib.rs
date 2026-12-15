@@ -358,6 +358,8 @@ pub struct EditorApp {
     last_autosave_error_notice: Option<(u64, String)>,
     pub(crate) pending_lossy_continuation: Option<LossySaveContinuation>,
     pub(crate) pending_lossy_microdvd_fps: Option<f64>,
+    /// Commit the opt-out only if this pending UTF-8 retry writes successfully.
+    pub(crate) pending_lossy_non_ass_opt_out: bool,
     pub(crate) pending_non_ass_continuation: Option<LossySaveContinuation>,
     /// Drop waiting for the unsaved-changes prompt (nothing in it has been opened yet).
     pub(crate) pending_drop_batch: Option<DropBatch>,
@@ -799,6 +801,7 @@ impl EditorApp {
             last_autosave_error_notice: None,
             pending_lossy_continuation: None,
             pending_lossy_microdvd_fps: None,
+            pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
@@ -909,6 +912,7 @@ impl EditorApp {
             last_autosave_error_notice: None,
             pending_lossy_continuation: None,
             pending_lossy_microdvd_fps: None,
+            pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
@@ -1501,6 +1505,7 @@ impl EditorApp {
         encoding: &str,
         text_utf8: &str,
     ) -> String {
+        self.pending_lossy_non_ass_opt_out = false;
         let mut unmappable_count = 0usize;
         let mut unmappable_preview = String::new();
         let mut seen_chars: Vec<(char, bool)> = Vec::new();
@@ -2008,6 +2013,7 @@ impl EditorApp {
         self.last_autosave_error_notice = None;
         self.pending_lossy_continuation = None;
         self.pending_lossy_microdvd_fps = None;
+        self.pending_lossy_non_ass_opt_out = false;
         self.pending_non_ass_continuation = None;
         self.shell.dialogs.lossy_encoding_prompt.clear();
         automation_bridge::cancel_running_macro(self);
@@ -8184,6 +8190,7 @@ impl EditorApp {
                 }
                 self.pending_lossy_continuation = None;
                 self.pending_lossy_microdvd_fps = None;
+                self.pending_lossy_non_ass_opt_out = false;
                 self.pending_non_ass_continuation = None;
                 self.shell.file_menu.pending_unsaved_action = None;
                 self.pending_second_sub_action = None;
@@ -8196,6 +8203,7 @@ impl EditorApp {
                 let prompt = self.shell.dialogs.lossy_encoding_prompt.clone();
                 let continuation = self.pending_lossy_continuation.take();
                 let microdvd_fps = self.pending_lossy_microdvd_fps.take();
+                let non_ass_opt_out = std::mem::take(&mut self.pending_lossy_non_ass_opt_out);
                 self.shell.dialogs.lossy_encoding_prompt.clear();
                 if self.shell.dialogs.open == Some(ActiveDialog::LossyEncodingPrompt) {
                     self.shell.dialogs.open = None;
@@ -8244,6 +8252,7 @@ impl EditorApp {
                     self.shell.file_menu.pending_unsaved_action = None;
                     return Err(e);
                 }
+                self.shell.file_menu.suppress_non_ass_save_notice |= non_ass_opt_out;
                 if let Some(cont) = continuation {
                     let second_saved = prompt.target == dialogs_model::LossyEncodingTarget::Second;
                     self.continue_after_non_ass_save(cont, second_saved, ctx)?;
@@ -12174,17 +12183,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         w19_answer_second_prompt(&mut app, "Save");
         assert!(!dest.exists());
         assert!(app.has_unsaved_changes());
-        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice {
-            dest: path,
-            encoding,
-            is_second,
-            microdvd_fps,
-        }) = app.shell.file_menu.modal.take()
+        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(request)) =
+            app.shell.file_menu.modal.take()
         else {
             panic!("expected the non-ASS notice before saving");
         };
-        app.shell.file_menu.confirmed_non_ass_save =
-            Some((path, encoding, is_second, microdvd_fps));
+        app.shell.file_menu.confirmed_non_ass_save = Some(request);
         file_menu::run_file_menu_host_command(
             &mut app,
             "file/non_ass_save_confirmed",
@@ -12228,7 +12232,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(!app.save_or_save_as().expect("notice again"));
         app.shell.file_menu.modal = None;
         app.shell.file_menu.confirmed_non_ass_save =
-            Some((srt.clone(), "UTF-8".to_owned(), false, None));
+            Some(ui_shell::file_menu_state::NonAssSaveRequest::new(
+                srt.clone(),
+                "UTF-8".to_owned(),
+                false,
+                None,
+            ));
         file_menu::run_file_menu_host_command(&mut app, "file/non_ass_save_confirmed", &ctx)
             .expect("save srt");
         let text = fs::read_to_string(&srt).expect("srt");
@@ -12237,6 +12246,122 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             "{text}"
         );
         assert!(!app.close_confirmed, "a cancelled exit must stay cancelled");
+    }
+
+    fn w23_confirm_non_ass_warning(
+        app: &mut EditorApp,
+        dest: &Path,
+        encoding: &str,
+        dont_show_again: bool,
+    ) -> Result<(), AppError> {
+        use ui_shell::file_menu_state::NonAssSaveRequest;
+        app.shell.file_menu.confirmed_non_ass_save = Some(NonAssSaveRequest {
+            dont_show_again,
+            ..NonAssSaveRequest::new(dest.to_path_buf(), encoding.to_owned(), false, None)
+        });
+        file_menu::run_file_menu_host_command(
+            app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+    }
+
+    fn w23_assert_non_ass_warning_preference(app: &mut EditorApp, suppressed: bool) {
+        assert_eq!(app.shell.file_menu.suppress_non_ass_save_notice, suppressed);
+        app.snapshot_ui_state_into_settings();
+        assert_eq!(
+            app.shell
+                .settings
+                .unknown_bool("suppress_non_ass_save_notice"),
+            suppressed.then_some(true),
+        );
+    }
+
+    #[test]
+    fn w23_non_ass_warning_write_failure_does_not_apply_opt_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broken = dir.path().join("blocked.srt");
+        fs::create_dir(&broken).unwrap();
+        let sentinel = broken.join("untouched.txt");
+        fs::write(&sentinel, "keep").unwrap();
+        let mut app = w19_app(dir.path());
+        w19_make_dirty(&mut app, "QA ordinary failure");
+
+        assert!(w23_confirm_non_ass_warning(&mut app, &broken, "UTF-8", true).is_err());
+        w23_assert_non_ass_warning_preference(&mut app, false);
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+        assert!(app.shell.doc.is_dirty());
+
+        let next = dir.path().join("next.srt");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([next.clone()]))));
+        assert!(!app.save_or_save_as().unwrap());
+        assert!(matches!(
+            app.shell.file_menu.modal,
+            Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(_))
+        ));
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn w23_non_ass_warning_applies_only_the_choice_of_a_successful_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(dir.path());
+        w19_make_dirty(&mut app, "QA successful save");
+        for checked in [false, true] {
+            let dest = dir.path().join(format!("choice-{checked}.srt"));
+            w23_confirm_non_ass_warning(&mut app, &dest, "UTF-8", checked).unwrap();
+            assert!(
+                fs::read_to_string(dest)
+                    .unwrap()
+                    .contains("QA successful save")
+            );
+            w23_assert_non_ass_warning_preference(&mut app, checked);
+        }
+    }
+
+    #[test]
+    fn w23_non_ass_warning_utf8_retry_respects_success_failure_and_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (retry, block_retry) in [(false, false), (true, true), (true, false)] {
+            let dest = dir
+                .path()
+                .join(format!("encoding-{retry}-{block_retry}.srt"));
+            let mut app = w19_app(dir.path());
+            let text = "QA Unicode \u{1ec7}";
+            w19_make_dirty(&mut app, text);
+            assert!(matches!(
+                w23_confirm_non_ass_warning(&mut app, &dest, "Windows-1252", true),
+                Err(AppError::UnmappableEncoding { .. })
+            ));
+            assert!(!dest.exists());
+            w23_assert_non_ass_warning_preference(&mut app, false);
+
+            if block_retry {
+                fs::create_dir(&dest).unwrap();
+            }
+            let command = if retry {
+                "dialog/lossy_encoding/save_utf8"
+            } else {
+                "dialog/lossy_encoding/cancel"
+            };
+            assert_eq!(
+                app.handle_lossy_encoding_command(command, None).is_err(),
+                block_retry
+            );
+            let saved = retry && !block_retry;
+            w23_assert_non_ass_warning_preference(&mut app, saved);
+            if saved {
+                assert!(fs::read_to_string(dest).unwrap().contains(text));
+            } else {
+                assert!(!dest.is_file());
+                assert!(app.shell.doc.is_dirty());
+            }
+            assert!(!app.pending_lossy_non_ass_opt_out);
+            assert_eq!(
+                app.shell.dialogs.lossy_encoding_prompt,
+                dialogs_model::LossyEncodingPromptState::default()
+            );
+        }
     }
 
     #[test]

@@ -80,12 +80,36 @@ pub enum FileModal {
         dest: PathBuf,
         doc_id: u64,
     },
-    NonAssSaveNotice {
+    NonAssSaveNotice(NonAssSaveRequest),
+}
+
+/// A non-ASS save and the notice preference chosen for this attempt only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NonAssSaveRequest {
+    pub dest: PathBuf,
+    pub encoding: String,
+    pub is_second: bool,
+    pub microdvd_fps: Option<f64>,
+    pub dont_show_again: bool,
+}
+
+impl NonAssSaveRequest {
+    /// Each new notice starts with an unchecked opt-out.
+    #[must_use]
+    pub const fn new(
         dest: PathBuf,
         encoding: String,
         is_second: bool,
         microdvd_fps: Option<f64>,
-    },
+    ) -> Self {
+        Self {
+            dest,
+            encoding,
+            is_second,
+            microdvd_fps,
+            dont_show_again: false,
+        }
+    }
 }
 
 /// A deliberate choice for one secondary `WebVTT` destination and document.
@@ -189,10 +213,8 @@ pub struct FileMenuState {
     pub txt_include_blank_lines: bool,
     /// Confirmed Text import open parameters drained by `app-core`.
     pub confirmed_txt_import: Option<(PathBuf, Option<String>, String, String, bool)>,
-    /// Checkbox state for "Do not show this notice again" in `NonAssSaveNotice`.
-    pub non_ass_dont_show_again: bool,
     /// Confirmed non-ASS Save As parameters drained by `app-core`.
-    pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
+    pub confirmed_non_ass_save: Option<NonAssSaveRequest>,
     pub confirmed_second_vtt: Option<(u64, PathBuf, SecondVttChoice)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
@@ -236,7 +258,6 @@ impl Default for FileMenuState {
             txt_comment_starter: "#".to_owned(),
             txt_include_blank_lines: false,
             confirmed_txt_import: None,
-            non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
             confirmed_second_vtt: None,
             menu_icon_atlas: MenuIconAtlasCache::default(),
@@ -870,7 +891,7 @@ impl AppShell {
                 .get("dlg-second-vtt-title")
                 .unwrap_or("Save second subtitle as WebVTT?")
                 .to_owned(),
-            FileModal::NonAssSaveNotice { .. } => self
+            FileModal::NonAssSaveNotice(_) => self
                 .catalog
                 .get("dlg-non-ass-save-title")
                 .unwrap_or("Save as non-ASS format")
@@ -936,7 +957,7 @@ impl AppShell {
             FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 320.0),
             FileModal::TxtImportOptions { .. } => Vec2::new(370.0, 210.0),
             FileModal::SecondVttSave { .. } => Vec2::new(520.0, 245.0),
-            FileModal::NonAssSaveNotice { .. } => Vec2::new(450.0, 195.0),
+            FileModal::NonAssSaveNotice(_) => Vec2::new(450.0, 195.0),
         };
         let mut close_modal = false;
         let cur_pass = ui.ctx().cumulative_pass_nr();
@@ -1182,18 +1203,17 @@ impl AppShell {
                         close_modal = true;
                     }
                 }
-                FileModal::NonAssSaveNotice {
-                    dest,
-                    encoding,
-                    is_second,
-                    microdvd_fps,
-                } => {
+                FileModal::NonAssSaveNotice(request) => {
                     ui.label(&non_ass_msg);
                     ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.file_menu.non_ass_dont_show_again,
-                        &non_ass_dont_show,
-                    );
+                    let mut dont_show_again = request.dont_show_again;
+                    if ui
+                        .checkbox(&mut dont_show_again, &non_ass_dont_show)
+                        .changed()
+                        && let Some(FileModal::NonAssSaveNotice(active)) = &mut self.file_menu.modal
+                    {
+                        active.dont_show_again = dont_show_again;
+                    }
                     let [save_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
                         ui,
                         [(&save_lbl, true, true), (&cancel_lbl, true, false)],
@@ -1215,11 +1235,10 @@ impl AppShell {
                         }
                     }
                     if save_clicked || key_save {
-                        if self.file_menu.non_ass_dont_show_again {
-                            self.file_menu.suppress_non_ass_save_notice = true;
-                        }
-                        self.file_menu.confirmed_non_ass_save =
-                            Some((dest.clone(), encoding.clone(), *is_second, *microdvd_fps));
+                        self.file_menu.confirmed_non_ass_save = Some(NonAssSaveRequest {
+                            dont_show_again,
+                            ..request.clone()
+                        });
                         self.pending_commands
                             .push("file/non_ass_save_confirmed".to_owned());
                         close_modal = true;

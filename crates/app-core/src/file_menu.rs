@@ -36,7 +36,9 @@ use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
     AttachmentKind, FontsCollectorMode, FontsLogLine, build_attach_many_command,
 };
-use ui_shell::file_menu_state::{FileModal, SecondVttChoice, UnsavedPendingAction};
+use ui_shell::file_menu_state::{
+    FileModal, NonAssSaveRequest, SecondVttChoice, UnsavedPendingAction,
+};
 
 const OPEN_ALL_SUB_EXTS: &[&str] = &[
     "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
@@ -935,12 +937,12 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
         return Ok(false);
     }
     if !app.shell.file_menu.suppress_non_ass_save_notice {
-        app.shell.file_menu.modal = Some(FileModal::NonAssSaveNotice {
+        app.shell.file_menu.modal = Some(FileModal::NonAssSaveNotice(NonAssSaveRequest::new(
             dest,
-            encoding: "UTF-8".to_owned(),
+            "UTF-8".to_owned(),
             is_second,
-            microdvd_fps: None,
-        });
+            None,
+        )));
         return Ok(false);
     }
     save_subtitle_any_format_for(app, &dest, "UTF-8", is_second, None)?;
@@ -1744,14 +1746,16 @@ pub(crate) fn run_file_menu_host_command(
                             enc.as_deref().unwrap_or("UTF-8"),
                             is_second,
                             Some(rate),
+                            false,
                         )?;
                     } else {
-                        app.shell.file_menu.modal = Some(FileModal::NonAssSaveNotice {
-                            dest: path,
-                            encoding: enc.unwrap_or_else(|| "UTF-8".to_owned()),
-                            is_second,
-                            microdvd_fps: Some(rate),
-                        });
+                        app.shell.file_menu.modal =
+                            Some(FileModal::NonAssSaveNotice(NonAssSaveRequest::new(
+                                path,
+                                enc.unwrap_or_else(|| "UTF-8".to_owned()),
+                                is_second,
+                                Some(rate),
+                            )));
                     }
                 } else {
                     let opts = OpenOptions {
@@ -1784,16 +1788,15 @@ pub(crate) fn run_file_menu_host_command(
         "file/non_ass_save_confirmed" => {
             if let Some((doc_id, dest, choice)) = app.shell.file_menu.confirmed_second_vtt.take() {
                 finish_second_vtt_choice(app, ctx, doc_id, &dest, choice)?;
-            } else if let Some((dest, encoding, is_second, microdvd_fps)) =
-                app.shell.file_menu.confirmed_non_ass_save.take()
-            {
+            } else if let Some(request) = app.shell.file_menu.confirmed_non_ass_save.take() {
                 finish_non_ass_save_and_continue(
                     app,
                     ctx,
-                    &dest,
-                    &encoding,
-                    is_second,
-                    microdvd_fps,
+                    &request.dest,
+                    &request.encoding,
+                    request.is_second,
+                    request.microdvd_fps,
+                    request.dont_show_again,
                 )?;
             }
         }
@@ -1930,7 +1933,7 @@ fn finish_second_vtt_choice(
         return Ok(());
     }
     if choice == SecondVttChoice::WriteVtt {
-        return finish_non_ass_save_and_continue(app, ctx, dest, "UTF-8", true, None);
+        return finish_non_ass_save_and_continue(app, ctx, dest, "UTF-8", true, None, false);
     }
     let title = app
         .shell
@@ -1965,7 +1968,7 @@ fn finish_second_vtt_choice(
             app.shell.catalog.get(key).unwrap_or(key).to_owned(),
         ));
     }
-    finish_non_ass_save_and_continue(app, ctx, &output, "UTF-8", true, None)
+    finish_non_ass_save_and_continue(app, ctx, &output, "UTF-8", true, None, false)
 }
 
 fn finish_non_ass_save_and_continue(
@@ -1975,15 +1978,18 @@ fn finish_non_ass_save_and_continue(
     encoding: &str,
     is_second: bool,
     microdvd_fps: Option<f64>,
+    dont_show_again: bool,
 ) -> Result<(), AppError> {
     match save_subtitle_any_format_for(app, dest, encoding, is_second, microdvd_fps) {
         Ok(()) => {
+            app.shell.file_menu.suppress_non_ass_save_notice |= dont_show_again;
             if let Some(cont) = app.pending_non_ass_continuation.take() {
                 app.continue_after_non_ass_save(cont, is_second, Some(ctx))?;
             }
             Ok(())
         }
         Err(e @ AppError::UnmappableEncoding { .. }) => {
+            app.pending_lossy_non_ass_opt_out = dont_show_again;
             if let Some(cont) = app.pending_non_ass_continuation.take() {
                 app.pending_lossy_continuation = Some(cont);
             }
@@ -2333,19 +2339,12 @@ mod tests {
         app.file_dialogs = Some(Box::new(MicroDvdSavePath(path.clone())));
         assert!(!save_as_interactive(&mut app, false).unwrap());
         confirm_microdvd(&mut app, None);
-        let Some(FileModal::NonAssSaveNotice {
-            dest,
-            encoding,
-            is_second,
-            microdvd_fps,
-        }) = app.shell.file_menu.modal.take()
-        else {
+        let Some(FileModal::NonAssSaveNotice(request)) = app.shell.file_menu.modal.take() else {
             panic!("expected save notice")
         };
         assert!(!path.exists());
-        assert_eq!(microdvd_fps, Some(30000.0 / 1001.0));
-        app.shell.file_menu.confirmed_non_ass_save =
-            Some((dest, encoding, is_second, microdvd_fps));
+        assert_eq!(request.microdvd_fps, Some(30000.0 / 1001.0));
+        app.shell.file_menu.confirmed_non_ass_save = Some(request);
         run_file_menu_host_command(
             &mut app,
             "file/non_ass_save_confirmed",

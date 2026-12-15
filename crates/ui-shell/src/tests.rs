@@ -4886,6 +4886,61 @@ fn w14_ui_shell_unsaved_second_sub_and_modal_guards() {
 }
 
 #[test]
+fn w23_non_ass_warning_forgets_checkbox_on_cancel_escape_and_title_close() {
+    use crate::file_menu_state::{FileModal, NonAssSaveRequest};
+    let shell = AppShell::new(ScriptFile::new_default());
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+    let notice = || {
+        FileModal::NonAssSaveNotice(NonAssSaveRequest::new(
+            std::path::PathBuf::from("qa-output.srt"),
+            "UTF-8".to_owned(),
+            false,
+            None,
+        ))
+    };
+    let checkbox = "Do not show this notice again";
+    for close_button in [Some("Cancel"), None, Some("Close window")] {
+        shell_rc.borrow_mut().file_menu.modal = Some(notice());
+        harness.run();
+        harness.get_by_label(checkbox).click();
+        harness.run();
+        assert!(matches!(
+            shell_rc.borrow().file_menu.modal,
+            Some(FileModal::NonAssSaveNotice(NonAssSaveRequest {
+                dont_show_again: true,
+                ..
+            }))
+        ));
+        if let Some(button) = close_button {
+            harness.get_by_label(button).click();
+        } else {
+            harness.key_press(Key::Escape);
+        }
+        harness.run();
+        let state = shell_rc.borrow();
+        assert!(state.file_menu.modal.is_none());
+        assert!(state.file_menu.confirmed_non_ass_save.is_none());
+        assert!(!state.file_menu.suppress_non_ass_save_notice);
+    }
+
+    // Reopen with the very same destination. Saving without rechecking must not opt out.
+    shell_rc.borrow_mut().file_menu.modal = Some(notice());
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let state = shell_rc.borrow();
+    assert!(state.file_menu.modal.is_none());
+    assert!(!state.file_menu.suppress_non_ass_save_notice);
+    assert!(matches!(
+        state.file_menu.confirmed_non_ass_save,
+        Some(NonAssSaveRequest {
+            dont_show_again: false,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
     use std::cell::RefCell;
     use std::rc::Rc;
