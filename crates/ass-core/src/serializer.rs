@@ -4,9 +4,29 @@
 
 use crate::model::{
     AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
-    KeyValueEntry, KeyValueSection, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
+    KeyValueEntry, KeyValueSection, RawSection, ScriptFile, Section, SmallStr, StyleEntry,
+    StylesSection,
 };
 use std::fmt::Write as _;
+
+/// Keeps the existing row's opaque format cells when an editor rebuilds its known fields.
+///
+/// Use only for a replacement of that same logical row, never for a newly inserted row.
+/// The replacement retains its own effect and values; unknown columns keep their original
+/// ordinal and header checks in the writer. No event text or raw source line is cloned.
+pub fn inherit_opaque_event_columns(original: &AssEvent, replacement: &mut AssEvent) {
+    if original.extra_fields().is_empty() || !replacement.extra_fields().is_empty() {
+        return;
+    }
+    if let SmallStr::Extended(extension) = &original.effect {
+        let effect = std::mem::replace(
+            &mut replacement.effect,
+            SmallStr::Extended(std::sync::Arc::clone(extension)),
+        );
+        replacement.replace_effect(effect);
+        replacement.raw_line = None;
+    }
+}
 
 /// Serializes `script` to a UTF-8 `String` (including leading `\u{FEFF}` if `script.has_bom`).
 #[must_use]

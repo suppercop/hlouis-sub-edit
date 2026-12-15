@@ -71,14 +71,21 @@ fn uppercase_format_and_extra_style_commas_and_overflow_time_roundtrip() {
 fn custom_format_trailing_csv_field_is_sanitized_after_edit() {
     // Non-Text fields do not own CSV separators. Supply an invalid Style through the
     // model to test serializer sanitization, independently from where the parser puts commas.
-    let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Text, Style\nDialogue: 0,0:00:01.00,0:00:02.00,Hello,A\n";
+    let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Text, Style\nDialogue: 0,0:00:01.00,0:00:02.00,Hello,A,B\n";
     let mut script = parse_ass(raw).value;
+    assert_eq!(
+        serialize_ass(&script),
+        raw,
+        "original custom row stays byte-identical"
+    );
     {
         let ev = script
             .events_section_mut()
             .expect("events")
             .get_event_mut(0)
             .expect("ev");
+        assert_eq!(ev.text(), "Hello,A");
+        assert_eq!(ev.style(), "B");
         ev.set_style("A,B");
         assert_eq!(ev.style(), "A,B");
         ev.set_text_str("World");

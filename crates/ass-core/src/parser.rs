@@ -517,6 +517,7 @@ enum EventCol {
     MarginV,
     Effect,
     Text,
+    TextWithSuffix(usize),
     Unknown(Option<Arc<str>>),
 }
 
@@ -545,6 +546,38 @@ fn map_event_col(col_name: &str, keep_extras: bool) -> EventCol {
     } else {
         EventCol::Unknown(keep_extras.then(|| Arc::from(col_name)))
     }
+}
+
+// When a custom schema has one Text column, Text alone may contain commas.
+// An empty mapping with a non-default schema marks a duplicate-Text format.
+fn map_custom_event_columns(
+    cols: &[String],
+    mapped: &mut Vec<EventCol>,
+    line_no: usize,
+    warnings: &mut Vec<ParseWarning>,
+) {
+    let mut text_positions = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.eq_ignore_ascii_case("text"));
+    let text_index = text_positions.next().map(|(index, _)| index);
+    if text_positions.next().is_some() {
+        warnings.push(ParseWarning {
+            line: line_no,
+            message:
+                "Multiple Text columns in the event format; event rows were preserved verbatim"
+                    .to_owned(),
+        });
+        return;
+    }
+    mapped.extend(cols.iter().enumerate().map(|(index, name)| {
+        let trailing = cols.len() - index - 1;
+        if text_index == Some(index) && trailing > 0 {
+            EventCol::TextWithSuffix(trailing)
+        } else {
+            map_event_col(name, text_index.is_some())
+        }
+    }));
 }
 
 fn parse_style_line(
@@ -715,13 +748,7 @@ fn parse_event_line(
         *default_fmt = is_default_event_format(&cols);
         ev_cols.clear();
         if !*default_fmt {
-            // Only a unique final Text makes every preceding cell unambiguous.
-            // Share extension names across rows rather than copying the schema per line.
-            let keep_extras = cols.split_last().is_some_and(|(last, preceding)| {
-                last.eq_ignore_ascii_case("text")
-                    && !preceding.iter().any(|c| c.eq_ignore_ascii_case("text"))
-            });
-            ev_cols.extend(cols.iter().map(|c| map_event_col(c, keep_extras)));
+            map_custom_event_columns(&cols, ev_cols, line_no, warnings);
         }
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
@@ -734,6 +761,11 @@ fn parse_event_line(
         sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
     };
+
+    if !*default_fmt && ev_cols.is_empty() {
+        sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
+        return;
+    }
 
     if *events_reserve_budget > 0 && sec.event_count() == 0 {
         sec.reserve_entries(*events_reserve_budget);
@@ -764,7 +796,7 @@ fn parse_event_line(
         return;
     }
 
-    let event = parse_event_slow(
+    if let Some(event) = parse_event_slow(
         sec,
         raw_line,
         kind,
@@ -775,8 +807,32 @@ fn parse_event_line(
         ev_cols,
         is_canonical,
         id_batch,
-    );
-    sec.push_event_parsed(event);
+    ) {
+        sec.push_event_parsed(event);
+    } else {
+        sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
+    }
+}
+
+fn custom_event_field<'a>(
+    payload: &'a str,
+    col: &EventCol,
+    last: bool,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if last {
+        return Some((payload, None));
+    }
+    if let EventCol::TextWithSuffix(trailing) = col {
+        // Fixed fields following Text consume exactly this many separators from
+        // the right. Taking any separator inside Text would corrupt the suffix.
+        let cut = payload.rmatch_indices(',').nth(trailing.checked_sub(1)?)?.0;
+        return Some((&payload[..cut], Some(&payload[cut + 1..])));
+    }
+    Some(
+        payload
+            .split_once(',')
+            .map_or((payload, None), |(field, rest)| (field, Some(rest))),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,10 +847,9 @@ fn parse_event_slow(
     ev_cols: &[EventCol],
     mut is_canonical: bool,
     id_batch: &mut EventIdBatch,
-) -> AssEvent {
+) -> Option<AssEvent> {
     let col_count = sec.format.len().max(1);
-    // Only set `CLEAN_CSV_FIELDS` for the default column order where `Text` is last; on custom
-    // `Format:` lines, `Style`/`Name`/`Effect` could be the last column and hold commas via `splitn`.
+    // Only the canonical fast format establishes clean CSV for all known fields here.
     let clean_flags = if has_cr(payload.as_bytes()) {
         0
     } else {
@@ -822,7 +877,14 @@ fn parse_event_slow(
     } else {
         let mut count = 0usize;
         let mut extras = None;
-        for (col, raw_val) in ev_cols.iter().zip(payload.splitn(col_count, ',')) {
+        let mut remaining = Some(payload);
+        for col in ev_cols {
+            let Some((raw_val, rest)) =
+                remaining.and_then(|tail| custom_event_field(tail, col, count + 1 == col_count))
+            else {
+                break;
+            };
+            remaining = rest;
             if let EventCol::Unknown(Some(header)) = col {
                 extras
                     .get_or_insert_with(|| Vec::with_capacity(1))
@@ -849,6 +911,19 @@ fn parse_event_slow(
     };
 
     if parsed_fields < sec.format.len() {
+        if ev_cols
+            .iter()
+            .any(|col| matches!(col, EventCol::TextWithSuffix(_)))
+        {
+            warnings.push(ParseWarning {
+                line: line_no,
+                message: format!(
+                    "{} line has too few fields for its nonfinal Text column; preserved verbatim",
+                    kind.as_str()
+                ),
+            });
+            return None;
+        }
         is_canonical = false;
         warnings.push(ParseWarning {
             line: line_no,
@@ -864,7 +939,7 @@ fn parse_event_slow(
     if !is_canonical {
         event.raw_line = Some(raw_line.into());
     }
-    event
+    Some(event)
 }
 
 #[inline]
@@ -1168,7 +1243,7 @@ fn apply_event_field_col(
             );
         }
         EventCol::Effect => event.effect = SmallStr::from_str_slice(raw_val),
-        EventCol::Text => {
+        EventCol::Text | EventCol::TextWithSuffix(_) => {
             raw_val.clone_into(&mut event.text);
             event.clean_flags =
                 (event.clean_flags & !HAS_EXTRADATA_PREFIX) | extradata_prefix_flag(raw_val);

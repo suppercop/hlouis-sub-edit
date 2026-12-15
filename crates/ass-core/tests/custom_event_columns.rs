@@ -171,10 +171,9 @@ Dialogue: 0,0:00:01.00,0:00:02.00,incomplete,Default\n\
 Dialogue: 0,0:00:02.00,0:00:03.00,good, with comma,Sign,keep-B\n";
     let parsed = parse_ass(raw);
     assert!(
-        parsed
-            .warnings
-            .iter()
-            .any(|warning| warning.line == 3 && warning.message.contains("fields")),
+        parsed.warnings.iter().any(|warning| warning.line == 3
+            && warning.message.contains("fields")
+            && warning.message.contains("preserved verbatim")),
         "{:?}",
         parsed.warnings
     );
