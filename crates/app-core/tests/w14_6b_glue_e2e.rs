@@ -603,6 +603,181 @@ fn glue_50_and_53_nonblocking_mkv_preview_import_warnings_and_separate_scripts()
     assert_eq!(actual, expected);
 }
 
+/// Returns the selected path to the same File > Open host command used on desktop.
+struct OnceSubtitlePicker(Option<PathBuf>);
+
+impl FileDialogs for OnceSubtitlePicker {
+    fn pick_file(&mut self, kind: PickKind) -> Option<PathBuf> {
+        assert!(matches!(kind, PickKind::Subtitles));
+        self.0.take()
+    }
+
+    fn pick_save(&mut self, _suggested_name: &str) -> Option<PathBuf> {
+        panic!("unexpected save picker")
+    }
+}
+
+fn open_mkv_from_file_menu(app: &mut EditorApp, ctx: &egui::Context, path: PathBuf) {
+    app.file_dialogs = Some(Box::new(OnceSubtitlePicker(Some(path))));
+    app.shell.pending_commands.push("subtitle/open".to_owned());
+    app.media_post_show(ctx, &StepClock(1_000));
+}
+
+fn wait_mkv_idle(app: &mut EditorApp) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.mkv_dialog.in_progress {
+        app_core::mkv_host::poll_mkv_jobs(app);
+        assert!(Instant::now() < deadline, "MKV worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn mkv_direct_open_mru_waits_for_successful_picker_import() {
+    use mkv_import::MultiTrackMode::{MergeSeparateStyles, SeparateScripts};
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("direct.mkv");
+    let backup = dir.path().join("direct.unavailable");
+    fs::write(&path, build_multi_track_mkv(3, 2)).expect("write fixture");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    let old_path = dir.path().join("old.ass");
+    let older_path = dir.path().join("older.ass");
+    let recent = vec![old_path, older_path];
+    app.shell.file_menu.recent_files.clone_from(&recent);
+    let origin = app.shell.doc.instance_id();
+    let original = serialize_ass(app.shell.doc.script());
+    let ctx = egui::Context::default();
+
+    open_mkv_from_file_menu(&mut app, &ctx, path.clone());
+    assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MkvImport));
+    assert_eq!(app.shell.mkv_dialog.picker.rows().len(), 3);
+    // Mirror the native Cancel button and dispatch its command.
+    app.shell.dialogs.open = None;
+    app.shell
+        .pending_commands
+        .push("mkv/cancel_reading".to_owned());
+    app.media_post_show(&ctx, &StepClock(2_000));
+    assert_eq!(app.shell.doc.instance_id(), origin);
+    assert_eq!(serialize_ass(app.shell.doc.script()), original);
+    assert_eq!(
+        app.shell.file_menu.recent_files, recent,
+        "cancelling a direct-open picker must not publish a Recent entry"
+    );
+
+    open_mkv_from_file_menu(&mut app, &ctx, path.clone());
+    app.shell.pending_mkv_import = Some((vec![1, 2, 3], SeparateScripts));
+    app_core::mkv_host::start_mkv_import_job(&mut app)
+        .expect_err("three tracks in separate mode fail validation");
+    assert_eq!(app.shell.file_menu.recent_files, recent);
+    assert_eq!(app.shell.doc.instance_id(), origin);
+
+    fs::rename(&path, &backup).expect("make the temp fixture unavailable for the worker");
+    app.shell.pending_mkv_import = Some((vec![1, 2], SeparateScripts));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start missing-source import");
+    wait_mkv_idle(&mut app);
+    assert!(app.shell.mkv_dialog.status_warning.is_some());
+    assert_eq!(app.shell.file_menu.recent_files, recent);
+    assert_eq!(app.shell.doc.instance_id(), origin);
+    fs::rename(&backup, &path).expect("restore temp fixture");
+
+    app.shell.pending_mkv_import = Some((vec![1, 2], SeparateScripts));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start cancellable import");
+    app_core::mkv_host::cancel_mkv_jobs(&mut app);
+    app_core::mkv_host::poll_mkv_jobs(&mut app);
+    assert_eq!(app.shell.file_menu.recent_files, recent);
+    assert_eq!(app.shell.doc.instance_id(), origin);
+
+    app.shell.pending_mkv_import = Some((vec![1, 2], SeparateScripts));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start separate import");
+    assert_eq!(app.shell.file_menu.recent_files, recent);
+    wait_mkv_idle(&mut app);
+    assert_ne!(app.shell.doc.instance_id(), origin);
+    assert_eq!(
+        event_texts(app.shell.doc.script()),
+        ["Track1 Line1", "Track1 Line2"]
+    );
+    let second = app.second_sub.as_ref().expect("import second track");
+    assert_eq!(
+        event_texts(second.doc.script()),
+        ["Track2 Line1", "Track2 Line2"]
+    );
+    let with_direct = [std::slice::from_ref(&path), &recent].concat();
+    assert_eq!(app.shell.file_menu.recent_files, with_direct);
+
+    // Another successful picker import through the synchronous entry promotes only its own path.
+    let merge = dir.path().join("merge.mks");
+    fs::write(&merge, build_multi_track_mkv(3, 1)).expect("write merge fixture");
+    open_mkv_from_file_menu(&mut app, &ctx, merge.clone());
+    assert_eq!(app.shell.file_menu.recent_files, with_direct);
+    app.shell.pending_mkv_import = Some((vec![1, 2, 3], MergeSeparateStyles));
+    assert_eq!(app.import_selected_mkv_tracks().expect("merge import"), 3);
+    assert!(app.second_sub.is_none());
+    assert_eq!(
+        app.shell.file_menu.recent_files,
+        [[merge].as_slice(), &with_direct].concat()
+    );
+}
+
+#[test]
+fn mkv_direct_open_mru_preserves_single_track_and_video_open_behavior() {
+    use mkv_import::MultiTrackMode::MergeSeparateStyles;
+
+    let dir = tempdir().expect("tempdir");
+    let single = dir.path().join("single.mka");
+    let multi = dir.path().join("video.mkv");
+    fs::write(&single, build_multi_track_mkv(1, 1)).expect("write single-track fixture");
+    fs::write(&multi, build_multi_track_mkv(3, 1)).expect("write multi-track fixture");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    let ctx = egui::Context::default();
+
+    open_mkv_from_file_menu(&mut app, &ctx, single.clone());
+    assert_eq!(app.shell.dialogs.open, None);
+    assert_eq!(event_texts(app.shell.doc.script()), ["Track1 Line1"]);
+    assert_eq!(app.shell.file_menu.recent_files, [single.clone()]);
+
+    // A from-video scan of the same path must not inherit Recent intent from a direct picker.
+    open_mkv_from_file_menu(&mut app, &ctx, multi.clone());
+    let before = app.shell.doc.instance_id();
+    app_core::mkv_host::start_mkv_scan_job(&mut app, &multi);
+    wait_mkv_idle(&mut app);
+    app.shell.pending_mkv_import = Some((vec![1, 2, 3], MergeSeparateStyles));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start from-video import");
+    wait_mkv_idle(&mut app);
+    assert_ne!(app.shell.doc.instance_id(), before);
+    assert_eq!(event_texts(app.shell.doc.script()).len(), 3);
+    assert_eq!(app.shell.file_menu.recent_files, [single]);
+}
+
+#[test]
+fn mkv_direct_open_mru_discards_work_from_replaced_picker() {
+    use app_core::file_menu::open_subtitle_interactive;
+    use mkv_import::MultiTrackMode::MergeSeparateStyles;
+
+    let dir = tempdir().expect("tempdir");
+    let first = dir.path().join("first.mkv");
+    let second = dir.path().join("second.mkv");
+    fs::write(&first, build_multi_track_mkv(2, 1)).expect("write first fixture");
+    fs::write(&second, build_multi_track_mkv(3, 1)).expect("write second fixture");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    let original = app.shell.doc.instance_id();
+
+    open_subtitle_interactive(&mut app, &first, None).expect("open first direct picker");
+    app.shell.pending_mkv_import = Some((vec![1], MergeSeparateStyles));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start first import");
+    open_subtitle_interactive(&mut app, &second, None).expect("replace picker before polling");
+    app_core::mkv_host::poll_mkv_jobs(&mut app);
+    assert_eq!(app.shell.doc.instance_id(), original);
+    assert!(app.shell.file_menu.recent_files.is_empty());
+    assert_eq!(app.shell.mkv_dialog.picker.rows().len(), 3);
+
+    app.shell.pending_mkv_import = Some((vec![3], MergeSeparateStyles));
+    app_core::mkv_host::start_mkv_import_job(&mut app).expect("start second import");
+    wait_mkv_idle(&mut app);
+    assert_eq!(event_texts(app.shell.doc.script()), ["Track3 Line1"]);
+    assert_eq!(app.shell.file_menu.recent_files, [second]);
+}
+
 fn event_texts(script: &ScriptFile) -> Vec<String> {
     script.events().map(|ev| ev.text().to_string()).collect()
 }

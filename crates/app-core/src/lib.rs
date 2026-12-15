@@ -255,6 +255,8 @@ pub struct EditorApp {
     pub shell: AppShell,
     pub current_path: Option<PathBuf>,
     pub mkv_source_path: Option<PathBuf>,
+    // Only pickers from File > Open Subtitles may publish to its Recent list.
+    mkv_picker_records_recent: bool,
     pub autosave_cfg: AutosaveConfig,
     autosave_worker: Option<AutosaveWorker>,
     autosave_worker_dir: Option<PathBuf>,
@@ -713,6 +715,7 @@ impl EditorApp {
             shell,
             current_path: None,
             mkv_source_path: None,
+            mkv_picker_records_recent: false,
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
@@ -821,6 +824,7 @@ impl EditorApp {
             shell,
             current_path: None,
             mkv_source_path: None,
+            mkv_picker_records_recent: false,
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
@@ -1961,6 +1965,7 @@ impl EditorApp {
     }
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
+        self.mkv_picker_records_recent = false;
         self.clear_pending_project_video();
         self.cancel_pending_autosaves();
         self.shell.last_autosave_ns = 0;
@@ -3341,6 +3346,9 @@ impl EditorApp {
             let _ = picker.load_preview_cancellable(BufReader::new(file2), first_num, 5, None);
         }
         let count = picker.rows().len();
+        // A new picker can replace a previous import even if the document has not changed.
+        mkv_host::cancel_mkv_jobs(self);
+        self.mkv_picker_records_recent = false;
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
         self.mkv_source_path = Some(mkv_path.to_path_buf());
         self.shell.dialogs.open = Some(ActiveDialog::MkvImport);
@@ -3384,7 +3392,8 @@ impl EditorApp {
                 )));
             }
         };
-        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings)
+        let record_recent = self.mkv_picker_records_recent;
+        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings, record_recent)
     }
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.

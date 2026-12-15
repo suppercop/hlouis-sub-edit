@@ -228,6 +228,7 @@ pub fn show_error_loading_modal(app: &mut EditorApp, raw_err: &str) {
 
 /// Opens a Matroska container (`.mkv`, `.mks`, `.mka`). If it contains exactly 1 subtitle track,
 /// imports it directly into the document without opening the picker; otherwise opens `MkvImport`.
+/// Records the container in Recent Subtitles only after the import is applied.
 pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -259,10 +260,11 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
                 return Err(AppError::Mkv(err.to_string()));
             }
         };
-        let _ = crate::mkv_host::apply_imported_mkv_output(app, path, out, &warnings)?;
+        let _ = crate::mkv_host::apply_imported_mkv_output(app, path, out, &warnings, true)?;
         return Ok(());
     }
     let _ = app.open_mkv_subtitles(path)?;
+    app.mkv_picker_records_recent = true;
     Ok(())
 }
 
@@ -390,7 +392,6 @@ fn open_subtitle_any_format_inner(
 
     if SubtitleFormat::is_matroska_extension(&ext) {
         open_mkv_subtitles_or_auto_import(app, path)?;
-        app.shell.record_recent_file(path.to_path_buf());
         return Ok(true);
     }
 

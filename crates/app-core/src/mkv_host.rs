@@ -59,6 +59,7 @@ pub(crate) struct MkvPreviewJob {
 pub(crate) struct MkvImportJob {
     pub doc_instance_id: u64,
     pub path: PathBuf,
+    record_recent: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress_bits: Arc<AtomicU32>,
     pub rx: mpsc::Receiver<Result<(ImportOutput, Vec<String>), ImportError>>,
@@ -166,6 +167,7 @@ pub fn start_mkv_scan_job(app: &mut EditorApp, path: &Path) {
         retire_handle(app, job.handle.take());
     }
 
+    app.mkv_picker_records_recent = false;
     let path_owned = path.to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let progress_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -363,6 +365,7 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
     app.transport.mkv_import_job = Some(MkvImportJob {
         doc_instance_id,
         path: mkv_path,
+        record_recent: app.mkv_picker_records_recent,
         cancel,
         progress_bits,
         rx,
@@ -373,6 +376,10 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
 
 /// Cancels any active MKV scan/preview/import job cleanly (`mkv/cancel_reading`).
 pub fn cancel_mkv_jobs(app: &mut EditorApp) {
+    // Cancelling a running import can leave the picker open to retry; closing it ends that intent.
+    if app.shell.dialogs.open != Some(ActiveDialog::MkvImport) {
+        app.mkv_picker_records_recent = false;
+    }
     app.shell
         .mkv_dialog
         .cancel_flag
@@ -415,6 +422,7 @@ pub(crate) fn apply_imported_mkv_output(
     mkv_path: &Path,
     out: ImportOutput,
     warnings: &[String],
+    record_recent: bool,
 ) -> Result<usize, AppError> {
     // Defend the apply boundary as well: no partial document installation, even if a
     // caller supplies ready-made output without going through either host import route.
@@ -521,6 +529,10 @@ pub(crate) fn apply_imported_mkv_output(
         app.last_open_dialog = None;
     }
 
+    if record_recent {
+        app.shell.record_recent_file(mkv_path.to_path_buf());
+    }
+
     Ok(imported_lines)
 }
 
@@ -608,7 +620,7 @@ fn handle_mkv_scan_result(app: &mut EditorApp, res: MkvScanResult) {
             output,
             warnings,
         } => {
-            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings) {
+            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings, false) {
                 app.notify_error(format!("MKV import failed: {err}"));
             }
         }
@@ -738,6 +750,7 @@ fn poll_import_job(app: &mut EditorApp) {
     match job.rx.try_recv() {
         Ok(res) => {
             let path = job.path.clone();
+            let record_recent = job.record_recent;
             if let Some(mut done_job) = app.transport.mkv_import_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
@@ -757,7 +770,9 @@ fn poll_import_job(app: &mut EditorApp) {
             }
             match res {
                 Ok((out, warnings)) => {
-                    if let Err(err) = apply_imported_mkv_output(app, &path, out, &warnings) {
+                    if let Err(err) =
+                        apply_imported_mkv_output(app, &path, out, &warnings, record_recent)
+                    {
                         app.notify_error(format!("mkv/import: {err}"));
                     }
                     app.transport.invalidate();
@@ -890,6 +905,7 @@ mod tests {
             Path::new("movie.mkv"),
             ImportOutput::Separate(tracks),
             &[],
+            false,
         )
         .expect_err("defensive apply boundary must reject excess separate tracks");
         assert!(err.to_string().contains("at most 2"));
@@ -908,6 +924,7 @@ mod tests {
                 (make_track(2, "jpn", false), ScriptFile::new_default()),
             ]),
             &["track 2 had a minor warning".to_owned()],
+            false,
         )
         .expect("apply a two-track result with warnings");
         assert!(app.shell.mkv_dialog.status_warning.is_some());
@@ -920,6 +937,7 @@ mod tests {
             Path::new("movie2.mkv"),
             ImportOutput::Merged(make_non_empty_script("Merged clean")),
             &[],
+            false,
         )
         .expect("import merged mkv");
         assert!(app.second_sub.is_none());
