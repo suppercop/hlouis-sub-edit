@@ -11618,6 +11618,69 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     }
 
     #[test]
+    fn w23_show_original_refreshes_after_file_open_reuses_document_slot() {
+        struct OpenPath(Option<PathBuf>);
+        impl media::FileDialogs for OpenPath {
+            fn pick_file(&mut self, kind: media::PickKind) -> Option<PathBuf> {
+                assert_eq!(kind, media::PickKind::Subtitles);
+                self.0.take()
+            }
+            fn pick_save(&mut self, _suggested: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.ass");
+        let second = dir.path().join("second.ass");
+        let second_source = "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,B second\n";
+        let a = W19_ASS.replace(",,Line\n", ",,A original\n");
+        let b = W19_ASS.replace(",,Line\n", ",,B original\n") + second_source;
+        fs::write(&first, a).expect("write first ASS");
+        fs::write(&second, &b).expect("write second ASS");
+        let mut app = w19_app(dir.path());
+        // Start with A before the first paint, as when launching with an ASS file.
+        // This captures a real A snapshot without depending on Untitled's blank row.
+        app.open_file(&first).expect("open first ASS on startup");
+        assert_eq!(app.current_path.as_ref(), Some(&first));
+        app.shell.editbox.show_original = true;
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.original_snapshot, "A original");
+        let doc_id = app.shell.doc.instance_id();
+        let revision = app.shell.doc.revision();
+        let non_text_revision = app.shell.doc.non_text_revision();
+        let script_slot = std::ptr::from_ref(app.shell.doc.script()).addr();
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+
+        app.file_dialogs = Some(Box::new(OpenPath(Some(second.clone()))));
+        app.execute_command("subtitle/open").expect("File Open");
+        // Drain the native-picker command, then paint the newly installed document.
+        w19_frame(&mut app);
+        w19_frame(&mut app);
+        assert_eq!(app.current_path.as_ref(), Some(&second));
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(app.shell.doc.revision(), revision);
+        assert_eq!(app.shell.doc.non_text_revision(), non_text_revision);
+        assert_ne!(app.shell.doc.instance_id(), doc_id);
+        assert_eq!(
+            std::ptr::from_ref(app.shell.doc.script()).addr(),
+            script_slot
+        );
+        assert!(app.shell.editbox.show_original);
+        assert_eq!(app.shell.editbox.text_buf, "B original");
+        assert_eq!(app.shell.editbox.original_snapshot, "B original");
+
+        w19_make_dirty(&mut app, "B edited");
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.text_buf, "B edited");
+        assert_eq!(app.shell.editbox.original_snapshot, "B original");
+        app.shell.doc.set_selection(Some(1), &[1]);
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.original_snapshot, "B second");
+        assert_eq!(fs::read_to_string(second).expect("read second ASS"), b);
+    }
+
+    #[test]
     fn w19_video_offsets_follow_replaced_document_at_same_row_and_revision() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("old.ass");
