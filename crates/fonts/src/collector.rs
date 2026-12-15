@@ -1013,6 +1013,29 @@ pub fn run_fonts_collector_localized(
     )
 }
 
+fn validate_collector_destination(
+    action: CollectorAction,
+    destination: Option<&Path>,
+    script_path: Option<&Path>,
+) -> Result<(), FontsCollectorError> {
+    match action {
+        CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
+        CollectorAction::CopyToFolder
+        | CollectorAction::SymlinkToFolder
+        | CollectorAction::CopyToZip => {
+            if destination.is_none() {
+                return Err(FontsCollectorError::MissingDestination);
+            }
+        }
+        CollectorAction::CopyToScriptFolder => {
+            if script_path.is_none() {
+                return Err(FontsCollectorError::ScriptNotSaved);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cancellable variant of [`run_fonts_collector_localized`] polling `cancel` before font lookup
 /// and across every filesystem/ZIP/attachment step.
 ///
@@ -1030,21 +1053,7 @@ pub fn run_fonts_collector_localized_cancellable(
     if is_cancelled(cancel) {
         return Err(FontsCollectorError::Cancelled);
     }
-    match action {
-        CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
-        CollectorAction::CopyToFolder
-        | CollectorAction::SymlinkToFolder
-        | CollectorAction::CopyToZip => {
-            if destination.is_none() {
-                return Err(FontsCollectorError::MissingDestination);
-            }
-        }
-        CollectorAction::CopyToScriptFolder => {
-            if script_path.is_none() {
-                return Err(FontsCollectorError::ScriptNotSaved);
-            }
-        }
-    }
+    validate_collector_destination(action, destination, script_path)?;
 
     let report = check_fonts(script, provider);
     if is_cancelled(cancel) {
@@ -1340,7 +1349,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
             1
         );
         assert!(empty.zip_path.is_none());
-        assert!(empty.collected_files.is_empty());
+        assert_eq!(empty.collected_files, [] as [PathBuf; 0]);
         assert_eq!(empty.report.missing_fonts.len(), 2);
         assert!(empty.log.iter().any(|entry| {
             entry.severity == CollectorLogSeverity::Warning
@@ -1374,7 +1383,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
             "empty collection created destination directory"
         );
         assert!(result.zip_path.is_none());
-        assert!(result.report.missing_fonts.is_empty());
+        assert_eq!(result.report.missing_fonts, [] as [crate::FontUsage; 0]);
         assert!(result.log.iter().any(|entry| {
             entry.severity == CollectorLogSeverity::Warning
                 && entry.message

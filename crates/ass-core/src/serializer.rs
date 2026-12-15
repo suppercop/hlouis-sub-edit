@@ -1019,7 +1019,7 @@ fn write_custom_event(
     format: &[String],
     text_override: Option<&str>,
 ) {
-    let mut extras = ev.extra_fields.iter().flat_map(|fields| fields.iter());
+    let mut extras = ev.extra_fields().iter();
     out.push_str(ev.kind.as_str());
     out.push_str(": ");
     let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;

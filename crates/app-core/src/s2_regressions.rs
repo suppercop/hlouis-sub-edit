@@ -374,7 +374,7 @@ fn w23_linked_playhead_survives_stale_native_refinement_in_same_poll() {
         let expected = if include_exact_upgrade { exact } else { packet };
 
         // Both callbacks were queued before any restored seek could reach this provider.
-        assert!(trace.requested().is_empty());
+        assert_eq!(trace.requested(), [] as [u32; 0]);
         t.app.media_pre_show(&ManualClock);
         assert!(t.app.shell.dialogs.open.is_none());
         assert_eq!(t.zoom_tenths(), 500);

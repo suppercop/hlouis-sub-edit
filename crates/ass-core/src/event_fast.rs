@@ -8,10 +8,7 @@ use crate::model::{
 
 #[inline]
 fn small_str_bytes(s: &SmallStr) -> &[u8] {
-    match s {
-        SmallStr::Inline { len, buf } => &buf[..usize::from(*len)],
-        SmallStr::Heap(h) => h.as_bytes(),
-    }
+    s.as_bytes()
 }
 
 #[inline]
@@ -66,7 +63,7 @@ impl AssEvent {
     #[inline]
     pub fn set_effect_str(&mut self, value: &str) {
         let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
-        self.effect = SmallStr::from_str_slice(value);
+        self.replace_effect(SmallStr::from_str_slice(value));
         self.update_csv_clean_after(dirty, CsvField::Effect);
         if self.raw_line.is_some() {
             self.raw_line = None;
@@ -215,7 +212,6 @@ impl AssEvent {
                 None => self.text.clone(),
             },
             raw_line: None,
-            extra_fields: self.extra_fields.clone(),
         }
     }
 }

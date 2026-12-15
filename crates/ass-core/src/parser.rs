@@ -815,7 +815,6 @@ fn parse_event_slow(
         effect: SmallStr::EMPTY,
         text: String::new(),
         raw_line: None,
-        extra_fields: None,
     };
 
     let parsed_fields = if default_fmt {
@@ -843,7 +842,9 @@ fn parse_event_slow(
                 &mut is_canonical,
             );
         }
-        event.extra_fields = extras.map(Arc::new);
+        if let Some(fields) = extras {
+            event.set_extra_fields(fields);
+        }
         count
     };
 
@@ -913,7 +914,6 @@ fn parse_canonical_event_fast(
         effect: SmallStr::EMPTY,
         text: f_text.to_owned(),
         raw_line: None,
-        extra_fields: None,
     })
 }
 

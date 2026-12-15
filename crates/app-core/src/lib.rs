@@ -828,7 +828,7 @@ impl EditorApp {
         );
         let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
-        let mut app = Self {
+        Self {
             shell,
             current_path: None,
             mkv_source_path: None,
@@ -913,11 +913,17 @@ impl EditorApp {
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
             kara_templater_job: None,
-        };
-        app.shell.ring_log.set_capacity(prefs_log_max);
-        dialogs_exec::sync_properties_from_script(&mut app);
-        app.init_document_storage();
-        app
+        }
+        .init_headless_shell()
+    }
+
+    fn init_headless_shell(mut self) -> Self {
+        self.shell
+            .ring_log
+            .set_capacity(self.shell.settings.advanced.log_max_entries);
+        dialogs_exec::sync_properties_from_script(&mut self);
+        self.init_document_storage();
+        self
     }
 
     fn init_document_storage(&mut self) {
@@ -1471,7 +1477,7 @@ impl EditorApp {
                 Inserted { index, section } => {
                     self.shell
                         .doc
-                        .record_saved_project_garbage(index, Some(section), true)
+                        .record_saved_project_garbage(index, Some(section), true);
                 }
             }
         }

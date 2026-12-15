@@ -78,8 +78,8 @@ fn zero_matches_clear_main_selection_and_clearing_restores_a_usable_grid() {
     filter_out_all(&mut h);
     let shell = &h.state().shell;
     assert_eq!(shell.doc.active_line(), None);
-    assert!(shell.doc.selection().is_empty());
-    assert!(shell.editbox.text_buf.is_empty());
+    assert_eq!(shell.doc.selection(), [] as [usize; 0]);
+    assert_eq!(shell.editbox.text_buf, "");
     assert!(!shell.doc.is_dirty());
 
     clear_filter(&mut h);
@@ -87,7 +87,7 @@ fn zero_matches_clear_main_selection_and_clearing_restores_a_usable_grid() {
     let active = shell.grid.model.active_row().expect("visible row selected");
     assert_eq!(shell.doc.active_line(), Some(active));
     assert_eq!(shell.doc.selection(), &[active]);
-    assert!(!shell.editbox.text_buf.is_empty());
+    assert_ne!(shell.editbox.text_buf, "");
 
     h.state_mut()
         .execute_command("edit/line/delete")

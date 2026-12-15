@@ -825,6 +825,9 @@ impl VideoProvider for HdVideoProvider {
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
         self.inner.frame_rgba(frame)
     }
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        Some((1, 1)) // BT.709, MPEG limited range
+    }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         if self.pending_ready {
             self.pending_ready = false;

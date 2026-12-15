@@ -1000,22 +1000,11 @@ fn invert_permutation(order: &[usize]) -> Result<Vec<usize>, AssError> {
 }
 
 fn event_heap_bytes(ev: &AssEvent) -> usize {
-    // Conservatively charge the full shared payload to each snapshot.
-    let extra_bytes = ev.extra_fields.as_ref().map_or(0, |fields| {
-        let strings = fields
-            .iter()
-            .map(|field| field.header.len() + field.value.heap_bytes())
-            .sum::<usize>();
-        std::mem::size_of_val(fields.as_ref())
-            + fields.capacity() * std::mem::size_of::<crate::model::EventExtraField>()
-            + strings
-    });
     ev.style.heap_bytes()
         + ev.name.heap_bytes()
         + ev.effect.heap_bytes()
         + ev.text.capacity()
         + ev.raw_line.as_deref().map_or(0, str::len)
-        + extra_bytes
 }
 
 fn style_heap_bytes(st: &AssStyle) -> usize {

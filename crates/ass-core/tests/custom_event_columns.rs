@@ -90,3 +90,23 @@ fn different_custom_schemas_do_not_relabel_fields_by_position() {
     write_event_line_into(&mut line, &ev, None, &["Other".into(), "Text".into()]);
     assert_eq!(line, "Dialogue: ,new");
 }
+
+#[test]
+fn editing_effect_does_not_discard_shared_extras_or_mutate_the_original() {
+    let raw = "[Events]\nFormat: Effect, Private, Text\nDialogue: initial,opaque,original\n";
+    let original = parse_ass(raw).value;
+    let mut edited = original.clone();
+    let ev = edited.ensure_events_section_mut().get_event_mut(0).unwrap();
+    ev.set_effect_str("via str");
+    assert_eq!(ev.effect_bytes(), b"via str");
+    assert!(ev.effect_eq_ignore_ascii_case("VIA STR"));
+    ev.set_effect("via string");
+    assert_eq!(serialize_ass(&edited), raw.replace("initial", "via string"));
+    assert_eq!(serialize_ass(&original), raw);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn custom_fields_do_not_increase_the_size_of_ordinary_events() {
+    assert_eq!(std::mem::size_of::<ass_core::AssEvent>(), 152);
+}

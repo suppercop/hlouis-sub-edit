@@ -109,6 +109,18 @@ fn source_matrix_label(
     }
 }
 
+fn video_details_hdr_label(app: &EditorApp) -> String {
+    let cat = &app.shell.catalog;
+    let (hdr_key, hdr_fallback) = match app.shell.settings.video.hdr_mode {
+        settings::HdrDisplayMode::Auto => ("dlg-vdetails-hdr-auto", "Auto"),
+        settings::HdrDisplayMode::HdrPassthrough => {
+            ("dlg-vdetails-hdr-passthrough", "HDR Passthrough")
+        }
+        settings::HdrDisplayMode::ToneMapSdr => ("dlg-vdetails-hdr-tonemap", "Tone-map to SDR"),
+    };
+    cat.get(hdr_key).unwrap_or(hdr_fallback).to_owned()
+}
+
 /// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
 pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     let cat = &app.shell.catalog;
@@ -185,14 +197,7 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     };
     let color_primaries_transfer =
         non_empty_owned(tech.color_primaries_transfer, &default_primaries);
-    let (hdr_key, hdr_fallback) = match app.shell.settings.video.hdr_mode {
-        settings::HdrDisplayMode::Auto => ("dlg-vdetails-hdr-auto", "Auto"),
-        settings::HdrDisplayMode::HdrPassthrough => {
-            ("dlg-vdetails-hdr-passthrough", "HDR Passthrough")
-        }
-        settings::HdrDisplayMode::ToneMapSdr => ("dlg-vdetails-hdr-tonemap", "Tone-map to SDR"),
-    };
-    let hdr_mode_label = cat.get(hdr_key).unwrap_or(hdr_fallback).to_owned();
+    let hdr_mode_label = video_details_hdr_label(app);
     app.shell.video_details = VideoDetailsInfo {
         source_name,
         width: w,

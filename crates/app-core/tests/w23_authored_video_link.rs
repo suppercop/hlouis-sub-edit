@@ -15,7 +15,7 @@ use egui_kittest::{Harness, kittest::Queryable as _};
 use playback::Clock;
 use settings::LinkedFilesMode;
 
-/// Simulates the native backend's VideoReady event after a path is accepted.
+/// Simulates the native backend's `VideoReady` event after a path is accepted.
 struct ReadyVideo {
     dummy: DummyVideoProvider,
     announce_ready: bool,
@@ -195,7 +195,8 @@ fn assert_saved_video(path: &Path, expected: &Path) -> project::ProjectLinks {
     assert_eq!(
         fs::canonicalize(project::resolve_project_path(base, link)).unwrap(),
         fs::canonicalize(expected).unwrap(),
-        "video from {path:?}",
+        "video from {}",
+        path.display(),
     );
     links
 }

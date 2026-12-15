@@ -33,6 +33,9 @@ pub(crate) fn extradata_prefix_flag(text: &str) -> u8 {
 pub(crate) enum SmallStr {
     Inline { len: u8, buf: [u8; 22] },
     Heap(Box<str>),
+    // Only the Effect cell of an event with custom columns uses this variant.
+    // Reuse the cell's inline storage instead of widening every event.
+    Extended(Arc<EventExtension>),
 }
 
 impl SmallStr {
@@ -91,6 +94,7 @@ impl SmallStr {
                 }
             }
             Self::Heap(s) => s,
+            Self::Extended(data) => data.effect.as_str(),
         }
     }
 
@@ -99,12 +103,16 @@ impl SmallStr {
         match self {
             Self::Inline { len, buf } => &buf[..usize::from(*len)],
             Self::Heap(s) => s.as_bytes(),
+            Self::Extended(data) => data.effect.as_bytes(),
         }
     }
 
     #[inline]
-    pub(crate) const fn is_empty(&self) -> bool {
-        matches!(self, Self::Inline { len: 0, .. })
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Extended(data) => data.effect.is_empty(),
+            _ => matches!(self, Self::Inline { len: 0, .. }),
+        }
     }
 
     #[inline]
@@ -112,6 +120,18 @@ impl SmallStr {
         match self {
             Self::Inline { .. } => 0,
             Self::Heap(s) => s.len(),
+            Self::Extended(data) => {
+                // Conservatively charge the shared payload to each history snapshot.
+                std::mem::size_of::<EventExtension>()
+                    + std::mem::size_of::<Vec<EventExtraField>>()
+                    + data.effect.heap_bytes()
+                    + data.fields.capacity() * std::mem::size_of::<EventExtraField>()
+                    + data
+                        .fields
+                        .iter()
+                        .map(|field| field.header.len() + field.value.heap_bytes())
+                        .sum::<usize>()
+            }
         }
     }
 }
@@ -125,6 +145,7 @@ impl Clone for SmallStr {
                 buf: *buf,
             },
             Self::Heap(s) => Self::Heap(s.clone()),
+            Self::Extended(data) => Self::Extended(Arc::clone(data)),
         }
     }
 }
@@ -149,6 +170,7 @@ impl PartialEq for SmallStr {
                 },
             ) => l1 == l2 && b1[..usize::from(*l1)] == b2[..usize::from(*l2)],
             (Self::Heap(a), Self::Heap(b)) => a == b,
+            (Self::Extended(a), Self::Extended(b)) => a == b,
             _ => false,
         }
     }
@@ -1574,6 +1596,12 @@ pub(crate) struct EventExtraField {
     pub(crate) value: SmallStr,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EventExtension {
+    effect: SmallStr,
+    fields: Arc<Vec<EventExtraField>>,
+}
+
 /// Single ASS event line (`Dialogue:` or `Comment:`).
 ///
 /// All fields are mutated exclusively through setters (or `EditCommand`), which automatically
@@ -1594,9 +1622,33 @@ pub struct AssEvent {
     pub(crate) effect: SmallStr,
     pub(crate) text: String,
     pub(crate) raw_line: Option<Box<str>>,
-    // Unlike the raw-line cache these are document data. Only custom rows
-    // allocate them; clones and undo snapshots share the immutable values.
-    pub(crate) extra_fields: Option<Arc<Vec<EventExtraField>>>,
+}
+
+impl AssEvent {
+    pub(crate) fn set_extra_fields(&mut self, fields: Vec<EventExtraField>) {
+        let effect = std::mem::take(&mut self.effect);
+        self.effect = SmallStr::Extended(Arc::new(EventExtension {
+            effect,
+            fields: Arc::new(fields),
+        }));
+    }
+
+    pub(crate) fn extra_fields(&self) -> &[EventExtraField] {
+        if let SmallStr::Extended(data) = &self.effect {
+            &data.fields
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn replace_effect(&mut self, effect: SmallStr) {
+        if let SmallStr::Extended(data) = &mut self.effect {
+            Arc::make_mut(data).effect = effect;
+        } else {
+            self.effect = effect;
+        }
+    }
 }
 
 impl Clone for AssEvent {
@@ -1617,7 +1669,6 @@ impl Clone for AssEvent {
             effect: self.effect.clone(),
             text: self.text.clone(),
             raw_line: self.raw_line.clone(),
-            extra_fields: self.extra_fields.clone(),
         }
     }
 }
@@ -1636,7 +1687,6 @@ impl PartialEq for AssEvent {
             && self.effect == other.effect
             && self.text == other.text
             && self.raw_line == other.raw_line
-            && self.extra_fields == other.extra_fields
     }
 }
 
@@ -1657,7 +1707,6 @@ impl Default for AssEvent {
             effect: SmallStr::EMPTY,
             text: String::new(),
             raw_line: None,
-            extra_fields: None,
         }
     }
 }
@@ -1756,7 +1805,6 @@ impl AssEvent {
             effect: SmallStr::FX,
             text,
             raw_line: None,
-            extra_fields: None,
         }
     }
 
@@ -1889,7 +1937,7 @@ impl AssEvent {
     pub fn set_effect(&mut self, value: impl Into<String>) {
         let value = value.into();
         let dirty = crate::serializer::has_csv_forbidden(value.as_bytes());
-        self.effect = SmallStr::from_string(value);
+        self.replace_effect(SmallStr::from_string(value));
         self.update_csv_clean_after(dirty, CsvField::Effect);
         self.raw_line = None;
     }

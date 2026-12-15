@@ -1819,6 +1819,18 @@ mod tests {
         }
     }
 
+    fn push_test_double_click(events: &mut Vec<egui::Event>, center: egui::Pos2) {
+        events.push(egui::Event::PointerMoved(center));
+        events.extend(
+            [true, false, true, false].map(|pressed| egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }),
+        );
+    }
+
     #[test]
     fn separate_over_capacity_disables_import_without_discarding_selection_en_and_vi() {
         use egui_kittest::kittest::NodeT;
@@ -1846,8 +1858,7 @@ mod tests {
                         ui.ctx().set_fonts(fonts.clone());
                         first_frame = false;
                     }
-                    let mut s = captured.borrow_mut();
-                    let (state, actions) = &mut *s;
+                    let (state, actions) = &mut *captured.borrow_mut();
                     let action = show_mkv_import_dialog(ui, state, &cat);
                     if matches!(action, MkvImportAction::ImportSelected { .. }) {
                         actions.push(action);
@@ -1878,16 +1889,7 @@ mod tests {
                     .get_by_label("#2 S_TEXT/UTF8 | vie | Track 2 [Default]")
                     .rect()
                     .center();
-                let events = &mut harness.input_mut().events;
-                events.push(egui::Event::PointerMoved(center));
-                for pressed in [true, false, true, false] {
-                    events.push(egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }
+                push_test_double_click(&mut harness.input_mut().events, center);
                 harness.run();
                 assert!(
                     shared.borrow().1.is_empty(),

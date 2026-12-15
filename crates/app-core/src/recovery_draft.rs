@@ -12,7 +12,7 @@ use crate::{EditorApp, second_sub_bridge};
 pub(crate) struct DraftStamp {
     doc_id: u64,
     time: Option<(u64, u64)>,
-    karaoke: Option<u64>,
+    karaoke: Option<(u64, u64)>,
 }
 
 pub(crate) struct RecoveryDraft {

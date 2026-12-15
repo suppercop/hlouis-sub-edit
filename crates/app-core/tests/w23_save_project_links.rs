@@ -50,8 +50,10 @@ fn assert_targets(script: &ScriptFile, saved_at: &Path, original: &Path) {
         let resolved =
             project::resolve_project_path(parent.to_str().expect("fixture path"), &stored);
         assert_eq!(
-            fs::canonicalize(&resolved)
-                .unwrap_or_else(|err| panic!("{name} saved in {saved_at:?} as {stored:?}: {err}")),
+            fs::canonicalize(&resolved).unwrap_or_else(|err| panic!(
+                "{name} saved in {} as {stored:?}: {err}",
+                saved_at.display()
+            )),
             fs::canonicalize(original_links.join(name)).expect("real sidecar"),
         );
     }
