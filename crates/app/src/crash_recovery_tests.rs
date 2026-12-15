@@ -175,20 +175,40 @@ fn rel01_success_preserves_ass_bytes_and_lists_both_paths() {
 
 #[test]
 fn rel01_main_failed_still_attempts_second_and_logs_in_vietnamese_profile() {
+    // The real panic logger is process-wide. Exercise the production installation in an
+    // isolated test harness, without competing subscribers from parallel shell tests.
+    const CHILD: &str = "HLOUIS_REL01_LOG_CHILD";
+    const TEST: &str = "crash_recovery_tests::rel01_main_failed_still_attempts_second_and_logs_in_vietnamese_profile";
+    if std::env::var_os(CHILD).is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let output = cmd
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let (mut app, dir) = fixture("reverse", true);
     app.shell.settings.general.language = "vi_VN".to_owned();
     app.shell.sync_runtime_from_prefs();
-    let log = log_window::RingLogBuffer::new(32);
-    let sub = tracing_subscriber::registry().with(log_window::TracingRingLayer::new(log.clone()));
-    let result = tracing::subscriber::with_default(sub, || {
-        save_crash_recovery_files_with(&app, &dir.join("fallback"), |path, bytes| {
-            if autosave::is_second_sub_autosave_filename(
-                path.file_name().unwrap().to_str().unwrap(),
-            ) {
-                return write_recovery_ass_file(path, bytes);
-            }
-            Err(disk_error())
-        })
+    let log = Arc::clone(&app.shell.ring_log);
+    install_tracing_ring_layer(&log);
+    let result = save_crash_recovery_files_with(&app, &dir.join("fallback"), |path, bytes| {
+        if autosave::is_second_sub_autosave_filename(path.file_name().unwrap().to_str().unwrap()) {
+            return write_recovery_ass_file(path, bytes);
+        }
+        Err(disk_error())
     });
     let (title, message) = format_crash_recovery_message("test panic", &result, &app);
     let CrashRecovery::Failed { saved, failures } = result else {
@@ -214,6 +234,12 @@ fn rel01_main_failed_still_attempts_second_and_logs_in_vietnamese_profile() {
     let entries = log.snapshot_filtered(log_window::LogLevel::Error, "", "REL-01 test disk full");
     assert_eq!(entries.len(), 1);
     assert!(entries[0].message.contains("Main"));
+    assert_eq!(entries[0].target, "panic");
+    assert!(
+        entries[0]
+            .message
+            .contains(&failures[0].path.display().to_string())
+    );
 }
 
 #[test]
@@ -227,7 +253,7 @@ fn rel01_unavailable_primary_and_fallback_report_both_errors() {
     let CrashRecovery::Failed { saved, failures } = result else {
         panic!("expected failure")
     };
-    assert!(saved.is_empty());
+    assert_eq!(saved, [] as [PathBuf; 0]);
     assert_eq!(failures.len(), 2);
     assert!(message.contains("No recovery copies could be saved"));
     assert_eq!(fs::read(&fallback).unwrap(), b"keep this");
