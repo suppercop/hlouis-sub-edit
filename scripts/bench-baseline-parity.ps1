@@ -1,4 +1,4 @@
-# Shared, fail-closed evidence checks for cached Criterion executables.
+# Shared, fail-closed checks for freshly matched Criterion executables.
 
 function Resolve-ExactBenchMergeBase([string]$BaseRef) {
     # Do not stop a native pipeline with Select-Object -First. It can return
@@ -23,41 +23,6 @@ function Get-BenchSha256([byte[]]$Bytes) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes))
 }
 
-function Get-BenchCacheRejectionReason {
-    param($Metadata, [string]$ExpectedCommit, [string]$ExpectedLockBlob, [string]$ExpectedContextHash, [string]$ExecutablePath)
-
-    if ([string](Get-BenchProperty $Metadata "schema") -ne "1") { return "missing or unsupported executable provenance" }
-    if ([string](Get-BenchProperty $Metadata "commit") -ne $ExpectedCommit) { return "baseline commit differs" }
-    if ([string](Get-BenchProperty $Metadata "lockBlob") -ne $ExpectedLockBlob) { return "baseline Cargo.lock differs" }
-    if ([string](Get-BenchProperty $Metadata "contextHash") -ne $ExpectedContextHash) { return "toolchain, build options, runner image, or ordered package selection differs" }
-    $expectedExe = [string](Get-BenchProperty $Metadata "exeSha256")
-    if ($expectedExe -notmatch '\A[0-9a-fA-F]{64}\z') { return "cache executable SHA-256 absent" }
-    try {
-        if ((Get-FileHash -LiteralPath $ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expectedExe) {
-            return "cache executable SHA-256 differs"
-        }
-    } catch { return "cache executable cannot be read" }
-    return ""
-}
-
-function Get-BenchCacheExecutable([string]$CacheDir, [string]$RelativePath) {
-    # Never run something outside the artifact's flat bin directory.
-    if ($RelativePath -notmatch '\Abin/[a-zA-Z0-9_-]+__[a-zA-Z0-9_.-]+\.exe\z') { return "" }
-    try {
-        $root = Get-Item -LiteralPath $CacheDir -Force -ErrorAction Stop
-        $bin = Get-Item -LiteralPath (Join-Path $root.FullName "bin") -Force -ErrorAction Stop
-        $exe = Get-Item -LiteralPath (Join-Path $root.FullName $RelativePath) -Force -ErrorAction Stop
-        if (!$root.PSIsContainer -or !$bin.PSIsContainer -or $exe.PSIsContainer -or
-            ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            ($bin.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            $exe.Directory.FullName -ne $bin.FullName) {
-            return ""
-        }
-        return $exe.FullName
-    } catch { return "" }
-}
-
 function Get-BenchProfileHash([string]$ManifestPath) {
     # Bench/release profile inheritance comes from the workspace manifest.
     $nl = [string][char]10
@@ -80,65 +45,52 @@ function Select-BenchBaselinePackageArgs([string[]]$PackageArgs, $BasePackages) 
     return $ordered
 }
 
-function Get-BenchContextHash([string[]]$PackageArgs, [string]$WorkDir) {
-    $rust = @(rustc -vV)
-    if ($LASTEXITCODE -ne 0) { throw "Could not resolve rustc version for benchmark provenance." }
-    $cargoVersion = @(cargo -Vv)
-    if ($LASTEXITCODE -ne 0) { throw "Could not resolve Cargo version for benchmark provenance." }
-    $envInputs = [ordered]@{}
-    foreach ($item in @(Get-ChildItem Env: | Where-Object {
-        $_.Name -match '\A(?:RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTUP_TOOLCHAIN|CARGO_BUILD_.*|CARGO_PROFILE_.*|CARGO_TARGET_.*_(?:RUSTFLAGS|LINKER)|CC|CXX|CFLAGS|CXXFLAGS|AR|LIB|LIBPATH|INCLUDE|VSLANG|VCToolsVersion|WindowsSDKVersion|RUNNER_OS|RUNNER_ARCH|ImageOS|ImageVersion)\z'
-    } | Sort-Object Name)) {
-        $envInputs[$item.Name.ToUpperInvariant()] = $item.Value
+function Assert-BenchArtifactInFreshTarget([string]$ExePath, [string]$TargetDir) {
+    $target = Get-Item -LiteralPath $TargetDir -Force
+    if (!$target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Invalid fresh benchmark target directory '$TargetDir'."
     }
-
-    # Cargo discovers config from its working directory, not --manifest-path.
-    # Hash exact configuration bytes without publishing machine-local paths.
-    $configs = @()
-    $d = Get-Item -LiteralPath $WorkDir
-    while ($null -ne $d) {
-        $level = @()
-        foreach ($name in @("config", "config.toml")) {
-            $file = Join-Path $d.FullName ".cargo/$name"
-            if (Test-Path -LiteralPath $file -PathType Leaf) { $level += "$($name):$((Get-FileHash -LiteralPath $file).Hash)" }
-        }
-        if ($level.Count -gt 0) { $configs += ($level -join ",") }
-        $d = $d.Parent
+    $targetPrefix = $target.FullName.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $exe = Get-Item -LiteralPath $ExePath -Force
+    if ($exe.PSIsContainer -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        !$exe.FullName.StartsWith($targetPrefix, $comparison)) {
+        throw "Baseline artifact '$ExePath' was not produced in this shard's fresh target."
     }
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-    foreach ($name in @("config", "config.toml")) {
-        $file = Join-Path $cargoHome $name
-        if (Test-Path -LiteralPath $file -PathType Leaf) { $configs += "cargo-home/$($name):$((Get-FileHash -LiteralPath $file).Hash)" }
-    }
-
-    # Cargo.lock does not encode feature sets. Include the workspace's feature
-    # declarations too, so a changed local feature graph cannot hit an old cache.
-    $manifests = [ordered]@{}
-    $files = @("Cargo.toml", ".github/actions/setup-rust-native/action.yml", "scripts/fetch-native.ps1")
-    $crates = Join-Path $WorkDir "crates"
-    if (Test-Path -LiteralPath $crates -PathType Container) {
-        $files += @(Get-ChildItem -LiteralPath $crates -Directory | ForEach-Object { "crates/$($_.Name)/Cargo.toml" } | Sort-Object)
-    }
-    foreach ($rel in $files) {
-        $file = Join-Path $WorkDir $rel
-        if (Test-Path -LiteralPath $file -PathType Leaf) {
-            $text = [IO.File]::ReadAllText($file).Replace([string][char]13 + [char]10, [string][char]10)
-            $manifests[$rel] = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes($text))
+    for ($dir = $exe.Directory; !$dir.FullName.Equals($target.FullName, $comparison); $dir = $dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Baseline artifact uses an unexpected reparse point: $($dir.FullName)"
         }
     }
+}
 
-    $recipe = [ordered]@{
-        recipeVersion = 1
-        rustc         = $rust
-        cargo         = $cargoVersion
-        profile       = (Get-BenchProfileHash (Join-Path $WorkDir "Cargo.toml"))
-        packages      = $PackageArgs
-        command       = @("bench", "--locked", "--bench", "*", "--no-run", "--message-format=json")
-        env           = $envInputs
-        configs       = $configs
-        manifests     = $manifests
+function Invoke-FreshBenchBaseline {
+    param([string[]]$PackageArgs, [string]$Worktree, [string]$TargetDir, $RequiredKeys, [string]$CriterionHome)
+
+    $manifest = Build-BenchManifest -CargoPkgArgs $PackageArgs -WorkDir $Worktree -TargetDirOverride $TargetDir
+    $readyKeys = [System.Collections.Generic.HashSet[string]]::new()
+    $freshExecutables = [System.Collections.Generic.HashSet[string]]::new()
+    $toMeasure = @()
+    foreach ($item in $manifest.executables) {
+        $key = "$($item.crate)::$($item.target)"
+        if (!$RequiredKeys.Contains($key)) { continue }
+        Assert-BenchArtifactInFreshTarget -ExePath $item.exe -TargetDir $TargetDir
+        if (!$readyKeys.Add($key)) { throw "Duplicate fresh baseline target '$key'." }
+        [void]$freshExecutables.Add([string]$item.exe)
+        $toMeasure += $item
     }
-    return Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($recipe | ConvertTo-Json -Compress -Depth 8)))
+    if (!$readyKeys.SetEquals($RequiredKeys)) { throw "The fresh main build did not produce all required benchmark targets." }
+
+    foreach ($item in $toMeasure) {
+        Write-Host "Running freshly rebuilt main bench: $($item.crate) :: $($item.target)"
+        Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $CriterionHome
+    }
+    $measured = @{}
+    foreach ($name in $manifest.benchmarks.Keys) {
+        $entry = $manifest.benchmarks[$name]
+        if ($freshExecutables.Contains([string]$entry.exe)) { $measured[$name] = $entry }
+    }
+    return $measured
 }
 
 function Get-BenchPeIdentity([string]$Path) {

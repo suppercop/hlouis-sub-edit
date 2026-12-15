@@ -158,22 +158,12 @@ jobs:
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: bench-s${{ matrix.shard }}
-      - name: Restore cached main bench baseline and executables
-        id: restore-main-cache
-        if: ${{ needs.bench-plan.outputs.is_main != 'true' }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .bench-main-cache
-          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
-          # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
-          enableCrossOsArchive: true
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
         run: |
           $shardOut = "dist/shard-${{ matrix.shard }}/bench-results"
           $argsList = @{
               BaseSha          = "${{ needs.bench-plan.outputs.base_sha }}"
-              BaseRef          = "${{ needs.bench-plan.outputs.base_ref }}"
               PkgArgs          = "${{ matrix.pkg_args }}"
               ShardId          = ${{ matrix.shard }}
               CeilingsPath     = "ci/bench-ceilings.json"
@@ -184,8 +174,6 @@ jobs:
           if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true") {
               $argsList["IsMain"] = $true
               $argsList["StageMainCacheDir"] = "dist/shard-${{ matrix.shard }}/main-cache"
-          } elseif ("${{ steps.restore-main-cache.outputs.cache-hit }}" -eq "true") {
-              $argsList["BaseCacheDir"] = ".bench-main-cache"
           }
           ./scripts/run-bench-shard.ps1 @argsList
       - name: Upload shard ${{ matrix.shard }} results

@@ -2,8 +2,6 @@
 param(
     [switch]$IsMain,
     [string]$BaseSha = "",
-    [string]$BaseRef = "main",
-    [string]$BaseCacheDir = "",
     [string]$PkgArgs = "--workspace",
     [int]$ShardId = 1,
     [string]$CeilingsPath = "ci/bench-ceilings.json",
@@ -163,6 +161,7 @@ function Build-BenchManifest {
             exe    = $exePath
         }
 
+        if ($TargetDirOverride) { Assert-BenchArtifactInFreshTarget -ExePath $exePath -TargetDir $TargetDirOverride }
         $listOut = & $exePath --bench --list 2>$null
         if ($LASTEXITCODE -eq 0) {
             foreach ($entry in $listOut) {
@@ -420,8 +419,7 @@ $currentCommit = git rev-parse --verify HEAD
 if ($LASTEXITCODE -ne 0) { throw "Could not identify the benchmark source commit." }
 $currentLock = git rev-parse --verify "HEAD:Cargo.lock"
 if ($LASTEXITCODE -ne 0) { throw "The benchmark source has no committed Cargo.lock." }
-$contextHash = Get-BenchContextHash -PackageArgs $pkgArgList -WorkDir $repoRoot
-Write-Host "Benchmark recipe commit=$currentCommit lock=$currentLock toolchain=$toolchain context=$contextHash"
+Write-Host "Benchmark recipe commit=$currentCommit lock=$currentLock toolchain=$toolchain packages=$($pkgArgList -join ' ')"
 
 # 1. Build current (main or PR) bench binaries and record manifest.
 $curManifest = Build-BenchManifest -CargoPkgArgs $pkgArgList -WorkDir $repoRoot
@@ -475,8 +473,8 @@ try {
                     }
                 }
                 # Main measured against itself: a remaining ceiling breach means this runner is slower than the
-                # calibration runners (same as the slow-runner rule on PRs). Warn, keep going, and still stage the
-                # main bench cache - failing here left every PR without a cache (two fat-LTO builds per shard).
+                # calibration runners (same as the slow-runner rule on PRs). Warn and keep the
+                # main artifact available for the explicit calibration workflow.
                 Write-Host "::warning::Shard $ShardId main run over CI ceiling(s) on this runner (slow runner, not failing): $_"
                 break
             }
@@ -490,14 +488,12 @@ try {
 
             $stagedBenchmarks = [ordered]@{}
             $exeRelByAbs = @{}
-            $exeShaByAbs = @{}
             foreach ($item in $curManifest.executables) {
                 $ext = [System.IO.Path]::GetExtension($item.exe)
                 $safeName = "$($item.crate)__$($item.target)$ext"
                 $dstExe = Join-Path $stageBin $safeName
                 Copy-Item -Force $item.exe $dstExe
                 $exeRelByAbs[$item.exe] = "bin/$safeName"
-                $exeShaByAbs[$item.exe] = (Get-FileHash -LiteralPath $dstExe -Algorithm SHA256).Hash
             }
             foreach ($prop in $curManifest.benchmarks.Keys) {
                 $entry = $curManifest.benchmarks[$prop]
@@ -505,15 +501,6 @@ try {
                     crate  = $entry.crate
                     target = $entry.target
                     exe    = $exeRelByAbs[$entry.exe]
-                    provenance = [PSCustomObject]@{
-                        schema      = 1
-                        commit      = $currentCommit
-                        lockBlob    = $currentLock
-                        contextHash = $contextHash
-                        exeSha256   = $exeShaByAbs[$entry.exe]
-                        toolchain   = $toolchain
-                        packages    = $pkgArgList
-                    }
                 }
             }
             Copy-CriterionWithoutReports -SrcDir $criterionDir -DstDir $stageCrit
@@ -524,108 +511,27 @@ try {
             $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $StageMainCacheDir "crate-times.json") -Encoding UTF8
         }
     } else {
-        # Measure both revisions on this runner. Only trust a cached binary
-        # if the exact merge base, lock, build recipe and executable hash match.
-        $baseSpec = if ($BaseSha) { $BaseSha } else { "origin/$BaseRef" }
-        $resolvedBase = git rev-parse --verify "$baseSpec^{commit}" 2>$null
-        if ($LASTEXITCODE -ne 0 -or !$resolvedBase) { throw "Benchmark base '$baseSpec' is unavailable." }
-        $baselineLock = git rev-parse --verify "$($resolvedBase):Cargo.lock" 2>$null
+        # PR comparisons always build the exact merge base on this runner;
+        # executable archives are reserved for explicit calibration, never a PR baseline.
+        if ($BaseSha -cnotmatch '\A[0-9a-f]{40}\z') { throw "An exact benchmark base SHA is required." }
+        $resolvedBase = git rev-parse --verify "$BaseSha^{commit}"
+        if ($LASTEXITCODE -ne 0 -or $resolvedBase -cne $BaseSha) { throw "Benchmark base '$BaseSha' is unavailable." }
+        $baselineLock = git rev-parse --verify "$($resolvedBase):Cargo.lock"
         if ($LASTEXITCODE -ne 0 -or !$baselineLock) { throw "The exact benchmark base has no committed Cargo.lock." }
+        Write-Host "Fresh baseline commit=$resolvedBase lock=$baselineLock"
         $baseCatalog = Get-BaseBenchCatalog -CommitRef $resolvedBase
-        $eligibleKeys = @{}
-        foreach ($item in $curManifest.executables) { $eligibleKeys["$($item.crate)::$($item.target)"] = $true }
-
-        $cacheManifestPath = if ($BaseCacheDir) { Join-Path $BaseCacheDir "manifest.json" } else { "" }
-        $cachedExeByKey = @{}
-        if ($cacheManifestPath -and (Test-Path -LiteralPath $cacheManifestPath -PathType Leaf)) {
-            try { $cachedManifest = Get-Content -Raw -LiteralPath $cacheManifestPath | ConvertFrom-Json }
-            catch { $cachedManifest = $null; Write-Host "Reject unreadable benchmark cache manifest; rebuild baseline." }
-            $cachedBenchmarks = Get-BenchProperty $cachedManifest "benchmarks"
-            $entriesByKey = @{}
-            $deniedKeys = @{}
-            $validatedExeHashes = @{}
-            if ($currentLock -ne $baselineLock) {
-                Write-Host "Cache rejected: PR and base Cargo.lock differ; measure each revision from its own locked source."
-            } elseif ($null -ne $cachedBenchmarks) {
-                foreach ($prop in $cachedBenchmarks.PSObject.Properties) {
-                    $cName = [string](Get-BenchProperty $prop.Value "crate")
-                    $tName = [string](Get-BenchProperty $prop.Value "target")
-                    $key = "$($cName)::$($tName)"
-                    if (!$eligibleKeys.ContainsKey($key) -or !$baseCatalog.targets.Contains($key) -or $deniedKeys.ContainsKey($key)) { continue }
-                    $meta = Get-BenchProperty $prop.Value "provenance"
-                    $relExe = [string](Get-BenchProperty $prop.Value "exe")
-                    $path = Get-BenchCacheExecutable $BaseCacheDir $relExe
-                    $signature = "$path|$([string](Get-BenchProperty $meta 'schema'))|$([string](Get-BenchProperty $meta 'commit'))|$([string](Get-BenchProperty $meta 'lockBlob'))|$([string](Get-BenchProperty $meta 'contextHash'))|$([string](Get-BenchProperty $meta 'exeSha256'))"
-                    if (!$path) {
-                        $reason = "missing or unsafe executable path"
-                    } elseif (!$validatedExeHashes.ContainsKey($signature)) {
-                        $reason = Get-BenchCacheRejectionReason -Metadata $meta -ExpectedCommit $resolvedBase -ExpectedLockBlob $baselineLock -ExpectedContextHash $contextHash -ExecutablePath $path
-                        $validatedExeHashes[$signature] = $reason
-                    } else { $reason = $validatedExeHashes[$signature] }
-                    if ($reason -or ($cachedExeByKey.ContainsKey($key) -and $cachedExeByKey[$key].exe -cne $path)) {
-                        if (!$reason) { $reason = "inconsistent paths for the same cached target" }
-                        Write-Host "Reject cached main target '$key': $reason; rebuild baseline."
-                        $deniedKeys[$key] = $true
-                        $cachedExeByKey.Remove($key)
-                        $entriesByKey.Remove($key)
-                        continue
-                    }
-                    $cached = [PSCustomObject]@{ crate = $cName; target = $tName; exe = $path }
-                    $cachedExeByKey[$key] = $cached
-                    if (!$entriesByKey.ContainsKey($key)) { $entriesByKey[$key] = @{} }
-                    $entriesByKey[$key][$prop.Name] = $cached
-                }
-                foreach ($key in $entriesByKey.Keys) {
-                    foreach ($name in $entriesByKey[$key].Keys) {
-                        $baseManifestMap[$name] = $entriesByKey[$key][$name]
-                    }
-                }
+        $needBuildKeySet = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($item in $curManifest.executables) {
+            $key = "$($item.crate)::$($item.target)"
+            if ($baseCatalog.targets.Contains($key)) {
+                [void]$needBuildKeySet.Add($key)
+            } else {
+                Write-Host "No baseline executable for '$key' (new crate/target not present at $resolvedBase -> NO_BASELINE)."
             }
         }
 
-        $ranKeys = New-Object System.Collections.Generic.HashSet[string]
-        $missingKeys = New-Object System.Collections.Generic.HashSet[string]
-        $missingItems = @()
-
-        if ($cachedExeByKey.Count -gt 0) {
-            Write-Host "Shard ${ShardId}: checking main bench cache at '$BaseCacheDir' ($($cachedExeByKey.Count) cached target(s))."
-            foreach ($item in $curManifest.executables) {
-                $key = "$($item.crate)::$($item.target)"
-                if ($cachedExeByKey.ContainsKey($key)) {
-                    if ($ranKeys.Add($key)) {
-                        $cachedItem = $cachedExeByKey[$key]
-                        Write-Host "Running cached main bench on this runner: $($cachedItem.crate) :: $($cachedItem.target)"
-                        Invoke-BenchExe -ExePath $cachedItem.exe -Baseline "main" -CriterionHome $criterionDir
-                    }
-                } elseif ($missingKeys.Add($key)) {
-                    $missingItems += $item
-                }
-            }
-        } else {
-            foreach ($item in $curManifest.executables) {
-                $key = "$($item.crate)::$($item.target)"
-                if ($missingKeys.Add($key)) {
-                    $missingItems += $item
-                }
-            }
-        }
-
-        $needBuildItems = @()
-        $needBuildKeySet = New-Object System.Collections.Generic.HashSet[string]
-        if ($missingItems.Count -gt 0) {
-            foreach ($item in $missingItems) {
-                $key = "$($item.crate)::$($item.target)"
-                if ($baseCatalog.targets.Contains($key)) {
-                    $needBuildItems += $item
-                    [void]$needBuildKeySet.Add($key)
-                } else {
-                    Write-Host "No baseline executable for '$key' (new crate/target not present at $resolvedBase -> NO_BASELINE)."
-                }
-            }
-        }
-
-        if ($needBuildItems.Count -gt 0) {
-            Write-Host "Shard $ShardId building $($needBuildItems.Count) baseline target(s) on this runner from $resolvedBase."
+        if ($needBuildKeySet.Count -gt 0) {
+            Write-Host "Shard $ShardId building $($needBuildKeySet.Count) baseline target(s) on this runner from $resolvedBase."
             $parentDir = Split-Path -Parent $repoRoot
             $unique = [guid]::NewGuid().ToString("N").Substring(0, 12)
             $baseScratch = Join-Path $parentDir "base-bench-s$ShardId-$unique"
@@ -647,26 +553,14 @@ try {
                     New-Item -ItemType Junction -Path $nativeJunction -Target $srcNative | Out-Null
                 }
 
-                # Even a partial cache miss must build with the WHOLE ordered
-                # group, including cached targets' packages, for feature parity.
+                # Use the complete ordered PR package group (except a genuinely
+                # new crate missing at base) to match Cargo feature unification.
                 $basePkgArgs = @(Select-BenchBaselinePackageArgs $pkgArgList $baseCatalog.packages)
                 if ($basePkgArgs.Count -eq 0) { throw "No baseline package arguments for required benchmark targets." }
                 Write-Host "Shard $ShardId base scope: $($basePkgArgs -join ' ')"
-                # Registry source caches remain shared but workspace build
-                # artifacts stay separated by source revision.
-                $baseManifest = Build-BenchManifest -CargoPkgArgs $basePkgArgs -WorkDir $baseWorktree -TargetDirOverride $baseTarget
-                $baseExecutables = @{}
-                foreach ($item in $baseManifest.executables) {
-                    $key = "$($item.crate)::$($item.target)"
-                    if (!$needBuildKeySet.Contains($key)) { continue }
-                    Write-Host "Running rebuilt main bench: $($item.crate) :: $($item.target)"
-                    Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $criterionDir
-                    $baseExecutables[$item.exe] = $true
-                }
-                foreach ($k in $baseManifest.benchmarks.Keys) {
-                    $e = $baseManifest.benchmarks[$k]
-                    if ($baseExecutables.ContainsKey($e.exe)) { $baseManifestMap[$k] = $e }
-                }
+                # Downloaded sources/toolchains can be reused. No compiled
+                # executable may replace the fresh result from this target.
+                $baseManifestMap = Invoke-FreshBenchBaseline -PackageArgs $basePkgArgs -Worktree $baseWorktree -TargetDir $baseTarget -RequiredKeys $needBuildKeySet -CriterionHome $criterionDir
             } finally {
                 if ($nativeJunction -and (Test-Path -LiteralPath $nativeJunction)) {
                     $link = Get-Item -LiteralPath $nativeJunction -Force
@@ -678,8 +572,6 @@ try {
                     if ($LASTEXITCODE -ne 0) { throw "Could not remove the baseline worktree." }
                 }
             }
-        } elseif ($ranKeys.Count -gt 0) {
-            Write-Host "Shard ${ShardId}: FULL main bench cache hit ($($ranKeys.Count) cached target(s); 0 base builds needed)."
         }
 
         # Run PR benches on THIS same runner.

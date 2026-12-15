@@ -145,22 +145,6 @@ Check "identical_runtime_still_fails_ceiling" { Assert-Compare "same-ceiling" $s
 $commit = 'a' * 40
 $lock = 'b' * 40
 $context = 'C' * 64
-function Get-FixtureCacheDecision($Metadata) {
-    if (Get-Command Get-BenchCacheRejectionReason -ErrorAction SilentlyContinue) {
-        return Get-BenchCacheRejectionReason -Metadata $Metadata -ExpectedCommit $commit -ExpectedLockBlob $lock -ExpectedContextHash $context -ExecutablePath $mainExe
-    }
-    # The original run-bench-shard only checks existence of the cached exe,
-    # so a fixture present on disk is accepted regardless of these inputs.
-    if (-not (Test-Path -LiteralPath $mainExe -PathType Leaf)) { return "missing exe" }
-    return ""
-}
-$valid = @{schema = 1; commit = $commit; lockBlob = $lock; contextHash = $context; exeSha256 = (Get-FileHash -LiteralPath $mainExe -Algorithm SHA256).Hash}
-Check "equivalent_cache_is_reusable" { if (Get-FixtureCacheDecision $valid) { throw "matching cache rejected" } }
-Check "different_commit_requires_rebuild" { $x = $valid.Clone(); $x.commit = 'd' * 40; if (!(Get-FixtureCacheDecision $x)) { throw "wrong baseline commit was accepted" } }
-Check "different_toolchain_or_group_requires_rebuild" { $x = $valid.Clone(); $x.contextHash = 'E' * 64; if (!(Get-FixtureCacheDecision $x)) { throw "different toolchain/cflags/package recipe was accepted" } }
-Check "different_lock_requires_rebuild" { $x = $valid.Clone(); $x.lockBlob = 'a' * 40; if (!(Get-FixtureCacheDecision $x)) { throw "different lockfile was accepted" } }
-Check "legacy_manifest_requires_rebuild" { if (!(Get-FixtureCacheDecision @{})) { throw "unverifiable cache was accepted" } }
-Check "different_exe_hash_requires_rebuild" { $x = $valid.Clone(); $x.exeSha256 = 'F' * 64; if (!(Get-FixtureCacheDecision $x)) { throw "altered cached executable was accepted" } }
 Check "baseline_build_preserves_full_package_order" {
     $packages = [System.Collections.Generic.HashSet[string]]::new()
     [void]$packages.Add("grid-model")
@@ -169,24 +153,64 @@ Check "baseline_build_preserves_full_package_order" {
     $args = @(Select-BenchBaselinePackageArgs @("-p", "line-class", "-p", "new-crate", "-p", "grid-model", "-p", "ass-core") $packages)
     if (($args -join " ") -cne "-p line-class -p grid-model -p ass-core") { throw "full existing group order was not preserved" }
 }
-Check "artifact_path_cannot_escape_cache_bin" {
-    if (Get-BenchCacheExecutable $fixture "bin/../../main.exe") { throw "cache path traversal was accepted" }
+function Assert-FreshFixture([bool]$ReturnArchive) {
+    $case = Join-Path $fixture "fresh-baseline-$ReturnArchive"
+    $baseWt = Join-Path $case "exact-base"
+    $baseTarget = Join-Path $case "isolated-target"
+    $archiveBin = Join-Path $case ".bench-main-cache/bin"
+    New-Item -ItemType Directory -Force -Path $baseWt,$baseTarget,$archiveBin | Out-Null
+    $archiveExe = Join-Path $archiveBin "fixture__fixture.exe"
+    $freshExe = Join-Path $baseTarget "fixture__fixture.exe"
+    Copy-Item -LiteralPath $mainExe -Destination $archiveExe
+    Copy-Item -LiteralPath $mainExe -Destination $freshExe
+    $meta = @{ schema = 1; commit = $commit; lockBlob = $lock; contextHash = $context; exeSha256 = (Get-FileHash -LiteralPath $archiveExe).Hash }
+    @{ benchmarks = @{ test = @{ crate = "fixture"; target = "fixture"; exe = "bin/fixture__fixture.exe"; provenance = $meta } } } |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $case ".bench-main-cache/manifest.json")
+
+    $script:fixtureBuilds = 0
+    $script:measuredFixturePaths = @()
+    function Build-BenchManifest([string[]]$CargoPkgArgs,[string]$WorkDir,[string]$TargetDirOverride) {
+        $script:fixtureBuilds++
+        if ($WorkDir -cne $baseWt -or $TargetDirOverride -cne $baseTarget -or
+            ($CargoPkgArgs -join ' ') -cne "-p sibling -p fixture") { throw "Base did not use the exact worktree, isolated target or complete group." }
+        $candidate = if ($ReturnArchive) { $archiveExe } else { $freshExe }
+        $artifact = [PSCustomObject]@{ crate = "fixture"; target = "fixture"; exe = $candidate }
+        return [PSCustomObject]@{ executables = @($artifact); benchmarks = @{test = $artifact} }
+    }
+    function Invoke-BenchExe([string]$ExePath,[string]$Baseline,[string]$CriterionHome) {
+        if ($Baseline -ne "main" -or $CriterionHome -ne $case) { throw "Not measuring the fresh main result." }
+        $script:measuredFixturePaths += $ExePath
+    }
+    $keys = [System.Collections.Generic.HashSet[string]]::new()
+    [void]$keys.Add("fixture::fixture")
+    $rejected = $false
+    Push-Location -LiteralPath $case
+    try {
+        $result = Invoke-FreshBenchBaseline -PackageArgs @("-p","sibling","-p","fixture") -Worktree $baseWt -TargetDir $baseTarget -RequiredKeys $keys -CriterionHome $case
+    } catch {
+        if ($_.Exception.Message -notmatch "was not produced in this shard's fresh target") { throw }
+        $rejected = $true
+    } finally { Pop-Location }
+    if ($script:fixtureBuilds -ne 1) { throw "A cached manifest substituted for the fresh build." }
+    if ($ReturnArchive) {
+        if (!$rejected -or $script:measuredFixturePaths.Count -ne 0) { throw "An archive binary reached measurement." }
+    } else {
+        if ($rejected -or $script:measuredFixturePaths.Count -ne 1 -or $script:measuredFixturePaths[0] -cne $freshExe -or
+            $result.test.exe -cne $freshExe) { throw "The freshly linked baseline was not the only measured result." }
+    }
 }
-Check "actual_recipe_changes_with_toolchain_or_package_order" {
-    # Render exact recipe hashes with mocked version commands; never run Cargo here.
-    function rustc { $global:LASTEXITCODE = 0; return $script:testCompilerVersion }
-    function cargo { $global:LASTEXITCODE = 0; return "cargo fixture-version" }
-    Write-Output "[profile.release]" | Set-Content -LiteralPath (Join-Path $fixture "Cargo.toml")
-    $script:testCompilerVersion = "rustc fixture-version-A"
-    $a = Get-BenchContextHash @("-p", "grid-model", "-p", "line-class") $fixture
-    $b = Get-BenchContextHash @("-p", "line-class", "-p", "grid-model") $fixture
-    $script:testCompilerVersion = "rustc fixture-version-B"
-    $c = Get-BenchContextHash @("-p", "grid-model", "-p", "line-class") $fixture
-    $script:testCompilerVersion = "rustc fixture-version-A"
-    Write-Output "[features]", 'default = ["new-feature"]' | Add-Content -LiteralPath (Join-Path $fixture "Cargo.toml")
-    $d = Get-BenchContextHash @("-p", "grid-model", "-p", "line-class") $fixture
-    if ($a -eq $b -or $a -eq $c -or $a -eq $d) {
-        throw "changed compiler, ordered package recipe or workspace features hit old cache"
+
+Check "matching_cached_exe_never_bypasses_a_fresh_build" { Assert-FreshFixture $false }
+Check "artifact_outside_fresh_target_cannot_be_measured" { Assert-FreshFixture $true }
+Check "pr_workflow_cannot_restore_an_executable_baseline" {
+    $root = Split-Path -Parent $PSScriptRoot
+    $workflow = [IO.File]::ReadAllText((Join-Path $root ".github/workflows/ci.yml"))
+    $benchJob = [regex]::Match($workflow, '(?ms)^  bench-shard:[\r\n].*?(?=^  bench:)').Value
+    $scriptPath = Join-Path $PSScriptRoot "run-bench-shard.ps1"
+    if (!$benchJob -or $benchJob -match 'BaseCacheDir|bench-main-v2-windows-x64|restore-main-cache' -or
+        (Get-Command $scriptPath).Parameters.ContainsKey("BaseCacheDir") -or
+        [IO.File]::ReadAllText($scriptPath) -notmatch '\$baseManifestMap = Invoke-FreshBenchBaseline\b') {
+        throw "PR runner still has an executable cache route or does not measure the fresh build."
     }
 }
 Check "complete_git_output_pins_exact_merge_base" {
