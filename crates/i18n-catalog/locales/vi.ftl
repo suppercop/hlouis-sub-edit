@@ -741,6 +741,7 @@ status-checking-fonts = Đang kiểm tra phông chữ...
 status-mkv-import-requested = Đã yêu cầu nhập { $count } rãnh phụ đề MKV.
 status-recovery-requested = Đã yêu cầu khôi phục sau sự cố.
 status-recovery-discarded = Đã hủy các bản chụp khôi phục sau sự cố.
+status-recovery-protected = Đã giữ lại bản chụp vì tệp đã thay đổi hoặc chưa xác nhận được quyền sở hữu.
 status-mismatch-kept = Đã giữ nguyên độ phân giải và hệ màu kịch bản hiện tại.
 status-doctor-fixed = Kiểm tra mẫu: đã sửa { $lines } dòng ({ $fixes } lượt sửa).
 status-doctor-none = Kiểm tra mẫu: không có lỗi nào tự sửa an toàn được.

@@ -711,6 +711,18 @@ pub(crate) fn discover_second_sub_recoveries(
     if !(app.second_sub_lock_had_stale || app.previous_session_unclean == Some(true)) {
         return Ok(Vec::new());
     }
+    let mut locks = autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir)
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
+    discover_second_sub_recoveries_with(app, &mut locks)
+}
+
+pub(crate) fn discover_second_sub_recoveries_with(
+    app: &EditorApp,
+    locks: &mut autosave::RecoveryLockIndex,
+) -> Result<Vec<autosave::RecoveryCandidate>, AppError> {
+    if !(app.second_sub_lock_had_stale || app.previous_session_unclean == Some(true)) {
+        return Ok(Vec::new());
+    }
     let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
     let stem = second_sub_autosave_stem(sec_path, app.second_sub_untitled_seq);
     let mut candidates = discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
@@ -721,6 +733,7 @@ pub(crate) fn discover_second_sub_recoveries(
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(autosave::is_second_sub_autosave_filename)
+            && locks.may_offer(c, app.second_sub_session_lock.as_ref())
     });
     Ok(candidates)
 }

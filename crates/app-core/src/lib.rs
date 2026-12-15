@@ -17,6 +17,8 @@ pub mod mkv_host;
 pub mod owner_defaults;
 pub mod reconcile;
 mod recovery_draft;
+#[cfg(test)]
+mod recovery_owner_tests;
 pub mod scene_detection;
 pub mod second_sub_bridge;
 mod sign_tracker_host;
@@ -42,7 +44,7 @@ use ass_tools::{
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
-    AutosaveConfig, AutosaveWorker, RecoveryCandidate, cleanup_untitled_autosaves_for_pid,
+    AutosaveConfig, AutosaveWorker, RecoveryCandidate, cleanup_untitled_for_editor,
     discover_recoveries, is_autosave_filename, is_second_sub_autosave_filename,
     untitled_instance_stem, write_atomic,
 };
@@ -2696,9 +2698,12 @@ impl EditorApp {
     /// markers belonging ONLY to this process (`H02-03`) so sibling windows stay protected and
     /// next startup never shows false-positive crash recovery.
     pub fn mark_clean_shutdown(&mut self) {
-        if let Err(err) =
-            cleanup_untitled_autosaves_for_pid(&self.autosave_cfg.autosave_dir, std::process::id())
-        {
+        if let Err(err) = cleanup_untitled_for_editor(
+            &self.autosave_cfg.autosave_dir,
+            std::process::id(),
+            self.session_lock.as_ref(),
+            self.second_sub_session_lock.as_ref(),
+        ) {
             self.push_log_line(format!("ERROR untitled marker cleanup: {err}"));
         }
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
@@ -2749,12 +2754,28 @@ impl EditorApp {
             .and_then(|s| s.to_str())
             .unwrap_or(&self.shell.script_name);
         self.recovery_candidates.clear();
+        let mut locks = match autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir) {
+            Ok(index) => index,
+            Err(err) => {
+                self.sync_recovery_dialog_list();
+                self.notify_error(format!("Crash recovery scan failed: {err}"));
+                return 0;
+            }
+        };
         match discover_recoveries(
             &self.autosave_cfg.autosave_dir,
             stem,
             self.current_path.as_deref(),
         ) {
-            Ok(report) => self.recovery_candidates = report.candidates,
+            Ok(mut report) => {
+                report
+                    .candidates
+                    .retain(|candidate| locks.may_offer(candidate, self.session_lock.as_ref()));
+                self.recovery_candidates = report.candidates;
+                for warning in report.warnings {
+                    self.push_log_line(format!("WARN {warning}"));
+                }
+            }
             Err(err) => {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
             }
@@ -2764,7 +2785,7 @@ impl EditorApp {
             .iter()
             .map(|c| c.path.clone())
             .collect();
-        match second_sub_bridge::discover_second_sub_recoveries(self) {
+        match second_sub_bridge::discover_second_sub_recoveries_with(self, &mut locks) {
             Ok(cands) => {
                 for cand in cands {
                     if seen.insert(cand.path.clone()) {
@@ -2777,7 +2798,7 @@ impl EditorApp {
             }
         }
 
-        self.append_orphan_recovery_candidates(&mut seen);
+        self.append_orphan_recovery_candidates(&mut seen, &mut locks);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -2786,19 +2807,16 @@ impl EditorApp {
         self.recovery_candidates.len()
     }
 
-    fn append_orphan_recovery_candidates(&mut self, seen: &mut HashSet<PathBuf>) {
+    fn append_orphan_recovery_candidates(
+        &mut self,
+        seen: &mut HashSet<PathBuf>,
+        locks: &mut autosave::RecoveryLockIndex,
+    ) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
             .previous_session_unclean
             .unwrap_or_else(|| sentinel.was_unclean_shutdown());
         let dir = &self.autosave_cfg.autosave_dir;
-        let mut locks = match autosave::RecoveryLockIndex::scan(dir) {
-            Ok(index) => index,
-            Err(err) => {
-                self.notify_error(format!("Crash recovery scan failed: {err}"));
-                return;
-            }
-        };
         let scan = {
             // Main/Second discovery already advertised these names. Keep validating
             // them for the old warnings even when the orphan policy would skip them.
@@ -2808,7 +2826,7 @@ impl EditorApp {
                 .collect();
             recovery::scan_recoverable_scripts_filtered(dir, |name| {
                 direct_names.contains(name)
-                    || orphan_recovery_snapshot_is_eligible(name, unclean_session, &mut locks)
+                    || orphan_recovery_snapshot_is_eligible(name, unclean_session, locks)
             })
         };
         for warning in locks.warnings() {
@@ -2823,8 +2841,7 @@ impl EditorApp {
                     if seen.insert(entry.autosave_path.clone()) {
                         self.recovery_candidates.push(RecoveryCandidate {
                             path: entry.autosave_path,
-                            modified: std::time::UNIX_EPOCH
-                                + std::time::Duration::from_secs(entry.modified_unix_secs),
+                            modified: entry.modified,
                         });
                     }
                 }
@@ -8500,75 +8517,24 @@ fn orphan_recovery_snapshot_is_eligible(
     unclean_session: bool,
     locks: &mut autosave::RecoveryLockIndex,
 ) -> bool {
-    if !recovery::is_recoverable_autosave_or_crash_filename(name) {
+    let Some((_, stem, pid, _)) = autosave::parse_autosave_or_recovery_parts(name) else {
         return false;
-    }
-    let parsed = recover_stem_and_pid(name);
-    if let Some((_, _, Some(pid))) = parsed
-        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
-    {
-        return false;
-    }
-    if let Some((_, stem, _)) = parsed {
-        match locks.status_for_stem(stem) {
-            autosave::LockStatus::Live { .. } => return false,
-            autosave::LockStatus::Stale => return true,
-            autosave::LockStatus::Absent => {}
-        }
-    }
-    unclean_session
-        || autosave::is_crash_recovery_filename(name)
-        || (is_second_sub_autosave_filename(name)
-            && matches!(
-                parsed,
-                Some((_, stem, Some(pid)))
-                    if (stem.eq_ignore_ascii_case("untitled.second")
-                        || stem.eq_ignore_ascii_case("second_sub.second"))
-                        && pid != std::process::id()
-                        && !autosave::is_process_alive(pid, None)
-            ))
-}
-
-#[inline]
-fn recover_stem_and_pid(file_name: &str) -> Option<(&str, &str, Option<u32>)> {
-    if let Some((raw_stem, stem_key, pid, _)) = autosave::parse_crash_recovery_parts(file_name) {
-        return Some((raw_stem, stem_key, pid));
-    }
-    let raw_stem = if file_name.len() > 13
-        && file_name.is_char_boundary(file_name.len() - 13)
-        && file_name[file_name.len() - 13..].eq_ignore_ascii_case(".AUTOSAVE.ass")
-    {
-        let before = &file_name[..file_name.len() - 13];
-        if let Some((stem, ts_tag)) = before.rsplit_once('.')
-            && ts_tag.len() == 19
-            && ts_tag.as_bytes()[4] == b'-'
-            && ts_tag.as_bytes()[7] == b'-'
-            && ts_tag.as_bytes()[10] == b'-'
-            && ts_tag.as_bytes()[13] == b'-'
-            && ts_tag.as_bytes()[16] == b'-'
-        {
-            stem
-        } else {
-            before
-        }
-    } else if let Some((stem, _)) = file_name.rsplit_once(".AUTOSAVE.") {
-        stem
-    } else {
-        return None;
     };
-    let (stem_key, pid) = if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
-        && let Some(tag) = suffix.strip_prefix('p')
-        && let Some((pid_s, seq_s)) = tag.split_once('-')
-        && !pid_s.is_empty()
-        && !seq_s.is_empty()
-        && pid_s.bytes().all(|b| b.is_ascii_digit())
-        && seq_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        (prefix, pid_s.parse::<u32>().ok())
-    } else {
-        (raw_stem, None)
-    };
-    Some((raw_stem, stem_key, pid))
+    // The direct scans already handled snapshots under our current Main/Second
+    // locks. Do not bypass their mtime and clean-session gates on this pass.
+    match locks.snapshot_owner(name, None) {
+        autosave::SnapshotOwner::Stale => true,
+        autosave::SnapshotOwner::Unclaimed => {
+            unclean_session
+                || autosave::is_crash_recovery_filename(name)
+                || (pid.is_some()
+                    && (stem.eq_ignore_ascii_case("untitled.second")
+                        || stem.eq_ignore_ascii_case("second_sub.second")))
+        }
+        autosave::SnapshotOwner::Own
+        | autosave::SnapshotOwner::OtherLive
+        | autosave::SnapshotOwner::Unknown => false,
+    }
 }
 
 #[inline]

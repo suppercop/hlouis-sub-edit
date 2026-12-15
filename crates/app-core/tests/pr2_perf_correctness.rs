@@ -263,5 +263,8 @@ fn poll_autosave_runs_off_ui_thread_and_writes_recoverable_atomic_snapshot() {
     let mut fresh = EditorApp::new_without_demo_media(ScriptFile::new_default());
     fresh.autosave_cfg.autosave_dir = autosave_dir;
     "episode_09.ass".clone_into(&mut fresh.shell.script_name);
+    // The writer still owns this snapshot. Only an orphan should be offered.
+    assert_eq!(fresh.check_crash_recovery(), 0);
+    drop(app);
     assert_eq!(fresh.check_crash_recovery(), 1);
 }

@@ -21,13 +21,16 @@ use std::borrow::Cow;
 #[allow(unsafe_code)]
 mod ffi;
 mod policy;
+mod recovery_owner;
+
+pub use recovery_owner::{DiscardOutcome, SnapshotOwner, discard_snapshot};
 
 pub use policy::{
     AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, cleanup_untitled_autosaves,
-    cleanup_untitled_autosaves_for_pid, format_autosave_timestamp, is_autosave_filename,
-    is_autosave_or_crash_recovery_filename, is_crash_recovery_filename,
-    is_second_sub_autosave_filename, list_autosave_groups, parse_crash_recovery_parts,
-    prune_expired_autosaves,
+    cleanup_untitled_autosaves_for_pid, cleanup_untitled_for_editor, format_autosave_timestamp,
+    is_autosave_filename, is_autosave_or_crash_recovery_filename, is_crash_recovery_filename,
+    is_second_sub_autosave_filename, list_autosave_groups, parse_autosave_or_recovery_parts,
+    parse_crash_recovery_parts, prune_expired_autosaves,
 };
 
 /// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.
@@ -337,9 +340,10 @@ pub struct LockOwner {
 pub enum LockStatus {
     /// No lock file exists on disk.
     Absent,
-    /// A lock file exists, but its owner process has exited (or PID was recycled) or the file is
-    /// corrupted — indicating an unclean shutdown / crash.
+    /// The writer is confirmed to have exited (or its PID was recycled).
     Stale,
+    /// An unreadable or ambiguous marker is not proof of a crash.
+    Unknown,
     /// A lock file exists and its owner process is confirmed alive.
     Live { pid: u32, start_time: Option<u64> },
 }
@@ -458,24 +462,18 @@ fn parse_lock_owner(content: &str) -> Option<LockOwner> {
 }
 
 /// Inspects a session lock file on disk and classifies it as [`LockStatus::Absent`],
-/// [`LockStatus::Stale`], or [`LockStatus::Live`].
+/// [`LockStatus::Stale`], [`LockStatus::Unknown`], or [`LockStatus::Live`].
 #[must_use]
 pub fn inspect_lock_file(lock_path: &Path) -> LockStatus {
-    let content = match fs::read_to_string(lock_path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => return LockStatus::Absent,
-        Err(_) => return LockStatus::Stale,
-    };
-    let Some(owner) = parse_lock_owner(&content) else {
-        return LockStatus::Stale;
-    };
-    if is_process_alive(owner.pid, owner.start_time) {
-        LockStatus::Live {
+    use recovery_owner::Marker;
+    match recovery_owner::read_marker(lock_path) {
+        Ok(Marker::Live(owner)) => LockStatus::Live {
             pid: owner.pid,
             start_time: owner.start_time,
-        }
-    } else {
-        LockStatus::Stale
+        },
+        Ok(Marker::Stale(_)) => LockStatus::Stale,
+        Ok(Marker::Absent) => LockStatus::Absent,
+        Ok(Marker::Unknown) | Err(_) => LockStatus::Unknown,
     }
 }
 
@@ -501,7 +499,8 @@ pub fn write_lock_file(lock_path: &Path) -> Result<LockOwner, AutosaveError> {
     Ok(owner)
 }
 
-/// Removes `lock_path` only if it is still owned by `owner` (matching PID and start time).
+/// Removes `lock_path` only for the matching owner. The process-wide sentinel
+/// passes a zero timestamp; document locks must also match their original generation.
 ///
 /// # Errors
 /// Returns any underlying I/O error other than `NotFound`.
@@ -514,7 +513,10 @@ pub fn remove_lock_file_if_owned(lock_path: &Path, owner: &LockOwner) -> std::io
     let Some(on_disk) = parse_lock_owner(&content) else {
         return Ok(());
     };
-    if on_disk.pid != owner.pid || on_disk.start_time != owner.start_time {
+    if on_disk.pid != owner.pid
+        || on_disk.start_time != owner.start_time
+        || (owner.ts != 0 && on_disk.ts != owner.ts)
+    {
         return Ok(());
     }
     match fs::remove_file(lock_path) {
@@ -1149,7 +1151,13 @@ impl SessionLock {
         let status = inspect_lock_file(&lock_path);
         let primary_live_pid = match status {
             LockStatus::Live { pid, .. } => Some(pid),
-            _ => None,
+            LockStatus::Unknown => {
+                return Err(classify_io_err(
+                    lock_path,
+                    std::io::Error::from(ErrorKind::InvalidData),
+                ));
+            }
+            LockStatus::Absent | LockStatus::Stale => None,
         };
         let (secondary_live_pid, had_stale_secondary) =
             inspect_secondary_markers(autosave_dir, &safe_stem)?;
@@ -1242,7 +1250,13 @@ impl Drop for SessionLock {
         let Some((path, owner)) = lock else {
             return;
         };
-        let _guard = lock_session_guard(&self.lock_path).ok();
+        let _guard = match lock_session_guard(&self.lock_path) {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("autosave: could not guard session lock cleanup: {err}");
+                return;
+            }
+        };
         if let Err(e) = remove_lock_file_if_owned(path, owner) {
             eprintln!(
                 "autosave: could not remove session lock {}: {e}",
@@ -1287,6 +1301,12 @@ fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<(Option<u32>, boo
                         stale_markers.push((format!("{sec_stem}.AUTOSAVE."), entry.path()));
                     }
                 }
+                LockStatus::Unknown => {
+                    return Err(classify_io_err(
+                        entry.path(),
+                        std::io::Error::from(ErrorKind::InvalidData),
+                    ));
+                }
                 LockStatus::Absent => {}
             }
         } else if name.starts_with(stem) && name.contains(".AUTOSAVE.") {
@@ -1326,6 +1346,9 @@ pub struct RecoveryLockIndex {
     autosave_dir: PathBuf,
     secondary: HashMap<String, Vec<PathBuf>>,
     classified: HashMap<String, LockStatus>,
+    markers: HashMap<String, recovery_owner::Marker>,
+    incomplete: bool,
+    has_markers: bool,
     warnings: Vec<String>,
 }
 
@@ -1339,6 +1362,9 @@ impl RecoveryLockIndex {
             autosave_dir: autosave_dir.to_path_buf(),
             secondary: HashMap::new(),
             classified: HashMap::new(),
+            markers: HashMap::new(),
+            incomplete: false,
+            has_markers: false,
             warnings: Vec::new(),
         };
         let entries = match fs::read_dir(autosave_dir) {
@@ -1350,6 +1376,7 @@ impl RecoveryLockIndex {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
+                    index.incomplete = true;
                     index.warnings.push(format!(
                         "could not read recovery lock directory entry ({e})"
                     ));
@@ -1357,6 +1384,12 @@ impl RecoveryLockIndex {
                 }
             };
             let file_name = entry.file_name();
+            if file_name.to_str().is_some_and(|name| {
+                name.get(name.len().saturating_sub(".session.lock".len())..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".session.lock"))
+            }) {
+                index.has_markers = true;
+            }
             let Some((stem, tag)) = file_name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".session.lock"))
@@ -1401,7 +1434,7 @@ impl RecoveryLockIndex {
         let mut status = LockStatus::Absent;
         for path in std::iter::once(&primary).chain(secondary) {
             match inspect(path) {
-                live @ LockStatus::Live { .. } => {
+                live @ (LockStatus::Live { .. } | LockStatus::Unknown) => {
                     status = live;
                     break;
                 }
@@ -1526,7 +1559,9 @@ fn inspect_recovery_locks(
                     locked_by_live_pid = Some(pid);
                 }
             }
-            LockStatus::Absent => {}
+            // This legacy summary is informational only. The per-snapshot
+            // ownership gate rejects unknown markers before offering Discard.
+            LockStatus::Unknown | LockStatus::Absent => {}
         }
     }
     (unclean_shutdown_detected, locked_by_live_pid)
@@ -1611,6 +1646,9 @@ fn scan_recovery_entries(
                 LockStatus::Live { pid, .. } => {
                     report.locked_by_live_pid.get_or_insert(pid);
                 }
+                LockStatus::Unknown => report
+                    .warnings
+                    .push(format!("unknown session owner: {}", entry.path().display())),
                 LockStatus::Absent => {}
             }
             continue;

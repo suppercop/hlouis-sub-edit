@@ -278,7 +278,7 @@ impl SessionSentinel {
         let my_start = autosave::current_process_start_time();
         let matches_me = |p: &Path| match inspect_lock_file(p) {
             LockStatus::Live { pid, start_time } => pid == me && start_time == my_start,
-            _ => false,
+            LockStatus::Absent | LockStatus::Stale | LockStatus::Unknown => false,
         };
         matches_me(&self.marker_path) || matches_me(&self.pid_marker_path)
     }
@@ -343,12 +343,17 @@ impl SessionSentinel {
                     return Ok(());
                 }
                 // Another process created the lock concurrently; re-check before replacing.
-                if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
-                    && pid != std::process::id()
+                let after_race = inspect_lock_file(&self.marker_path);
+                if after_race == LockStatus::Unknown
+                    || matches!(after_race, LockStatus::Live { pid, .. } if pid != std::process::id())
                 {
                     write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
                     return Ok(());
                 }
+            }
+            LockStatus::Unknown => {
+                write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
+                return Ok(());
             }
             LockStatus::Stale | LockStatus::Live { .. } => {}
         }
@@ -446,6 +451,8 @@ pub struct RecoverableEntry {
     pub autosave_path: PathBuf,
     pub original_path: Option<PathBuf>,
     pub modified_unix_secs: u64,
+    /// Retain filesystem precision when comparing the file at discard time.
+    pub modified: std::time::SystemTime,
     pub event_line_count: usize,
     pub display_name: String,
 }
@@ -773,20 +780,21 @@ fn inspect_recoverable_entry(
         warnings.push(format!("skipped empty autosave {}", path.display()));
         return None;
     }
-    let modified_unix_secs = match meta.modified() {
-        Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_secs(),
-            Err(e) => {
-                warnings.push(format!(
-                    "autosave {} has pre-epoch modification time ({e})",
-                    path.display()
-                ));
-                0
-            }
-        },
+    let modified = match meta.modified() {
+        Ok(t) => t,
         Err(e) => {
             warnings.push(format!(
                 "could not read modification time for {}: {e}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let modified_unix_secs = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(e) => {
+            warnings.push(format!(
+                "autosave {} has pre-epoch modification time ({e})",
                 path.display()
             ));
             0
@@ -810,6 +818,7 @@ fn inspect_recoverable_entry(
         autosave_path: path,
         original_path: None,
         modified_unix_secs,
+        modified,
         event_line_count,
         display_name: file_name,
     })
@@ -825,7 +834,12 @@ fn inspect_recoverable_entry(
 pub fn scan_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<RecoverableScanReport, RecoveryError> {
-    scan_recoverable_scripts_filtered(autosave_dir, |_| true)
+    let mut locks = autosave::RecoveryLockIndex::scan(autosave_dir).map_err(map_autosave_err)?;
+    let mut report = scan_recoverable_scripts_filtered(autosave_dir, |name| {
+        locks.snapshot_owner(name, None).may_recover()
+    })?;
+    report.warnings.extend_from_slice(locks.warnings());
+    Ok(report)
 }
 
 /// Like the full recovery scan, but only inspects files whose name passes the filter.
@@ -1277,10 +1291,16 @@ pub fn restore_entry(entry: &RecoverableEntry, destination: &Path) -> Result<(),
 /// # Errors
 /// Returns [`RecoveryError`] if deletion fails.
 pub fn discard_entry(entry: &RecoverableEntry) -> Result<(), RecoveryError> {
-    match fs::remove_file(&entry.autosave_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(RecoveryError::Io(e)),
+    let candidate = autosave::RecoveryCandidate {
+        path: entry.autosave_path.clone(),
+        modified: entry.modified,
+    };
+    match autosave::discard_snapshot(&candidate, None).map_err(map_autosave_err)? {
+        autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing => Ok(()),
+        autosave::DiscardOutcome::Protected => Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "recovery snapshot ownership or modification time changed",
+        ))),
     }
 }
 

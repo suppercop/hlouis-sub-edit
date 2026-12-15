@@ -741,6 +741,7 @@ status-checking-fonts = Checking fonts...
 status-mkv-import-requested = Requested import of { $count } MKV track(s).
 status-recovery-requested = Requested crash recovery.
 status-recovery-discarded = Discarded crash recovery snapshots.
+status-recovery-protected = Snapshot changed or ownership is not confirmed; kept on disk.
 status-mismatch-kept = Kept current script resolution and matrix.
 status-doctor-fixed = Template Doctor: fixed { $lines } line(s) ({ $fixes } fix(es)).
 status-doctor-none = Template Doctor: no safe auto-fixes available.
