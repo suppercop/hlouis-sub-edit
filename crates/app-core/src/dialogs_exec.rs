@@ -446,7 +446,19 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 .catalog
                 .get("status-recovery-protected")
                 .unwrap_or("Snapshot changed or ownership is not confirmed; kept on disk.");
-            for cand in app.recovery_candidates.drain(..) {
+            let candidates = std::mem::take(&mut app.recovery_candidates);
+            let mut locks = autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir);
+            for cand in candidates {
+                // A recover-only row is not part of a bulk deletion, even
+                // when already-deletable rows keep the Discard button enabled.
+                if locks.as_mut().is_ok_and(|index| {
+                    app.recovery_candidate_owner(&cand, index) == autosave::SnapshotOwner::Unknown
+                }) && cand.path.is_file()
+                {
+                    failed.push(format!("{}: {protected}", cand.path.display()));
+                    remaining.push(cand);
+                    continue;
+                }
                 let own = if cand
                     .path
                     .file_name()
@@ -461,6 +473,17 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     Ok(autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing) => {}
                     Ok(autosave::DiscardOutcome::Protected) => {
                         failed.push(format!("{}: {protected}", cand.path.display()));
+                        // If a lock was quarantined after the dialog appeared,
+                        // the preserved candidate remains recoverable in place.
+                        if autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir)
+                            .is_ok_and(|mut fresh| {
+                                app.recovery_candidate_owner(&cand, &mut fresh)
+                                    == autosave::SnapshotOwner::Unknown
+                            })
+                            && cand.path.is_file()
+                        {
+                            remaining.push(cand);
+                        }
                     }
                     Err(err) => {
                         failed.push(format!("{}: {err}", cand.path.display()));

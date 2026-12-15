@@ -24,6 +24,11 @@ pub enum SnapshotOwner {
 impl SnapshotOwner {
     #[must_use]
     pub const fn may_recover(self) -> bool {
+        !matches!(self, Self::OtherLive)
+    }
+
+    #[must_use]
+    pub const fn may_discard(self) -> bool {
         matches!(self, Self::Own | Self::Stale | Self::Unclaimed)
     }
 }
@@ -33,7 +38,54 @@ pub(super) enum Marker {
     Absent,
     Stale(LockOwner),
     Live(LockOwner),
+    Corrupt,
     Unknown,
+}
+
+const QUARANTINE_SUFFIX: &str = ".session.lock.corrupt-";
+
+pub(super) fn quarantined_stem(name: &str) -> Option<&str> {
+    let (stem, tag) = name.rsplit_once(QUARANTINE_SUFFIX)?;
+    (!stem.is_empty() && super::is_instance_tag(tag)).then_some(stem)
+}
+
+pub(super) fn stems_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+            || (!a.is_ascii() && !b.is_ascii() && a.to_uppercase() == b.to_uppercase())
+    } else {
+        a == b
+    }
+}
+
+/// Called only while the caller holds the document's stable base guard.
+pub(super) fn quarantine_corrupt_marker(dir: &Path, stem: &str) -> Result<PathBuf, AutosaveError> {
+    let path = marker_path(dir, stem);
+    let meta = fs::symlink_metadata(&path).map_err(|e| classify_io_err(path.clone(), e))?;
+    if !meta.is_file() || !matches!(read_marker(&path), Ok(Marker::Corrupt)) {
+        // All app writers share the base guard. Re-reading here also avoids
+        // moving a marker that became inaccessible or was repaired externally.
+        return Err(classify_io_err(
+            path,
+            io::Error::other("session marker could not be revalidated as corrupt"),
+        ));
+    }
+    // Retain the malformed bytes. The old stem will stay recover-only even if the
+    // original marker is absent, so the next writer cannot overwrite or prune its copies.
+    let ts = super::timestamp_millis()?;
+    let pid = std::process::id();
+    loop {
+        let seq = super::TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dst = dir.join(format!("{stem}{QUARANTINE_SUFFIX}{ts:013}-{pid}-{seq}"));
+        if dst
+            .try_exists()
+            .map_err(|e| classify_io_err(dst.clone(), e))?
+        {
+            continue;
+        }
+        fs::rename(&path, &dst).map_err(|e| classify_io_err(path.clone(), e))?;
+        return Ok(dst);
+    }
 }
 
 fn probe(pid: u32, start_time: Option<u64>) -> io::Result<bool> {
@@ -50,14 +102,17 @@ fn probe(pid: u32, start_time: Option<u64>) -> io::Result<bool> {
     Ok(super::is_process_alive(pid, start_time))
 }
 
-pub(super) fn read_marker(path: &Path) -> io::Result<Marker> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Marker::Absent),
-        Err(err) => return Err(err),
-    };
-    let owner = parse_lock_owner(&text).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
-    if text.lines().filter(|line| line.starts_with("pid=")).count() != 1
+pub(super) fn valid_marker_owner(text: &str) -> Option<LockOwner> {
+    let owner = parse_lock_owner(text)?;
+    if !text.ends_with('\n')
+        || owner.pid == 0
+        || text.lines().any(|line| {
+            !line.is_empty()
+                && !["pid=", "ts=", "start_time="]
+                    .iter()
+                    .any(|key| line.starts_with(key))
+        })
+        || text.lines().filter(|line| line.starts_with("pid=")).count() != 1
         || text.lines().filter(|line| line.starts_with("ts=")).count() > 1
         || text
             .lines()
@@ -69,8 +124,24 @@ pub(super) fn read_marker(path: &Path) -> io::Result<Marker> {
             .count()
             != usize::from(owner.start_time.is_some())
     {
-        return Err(io::Error::from(ErrorKind::InvalidData));
+        return None;
     }
+    Some(owner)
+}
+
+pub(super) fn read_marker(path: &Path) -> io::Result<Marker> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Marker::Absent),
+        Err(err) => return Err(err),
+    };
+    let Some(owner) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(valid_marker_owner)
+    else {
+        // Only bytes successfully read and rejected by the known format are corrupt.
+        return Ok(Marker::Corrupt);
+    };
     if probe(owner.pid, owner.start_time)? {
         Ok(Marker::Live(owner))
     } else {
@@ -110,6 +181,10 @@ fn marker_path(dir: &Path, stem: &str) -> PathBuf {
 }
 
 impl RecoveryLockIndex {
+    pub(super) fn has_quarantined_stem(&self, stem: &str) -> bool {
+        self.quarantined.iter().any(|saved| stems_eq(saved, stem))
+    }
+
     fn marker(&mut self, stem: &str) -> Marker {
         if !self.has_markers && !self.incomplete {
             return Marker::Absent;
@@ -119,6 +194,11 @@ impl RecoveryLockIndex {
         }
         let path = marker_path(&self.autosave_dir, stem);
         let marker = match read_marker(&path) {
+            Ok(Marker::Corrupt) => {
+                self.warnings
+                    .push(format!("malformed recovery marker: {}", path.display()));
+                Marker::Corrupt
+            }
             Ok(marker) => marker,
             Err(err) => {
                 self.warnings.push(format!(
@@ -156,18 +236,26 @@ impl RecoveryLockIndex {
         {
             return SnapshotOwner::Unknown;
         }
-        match self.marker(raw) {
+        let marker = self.marker(raw);
+        // Confirmed foreign activity wins over quarantine; a malformed/unreadable
+        // marker permits reads only. A quarantine note survives claims and restarts.
+        if let Marker::Live(owner) = &marker
+            && !own.is_some_and(|s| s.owns_marker(&marker_path(&self.autosave_dir, raw), owner))
+        {
+            return SnapshotOwner::OtherLive;
+        }
+        if self.has_quarantined_stem(raw) {
+            return SnapshotOwner::Unknown;
+        }
+        match marker {
             Marker::Live(owner) => {
-                if pid.is_some_and(|pid| pid != owner.pid) {
-                    return SnapshotOwner::Unknown;
-                }
-                if own.is_some_and(|s| s.owns_marker(&marker_path(&self.autosave_dir, raw), &owner))
-                {
-                    return SnapshotOwner::Own;
-                }
-                return SnapshotOwner::OtherLive;
+                return if pid.is_some_and(|pid| pid != owner.pid) {
+                    SnapshotOwner::Unknown
+                } else {
+                    SnapshotOwner::Own
+                };
             }
-            Marker::Unknown => return SnapshotOwner::Unknown,
+            Marker::Unknown | Marker::Corrupt => return SnapshotOwner::Unknown,
             Marker::Stale(owner) => {
                 return if pid.is_some_and(|pid| pid != owner.pid) {
                     SnapshotOwner::Unknown
@@ -198,7 +286,7 @@ impl RecoveryLockIndex {
             return SnapshotOwner::Unclaimed;
         }
         match self.status_for_stem(base) {
-            LockStatus::Unknown => SnapshotOwner::Unknown,
+            LockStatus::Unknown | LockStatus::Corrupt => SnapshotOwner::Unknown,
             LockStatus::Live { .. } => SnapshotOwner::OtherLive,
             LockStatus::Stale => SnapshotOwner::Stale,
             LockStatus::Absent => SnapshotOwner::Unclaimed,
@@ -240,7 +328,7 @@ pub fn discard_snapshot(
     }
     let _guard = lock_session_guard(&marker_path(dir, base))?;
     let mut locks = RecoveryLockIndex::scan(dir)?;
-    if !locks.snapshot_owner(name, own).may_recover() {
+    if !locks.snapshot_owner(name, own).may_discard() {
         return Ok(DiscardOutcome::Protected);
     }
     let meta = match fs::symlink_metadata(path) {

@@ -2305,9 +2305,16 @@ impl EditorApp {
             Ok(acquired) => acquired,
             Err(err) => {
                 self.notify_error(err.to_string());
+                if check_recovery {
+                    self.check_crash_recovery();
+                }
                 return;
             }
         };
+        let should_check_recovery = had_stale || !lock.recovery_warnings().is_empty();
+        for warning in lock.recovery_warnings() {
+            self.push_log_line(format!("WARN {warning}"));
+        }
         if self.current_path.is_some()
             && let Some(other_pid) = lock.other_live_pid()
         {
@@ -2325,7 +2332,7 @@ impl EditorApp {
             }
         }
         self.session_lock = Some(lock);
-        if check_recovery && had_stale {
+        if check_recovery && should_check_recovery {
             self.check_crash_recovery();
         }
     }
@@ -2718,11 +2725,44 @@ impl EditorApp {
             .iter()
             .map(|c| c.path.display().to_string())
             .collect();
+        self.shell.dialogs.recovery_protected_count = 0;
         if self.recovery_candidates.is_empty() {
             self.shell.dialogs.recovery_selected_idx = 0;
         } else if self.shell.dialogs.recovery_selected_idx >= self.recovery_candidates.len() {
             self.shell.dialogs.recovery_selected_idx = self.recovery_candidates.len() - 1;
         }
+        if !self.recovery_candidates.is_empty() {
+            let count = autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir).map_or(
+                self.recovery_candidates.len(),
+                |mut locks| {
+                    self.recovery_candidates
+                        .iter()
+                        .filter(|cand| {
+                            !self
+                                .recovery_candidate_owner(cand, &mut locks)
+                                .may_discard()
+                        })
+                        .count()
+                },
+            );
+            self.shell.dialogs.recovery_protected_count = count;
+        }
+    }
+
+    fn recovery_candidate_owner(
+        &self,
+        cand: &RecoveryCandidate,
+        locks: &mut autosave::RecoveryLockIndex,
+    ) -> autosave::SnapshotOwner {
+        let Some(name) = cand.path.file_name().and_then(|n| n.to_str()) else {
+            return autosave::SnapshotOwner::Unknown;
+        };
+        let own = if autosave::is_second_sub_autosave_filename(name) {
+            self.second_sub_session_lock.as_ref()
+        } else {
+            self.session_lock.as_ref()
+        };
+        locks.snapshot_owner(name, own)
     }
 
     pub(crate) fn append_unique_recovery_candidates(&mut self, cands: Vec<RecoveryCandidate>) {
@@ -2952,6 +2992,20 @@ impl EditorApp {
                 .get("err-recover-would-overwrite-dirty")
                 .unwrap_or("Please save or discard current unsaved edits before recovering another document; the snapshot remains preserved.")
                 .to_owned();
+            self.shell.dialogs.recovery_status = Some(msg.clone());
+            return Err(AppError::Autosave(msg));
+        }
+        let mut locks = autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir)
+            .map_err(|e| AppError::Autosave(e.to_string()))?;
+        if !self
+            .recovery_candidate_owner(&self.recovery_candidates[index], &mut locks)
+            .may_recover()
+        {
+            let msg = self.fmt_msg(
+                "status-recovery-now-live",
+                &[],
+                "This snapshot is in use by another window and was kept on disk.",
+            );
             self.shell.dialogs.recovery_status = Some(msg.clone());
             return Err(AppError::Autosave(msg));
         }
@@ -8523,7 +8577,7 @@ fn orphan_recovery_snapshot_is_eligible(
     // The direct scans already handled snapshots under our current Main/Second
     // locks. Do not bypass their mtime and clean-session gates on this pass.
     match locks.snapshot_owner(name, None) {
-        autosave::SnapshotOwner::Stale => true,
+        autosave::SnapshotOwner::Stale | autosave::SnapshotOwner::Unknown => true,
         autosave::SnapshotOwner::Unclaimed => {
             unclean_session
                 || autosave::is_crash_recovery_filename(name)
@@ -8531,9 +8585,7 @@ fn orphan_recovery_snapshot_is_eligible(
                     && (stem.eq_ignore_ascii_case("untitled.second")
                         || stem.eq_ignore_ascii_case("second_sub.second")))
         }
-        autosave::SnapshotOwner::Own
-        | autosave::SnapshotOwner::OtherLive
-        | autosave::SnapshotOwner::Unknown => false,
+        autosave::SnapshotOwner::Own | autosave::SnapshotOwner::OtherLive => false,
     }
 }
 

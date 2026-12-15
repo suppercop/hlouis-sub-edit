@@ -25,8 +25,12 @@ fn write_at(path: &Path, seconds: u64) {
         .expect("fix mtime");
 }
 
+fn snapshot_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.AUTOSAVE.1700000001000-1.ass"))
+}
+
 fn snapshot(dir: &Path, stem: &str) -> PathBuf {
-    let path = dir.join(format!("{stem}.AUTOSAVE.1700000001000-1.ass"));
+    let path = snapshot_path(dir, stem);
     write_at(&path, 1_700_000_001);
     path
 }
@@ -70,7 +74,7 @@ fn w23_core12_second_never_seeds_another_instance() {
 }
 
 #[test]
-fn w23_core12_unknown_owner_is_neither_seeded_nor_reintroduced_as_orphan() {
+fn w23_core12_unknown_owner_is_offered_for_recovery_but_not_discard() {
     let temp = tempfile::tempdir().expect("lab");
     let dir = temp.path();
     let mut app = app_in(dir);
@@ -79,8 +83,12 @@ fn w23_core12_unknown_owner_is_neither_seeded_nor_reintroduced_as_orphan() {
             .expect("unclear marker");
         snapshot(dir, stem);
     }
-    assert_eq!(app.check_crash_recovery(), 0);
-    assert_eq!(app.shell.dialogs.recovery_files, [] as [String; 0]);
+    assert_eq!(app.check_crash_recovery(), 2);
+    assert_eq!(app.shell.dialogs.recovery_files.len(), 2);
+    app.execute_command("dialog/recovery/discard")
+        .expect("discard attempt");
+    assert!(snapshot_path(dir, "lab").exists());
+    assert!(snapshot_path(dir, "other.second").exists());
 }
 
 #[test]
@@ -144,7 +152,7 @@ fn w23_core12_standalone_discard_rechecks_second_and_reports_uncertain_owner() {
     assert_eq!(entries.len(), 1);
     fs::write(dir.join("lab.second.session.lock"), b"pid=unknown").expect("broken marker");
     let report = recovery::scan_recoverable_scripts(dir).expect("rescan");
-    assert!(report.entries.is_empty());
+    assert_eq!(report.entries.len(), 1);
     assert!(
         report
             .warnings
@@ -153,7 +161,11 @@ fn w23_core12_standalone_discard_rechecks_second_and_reports_uncertain_owner() {
     );
     assert_eq!(recovery::discard_all_entries(&entries).len(), 1);
     assert!(path.exists());
-    assert!(SessionLock::acquire(dir, "lab.second").is_err());
+    let (_lock, stale) =
+        SessionLock::acquire(dir, "lab.second").expect("acquire after a malformed marker");
+    assert!(stale);
+    assert_eq!(recovery::discard_all_entries(&entries).len(), 1);
+    assert!(path.exists());
 }
 
 #[test]
@@ -169,6 +181,123 @@ fn w23_core12_clean_exit_preserves_same_pid_sibling() {
     app.mark_clean_shutdown();
     assert!(!own.exists());
     assert!(live.exists());
+}
+
+#[test]
+fn w23_core12_malformed_markers_open_main_and_second_and_offer_unsaved_copy() {
+    for (is_second, broken) in [
+        (false, &b""[..]),
+        (false, &b"not a marker"[..]),
+        (true, &b"pid=123\nstart_time="[..]),
+    ] {
+        let temp = tempfile::tempdir().expect("lab");
+        let dir = temp.path();
+        let mut app = app_in(dir);
+        app.previous_session_unclean = Some(false);
+        let source = dir.join("lab.ass");
+        write_at(&source, 1_700_000_000);
+        let stem = if is_second {
+            autosave::namespaced_second_sub_stem(Some(&source), "second_sub")
+        } else {
+            autosave::namespaced_doc_stem(Some(&source), "lab")
+        };
+        let marker = dir.join(format!("{stem}.session.lock"));
+        fs::write(&marker, broken).expect("create malformed lock");
+        let path = snapshot(dir, &stem);
+        if is_second {
+            write_at(&path, 1_699_999_999); // An uncertain snapshot is still recoverable when older.
+        }
+        if is_second {
+            app.open_second_subtitle(&source).expect("open second");
+        } else {
+            app.open_file(&source).expect("open main");
+            app.flush_pending_post_open();
+        }
+        assert_eq!(app.recovery_candidates.len(), 1);
+        assert_eq!(app.recovery_candidates[0].path, path);
+        let evidence = fs::read_dir(dir)
+            .expect("evidence directory")
+            .filter_map(|entry| {
+                let p = entry.expect("entry").path();
+                p.file_name()?
+                    .to_str()?
+                    .contains(".session.lock.corrupt-")
+                    .then_some(p)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            fs::read(&evidence[0]).expect("quarantined evidence"),
+            broken
+        );
+        app.execute_command("dialog/recovery/discard")
+            .expect("discard attempt");
+        assert_eq!(fs::read_to_string(&path).expect("protected"), ASS);
+        assert_eq!(app.recovery_candidates.len(), 1);
+        app.recover_candidate(0).expect("recover unsaved copy");
+        if is_second {
+            let ctrl = app.second_sub.as_ref().expect("recovered second");
+            assert!(ctrl.path.is_none());
+            assert!(second_sub_bridge::second_sub_has_unsaved_changes(ctrl));
+        } else {
+            assert!(app.current_path.is_none());
+            assert!(app.has_unsaved_changes());
+        }
+        assert_eq!(fs::read_to_string(&path).expect("preserved"), ASS);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn w23_core12_unreadable_marker_is_never_quarantined_and_document_still_opens() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let temp = tempfile::tempdir().expect("lab");
+    let dir = temp.path();
+    let source = dir.join("lab.ass");
+    write_at(&source, 1_700_000_000);
+    let stem = autosave::namespaced_doc_stem(Some(&source), "lab");
+    let marker = dir.join(format!("{stem}.session.lock"));
+    let live = autosave::write_lock_file(&marker).expect("readable marker before sharing");
+    let path = snapshot(dir, &stem);
+    let blocker = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&marker)
+        .expect("deny sharing until after open");
+    let mut app = app_in(dir);
+    app.previous_session_unclean = Some(false);
+    app.open_file(&source)
+        .expect("document opens despite inaccessible marker");
+    app.flush_pending_post_open();
+    assert_eq!(app.current_path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.recovery_candidates.len(), 1);
+    let lock = app.session_lock.as_ref().expect("isolated writer lock");
+    assert!(!lock.is_primary_owner());
+    assert!(!lock.had_stale_lock());
+    app.execute_command("dialog/recovery/discard")
+        .expect("discard attempt");
+    assert_eq!(fs::read_to_string(&path).expect("protected"), ASS);
+    drop(blocker);
+    assert_eq!(
+        autosave::inspect_lock_file(&marker),
+        autosave::LockStatus::Live {
+            pid: live.pid,
+            start_time: live.start_time,
+        }
+    );
+    assert!(fs::read_dir(dir).expect("scan").all(|entry| {
+        !entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")
+    }));
+    assert_eq!(
+        app.check_crash_recovery(),
+        0,
+        "known foreign owner hides the old snapshot"
+    );
 }
 
 #[test]

@@ -235,6 +235,9 @@ impl SessionSentinel {
     /// Live secondary instances do **not** report an unclean shutdown.
     #[must_use]
     pub fn was_unclean_shutdown(&self) -> bool {
+        // The process-wide sentinel has no document owner. A malformed global marker
+        // is left untouched and uses a per-PID fallback on start, not a permanent
+        // crash alarm on clean restarts. Document markers are handled by SessionLock.
         if matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale) {
             return true;
         }
@@ -278,7 +281,9 @@ impl SessionSentinel {
         let my_start = autosave::current_process_start_time();
         let matches_me = |p: &Path| match inspect_lock_file(p) {
             LockStatus::Live { pid, start_time } => pid == me && start_time == my_start,
-            LockStatus::Absent | LockStatus::Stale | LockStatus::Unknown => false,
+            LockStatus::Absent | LockStatus::Stale | LockStatus::Unknown | LockStatus::Corrupt => {
+                false
+            }
         };
         matches_me(&self.marker_path) || matches_me(&self.pid_marker_path)
     }
@@ -344,14 +349,14 @@ impl SessionSentinel {
                 }
                 // Another process created the lock concurrently; re-check before replacing.
                 let after_race = inspect_lock_file(&self.marker_path);
-                if after_race == LockStatus::Unknown
+                if matches!(after_race, LockStatus::Unknown | LockStatus::Corrupt)
                     || matches!(after_race, LockStatus::Live { pid, .. } if pid != std::process::id())
                 {
                     write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
                     return Ok(());
                 }
             }
-            LockStatus::Unknown => {
+            LockStatus::Unknown | LockStatus::Corrupt => {
                 write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
                 return Ok(());
             }
@@ -1639,6 +1644,27 @@ mod tests {
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
         assert_eq!(sentinel.status(), LockStatus::Absent);
+    }
+
+    #[test]
+    fn w23_core12_corrupt_global_sentinel_does_not_flag_repeated_clean_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(".hlouis_session.lock");
+        fs::write(&marker, b"").expect("write malformed global sentinel");
+
+        for _ in 0..2 {
+            let sentinel = SessionSentinel::new(dir.path());
+            assert_eq!(sentinel.status(), LockStatus::Corrupt);
+            assert!(!sentinel.begin_session().expect("start"));
+            assert!(sentinel.is_owned_by_current_process());
+            assert!(!sentinel.was_unclean_shutdown());
+            sentinel.mark_clean_shutdown().expect("clean shutdown");
+            assert!(!sentinel.is_owned_by_current_process());
+            assert_eq!(
+                fs::read(&marker).expect("original global marker preserved"),
+                b""
+            );
+        }
     }
 
     #[test]

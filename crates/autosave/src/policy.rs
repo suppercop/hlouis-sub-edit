@@ -434,15 +434,25 @@ fn is_untitled_stem_key(stem_key: &str) -> bool {
         || stem_key.eq_ignore_ascii_case("second_sub.second")
 }
 
-fn protected_on_exit(autosave_dir: &Path, stem: &str, own: Option<&crate::SessionLock>) -> bool {
+fn protected_on_exit(
+    autosave_dir: &Path,
+    stem: &str,
+    own: Option<&crate::SessionLock>,
+) -> Result<bool, AutosaveError> {
     use crate::recovery_owner::{Marker, read_marker};
     let path = autosave_dir.join(format!("{stem}.session.lock"));
     match read_marker(&path) {
-        Ok(Marker::Live(owner)) => !own.is_some_and(|lock| lock.owns_marker(&path, &owner)),
+        Ok(Marker::Live(owner)) if !own.is_some_and(|lock| lock.owns_marker(&path, &owner)) => {
+            return Ok(true);
+        }
         // Even stale snapshots may be the only copy left by a crashed sibling.
-        Ok(Marker::Stale(_) | Marker::Unknown) | Err(_) => true,
-        Ok(Marker::Absent) => false,
+        Ok(Marker::Stale(_) | Marker::Unknown | Marker::Corrupt) | Err(_) => return Ok(true),
+        Ok(Marker::Absent | Marker::Live(_)) => {}
     }
+    // The caller holds the same guard as marker quarantine/publish. Fail closed
+    // if the directory can't be indexed; deleting is never necessary to exit.
+    crate::RecoveryLockIndex::scan(autosave_dir)
+        .map(|locks| locks.incomplete || locks.has_quarantined_stem(stem))
 }
 
 /// Removes transient unsaved `Untitled` autosave files belonging to `my_pid` (or unowned
@@ -504,14 +514,14 @@ pub fn cleanup_untitled_for_editor(
             // Per-PID `.p<pid>-<seq>` untitled snapshots belong strictly to `pid`. Never delete
             // another window's snapshots on clean exit — even if its lock is stale (crashed) or
             // absent!
-            if pid != my_pid || protected_on_exit(autosave_dir, raw_stem, own) {
+            if pid != my_pid || protected_on_exit(autosave_dir, raw_stem, own)? {
                 continue;
             }
-        } else if protected_on_exit(autosave_dir, raw_stem, own)
-            || (stem_key != raw_stem && protected_on_exit(autosave_dir, stem_key, own))
+        } else if protected_on_exit(autosave_dir, raw_stem, own)?
+            || (stem_key != raw_stem && protected_on_exit(autosave_dir, stem_key, own)?)
             || ((stem_key.eq_ignore_ascii_case("second_sub.second")
                 || stem_key.eq_ignore_ascii_case("untitled.second"))
-                && protected_on_exit(autosave_dir, "untitled", main))
+                && protected_on_exit(autosave_dir, "untitled", main)?)
         {
             continue;
         }

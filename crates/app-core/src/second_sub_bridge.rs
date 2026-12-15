@@ -756,9 +756,14 @@ impl EditorApp {
                 Ok(acquired) => acquired,
                 Err(err) => {
                     self.push_log_line(format!("ERROR second sub session lock: {err}"));
+                    self.offer_second_recovery_after_lock_issue();
                     return;
                 }
             };
+        let should_check_recovery = had_stale || !lock.recovery_warnings().is_empty();
+        for warning in lock.recovery_warnings() {
+            self.push_log_line(format!("WARN {warning}"));
+        }
         if let Some(other_pid) = lock.other_live_pid() {
             let fname = sec_path
                 .file_name()
@@ -774,14 +779,18 @@ impl EditorApp {
             }
         }
         self.second_sub_session_lock = Some(lock);
-        if had_stale {
-            // The stale lock is consumed by this acquire, so offer the crashed session's autosave
-            // now whatever opened the second subtitle (manual open, per-file prefs, Save As).
-            self.second_sub_lock_had_stale = true;
-            match discover_second_sub_recoveries(self) {
-                Ok(cands) => self.append_unique_recovery_candidates(cands),
-                Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
-            }
+        if should_check_recovery {
+            self.offer_second_recovery_after_lock_issue();
+        }
+    }
+
+    fn offer_second_recovery_after_lock_issue(&mut self) {
+        // Keep offering a snapshot as an unsaved copy even if we couldn't claim
+        // the marker. The ownership gate still decides which rows may be discarded.
+        self.second_sub_lock_had_stale = true;
+        match discover_second_sub_recoveries(self) {
+            Ok(cands) => self.append_unique_recovery_candidates(cands),
+            Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
         }
     }
 
