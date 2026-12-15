@@ -2333,6 +2333,7 @@ dlg-props-status-no-video = No video loaded: resolution and matrix are not compa
 dlg-props-status-ok = Video & script resolution/matrix aligned.
 dlg-style-ed-sample = Sample:
 err-auto-already-running = Another Automation macro is already running
+err-auto-pending-karaoke = Commit or discard the pending karaoke timing before running Automation.
 err-clipboard-image-unavailable = Clipboard image writer unavailable
 err-copy-frame-failed = Copy frame failed: { $error }
 err-extract-attachment-failed = Extract failed: { $error }

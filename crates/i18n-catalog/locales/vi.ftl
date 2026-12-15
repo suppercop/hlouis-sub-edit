@@ -2332,6 +2332,7 @@ dlg-props-err-invalid-resolution = Chiều rộng và chiều cao độ phân gi
 dlg-props-status-no-video = Chưa mở video: không so sánh độ phân giải và hệ màu.
 dlg-props-status-ok = Độ phân giải & hệ màu của video và kịch bản đã khớp.
 dlg-style-ed-sample = Mẫu chữ:
+err-auto-pending-karaoke = Hãy xác nhận hoặc hủy phần căn thời gian karaoke đang dở trước khi chạy Automation.
 err-auto-already-running = Một macro Automation khác đang chạy
 err-clipboard-image-unavailable = Không thể truy cập trình ghi ảnh vào bảng tạm
 err-copy-frame-failed = Sao chép khung hình thất bại: { $error }

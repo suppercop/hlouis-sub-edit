@@ -663,9 +663,13 @@ fn apply_macro_outcome(
     let log_target = format!("automation/{}", outcome.macro_name);
     emit_logs(&app.shell.ring_log, &log_target, &outcome.logs);
 
-    let before = app.shell.doc.script();
+    let edit = diff_script_to_edit_command(app.shell.doc.script(), &outcome.script);
+    // Applying selection can reset the karaoke controller even without a content edit.
+    if edit.is_some() || outcome.selected_events.is_some() || outcome.active_event.is_some() {
+        app.require_clean_karaoke_draft_for_automation()?;
+    }
     let mut did_full_sync = false;
-    if let Some((cmd, commit_type)) = diff_script_to_edit_command(before, &outcome.script) {
+    if let Some((cmd, commit_type)) = edit {
         let desc = format!("Automation: {}", outcome.macro_name);
         app.commit_and_sync(&desc, cmd, commit_type)?;
         did_full_sync = commit_type != CommitType::TIMES && commit_type != CommitType::TEXT;
@@ -1144,6 +1148,81 @@ mod w14_6b_unit_tests {
             apply_macro_outcome(&mut app, outcome, Some(start_cid)).is_err(),
             "stale macro outcome must not overwrite concurrent user edit"
         );
+    }
+
+    #[test]
+    fn w23_karaoke_automation_macro_result_protects_draft_but_allows_read_only_result() {
+        for case in [
+            "script edit",
+            "selection change",
+            "same selection",
+            "read only",
+        ] {
+            let script = parse_ass(
+                "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,karaoke,{\\k100}AB\n\
+                 Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Other\n",
+            )
+            .value;
+            let mut app = EditorApp::new_without_demo_media(script.clone());
+            app.shell.doc.set_selection(Some(0), &[0]);
+            let event = app.shell.doc.script().events().next().unwrap();
+            let mut controller = ui_audio::KaraokeTimingController::from_event(0, event);
+            controller.split_at(0, 1).unwrap();
+            let revision = controller.draft_revision();
+            assert!(revision.is_some());
+            app.shell.karaoke = Some(controller);
+
+            let mut out = script.clone();
+            if case == "script edit" {
+                out.ensure_events_section_mut()
+                    .get_event_mut(1)
+                    .unwrap()
+                    .set_text("Changed");
+            }
+            let selection = match case {
+                "selection change" => Some(vec![1]),
+                // An explicit identical selection still requests a full sync.
+                "same selection" => Some(vec![0]),
+                _ => None,
+            };
+            let start_commit = app.shell.doc.commit_id();
+            let res = apply_macro_outcome(
+                &mut app,
+                MacroOutcome {
+                    macro_id: "synthetic-result".to_owned(),
+                    macro_name: "Synthetic result".to_owned(),
+                    script: out,
+                    logs: Vec::new(),
+                    selected_events: selection,
+                    active_event: None,
+                    progress_title: None,
+                    progress_task: None,
+                    summary: String::new(),
+                },
+                Some(start_commit),
+            );
+            if case == "read only" {
+                res.expect("a result that would not change the document is safe");
+            } else {
+                assert!(
+                    res.expect_err("do not overwrite the draft")
+                        .to_string()
+                        .contains("Commit or discard")
+                );
+            }
+            assert_eq!(app.shell.doc.script(), &script, "{case}");
+            assert_eq!(app.shell.doc.selection(), &[0], "{case}");
+            assert_eq!(
+                app.shell
+                    .karaoke
+                    .as_ref()
+                    .and_then(ui_audio::KaraokeTimingController::draft_revision),
+                revision,
+                "{case}"
+            );
+        }
     }
 
     #[test]
