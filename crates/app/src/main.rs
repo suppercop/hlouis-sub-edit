@@ -5,6 +5,8 @@
 //! subtitles on the video, audio playback in sync (with pitch-preserving variable speed and
 //! 10-band graphic EQ), waveform/spectrum, grid and edit box.
 
+#[cfg(test)]
+mod crash_recovery_tests;
 mod win32_window;
 
 use app_core::{EditorApp, ui_shell};
@@ -171,99 +173,275 @@ fn applied_autosave_key(app: &EditorApp) -> (bool, u64, usize, u32) {
     )
 }
 
-fn write_recovery_ass_file(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, content.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return Ok(());
-    }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, content.as_bytes())
+#[derive(Debug)]
+struct SnapshotAttemptFailure {
+    path: PathBuf,
+    source: recovery::RecoveryError,
 }
 
-fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
-    let mut saved = Vec::new();
-    let dir = if std::fs::create_dir_all(&app.autosave_cfg.autosave_dir).is_ok() {
-        app.autosave_cfg.autosave_dir.clone()
-    } else {
-        let fallback = std::env::temp_dir().join("hlouis-sub-edit-recovery");
-        let _ = std::fs::create_dir_all(&fallback);
-        fallback
-    };
+#[derive(Debug)]
+struct SnapshotFailure {
+    second: bool,
+    primary: SnapshotAttemptFailure,
+    fallback: SnapshotAttemptFailure,
+}
+
+#[derive(Debug)]
+enum CrashRecovery {
+    NoEdits,
+    Saved(Vec<PathBuf>),
+    Failed {
+        saved: Vec<PathBuf>,
+        failures: Vec<SnapshotFailure>,
+    },
+}
+
+#[cfg(windows)]
+mod recovery_ffi {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    pub(super) fn publish_snapshot(staged: &Path, target: &Path) -> io::Result<()> {
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        // Canonicalize first to give the Windows API extended-length paths where supported.
+        let target = parent.canonicalize()?.join(name);
+        let staged = staged.canonicalize()?;
+        let from: Vec<u16> = staged.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        if to[..to.len() - 1].contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: both vectors are live, NUL-terminated UTF-16. No replacement or copy
+        // flags: publish on the same volume, failing if the destination already exists.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn write_recovery_ass_file(path: &Path, content: &[u8]) -> Result<(), recovery::RecoveryError> {
+    // The underlying writer replaces its destination. Give it a directory this attempt
+    // exclusively created, never a previously saved file. Publish the durable result without
+    // replacing the public filename, including if another writer won it while we were staging.
+    let staging = path.with_extension("new");
+    std::fs::create_dir(&staging)?;
+    let staged = staging.join("draft.ass");
+    let result = recovery::atomic_save_with_fsync(&staged, content, recovery::FaultMode::None)
+        .and_then(|()| {
+            #[cfg(windows)]
+            let publish = recovery_ffi::publish_snapshot(&staged, path);
+            #[cfg(not(windows))]
+            let publish = std::fs::hard_link(&staged, path);
+            publish.map_err(recovery::RecoveryError::Io)
+        });
+
+    // These are only this attempt's private staging paths; never remove the public snapshot.
+    for (path, cleanup) in [
+        (&staged, std::fs::remove_file(&staged)),
+        (&staging, std::fs::remove_dir(&staging)),
+    ] {
+        if let Err(error) = cleanup
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(target: "panic", "Cannot clean recovery staging path {}: {error}", path.display());
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryName<'a> {
+    document_path: Option<&'a Path>,
+    fallback_stem: &'a str,
+    second: bool,
+    unix_ms: u128,
+}
+
+impl RecoveryName<'_> {
+    fn path_in(self, dir: &Path) -> PathBuf {
+        dir.join(autosave::next_crash_recovery_filename(
+            self.document_path,
+            self.fallback_stem,
+            self.second,
+            self.unix_ms,
+        ))
+    }
+}
+
+fn try_write_snapshot(
+    dir: &Path,
+    name: RecoveryName<'_>,
+    bytes: &[u8],
+    write: &mut impl FnMut(&Path, &[u8]) -> Result<(), recovery::RecoveryError>,
+) -> Result<PathBuf, SnapshotAttemptFailure> {
+    let mut path = name.path_in(dir);
+    std::fs::create_dir_all(dir).map_err(|error| SnapshotAttemptFailure {
+        path: path.clone(),
+        source: error.into(),
+    })?;
+    let mut retries = 7;
+    loop {
+        match write(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(recovery::RecoveryError::Io(ref error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 =>
+            {
+                // The reservation/publication rejected this name without touching the old bytes.
+                // PID reuse or a clock rollback can collide with a persisted recovery filename.
+                retries -= 1;
+                path = name.path_in(dir);
+            }
+            Err(source) => return Err(SnapshotAttemptFailure { path, source }),
+        }
+    }
+}
+
+fn save_crash_recovery_files(app: &EditorApp) -> CrashRecovery {
+    save_crash_recovery_files_with(
+        app,
+        &std::env::temp_dir().join("hlouis-sub-edit-recovery"),
+        write_recovery_ass_file,
+    )
+}
+
+fn save_crash_recovery_files_with(
+    app: &EditorApp,
+    fallback: &Path,
+    mut write: impl FnMut(&Path, &[u8]) -> Result<(), recovery::RecoveryError>,
+) -> CrashRecovery {
+    let (main_snap, second_snap) = app.crash_recovery_snapshots();
+    if main_snap.is_none() && second_snap.is_none() {
+        return CrashRecovery::NoEdits;
+    }
+
+    let primary = &app.autosave_cfg.autosave_dir;
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
 
-    let (main_snap, second_snap) = app.crash_recovery_snapshots();
-    if let Some(snapshot) = main_snap {
-        let fallback_stem = Path::new(&app.shell.script_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("untitled");
-        let name = autosave::next_crash_recovery_filename(
-            app.current_path.as_deref(),
+    let mut saved = Vec::new();
+    let mut failures = Vec::new();
+    for (second, snapshot) in [(false, main_snap), (true, second_snap)] {
+        let Some(snapshot) = snapshot else { continue };
+        let (document_path, fallback_stem) = if second {
+            (
+                app.second_sub.as_ref().and_then(|s| s.path.as_deref()),
+                "second_sub",
+            )
+        } else {
+            let stem = Path::new(&app.shell.script_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("untitled");
+            (app.current_path.as_deref(), stem)
+        };
+        let name = RecoveryName {
+            document_path,
             fallback_stem,
-            false,
+            second,
             unix_ms,
+        };
+        let serialized = ass_core::serialize_ass(&snapshot);
+        let bytes = serialized.as_bytes();
+        let primary_failure = match try_write_snapshot(primary, name, bytes, &mut write) {
+            Ok(path) => {
+                saved.push(path);
+                continue;
+            }
+            Err(failure) => failure,
+        };
+        let label = if second { "Second" } else { "Main" };
+        tracing::warn!(
+            target: "panic",
+            "Crash recovery primary write failed for {label} at {}: {}; trying {}",
+            primary_failure.path.display(),
+            primary_failure.source,
+            fallback.display()
         );
-        let dest = dir.join(name);
-        let serialized = ass_core::serialize_ass(&snapshot);
-        if write_recovery_ass_file(&dest, &serialized).is_ok() {
-            saved.push(dest);
+        match try_write_snapshot(fallback, name, bytes, &mut write) {
+            Ok(path) => saved.push(path),
+            Err(fallback_failure) => {
+                tracing::error!(
+                    target: "panic",
+                    "Crash recovery fallback write failed for {label} at {}: {}",
+                    fallback_failure.path.display(),
+                    fallback_failure.source
+                );
+                failures.push(SnapshotFailure {
+                    second,
+                    primary: primary_failure,
+                    fallback: fallback_failure,
+                });
+            }
         }
     }
-
-    if let Some(snapshot) = second_snap {
-        let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
-        let name = autosave::next_crash_recovery_filename(sec_path, "second_sub", true, unix_ms);
-        let dest = dir.join(name);
-        let serialized = ass_core::serialize_ass(&snapshot);
-        if write_recovery_ass_file(&dest, &serialized).is_ok() {
-            saved.push(dest);
-        }
+    if failures.is_empty() {
+        CrashRecovery::Saved(saved)
+    } else {
+        CrashRecovery::Failed { saved, failures }
     }
-
-    saved
 }
 
 fn format_crash_recovery_message(
     panic_summary: &str,
-    saved_paths: &[PathBuf],
-    is_vi: bool,
+    report: &CrashRecovery,
+    app: &EditorApp,
 ) -> (String, String) {
-    let title = if is_vi {
-        "hlouis-sub-edit gặp lỗi nghiêm trọng".to_owned()
-    } else {
-        "hlouis-sub-edit encountered a fatal error".to_owned()
-    };
+    let text = |key: &'static str| app.shell.catalog.get(key).unwrap_or(key);
+    let title = text("crash-recovery-fatal").to_owned();
     let mut body = String::new();
-    if saved_paths.is_empty() {
-        if is_vi {
-            body.push_str(
-                "Ứng dụng đã dừng để bảo toàn dữ liệu (không có thay đổi chưa lưu nào).\n\n",
-            );
-        } else {
-            body.push_str(
-                "The application stopped unexpectedly (no unsaved subtitle edits needed recovery).\n\n",
-            );
+    let saved = match report {
+        CrashRecovery::NoEdits => {
+            body.push_str(text("crash-recovery-no-edits"));
+            body.push_str("\n\n");
+            &[][..]
         }
-    } else {
-        if is_vi {
-            body.push_str("Các bản cứu hộ phụ đề chưa lưu đã được ghi tại:\n");
-        } else {
-            body.push_str("Crash recovery copies of your unsaved subtitle(s) were saved to:\n");
+        CrashRecovery::Saved(paths) => paths.as_slice(),
+        CrashRecovery::Failed { saved, failures } => {
+            body.push_str(text(if saved.is_empty() {
+                "crash-recovery-failed"
+            } else {
+                "crash-recovery-partial"
+            }));
+            body.push('\n');
+            for failure in failures {
+                let label = text(if failure.second {
+                    "second-panel-target-second"
+                } else {
+                    "second-panel-target-main"
+                });
+                for attempt in [&failure.primary, &failure.fallback] {
+                    body.push_str("  ");
+                    body.push_str(label);
+                    body.push_str(": ");
+                    body.push_str(&attempt.path.display().to_string());
+                    body.push_str(" (");
+                    body.push_str(&attempt.source.to_string());
+                    body.push_str(")\n");
+                }
+            }
+            body.push('\n');
+            saved.as_slice()
         }
-        for p in saved_paths {
+    };
+    if !saved.is_empty() {
+        body.push_str(text("crash-recovery-saved"));
+        body.push('\n');
+        for path in saved {
             body.push_str("  ");
-            body.push_str(&p.display().to_string());
+            body.push_str(&path.display().to_string());
             body.push('\n');
         }
         body.push('\n');
     }
     if !panic_summary.is_empty() {
-        body.push_str("Details: ");
+        body.push_str(text("crash-recovery-details"));
+        body.push(' ');
         body.push_str(panic_summary);
     }
     (title, body)
@@ -1014,10 +1192,10 @@ impl EditorShell {
         ctx: &egui::Context,
         payload: &(dyn std::any::Any + Send),
         show_dialog: bool,
-    ) -> Vec<PathBuf> {
+    ) -> Option<CrashRecovery> {
         if self.crashed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return Vec::new();
+            return None;
         }
         self.crashed = true;
         self.app.close_confirmed = true;
@@ -1045,26 +1223,18 @@ impl EditorShell {
             self.app.shell.settings.video.hdr_mode,
         );
 
-        let saved_paths = save_crash_recovery_files(&self.app);
+        let report = save_crash_recovery_files(&self.app);
         let hook_summary = last_panic_slot()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| format_panic_payload(payload));
-        let is_vi = self
-            .app
-            .shell
-            .settings
-            .general
-            .language
-            .to_ascii_lowercase()
-            .starts_with("vi");
-        let (title, body) = format_crash_recovery_message(&hook_summary, &saved_paths, is_vi);
+        let (title, body) = format_crash_recovery_message(&hook_summary, &report, &self.app);
         if show_dialog {
             win32_window::show_crash_recovery_message_box(self.win32_hwnd, &title, &body);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        saved_paths
+        Some(report)
     }
 
     fn ui_inner(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1236,6 +1406,7 @@ impl eframe::App for EditorShell {
         if let Err(payload) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui_inner(ui, frame)))
         {
+            // The handler logs each failed write and presents the full report before closing.
             let _ = self.handle_ui_panic(&ctx, &*payload, true);
         }
     }
@@ -2814,7 +2985,9 @@ mod tests {
             panic!("simulated UI panic");
         }));
         let err = caught.expect_err("must unwind");
-        let saved = shell.handle_ui_panic(&ctx, &*err, false);
+        let Some(CrashRecovery::Saved(saved)) = shell.handle_ui_panic(&ctx, &*err, false) else {
+            panic!("expected both recovery files to be saved");
+        };
         assert!(shell.crashed);
         assert_eq!(saved.len(), 2, "must save both dirty main and second_sub");
         for path in &saved {
@@ -3007,7 +3180,9 @@ mod tests {
             panic!("boom");
         }));
         let err = caught.expect_err("must unwind");
-        let saved = shell.handle_ui_panic(&ctx, &*err, false);
+        let Some(CrashRecovery::Saved(saved)) = shell.handle_ui_panic(&ctx, &*err, false) else {
+            panic!("expected both recovery files to be saved");
+        };
         assert_eq!(saved.len(), 2);
 
         let main_name = saved[0].file_name().unwrap().to_str().unwrap();
