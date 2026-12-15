@@ -4221,6 +4221,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "i18n-catalog",
+ "memchr",
  "tempfile",
  "theme",
  "thiserror 2.0.21",

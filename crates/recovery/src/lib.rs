@@ -545,12 +545,10 @@ enum StreamCountError {
     Corrupt(&'static str),
 }
 
-/// Single-pass 8-byte SWAR scan over `chunk`:
-/// - Rejects any NUL (`0x00`) byte immediately so BOM-less UTF-16 and corrupt binary files fall
-///   back to full decoding/validation.
-/// - Tracks whether any non-ASCII byte (`>= 0x80`) appeared and validates UTF-8 once if needed.
-/// - Finds every `'\n'` at 8 bytes/step and feeds each line (stripping optional trailing `'\r'`)
-///   to [`step_ass_event_count_line`].
+/// Count whole ASS lines without allocating an AST or copying the chunk.
+/// Use specialized byte searches for NUL (encoding/fallback detection) and
+/// newline delimiters instead of checking every individual 8-byte word.
+/// Validation still applies to all bytes, including lines outside [Events].
 #[inline]
 fn scan_chunk_and_count_events(
     chunk: &[u8],
@@ -558,60 +556,23 @@ fn scan_chunk_and_count_events(
     in_uuencoded: &mut bool,
     count: &mut usize,
 ) -> bool {
-    const LO_BITS: u64 = 0x0101_0101_0101_0101;
-    const HI_BITS: u64 = 0x8080_8080_8080_8080;
-    const NL_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-
-    let mut non_ascii: u64 = 0;
-    let mut line_start = 0usize;
-    let (words, tail) = chunk.as_chunks::<8>();
-    let mut base = 0usize;
-
-    for &w_bytes in words {
-        let w = u64::from_le_bytes(w_bytes);
-        if (w.wrapping_sub(LO_BITS) & !w & HI_BITS) != 0 {
-            return false;
-        }
-        non_ascii |= w & HI_BITS;
-        let x = w ^ NL_SPLAT;
-        let mut nl_mask = x.wrapping_sub(LO_BITS) & !x & HI_BITS;
-        while nl_mask != 0 {
-            let byte_idx = (nl_mask.trailing_zeros() >> 3) as usize;
-            nl_mask &= nl_mask - 1;
-            // Verify exact lane byte to filter out the rare borrow false-positive when 0x0B
-            // immediately follows 0x0A.
-            if ((w >> (byte_idx << 3)) & 0xFF) == u64::from(b'\n') {
-                let nl_pos = base + byte_idx;
-                let raw = &chunk[line_start..nl_pos];
-                let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-                step_ass_event_count_line(line, in_events, in_uuencoded, count);
-                line_start = nl_pos + 1;
-            }
-        }
-        base += 8;
+    if memchr::memchr(0, chunk).is_some() || std::str::from_utf8(chunk).is_err() {
+        return false;
     }
 
-    for (i, &b) in tail.iter().enumerate() {
-        if b == 0 {
-            return false;
-        }
-        non_ascii |= u64::from(b & 0x80);
-        if b == b'\n' {
-            let nl_pos = base + i;
-            let raw = &chunk[line_start..nl_pos];
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            step_ass_event_count_line(line, in_events, in_uuencoded, count);
-            line_start = nl_pos + 1;
-        }
+    let mut line_start = 0;
+    for newline in memchr::memchr_iter(b'\n', chunk) {
+        let raw = &chunk[line_start..newline];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        step_ass_event_count_line(line, in_events, in_uuencoded, count);
+        line_start = newline + 1;
     }
-
     if line_start < chunk.len() {
         let raw = &chunk[line_start..];
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         step_ass_event_count_line(line, in_events, in_uuencoded, count);
     }
-
-    non_ascii == 0 || std::str::from_utf8(chunk).is_ok()
+    true
 }
 
 #[cold]
@@ -1641,6 +1602,54 @@ mod tests {
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
         assert_eq!(sentinel.status(), LockStatus::Absent);
+    }
+
+    #[test]
+    fn w23_core12_streaming_count_matches_full_scan_across_utf8_and_read_boundaries() {
+        let dir = tempfile::tempdir().expect("isolated UTF-8 fixtures");
+        let path = dir.path().join("sectioned.ass");
+        let dialogue = "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Tiếng Việt\u{000b}\r\n";
+        let comments = "COMMENT: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ghi chú\n";
+        let tail = "Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,không xuống dòng";
+        let mut scratch = Vec::new();
+        // Exercise varied newline alignments and successive 64 KiB reads with
+        // non-ASCII around the carry area, CRLF, UUE sections, and no final LF.
+        for padding in [0, 7, 8, 31, 32, 63, 64, 65] {
+            let text = [
+                "\u{FEFF}[Script Info]\r\nTitle: ",
+                &"x".repeat(padding),
+                "\r\n[Events]\n",
+                &dialogue.repeat(1_200),
+                "[Graphics]\r\n[#####]\r\n",
+                dialogue,
+                "   [Events]\r\n",
+                &comments.repeat(120),
+                tail,
+            ]
+            .concat();
+            let want = count_ass_events_str(&text);
+            assert_eq!(want, 1_321);
+            fs::write(&path, text.as_bytes()).expect("write UTF-8 fixture");
+            let got = stream_validate_and_count_ass_events(
+                &path,
+                u64::try_from(text.len()).expect("fixture length"),
+                &mut scratch,
+            )
+            .unwrap_or_else(|_| panic!("valid UTF-8 fixture padding={padding}"));
+            assert_eq!(got, want, "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn w23_core12_chunk_uses_full_decoder_for_nul_or_invalid_utf8() {
+        for chunk in [
+            b"[Script Info]\n[Events]\nDialogue:\x00".as_slice(),
+            b"[Graphics]\nattachment:\xff".as_slice(),
+        ] {
+            assert!(!scan_chunk_and_count_events(
+                chunk, &mut false, &mut false, &mut 0
+            ));
+        }
     }
 
     #[test]
