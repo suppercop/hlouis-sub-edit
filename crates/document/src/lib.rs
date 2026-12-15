@@ -18,7 +18,8 @@
 
 use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
-    EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass, serialize_ass_bytes,
+    EventTimeChange, KeyValueSection, ParseWarning, ScriptFile, Section, UndoHistory,
+    serialize_ass, serialize_ass_bytes,
 };
 use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
 use std::borrow::Cow;
@@ -1657,6 +1658,38 @@ impl DocumentController {
         self.autosave_dirty = false;
         self.last_disk_stamp = Some(DiskStamp::from_bytes(&meta, bytes));
         Ok(())
+    }
+
+    /// Records the project metadata that was actually written when moving the save directory.
+    /// The validated section index comes from the save patch prepared against this document.
+    /// Relative media paths in this metadata now belong to the new backing file, independently
+    /// of the undo/redo history for subtitle edits. No text, timing or selection is changed.
+    pub fn record_saved_project_garbage(
+        &mut self,
+        index: usize,
+        section: Option<KeyValueSection>,
+        invalidate_line_endings: bool,
+    ) {
+        let sections = &mut self.script.sections;
+        let present = matches!(sections.get(index), Some(Section::AegisubGarbage(_)));
+        let topology_changed = match (present, section) {
+            (true, Some(next)) => {
+                sections[index] = Section::AegisubGarbage(next);
+                false
+            }
+            (true, None) => {
+                sections.remove(index);
+                true
+            }
+            (false, Some(new)) if index <= sections.len() => {
+                sections.insert(index, Section::AegisubGarbage(new));
+                true
+            }
+            _ => false,
+        };
+        if topology_changed || invalidate_line_endings {
+            self.script.line_endings = None;
+        }
     }
 
     /// Marks an open script as saved to `dest` under `encoding`, clearing dirty flags (`I-06`).

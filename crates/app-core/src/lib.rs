@@ -1407,6 +1407,12 @@ impl EditorApp {
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
+        // A directory change also changes the base of every stored relative sidecar.
+        // Keep only the small metadata patch for publication after the write succeeds;
+        // neither the normal Save hot path nor a failed Save As changes live metadata.
+        let rebased_garbage = (self.current_path.as_deref().and_then(Path::parent)
+            != dest.parent())
+        .then(|| garbage_patch.clone());
         let payload = self.encode_save_payload(dest, enc, has_bom, garbage_patch)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
@@ -1432,6 +1438,31 @@ impl EditorApp {
                 self.push_log_line(format!("ERROR {msg}"));
             }
             return Err(AppError::Document(e.to_string()));
+        }
+        if let Some(patch) = rebased_garbage {
+            use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
+
+            match patch {
+                Unchanged => {}
+                Removed(index) => self
+                    .shell
+                    .doc
+                    .record_saved_project_garbage(index, None, true),
+                Replaced {
+                    index,
+                    section,
+                    invalidate_line_endings,
+                } => self.shell.doc.record_saved_project_garbage(
+                    index,
+                    Some(section),
+                    invalidate_line_endings,
+                ),
+                Inserted { index, section } => {
+                    self.shell
+                        .doc
+                        .record_saved_project_garbage(index, Some(section), true)
+                }
+            }
         }
         if let Some(msg) = autobackup_err {
             self.notify_error(msg);
