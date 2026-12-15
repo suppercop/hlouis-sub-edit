@@ -1477,10 +1477,12 @@ fn trigger_attach_picker(
     if state.headless_no_rfd {
         return AttachmentsAction::None;
     }
+    // Picking files does not attach them. The host owns the eventual commit or cancellation.
+    state.status_message = None;
     let Some(hook) = crate::native_file_dialog_hook() else {
         return AttachmentsAction::RequestAttachFiles { kind };
     };
-    let (title, filter_label, exts, status_key, status_many_key, noun_one, noun_many) = match kind {
+    let (title, filter_label, exts) = match kind {
         AttachmentKind::Font => (
             catalog
                 .get("dlg-pick-attach-font")
@@ -1488,10 +1490,6 @@ fn trigger_attach_picker(
                 .unwrap_or("Attach Font"),
             catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
             FONT_EXTENSIONS,
-            "status-attached-font",
-            "status-attached-fonts",
-            "font",
-            "fonts",
         ),
         AttachmentKind::Graphic => (
             catalog
@@ -1500,10 +1498,6 @@ fn trigger_attach_picker(
                 .unwrap_or("Attach Graphics"),
             catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
             GRAPHIC_EXTENSIONS,
-            "status-attached-graphic",
-            "status-attached-graphics",
-            "graphic",
-            "graphics",
         ),
     };
     let paths = hook.pick_files(title, &[(filter_label, exts)]);
@@ -1524,23 +1518,12 @@ fn trigger_attach_picker(
     if items.len() == 1
         && let Some((filename, bytes)) = items.pop()
     {
-        let mut msg = String::new();
-        if !catalog.format_into(status_key, &[("name", &filename)], &mut msg) {
-            msg = format!("Attached {noun_one} '{filename}'.");
-        }
-        state.status_message = Some(msg);
         AttachmentsAction::AttachFile {
             kind,
             filename,
             bytes,
         }
     } else {
-        let count_s = items.len().to_string();
-        let mut msg = String::new();
-        if !catalog.format_into(status_many_key, &[("count", &count_s)], &mut msg) {
-            msg = format!("Attached {count_s} {noun_many}.");
-        }
-        state.status_message = Some(msg);
         AttachmentsAction::AttachFiles { kind, items }
     }
 }
@@ -2136,6 +2119,43 @@ mod tests {
                 .expect("occ 0 must remain untouched"),
             b"first-dup-bytes"
         );
+    }
+
+    #[test]
+    fn f12_picker_must_not_announce_success_before_review_or_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("first.png");
+        let f2 = dir.path().join("second.png");
+        fs::write(&f1, b"original").expect("write first fixture");
+        fs::write(&f2, b"new").expect("write second fixture");
+        let catalog = Catalog::for_locale(Locale::En);
+        for files in [vec![], vec![f1.clone()], vec![f1, f2]] {
+            let expected = files.len();
+            let hook: Arc<dyn crate::NativeFileDialogHook> = Arc::new(TestDialogHook {
+                pick: files,
+                save: None,
+            });
+            let mut changed = false;
+            let mut state = AttachmentsDialogState {
+                status_message: Some("Attached graphic 'earlier.png'.".to_owned()),
+                ..AttachmentsDialogState::default()
+            };
+            let action = crate::with_thread_native_file_dialog_hook(hook, || {
+                trigger_attach_picker(AttachmentKind::Graphic, &mut state, &catalog, &mut changed)
+            });
+            assert_eq!(changed, expected != 0);
+            match action {
+                AttachmentsAction::None => assert_eq!(expected, 0),
+                AttachmentsAction::AttachFile { .. } => assert_eq!(expected, 1),
+                AttachmentsAction::AttachFiles { items, .. } => assert_eq!(items.len(), expected),
+                other => panic!("unexpected picker action: {other:?}"),
+            }
+            assert!(
+                state.status_message.is_none(),
+                "{expected} selections still display an old or premature success: {:?}",
+                state.status_message
+            );
+        }
     }
 
     #[test]

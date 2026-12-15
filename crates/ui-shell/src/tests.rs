@@ -8327,6 +8327,108 @@ fn f12_duplicate_cancel_in_vietnamese_leaves_batch_entirely_unchanged() {
     assert_eq!(ass_core::serialize_ass(shell.doc.script()), before);
     assert!(!shell.doc.is_dirty());
     assert_eq!(shell.doc.undo_len(), 0);
+    let cancelled = shell.catalog.get("status-attach-conflict-cancelled");
+    assert_eq!(
+        shell.attachments_dialog.status_message.as_deref(),
+        cancelled
+    );
+    assert_eq!(Some(shell.status_message.as_str()), cancelled);
+}
+
+#[test]
+fn f12_status_cancel_after_previous_success_replaces_stale_feedback() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Graphic, "qa-graphic.png", b"old");
+    shell.submit_attachment_batch(
+        AttachmentKind::Graphic,
+        vec![("added.png".to_owned(), b"added".to_vec())],
+    );
+    let previous = shell.status_message.clone();
+    assert_eq!(
+        Some(previous.as_str()),
+        shell.catalog.get("status-attach-batch-saved")
+    );
+    // Preserve the preceding operation's visible status, including on the original build.
+    shell.attachments_dialog.status_message = Some(previous);
+    let before = ass_core::serialize_ass(shell.doc.script());
+    let undo = shell.doc.undo_len();
+    shell.submit_attachment_batch(
+        AttachmentKind::Graphic,
+        vec![("qa-graphic.png".to_owned(), b"other".to_vec())],
+    );
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Cancel");
+    let shell = shell.borrow();
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Attachments));
+    assert_eq!(
+        shell.attachments_dialog.status_message.as_deref(),
+        Some("Attachment batch cancelled.")
+    );
+    assert_eq!(shell.status_message, "Attachment batch cancelled.");
+    assert_eq!(shell.doc.undo_len(), undo);
+    assert_eq!(ass_core::serialize_ass(shell.doc.script()), before);
+}
+
+#[test]
+fn f12_status_stale_conflict_cannot_claim_success_or_commit() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Graphic, "qa-graphic.png", b"old");
+    shell.attachments_dialog.status_message = Some("Attached graphic 'earlier.png'.".to_owned());
+    shell.submit_attachment_batch(
+        AttachmentKind::Graphic,
+        vec![("qa-graphic.png".to_owned(), b"new".to_vec())],
+    );
+    shell
+        .doc
+        .commit(
+            "other edit",
+            ass_core::EditCommand::SetScriptInfo {
+                key: "Title".to_owned(),
+                before: None,
+                after: Some("Independent revision".to_owned()),
+            },
+            document::CommitType::SCRIPT_INFO,
+        )
+        .expect("new revision");
+    let before = ass_core::serialize_ass(shell.doc.script());
+    let undo = shell.doc.undo_len();
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Replace");
+    let shell = shell.borrow();
+    let stale = shell.catalog.get("err-attach-conflict-stale");
+    assert_eq!(shell.attachments_dialog.status_message.as_deref(), stale);
+    assert_eq!(Some(shell.status_message.as_str()), stale);
+    assert_eq!(shell.doc.undo_len(), undo);
+    assert_eq!(ass_core::serialize_ass(shell.doc.script()), before);
+}
+
+#[test]
+fn f12_status_fonts_collector_shared_path_reports_cancel_not_success() {
+    let mut shell = f12_attachment_fixture(AttachmentKind::Font, "qa.ttf", b"old font");
+    shell.dialogs.open = Some(ActiveDialog::FontsCheck);
+    shell.attachments_dialog.status_message = Some("Attached font 'earlier.ttf'.".to_owned());
+    let before = ass_core::serialize_ass(shell.doc.script());
+    // Same handoff as a successful async font preparation job.
+    shell.submit_attachment_batch(
+        AttachmentKind::Font,
+        vec![("qa.ttf".to_owned(), b"new".to_vec())],
+    );
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::AttachmentConflicts));
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    f12_choose(&shell, "Cancel");
+    let shell = shell.borrow();
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::FontsCheck));
+    let status = shell.catalog.get("status-attach-conflict-cancelled");
+    assert_eq!(shell.attachments_dialog.status_message.as_deref(), status);
+    assert_eq!(
+        shell
+            .fonts_check
+            .log_lines
+            .last()
+            .map(|line| line.text.as_str()),
+        status
+    );
+    assert!(!shell.doc.is_dirty());
+    assert_eq!(shell.doc.undo_len(), 0);
+    assert_eq!(ass_core::serialize_ass(shell.doc.script()), before);
 }
 
 #[test]
@@ -8383,6 +8485,10 @@ fn f12_unique_attach_preserves_multiple_imported_graphics_sections() {
         },
     );
     assert_eq!(shell.dialogs.open, Some(ActiveDialog::Attachments));
+    assert_eq!(
+        shell.attachments_dialog.status_message.as_deref(),
+        shell.catalog.get("status-attach-batch-saved"),
+    );
     assert_f12_payloads_after_reopen(
         &shell,
         AttachmentKind::Graphic,
