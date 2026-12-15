@@ -1267,8 +1267,16 @@ fn serialize_bytes_in_format(
         encoding: resolve_export_encoding_label(encoding_label).to_owned(),
         microdvd_fps: fps,
     };
-    write_subtitle_bytes_with_bom(script, format.to_subtitle_format(), &opts, script.has_bom)
-        .map_err(|e| e.to_string())
+    let format = format.to_subtitle_format();
+    // An ASS/SSA export can change the character encoding. When the source has no BOM,
+    // let the writer add the target BOM for UTF-16/32 so automatic Open can recognize it.
+    // Keep the source BOM preference for UTF-8 and leave other formats unchanged.
+    if matches!(format, SubtitleFormat::Ass | SubtitleFormat::Ssa) && !script.has_bom {
+        write_subtitle_bytes(script, format, &opts)
+    } else {
+        write_subtitle_bytes_with_bom(script, format, &opts, script.has_bom)
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Maps each dialogue timestamp through variable-framerate `timecodes` onto a constant `ref_fps`
@@ -3487,6 +3495,109 @@ ScriptType: v4.00+
                 assert!(s.contains("<b><i>Hello </i></b><i>world</i>"));
                 assert!(!s.contains("<b><i>Hello </b>world</i>"));
             }
+        }
+    }
+
+    #[test]
+    fn export_ass_utf16_and_utf32_reopen_without_selecting_an_encoding() {
+        let text = "{\\an8}Caf\u{e9} \u{1ebf} \u{1f642}\\NSecond line";
+        let source = format!(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,{text}\n",
+        );
+        let script = ass_core::parse_ass(&source).value;
+        assert!(!script.has_bom);
+        let original = ass_core::serialize_ass(&script);
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let catalog = Catalog::for_locale(Locale::En);
+        for (label, canonical, bom) in [
+            ("Unicode (UTF-16LE)", "UTF-16LE", &b"\xFF\xFE"[..]),
+            ("Unicode (UTF-16BE)", "UTF-16BE", &b"\xFE\xFF"[..]),
+            ("Unicode (UTF-32LE)", "UTF-32LE", &b"\xFF\xFE\x00\x00"[..]),
+            ("Unicode (UTF-32BE)", "UTF-32BE", &b"\x00\x00\xFE\xFF"[..]),
+        ] {
+            let path = fixture.path().join(format!("{canonical}.ass"));
+            let mut state = ExportDialogState {
+                text_encoding: label.to_owned(),
+                ..ExportDialogState::default()
+            };
+            let action = complete_export_to_path(
+                &mut state,
+                &script,
+                None,
+                &catalog,
+                &mut ExportFilterRunners::default(),
+                path.clone(),
+            );
+            assert!(
+                matches!(action, ExportDialogAction::Exported { lines: 1, .. }),
+                "{label}: {action:?} / {:?}",
+                state.status_message
+            );
+            let bytes = fs::read(path).expect("read actual export");
+            assert!(
+                bytes.starts_with(bom),
+                "{label}: missing target BOM, first bytes: {:02X?}",
+                &bytes[..4]
+            );
+            let inspection = crate::inspect_charset(&bytes);
+            assert!(inspection.is_certain, "{label}: would prompt for encoding");
+            let opened = subtitle_formats::open_subtitle_bytes(
+                &bytes,
+                "ass",
+                &subtitle_formats::OpenOptions::default(),
+            )
+            .expect("reopen with auto charset");
+            assert_eq!(opened.detected_encoding, canonical);
+            assert!(opened.script.has_bom);
+            assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+            let event = opened.script.events().next().expect("exported event");
+            assert_eq!(event.text(), text);
+            assert_eq!(event.start(), AssTime::from_cs(120));
+            assert_eq!(event.end(), AssTime::from_cs(340));
+        }
+        assert_eq!(ass_core::serialize_ass(&script), original);
+        assert!(!script.has_bom);
+    }
+
+    #[test]
+    fn export_bom_change_is_limited_to_wide_unicode_ass_and_ssa() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Caf\u{e9}",
+            ));
+        let ssa = serialize_bytes_in_format(&script, ExportFormat::Ssa, 24.0, "UTF-16LE")
+            .expect("export UTF-16LE SSA");
+        assert!(ssa.starts_with(b"\xFF\xFE"));
+        let opened = subtitle_formats::open_subtitle_bytes(
+            &ssa,
+            "ssa",
+            &subtitle_formats::OpenOptions::default(),
+        )
+        .expect("reopen SSA without choosing an encoding");
+        assert_eq!(
+            opened.script.events().next().expect("event").text(),
+            "Caf\u{e9}"
+        );
+
+        for source_bom in [false, true] {
+            script.has_bom = source_bom;
+            let ass = serialize_bytes_in_format(&script, ExportFormat::Ass, 24.0, "UTF-8")
+                .expect("export UTF-8 ASS");
+            assert_eq!(ass.starts_with(b"\xEF\xBB\xBF"), source_bom);
+            let legacy =
+                serialize_bytes_in_format(&script, ExportFormat::Ass, 24.0, "Windows-1252")
+                    .expect("export Windows-1252 ASS");
+            assert!(legacy.starts_with(b"[Script Info]"));
+            assert!(legacy.windows(4).any(|w| w == b"Caf\xE9"));
+            let srt = serialize_bytes_in_format(&script, ExportFormat::Srt, 24.0, "UTF-16BE")
+                .expect("export UTF-16BE SRT");
+            assert_eq!(srt.starts_with(b"\xFE\xFF"), source_bom);
         }
     }
 
