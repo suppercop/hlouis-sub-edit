@@ -1800,7 +1800,7 @@ impl EditorApp {
         let backoff_rem = self.autosave_backoff_until_ns.saturating_sub(now_ns);
         let main_rem = (!self.has_active_main_autosave_job()
             && ((self.shell.doc.is_autosave_dirty()
-                && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                && self.autosave_enqueued_commit != Some(self.shell.doc.autosave_commit_id()))
                 || self.recovery_draft_changed(false)))
         .then(|| {
             let due_rem = if on_every_change {
@@ -1820,8 +1820,8 @@ impl EditorApp {
             .as_ref()
             .filter(|s| {
                 !self.has_active_second_autosave_job()
-                    && ((second_sub_bridge::second_sub_has_unsaved_changes(s)
-                        && s.autosave_enqueued_commit != Some(s.doc.commit_id()))
+                    && ((second_sub_bridge::second_sub_has_recoverable_changes(s)
+                        && s.autosave_enqueued_commit != Some(s.doc.autosave_commit_id()))
                         || self.recovery_draft_changed(true))
             })
             .map(|_| {
@@ -2087,12 +2087,12 @@ impl EditorApp {
                 if is_second {
                     if let Some(ref mut sec) = self.second_sub
                         && enqueued_cid.or(sec.autosave_enqueued_commit)
-                            == Some(sec.doc.commit_id())
+                            == Some(sec.doc.autosave_commit_id())
                     {
                         sec.doc.mark_autosaved();
                     }
                 } else if enqueued_cid.or(self.autosave_enqueued_commit)
-                    == Some(self.shell.doc.commit_id())
+                    == Some(self.shell.doc.autosave_commit_id())
                 {
                     self.shell.doc.mark_autosaved();
                 }
@@ -2252,13 +2252,13 @@ impl EditorApp {
                         && Some(sec.doc.instance_id()) == job.doc_id
                     {
                         self.protected_autosave_draft[1] = job.draft;
-                        if sec.doc.commit_id() == job.commit_id {
+                        if sec.doc.autosave_commit_id() == job.commit_id {
                             sec.doc.mark_autosaved();
                         }
                     }
                 } else if Some(self.shell.doc.instance_id()) == job.doc_id {
                     self.protected_autosave_draft[0] = job.draft;
-                    if self.shell.doc.commit_id() == job.commit_id {
+                    if self.shell.doc.autosave_commit_id() == job.commit_id {
                         self.shell.doc.mark_autosaved();
                     }
                 }
@@ -2444,14 +2444,14 @@ impl EditorApp {
             self.autosave_slice.draft = draft.map(Box::new);
             return Ok(true);
         }
-        let snap = self.shell.doc.snapshot_script_with_pending_amend();
+        let snap = self.shell.doc.snapshot_script_for_recovery();
         self.enqueue_autosave_snapshot(stem, snap, commit, now_ns, false, draft)?;
         Ok(false)
     }
 
     #[allow(clippy::too_many_lines)]
     fn advance_autosave_slice(&mut self, now_ns: u64) -> Result<(), AppError> {
-        let commit = self.shell.doc.commit_id();
+        let commit = self.shell.doc.autosave_commit_id();
         let doc_inst = self.shell.doc.instance_id();
         let non_text_rev = self.shell.doc.non_text_revision();
         if self.autosave_slice.active {
@@ -2476,7 +2476,7 @@ impl EditorApp {
             // Keep slicing during continuous `amend_text` typing (`H02-10`) so >4k-line scripts
             // never starve autosave; only abort if a non-amend commit invalidated prior lines.
             if self.autosave_slice.commit_id != commit {
-                if let Some((amend_idx, _)) = self.shell.doc.amended_text_line() {
+                if let Some((amend_idx, _)) = self.shell.doc.recovery_amended_text_line() {
                     if amend_idx >= self.autosave_slice.event_ordinal {
                         self.autosave_slice.commit_id = commit;
                     }
@@ -2489,7 +2489,7 @@ impl EditorApp {
             return Ok(());
         }
 
-        let amend_override = self.shell.doc.amended_text_line();
+        let amend_override = self.shell.doc.recovery_amended_text_line();
         let script = self.shell.doc.script();
         let per_line = script.line_endings.as_deref();
         let default_le = script.line_ending;
@@ -2603,7 +2603,7 @@ impl EditorApp {
                 && !self.has_active_main_autosave_job()
                 && self.shell.autosave_clock_due(now_ns)
                 && ((self.shell.doc.is_autosave_dirty()
-                    && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                    && self.autosave_enqueued_commit != Some(self.shell.doc.autosave_commit_id()))
                     || self.recovery_draft_changed(false))
                 && let Err(err) = self.advance_autosave_slice(now_ns)
             {
@@ -3233,25 +3233,29 @@ impl EditorApp {
         }))
         .unwrap_or_else(|_| {
             let doc = &self.shell.doc;
-            let main = (doc.is_dirty() || doc.amended_text_line().is_some())
-                .then(|| doc.snapshot_script_with_pending_amend());
+            let main = doc
+                .has_recoverable_unsaved_changes()
+                .then(|| doc.snapshot_script_for_recovery());
             let second = self
                 .second_sub
                 .as_ref()
-                .filter(|sec| sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some())
-                .map(|sec| sec.doc.snapshot_script_with_pending_amend());
+                .filter(|sec| {
+                    second_sub_bridge::second_sub_has_recoverable_changes(sec)
+                        || sec.doc.recovery_amended_text_line().is_some()
+                })
+                .map(|sec| sec.doc.snapshot_script_for_recovery());
             (main, second)
         })
     }
 
     /// Builds crash-recovery snapshots `(main, second)` including any uncommitted `EditBox` text
-    /// amend, pending `EditBox` timing field edit, and dirty karaoke syllable edits, without
-    /// mutating live editor state.
+    /// amend, pending timing field edit, and dirty karaoke syllable edits. This neither mutates
+    /// the live editor nor captures temporary color previews.
     fn crash_recovery_snapshots_with_drafts(
         &self,
     ) -> (Option<ass_core::ScriptFile>, Option<ass_core::ScriptFile>) {
         let snapshot = |doc: &DocumentController, draft: Option<RecoveryDraft>| {
-            let snap = doc.snapshot_script_with_pending_amend();
+            let snap = doc.snapshot_script_for_recovery();
             if let Some(draft) = draft {
                 draft.apply(snap)
             } else {
@@ -3260,14 +3264,15 @@ impl EditorApp {
         };
         let main = &self.shell.doc;
         let main_draft = self.capture_recovery_draft(false);
-        let main_snap =
-            (main.is_dirty() || main.amended_text_line().is_some() || main_draft.is_some())
-                .then(|| snapshot(main, main_draft));
+        let main_snap = (main.has_recoverable_unsaved_changes() || main_draft.is_some())
+            .then(|| snapshot(main, main_draft));
 
         let second_snap = self.second_sub.as_ref().and_then(|sec| {
             let draft = self.capture_recovery_draft(true);
-            (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some() || draft.is_some())
-                .then(|| snapshot(&sec.doc, draft))
+            (second_sub_bridge::second_sub_has_recoverable_changes(sec)
+                || sec.doc.recovery_amended_text_line().is_some()
+                || draft.is_some())
+            .then(|| snapshot(&sec.doc, draft))
         });
 
         (main_snap, second_snap)

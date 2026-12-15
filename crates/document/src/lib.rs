@@ -390,6 +390,7 @@ enum AmendField {
 #[derive(Debug, Clone)]
 struct ActiveAmend {
     field: AmendField,
+    base_commit_id: u64,
     orig_time: AssTime,
     cur_time: AssTime,
     other_time: AssTime,
@@ -732,12 +733,44 @@ impl DocumentController {
     #[inline]
     #[must_use]
     pub fn is_autosave_dirty(&self) -> bool {
-        self.autosave_dirty
+        if self.is_colour_pick_amend() {
+            self.amend_prev_autosave_dirty.unwrap_or(false)
+        } else {
+            self.autosave_dirty
+        }
+    }
+
+    /// Whether there are real unsaved edits to recover, not just a temporary color preview.
+    #[inline]
+    #[must_use]
+    pub fn has_recoverable_unsaved_changes(&self) -> bool {
+        if self.is_colour_pick_amend() {
+            self.saved_undo_depth != Some(self.undo.undo_len())
+        } else {
+            self.is_dirty() || self.amended_text_line().is_some()
+        }
+    }
+
+    /// Generation of the recoverable contents, excluding unaccepted color previews.
+    /// Accepting the preview makes its edit generation eligible for the next snapshot.
+    #[inline]
+    #[must_use]
+    pub fn autosave_commit_id(&self) -> u64 {
+        if self.is_colour_pick_amend()
+            && let Some(amend) = &self.amend_state
+        {
+            return amend.base_commit_id;
+        }
+        self.commit_id
     }
 
     /// Clears the autosave-dirty flag once an autosave snapshot has been written.
     #[inline]
     pub fn mark_autosaved(&mut self) {
+        if self.is_colour_pick_amend() {
+            // Acknowledging the pre-preview contents also protects them after Cancel.
+            self.amend_prev_autosave_dirty = Some(false);
+        }
         self.autosave_dirty = false;
     }
 
@@ -831,13 +864,34 @@ impl DocumentController {
     /// fragment typing undo history.
     #[must_use]
     pub fn snapshot_script_with_pending_amend(&self) -> ScriptFile {
+        self.clone_script_with_text_override(self.amended_text_line())
+    }
+
+    /// Text override for recovery snapshots, excluding the unaccepted Select Color preview.
+    #[inline]
+    #[must_use]
+    pub fn recovery_amended_text_line(&self) -> Option<(usize, &str)> {
+        if self.is_colour_pick_amend() {
+            None
+        } else {
+            self.amended_text_line()
+        }
+    }
+
+    /// Captures real unsaved edits without flushing anything or copying a color preview.
+    #[must_use]
+    pub fn snapshot_script_for_recovery(&self) -> ScriptFile {
+        self.clone_script_with_text_override(self.recovery_amended_text_line())
+    }
+
+    fn clone_script_with_text_override(&self, amend: Option<(usize, &str)>) -> ScriptFile {
         let mut cloned = self.script.clone();
-        if self.amend_text_idx != usize::MAX
+        if let Some((index, text)) = amend
             && let Some(ev) = cloned
                 .events_section_mut()
-                .and_then(|sec| sec.get_event_mut(self.amend_text_idx))
+                .and_then(|sec| sec.get_event_mut(index))
         {
-            ass_core::history::set_event_text_preserving_extradata(ev, &self.amend_cur_text);
+            ass_core::history::set_event_text_preserving_extradata(ev, text);
         }
         cloned
     }
@@ -1170,6 +1224,7 @@ impl DocumentController {
         self.amend_text_idx = index;
         self.amend_state = Some(ActiveAmend {
             field: AmendField::Text(index),
+            base_commit_id: self.commit_id,
             orig_time: AssTime::ZERO,
             cur_time: AssTime::ZERO,
             other_time: AssTime::ZERO,
@@ -1234,6 +1289,7 @@ impl DocumentController {
             self.amend_text_idx = usize::MAX;
             self.amend_state = Some(ActiveAmend {
                 field: target,
+                base_commit_id: self.commit_id,
                 orig_time,
                 cur_time: new_time,
                 other_time,
